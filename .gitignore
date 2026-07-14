@@ -9,9 +9,7 @@ data/*.db
 data/*.db-*
 
 # Local runtime and generated analysis artifacts
-artifacts/*.log
-artifacts/*.sqlite
-artifacts/*.sqlite-*
+artifacts/
 graphify-out/
 supabase/.temp/
 

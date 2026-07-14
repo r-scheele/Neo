@@ -35,7 +35,7 @@ test("Meta catalog provider declares PRODUCT_ITEM for batch upserts", async () =
       condition: "new",
       price: "48000.00 NGN",
       link: "https://shopwithneo.com/stores/abeni-bags",
-      imageUrl: "https://shopwithneo.com/assets/landing/seller-product-upload-handbag.png",
+      imageUrl: "https://shopwithneo.com/assets/landing/seller-entry.png",
       brand: "Abeni Bags",
       inventory: 6,
     }]);
@@ -44,7 +44,7 @@ test("Meta catalog provider declares PRODUCT_ITEM for batch upserts", async () =
     const request = (requestBody?.requests as Array<{ data: Record<string, unknown> }>)[0];
     assert.equal(request.data.id, "SKU-1");
     assert.equal(request.data.title, "Structured Handbag");
-    assert.equal(request.data.image_link, "https://shopwithneo.com/assets/landing/seller-product-upload-handbag.png");
+    assert.equal(request.data.image_link, "https://shopwithneo.com/assets/landing/seller-entry.png");
     assert.equal(request.data.link, "https://shopwithneo.com/stores/abeni-bags");
     assert.equal("name" in request.data, false);
     assert.equal("image_url" in request.data, false);
@@ -94,7 +94,7 @@ function catalogItem(): MetaCatalogSyncItem {
     condition: "new",
     price: "48000.00 NGN",
     link: "https://shopwithneo.com/stores/abeni-bags",
-    imageUrl: "https://shopwithneo.com/assets/landing/seller-product-upload-handbag.png",
+    imageUrl: "https://shopwithneo.com/assets/landing/seller-entry.png",
     brand: "Abeni Bags",
     inventory: 6,
   };
@@ -107,7 +107,7 @@ test("Meta catalog sync uses Neo SKUs and skips unchanged items", async () => {
     const owner = createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
     const merchant = createMerchant(db, { ownerUserId: owner.id, businessName: "Abeni Bags", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active" });
     const store = createStore(db, { merchantId: merchant.id, name: "Abeni Bags", slug: "abeni-bags", status: "active" });
-    const product = createProduct(db, { storeId: store.id, title: "Structured Handbag", category: "fashion", description: "Dark brown leather handbag", images: ["https://shopwithneo.com/assets/landing/seller-product-upload-handbag.png"], basePrice: 4_800_000 });
+    const product = createProduct(db, { storeId: store.id, title: "Structured Handbag", category: "fashion", description: "Dark brown leather handbag", images: ["https://shopwithneo.com/assets/landing/seller-entry.png"], basePrice: 4_800_000 });
     const variant = createProductVariant(db, { productId: product.id, sku: "ABENI-BROWN-001", name: "Dark brown", price: 4_800_000, initialStock: 6 });
     publishProduct(db, product.id);
     const calls: MetaCatalogSyncItem[][] = [];

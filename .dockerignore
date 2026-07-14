@@ -7,7 +7,6 @@ data
 artifacts
 coverage
 dist
-neo-ui-reference
 graphify-out
 *.tsbuildinfo
 npm-debug.log*

@@ -5,6 +5,8 @@
 **Method:** source and schema inspection, documentation reconciliation, full automated verification, and targeted failure/concurrency probes.  
 **Change policy:** audit and implementation plan only. No production code was changed.
 
+> Repository maintenance update, 14 July 2026: the project is now tracked in a private GitHub repository, has a baseline CI workflow, README, security guidance, dependency updates, and branch checks. The architectural findings below describe the audited runtime and remain open unless their implementation status is explicitly changed in a later audit.
+
 ## Executive verdict
 
 Neo is **not ready for unsupervised production conversational commerce**. It is suitable for a tightly controlled single-instance pilot with mocked payment/logistics or closely supervised live providers, but it does not yet have the durable event processing, explicit action confirmation, distributed concurrency controls, idempotent side-effect delivery, operational handoff, or production Postgres runtime required for safe autonomous ordering.
@@ -24,8 +26,8 @@ The strongest parts are the deterministic domain services, strict OpenAI structu
 ## Audit boundaries and evidence quality
 
 - The local `.env` was used without exposing secrets. It is `APP_ENV=local`, SQLite, live Meta and OpenAI, mocked payments and logistics, and live integration tests disabled.
-- The workspace contains no `.git` metadata, so branch/commit provenance and diff history cannot be verified. The filesystem, migrations, tests, `AGENTS.md`, and required architecture documents were treated as the source of truth.
-- No CI workflow exists under `.github/`; deployment-time gates cannot be verified.
+- At audit time the workspace contained no `.git` metadata, so branch/commit provenance and diff history could not be verified. The repository has since been initialized and published privately.
+- At audit time no CI workflow existed under `.github/`. A baseline environment, typecheck, migration, test, and dependency-audit workflow has since been added; live-provider verification remains separate.
 - Live Meta, OpenAI, Paystack, Flutterwave, Kwik, Sendbox, MinIO, Coolify, alerting, and production traffic behavior were not exercised. Where repository configuration exists but deployed state cannot be established, the status is **Cannot verify**.
 - `graphify-out/graph.json` was useful for orientation but was stale relative to the live source. All conclusions below were rechecked against current files.
 
