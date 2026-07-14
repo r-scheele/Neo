@@ -51,14 +51,14 @@ export type BuyerOrderSessionContext = {
   user: UserRecord;
 };
 
-export function createBuyerOrderAuthChallenge(db: AppDatabase, orderNumber: string, phoneNumber: string): BuyerOrderAuthChallenge {
-  const order = getOrderByNumber(db, required(orderNumber, "Order number"));
+export async function createBuyerOrderAuthChallenge(db: AppDatabase, orderNumber: string, phoneNumber: string): Promise<BuyerOrderAuthChallenge> {
+  const order = await getOrderByNumber(db, required(orderNumber, "Order number"));
 
   if (!order) {
     throw new Error("We could not find that order.");
   }
 
-  const buyer = getUser(db, order.buyerId);
+  const buyer = await getUser(db, order.buyerId);
 
   if (!samePhoneNumber(buyer.phoneNumber, required(phoneNumber, "Buyer WhatsApp phone"))) {
     throw new Error("That phone number does not match this order.");
@@ -71,7 +71,7 @@ export function createBuyerOrderAuthChallenge(db: AppDatabase, orderNumber: stri
 
   db.prepare(
     `INSERT INTO buyer_order_auth_challenges (id, user_id, order_id, phone_number, token_hash, expires_at, consumed_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+     VALUES ($1, $2, $3, $4, $5, $6, NULL, $7)`,
   ).run(id, buyer.id, order.id, buyer.phoneNumber, hashToken(token), expiresAt, now.toISOString());
 
   return {
@@ -82,10 +82,10 @@ export function createBuyerOrderAuthChallenge(db: AppDatabase, orderNumber: stri
   };
 }
 
-export function hasRecentBuyerOrderAuthChallenge(db: AppDatabase, orderNumber: string, phoneNumber: string): boolean {
-  const order = getOrderByNumber(db, required(orderNumber, "Order number"));
+export async function hasRecentBuyerOrderAuthChallenge(db: AppDatabase, orderNumber: string, phoneNumber: string): Promise<boolean> {
+  const order = await getOrderByNumber(db, required(orderNumber, "Order number"));
   if (!order) throw new Error("We could not find that order.");
-  const buyer = getUser(db, order.buyerId);
+  const buyer = await getUser(db, order.buyerId);
   if (!samePhoneNumber(buyer.phoneNumber, required(phoneNumber, "Buyer WhatsApp phone"))) {
     throw new Error("That phone number does not match this order.");
   }
@@ -93,7 +93,7 @@ export function hasRecentBuyerOrderAuthChallenge(db: AppDatabase, orderNumber: s
   const cutoff = new Date(now.getTime() - CHALLENGE_RESEND_WINDOW_MS).toISOString();
   const row = db.prepare(
     `SELECT id FROM buyer_order_auth_challenges
-     WHERE order_id = ? AND user_id = ? AND consumed_at IS NULL AND expires_at > ? AND created_at >= ?
+     WHERE order_id = $1 AND user_id = $2 AND consumed_at IS NULL AND expires_at > $3 AND created_at >= $4
      ORDER BY created_at DESC LIMIT 1`,
   ).get(order.id, buyer.id, now.toISOString(), cutoff) as { id: string } | undefined;
   return Boolean(row);
@@ -104,7 +104,7 @@ export function verifyBuyerOrderAuthChallenge(db: AppDatabase, token: string): B
   const challenge = db
     .prepare(
       `SELECT * FROM buyer_order_auth_challenges
-       WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?
+       WHERE token_hash = $1 AND consumed_at IS NULL AND expires_at > $2
        LIMIT 1`,
     )
     .get(tokenHash, new Date().toISOString()) as BuyerOrderAuthChallengeRow | undefined;
@@ -118,22 +118,22 @@ export function verifyBuyerOrderAuthChallenge(db: AppDatabase, token: string): B
     const sessionId = randomUUID();
     const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
 
-    db.prepare("UPDATE buyer_order_auth_challenges SET consumed_at = ? WHERE id = ?").run(now.toISOString(), challenge.id);
+    db.prepare("UPDATE buyer_order_auth_challenges SET consumed_at = $1 WHERE id = $2").run(now.toISOString(), challenge.id);
     db.prepare(
       `INSERT INTO buyer_order_sessions (id, user_id, order_id, expires_at, revoked_at, created_at)
-       VALUES (?, ?, ?, ?, NULL, ?)`,
+       VALUES ($1, $2, $3, $4, NULL, $5)`,
     ).run(sessionId, challenge.user_id, challenge.order_id, expiresAt, now.toISOString());
 
     return getBuyerOrderSession(db, sessionId);
   });
 }
 
-export function buyerOrderSessionContext(
+export async function buyerOrderSessionContext(
   db: AppDatabase,
   cookieHeader: string | undefined,
   secret: string | undefined,
   orderNumber: string,
-): BuyerOrderSessionContext | undefined {
+): Promise<BuyerOrderSessionContext | undefined> {
   const sessionId = sessionIdFromCookie(cookieHeader, secret);
 
   if (!sessionId) {
@@ -147,7 +147,7 @@ export function buyerOrderSessionContext(
   }
 
   const order = getOrder(db, session.orderId);
-  const user = getUser(db, session.userId);
+  const user = await getUser(db, session.userId);
 
   if (order.orderNumber !== orderNumber || order.buyerId !== user.id) {
     return undefined;
@@ -168,13 +168,13 @@ export function buyerOrderVerifyPath(challenge: Pick<BuyerOrderAuthChallenge, "o
 
 function activeBuyerOrderSession(db: AppDatabase, sessionId: string): BuyerOrderSessionRecord | undefined {
   const row = db
-    .prepare("SELECT * FROM buyer_order_sessions WHERE id = ? AND revoked_at IS NULL AND expires_at > ?")
+    .prepare("SELECT * FROM buyer_order_sessions WHERE id = $1 AND revoked_at IS NULL AND expires_at > $2")
     .get(sessionId, new Date().toISOString()) as BuyerOrderSessionRow | undefined;
   return row ? mapSession(row) : undefined;
 }
 
 function getBuyerOrderSession(db: AppDatabase, sessionId: string): BuyerOrderSessionRecord {
-  const row = db.prepare("SELECT * FROM buyer_order_sessions WHERE id = ?").get(sessionId) as BuyerOrderSessionRow | undefined;
+  const row = db.prepare("SELECT * FROM buyer_order_sessions WHERE id = $1").get(sessionId) as BuyerOrderSessionRow | undefined;
 
   if (!row) {
     throw new Error(`Buyer order session not found: ${sessionId}`);

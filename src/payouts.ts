@@ -61,10 +61,10 @@ export type PayoutLedger = {
   totals: Partial<Record<PayoutStatus, number>>;
 };
 
-export function payoutLedgerForMerchant(db: AppDatabase, merchantId: string): PayoutLedger {
+export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: string): Promise<PayoutLedger> {
   // ponytail: sync-on-read is enough for MVP; move to payment/dispute jobs when payout volume matters.
-  const riskHoldReason = payoutHoldReasonForMerchant(db, merchantId);
-  const items = ordersForMerchant(db, merchantId)
+  const riskHoldReason = await payoutHoldReasonForMerchant(db, merchantId);
+  const items = (await ordersForMerchant(db, merchantId))
     .map((order) => {
       const payment = paymentForOrder(db, order.id);
 
@@ -123,7 +123,7 @@ export function creatorPayoutsForCreator(db: AppDatabase, creatorId: string): Pa
       `SELECT orders.id
        FROM orders
        INNER JOIN affiliate_links ON affiliate_links.id = orders.attribution_id
-       WHERE affiliate_links.creator_id = ?
+       WHERE affiliate_links.creator_id = $1
        ORDER BY orders.updated_at DESC, orders.created_at DESC`,
     )
     .all(creatorId) as Array<{ id: string }>;
@@ -196,7 +196,7 @@ function ensureOrderPayout(
         `INSERT INTO payouts (
           id, recipient_type, recipient_id, payment_id, order_id, amount, currency,
           status, reason, scheduled_for, paid_at, provider_reference, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, NULL, $11, $12)`,
       ).run(
         id,
         input.recipientType,
@@ -242,8 +242,8 @@ function ensureOrderPayout(
   return runInTransaction(db, () => {
     db.prepare(
       `UPDATE payouts
-       SET payment_id = ?, amount = ?, currency = ?, status = ?, reason = ?, scheduled_for = ?, updated_at = ?
-       WHERE id = ?`,
+       SET payment_id = $1, amount = $2, currency = $3, status = $4, reason = $5, scheduled_for = $6, updated_at = $7
+       WHERE id = $8`,
     ).run(input.payment.id, input.amount, input.payment.currency, input.status, input.reason, input.scheduledFor ?? null, new Date().toISOString(), existing.id);
 
     const updated = getPayout(db, existing.id);
@@ -260,7 +260,7 @@ function ensureOrderPayout(
 }
 
 export function getPayout(db: AppDatabase, id: string): PayoutRecord {
-  const row = db.prepare("SELECT * FROM payouts WHERE id = ?").get(id) as PayoutRow | undefined;
+  const row = db.prepare("SELECT * FROM payouts WHERE id = $1").get(id) as PayoutRow | undefined;
 
   if (!row) {
     throw new Error(`Payout not found: ${id}`);
@@ -271,7 +271,7 @@ export function getPayout(db: AppDatabase, id: string): PayoutRecord {
 
 function payoutForOrder(db: AppDatabase, recipientType: PayoutRecipientType, recipientId: string, orderId: string): PayoutRecord | undefined {
   const row = db
-    .prepare("SELECT * FROM payouts WHERE recipient_type = ? AND recipient_id = ? AND order_id = ?")
+    .prepare("SELECT * FROM payouts WHERE recipient_type = $1 AND recipient_id = $2 AND order_id = $3")
     .get(recipientType, recipientId, orderId) as PayoutRow | undefined;
   return row ? mapPayout(row) : undefined;
 }

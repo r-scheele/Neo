@@ -10,18 +10,18 @@ Neo can run as one container on a VPS while managed services provide durable inf
 - Conversation planning: OpenAI Responses API
 - Payments: Paystack hosted checkout and signed webhooks
 - Private uploads: MinIO-compatible object storage
-- Runtime database: SQLite on a persistent volume for the current single-instance deployment
+- Runtime database: managed Postgres
 
-Postgres migrations exist, but the application query path is still SQLite-only. Do not set a Postgres `DATABASE_URL` or run more than one Neo app replica until the Postgres runtime adapter is complete.
+Production validation requires a Postgres `DATABASE_URL`. Keep one `PROCESS_ROLE=all` instance until the remaining Phase 2 async service/test caller port is complete; separate `web` and `worker` roles are implemented but not yet released for scaling.
 
-Meta, OpenAI, Paystack, and MinIO have real runtime adapters. Logistics, identity verification, and payout transfer execution do not yet have live adapters. Keep dispatch unavailable to real users until a logistics adapter replaces the current test courier; a credential placeholder does not make an integration live.
+Meta, OpenAI, Paystack, Flutterwave, MinIO, Paystack bank resolution, Kwik, and Sendbox have real runtime adapters. Payout transfer execution and regulated identity verification remain deferred. Use `LOGISTICS_PROVIDER=manual` when live courier credentials are unavailable; it rejects automated dispatch instead of falling back to a test courier.
 
 ## Coolify application settings
 
 1. Deploy from the repository Dockerfile.
 2. Expose container port `3000`.
 3. Set the health check path to `/ready`.
-4. Mount a persistent volume at `/app/data`.
+4. Configure managed Postgres. Mount `/app/data` only when local private-upload fallback is deliberately used; production uploads should use MinIO.
 5. Route all four Neo hostnames to the same container. They are product boundaries, not separate services.
 6. Add provider credentials through Coolify secrets. Never bake `.env` into the image.
 
@@ -33,8 +33,13 @@ PUBLIC_SITE_URL=https://shopwithneo.com
 APP_URL=https://app.shopwithneo.com
 API_URL=https://api.shopwithneo.com
 DOCS_URL=https://docs.shopwithneo.com
-DATABASE_URL=file:./data/neo-production.sqlite
+DATABASE_URL=postgresql://neo:change-me@postgres.internal:5432/neo
 AUTH_SESSION_SECRET=
+PROCESS_ROLE=all
+WHATSAPP_DELIVERY_MODE=outbox
+PAYMENT_DELIVERY_MODE=outbox
+LOGISTICS_DELIVERY_MODE=outbox
+AUTOMATED_COMMERCE_WRITES_ENABLED=false
 
 MOCK_WHATSAPP_PROVIDER=false
 MOCK_PAYMENT_PROVIDER=false
@@ -44,7 +49,18 @@ MOCK_IDENTITY_PROVIDER=false
 MOCK_UPLOAD_PROVIDER=false
 ```
 
-Add the Meta, Paystack, OpenAI, and MinIO credentials documented in `.env.example`. The logistics and identity flags must be false in production because production rejects test providers, but `/health/providers` reports them as `unavailable` until their real adapters are implemented.
+Keep one `PROCESS_ROLE=all` instance. After the async caller port closes Phase 2 and the Postgres parity plus live callback drills pass in the deployed environment, web and worker replicas may be separated. Set the commerce-write kill switch to `true` only for a controlled rollout after live callback, provider-idempotency, and reconciliation drills pass.
+
+## SQLite cutover and rollback
+
+1. Run `npm run db:copy:postgres -- --sqlite file:/absolute/path/neo.sqlite --postgres postgresql://...` and archive the dry-run report.
+2. Schedule a write freeze, disable automated commerce writes, stop workers, and take a verified SQLite backup.
+3. Migrate an empty Postgres target with `npm run db:migrate:postgres`.
+4. Repeat the copy command with `--apply`. It fails if target business tables are not empty and verifies row counts, checksums, foreign keys, money totals, inventory totals, and queue sequences.
+5. Point `DATABASE_URL` to Postgres, run `/ready` plus callback/reconciliation smoke tests, then lift the write freeze.
+6. For rollback before Postgres writes are accepted, restore the previous configuration and SQLite backup. After any Postgres write is accepted, freeze again and perform an explicitly reviewed reverse-reconciliation; never point the app at the stale SQLite file.
+
+Add the selected Meta, payment, logistics, OpenAI, identity-resolution, and MinIO credentials documented in `.env.example`. Production rejects test-provider fallbacks; select only adapters whose deployed callback and reconciliation drills have passed.
 
 Store a Meta system-user token as a Coolify secret for production. The temporary token created by Meta's dashboard is only for development checks; Meta does not rotate it or write a replacement into this application's environment.
 

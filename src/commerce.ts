@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { type AuditActor, auditLogsForEntity, insertAuditLog } from "./audit";
+import { type AuditActor, auditLogsForEntity, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
 import {
   type KycLevel,
@@ -103,17 +103,21 @@ export function createUser(
   const now = new Date().toISOString();
   const roles = normalizeRoles(input.roles ?? ["buyer"]);
   const id = randomUUID();
+  const phoneNumber = required(input.phoneNumber, "User phone number");
+  const email = optional(input.email);
+  const name = optional(input.name);
+  const defaultLocation = optional(input.defaultLocation);
 
   db.prepare(
     `INSERT INTO users (id, phone_number, email, name, roles_json, default_location, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, required(input.phoneNumber, "User phone number"), optional(input.email), optional(input.name), JSON.stringify(roles), optional(input.defaultLocation), now, now);
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+  ).run(id, phoneNumber, email, name, JSON.stringify(roles), defaultLocation, now, now);
 
-  return getUser(db, id);
+  return { id, phoneNumber, email, name, roles, defaultLocation: defaultLocation ?? undefined, createdAt: now, updatedAt: now };
 }
 
-export function getUser(db: AppDatabase, id: string): UserRecord {
-  const row = db.prepare("SELECT * FROM users WHERE id = ?").get(id) as UserRow | undefined;
+export async function getUser(db: AppDatabase, id: string): Promise<UserRecord> {
+  const row = await db.queryOne<UserRow>("SELECT * FROM users WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`User not found: ${id}`);
@@ -122,25 +126,25 @@ export function getUser(db: AppDatabase, id: string): UserRecord {
   return mapUser(row);
 }
 
-export function findUserByPhoneNumber(db: AppDatabase, phoneNumber: string): UserRecord | undefined {
-  const row = db.prepare("SELECT * FROM users WHERE phone_number = ?").get(required(phoneNumber, "User phone number")) as UserRow | undefined;
+export async function findUserByPhoneNumber(db: AppDatabase, phoneNumber: string): Promise<UserRecord | undefined> {
+  const row = await db.queryOne<UserRow>("SELECT * FROM users WHERE phone_number = $1", [required(phoneNumber, "User phone number")]);
   return row ? mapUser(row) : undefined;
 }
 
-export function addUserRole(db: AppDatabase, userId: string, role: UserRole): UserRecord {
+export async function addUserRole(db: AppDatabase, userId: string, role: UserRole): Promise<UserRecord> {
   if (!isUserRole(role)) {
     throw new Error(`Invalid user role: ${role}`);
   }
 
-  const user = getUser(db, userId);
+  const user = await getUser(db, userId);
 
   if (user.roles.includes(role)) {
     return user;
   }
 
   const roles = normalizeRoles([...user.roles, role]);
-  db.prepare("UPDATE users SET roles_json = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(roles), new Date().toISOString(), userId);
-  return getUser(db, userId);
+  await db.execute("UPDATE users SET roles_json = $1, updated_at = $2 WHERE id = $3", [JSON.stringify(roles), new Date().toISOString(), userId]);
+  return await getUser(db, userId);
 }
 
 export function createAddress(
@@ -166,24 +170,10 @@ export function createAddress(
   db.prepare(
     `INSERT INTO addresses (
       id, user_id, label, recipient_name, phone_number, line_1, line_2, city, state, country, landmark, latitude, longitude, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    id,
-    input.userId,
-    optional(input.label),
-    required(input.recipientName, "Recipient name"),
-    required(input.phoneNumber, "Address phone number"),
-    required(input.line1, "Address line 1"),
-    optional(input.line2),
-    required(input.city, "City"),
-    required(input.state, "State"),
-    input.country ?? "Nigeria",
-    optional(input.landmark),
-    input.latitude ?? null,
-    input.longitude ?? null,
-    now,
-    now,
-  );
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+  ).run(id, input.userId, optional(input.label), required(input.recipientName, "Recipient name"), required(input.phoneNumber, "Address phone number"),
+    required(input.line1, "Address line 1"), optional(input.line2), required(input.city, "City"), required(input.state, "State"),
+    input.country ?? "Nigeria", optional(input.landmark), input.latitude ?? null, input.longitude ?? null, now, now);
 
   return { id, userId: input.userId, createdAt: now, updatedAt: now };
 }
@@ -208,6 +198,12 @@ export function createMerchant(
   const verificationStatus = input.verificationStatus ?? "unverified";
   const kycLevel = input.kycLevel ?? "none";
   const status = input.status ?? "draft";
+  const businessName = required(input.businessName, "Business name");
+  const businessType = optional(input.businessType);
+  const category = required(input.category, "Merchant category");
+  const description = optional(input.description);
+  const whatsappNumber = required(input.whatsappNumber, "Merchant WhatsApp number");
+  const pickupAddressId = optional(input.pickupAddressId);
 
   assertMerchantState(verificationStatus, kycLevel, status);
 
@@ -215,25 +211,26 @@ export function createMerchant(
     `INSERT INTO merchants (
       id, owner_user_id, business_name, business_type, category, description, whatsapp_number,
       verification_status, kyc_level, pickup_address_id, return_policy_id, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+  ).run(id, input.ownerUserId, businessName, businessType, category, description, whatsappNumber, verificationStatus, kycLevel,
+    pickupAddressId, null, status, now, now);
+
+  return {
     id,
-    input.ownerUserId,
-    required(input.businessName, "Business name"),
-    optional(input.businessType),
-    required(input.category, "Merchant category"),
-    optional(input.description),
-    required(input.whatsappNumber, "Merchant WhatsApp number"),
+    ownerUserId: input.ownerUserId,
+    businessName,
+    businessType: businessType ?? undefined,
+    category,
+    description,
+    whatsappNumber,
     verificationStatus,
     kycLevel,
-    optional(input.pickupAddressId),
-    null,
+    pickupAddressId: pickupAddressId ?? undefined,
+    returnPolicyId: undefined,
     status,
-    now,
-    now,
-  );
-
-  return getMerchant(db, id);
+    createdAt: now,
+    updatedAt: now,
+  };
 }
 
 export function createStore(
@@ -251,6 +248,11 @@ export function createStore(
   const now = new Date().toISOString();
   const id = randomUUID();
   const status = input.status ?? "draft";
+  const name = required(input.name, "Store name");
+  const slug = required(input.slug, "Store slug");
+  const description = optional(input.description);
+  const logoUrl = optional(input.logoUrl);
+  const publicCatalogueUrl = optional(input.publicCatalogueUrl);
 
   if (!isStoreStatus(status)) {
     throw new Error(`Invalid store status: ${status}`);
@@ -258,25 +260,25 @@ export function createStore(
 
   db.prepare(
     `INSERT INTO stores (id, merchant_id, name, slug, description, logo_url, public_catalogue_url, status, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    id,
-    input.merchantId,
-    required(input.name, "Store name"),
-    required(input.slug, "Store slug"),
-    optional(input.description),
-    optional(input.logoUrl),
-    optional(input.publicCatalogueUrl),
-    status,
-    now,
-    now,
-  );
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+  ).run(id, input.merchantId, name, slug, description, logoUrl, publicCatalogueUrl, status, now, now);
 
-  return getStore(db, id);
+  return {
+    id,
+    merchantId: input.merchantId,
+    name,
+    slug,
+    description,
+    logoUrl: logoUrl ?? undefined,
+    publicCatalogueUrl: publicCatalogueUrl ?? undefined,
+    status,
+    createdAt: now,
+    updatedAt: now,
+  };
 }
 
-export function getMerchant(db: AppDatabase, id: string): MerchantRecord {
-  const row = db.prepare("SELECT * FROM merchants WHERE id = ?").get(id) as MerchantRow | undefined;
+export async function getMerchant(db: AppDatabase, id: string): Promise<MerchantRecord> {
+  const row = await db.queryOne<MerchantRow>("SELECT * FROM merchants WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Merchant not found: ${id}`);
@@ -285,15 +287,13 @@ export function getMerchant(db: AppDatabase, id: string): MerchantRecord {
   return mapMerchant(row);
 }
 
-export function merchantForOwner(db: AppDatabase, ownerUserId: string): MerchantRecord | undefined {
-  const row = db.prepare("SELECT * FROM merchants WHERE owner_user_id = ? ORDER BY rowid ASC LIMIT 1").get(required(ownerUserId, "Owner user id")) as
-    | MerchantRow
-    | undefined;
+export async function merchantForOwner(db: AppDatabase, ownerUserId: string): Promise<MerchantRecord | undefined> {
+  const row = await db.queryOne<MerchantRow>("SELECT * FROM merchants WHERE owner_user_id = $1 ORDER BY rowid ASC LIMIT 1", [required(ownerUserId, "Owner user id")]);
   return row ? mapMerchant(row) : undefined;
 }
 
-export function getStore(db: AppDatabase, id: string): StoreRecord {
-  const row = db.prepare("SELECT * FROM stores WHERE id = ?").get(id) as StoreRow | undefined;
+export async function getStore(db: AppDatabase, id: string): Promise<StoreRecord> {
+  const row = await db.queryOne<StoreRow>("SELECT * FROM stores WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Store not found: ${id}`);
@@ -302,24 +302,24 @@ export function getStore(db: AppDatabase, id: string): StoreRecord {
   return mapStore(row);
 }
 
-export function storeForMerchant(db: AppDatabase, merchantId: string): StoreRecord | undefined {
-  const row = db.prepare("SELECT * FROM stores WHERE merchant_id = ? ORDER BY rowid ASC LIMIT 1").get(required(merchantId, "Merchant id")) as StoreRow | undefined;
+export async function storeForMerchant(db: AppDatabase, merchantId: string): Promise<StoreRecord | undefined> {
+  const row = await db.queryOne<StoreRow>("SELECT * FROM stores WHERE merchant_id = $1 ORDER BY rowid ASC LIMIT 1", [required(merchantId, "Merchant id")]);
   return row ? mapStore(row) : undefined;
 }
 
-export function updateMerchantVerificationStatus(
+export async function updateMerchantVerificationStatus(
   db: AppDatabase,
   merchantId: string,
   nextStatus: MerchantVerificationStatus,
   actor: AuditActor,
   note?: string,
-): MerchantRecord {
+): Promise<MerchantRecord> {
   if (!isMerchantVerificationStatus(nextStatus)) {
     throw new Error(`Invalid merchant verification status: ${nextStatus}`);
   }
 
   const verificationNote = optional(note);
-  return updateMerchantField(
+  return await updateMerchantField(
     db,
     merchantId,
     "verification_status",
@@ -330,15 +330,15 @@ export function updateMerchantVerificationStatus(
   );
 }
 
-export function updateMerchantStatus(db: AppDatabase, merchantId: string, nextStatus: MerchantStatus, actor: AuditActor): MerchantRecord {
+export async function updateMerchantStatus(db: AppDatabase, merchantId: string, nextStatus: MerchantStatus, actor: AuditActor): Promise<MerchantRecord> {
   if (!isMerchantStatus(nextStatus)) {
     throw new Error(`Invalid merchant status: ${nextStatus}`);
   }
 
-  return updateMerchantField(db, merchantId, "status", nextStatus, "merchant.status_changed", actor);
+  return await updateMerchantField(db, merchantId, "status", nextStatus, "merchant.status_changed", actor);
 }
 
-function updateMerchantField(
+async function updateMerchantField(
   db: AppDatabase,
   merchantId: string,
   column: "verification_status" | "status",
@@ -346,14 +346,14 @@ function updateMerchantField(
   action: string,
   actor: AuditActor,
   auditContext?: Record<string, unknown>,
-): MerchantRecord {
-  const before = getMerchant(db, merchantId);
+): Promise<MerchantRecord> {
+  const before = await getMerchant(db, merchantId);
   const now = new Date().toISOString();
 
-  db.prepare(`UPDATE merchants SET ${column} = ?, updated_at = ? WHERE id = ?`).run(nextValue, now, merchantId);
-  const after = getMerchant(db, merchantId);
+  await db.execute(`UPDATE merchants SET ${column} = $1, updated_at = $2 WHERE id = $3`, [nextValue, now, merchantId]);
+  const after = await getMerchant(db, merchantId);
   const auditAfter = auditContext ? { ...after, ...auditContext } : after;
-  insertAuditLog(db, {
+  await insertAuditLogAsync(db, {
     actor,
     action,
     entityType: "merchant",

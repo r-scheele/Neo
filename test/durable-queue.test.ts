@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  AmbiguousProviderError,
+  TransientProviderError,
+  claimNextInboxEvent,
+  claimNextOutboxCommand,
+  enqueueOutboxCommand,
+  getInboxEvent,
+  getOutboxCommand,
+  queueSnapshot,
+  receiveInboxEvent,
+  replayInboxEvent,
+  replayOutboxCommand,
+  resolveOutboxReconciliation,
+  runDurableWorkerOnce,
+} from "../src/durable-queue";
+import { openDatabase, runMigrations } from "../src/db";
+
+test("durable inbox deduplicates receipt, leases once, and recovers an expired claim", () => {
+  const db = queueDb();
+  try {
+    const first = receiveInboxEvent(db, {
+      provider: "meta",
+      eventType: "whatsapp_message",
+      providerEventId: "wamid-1",
+      conversationKey: "+2348000000001",
+      occurredAt: "2026-07-14T10:00:00.000Z",
+      payload: { body: "hello" },
+      now: "2026-07-14T10:00:01.000Z",
+    });
+    const duplicate = receiveInboxEvent(db, {
+      provider: "meta",
+      eventType: "whatsapp_message",
+      providerEventId: "wamid-1",
+      conversationKey: "+2348000000001",
+      payload: { body: "different retry envelope" },
+      now: "2026-07-14T10:00:02.000Z",
+    });
+    assert.equal(duplicate.duplicate, true);
+    assert.equal(duplicate.event.id, first.event.id);
+    assert.equal(duplicate.event.payloadHash, first.event.payloadHash);
+
+    const claimed = claimNextInboxEvent(db, "worker-a", { now: "2026-07-14T10:00:01.000Z", leaseMs: 1_000 });
+    assert.equal(claimed?.id, first.event.id);
+    assert.equal(claimNextInboxEvent(db, "worker-b", { now: "2026-07-14T10:00:01.500Z" }), undefined);
+    const recovered = claimNextInboxEvent(db, "worker-b", { now: "2026-07-14T10:00:02.001Z" });
+    assert.equal(recovered?.id, first.event.id);
+    assert.equal(recovered?.attempts, 2);
+  } finally {
+    db.close();
+  }
+});
+
+test("worker restart reuses the stable outbox key so the provider can deduplicate the command", async () => {
+  const db = queueDb();
+  try {
+    const queued = enqueueOutboxCommand(db, {
+      commandType: "whatsapp_send",
+      aggregateType: "conversation",
+      aggregateId: "chat-1",
+      payload: { body: "Order paid" },
+      idempotencyKey: "inbound-1:whatsapp_response:0",
+      orderingSequence: 0,
+      provider: "meta",
+      traceId: "trace-1",
+      now: "2026-07-14T10:00:00.000Z",
+    });
+    assert.equal(enqueueOutboxCommand(db, {
+      commandType: "whatsapp_send",
+      aggregateType: "conversation",
+      aggregateId: "chat-1",
+      payload: { body: "Order paid" },
+      idempotencyKey: "inbound-1:whatsapp_response:0",
+      orderingSequence: 0,
+      provider: "meta",
+      now: "2026-07-14T10:00:00.000Z",
+    }).duplicate, true);
+    const second = enqueueOutboxCommand(db, {
+      commandType: "whatsapp_send",
+      aggregateType: "conversation",
+      aggregateId: "chat-1",
+      payload: { body: "Dispatch update" },
+      idempotencyKey: "inbound-2:whatsapp_response:0",
+      orderingSequence: 0,
+      provider: "meta",
+      now: "2026-07-14T10:00:00.000Z",
+    }).command;
+    assert.equal(queued.command.orderingSequence, 0);
+    assert.equal(second.orderingSequence, 1);
+
+    let providerCalls = 0;
+    let externalEffects = 0;
+    const acceptedKeys = new Set<string>();
+    await runDurableWorkerOnce(db, {
+      inbox: () => undefined,
+      outbox: (command) => {
+        providerCalls += 1;
+        if (!acceptedKeys.has(command.idempotencyKey)) { acceptedKeys.add(command.idempotencyKey); externalEffects += 1; }
+        return { providerReference: "meta-1" };
+      },
+    }, {
+      workerId: "worker-a",
+      now: "2026-07-14T10:00:00.000Z",
+      afterHandler(kind) { if (kind === "outbox") throw new Error("crash after local/provider boundary"); },
+    });
+    assert.equal(providerCalls, 1);
+    assert.equal(getOutboxCommand(db, queued.command.id).status, "dead_letter");
+    replayOutboxCommand(db, queued.command.id, { actorType: "admin", actorId: "ops-1" }, "2026-07-14T10:00:01.000Z");
+    await runDurableWorkerOnce(db, {
+      inbox: () => undefined,
+      outbox(command) {
+        assert.equal(command.idempotencyKey, "inbound-1:whatsapp_response:0");
+        providerCalls += 1;
+        if (!acceptedKeys.has(command.idempotencyKey)) { acceptedKeys.add(command.idempotencyKey); externalEffects += 1; }
+        return { providerReference: "meta-1" };
+      },
+    }, { workerId: "worker-b", now: "2026-07-14T10:00:01.000Z" });
+    assert.equal(providerCalls, 2);
+    assert.equal(externalEffects, 1);
+    assert.equal(getOutboxCommand(db, queued.command.id).status, "completed");
+  } finally {
+    db.close();
+  }
+});
+
+test("transient failures back off while ambiguous provider outcomes require reconciliation", async () => {
+  const db = queueDb();
+  try {
+    const inbox = receiveInboxEvent(db, {
+      provider: "meta", eventType: "whatsapp_message", providerEventId: "retry-1", conversationKey: "phone-1",
+      payload: { body: "hello" }, now: "2026-07-14T10:00:00.000Z", maxAttempts: 2,
+    }).event;
+    await runDurableWorkerOnce(db, {
+      inbox: () => { throw new TransientProviderError("temporary planner timeout"); },
+      outbox: () => undefined,
+    }, { now: "2026-07-14T10:00:00.000Z" });
+    assert.equal(getInboxEvent(db, inbox.id).status, "retry");
+    db.prepare("UPDATE inbox_events SET next_attempt_at = ? WHERE id = ?").run("2026-07-14T10:00:01.000Z", inbox.id);
+    await runDurableWorkerOnce(db, {
+      inbox: () => { throw new TransientProviderError("temporary planner timeout"); },
+      outbox: () => undefined,
+    }, { now: "2026-07-14T10:00:01.000Z" });
+    assert.equal(getInboxEvent(db, inbox.id).status, "dead_letter");
+    replayInboxEvent(db, inbox.id, { actorType: "admin", actorId: "ops-1" }, "2026-07-14T10:00:02.000Z");
+    assert.equal(getInboxEvent(db, inbox.id).status, "pending");
+
+    const command = enqueueOutboxCommand(db, {
+      commandType: "payment_initialize", aggregateType: "order", aggregateId: "order-1", payload: { paymentId: "payment-1" },
+      idempotencyKey: "order-1:payment-1", orderingSequence: 0, provider: "paystack", now: "2026-07-14T10:00:02.000Z",
+    }).command;
+    await runDurableWorkerOnce(db, {
+      inbox: () => undefined,
+      outbox: () => { throw new AmbiguousProviderError("provider timed out after accepting request", "ps-ref-1", { accepted: true }); },
+    }, { now: "2026-07-14T10:00:02.000Z" });
+    const reconciling = getOutboxCommand(db, command.id);
+    assert.equal(reconciling.status, "reconciling");
+    assert.equal(reconciling.reconciliationStatus, "pending");
+    assert.equal(reconciling.providerReference, "ps-ref-1");
+    assert.equal(claimNextOutboxCommand(db, "worker-c", { now: "2026-07-14T10:00:03.000Z" }), undefined);
+    assert.deepEqual(queueSnapshot(db).outbox, { reconciling: 1 });
+    const failed = resolveOutboxReconciliation(db, command.id, {
+      outcome: "failed",
+      note: "Provider confirmed no transaction exists",
+      actor: { actorType: "admin", actorId: "ops-1" },
+      now: "2026-07-14T10:00:04.000Z",
+    });
+    assert.equal(failed.status, "dead_letter");
+    assert.equal(failed.reconciliationStatus, "failed");
+    assert.equal(replayOutboxCommand(db, command.id, { actorType: "admin", actorId: "ops-1" }).status, "pending");
+  } finally {
+    db.close();
+  }
+});
+
+function queueDb() {
+  const db = openDatabase("file::memory:");
+  runMigrations(db);
+  return db;
+}

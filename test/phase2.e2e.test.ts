@@ -5,10 +5,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { getProductVariant } from "../src/catalog";
-import { findUserByPhoneNumber, merchantForOwner, storeForMerchant } from "../src/commerce";
+import { createAddress, findUserByPhoneNumber, merchantForOwner, storeForMerchant } from "../src/commerce";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { getOrder } from "../src/orders";
 import { paymentForOrder } from "../src/payments";
+import { mockLogisticsProvider } from "../src/shipments";
 import {
   createMockWhatsAppSignature,
   getChatSession,
@@ -26,9 +27,9 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     const buyerPhone = "+2348022222222";
 
     const registered = await ingestMockWhatsApp(db, "phase2-seller-1", "I want to start selling", sellerPhone, { intent: "seller_registration", roleContext: "seller" });
-    const sellerUser = findUserByPhoneNumber(db, sellerPhone);
-    const merchant = sellerUser ? merchantForOwner(db, sellerUser.id) : undefined;
-    const store = merchant ? storeForMerchant(db, merchant.id) : undefined;
+    const sellerUser = await findUserByPhoneNumber(db, sellerPhone);
+    const merchant = sellerUser ? await merchantForOwner(db, sellerUser.id) : undefined;
+    const store = merchant ? await storeForMerchant(db, merchant.id) : undefined;
 
     assert.ok(sellerUser);
     assert.ok(merchant);
@@ -44,22 +45,43 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     assert.equal(published.product?.status, "published");
     assert.equal(published.variant?.availableForSale, 5);
 
-    const search = await ingestMockWhatsApp(db, "phase2-buyer-1", "Show me affordable wigs", buyerPhone, { intent: "buyer_discovery", roleContext: "buyer" });
-    const ordered = await ingestMockWhatsApp(db, "phase2-buyer-2", "1", buyerPhone);
+    const pickup = createAddress(db, { userId: sellerUser.id, recipientName: "Lagos Glow Wigs", phoneNumber: sellerPhone, line1: "2 Seller Lane", city: "Ikeja", state: "Lagos" });
+    db.prepare("UPDATE merchants SET pickup_address_id = ? WHERE id = ?").run(pickup.id, merchant.id);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at) VALUES (?, 'phase2-catalog', ?, 'phase2-fingerprint', 'synced', ?, ?, ?)`).run(published.variant!.id, published.variant!.sku, now, now, now);
+
+    const ingestBuyer = (event: Record<string, unknown>) => {
+      const rawBody = JSON.stringify(event);
+      return ingestWhatsAppWebhook(db, {
+        rawBody,
+        signature: createMockWhatsAppSignature(rawBody),
+        conversationPlanner: testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer" }),
+        metaCatalogId: "phase2-catalog",
+        addressFlowId: "phase2-address-flow",
+        logisticsProvider: mockLogisticsProvider,
+      });
+    };
+
+    const search = await ingestBuyer({ eventId: "phase2-buyer-1", providerMessageId: "phase2-buyer-1", fromPhoneNumber: buyerPhone, messageType: "text", body: "Show me affordable wigs" });
+    await ingestBuyer({ eventId: "phase2-buyer-cart", providerMessageId: "phase2-buyer-cart", fromPhoneNumber: buyerPhone, messageType: "order", body: "catalog order", catalogOrder: { catalogId: "phase2-catalog", items: [{ retailerId: published.variant!.sku, quantity: 1 }] } });
+    const staged = await ingestBuyer({ eventId: "phase2-buyer-address", providerMessageId: "phase2-buyer-address", fromPhoneNumber: buyerPhone, messageType: "interactive", body: "flow completed", flowResponse: { flow_type: "address", recipient_name: "Ada Buyer", line1: "4 Buyer Street", city: "Yaba", state: "Lagos" } });
+    assert.equal(staged.order, undefined);
+    const action = db.prepare("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'").get() as { id: string; payload_digest: string };
+    const ordered = await ingestBuyer({ eventId: "phase2-buyer-confirm", providerMessageId: "phase2-buyer-confirm", fromPhoneNumber: buyerPhone, messageType: "interactive", body: `confirm_order:${action.id}:${action.payload_digest}` });
     const order = getOrder(db, ordered.order?.id ?? "");
     const payment = paymentForOrder(db, order.id);
     const reservedVariant = getProductVariant(db, published.variant?.id ?? "");
 
     assert.equal(search.session.state, "buyer_discovery_results");
-    assert.equal(search.outboundMessage?.body, "I found 1 in-stock option. Tap below to compare and choose.");
-    assert.match(JSON.stringify(search.outboundMessage?.rawPayload), /Lagos Glow Wig/);
+    assert.equal(search.outboundMessage?.body, "I found 1 in-stock option. Open the cards to compare, add one product to your cart and send the cart here.");
+    assert.deepEqual(search.recommendations?.map((recommendation) => recommendation.title), ["Lagos Glow Wig"]);
     assert.equal(ordered.session.state, "buyer_order_payment_pending");
     assert.equal(order.status, "payment_pending");
     assert.ok(payment);
     assert.equal(payment?.status, "pending");
     assert.equal(reservedVariant.availableForSale, 4);
     assert.match(ordered.outboundMessage?.body ?? "", new RegExp(order.orderNumber));
-    assert.match(ordered.outboundMessage?.body ?? "", /Pay exactly NGN 18,500\.00/);
+    assert.match(ordered.outboundMessage?.body ?? "", /Pay exactly NGN 21,000\.00/);
 
     const confirmed = await processWhatsAppPaymentWebhook(db, {
       payload: {

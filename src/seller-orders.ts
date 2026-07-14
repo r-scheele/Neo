@@ -1,8 +1,9 @@
 import type { MerchantRecord, UserRecord } from "./commerce";
 import type { AppDatabase } from "./db";
+import type { DeliveryMode } from "./durable-queue";
 import type { OrderRecord } from "./orders";
 import { getOrder, transitionOrderStatus } from "./orders";
-import { confirmShipmentQuote, latestPendingShipmentQuote, requestShipmentQuote, shipmentForOrder, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord } from "./shipments";
+import { confirmShipmentQuote, latestPendingShipmentQuote, queueShipmentBooking, requestShipmentQuote, shipmentForOrder, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord } from "./shipments";
 
 export type SellerOrderActionIntent = "confirm_stock" | "mark_preparing" | "mark_ready" | "request_dispatch" | "confirm_dispatch";
 
@@ -20,6 +21,7 @@ export function nextSellerOrderAction(order: OrderRecord, quote?: ShipmentQuoteR
   }
 
   if (order.status === "ready_for_dispatch" && !order.shipmentId) {
+    if (quote?.status === "accepted") return undefined;
     if (quote?.status === "pending" && new Date(quote.expiresAt).getTime() > Date.now()) return { intent: "confirm_dispatch", label: "Confirm dispatch" };
     return { intent: "request_dispatch", label: "Request dispatch" };
   }
@@ -55,6 +57,8 @@ export async function applySellerOrderAction(
     order: OrderRecord;
     intent: SellerOrderActionIntent;
     logisticsProvider?: LogisticsProvider;
+    logisticsDeliveryMode?: DeliveryMode;
+    traceId?: string;
   },
 ): Promise<{ order: OrderRecord; quote?: ShipmentQuoteRecord; shipment?: ShipmentRecord }> {
   if (input.order.merchantId !== input.merchant.id) {
@@ -94,6 +98,17 @@ export async function applySellerOrderAction(
   const pendingQuote = latestPendingShipmentQuote(db, input.order.id);
   if (input.intent === "confirm_dispatch") {
     if (!pendingQuote) throw new Error("Request a fresh dispatch quote first.");
+    if (input.logisticsDeliveryMode === "outbox") {
+      if (!input.logisticsProvider) throw new Error("A configured logistics provider is required for queued dispatch.");
+      queueShipmentBooking(db, {
+        quoteId: pendingQuote.id,
+        orderId: input.order.id,
+        provider: input.logisticsProvider,
+        actor,
+        traceId: input.traceId ?? `seller-order:${input.order.id}`,
+      });
+      return { order: getOrder(db, input.order.id) };
+    }
     const shipment = await (input.logisticsProvider
       ? confirmShipmentQuote(db, { quoteId: pendingQuote.id, orderId: input.order.id, provider: input.logisticsProvider, actor })
       : confirmShipmentQuote(db, { quoteId: pendingQuote.id, orderId: input.order.id, actor }));

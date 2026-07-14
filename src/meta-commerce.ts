@@ -185,8 +185,8 @@ export async function syncMetaCommerceCatalog(
 
 export function metaCatalogItemForVariant(db: AppDatabase, productVariantId: string, catalogId?: string): MetaCatalogItemMapping | undefined {
   const row = (catalogId
-    ? db.prepare("SELECT * FROM meta_catalog_items WHERE product_variant_id = ? AND catalog_id = ?").get(productVariantId, catalogId)
-    : db.prepare("SELECT * FROM meta_catalog_items WHERE product_variant_id = ?").get(productVariantId)) as MappingRow | undefined;
+    ? db.prepare("SELECT * FROM meta_catalog_items WHERE product_variant_id = $1 AND catalog_id = $2").get(productVariantId, catalogId)
+    : db.prepare("SELECT * FROM meta_catalog_items WHERE product_variant_id = $1").get(productVariantId)) as MappingRow | undefined;
   return row ? mapMapping(row) : undefined;
 }
 
@@ -197,7 +197,7 @@ export function syncedMetaCatalogItems(db: AppDatabase, productVariantIds: strin
 }
 
 export function productVariantIdForRetailerId(db: AppDatabase, catalogId: string, retailerId: string): string | undefined {
-  const row = db.prepare("SELECT product_variant_id FROM meta_catalog_items WHERE catalog_id = ? AND product_retailer_id = ? AND sync_status = 'synced'").get(catalogId, retailerId) as { product_variant_id: string } | undefined;
+  const row = db.prepare("SELECT product_variant_id FROM meta_catalog_items WHERE catalog_id = $1 AND product_retailer_id = $2 AND sync_status = 'synced'").get(catalogId, retailerId) as { product_variant_id: string } | undefined;
   return row?.product_variant_id;
 }
 
@@ -247,14 +247,14 @@ function catalogSyncItem(row: CatalogRow, appUrl: string): MetaCatalogSyncItem |
 function upsertMapping(db: AppDatabase, input: { catalogId: string; fingerprint: string; item: MetaCatalogSyncItem; now: string; status: "pending" }) {
   db.prepare(
     `INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, remote_item_id, fingerprint, sync_status, last_error, last_synced_at, created_at, updated_at)
-     VALUES (?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?)
+     VALUES ($1, $2, $3, NULL, $4, $5, NULL, NULL, $6, $7)
      ON CONFLICT(product_variant_id) DO UPDATE SET catalog_id = excluded.catalog_id, product_retailer_id = excluded.product_retailer_id,
        fingerprint = excluded.fingerprint, sync_status = excluded.sync_status, last_error = NULL, updated_at = excluded.updated_at`,
   ).run(input.item.productVariantId, input.catalogId, input.item.productRetailerId, input.fingerprint, input.status, input.now, input.now);
 }
 
 function markMapping(db: AppDatabase, variantId: string, catalogId: string, status: "synced" | "failed", now: string, error?: string) {
-  db.prepare("UPDATE meta_catalog_items SET sync_status = ?, last_error = ?, last_synced_at = ?, updated_at = ? WHERE product_variant_id = ? AND catalog_id = ?")
+  db.prepare("UPDATE meta_catalog_items SET sync_status = $1, last_error = $2, last_synced_at = $3, updated_at = $4 WHERE product_variant_id = $5 AND catalog_id = $6")
     .run(status, error ?? null, status === "synced" ? now : null, now, variantId, catalogId);
 }
 

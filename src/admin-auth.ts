@@ -58,8 +58,8 @@ export function isAdminUser(user: UserRecord): boolean {
   return Boolean(adminRoleForUser(user));
 }
 
-export function createAdminAuthChallenge(db: AppDatabase, phoneNumber: string): AdminAuthChallenge {
-  const user = findUserByPhoneNumber(db, required(phoneNumber, "Admin phone"));
+export async function createAdminAuthChallenge(db: AppDatabase, phoneNumber: string): Promise<AdminAuthChallenge> {
+  const user = await findUserByPhoneNumber(db, required(phoneNumber, "Admin phone"));
 
   if (!user || !isAdminUser(user)) {
     throw new Error("No admin user is linked to that WhatsApp phone.");
@@ -72,7 +72,7 @@ export function createAdminAuthChallenge(db: AppDatabase, phoneNumber: string): 
 
   db.prepare(
     `INSERT INTO admin_auth_challenges (id, user_id, phone_number, token_hash, expires_at, consumed_at, created_at)
-     VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+     VALUES ($1, $2, $3, $4, $5, NULL, $6)`,
   ).run(id, user.id, user.phoneNumber, hashToken(token), expiresAt, now.toISOString());
 
   return {
@@ -85,12 +85,12 @@ export function createAdminAuthChallenge(db: AppDatabase, phoneNumber: string): 
   };
 }
 
-export function verifyAdminAuthChallenge(db: AppDatabase, token: string): AdminSessionRecord {
+export async function verifyAdminAuthChallenge(db: AppDatabase, token: string): Promise<AdminSessionRecord> {
   const tokenHash = hashToken(required(token, "Admin step-up token"));
   const challenge = db
     .prepare(
       `SELECT * FROM admin_auth_challenges
-       WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?
+       WHERE token_hash = $1 AND consumed_at IS NULL AND expires_at > $2
        LIMIT 1`,
     )
     .get(tokenHash, new Date().toISOString()) as AdminAuthChallengeRow | undefined;
@@ -99,7 +99,7 @@ export function verifyAdminAuthChallenge(db: AppDatabase, token: string): AdminS
     throw new Error("Admin step-up link is invalid or expired.");
   }
 
-  const user = getUser(db, challenge.user_id);
+  const user = await getUser(db, challenge.user_id);
   const role = adminRoleForUser(user);
 
   if (!role) {
@@ -111,17 +111,17 @@ export function verifyAdminAuthChallenge(db: AppDatabase, token: string): AdminS
     const sessionId = randomUUID();
     const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
 
-    db.prepare("UPDATE admin_auth_challenges SET consumed_at = ? WHERE id = ?").run(now.toISOString(), challenge.id);
+    db.prepare("UPDATE admin_auth_challenges SET consumed_at = $1 WHERE id = $2").run(now.toISOString(), challenge.id);
     db.prepare(
       `INSERT INTO admin_sessions (id, user_id, role, step_up_at, expires_at, revoked_at, created_at)
-       VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+       VALUES ($1, $2, $3, $4, $5, NULL, $6)`,
     ).run(sessionId, user.id, role, now.toISOString(), expiresAt, now.toISOString());
 
     return getAdminSession(db, sessionId);
   });
 }
 
-export function adminSessionContext(db: AppDatabase, cookieHeader: string | undefined, secret: string | undefined): AdminSessionContext | undefined {
+export async function adminSessionContext(db: AppDatabase, cookieHeader: string | undefined, secret: string | undefined): Promise<AdminSessionContext | undefined> {
   const sessionId = sessionIdFromCookie(cookieHeader, secret);
 
   if (!sessionId) {
@@ -134,7 +134,7 @@ export function adminSessionContext(db: AppDatabase, cookieHeader: string | unde
     return undefined;
   }
 
-  const user = getUser(db, session.userId);
+  const user = await getUser(db, session.userId);
   const role = adminRoleForUser(user);
 
   return role ? { role, session, user } : undefined;
@@ -156,13 +156,13 @@ function adminRoleForUser(user: UserRecord): UserRole | undefined {
 
 function activeAdminSession(db: AppDatabase, sessionId: string): AdminSessionRecord | undefined {
   const row = db
-    .prepare("SELECT * FROM admin_sessions WHERE id = ? AND revoked_at IS NULL AND expires_at > ?")
+    .prepare("SELECT * FROM admin_sessions WHERE id = $1 AND revoked_at IS NULL AND expires_at > $2")
     .get(sessionId, new Date().toISOString()) as AdminSessionRow | undefined;
   return row ? mapSession(row) : undefined;
 }
 
 function getAdminSession(db: AppDatabase, sessionId: string): AdminSessionRecord {
-  const row = db.prepare("SELECT * FROM admin_sessions WHERE id = ?").get(sessionId) as AdminSessionRow | undefined;
+  const row = db.prepare("SELECT * FROM admin_sessions WHERE id = $1").get(sessionId) as AdminSessionRow | undefined;
 
   if (!row) {
     throw new Error(`Admin session not found: ${sessionId}`);

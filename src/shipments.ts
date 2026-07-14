@@ -1,7 +1,8 @@
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 import { type AuditActor, insertAuditLog } from "./audit";
 import { runInTransaction, type AppDatabase } from "./db";
+import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type OutboxCommand } from "./durable-queue";
 import {
   type Currency,
   type LogisticsProviderName,
@@ -13,6 +14,7 @@ import {
 } from "./domain";
 import { getOrder, type OrderRecord } from "./orders";
 import { apiUrl, type RuntimeEnv } from "./env";
+import type { PendingDeliveryQuote, StagedDeliveryAddress } from "./pending-actions";
 
 type LogisticsAddress = { id: string; recipientName: string; phoneNumber: string; line1: string; line2?: string; city: string; state: string; country: string; landmark?: string; latitude?: number; longitude?: number };
 
@@ -133,9 +135,27 @@ export type LogisticsProvider = {
     quote: LogisticsQuote;
     totalValue: number;
     weightKg: number;
+    commandId?: string;
+    idempotencyKey?: string;
+    attempt?: number;
+    timeoutMs?: number;
+    traceId?: string;
   }): Promise<LogisticsShipmentBooking> | LogisticsShipmentBooking;
   parseTrackingWebhook(payload: unknown): LogisticsTrackingWebhookEvent;
   verifyWebhook?(rawBody: string, signature: string | undefined): boolean;
+};
+
+export type PendingOrderDeliveryQuoteInput = {
+  provider: LogisticsProvider;
+  actionReference: string;
+  pickupAddressId: string;
+  delivery: StagedDeliveryAddress;
+  productVariantId: string;
+  quantity: number;
+  subtotal: number;
+  currency: Currency;
+  ttlMinutes?: number;
+  now?: string;
 };
 
 export const mockLogisticsProvider = {
@@ -201,8 +221,59 @@ export function canTransitionShipmentStatus(from: ShipmentStatus, to: ShipmentSt
   return (SHIPMENT_STATUS_TRANSITIONS[from] ?? []).includes(to);
 }
 
+export async function quotePendingOrderDelivery(db: AppDatabase, input: PendingOrderDeliveryQuoteInput): Promise<PendingDeliveryQuote> {
+  assertLogisticsProviderName(input.provider.name);
+  if (input.provider.name === "manual") {
+    throw new Error("Automated delivery is unavailable because no live courier is configured.");
+  }
+  if (!Number.isSafeInteger(input.quantity) || input.quantity <= 0) throw new Error("Delivery quote quantity must be a positive integer.");
+  assertMinorUnits(input.subtotal, "Pending order subtotal");
+  assertCurrency(input.currency);
+
+  const pickup = getLogisticsAddress(db, input.pickupAddressId);
+  const delivery: LogisticsAddress = {
+    id: `pending:${createHash("sha256").update(input.actionReference).digest("hex").slice(0, 20)}`,
+    ...input.delivery,
+  };
+  const referenceHash = createHash("sha256").update(input.actionReference).digest("hex").slice(0, 16).toUpperCase();
+  const quote = validateLogisticsQuote(await input.provider.quoteShipment({
+    orderId: `pending:${referenceHash}`,
+    orderNumber: `NEO-PENDING-${referenceHash}`,
+    pickup,
+    delivery,
+    currency: input.currency,
+    totalValue: input.subtotal,
+    weightKg: pendingVariantWeightKg(db, input.productVariantId, input.quantity, input.provider.name === "sendbox"),
+  }));
+  const now = input.now ?? new Date().toISOString();
+
+  return {
+    provider: input.provider.name,
+    providerReference: quote.providerReference,
+    service: deliveryServiceName(input.provider.name, quote),
+    fee: quote.fee,
+    currency: quote.currency,
+    promisedDeliveryWindow: quote.promisedDeliveryWindow,
+    pickupAddressId: input.pickupAddressId,
+    expiresAt: new Date(Date.parse(now) + (input.ttlMinutes ?? 15) * 60_000).toISOString(),
+  };
+}
+
 type ShipmentQuoteInput = { orderId: string; pickupAddressId: string; deliveryAddressId: string; provider?: LogisticsProvider };
-type ShipmentCreateInput = ShipmentQuoteInput & { quote?: LogisticsQuote; actor: AuditActor };
+type ShipmentCreateInput = ShipmentQuoteInput & {
+  quote?: LogisticsQuote;
+  actor: AuditActor;
+  providerContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string };
+};
+
+class ShipmentProviderPersistenceError extends Error {
+  constructor(message: string, readonly booking: LogisticsShipmentBooking) {
+    super(message);
+    this.name = "ShipmentProviderPersistenceError";
+  }
+}
+
+export type LogisticsBookCommandPayload = { quoteId: string; orderId: string; actor: AuditActor };
 
 export function quoteShipment(db: AppDatabase, input: ShipmentQuoteInput & { provider: LogisticsProvider }): Promise<LogisticsQuote>;
 export function quoteShipment(db: AppDatabase, input: Omit<ShipmentQuoteInput, "provider">): LogisticsQuote;
@@ -238,13 +309,13 @@ export function requestShipmentQuote(db: AppDatabase, input: RequestShipmentQuot
   const provider = input.provider ?? mockLogisticsProvider;
   const existing = latestPendingShipmentQuote(db, input.orderId);
   if (existing && new Date(existing.expiresAt).getTime() > Date.now()) return existing;
-  if (existing) db.prepare("UPDATE shipment_quotes SET status = 'expired', updated_at = ? WHERE id = ?").run(new Date().toISOString(), existing.id);
+  if (existing) db.prepare("UPDATE shipment_quotes SET status = 'expired', updated_at = $1 WHERE id = $2").run(new Date().toISOString(), existing.id);
   const quoteResult = input.provider ? quoteShipment(db, { ...input, provider }) : quoteShipment(db, input);
   const persist = (quote: LogisticsQuote) => {
     const now = new Date().toISOString();
     const id = randomUUID();
     const expiresAt = new Date(Date.now() + (input.ttlMinutes ?? 15) * 60_000).toISOString();
-    db.prepare(`INSERT INTO shipment_quotes (id, order_id, provider, provider_reference, fee, currency, promised_delivery_window, pickup_address_id, delivery_address_id, provider_payload, status, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`)
+    db.prepare(`INSERT INTO shipment_quotes (id, order_id, provider, provider_reference, fee, currency, promised_delivery_window, pickup_address_id, delivery_address_id, provider_payload, status, expires_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', $11, $12, $13)`)
       .run(id, input.orderId, provider.name, quote.providerReference, quote.fee, quote.currency, quote.promisedDeliveryWindow, input.pickupAddressId, input.deliveryAddressId, JSON.stringify(quote.rawPayload ?? quote), expiresAt, now, now);
     const record = getShipmentQuote(db, id);
     insertAuditLog(db, { actor: input.actor, action: "shipment.quote_created", entityType: "shipment_quote", entityId: id, before: null, after: record });
@@ -280,51 +351,47 @@ export function createShipment(
       ...(input.provider ? { provider } : {}),
     });
   const book = (quote: LogisticsQuote) => {
-    const result = provider.createShipment({ orderId: order.id, orderNumber: order.orderNumber, pickup, delivery, quote, totalValue: order.total, weightKg: shipmentWeightKg(db, order, provider.name === "sendbox") });
-    return result instanceof Promise ? result.then((booking) => persistShipment(booking, quote)) : persistShipment(result, quote);
+    const result = provider.createShipment({ orderId: order.id, orderNumber: order.orderNumber, pickup, delivery, quote, totalValue: order.total, weightKg: shipmentWeightKg(db, order, provider.name === "sendbox"), ...input.providerContext });
+    const persist = (booking: LogisticsShipmentBooking) => {
+      try {
+        return persistShipmentBooking(db, { order, provider: provider.name, pickupAddressId: input.pickupAddressId,
+          deliveryAddressId: input.deliveryAddressId, quote, booking, actor: input.actor });
+      } catch (error) {
+        throw new ShipmentProviderPersistenceError(error instanceof Error ? error.message : "Courier booking succeeded but local persistence failed.", booking);
+      }
+    };
+    return result instanceof Promise ? result.then(persist) : persist(result);
   };
-  const persistShipment = (booking: LogisticsShipmentBooking, quote: LogisticsQuote): ShipmentRecord => {
-    validateLogisticsBooking(booking);
-    const now = new Date().toISOString();
-    const shipmentId = randomUUID();
-    return runInTransaction(db, () => {
+  return quoteResult instanceof Promise ? quoteResult.then(book) : book(quoteResult);
+}
+
+function persistShipmentBooking(db: AppDatabase, input: {
+  order: OrderRecord; provider: LogisticsProviderName; pickupAddressId: string; deliveryAddressId: string;
+  quote: LogisticsQuote; booking: LogisticsShipmentBooking; actor: AuditActor;
+}): ShipmentRecord {
+  const existing = shipmentForOrder(db, input.order.id);
+  if (existing) {
+    if (existing.providerReference !== input.booking.providerReference) throw new Error("Order already has a different courier booking.");
+    return existing;
+  }
+  validateLogisticsBooking(input.booking);
+  const now = new Date().toISOString();
+  const shipmentId = randomUUID();
+  return runInTransaction(db, () => {
     db.prepare(
       `INSERT INTO shipments (
         id, order_id, provider, status, pickup_address_id, delivery_address_id, tracking_number,
         tracking_url, quoted_fee, promised_delivery_window, provider_reference, provider_payload, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      shipmentId,
-      order.id,
-      provider.name,
-      booking.status,
-      input.pickupAddressId,
-      input.deliveryAddressId,
-      booking.trackingNumber,
-      booking.trackingUrl ?? null,
-      booking.quotedFee,
-      booking.promisedDeliveryWindow,
-      booking.providerReference,
-      JSON.stringify(booking.rawPayload ?? booking),
-      now,
-      now,
-    );
-
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+    ).run(shipmentId, input.order.id, input.provider, input.booking.status, input.pickupAddressId, input.deliveryAddressId,
+      input.booking.trackingNumber, input.booking.trackingUrl ?? null, input.booking.quotedFee,
+      input.booking.promisedDeliveryWindow, input.booking.providerReference,
+      JSON.stringify(input.booking.rawPayload ?? input.booking), now, now);
     const shipment = getShipment(db, shipmentId);
-    updateOrderForShipment(db, order, shipment, "accepted", input.actor);
-
-    insertAuditLog(db, {
-      actor: input.actor,
-      action: "shipment.created",
-      entityType: "shipment",
-      entityId: shipment.id,
-      before: null,
-      after: shipment,
-    });
-      return shipment;
-    });
-  };
-  return quoteResult instanceof Promise ? quoteResult.then(book) : book(quoteResult);
+    updateOrderForShipment(db, input.order, shipment, "accepted", input.actor);
+    insertAuditLog(db, { actor: input.actor, action: "shipment.created", entityType: "shipment", entityId: shipment.id, before: null, after: shipment });
+    return shipment;
+  });
 }
 
 type ConfirmShipmentQuoteInput = { quoteId: string; orderId: string; provider?: LogisticsProvider; actor: AuditActor };
@@ -334,15 +401,16 @@ export function confirmShipmentQuote(db: AppDatabase, input: Omit<ConfirmShipmen
 export function confirmShipmentQuote(db: AppDatabase, input: ConfirmShipmentQuoteInput): ShipmentRecord | Promise<ShipmentRecord> {
   const quote = getShipmentQuote(db, input.quoteId);
   if (quote.orderId !== input.orderId) throw new Error("Shipment quote does not belong to this order.");
+  if (input.provider && quote.provider !== input.provider.name) throw new Error("Shipment quote provider does not match the booking provider.");
   const existing = shipmentForOrder(db, input.orderId);
   if (existing) return existing;
   if (quote.status !== "pending") throw new Error("Shipment quote is no longer available.");
   if (new Date(quote.expiresAt).getTime() <= Date.now()) {
-    db.prepare("UPDATE shipment_quotes SET status = 'expired', updated_at = ? WHERE id = ?").run(new Date().toISOString(), quote.id);
+    db.prepare("UPDATE shipment_quotes SET status = 'expired', updated_at = $1 WHERE id = $2").run(new Date().toISOString(), quote.id);
     throw new Error("Shipment quote has expired. Request a new quote.");
   }
   const accept = (shipment: ShipmentRecord) => {
-    db.prepare("UPDATE shipment_quotes SET status = 'accepted', updated_at = ? WHERE id = ?").run(new Date().toISOString(), quote.id);
+    db.prepare("UPDATE shipment_quotes SET status = 'accepted', updated_at = $1 WHERE id = $2").run(new Date().toISOString(), quote.id);
     insertAuditLog(db, { actor: input.actor, action: "shipment.quote_accepted", entityType: "shipment_quote", entityId: quote.id, before: quote, after: getShipmentQuote(db, quote.id) });
     return shipment;
   };
@@ -358,12 +426,93 @@ export function confirmShipmentQuote(db: AppDatabase, input: ConfirmShipmentQuot
 }
 
 export function latestPendingShipmentQuote(db: AppDatabase, orderId: string): ShipmentQuoteRecord | undefined {
-  const row = db.prepare("SELECT * FROM shipment_quotes WHERE order_id = ? AND status = 'pending' ORDER BY rowid DESC LIMIT 1").get(orderId) as ShipmentQuoteRow | undefined;
+  const row = db.prepare("SELECT * FROM shipment_quotes WHERE order_id = $1 AND status IN ('pending', 'accepted') ORDER BY rowid DESC LIMIT 1").get(orderId) as ShipmentQuoteRow | undefined;
   return row ? mapShipmentQuote(row) : undefined;
 }
 
+export function queueShipmentBooking(
+  db: AppDatabase,
+  input: { quoteId: string; orderId: string; provider: LogisticsProvider; actor: AuditActor; traceId: string },
+): OutboxCommand<LogisticsBookCommandPayload> {
+  const quote = getShipmentQuote(db, input.quoteId);
+  if (quote.orderId !== input.orderId) throw new Error("Shipment quote does not belong to this order.");
+  if (quote.provider !== input.provider.name) throw new Error("Shipment quote provider does not match the booking provider.");
+  const existingShipment = shipmentForOrder(db, input.orderId);
+  if (existingShipment) throw new Error("Shipment is already booked for this order.");
+  if (quote.status !== "pending") {
+    const existing = db.prepare("SELECT * FROM outbox_commands WHERE idempotency_key = $1").get(`logistics_book:${quote.id}`) as { id?: string } | undefined;
+    if (existing?.id) return getOutboxCommand<LogisticsBookCommandPayload>(db, existing.id);
+    throw new Error("Shipment quote is no longer available.");
+  }
+  if (Date.parse(quote.expiresAt) <= Date.now()) {
+    db.prepare("UPDATE shipment_quotes SET status = 'expired', updated_at = $1 WHERE id = $2").run(new Date().toISOString(), quote.id);
+    throw new Error("Shipment quote has expired. Request a new quote.");
+  }
+  return runInTransaction(db, () => {
+    const { command } = enqueueOutboxCommand<LogisticsBookCommandPayload>(db, {
+      commandType: "logistics_book", aggregateType: "shipment_quote", aggregateId: quote.id, actionId: quote.id,
+      payload: { quoteId: quote.id, orderId: input.orderId, actor: input.actor }, idempotencyKey: `logistics_book:${quote.id}`,
+      orderingSequence: 0, provider: input.provider.name, traceId: input.traceId,
+    });
+    db.prepare("UPDATE shipment_quotes SET status = 'accepted', updated_at = $1 WHERE id = $2 AND status = 'pending'")
+      .run(new Date().toISOString(), quote.id);
+    insertAuditLog(db, { actor: input.actor, action: "shipment.booking_queued", entityType: "shipment_quote", entityId: quote.id, before: quote, after: { ...getShipmentQuote(db, quote.id), commandId: command.id } });
+    return command;
+  });
+}
+
+export async function deliverShipmentBookingCommand(
+  db: AppDatabase,
+  command: OutboxCommand<LogisticsBookCommandPayload>,
+  provider: LogisticsProvider,
+): Promise<{ providerReference: string; response: ShipmentRecord }> {
+  if (command.provider !== provider.name) throw new Error(`Logistics command provider ${command.provider} is not configured.`);
+  const existing = shipmentForOrder(db, command.payload.orderId);
+  if (existing) return { providerReference: existing.providerReference, response: existing };
+  const quote = getShipmentQuote(db, command.payload.quoteId);
+  try {
+    const shipment = await createShipment(db, {
+      orderId: command.payload.orderId,
+      pickupAddressId: quote.pickupAddressId,
+      deliveryAddressId: quote.deliveryAddressId,
+      quote,
+      provider,
+      actor: command.payload.actor,
+      providerContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId },
+    });
+    return { providerReference: shipment.providerReference, response: shipment };
+  } catch (error) {
+    const after = shipmentForOrder(db, command.payload.orderId);
+    if (after) return { providerReference: after.providerReference, response: after };
+    if (error instanceof ShipmentProviderPersistenceError) {
+      throw new AmbiguousProviderError(error.message, error.booking.providerReference, error.booking);
+    }
+    if (/abort|connection|econn|fetch failed|network|socket|timed?\s*out|timeout/i.test(error instanceof Error ? error.message : String(error))) {
+      throw new AmbiguousProviderError(error instanceof Error ? error.message : "Courier booking outcome is unknown.");
+    }
+    if (/persist|constraint|database|SQLITE/i.test(error instanceof Error ? error.message : String(error))) {
+      throw new AmbiguousProviderError(error instanceof Error ? error.message : "Provider booking succeeded but shipment persistence failed.");
+    }
+    throw error;
+  }
+}
+
+export function recoverShipmentBookingCommand(
+  db: AppDatabase,
+  command: OutboxCommand<LogisticsBookCommandPayload>,
+  booking: LogisticsShipmentBooking,
+): ShipmentRecord {
+  const quote = getShipmentQuote(db, command.payload.quoteId);
+  return persistShipmentBooking(db, {
+    order: getOrder(db, command.payload.orderId), provider: command.provider as LogisticsProviderName,
+    pickupAddressId: quote.pickupAddressId, deliveryAddressId: quote.deliveryAddressId,
+    quote, booking, actor: command.payload.actor,
+  });
+}
+
+
 export function getShipmentQuote(db: AppDatabase, id: string): ShipmentQuoteRecord {
-  const row = db.prepare("SELECT * FROM shipment_quotes WHERE id = ?").get(id) as ShipmentQuoteRow | undefined;
+  const row = db.prepare("SELECT * FROM shipment_quotes WHERE id = $1").get(id) as ShipmentQuoteRow | undefined;
   if (!row) throw new Error("Shipment quote not found.");
   return mapShipmentQuote(row);
 }
@@ -378,16 +527,25 @@ export function processTrackingWebhook(
 ): { shipment: ShipmentRecord; order: OrderRecord; trackingEvent?: TrackingEventRecord; duplicate: boolean } {
   const provider = input.provider ?? mockLogisticsProvider;
   const event: LogisticsTrackingWebhookEvent = provider.parseTrackingWebhook(input.payload);
-  const actor = input.actor ?? { actorType: "provider", actorId: provider.name };
+  return processTrackingWebhookEvent(db, { provider: provider.name, event, actor: input.actor });
+}
 
-  assertLogisticsProviderName(provider.name);
+export function processTrackingWebhookEvent(
+  db: AppDatabase,
+  input: { provider: LogisticsProviderName; event: LogisticsTrackingWebhookEvent; actor?: AuditActor },
+): { shipment: ShipmentRecord; order: OrderRecord; trackingEvent?: TrackingEventRecord; duplicate: boolean } {
+  const providerName = input.provider;
+  const event = input.event;
+  const actor = input.actor ?? { actorType: "provider", actorId: providerName };
+
+  assertLogisticsProviderName(providerName);
 
   db.exec("BEGIN;");
 
   try {
     const duplicate = db
-      .prepare("SELECT shipment_id FROM shipment_webhook_events WHERE provider = ? AND provider_event_id = ?")
-      .get(provider.name, event.eventId) as ShipmentWebhookEventRow | undefined;
+      .prepare("SELECT shipment_id FROM shipment_webhook_events WHERE provider = $1 AND provider_event_id = $2")
+      .get(providerName, event.eventId) as ShipmentWebhookEventRow | undefined;
 
     if (duplicate) {
       const shipment = getShipment(db, duplicate.shipment_id);
@@ -396,13 +554,13 @@ export function processTrackingWebhook(
       return { shipment, order, duplicate: true };
     }
 
-    const beforeShipment = shipmentByTrackingNumber(db, provider.name, event.trackingNumber);
+    const beforeShipment = shipmentByTrackingNumber(db, providerName, event.trackingNumber);
     const now = new Date().toISOString();
 
     db.prepare(
       `INSERT INTO shipment_webhook_events (id, shipment_id, provider, provider_event_id, payload_json, processed_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(randomUUID(), beforeShipment.id, provider.name, event.eventId, JSON.stringify(event.rawPayload), now);
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+    ).run(randomUUID(), beforeShipment.id, providerName, event.eventId, JSON.stringify(event.rawPayload), now);
 
     if (event.ignored || !event.status) {
       const order = getOrder(db, beforeShipment.orderId);
@@ -415,7 +573,7 @@ export function processTrackingWebhook(
 
     db.prepare(
       `INSERT INTO tracking_events (id, shipment_id, status, description, location, occurred_at, raw_payload, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
     ).run(
       trackingEventId,
       beforeShipment.id,
@@ -434,7 +592,7 @@ export function processTrackingWebhook(
         throw new Error(`Cannot move shipment from ${beforeShipment.status} to ${event.status}.`);
       }
 
-      db.prepare("UPDATE shipments SET status = ?, provider_payload = ?, updated_at = ? WHERE id = ?").run(
+      db.prepare("UPDATE shipments SET status = $1, provider_payload = $2, updated_at = $3 WHERE id = $4").run(
         event.status,
         JSON.stringify(event.rawPayload),
         now,
@@ -464,7 +622,7 @@ export function processTrackingWebhook(
 }
 
 export function getShipment(db: AppDatabase, id: string): ShipmentRecord {
-  const row = db.prepare("SELECT * FROM shipments WHERE id = ?").get(id) as ShipmentRow | undefined;
+  const row = db.prepare("SELECT * FROM shipments WHERE id = $1").get(id) as ShipmentRow | undefined;
 
   if (!row) {
     throw new Error(`Shipment not found: ${id}`);
@@ -474,12 +632,12 @@ export function getShipment(db: AppDatabase, id: string): ShipmentRecord {
 }
 
 export function shipmentForOrder(db: AppDatabase, orderId: string): ShipmentRecord | undefined {
-  const row = db.prepare("SELECT * FROM shipments WHERE order_id = ?").get(orderId) as ShipmentRow | undefined;
+  const row = db.prepare("SELECT * FROM shipments WHERE order_id = $1").get(orderId) as ShipmentRow | undefined;
   return row ? mapShipment(row) : undefined;
 }
 
 export function trackingEventsForShipment(db: AppDatabase, shipmentId: string): TrackingEventRecord[] {
-  return (db.prepare("SELECT * FROM tracking_events WHERE shipment_id = ? ORDER BY occurred_at ASC, rowid ASC").all(shipmentId) as TrackingEventRow[]).map(
+  return (db.prepare("SELECT * FROM tracking_events WHERE shipment_id = $1 ORDER BY occurred_at ASC, rowid ASC").all(shipmentId) as TrackingEventRow[]).map(
     mapTrackingEvent,
   );
 }
@@ -531,7 +689,7 @@ export function createSendboxLogisticsProviderFromEnv(env: RuntimeEnv): Logistic
       ...(value.longitude !== undefined ? { lng: value.longitude } : {}),
     };
   };
-  const shipmentPayload = (request: { orderNumber: string; pickup: LogisticsAddress; delivery: LogisticsAddress; currency?: Currency; totalValue: number; weightKg: number }) => ({
+  const shipmentPayload = (request: { orderNumber: string; pickup: LogisticsAddress; delivery: LogisticsAddress; currency?: Currency; totalValue: number; weightKg: number; idempotencyKey?: string }) => ({
     origin: address(request.pickup),
     destination: address(request.delivery),
     weight: request.weightKg,
@@ -546,7 +704,7 @@ export function createSendboxLogisticsProviderFromEnv(env: RuntimeEnv): Logistic
     pickup_date: new Date().toISOString().slice(0, 10),
     service_code: "standard",
     customs_option: "recipient",
-    reference: request.orderNumber,
+    reference: request.idempotencyKey ?? request.orderNumber,
     items: [{ name: `Neo order ${request.orderNumber}`, quantity: 1, value: request.totalValue / 100, weight: request.weightKg }],
   });
 
@@ -664,7 +822,8 @@ export function createKwikLogisticsProviderFromEnv(env: RuntimeEnv): LogisticsPr
       const raw = (request.quote.rawPayload ?? {}) as { exact?: Record<string, unknown>; breakdown?: Record<string, unknown> };
       const exact = raw.exact ?? {};
       const breakdown = raw.breakdown ?? {};
-      const data = await api<Record<string, unknown>>("create_task_via_vendor", { method: "POST", body: JSON.stringify({ access_token: auth.accessToken, vendor_id: auth.vendorId, domain_name: new URL(baseUrl).hostname, timezone: "+60", payment_method: 131072, amount: String(request.quote.fee / 100), is_multiple_tasks: 1, has_pickup: 1, has_delivery: 1, auto_assignment: 0, layout_type: 0, is_cod_job: exact.is_cod_job ?? 0, is_loader_required: exact.is_loader_required ?? 0, vehicle_id: exact.vehicle_id, total_no_of_tasks: String(exact.total_no_of_tasks ?? 1), total_service_charge: exact.total_service_charge ?? request.quote.fee / 100, parcel_amount: exact.parcel_amount ?? 0, delivery_charge_by_buyer: breakdown.delivery_charge_by_buyer ?? 2, delivery_charge: breakdown.DELIVERY_CHARGE ?? 0, collect_on_delivery: breakdown.COLLECT_ON_DELIVERY ?? 0, surge_cost: breakdown.SURGE_PRICING ?? 0, surge_type: breakdown.SURGE_TYPE ?? 0, cash_handling_charges: breakdown.CASH_HANDLING_CHARGE ?? 0, cash_handling_percentage: breakdown.CASH_HANDLING_PERCENTAGE ?? 0, net_processed_amount: breakdown.NET_CASH_PROCEEDS ?? 0, kwister_cash_handling_charge: breakdown.KWISTER_CASH_HANDLING_CHARGE ?? "0", deliveries: JSON.stringify([taskPoint(request.delivery, request.orderNumber)]), pickups: JSON.stringify([taskPoint(request.pickup, request.orderNumber)]), unique_order_id: request.orderNumber }) });
+      const bookingReference = request.idempotencyKey ?? request.orderNumber;
+      const data = await api<Record<string, unknown>>("create_task_via_vendor", { method: "POST", body: JSON.stringify({ access_token: auth.accessToken, vendor_id: auth.vendorId, domain_name: new URL(baseUrl).hostname, timezone: "+60", payment_method: 131072, amount: String(request.quote.fee / 100), is_multiple_tasks: 1, has_pickup: 1, has_delivery: 1, auto_assignment: 0, layout_type: 0, is_cod_job: exact.is_cod_job ?? 0, is_loader_required: exact.is_loader_required ?? 0, vehicle_id: exact.vehicle_id, total_no_of_tasks: String(exact.total_no_of_tasks ?? 1), total_service_charge: exact.total_service_charge ?? request.quote.fee / 100, parcel_amount: exact.parcel_amount ?? 0, delivery_charge_by_buyer: breakdown.delivery_charge_by_buyer ?? 2, delivery_charge: breakdown.DELIVERY_CHARGE ?? 0, collect_on_delivery: breakdown.COLLECT_ON_DELIVERY ?? 0, surge_cost: breakdown.SURGE_PRICING ?? 0, surge_type: breakdown.SURGE_TYPE ?? 0, cash_handling_charges: breakdown.CASH_HANDLING_CHARGE ?? 0, cash_handling_percentage: breakdown.CASH_HANDLING_PERCENTAGE ?? 0, net_processed_amount: breakdown.NET_CASH_PROCEEDS ?? 0, kwister_cash_handling_charge: breakdown.KWISTER_CASH_HANDLING_CHARGE ?? "0", deliveries: JSON.stringify([taskPoint(request.delivery, bookingReference)]), pickups: JSON.stringify([taskPoint(request.pickup, bookingReference)]), unique_order_id: bookingReference }) });
       const trackingNumber = String(data.unique_order_id ?? data.job_id ?? data.task_id ?? "");
       if (!trackingNumber) throw new Error("Kwik did not return a tracking reference.");
       return { providerReference: String(data.job_id ?? data.task_id ?? trackingNumber), trackingNumber, trackingUrl: typeof data.tracking_url === "string" ? data.tracking_url : undefined, status: "booked", quotedFee: request.quote.fee, promisedDeliveryWindow: request.quote.promisedDeliveryWindow, rawPayload: sanitizeProviderPayload(data) };
@@ -746,7 +905,7 @@ function updateOrderForShipment(db: AppDatabase, beforeOrder: OrderRecord, shipm
       return beforeOrder;
     }
 
-    db.prepare("UPDATE orders SET shipment_id = ?, updated_at = ? WHERE id = ?").run(shipment.id, new Date().toISOString(), beforeOrder.id);
+    db.prepare("UPDATE orders SET shipment_id = $1, updated_at = $2 WHERE id = $3").run(shipment.id, new Date().toISOString(), beforeOrder.id);
     const afterOrder = getOrder(db, beforeOrder.id);
 
     insertAuditLog(db, {
@@ -760,7 +919,7 @@ function updateOrderForShipment(db: AppDatabase, beforeOrder: OrderRecord, shipm
     return afterOrder;
   }
 
-  db.prepare("UPDATE orders SET status = ?, shipment_id = ?, updated_at = ? WHERE id = ?").run(targetStatus, shipment.id, new Date().toISOString(), beforeOrder.id);
+  db.prepare("UPDATE orders SET status = $1, shipment_id = $2, updated_at = $3 WHERE id = $4").run(targetStatus, shipment.id, new Date().toISOString(), beforeOrder.id);
   const afterOrder = getOrder(db, beforeOrder.id);
 
   insertAuditLog(db, {
@@ -775,7 +934,7 @@ function updateOrderForShipment(db: AppDatabase, beforeOrder: OrderRecord, shipm
 }
 
 function shipmentByTrackingNumber(db: AppDatabase, provider: LogisticsProviderName, trackingNumber: string): ShipmentRecord {
-  const row = db.prepare("SELECT * FROM shipments WHERE provider = ? AND tracking_number = ?").get(provider, trackingNumber) as ShipmentRow | undefined;
+  const row = db.prepare("SELECT * FROM shipments WHERE provider = $1 AND tracking_number = $2").get(provider, trackingNumber) as ShipmentRow | undefined;
 
   if (!row) {
     throw new Error(`Shipment not found for tracking number: ${trackingNumber}`);
@@ -785,7 +944,7 @@ function shipmentByTrackingNumber(db: AppDatabase, provider: LogisticsProviderNa
 }
 
 function getTrackingEvent(db: AppDatabase, id: string): TrackingEventRecord {
-  const row = db.prepare("SELECT * FROM tracking_events WHERE id = ?").get(id) as TrackingEventRow | undefined;
+  const row = db.prepare("SELECT * FROM tracking_events WHERE id = $1").get(id) as TrackingEventRow | undefined;
 
   if (!row) {
     throw new Error(`Tracking event not found: ${id}`);
@@ -833,7 +992,7 @@ function assertShippableOrder(order: OrderRecord): void {
 }
 
 function getLogisticsAddress(db: AppDatabase, addressId: string): LogisticsAddress {
-  const row = db.prepare("SELECT * FROM addresses WHERE id = ?").get(addressId) as { id: string; recipient_name: string; phone_number: string; line_1: string; line_2: string | null; city: string; state: string; country: string; landmark: string | null; latitude: number | null; longitude: number | null } | undefined;
+  const row = db.prepare("SELECT * FROM addresses WHERE id = $1").get(addressId) as { id: string; recipient_name: string; phone_number: string; line_1: string; line_2: string | null; city: string; state: string; country: string; landmark: string | null; latitude: number | null; longitude: number | null } | undefined;
   if (!row) throw new Error(`Address not found: ${addressId}`);
   return { id: row.id, recipientName: row.recipient_name, phoneNumber: row.phone_number, line1: row.line_1, line2: row.line_2 ?? undefined, city: row.city, state: row.state, country: row.country, landmark: row.landmark ?? undefined, latitude: row.latitude ?? undefined, longitude: row.longitude ?? undefined };
 }
@@ -843,13 +1002,30 @@ function shipmentWeightKg(db: AppDatabase, order: OrderRecord, requireCatalogueW
     `SELECT order_items.quantity, product_variants.weight_kg
      FROM order_items
      JOIN product_variants ON product_variants.id = order_items.product_variant_id
-     WHERE order_items.order_id = ?`,
+     WHERE order_items.order_id = $1`,
   ).all(order.id) as Array<{ quantity: number; weight_kg: number | null }>;
   if (requireCatalogueWeight && rows.some((row) => row.weight_kg === null)) {
     throw new Error("Sendbox booking requires a catalogue weight for every ordered variant.");
   }
   const weight = rows.reduce((total, row) => total + row.quantity * (row.weight_kg ?? 1), 0);
   return Math.max(0.1, Math.round(weight * 1000) / 1000);
+}
+
+function pendingVariantWeightKg(db: AppDatabase, variantId: string, quantity: number, requireCatalogueWeight: boolean): number {
+  const row = db.prepare("SELECT weight_kg FROM product_variants WHERE id = $1").get(variantId) as { weight_kg: number | null } | undefined;
+  if (!row) throw new Error("Product variant is no longer available for a delivery quote.");
+  if (requireCatalogueWeight && row.weight_kg === null) throw new Error("Delivery quoting requires the seller to add this product's weight.");
+  return Math.max(0.1, Math.round(quantity * (row.weight_kg ?? 1) * 1000) / 1000);
+}
+
+function deliveryServiceName(provider: LogisticsProviderName, quote: LogisticsQuote): string {
+  const raw = quote.rawPayload && typeof quote.rawPayload === "object" ? quote.rawPayload as Record<string, unknown> : {};
+  const selectedRate = raw.selectedRate && typeof raw.selectedRate === "object" ? raw.selectedRate as Record<string, unknown> : {};
+  const supplied = stringValue(selectedRate.service_name) ?? stringValue(selectedRate.service_code) ?? stringValue(raw.service_name) ?? stringValue(raw.service_code);
+  if (supplied) return supplied;
+  if (provider === "kwik") return "Kwik delivery";
+  if (provider === "sendbox") return "Sendbox delivery";
+  return "Standard delivery";
 }
 
 function mapShipmentQuote(row: ShipmentQuoteRow): ShipmentQuoteRecord {

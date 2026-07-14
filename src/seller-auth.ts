@@ -52,9 +52,9 @@ export type SellerSessionContext = {
   user: UserRecord;
 };
 
-export function createSellerAuthChallenge(db: AppDatabase, phoneNumber: string): SellerAuthChallenge {
-  const user = findUserByPhoneNumber(db, required(phoneNumber, "WhatsApp phone"));
-  const merchant = user ? merchantForOwner(db, user.id) : undefined;
+export async function createSellerAuthChallenge(db: AppDatabase, phoneNumber: string): Promise<SellerAuthChallenge> {
+  const user = await findUserByPhoneNumber(db, required(phoneNumber, "WhatsApp phone"));
+  const merchant = user ? await merchantForOwner(db, user.id) : undefined;
 
   if (!user || !merchant) {
     throw new Error("No seller merchant is linked to that WhatsApp phone.");
@@ -67,7 +67,7 @@ export function createSellerAuthChallenge(db: AppDatabase, phoneNumber: string):
 
   db.prepare(
     `INSERT INTO seller_auth_challenges (id, user_id, merchant_id, phone_number, token_hash, expires_at, consumed_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+     VALUES ($1, $2, $3, $4, $5, $6, NULL, $7)`,
   ).run(id, user.id, merchant.id, user.phoneNumber, hashToken(token), expiresAt, now.toISOString());
 
   return {
@@ -86,7 +86,7 @@ export function verifySellerAuthChallenge(db: AppDatabase, token: string): Selle
   const challenge = db
     .prepare(
       `SELECT * FROM seller_auth_challenges
-       WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?
+       WHERE token_hash = $1 AND consumed_at IS NULL AND expires_at > $2
        LIMIT 1`,
     )
     .get(tokenHash, new Date().toISOString()) as SellerAuthChallengeRow | undefined;
@@ -100,17 +100,17 @@ export function verifySellerAuthChallenge(db: AppDatabase, token: string): Selle
     const sessionId = randomUUID();
     const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
 
-    db.prepare("UPDATE seller_auth_challenges SET consumed_at = ? WHERE id = ?").run(now.toISOString(), challenge.id);
+    db.prepare("UPDATE seller_auth_challenges SET consumed_at = $1 WHERE id = $2").run(now.toISOString(), challenge.id);
     db.prepare(
       `INSERT INTO seller_sessions (id, user_id, merchant_id, expires_at, revoked_at, created_at)
-       VALUES (?, ?, ?, ?, NULL, ?)`,
+       VALUES ($1, $2, $3, $4, NULL, $5)`,
     ).run(sessionId, challenge.user_id, challenge.merchant_id, expiresAt, now.toISOString());
 
     return getSellerSession(db, sessionId);
   });
 }
 
-export function sellerSessionContext(db: AppDatabase, cookieHeader: string | undefined, secret: string | undefined): SellerSessionContext | undefined {
+export async function sellerSessionContext(db: AppDatabase, cookieHeader: string | undefined, secret: string | undefined): Promise<SellerSessionContext | undefined> {
   const sessionId = sessionIdFromCookie(cookieHeader, secret);
 
   if (!sessionId) {
@@ -123,8 +123,8 @@ export function sellerSessionContext(db: AppDatabase, cookieHeader: string | und
     return undefined;
   }
 
-  const user = getUser(db, session.userId);
-  const merchant = getMerchant(db, session.merchantId);
+  const user = await getUser(db, session.userId);
+  const merchant = await getMerchant(db, session.merchantId);
 
   if (merchant.ownerUserId !== user.id) {
     return undefined;
@@ -145,13 +145,13 @@ export function sellerVerifyPath(challenge: Pick<SellerAuthChallenge, "token">):
 
 function activeSellerSession(db: AppDatabase, sessionId: string): SellerSessionRecord | undefined {
   const row = db
-    .prepare("SELECT * FROM seller_sessions WHERE id = ? AND revoked_at IS NULL AND expires_at > ?")
+    .prepare("SELECT * FROM seller_sessions WHERE id = $1 AND revoked_at IS NULL AND expires_at > $2")
     .get(sessionId, new Date().toISOString()) as SellerSessionRow | undefined;
   return row ? mapSession(row) : undefined;
 }
 
 function getSellerSession(db: AppDatabase, sessionId: string): SellerSessionRecord {
-  const row = db.prepare("SELECT * FROM seller_sessions WHERE id = ?").get(sessionId) as SellerSessionRow | undefined;
+  const row = db.prepare("SELECT * FROM seller_sessions WHERE id = $1").get(sessionId) as SellerSessionRow | undefined;
 
   if (!row) {
     throw new Error(`Seller session not found: ${sessionId}`);

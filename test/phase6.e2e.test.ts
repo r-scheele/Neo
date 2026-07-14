@@ -19,7 +19,7 @@ import { creatorPayoutForOrder } from "../src/payouts";
 
 test("Phase 6 growth loop attributes creator orders, creates commission, and resolves group deals", async () => {
   await withPhase6Db(async (db) => {
-    const fixture = createGrowthFixture(db);
+    const fixture = await createGrowthFixture(db);
     const server = createAppServer({ db, env: testEnv });
 
     try {
@@ -140,7 +140,7 @@ const testEnv: RuntimeEnv = {
   AUTH_SESSION_SECRET: "phase6-session-secret",
 };
 
-function createGrowthFixture(db: AppDatabase) {
+async function createGrowthFixture(db: AppDatabase) {
   const owner = createUser(db, {
     phoneNumber: "+2348066660000",
     roles: ["merchant_owner"],
@@ -184,13 +184,13 @@ function createGrowthFixture(db: AppDatabase) {
     roles: ["buyer"],
     name: "Phase Six Creator",
   });
-  const creator = createCreatorProfile(db, {
+  const creator = await createCreatorProfile(db, {
     actor: { actorType: "user", actorId: creatorUser.id },
     displayName: "Phase Six Creator",
     handle: "phase-six-creator",
     userId: creatorUser.id,
   });
-  const campaign = createAffiliateCampaign(db, {
+  const campaign = await createAffiliateCampaign(db, {
     actor: { actorType: "user", actorId: owner.id },
     merchantId: merchant.id,
     title: "Phase Six Creator Launch",

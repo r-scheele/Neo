@@ -18,14 +18,14 @@ import { webResponseForRequest } from "../src/web";
 test("production dashboard verify responses set Secure session cookies", async () => {
   await withSecurityDb(async (db) => {
     const seller = createSellerFixture(db);
-    const sellerChallenge = createSellerAuthChallenge(db, seller.phoneNumber);
+    const sellerChallenge = await createSellerAuthChallenge(db, seller.phoneNumber);
     const sellerResponse = await webResponseForRequest(db, productionEnv, "GET", `/seller/verify?token=${encodeURIComponent(sellerChallenge.token)}`);
     const admin = createUser(db, {
       phoneNumber: "+2348099990000",
       roles: ["ops_admin"],
       name: "Ops Admin",
     });
-    const adminChallenge = createAdminAuthChallenge(db, admin.phoneNumber);
+    const adminChallenge = await createAdminAuthChallenge(db, admin.phoneNumber);
     const adminResponse = await webResponseForRequest(db, productionEnv, "GET", `/admin/verify?token=${encodeURIComponent(adminChallenge.token)}`);
 
     assert.equal(sellerResponse?.status, 303);
@@ -102,8 +102,8 @@ test("support admins cannot access ops-only admin pages", async () => {
       roles: ["support_admin"],
       name: "Support Admin",
     });
-    const challenge = createAdminAuthChallenge(db, support.phoneNumber);
-    const session = verifyAdminAuthChallenge(db, challenge.token);
+    const challenge = await createAdminAuthChallenge(db, support.phoneNumber);
+    const session = await verifyAdminAuthChallenge(db, challenge.token);
     const cookie = adminSessionCookie(session, requiredSecret(testEnv.AUTH_SESSION_SECRET));
 
     const verification = await webResponseForRequest(db, testEnv, "GET", "/admin/verification", undefined, { cookie });
@@ -123,7 +123,7 @@ test("support admins cannot access ops-only admin pages", async () => {
 test("authenticated seller and admin POST actions require CSRF tokens", async () => {
   await withSecurityDb(async (db) => {
     const seller = createSellerFixture(db);
-    const sellerSession = verifySellerAuthChallenge(db, createSellerAuthChallenge(db, seller.phoneNumber).token);
+    const sellerSession = verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, seller.phoneNumber)).token);
     const sellerCookie = sellerSessionCookie(sellerSession, requiredSecret(testEnv.AUTH_SESSION_SECRET));
     const blockedSeller = await webResponseForRequest(
       db,
@@ -160,7 +160,7 @@ test("authenticated seller and admin POST actions require CSRF tokens", async ()
       roles: ["ops_admin"],
       name: "Ops Admin",
     });
-    const adminSession = verifyAdminAuthChallenge(db, createAdminAuthChallenge(db, admin.phoneNumber).token);
+    const adminSession = await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, admin.phoneNumber)).token);
     const adminCookie = adminSessionCookie(adminSession, requiredSecret(testEnv.AUTH_SESSION_SECRET));
     const blockedAdmin = await webResponseForRequest(
       db,
@@ -228,7 +228,7 @@ test("seller sessions cannot access another merchant's order, catalogue, or cust
       quantity: 1,
       storeId: first.store.id,
     });
-    const secondSession = verifySellerAuthChallenge(db, createSellerAuthChallenge(db, second.seller.phoneNumber).token);
+    const secondSession = verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, second.seller.phoneNumber)).token);
     const secondCookie = sellerSessionCookie(secondSession, requiredSecret(testEnv.AUTH_SESSION_SECRET));
     const sellerPage = await webResponseForRequest(db, testEnv, "GET", "/seller/catalogue", undefined, { cookie: secondCookie });
     const csrfToken = extractCsrfToken(webBodyText(sellerPage?.body));

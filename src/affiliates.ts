@@ -92,7 +92,7 @@ export type AffiliateLinkTarget = {
   storeSlug: string;
 };
 
-export function createAffiliateCampaign(
+export async function createAffiliateCampaign(
   db: AppDatabase,
   input: {
     actor: AuditActor;
@@ -105,8 +105,8 @@ export function createAffiliateCampaign(
     startsAt?: string;
     endsAt?: string;
   },
-): CampaignRecord {
-  const merchant = getMerchant(db, input.merchantId);
+): Promise<CampaignRecord> {
+  const merchant = await getMerchant(db, input.merchantId);
   assertMerchantActor(input.actor, merchant.ownerUserId);
   assertCommission(input.commissionType, input.commissionValue);
 
@@ -135,7 +135,7 @@ export function createAffiliateCampaign(
     `INSERT INTO campaigns (
       id, merchant_id, title, commission_type, commission_value, status,
       starts_at, ends_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
   ).run(
     id,
     merchant.id,
@@ -149,7 +149,7 @@ export function createAffiliateCampaign(
     now,
   );
 
-  const insertProduct = db.prepare("INSERT INTO campaign_products (campaign_id, product_id, created_at) VALUES (?, ?, ?)");
+  const insertProduct = db.prepare("INSERT INTO campaign_products (campaign_id, product_id, created_at) VALUES ($1, $2, $3)");
   for (const productId of productIds) {
     insertProduct.run(id, productId, now);
   }
@@ -167,7 +167,7 @@ export function createAffiliateCampaign(
 }
 
 export function getAffiliateCampaign(db: AppDatabase, id: string): CampaignRecord {
-  const row = db.prepare("SELECT * FROM campaigns WHERE id = ?").get(required(id, "Campaign id")) as CampaignRow | undefined;
+  const row = db.prepare("SELECT * FROM campaigns WHERE id = $1").get(required(id, "Campaign id")) as CampaignRow | undefined;
 
   if (!row) {
     throw new Error(`Campaign not found: ${id}`);
@@ -203,7 +203,7 @@ export function createAffiliateLink(
   db.prepare(
     `INSERT INTO affiliate_links (
       id, campaign_id, creator_id, code, url, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
+    ) VALUES ($1, $2, $3, $4, $5, 'active', $6, $7)`,
   ).run(id, campaign.id, creator.id, code, `/r/${encodeURIComponent(code)}`, now, now);
 
   const link = getAffiliateLink(db, id);
@@ -219,7 +219,7 @@ export function createAffiliateLink(
 }
 
 export function getAffiliateLink(db: AppDatabase, id: string): AffiliateLinkRecord {
-  const row = db.prepare("SELECT * FROM affiliate_links WHERE id = ?").get(required(id, "Affiliate link id")) as AffiliateLinkRow | undefined;
+  const row = db.prepare("SELECT * FROM affiliate_links WHERE id = $1").get(required(id, "Affiliate link id")) as AffiliateLinkRow | undefined;
 
   if (!row) {
     throw new Error(`Affiliate link not found: ${id}`);
@@ -235,7 +235,7 @@ export function affiliateLinkByCode(db: AppDatabase, code: string): AffiliateLin
     return undefined;
   }
 
-  const row = db.prepare("SELECT * FROM affiliate_links WHERE code = ?").get(normalized) as AffiliateLinkRow | undefined;
+  const row = db.prepare("SELECT * FROM affiliate_links WHERE code = $1").get(normalized) as AffiliateLinkRow | undefined;
   return row ? mapAffiliateLink(row) : undefined;
 }
 
@@ -259,7 +259,7 @@ export function affiliateLinkTargetByCode(db: AppDatabase, code: string): Affili
        INNER JOIN products ON products.id = campaign_products.product_id
        INNER JOIN stores ON stores.id = products.store_id
        INNER JOIN product_variants ON product_variants.product_id = products.id
-       WHERE campaign_products.campaign_id = ?
+       WHERE campaign_products.campaign_id = $1
          AND products.status = 'published'
          AND stores.status = 'active'
          AND product_variants.status = 'active'
@@ -315,7 +315,7 @@ export function attributeOrderToAffiliateLink(
   assertOrderMatchesCampaign(db, campaign.id, before.id);
 
   if (!before.attributionId) {
-    db.prepare("UPDATE orders SET attribution_id = ?, updated_at = ? WHERE id = ?").run(link.id, new Date().toISOString(), before.id);
+    db.prepare("UPDATE orders SET attribution_id = $1, updated_at = $2 WHERE id = $3").run(link.id, new Date().toISOString(), before.id);
     insertAuditLog(db, {
       actor: input.actor,
       action: "creator_order_attributed",
@@ -359,18 +359,18 @@ export function recordAttributionEvent(
   db.prepare(
     `INSERT INTO attribution_events (
       id, affiliate_link_id, buyer_id, order_id, event_type, metadata_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
   ).run(id, input.affiliateLinkId, input.buyerId ?? null, input.orderId ?? null, input.eventType, JSON.stringify(input.metadata ?? {}), createdAt);
 
   return getAttributionEvent(db, id);
 }
 
 export function attributionEventsForOrder(db: AppDatabase, orderId: string): AttributionEventRecord[] {
-  return (db.prepare("SELECT * FROM attribution_events WHERE order_id = ? ORDER BY rowid ASC").all(required(orderId, "Order id")) as AttributionEventRow[]).map(mapAttributionEvent);
+  return (db.prepare("SELECT * FROM attribution_events WHERE order_id = $1 ORDER BY rowid ASC").all(required(orderId, "Order id")) as AttributionEventRow[]).map(mapAttributionEvent);
 }
 
 function getAttributionEvent(db: AppDatabase, id: string): AttributionEventRecord {
-  const row = db.prepare("SELECT * FROM attribution_events WHERE id = ?").get(id) as AttributionEventRow | undefined;
+  const row = db.prepare("SELECT * FROM attribution_events WHERE id = $1").get(id) as AttributionEventRow | undefined;
 
   if (!row) {
     throw new Error(`Attribution event not found: ${id}`);
@@ -380,7 +380,7 @@ function getAttributionEvent(db: AppDatabase, id: string): AttributionEventRecor
 }
 
 function campaignProductIds(db: AppDatabase, campaignId: string): string[] {
-  return (db.prepare("SELECT product_id FROM campaign_products WHERE campaign_id = ? ORDER BY created_at ASC").all(campaignId) as Array<{ product_id: string }>).map((row) => row.product_id);
+  return (db.prepare("SELECT product_id FROM campaign_products WHERE campaign_id = $1 ORDER BY created_at ASC").all(campaignId) as Array<{ product_id: string }>).map((row) => row.product_id);
 }
 
 function assertMerchantActor(actor: AuditActor, ownerUserId: string): void {
@@ -428,7 +428,7 @@ function assertProductCanJoinCampaign(db: AppDatabase, merchantId: string, produ
        LEFT JOIN product_variants ON product_variants.product_id = products.id
          AND product_variants.status = 'active'
          AND product_variants.quantity_available > product_variants.reserved_quantity
-       WHERE products.id = ? AND stores.merchant_id = ?
+       WHERE products.id = $1 AND stores.merchant_id = $2
        GROUP BY products.id`,
     )
     .get(productId, merchantId) as { status: string; sellable_variants: number } | undefined;
@@ -448,7 +448,7 @@ function assertOrderMatchesCampaign(db: AppDatabase, campaignId: string, orderId
       `SELECT COUNT(*) AS count
        FROM order_items
        INNER JOIN campaign_products ON campaign_products.product_id = order_items.product_id
-       WHERE order_items.order_id = ? AND campaign_products.campaign_id = ?`,
+       WHERE order_items.order_id = $1 AND campaign_products.campaign_id = $2`,
     )
     .get(orderId, campaignId) as { count: number };
 

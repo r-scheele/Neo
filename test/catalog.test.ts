@@ -382,8 +382,8 @@ test("search keeps conversational catalogue results relevant across products and
   });
 });
 
-test("seller catalogue lists all store products and updates details through ownership guard", () => {
-  withCatalogue((db, storeId) => {
+test("seller catalogue lists all store products and updates details through ownership guard", async () => {
+  await withCatalogueAsync(async (db, storeId) => {
     const product = createProduct(db, {
       storeId,
       title: "Lagos Glow Wig",
@@ -417,7 +417,7 @@ test("seller catalogue lists all store products and updates details through owne
       reason: "Seller dashboard stock update",
       actorId: "seller-1",
     });
-    const items = sellerCatalogueForStore(db, storeId);
+    const items = await sellerCatalogueForStore(db, storeId);
     const ledger = inventoryLedgerForVariant(db, variant.id);
 
     assert.equal(items.length, 1);
@@ -489,30 +489,33 @@ function createAndPublish(
 }
 
 function withCatalogue(fn: (db: AppDatabase, storeId: string) => void): void {
-  const dir = mkdtempSync(join(tmpdir(), "neo-catalogue-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const fixture = openCatalogueFixture();
 
   try {
-    runMigrations(db);
-    const owner = createUser(db, {
-      phoneNumber: "+2348012345678",
-      roles: ["merchant_owner"],
-    });
-    const merchant = createMerchant(db, {
-      ownerUserId: owner.id,
-      businessName: "Ada Store",
-      category: "general",
-      whatsappNumber: owner.phoneNumber,
-    });
-    const store = createStore(db, {
-      merchantId: merchant.id,
-      name: "Ada Store",
-      slug: `ada-store-${Math.random().toString(36).slice(2)}`,
-    });
-
-    fn(db, store.id);
+    fn(fixture.db, fixture.storeId);
   } finally {
-    db.close();
-    rmSync(dir, { recursive: true, force: true });
+    fixture.db.close();
+    rmSync(fixture.dir, { recursive: true, force: true });
   }
+}
+
+async function withCatalogueAsync(fn: (db: AppDatabase, storeId: string) => Promise<void>): Promise<void> {
+  const fixture = openCatalogueFixture();
+
+  try {
+    await fn(fixture.db, fixture.storeId);
+  } finally {
+    await fixture.db.close();
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+}
+
+function openCatalogueFixture(): { db: AppDatabase; dir: string; storeId: string } {
+  const dir = mkdtempSync(join(tmpdir(), "neo-catalogue-"));
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  runMigrations(db);
+  const owner = createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
+  const merchant = createMerchant(db, { ownerUserId: owner.id, businessName: "Ada Store", category: "general", whatsappNumber: owner.phoneNumber });
+  const store = createStore(db, { merchantId: merchant.id, name: "Ada Store", slug: `ada-store-${Math.random().toString(36).slice(2)}` });
+  return { db, dir, storeId: store.id };
 }

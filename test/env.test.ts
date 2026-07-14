@@ -64,6 +64,25 @@ test("rejects invalid booleans with clear errors", () => {
   );
 });
 
+test("production automated commerce writes require every provider boundary to use the outbox", () => {
+  assert.throws(
+    () => readEnv({ ...productionEnv(), AUTOMATED_COMMERCE_WRITES_ENABLED: "true", WHATSAPP_DELIVERY_MODE: "direct" }),
+    (error) => error instanceof EnvError && error.message.includes("AUTOMATED_COMMERCE_WRITES_ENABLED requires outbox delivery"),
+  );
+  const env = readEnv({ ...productionEnv(), AUTOMATED_COMMERCE_WRITES_ENABLED: "true" });
+  assert.equal(env.AUTOMATED_COMMERCE_WRITES_ENABLED, true);
+  assert.equal(env.PROCESS_ROLE, "all");
+  assert.equal(env.WHATSAPP_DELIVERY_MODE, "outbox");
+  assert.equal(env.PAYMENT_DELIVERY_MODE, "outbox");
+  assert.equal(env.LOGISTICS_DELIVERY_MODE, "outbox");
+});
+
+test("process roles and provider delivery modes are validated", () => {
+  assert.equal(readEnv({ APP_ENV: "test", PROCESS_ROLE: "worker", WHATSAPP_DELIVERY_MODE: "outbox" }).PROCESS_ROLE, "worker");
+  assert.throws(() => readEnv({ APP_ENV: "test", PROCESS_ROLE: "sidecar" }), (error) => error instanceof EnvError && error.message.includes("PROCESS_ROLE"));
+  assert.throws(() => readEnv({ APP_ENV: "test", PAYMENT_DELIVERY_MODE: "both" }), (error) => error instanceof EnvError && error.message.includes("PAYMENT_DELIVERY_MODE"));
+});
+
 test("requires production app url and database url", () => {
   assert.throws(
     () =>
@@ -84,13 +103,11 @@ test("requires production app url and database url", () => {
   );
 });
 
-test("rejects Postgres database urls until the runtime query adapter is wired", () => {
+test("accepts Postgres runtime urls and rejects production SQLite", () => {
+  assert.equal(readEnv({ DATABASE_URL: "postgresql://user:pass@localhost:5432/neo" }).DATABASE_URL, "postgresql://user:pass@localhost:5432/neo");
   assert.throws(
-    () =>
-      readEnv({
-        DATABASE_URL: "postgresql://user:pass@localhost:5432/neo",
-      }),
-    (error) => error instanceof EnvError && error.message.includes("DATABASE_URL must be a SQLite file: URL until the Postgres runtime query adapter is wired."),
+    () => readEnv({ ...productionEnv(), DATABASE_URL: "file:./data/neo-production.sqlite" }),
+    (error) => error instanceof EnvError && error.message.includes("Production DATABASE_URL must use Postgres"),
   );
 });
 
@@ -238,7 +255,7 @@ test("accepts production config when mock providers are disabled", () => {
   const env = readEnv({
     APP_ENV: "production",
     APP_URL: "https://neo.example",
-    DATABASE_URL: "file:./data/neo-production.sqlite",
+    DATABASE_URL: "postgresql://neo:secret@postgres.example:5432/neo",
     MOCK_WHATSAPP_PROVIDER: "false",
     MOCK_PAYMENT_PROVIDER: "false",
     MOCK_LOGISTICS_PROVIDER: "false",
@@ -287,3 +304,30 @@ test("accepts live integration test opt-in when required local secrets exist", (
 
   assert.equal(env.RUN_LIVE_INTEGRATION_TESTS, true);
 });
+
+function productionEnv(): Record<string, string> {
+  return {
+    APP_ENV: "production",
+    APP_URL: "https://neo.example",
+    DATABASE_URL: "postgresql://neo:secret@postgres.example:5432/neo",
+    MOCK_WHATSAPP_PROVIDER: "false",
+    MOCK_PAYMENT_PROVIDER: "false",
+    MOCK_LOGISTICS_PROVIDER: "false",
+    LOGISTICS_PROVIDER: "manual",
+    MOCK_AI_PROVIDER: "false",
+    MOCK_IDENTITY_PROVIDER: "false",
+    MOCK_UPLOAD_PROVIDER: "false",
+    AUTH_SESSION_SECRET: "production-session-secret",
+    META_APP_SECRET: "meta-app-secret",
+    META_WHATSAPP_ACCESS_TOKEN: "meta-token",
+    META_WHATSAPP_BUSINESS_ACCOUNT_ID: "business-account",
+    META_WHATSAPP_PHONE_NUMBER_ID: "phone-number",
+    META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "verify-token",
+    PAYSTACK_SECRET_KEY: "sk_test_live-provider",
+    OPENAI_API_KEY: "openai-live-provider",
+    MINIO_ENDPOINT: "https://minio.example",
+    MINIO_ACCESS_KEY: "minio-access",
+    MINIO_SECRET_KEY: "minio-secret",
+    MINIO_BUCKET: "neo-private-uploads",
+  };
+}

@@ -105,7 +105,7 @@ export async function createPrivateUpload(
     db.prepare(
       `INSERT INTO private_uploads (
         id, owner_user_id, order_id, purpose, original_name, content_type, byte_size, storage_key, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
     ).run(id, input.ownerUserId, input.orderId ?? null, input.purpose, originalName, contentType, byteSize, storageKey, now);
   } catch (error) {
     await storage.remove(storageKey).catch(() => undefined);
@@ -122,7 +122,7 @@ export async function removePrivateUpload(db: AppDatabase, storage: UploadStorag
     return;
   }
 
-  db.prepare("DELETE FROM private_uploads WHERE id = ?").run(upload.id);
+  db.prepare("DELETE FROM private_uploads WHERE id = $1").run(upload.id);
   await storage.remove(upload.storageKey).catch(() => undefined);
 }
 
@@ -157,7 +157,7 @@ export function requirePrivateUpload(
 }
 
 export function findPrivateUpload(db: AppDatabase, id: string): PrivateUploadRecord | undefined {
-  const row = db.prepare("SELECT * FROM private_uploads WHERE id = ?").get(id) as PrivateUploadRow | undefined;
+  const row = db.prepare("SELECT * FROM private_uploads WHERE id = $1").get(id) as PrivateUploadRow | undefined;
   return row ? mapPrivateUpload(row) : undefined;
 }
 

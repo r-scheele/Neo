@@ -24,10 +24,10 @@ import { initiatePayment, processPaymentWebhook } from "../src/payments";
 import { calculateCreatorCommission, creatorPayoutForOrder, creatorPayoutsForCreator } from "../src/payouts";
 import { createPrivateUploadPath } from "./helpers/private-upload";
 
-test("creates merchant campaigns, links creator codes, and records clicks", () => {
-  withAffiliateDb((db) => {
-    const fixture = createAffiliateFixture(db);
-    const campaign = createAffiliateCampaign(db, {
+test("creates merchant campaigns, links creator codes, and records clicks", async () => {
+  await withAffiliateDb(async (db) => {
+    const fixture = await createAffiliateFixture(db);
+    const campaign = await createAffiliateCampaign(db, {
       actor: { actorType: "user", actorId: fixture.ownerId },
       merchantId: fixture.merchantId,
       title: "Beauty creator launch",
@@ -57,13 +57,13 @@ test("creates merchant campaigns, links creator codes, and records clicks", () =
   });
 });
 
-test("validates campaign commission and product ownership rules", () => {
-  withAffiliateDb((db) => {
-    const fixture = createAffiliateFixture(db);
-    const other = createAffiliateFixture(db, "+2348095550000", "Other Store");
+test("validates campaign commission and product ownership rules", async () => {
+  await withAffiliateDb(async (db) => {
+    const fixture = await createAffiliateFixture(db);
+    const other = await createAffiliateFixture(db, "+2348095550000", "Other Store");
 
-    assert.throws(
-      () =>
+    await assert.rejects(
+      async () =>
         createAffiliateCampaign(db, {
           actor: { actorType: "user", actorId: fixture.ownerId },
           merchantId: fixture.merchantId,
@@ -74,8 +74,8 @@ test("validates campaign commission and product ownership rules", () => {
         }),
       /10000 basis points/,
     );
-    assert.throws(
-      () =>
+    await assert.rejects(
+      async () =>
         createAffiliateCampaign(db, {
           actor: { actorType: "user", actorId: fixture.ownerId },
           merchantId: fixture.merchantId,
@@ -108,12 +108,12 @@ test("calculates creator commission from campaign products", () => {
   );
 });
 
-test("attributes an order only when the order contains a campaign product", () => {
-  withAffiliateDb((db) => {
-    const fixture = createAffiliateFixture(db);
-    const other = createAffiliateFixture(db, "+2348095551111", "Other Store");
+test("attributes an order only when the order contains a campaign product", async () => {
+  await withAffiliateDb(async (db) => {
+    const fixture = await createAffiliateFixture(db);
+    const other = await createAffiliateFixture(db, "+2348095551111", "Other Store");
     const buyer = createUser(db, { phoneNumber: "+2348092223333", roles: ["buyer"], name: "Buyer" });
-    const campaign = createAffiliateCampaign(db, {
+    const campaign = await createAffiliateCampaign(db, {
       actor: { actorType: "user", actorId: fixture.ownerId },
       merchantId: fixture.merchantId,
       title: "Beauty creator launch",
@@ -170,9 +170,9 @@ test("attributes an order only when the order contains a campaign product", () =
   });
 });
 
-test("creates creator payout after attributed payment and marks it eligible after completion", () => {
-  withAffiliateDb((db) => {
-    const { creatorId, order, payment } = createAttributedPaidOrder(db);
+test("creates creator payout after attributed payment and marks it eligible after completion", async () => {
+  await withAffiliateDb(async (db) => {
+    const { creatorId, order, payment } = await createAttributedPaidOrder(db);
 
     const pending = creatorPayoutForOrder(db, order.id);
 
@@ -200,7 +200,7 @@ test("creates creator payout after attributed payment and marks it eligible afte
 
 test("holds creator payout when an attributed order enters dispute review", async () => {
   await withAffiliateDbAsync(async (db) => {
-    const { buyerId, buyerPhoneNumber, order } = createAttributedPaidOrder(db);
+    const { buyerId, buyerPhoneNumber, order } = await createAttributedPaidOrder(db);
     const pending = creatorPayoutForOrder(db, order.id);
     const evidencePath = await createPrivateUploadPath(db, testEnv, {
       orderId: order.id,
@@ -208,7 +208,7 @@ test("holds creator payout when an attributed order enters dispute review", asyn
       purpose: "dispute_evidence",
     });
 
-    openReturnCase(db, {
+    await openReturnCase(db, {
       orderId: order.id,
       buyerPhoneNumber,
       type: "wrong_item",
@@ -226,7 +226,7 @@ test("holds creator payout when an attributed order enters dispute review", asyn
   });
 });
 
-function createAffiliateFixture(db: AppDatabase, phoneNumber = "+2348091112222", storeName = "Ada Beauty Store") {
+async function createAffiliateFixture(db: AppDatabase, phoneNumber = "+2348091112222", storeName = "Ada Beauty Store") {
   const owner = createUser(db, {
     phoneNumber,
     roles: ["merchant_owner"],
@@ -267,7 +267,7 @@ function createAffiliateFixture(db: AppDatabase, phoneNumber = "+2348091112222",
     roles: ["buyer"],
     name: `${storeName} Creator`,
   });
-  const creator = createCreatorProfile(db, {
+  const creator = await createCreatorProfile(db, {
     actor: { actorType: "user", actorId: creatorUser.id },
     displayName: `${storeName} Creator`,
     handle: `${storeName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-creator`,
@@ -285,10 +285,10 @@ function createAffiliateFixture(db: AppDatabase, phoneNumber = "+2348091112222",
   };
 }
 
-function createAttributedPaidOrder(db: AppDatabase) {
-  const fixture = createAffiliateFixture(db);
+async function createAttributedPaidOrder(db: AppDatabase) {
+  const fixture = await createAffiliateFixture(db);
   const buyer = createUser(db, { phoneNumber: "+2348092223333", roles: ["buyer"], name: "Buyer" });
-  const campaign = createAffiliateCampaign(db, {
+  const campaign = await createAffiliateCampaign(db, {
     actor: { actorType: "user", actorId: fixture.ownerId },
     merchantId: fixture.merchantId,
     title: "Beauty creator launch",
@@ -318,7 +318,7 @@ function createAttributedPaidOrder(db: AppDatabase) {
     buyerId: buyer.id,
   });
 
-  const payment = initiatePayment(db, {
+  const payment = await initiatePayment(db, {
     actor: { actorType: "user", actorId: buyer.id },
     orderId: order.id,
   });
@@ -353,13 +353,13 @@ const testEnv: RuntimeEnv = {
   MOCK_UPLOAD_PROVIDER: true,
 };
 
-function withAffiliateDb(fn: (db: AppDatabase) => void): void {
+async function withAffiliateDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-affiliates-"));
   const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
 
   try {
     runMigrations(db);
-    fn(db);
+    await fn(db);
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

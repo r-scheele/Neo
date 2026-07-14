@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -89,6 +89,7 @@ import {
   type MerchantPayoutAccount,
 } from "./identity";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
+import { createOutboxWhatsAppProvider } from "./provider-runtime";
 import { privacyRequestsForReview, reviewPrivacyRequest, type PrivacyRequestRecord } from "./privacy";
 import {
   createOrderFromVariant,
@@ -103,6 +104,7 @@ import {
   createPaymentProviderFromEnv,
   initiatePayment,
   initiatePaymentAsync,
+  queuePaymentInitialization,
   latestPaymentReceiptForPayment,
   paymentForOrder,
   reconcilePaymentManually,
@@ -120,7 +122,7 @@ import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy 
 import { createLogisticsProviderFromEnv, latestPendingShipmentQuote, shipmentForOrder, trackingEventsForShipment, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord, type TrackingEventRecord } from "./shipments";
 import { createPrivateUpload, createUploadStorageFromEnv, findPrivateUpload, privateUploadIdFromPath, privateUploadPath, removePrivateUpload, type IncomingUploadFile, type UploadStorage } from "./uploads";
 import { joinSellerWaitlist } from "./waitlist";
-import { createMetaWhatsAppProviderFromEnv, sendWhatsAppMessage, type WhatsAppProvider } from "./whatsapp";
+import { createMetaWhatsAppProviderFromEnv, mockWhatsAppProvider, sendWhatsAppMessage, type WhatsAppProvider } from "./whatsapp";
 
 type WebRequestBody = string | Buffer;
 
@@ -130,6 +132,7 @@ type WebRequestContext = {
   uploadStorage?: UploadStorage;
   identityProvider?: IdentityProvider;
   logisticsProvider?: LogisticsProvider;
+  whatsappProvider?: WhatsAppProvider;
 };
 
 export type WebResponse = {
@@ -311,7 +314,7 @@ export async function webResponseForRequest(
   }
 
   if (parts[0] === "seller") {
-    return sellerWebResponse(db, env, method, parts, url, textBody, request?.cookie, request?.identityProvider, request?.logisticsProvider);
+    return sellerWebResponse(db, env, method, parts, url, textBody, request?.cookie, request?.identityProvider, request?.logisticsProvider, request?.whatsappProvider);
   }
 
   if (parts[0] === "r" && parts.length === 2 && method === "GET") {
@@ -337,7 +340,7 @@ export async function webResponseForRequest(
     }
 
     try {
-      const result = submitGroupDealJoin(db, page, parseGroupDealJoinForm(textBody));
+      const result = await submitGroupDealJoin(db, page, parseGroupDealJoinForm(textBody));
       return {
         status: 201,
         contentType: "text/html; charset=utf-8",
@@ -459,11 +462,11 @@ async function buyerOrderWebResponse(
   }
 
   if (parts.length === 4 && parts[2] === "uploads" && method === "GET") {
-    const order = getOrderByNumber(db, orderNumber);
+    const order = await getOrderByNumber(db, orderNumber);
     if (!order) {
       return notFoundResponse("We could not find that order yet.");
     }
-    const session = buyerOrderSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET, orderNumber);
+    const session = await buyerOrderSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET, orderNumber);
     if (!session) {
       return forbiddenResponse("Verify this order before opening proof files.");
     }
@@ -474,11 +477,11 @@ async function buyerOrderWebResponse(
     return notFoundResponse("That order page does not exist yet.");
   }
 
-  if (!getOrderByNumber(db, orderNumber)) {
+  if (!await getOrderByNumber(db, orderNumber)) {
     return notFoundResponse("We could not find that order yet.");
   }
 
-  const session = buyerOrderSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET, orderNumber);
+  const session = await buyerOrderSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET, orderNumber);
 
   if (parts.length === 2) {
     if (method === "POST") {
@@ -488,10 +491,10 @@ async function buyerOrderWebResponse(
 
       try {
         const form = parseBuyerOrderClaimForm(textBody);
-        const alreadySent = hasRecentBuyerOrderAuthChallenge(db, orderNumber, form.phoneNumber);
+        const alreadySent = await hasRecentBuyerOrderAuthChallenge(db, orderNumber, form.phoneNumber);
         if (!alreadySent) {
-          const challenge = createBuyerOrderAuthChallenge(db, orderNumber, form.phoneNumber);
-          await sendBuyerOrderMagicLink(db, env, challenge.phoneNumber, orderNumber, buyerOrderVerifyPath(challenge));
+          const challenge = await createBuyerOrderAuthChallenge(db, orderNumber, form.phoneNumber);
+          await sendBuyerOrderMagicLink(db, env, challenge.phoneNumber, orderNumber, buyerOrderVerifyPath(challenge), challenge.id, request?.whatsappProvider);
         }
         const notice = alreadySent ? "A secure link was already sent. Check the latest Neo message in WhatsApp." : "Check WhatsApp for your secure order link.";
         return { status: 202, contentType: "text/html; charset=utf-8", body: renderBuyerOrderClaimPage(orderNumber, undefined, notice) };
@@ -505,7 +508,7 @@ async function buyerOrderWebResponse(
     }
 
     if (session) {
-      const trackingPage = getOrderTrackingPage(db, orderNumber);
+      const trackingPage = await getOrderTrackingPage(db, orderNumber);
       if (trackingPage) {
         return htmlResponse(renderOrderTrackingPage(trackingPage, undefined, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET)));
       }
@@ -527,7 +530,7 @@ async function buyerOrderWebResponse(
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET, request?.contentType);
     if (csrfError) return csrfError;
 
-    const trackingPage = getOrderTrackingPage(db, orderNumber);
+    const trackingPage = await getOrderTrackingPage(db, orderNumber);
 
     if (!trackingPage?.payment) {
       return notFoundResponse("We could not find a payment for this order.");
@@ -557,7 +560,7 @@ async function buyerOrderWebResponse(
       return {
         status: 400,
         contentType: "text/html; charset=utf-8",
-        body: renderOrderTrackingPage(getOrderTrackingPage(db, orderNumber) ?? trackingPage, message, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET)),
+        body: renderOrderTrackingPage((await getOrderTrackingPage(db, orderNumber)) ?? trackingPage, message, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET)),
       };
     }
   }
@@ -581,14 +584,14 @@ async function buyerOrderWebResponse(
       return redirectResponse(orderTrackingPath(session.order));
     } catch (error) {
       const message = error instanceof Error ? error.message : "Review failed.";
-      const trackingPage = getOrderTrackingPage(db, orderNumber);
+      const trackingPage = await getOrderTrackingPage(db, orderNumber);
       return trackingPage
         ? { status: 400, contentType: "text/html; charset=utf-8", body: renderOrderTrackingPage(trackingPage, message, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET)) }
         : notFoundResponse("We could not find that order for review.");
     }
   }
 
-  const disputePage = getOrderDisputePage(db, orderNumber);
+  const disputePage = await getOrderDisputePage(db, orderNumber);
 
   if (!disputePage) {
     return notFoundResponse("We could not find that order for a return case.");
@@ -608,12 +611,12 @@ async function buyerOrderWebResponse(
     });
     let returnCase: ReturnCaseRecord;
     try {
-      returnCase = submitOrderDispute(db, disputePage, { ...form, evidenceUrls: [privateUploadPath(upload)] });
+      returnCase = await submitOrderDispute(db, disputePage, { ...form, evidenceUrls: [privateUploadPath(upload)] });
     } catch (error) {
       await removePrivateUpload(db, uploadStorage, upload.id);
       throw error;
     }
-    const updatedPage = getOrderDisputePage(db, disputePage.order.orderNumber);
+    const updatedPage = await getOrderDisputePage(db, disputePage.order.orderNumber);
     return {
       status: 201,
       contentType: "text/html; charset=utf-8",
@@ -634,7 +637,7 @@ async function adminWebResponse(
   rawBody: string,
   request: WebRequestContext | undefined,
 ): Promise<WebResponse> {
-  const session = adminSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET);
+  const session = await adminSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET);
   const csrfToken = session ? csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET) : undefined;
 
   if (parts.length === 3 && parts[1] === "uploads" && method === "GET") {
@@ -664,7 +667,7 @@ async function adminWebResponse(
     if (csrfError) return csrfError;
 
     try {
-      await submitAdminVerificationDecision(db, env, session, rawBody);
+      await submitAdminVerificationDecision(db, env, session, rawBody, request?.whatsappProvider);
       return redirectResponse("/admin/verification");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Merchant verification update failed.";
@@ -709,7 +712,7 @@ async function adminWebResponse(
     if (csrfError) return csrfError;
 
     try {
-      await submitAdminDisputeDecision(db, env, session, rawBody);
+      await submitAdminDisputeDecision(db, env, session, rawBody, request?.whatsappProvider);
       return redirectResponse("/admin/disputes");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Dispute update failed.";
@@ -749,7 +752,7 @@ async function adminWebResponse(
       return forbiddenResponse("Ops admin access is required.");
     }
 
-    return htmlResponse(renderAdminRiskPage(adminRiskPage(db), session));
+    return htmlResponse(renderAdminRiskPage(await adminRiskPage(db), session));
   }
 
   if (parts.length === 2 && parts[1] === "claim") {
@@ -758,8 +761,8 @@ async function adminWebResponse(
     }
 
     try {
-      const challenge = createAdminAuthChallenge(db, parseAdminClaimForm(rawBody).phoneNumber);
-      await sendAdminStepUpLink(db, env, challenge.phoneNumber, adminVerifyPath(challenge));
+      const challenge = await createAdminAuthChallenge(db, parseAdminClaimForm(rawBody).phoneNumber);
+      await sendAdminStepUpLink(db, env, challenge.phoneNumber, adminVerifyPath(challenge), challenge.id, request?.whatsappProvider);
       return { status: 202, contentType: "text/html; charset=utf-8", body: renderAdminStepUpSentPage(env, challenge.phoneNumber, adminVerifyPath(challenge)) };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Admin step-up failed.";
@@ -773,7 +776,7 @@ async function adminWebResponse(
     }
 
     try {
-      const verifiedSession = verifyAdminAuthChallenge(db, url.searchParams.get("token") ?? "");
+      const verifiedSession = await verifyAdminAuthChallenge(db, url.searchParams.get("token") ?? "");
       return redirectResponse("/admin", {
         "Set-Cookie": adminSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
       });
@@ -1094,12 +1097,13 @@ async function sellerWebResponse(
   cookieHeader: string | undefined,
   injectedIdentityProvider?: IdentityProvider,
   injectedLogisticsProvider?: LogisticsProvider,
+  injectedWhatsAppProvider?: WhatsAppProvider,
 ): Promise<WebResponse> {
-  const session = sellerSessionContext(db, cookieHeader, env.AUTH_SESSION_SECRET);
+  const session = await sellerSessionContext(db, cookieHeader, env.AUTH_SESSION_SECRET);
   const csrfToken = session ? csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET) : undefined;
 
   if (parts.length === 1 && method === "GET") {
-    return session ? htmlResponse(renderSellerDashboardPage(getSellerDashboardPage(db, session))) : htmlResponse(renderSellerClaimPage());
+    return session ? htmlResponse(renderSellerDashboardPage(await getSellerDashboardPage(db, session))) : htmlResponse(renderSellerClaimPage());
   }
 
   if (parts.length === 2 && parts[1] === "claim") {
@@ -1108,8 +1112,8 @@ async function sellerWebResponse(
     }
 
     try {
-      const challenge = createSellerAuthChallenge(db, parseSellerClaimForm(rawBody).phoneNumber);
-      await sendSellerMagicLink(db, env, challenge.phoneNumber, sellerVerifyPath(challenge));
+      const challenge = await createSellerAuthChallenge(db, parseSellerClaimForm(rawBody).phoneNumber);
+      await sendSellerMagicLink(db, env, challenge.phoneNumber, sellerVerifyPath(challenge), challenge.id, injectedWhatsAppProvider);
       return { status: 202, contentType: "text/html; charset=utf-8", body: renderSellerMagicLinkSentPage(env, challenge.phoneNumber, sellerVerifyPath(challenge)) };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Seller claim failed.";
@@ -1140,7 +1144,7 @@ async function sellerWebResponse(
 
     if (parts.length === 2 && method === "GET") {
       const filterStatus = parseOrderStatusFilter(url.searchParams.get("status"));
-      return htmlResponse(renderSellerOrdersPage(getSellerOrdersPage(db, session, { filterStatus }), undefined, csrfToken));
+      return htmlResponse(renderSellerOrdersPage(await getSellerOrdersPage(db, session, { filterStatus }), undefined, csrfToken));
     }
 
     if (parts.length === 3) {
@@ -1151,7 +1155,7 @@ async function sellerWebResponse(
         if (csrfError) return csrfError;
       }
 
-      const detailPage = getSellerOrderDetailPage(db, session, orderNumber);
+      const detailPage = await getSellerOrderDetailPage(db, session, orderNumber);
 
       if (!detailPage) {
         return notFoundResponse("We could not find that seller order.");
@@ -1162,17 +1166,17 @@ async function sellerWebResponse(
       }
 
       try {
-        await submitSellerOrderAction(db, detailPage, rawBody, injectedLogisticsProvider ?? createLogisticsProviderFromEnv(env));
+        await submitSellerOrderAction(db, detailPage, rawBody, injectedLogisticsProvider ?? createLogisticsProviderFromEnv(env), env.LOGISTICS_DELIVERY_MODE, `web:${session.session.id}:${detailPage.order.id}`);
         return redirectResponse(`/seller/orders/${encodeURIComponent(orderNumber)}`);
       } catch (error) {
         const message = error instanceof Error ? error.message : "Order update failed.";
-        return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerOrderDetailPage(getSellerOrderDetailPage(db, session, orderNumber) ?? detailPage, message, csrfToken) };
+        return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerOrderDetailPage((await getSellerOrderDetailPage(db, session, orderNumber)) ?? detailPage, message, csrfToken) };
       }
     }
   }
 
   if (parts.length === 2 && parts[1] === "payouts" && method === "GET") {
-    return session ? htmlResponse(renderSellerPayoutsPage(getSellerPayoutsPage(db, session))) : htmlResponse(renderSellerClaimPage());
+    return session ? htmlResponse(renderSellerPayoutsPage(await getSellerPayoutsPage(db, session))) : htmlResponse(renderSellerClaimPage());
   }
 
   if (parts.length === 2 && parts[1] === "payout-account") {
@@ -1180,7 +1184,7 @@ async function sellerWebResponse(
     if (!env.AUTH_SESSION_SECRET) return serverErrorResponse("Seller payout encryption is not configured.");
     const provider = injectedIdentityProvider ?? createIdentityProviderFromEnv(env);
     const page = async (): Promise<SellerPayoutAccountPage> => ({
-      ...getSellerDashboardPage(db, session),
+      ...await getSellerDashboardPage(db, session),
       accounts: payoutAccountsForMerchant(db, session.merchant.id),
       banks: await provider.listBanks(),
     });
@@ -1189,7 +1193,7 @@ async function sellerWebResponse(
       try {
         return htmlResponse(renderSellerPayoutAccountPage(await page(), undefined, csrfToken));
       } catch (error) {
-        return { status: 503, contentType: "text/html; charset=utf-8", body: renderSellerPayoutAccountPage({ ...getSellerDashboardPage(db, session), accounts: payoutAccountsForMerchant(db, session.merchant.id), banks: [] }, error instanceof Error ? error.message : "Bank list unavailable.", csrfToken) };
+        return { status: 503, contentType: "text/html; charset=utf-8", body: renderSellerPayoutAccountPage({ ...await getSellerDashboardPage(db, session), accounts: payoutAccountsForMerchant(db, session.merchant.id), banks: [] }, error instanceof Error ? error.message : "Bank list unavailable.", csrfToken) };
       }
     }
 
@@ -1201,7 +1205,7 @@ async function sellerWebResponse(
       if (intent === "resolve") {
         await submitMerchantPayoutAccount(db, { merchantId: session.merchant.id, bankCode: form.get("bankCode") ?? "", accountNumber: form.get("accountNumber") ?? "", encryptionSecret: env.AUTH_SESSION_SECRET, provider, actor: { actorType: "user", actorId: session.user.id } });
       } else if (intent === "confirm" || intent === "decline") {
-        confirmMerchantPayoutAccount(db, { merchantId: session.merchant.id, payoutAccountId: form.get("payoutAccountId") ?? "", confirm: intent === "confirm", actor: { actorType: "user", actorId: session.user.id } });
+        await confirmMerchantPayoutAccount(db, { merchantId: session.merchant.id, payoutAccountId: form.get("payoutAccountId") ?? "", confirm: intent === "confirm", actor: { actorType: "user", actorId: session.user.id } });
       } else {
         throw new Error("Choose a supported payout action.");
       }
@@ -1219,18 +1223,20 @@ async function sellerWebResponse(
     const segment = parseCustomerSegment(url.searchParams.get("segment"));
 
     if (method === "GET") {
-      return htmlResponse(renderSellerCustomersPage(getSellerCustomersPage(db, session, { segment }), undefined, csrfToken));
+      return htmlResponse(renderSellerCustomersPage(await getSellerCustomersPage(db, session, { segment }), undefined, csrfToken));
     }
 
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
     if (csrfError) return csrfError;
 
     try {
-      await submitSellerCustomerFollowUp(db, getSellerCustomersPage(db, session, { segment }), rawBody, whatsappProviderForEnv(env));
+      const sourceId = `seller-follow-up:${session.session.id}:${randomUUID()}`;
+      await submitSellerCustomerFollowUp(db, await getSellerCustomersPage(db, session, { segment }), rawBody,
+        notificationWhatsAppProvider(db, env, sourceId, session.merchant.id, injectedWhatsAppProvider));
       return redirectResponse(segment ? `/seller/customers?segment=${encodeURIComponent(segment)}` : "/seller/customers");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Follow-up failed.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerCustomersPage(getSellerCustomersPage(db, session, { segment }), message, csrfToken) };
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerCustomersPage(await getSellerCustomersPage(db, session, { segment }), message, csrfToken) };
     }
   }
 
@@ -1240,33 +1246,33 @@ async function sellerWebResponse(
     }
 
     if (method === "GET") {
-      return htmlResponse(renderSellerCataloguePage(getSellerCataloguePage(db, session), undefined, csrfToken));
+      return htmlResponse(renderSellerCataloguePage(await getSellerCataloguePage(db, session), undefined, csrfToken));
     }
 
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
     if (csrfError) return csrfError;
 
     try {
-      submitSellerCatalogueAction(db, getSellerCataloguePage(db, session), rawBody);
+      submitSellerCatalogueAction(db, await getSellerCataloguePage(db, session), rawBody);
       return redirectResponse("/seller/catalogue");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Catalogue update failed.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerCataloguePage(getSellerCataloguePage(db, session), message, csrfToken) };
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerCataloguePage(await getSellerCataloguePage(db, session), message, csrfToken) };
     }
   }
 
   return notFoundResponse("That seller dashboard page does not exist yet.");
 }
 
-export function getSellerDashboardPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): SellerDashboardPage {
-  const store = storeForMerchant(db, session.merchant.id);
+export async function getSellerDashboardPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): Promise<SellerDashboardPage> {
+  const store = await storeForMerchant(db, session.merchant.id);
 
   return {
     merchant: session.merchant,
     store,
     user: session.user,
     payoutAccount: activePayoutAccountForMerchant(db, session.merchant.id),
-    catalogue: store ? catalogueSummaryForStore(db, store.id) : { totalProducts: 0, publishedProducts: 0, activeVariants: 0, availableForSale: 0 },
+    catalogue: store ? await catalogueSummaryForStore(db, store.id) : { totalProducts: 0, publishedProducts: 0, activeVariants: 0, availableForSale: 0 },
   };
 }
 
@@ -1292,79 +1298,79 @@ export function renderSellerPayoutAccountPage(page: SellerPayoutAccountPage, err
   );
 }
 
-export function getSellerCataloguePage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): SellerCataloguePage {
-  const dashboard = getSellerDashboardPage(db, session);
+export async function getSellerCataloguePage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): Promise<SellerCataloguePage> {
+  const dashboard = await getSellerDashboardPage(db, session);
 
   return {
     ...dashboard,
-    items: dashboard.store ? sellerCatalogueForStore(db, dashboard.store.id) : [],
+    items: dashboard.store ? await sellerCatalogueForStore(db, dashboard.store.id) : [],
   };
 }
 
-export function getSellerOrdersPage(
+export async function getSellerOrdersPage(
   db: AppDatabase,
   session: { merchant: MerchantRecord; user: UserRecord },
   options: { filterStatus?: OrderStatus } = {},
-): SellerOrdersPage {
-  const dashboard = getSellerDashboardPage(db, session);
-  const allOrders = ordersForMerchant(db, session.merchant.id);
-  const orders = options.filterStatus ? ordersForMerchant(db, session.merchant.id, { status: options.filterStatus }) : allOrders;
+): Promise<SellerOrdersPage> {
+  const dashboard = await getSellerDashboardPage(db, session);
+  const allOrders = await ordersForMerchant(db, session.merchant.id);
+  const orders = options.filterStatus ? await ordersForMerchant(db, session.merchant.id, { status: options.filterStatus }) : allOrders;
 
   return {
     ...dashboard,
     filterStatus: options.filterStatus,
-    orders: orders.map((order) => sellerOrderListItem(db, order)),
+    orders: await Promise.all(orders.map((order) => sellerOrderListItem(db, order))),
     statusCounts: statusCounts(allOrders),
   };
 }
 
-export function getSellerOrderDetailPage(
+export async function getSellerOrderDetailPage(
   db: AppDatabase,
   session: { merchant: MerchantRecord; user: UserRecord },
   orderNumber: string,
-): SellerOrderDetailPage | undefined {
-  const order = getMerchantOrderByNumber(db, session.merchant.id, orderNumber);
+): Promise<SellerOrderDetailPage | undefined> {
+  const order = await getMerchantOrderByNumber(db, session.merchant.id, orderNumber);
 
   if (!order) {
     return undefined;
   }
 
-  const dashboard = getSellerDashboardPage(db, session);
+  const dashboard = await getSellerDashboardPage(db, session);
   const shipment = shipmentForOrder(db, order.id);
 
   return {
     ...dashboard,
-    ...sellerOrderListItem(db, order),
-    orderStore: getStore(db, order.storeId),
+    ...await sellerOrderListItem(db, order),
+    orderStore: await getStore(db, order.storeId),
     trackingEvents: shipment ? trackingEventsForShipment(db, shipment.id) : [],
     pendingQuote: latestPendingShipmentQuote(db, order.id),
   };
 }
 
-export function getSellerPayoutsPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): SellerPayoutsPage {
+export async function getSellerPayoutsPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): Promise<SellerPayoutsPage> {
   return {
-    ...getSellerDashboardPage(db, session),
-    ledger: payoutLedgerForMerchant(db, session.merchant.id),
-    riskFlags: riskFlagsForMerchant(db, session.merchant.id),
+    ...await getSellerDashboardPage(db, session),
+    ledger: await payoutLedgerForMerchant(db, session.merchant.id),
+    riskFlags: await riskFlagsForMerchant(db, session.merchant.id),
   };
 }
 
-export function getSellerCustomersPage(
+export async function getSellerCustomersPage(
   db: AppDatabase,
   session: { merchant: MerchantRecord; user: UserRecord },
   options: { segment?: SellerCustomerSegment } = {},
-): SellerCustomersPage {
-  const allCustomers = sellerCustomersForMerchant(db, session.merchant.id);
+): Promise<SellerCustomersPage> {
+  const allCustomers = await sellerCustomersForMerchant(db, session.merchant.id);
 
   return {
-    ...getSellerDashboardPage(db, session),
+    ...await getSellerDashboardPage(db, session),
     counts: sellerCustomerSegmentCounts(allCustomers),
-    customers: sellerCustomersForMerchant(db, session.merchant.id, { segment: options.segment }),
+    customers: await sellerCustomersForMerchant(db, session.merchant.id, { segment: options.segment }),
     segment: options.segment,
   };
 }
 
-export async function submitSellerOrderAction(db: AppDatabase, page: SellerOrderDetailPage, rawBody: string, logisticsProvider?: LogisticsProvider): Promise<void> {
+export async function submitSellerOrderAction(db: AppDatabase, page: SellerOrderDetailPage, rawBody: string, logisticsProvider?: LogisticsProvider, logisticsDeliveryMode?: "direct" | "outbox", traceId?: string): Promise<void> {
   const form = new URLSearchParams(rawBody);
   const intent = required(form.get("intent") ?? undefined, "Order action");
   const action = nextSellerOrderAction(page.order, page.pendingQuote);
@@ -1379,6 +1385,8 @@ export async function submitSellerOrderAction(db: AppDatabase, page: SellerOrder
     order: page.order,
     intent: action.intent,
     logisticsProvider,
+    logisticsDeliveryMode,
+    traceId,
   });
 }
 
@@ -2096,7 +2104,7 @@ export async function submitSellerCustomerFollowUp(db: AppDatabase, page: Seller
   const form = new URLSearchParams(rawBody);
   const buyerId = required(form.get("buyerId") ?? undefined, "Buyer");
   const template = parseFollowUpTemplate(form.get("template"));
-  const customer = sellerCustomerForMerchant(db, page.merchant.id, buyerId);
+  const customer = await sellerCustomerForMerchant(db, page.merchant.id, buyerId);
 
   if (!customer) {
     throw new Error("Customer is not linked to this seller.");
@@ -2109,8 +2117,8 @@ export async function submitSellerCustomerFollowUp(db: AppDatabase, page: Seller
   });
 }
 
-export function getOrderTrackingPage(db: AppDatabase, orderNumber: string): OrderTrackingPage | undefined {
-  const order = getOrderByNumber(db, orderNumber);
+export async function getOrderTrackingPage(db: AppDatabase, orderNumber: string): Promise<OrderTrackingPage | undefined> {
+  const order = await getOrderByNumber(db, orderNumber);
 
   if (!order) {
     return undefined;
@@ -2121,8 +2129,8 @@ export function getOrderTrackingPage(db: AppDatabase, orderNumber: string): Orde
 
   return {
     order,
-    merchant: getMerchant(db, order.merchantId),
-    store: getStore(db, order.storeId),
+    merchant: await getMerchant(db, order.merchantId),
+    store: await getStore(db, order.storeId),
     payment,
     paymentReceipt: payment ? latestPaymentReceiptForPayment(db, payment.id) : undefined,
     review: reviewForOrder(db, order.id),
@@ -2204,8 +2212,8 @@ export function renderOrderTrackingPage(page: OrderTrackingPage, error?: string,
   );
 }
 
-export function getOrderDisputePage(db: AppDatabase, orderNumber: string): OrderDisputePage | undefined {
-  const trackingPage = getOrderTrackingPage(db, orderNumber);
+export async function getOrderDisputePage(db: AppDatabase, orderNumber: string): Promise<OrderDisputePage | undefined> {
+  const trackingPage = await getOrderTrackingPage(db, orderNumber);
 
   if (!trackingPage) {
     return undefined;
@@ -2309,8 +2317,8 @@ export function renderReturnCaseStatusPage(page: OrderDisputePage): string {
   );
 }
 
-export function submitOrderDispute(db: AppDatabase, page: OrderDisputePage, input: DisputeInput): ReturnCaseRecord {
-  return openReturnCase(db, {
+export async function submitOrderDispute(db: AppDatabase, page: OrderDisputePage, input: DisputeInput): Promise<ReturnCaseRecord> {
+  return await openReturnCase(db, {
     orderId: page.order.id,
     buyerPhoneNumber: input.buyerPhoneNumber,
     type: input.type,
@@ -2319,9 +2327,9 @@ export function submitOrderDispute(db: AppDatabase, page: OrderDisputePage, inpu
   });
 }
 
-export function submitCheckout(db: AppDatabase, page: PublicProductPage, input: CheckoutInput): CheckoutResult {
-  return runInTransaction(db, () => {
-    const buyer = findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
+export async function submitCheckout(db: AppDatabase, page: PublicProductPage, input: CheckoutInput): Promise<CheckoutResult> {
+  return await db.transaction(async () => {
+    const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
     const address = createAddress(db, {
       userId: buyer.id,
       recipientName: input.buyerName,
@@ -2340,7 +2348,7 @@ export function submitCheckout(db: AppDatabase, page: PublicProductPage, input: 
       actor: { actorType: "user", actorId: buyer.id },
     });
     attributeCheckoutOrder(db, input.affiliateCode, order.id, buyer.id);
-    const payment = initiatePayment(db, {
+    const payment = await initiatePayment(db, {
       orderId: order.id,
       method: input.paymentMethod,
       actor: { actorType: "user", actorId: buyer.id },
@@ -2355,9 +2363,9 @@ export function submitCheckout(db: AppDatabase, page: PublicProductPage, input: 
   });
 }
 
-export function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, input: GroupDealJoinInput): GroupDealJoinResult {
-  return runInTransaction(db, () => {
-    const buyer = findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
+export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, input: GroupDealJoinInput): Promise<GroupDealJoinResult> {
+  return await db.transaction(async () => {
+    const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
     const address = createAddress(db, {
       userId: buyer.id,
       recipientName: input.buyerName,
@@ -2378,11 +2386,11 @@ export function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, input:
 
 export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, page: PublicProductPage, input: CheckoutInput): Promise<CheckoutResult> {
   if (env.MOCK_PAYMENT_PROVIDER) {
-    return submitCheckout(db, page, input);
+    return await submitCheckout(db, page, input);
   }
 
-  const created = runInTransaction(db, () => {
-    const buyer = findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
+  const created = await db.transaction(async () => {
+    const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
     const address = createAddress(db, {
       userId: buyer.id,
       recipientName: input.buyerName,
@@ -2406,13 +2414,23 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
   });
 
   try {
-    const payment = await initiatePaymentAsync(db, {
-      orderId: created.order.id,
-      method: "payment_link",
-      provider: createPaymentProviderFromEnv(env),
-      callbackUrl: new URL(orderTrackingPath(created.order), env.APP_URL).toString(),
-      actor: { actorType: "user", actorId: created.buyer.id },
-    });
+    const provider = createPaymentProviderFromEnv(env);
+    const payment = env.PAYMENT_DELIVERY_MODE === "outbox"
+      ? queuePaymentInitialization(db, {
+          orderId: created.order.id,
+          method: "payment_link",
+          provider,
+          callbackUrl: new URL(orderTrackingPath(created.order), env.APP_URL).toString(),
+          actor: { actorType: "user", actorId: created.buyer.id },
+          traceId: `web-checkout:${created.order.id}`,
+        })
+      : await initiatePaymentAsync(db, {
+          orderId: created.order.id,
+          method: "payment_link",
+          provider,
+          callbackUrl: new URL(orderTrackingPath(created.order), env.APP_URL).toString(),
+          actor: { actorType: "user", actorId: created.buyer.id },
+        });
 
     return {
       ...created,
@@ -2456,8 +2474,21 @@ function cancelCheckoutOrder(db: AppDatabase, orderId: string, buyerId: string):
   }
 }
 
-function whatsappProviderForEnv(env: RuntimeEnv): WhatsAppProvider | undefined {
-  return env.MOCK_WHATSAPP_PROVIDER ? undefined : createMetaWhatsAppProviderFromEnv(env);
+function whatsappProviderForEnv(env: RuntimeEnv, injected?: WhatsAppProvider): WhatsAppProvider {
+  return injected ?? (env.MOCK_WHATSAPP_PROVIDER ? mockWhatsAppProvider : createMetaWhatsAppProviderFromEnv(env));
+}
+
+function notificationWhatsAppProvider(
+  db: AppDatabase,
+  env: RuntimeEnv,
+  sourceEventId: string,
+  aggregateId: string,
+  injected?: WhatsAppProvider,
+): WhatsAppProvider {
+  const provider = whatsappProviderForEnv(env, injected);
+  return env.WHATSAPP_DELIVERY_MODE === "outbox"
+    ? createOutboxWhatsAppProvider(db, provider, { sourceEventId, aggregateId, traceId: `web:${sourceEventId}` })
+    : provider;
 }
 
 function parseSellerClaimForm(rawBody: string): { phoneNumber: string } {
@@ -2491,24 +2522,22 @@ function parseReviewForm(rawBody: string): ReviewInput {
   };
 }
 
-async function sendBuyerOrderMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, orderNumber: string, verifyPath: string): Promise<void> {
+async function sendBuyerOrderMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, orderNumber: string, verifyPath: string, challengeId: string, injected?: WhatsAppProvider): Promise<void> {
   const link = new URL(verifyPath, env.APP_URL).toString();
 
   await sendWhatsAppMessage(db, {
     toPhoneNumber: phoneNumber,
     ...whatsAppCta(`Secure tracking for order ${orderNumber} is ready. This link expires in 15 minutes.`, "Track order", link),
-    provider: whatsappProviderForEnv(env),
+    provider: notificationWhatsAppProvider(db, env, `buyer-order-challenge:${challengeId}`, orderNumber, injected),
   });
 }
 
-async function sendSellerMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, verifyPath: string): Promise<void> {
+async function sendSellerMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, verifyPath: string, challengeId: string, injected?: WhatsAppProvider): Promise<void> {
   const link = new URL(verifyPath, env.APP_URL).toString();
-  const provider = env.MOCK_WHATSAPP_PROVIDER ? undefined : createMetaWhatsAppProviderFromEnv(env);
-
   await sendWhatsAppMessage(db, {
     toPhoneNumber: phoneNumber,
     ...whatsAppCta("Your secure Neo seller dashboard link is ready.", "Open dashboard", link),
-    provider,
+    provider: notificationWhatsAppProvider(db, env, `seller-challenge:${challengeId}`, phoneNumber, injected),
   });
 }
 
@@ -2519,9 +2548,9 @@ function parseAdminClaimForm(rawBody: string): { phoneNumber: string } {
   };
 }
 
-async function submitAdminVerificationDecision(db: AppDatabase, env: RuntimeEnv, session: AdminSessionContext, rawBody: string): Promise<void> {
+async function submitAdminVerificationDecision(db: AppDatabase, env: RuntimeEnv, session: AdminSessionContext, rawBody: string, injected?: WhatsAppProvider): Promise<void> {
   const form = parseAdminVerificationForm(rawBody);
-  const merchant = applyMerchantVerificationDecision(db, {
+  const merchant = await applyMerchantVerificationDecision(db, {
     actor: { actorType: "admin", actorId: session.user.id },
     decision: form.decision,
     merchantId: form.merchantId,
@@ -2531,7 +2560,7 @@ async function submitAdminVerificationDecision(db: AppDatabase, env: RuntimeEnv,
   await sendWhatsAppMessage(db, {
     toPhoneNumber: merchant.whatsappNumber,
     ...sellerWhatsAppActions(merchantVerificationNotificationBody(merchant, form.decision, form.note)),
-    provider: whatsappProviderForEnv(env),
+    provider: notificationWhatsAppProvider(db, env, `merchant-verification:${merchant.id}:${merchant.verificationStatus}`, merchant.id, injected),
   });
 }
 
@@ -2569,7 +2598,7 @@ function submitAdminPrivacyReview(db: AppDatabase, session: AdminSessionContext,
   });
 }
 
-async function submitAdminDisputeDecision(db: AppDatabase, env: RuntimeEnv, session: AdminSessionContext, rawBody: string): Promise<void> {
+async function submitAdminDisputeDecision(db: AppDatabase, env: RuntimeEnv, session: AdminSessionContext, rawBody: string, injected?: WhatsAppProvider): Promise<void> {
   const form = parseAdminDisputeForm(rawBody);
   const returnCase = resolveReturnCase(db, {
     actor: { actorType: "admin", actorId: session.user.id },
@@ -2579,10 +2608,10 @@ async function submitAdminDisputeDecision(db: AppDatabase, env: RuntimeEnv, sess
     returnCaseId: form.returnCaseId,
   });
   const order = getOrder(db, returnCase.orderId);
-  const buyer = getUser(db, returnCase.buyerId);
-  const merchant = getMerchant(db, returnCase.merchantId);
+  const buyer = await getUser(db, returnCase.buyerId);
+  const merchant = await getMerchant(db, returnCase.merchantId);
   const body = adminDisputeNotificationBody(returnCase, order, merchant);
-  const provider = whatsappProviderForEnv(env);
+  const provider = notificationWhatsAppProvider(db, env, `dispute:${returnCase.id}:${returnCase.status}`, returnCase.id, injected);
 
   await sendWhatsAppMessage(db, {
     toPhoneNumber: buyer.phoneNumber,
@@ -2656,14 +2685,12 @@ function parseAdminDisputeForm(rawBody: string): { merchantResponse?: string; re
   };
 }
 
-async function sendAdminStepUpLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, verifyPath: string): Promise<void> {
+async function sendAdminStepUpLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, verifyPath: string, challengeId: string, injected?: WhatsAppProvider): Promise<void> {
   const link = new URL(verifyPath, env.APP_URL).toString();
-  const provider = env.MOCK_WHATSAPP_PROVIDER ? undefined : createMetaWhatsAppProviderFromEnv(env);
-
   await sendWhatsAppMessage(db, {
     toPhoneNumber: phoneNumber,
     ...whatsAppCta("Your secure Neo admin step-up link is ready.", "Continue securely", link),
-    provider,
+    provider: notificationWhatsAppProvider(db, env, `admin-challenge:${challengeId}`, phoneNumber, injected),
   });
 }
 
@@ -3153,12 +3180,12 @@ function payoutItemCard(item: PayoutLedgerItem): string {
   `;
 }
 
-function sellerOrderListItem(db: AppDatabase, order: OrderRecord): SellerOrderListItem {
+async function sellerOrderListItem(db: AppDatabase, order: OrderRecord): Promise<SellerOrderListItem> {
   const shipment = shipmentForOrder(db, order.id);
 
   return {
     order,
-    buyer: getUser(db, order.buyerId),
+    buyer: await getUser(db, order.buyerId),
     payment: paymentForOrder(db, order.id),
     shipment,
   };
@@ -4026,11 +4053,11 @@ function parseWholeNumberInput(value: string | undefined, label: string): number
   return amount;
 }
 
-function findOrCreateBuyer(db: AppDatabase, phoneNumber: string, buyerName: string): UserRecord {
-  const existing = findUserByPhoneNumber(db, phoneNumber);
+async function findOrCreateBuyer(db: AppDatabase, phoneNumber: string, buyerName: string): Promise<UserRecord> {
+  const existing = await findUserByPhoneNumber(db, phoneNumber);
 
   if (existing) {
-    return existing.roles.includes("buyer") ? existing : addUserRole(db, existing.id, "buyer");
+    return existing.roles.includes("buyer") ? existing : await addUserRole(db, existing.id, "buyer");
   }
 
   return createUser(db, {

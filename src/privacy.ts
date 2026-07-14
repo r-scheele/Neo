@@ -33,7 +33,7 @@ export function createPrivacyDeletionRequest(
   input: { userId: string; phoneNumber: string },
 ): { request: PrivacyRequestRecord; duplicate: boolean } {
   const existing = db
-    .prepare("SELECT * FROM privacy_requests WHERE phone_number = ? AND request_type = 'deletion' AND status IN ('pending', 'in_review') ORDER BY requested_at DESC LIMIT 1")
+    .prepare("SELECT * FROM privacy_requests WHERE phone_number = $1 AND request_type = 'deletion' AND status IN ('pending', 'in_review') ORDER BY requested_at DESC LIMIT 1")
     .get(input.phoneNumber) as PrivacyRequestRow | undefined;
 
   if (existing) return { request: mapPrivacyRequest(existing), duplicate: true };
@@ -50,7 +50,7 @@ export function createPrivacyDeletionRequest(
 
   db.prepare(
     `INSERT INTO privacy_requests (id, user_id, phone_number, request_type, status, confirmation_code, requested_at)
-     VALUES (?, ?, ?, 'deletion', 'pending', ?, ?)`,
+     VALUES ($1, $2, $3, 'deletion', 'pending', $4, $5)`,
   ).run(request.id, request.userId, request.phoneNumber, request.confirmationCode, request.requestedAt);
 
   insertAuditLog(db, {
@@ -67,7 +67,7 @@ export function createPrivacyDeletionRequest(
 
 export function privacyDeletionRequestForPhone(db: AppDatabase, phoneNumber: string): PrivacyRequestRecord | undefined {
   const row = db
-    .prepare("SELECT * FROM privacy_requests WHERE phone_number = ? AND request_type = 'deletion' ORDER BY requested_at DESC LIMIT 1")
+    .prepare("SELECT * FROM privacy_requests WHERE phone_number = $1 AND request_type = 'deletion' ORDER BY requested_at DESC LIMIT 1")
     .get(phoneNumber) as PrivacyRequestRow | undefined;
   return row ? mapPrivacyRequest(row) : undefined;
 }
@@ -92,7 +92,7 @@ export function reviewPrivacyRequest(
   if (before.status === "completed" || before.status === "rejected") throw new Error("This privacy request is already closed.");
 
   const resolvedAt = input.status === "completed" || input.status === "rejected" ? new Date().toISOString() : undefined;
-  db.prepare("UPDATE privacy_requests SET status = ?, resolved_at = ?, resolution_notes = ? WHERE id = ?").run(input.status, resolvedAt ?? null, notes, before.id);
+  db.prepare("UPDATE privacy_requests SET status = $1, resolved_at = $2, resolution_notes = $3 WHERE id = $4").run(input.status, resolvedAt ?? null, notes, before.id);
   const after = privacyRequestById(db, before.id);
 
   insertAuditLog(db, {
@@ -108,7 +108,7 @@ export function reviewPrivacyRequest(
 }
 
 function privacyRequestById(db: AppDatabase, id: string): PrivacyRequestRecord {
-  const row = db.prepare("SELECT * FROM privacy_requests WHERE id = ?").get(id) as PrivacyRequestRow | undefined;
+  const row = db.prepare("SELECT * FROM privacy_requests WHERE id = $1").get(id) as PrivacyRequestRow | undefined;
   if (!row) throw new Error(`Privacy request not found: ${id}`);
   return mapPrivacyRequest(row);
 }

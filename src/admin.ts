@@ -191,8 +191,8 @@ export function adminDisputeCentrePage(db: AppDatabase): AdminDisputeCentrePage 
   };
 }
 
-export function adminRiskPage(db: AppDatabase): AdminRiskPage {
-  const merchants = riskMerchantRows(db);
+export async function adminRiskPage(db: AppDatabase): Promise<AdminRiskPage> {
+  const merchants = await riskMerchantRows(db);
   const flags = merchants.flatMap((merchant) => merchant.flags);
 
   return {
@@ -206,7 +206,7 @@ export function adminRiskPage(db: AppDatabase): AdminRiskPage {
   };
 }
 
-export function applyMerchantVerificationDecision(
+export async function applyMerchantVerificationDecision(
   db: AppDatabase,
   input: {
     actor: AuditActor;
@@ -214,9 +214,9 @@ export function applyMerchantVerificationDecision(
     merchantId: string;
     note?: string;
   },
-): MerchantRecord {
+): Promise<MerchantRecord> {
   const nextStatus = verificationStatusForDecision(input.decision);
-  return updateMerchantVerificationStatus(db, input.merchantId, nextStatus, input.actor, input.note);
+  return await updateMerchantVerificationStatus(db, input.merchantId, nextStatus, input.actor, input.note);
 }
 
 export function merchantVerificationNotificationBody(merchant: MerchantRecord, decision: MerchantVerificationDecision, note?: string): string {
@@ -240,9 +240,9 @@ function merchantRows(db: AppDatabase, query: string, like: string, limit = 20):
        FROM merchants m
        JOIN users u ON u.id = m.owner_user_id
        LEFT JOIN stores s ON s.merchant_id = m.id
-       WHERE ? = '' OR m.business_name LIKE ? OR m.whatsapp_number LIKE ? OR u.phone_number LIKE ?
+       WHERE $1 = '' OR m.business_name LIKE $2 OR m.whatsapp_number LIKE $3 OR u.phone_number LIKE $4
        ORDER BY m.created_at DESC, m.rowid DESC
-       LIMIT ?`,
+       LIMIT $5`,
     )
     .all(query, like, like, like, limit)
     .map((row) => {
@@ -334,7 +334,7 @@ function orderRows(db: AppDatabase, query: string, like: string): AdminOrderRow[
        FROM orders o
        JOIN merchants m ON m.id = o.merchant_id
        JOIN users b ON b.id = o.buyer_id
-       WHERE ? = '' OR o.order_number LIKE ? OR m.business_name LIKE ? OR b.phone_number LIKE ?
+       WHERE $1 = '' OR o.order_number LIKE $2 OR m.business_name LIKE $3 OR b.phone_number LIKE $4
        ORDER BY o.created_at DESC, o.rowid DESC
        LIMIT 20`,
     )
@@ -360,7 +360,7 @@ function paymentRows(db: AppDatabase, query: string, like: string): AdminPayment
        FROM payments p
        JOIN orders o ON o.id = p.order_id
        JOIN merchants m ON m.id = o.merchant_id
-       WHERE ? = '' OR p.neo_reference LIKE ? OR p.provider_reference LIKE ? OR o.order_number LIKE ? OR m.business_name LIKE ?
+       WHERE $1 = '' OR p.neo_reference LIKE $2 OR p.provider_reference LIKE $3 OR o.order_number LIKE $4 OR m.business_name LIKE $5
        ORDER BY p.created_at DESC, p.rowid DESC
        LIMIT 20`,
     )
@@ -489,7 +489,7 @@ function shipmentRows(db: AppDatabase, query: string, like: string): AdminShipme
        FROM shipments s
        JOIN orders o ON o.id = s.order_id
        JOIN merchants m ON m.id = o.merchant_id
-       WHERE ? = '' OR s.tracking_number LIKE ? OR o.order_number LIKE ? OR m.business_name LIKE ?
+       WHERE $1 = '' OR s.tracking_number LIKE $2 OR o.order_number LIKE $3 OR m.business_name LIKE $4
        ORDER BY s.created_at DESC, s.rowid DESC
        LIMIT 20`,
     )
@@ -570,16 +570,16 @@ function disputeRows(db: AppDatabase): AdminDisputeRow[] {
     });
 }
 
-function riskMerchantRows(db: AppDatabase): AdminRiskMerchantRow[] {
-  return merchantRows(db, "", "%%", 50)
-    .map((merchant) => {
-      const flags = riskFlagsForMerchant(db, merchant.id);
+async function riskMerchantRows(db: AppDatabase): Promise<AdminRiskMerchantRow[]> {
+  return (await Promise.all(merchantRows(db, "", "%%", 50)
+    .map(async (merchant) => {
+      const flags = await riskFlagsForMerchant(db, merchant.id);
       return {
         ...merchant,
         flags,
         holdPayouts: flags.some((flag) => flag.holdPayouts),
       };
-    })
+    })))
     .filter((merchant) => merchant.flags.length > 0);
 }
 
@@ -588,7 +588,7 @@ function auditRows(db: AppDatabase, query: string, like: string): AdminAuditRow[
     .prepare(
       `SELECT actor_type, actor_id, action, entity_type, entity_id, created_at
        FROM audit_logs
-       WHERE ? = '' OR action LIKE ? OR entity_type LIKE ? OR entity_id LIKE ? OR actor_id LIKE ?
+       WHERE $1 = '' OR action LIKE $2 OR entity_type LIKE $3 OR entity_id LIKE $4 OR actor_id LIKE $5
        ORDER BY created_at DESC, rowid DESC
        LIMIT 20`,
     )
@@ -612,7 +612,7 @@ function count(db: AppDatabase, table: "audit_logs" | "merchants" | "orders" | "
 }
 
 function merchantVerificationCount(db: AppDatabase, status: MerchantVerificationStatus): number {
-  const row = db.prepare("SELECT COUNT(*) AS count FROM merchants WHERE verification_status = ?").get(status) as { count: number };
+  const row = db.prepare("SELECT COUNT(*) AS count FROM merchants WHERE verification_status = $1").get(status) as { count: number };
   return row.count;
 }
 
@@ -640,7 +640,7 @@ function paymentReconciliationCount(db: AppDatabase): number {
 }
 
 function paymentStatusCount(db: AppDatabase, statuses: string[]): number {
-  const placeholders = statuses.map(() => "?").join(", ");
+  const placeholders = statuses.map((_, index) => `$${index + 1}`).join(", ");
   const row = db.prepare(`SELECT COUNT(*) AS count FROM payments WHERE status IN (${placeholders})`).get(...statuses) as { count: number };
   return row.count;
 }
@@ -653,7 +653,7 @@ function disputeReviewCount(db: AppDatabase): number {
 }
 
 function disputeStatusCount(db: AppDatabase, statuses: string[]): number {
-  const placeholders = statuses.map(() => "?").join(", ");
+  const placeholders = statuses.map((_, index) => `$${index + 1}`).join(", ");
   const row = db.prepare(`SELECT COUNT(*) AS count FROM return_cases WHERE status IN (${placeholders})`).get(...statuses) as { count: number };
   return row.count;
 }

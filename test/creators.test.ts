@@ -16,14 +16,14 @@ import {
 } from "../src/creators";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
 
-test("creates a creator profile without requiring a merchant", () => {
-  withCreatorDb((db) => {
+test("creates a creator profile without requiring a merchant", async () => {
+  await withCreatorDb(async (db) => {
     const user = createUser(db, {
       phoneNumber: "+2348091112222",
       name: "Ada Creator",
       roles: ["buyer"],
     });
-    const creator = createCreatorProfile(db, {
+    const creator = await createCreatorProfile(db, {
       actor: { actorType: "user", actorId: user.id },
       displayName: "Ada Styles",
       handle: "@Ada_Styles",
@@ -38,19 +38,19 @@ test("creates a creator profile without requiring a merchant", () => {
     assert.equal(creator.payoutAccountStatus, "unsubmitted");
     assert.equal(creatorForUser(db, user.id)?.id, creator.id);
     assert.equal(creatorByHandle(db, "ADA_STYLES")?.id, creator.id);
-    assert.deepEqual(getUser(db, user.id).roles, ["buyer", "creator"]);
+    assert.deepEqual((await getUser(db, user.id)).roles, ["buyer", "creator"]);
     assert.equal(merchantCount, 0);
     assert.equal(logs.at(-1)?.action, "creator.created");
   });
 });
 
-test("creator payout and verification review states are auditable", () => {
-  withCreatorDb((db) => {
+test("creator payout and verification review states are auditable", async () => {
+  await withCreatorDb(async (db) => {
     const user = createUser(db, {
       phoneNumber: "+2348091113333",
       roles: ["creator"],
     });
-    const creator = createCreatorProfile(db, {
+    const creator = await createCreatorProfile(db, {
       actor: { actorType: "user", actorId: user.id },
       displayName: "Bola Finds",
       handle: "bola-finds",
@@ -85,8 +85,8 @@ test("creator payout and verification review states are auditable", () => {
   });
 });
 
-test("creator profile writes are scoped to the creator or admin", () => {
-  withCreatorDb((db) => {
+test("creator profile writes are scoped to the creator or admin", async () => {
+  await withCreatorDb(async (db) => {
     const user = createUser(db, {
       phoneNumber: "+2348091114444",
       roles: ["buyer"],
@@ -95,7 +95,7 @@ test("creator profile writes are scoped to the creator or admin", () => {
       phoneNumber: "+2348091115555",
       roles: ["buyer"],
     });
-    const creator = createCreatorProfile(db, {
+    const creator = await createCreatorProfile(db, {
       actor: { actorType: "user", actorId: user.id },
       displayName: "Chi Content",
       handle: "chi_content",
@@ -123,8 +123,8 @@ test("creator profile writes are scoped to the creator or admin", () => {
   });
 });
 
-test("creator handles are unique and validated", () => {
-  withCreatorDb((db) => {
+test("creator handles are unique and validated", async () => {
+  await withCreatorDb(async (db) => {
     const first = createUser(db, {
       phoneNumber: "+2348091116666",
       roles: ["buyer"],
@@ -134,15 +134,15 @@ test("creator handles are unique and validated", () => {
       roles: ["buyer"],
     });
 
-    createCreatorProfile(db, {
+    await createCreatorProfile(db, {
       actor: { actorType: "user", actorId: first.id },
       displayName: "First Creator",
       handle: "first-creator",
       userId: first.id,
     });
 
-    assert.throws(
-      () =>
+    await assert.rejects(
+      async () =>
         createCreatorProfile(db, {
           actor: { actorType: "user", actorId: second.id },
           displayName: "Handle Clash",
@@ -151,8 +151,8 @@ test("creator handles are unique and validated", () => {
         }),
       /constraint/i,
     );
-    assert.throws(
-      () =>
+    await assert.rejects(
+      async () =>
         createCreatorProfile(db, {
           actor: { actorType: "user", actorId: second.id },
           displayName: "Bad Handle",
@@ -164,13 +164,13 @@ test("creator handles are unique and validated", () => {
   });
 });
 
-function withCreatorDb(fn: (db: AppDatabase) => void): void {
+async function withCreatorDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-creators-"));
   const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
 
   try {
     runMigrations(db);
-    fn(db);
+    await fn(db);
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

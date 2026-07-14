@@ -24,11 +24,11 @@ test("seller resolves and confirms a masked payout account without granting full
     assert.equal(JSON.stringify(pending).includes("0123456789"), false);
     assert.equal(decryptMerchantPayoutAccountNumber(db, merchant.id, pending.id, "test-encryption-secret"), "0123456789");
 
-    const confirmed = confirmMerchantPayoutAccount(db, { merchantId: merchant.id, payoutAccountId: pending.id, confirm: true, actor });
+    const confirmed = await confirmMerchantPayoutAccount(db, { merchantId: merchant.id, payoutAccountId: pending.id, confirm: true, actor });
     assert.equal(confirmed.status, "confirmed");
     assert.equal(activePayoutAccountForMerchant(db, merchant.id)?.id, pending.id);
-    assert.equal(getMerchant(db, merchant.id).kycLevel, "bank_verified");
-    assert.equal(getMerchant(db, merchant.id).verificationStatus, "unverified");
+    assert.equal((await getMerchant(db, merchant.id)).kycLevel, "bank_verified");
+    assert.equal((await getMerchant(db, merchant.id)).verificationStatus, "unverified");
     assert.deepEqual(auditLogsForEntity(db, "merchant_payout_account", pending.id).map((log) => log.action), ["merchant.payout_account_resolved", "merchant.payout_account_confirmed"]);
     assert.equal(auditLogsForEntity(db, "merchant_payout_account", pending.id).some((log) => `${log.before_snapshot}${log.after_snapshot}`.includes("0123456789")), false);
   } finally {
@@ -48,10 +48,10 @@ test("payout account confirmation is merchant scoped and replacement is single-a
     const otherMerchant = createMerchant(db, { ownerUserId: other.id, businessName: "Two", category: "home", whatsappNumber: other.phoneNumber });
     const actor = { actorType: "user" as const, actorId: user.id };
     const first = await submitMerchantPayoutAccount(db, { merchantId: merchant.id, bankCode: "058", accountNumber: "0123456789", encryptionSecret: "secret", provider: mockIdentityProvider, actor });
-    assert.throws(() => confirmMerchantPayoutAccount(db, { merchantId: otherMerchant.id, payoutAccountId: first.id, confirm: true, actor }), /not found/);
-    confirmMerchantPayoutAccount(db, { merchantId: merchant.id, payoutAccountId: first.id, confirm: true, actor });
+    await assert.rejects(() => confirmMerchantPayoutAccount(db, { merchantId: otherMerchant.id, payoutAccountId: first.id, confirm: true, actor }), /not found/);
+    await confirmMerchantPayoutAccount(db, { merchantId: merchant.id, payoutAccountId: first.id, confirm: true, actor });
     const second = await submitMerchantPayoutAccount(db, { merchantId: merchant.id, bankCode: "044", accountNumber: "1111111111", encryptionSecret: "secret", provider: mockIdentityProvider, actor });
-    confirmMerchantPayoutAccount(db, { merchantId: merchant.id, payoutAccountId: second.id, confirm: true, actor });
+    await confirmMerchantPayoutAccount(db, { merchantId: merchant.id, payoutAccountId: second.id, confirm: true, actor });
     assert.equal(activePayoutAccountForMerchant(db, merchant.id)?.id, second.id);
     assert.equal((db.prepare("SELECT COUNT(*) AS count FROM merchant_payout_accounts WHERE merchant_id = ? AND status = 'confirmed'").get(merchant.id) as { count: number }).count, 1);
   } finally {

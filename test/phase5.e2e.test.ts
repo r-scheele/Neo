@@ -64,9 +64,9 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
         redirect: "manual",
       });
       assert.equal(verificationResponse.status, 303);
-      assert.equal(getMerchant(db, merchant.merchantId).verificationStatus, "verified");
+      assert.equal((await getMerchant(db, merchant.merchantId)).verificationStatus, "verified");
 
-      const disputedCheckout = createCheckout(db, merchant, "+2348095550001", "disputed");
+      const disputedCheckout = await createCheckout(db, merchant, "+2348095550001", "disputed");
       processPaymentWebhook(db, {
         payload: {
           eventId: `phase5-failed-${disputedCheckout.payment.id}`,
@@ -134,16 +134,16 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
       assert.equal(disputeDecisionResponse.status, 303);
       assert.equal(latestReturnCaseForOrder(db, disputedCheckout.order.id)?.status, "approved");
 
-      const normalCheckout = createConfirmedCheckout(db, merchant, "+2348095550003", "normal");
+      const normalCheckout = await createConfirmedCheckout(db, merchant, "+2348095550003", "normal");
       deliverOrder(db, normalCheckout.order.id, merchant.pickupAddressId, normalCheckout.deliveryAddressId);
 
-      const riskyCheckout = createConfirmedCheckout(db, riskyMerchant, "+2348095550004", "risk");
+      const riskyCheckout = await createConfirmedCheckout(db, riskyMerchant, "+2348095550004", "risk");
       deliverOrder(db, riskyCheckout.order.id, riskyMerchant.pickupAddressId, riskyCheckout.deliveryAddressId);
 
-      const merchantLedger = payoutLedgerForMerchant(db, merchant.merchantId);
+      const merchantLedger = await payoutLedgerForMerchant(db, merchant.merchantId);
       const disputedPayout = merchantLedger.items.find((item) => item.order.id === disputedCheckout.order.id)?.payout;
       const normalPayout = merchantLedger.items.find((item) => item.order.id === normalCheckout.order.id)?.payout;
-      const riskPayout = payoutLedgerForMerchant(db, riskyMerchant.merchantId).items.find((item) => item.order.id === riskyCheckout.order.id)?.payout;
+      const riskPayout = (await payoutLedgerForMerchant(db, riskyMerchant.merchantId)).items.find((item) => item.order.id === riskyCheckout.order.id)?.payout;
 
       assert.equal(disputedPayout?.status, "held");
       assert.match(disputedPayout?.reason ?? "", /dispute or refund review/);
@@ -255,10 +255,10 @@ function createMerchantFixture(
   };
 }
 
-function createCheckout(db: AppDatabase, fixture: ReturnType<typeof createMerchantFixture>, phoneNumber: string, suffix: string) {
+async function createCheckout(db: AppDatabase, fixture: ReturnType<typeof createMerchantFixture>, phoneNumber: string, suffix: string) {
   const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
   assert.ok(productPage);
-  return submitCheckout(db, productPage, {
+  return await submitCheckout(db, productPage, {
     buyerName: `Phase Buyer ${suffix}`,
     phoneNumber,
     line1: `${suffix} Buyer Street`,
@@ -268,8 +268,8 @@ function createCheckout(db: AppDatabase, fixture: ReturnType<typeof createMercha
   });
 }
 
-function createConfirmedCheckout(db: AppDatabase, fixture: ReturnType<typeof createMerchantFixture>, phoneNumber: string, suffix: string) {
-  const checkout = createCheckout(db, fixture, phoneNumber, suffix);
+async function createConfirmedCheckout(db: AppDatabase, fixture: ReturnType<typeof createMerchantFixture>, phoneNumber: string, suffix: string) {
+  const checkout = await createCheckout(db, fixture, phoneNumber, suffix);
   processPaymentWebhook(db, {
     payload: {
       eventId: `phase5-confirmed-${suffix}-${checkout.payment.id}`,

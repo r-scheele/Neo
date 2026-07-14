@@ -136,14 +136,14 @@ export function createCart(
 
   db.prepare(
     `INSERT INTO carts (id, buyer_id, merchant_id, status, source_channel, created_at, updated_at)
-     VALUES (?, ?, ?, 'active', ?, ?, ?)`,
+     VALUES ($1, $2, $3, 'active', $4, $5, $6)`,
   ).run(id, input.buyerId, input.merchantId, sourceChannel, now, now);
 
   return getCart(db, id);
 }
 
 export function getCart(db: AppDatabase, id: string): CartRecord {
-  const row = db.prepare("SELECT * FROM carts WHERE id = ?").get(id) as CartRow | undefined;
+  const row = db.prepare("SELECT * FROM carts WHERE id = $1").get(id) as CartRow | undefined;
 
   if (!row) {
     throw new Error(`Cart not found: ${id}`);
@@ -196,7 +196,7 @@ export function createOrderFromVariant(
         id, order_number, buyer_id, merchant_id, store_id, cart_id, status,
         subtotal, delivery_fee, service_fee, discount, total, currency,
         payment_id, shipment_id, attribution_id, delivery_address_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'awaiting_payment', $7, $8, $9, $10, $11, $12, NULL, NULL, NULL, $13, $14, $15)`,
     ).run(
       orderId,
       orderNumber,
@@ -218,7 +218,7 @@ export function createOrderFromVariant(
     db.prepare(
       `INSERT INTO order_items (
         id, order_id, product_id, product_variant_id, title_snapshot, price_snapshot, quantity, image_snapshot, return_eligible, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9)`,
     ).run(randomUUID(), orderId, sale.product_id, sale.variant_id, sale.product_title, sale.price, input.quantity, firstImage(sale.images_json), now);
 
     reserveInventory(db, sale.variant_id, input.quantity, orderId);
@@ -241,7 +241,7 @@ export function createOrderFromVariant(
 }
 
 export function getOrder(db: AppDatabase, id: string): OrderRecord {
-  const row = db.prepare("SELECT * FROM orders WHERE id = ?").get(id) as OrderRow | undefined;
+  const row = db.prepare("SELECT * FROM orders WHERE id = $1").get(id) as OrderRow | undefined;
 
   if (!row) {
     throw new Error(`Order not found: ${id}`);
@@ -250,32 +250,35 @@ export function getOrder(db: AppDatabase, id: string): OrderRecord {
   return mapOrder(row, orderItems(db, id));
 }
 
-export function getOrderByNumber(db: AppDatabase, orderNumber: string): OrderRecord | undefined {
-  const row = db.prepare("SELECT * FROM orders WHERE order_number = ?").get(orderNumber) as OrderRow | undefined;
-  return row ? mapOrder(row, orderItems(db, row.id)) : undefined;
+export async function getOrderByNumber(db: AppDatabase, orderNumber: string): Promise<OrderRecord | undefined> {
+  const row = await db.queryOne<OrderRow>("SELECT * FROM orders WHERE order_number = $1", [orderNumber]);
+  if (!row) return undefined;
+  const items = await db.query<OrderItemRow>(ORDER_ITEMS_SQL, [row.id]);
+  return mapOrder(row, items.map(mapOrderItem));
 }
 
-export function getMerchantOrderByNumber(db: AppDatabase, merchantId: string, orderNumber: string): OrderRecord | undefined {
-  const row = db.prepare("SELECT * FROM orders WHERE merchant_id = ? AND order_number = ?").get(merchantId, orderNumber) as OrderRow | undefined;
-  return row ? mapOrder(row, orderItems(db, row.id)) : undefined;
+export async function getMerchantOrderByNumber(db: AppDatabase, merchantId: string, orderNumber: string): Promise<OrderRecord | undefined> {
+  const row = await db.queryOne<OrderRow>("SELECT * FROM orders WHERE merchant_id = $1 AND order_number = $2", [merchantId, orderNumber]);
+  if (!row) return undefined;
+  const items = await db.query<OrderItemRow>(ORDER_ITEMS_SQL, [row.id]);
+  return mapOrder(row, items.map(mapOrderItem));
 }
 
-export function ordersForMerchant(
+export async function ordersForMerchant(
   db: AppDatabase,
   merchantId: string,
   options: {
     status?: OrderStatus;
   } = {},
-): OrderRecord[] {
+): Promise<OrderRecord[]> {
   if (options.status) {
     assertOrderStatus(options.status);
   }
 
   const params = options.status ? [merchantId, options.status] : [merchantId];
-  const rows = db
-    .prepare(
+  const rows = await db.query<OrderRow>(
       `SELECT * FROM orders
-       WHERE merchant_id = ?${options.status ? " AND status = ?" : ""}
+       WHERE merchant_id = $1${options.status ? " AND status = $2" : ""}
        ORDER BY
         CASE status
           WHEN 'paid' THEN 0
@@ -291,10 +294,13 @@ export function ordersForMerchant(
         END,
         updated_at DESC,
         created_at DESC`,
-    )
-    .all(...params) as OrderRow[];
+      params,
+    );
 
-  return rows.map((row) => mapOrder(row, orderItems(db, row.id)));
+  return await Promise.all(rows.map(async (row) => {
+    const items = await db.query<OrderItemRow>(ORDER_ITEMS_SQL, [row.id]);
+    return mapOrder(row, items.map(mapOrderItem));
+  }));
 }
 
 export function transitionOrderStatus(db: AppDatabase, orderId: string, nextStatus: OrderStatus, actor: AuditActor): OrderRecord {
@@ -312,7 +318,7 @@ export function transitionOrderStatus(db: AppDatabase, orderId: string, nextStat
       releaseOrderReservations(db, before);
     }
 
-    db.prepare("UPDATE orders SET status = ?, updated_at = ? WHERE id = ?").run(nextStatus, new Date().toISOString(), orderId);
+    db.prepare("UPDATE orders SET status = $1, updated_at = $2 WHERE id = $3").run(nextStatus, new Date().toISOString(), orderId);
     const after = getOrder(db, orderId);
     insertAuditLog(db, {
       actor,
@@ -396,13 +402,15 @@ function releaseOrderReservations(db: AppDatabase, order: OrderRecord): void {
 
 function updateCartStatus(db: AppDatabase, cartId: string, status: CartStatus): CartRecord {
   assertCartStatus(status);
-  db.prepare("UPDATE carts SET status = ?, updated_at = ? WHERE id = ?").run(status, new Date().toISOString(), cartId);
+  db.prepare("UPDATE carts SET status = $1, updated_at = $2 WHERE id = $3").run(status, new Date().toISOString(), cartId);
   return getCart(db, cartId);
 }
 
 function orderItems(db: AppDatabase, orderId: string): OrderItemRecord[] {
-  return (db.prepare("SELECT * FROM order_items WHERE order_id = ? ORDER BY rowid ASC").all(orderId) as OrderItemRow[]).map(mapOrderItem);
+  return (db.prepare(ORDER_ITEMS_SQL).all(orderId) as OrderItemRow[]).map(mapOrderItem);
 }
+
+const ORDER_ITEMS_SQL = "SELECT * FROM order_items WHERE order_id = $1 ORDER BY rowid ASC";
 
 function saleVariant(db: AppDatabase, variantId: string): SaleVariantRow {
   const row = db
@@ -421,7 +429,7 @@ function saleVariant(db: AppDatabase, variantId: string): SaleVariantRow {
       FROM product_variants
       INNER JOIN products ON products.id = product_variants.product_id
       INNER JOIN stores ON stores.id = products.store_id
-      WHERE product_variants.id = ?`,
+      WHERE product_variants.id = $1`,
     )
     .get(variantId) as SaleVariantRow | undefined;
 

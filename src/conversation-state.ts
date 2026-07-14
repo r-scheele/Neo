@@ -328,7 +328,7 @@ export function insertConversationDecision(
       confidence, intents_json, entities_json, proposed_state_changes_json, required_tools_json,
       missing_information_json, requires_confirmation, response_plan, previous_state_json,
       confirmation_provided, next_state_json, tool_results_json, failure_flags_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
   ).run(
     input.trace.id,
     input.chatSessionId,
@@ -355,7 +355,7 @@ export function insertConversationDecision(
   for (const category of input.failures) {
     db.prepare(
       `INSERT INTO conversation_failures (id, decision_id, category, status, details_json, created_at)
-       VALUES (?, ?, ?, 'pending_review', ?, ?)`,
+       VALUES ($1, $2, $3, 'pending_review', $4, $5)`,
     ).run(randomUUID(), input.trace.id, category, JSON.stringify({ messageEventId: input.messageEventId }), input.now);
   }
 }
@@ -367,7 +367,7 @@ export function recordConversationQualityReview(db: AppDatabase, review: Convers
       used_correct_tools, unsupported_claims, advanced_transaction, requested_unnecessary_information,
       confirmation_handled, first_failure_point, failure_labels_json, suggested_test_case_json,
       proposed_prompt_change, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
   ).run(
     review.id,
     review.decisionId,
@@ -406,7 +406,7 @@ export function recordConversationProcessingFailure(
     `INSERT INTO conversation_processing_failures (
        id, provider, provider_event_id, planner, category, error_message,
        decision_json, state_snapshot_json, created_at
-     ) VALUES (?, ?, ?, ?, 'tool_error', ?, ?, ?, ?)
+     ) VALUES ($1, $2, $3, $4, 'tool_error', $5, $6, $7, $8)
      ON CONFLICT(provider, provider_event_id) DO UPDATE SET
        error_message = excluded.error_message,
        decision_json = excluded.decision_json,
@@ -438,7 +438,7 @@ export function pendingConversationReviewCases(db: AppDatabase, limit = 100): Co
      WHERE reviews.id IS NULL
        AND decisions.failure_flags_json <> '[]'
      ORDER BY decisions.created_at ASC
-     LIMIT ?`,
+     LIMIT $1`,
   ).all(Math.max(1, Math.min(500, Math.trunc(limit)))) as Array<{
     id: string;
     primary_intent: string;

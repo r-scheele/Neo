@@ -203,7 +203,7 @@ export function createGroupDeal(
     `INSERT INTO group_deals (
       id, merchant_id, store_id, product_id, product_variant_id, code, title, threshold,
       regular_price, discounted_price, currency, status, deadline_at, completed_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, ?, ?)`,
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', $12, NULL, $13, $14)`,
   ).run(
     id,
     target.merchantId,
@@ -234,7 +234,7 @@ export function createGroupDeal(
 }
 
 export function getGroupDeal(db: AppDatabase, id: string): GroupDealRecord {
-  const row = db.prepare("SELECT * FROM group_deals WHERE id = ?").get(id) as GroupDealRow | undefined;
+  const row = db.prepare("SELECT * FROM group_deals WHERE id = $1").get(id) as GroupDealRow | undefined;
 
   if (!row) {
     throw new Error(`Group deal not found: ${id}`);
@@ -263,7 +263,7 @@ export function searchActiveGroupDeals(db: AppDatabase, query: string, options: 
     .split(/\s+/)
     .filter((term) => term.length > 2 && !["buy", "deal", "group", "verified", "seller", "families", "together", "delivery", "from", "any", "there"].includes(term));
   const rows = db
-    .prepare("SELECT code FROM group_deals WHERE status = 'active' AND deadline_at > ? ORDER BY deadline_at ASC")
+    .prepare("SELECT code FROM group_deals WHERE status = 'active' AND deadline_at > $1 ORDER BY deadline_at ASC")
     .all(now.toISOString()) as { code: string }[];
 
   return rows
@@ -315,7 +315,7 @@ export function joinGroupDeal(
     db.prepare(
       `INSERT INTO group_deal_participants (
         id, group_deal_id, buyer_id, delivery_address_id, order_id, status, joined_at, updated_at
-      ) VALUES (?, ?, ?, ?, NULL, 'joined', ?, ?)`,
+      ) VALUES ($1, $2, $3, $4, NULL, 'joined', $5, $6)`,
     ).run(participantId, deal.id, input.buyerId, input.deliveryAddressId, joinedAt, joinedAt);
 
     const participant = getGroupDealParticipant(db, participantId);
@@ -373,10 +373,10 @@ function completeGroupDeal(db: AppDatabase, deal: GroupDealRecord, now: Date): G
       actor,
     });
 
-    db.prepare("UPDATE group_deal_participants SET status = 'converted', order_id = ?, updated_at = ? WHERE id = ?").run(order.id, updatedAt, participant.id);
+    db.prepare("UPDATE group_deal_participants SET status = 'converted', order_id = $1, updated_at = $2 WHERE id = $3").run(order.id, updatedAt, participant.id);
   }
 
-  db.prepare("UPDATE group_deals SET status = 'successful', completed_at = ?, updated_at = ? WHERE id = ?").run(updatedAt, updatedAt, deal.id);
+  db.prepare("UPDATE group_deals SET status = 'successful', completed_at = $1, updated_at = $2 WHERE id = $3").run(updatedAt, updatedAt, deal.id);
 
   const after = getGroupDeal(db, deal.id);
   insertAuditLog(db, {
@@ -410,7 +410,7 @@ function syncGroupDealDeadline(db: AppDatabase, deal: GroupDealRecord, now: Date
     }
 
     const updatedAt = now.toISOString();
-    db.prepare("UPDATE group_deals SET status = 'expired', updated_at = ? WHERE id = ?").run(updatedAt, deal.id);
+    db.prepare("UPDATE group_deals SET status = 'expired', updated_at = $1 WHERE id = $2").run(updatedAt, deal.id);
 
     const after = getGroupDeal(db, deal.id);
     insertAuditLog(db, {
@@ -481,12 +481,12 @@ function groupDealByCode(db: AppDatabase, code: string): GroupDealRecord | undef
     return undefined;
   }
 
-  const row = db.prepare("SELECT * FROM group_deals WHERE code = ?").get(dealCode) as GroupDealRow | undefined;
+  const row = db.prepare("SELECT * FROM group_deals WHERE code = $1").get(dealCode) as GroupDealRow | undefined;
   return row ? mapGroupDeal(row) : undefined;
 }
 
 function getGroupDealParticipant(db: AppDatabase, id: string): GroupDealParticipantRecord {
-  const row = db.prepare("SELECT * FROM group_deal_participants WHERE id = ?").get(id) as GroupDealParticipantRow | undefined;
+  const row = db.prepare("SELECT * FROM group_deal_participants WHERE id = $1").get(id) as GroupDealParticipantRow | undefined;
 
   if (!row) {
     throw new Error(`Group deal participant not found: ${id}`);
@@ -497,18 +497,18 @@ function getGroupDealParticipant(db: AppDatabase, id: string): GroupDealParticip
 
 function participantForBuyer(db: AppDatabase, groupDealId: string, buyerId: string): GroupDealParticipantRecord | undefined {
   const row = db
-    .prepare("SELECT * FROM group_deal_participants WHERE group_deal_id = ? AND buyer_id = ?")
+    .prepare("SELECT * FROM group_deal_participants WHERE group_deal_id = $1 AND buyer_id = $2")
     .get(groupDealId, buyerId) as GroupDealParticipantRow | undefined;
   return row ? mapParticipant(row) : undefined;
 }
 
 function participantsForDeal(db: AppDatabase, groupDealId: string): GroupDealParticipantRecord[] {
-  const rows = db.prepare("SELECT * FROM group_deal_participants WHERE group_deal_id = ? ORDER BY joined_at ASC, rowid ASC").all(groupDealId) as GroupDealParticipantRow[];
+  const rows = db.prepare("SELECT * FROM group_deal_participants WHERE group_deal_id = $1 ORDER BY joined_at ASC, rowid ASC").all(groupDealId) as GroupDealParticipantRow[];
   return rows.map(mapParticipant);
 }
 
 function participantCount(db: AppDatabase, groupDealId: string): number {
-  const row = db.prepare("SELECT COUNT(*) AS count FROM group_deal_participants WHERE group_deal_id = ?").get(groupDealId) as { count: number };
+  const row = db.prepare("SELECT COUNT(*) AS count FROM group_deal_participants WHERE group_deal_id = $1").get(groupDealId) as { count: number };
   return row.count;
 }
 
@@ -543,7 +543,7 @@ function productContextForVariant(db: AppDatabase, variantId: string): ProductCo
        INNER JOIN products ON products.id = product_variants.product_id
        INNER JOIN stores ON stores.id = products.store_id
        INNER JOIN merchants ON merchants.id = stores.merchant_id
-       WHERE product_variants.id = ?`,
+       WHERE product_variants.id = $1`,
     )
     .get(variantId) as ProductContextRow | undefined;
 
@@ -690,7 +690,7 @@ function uniqueGroupDealCode(db: AppDatabase, requested?: string): string {
 }
 
 function groupDealCodeExists(db: AppDatabase, code: string): boolean {
-  const row = db.prepare("SELECT id FROM group_deals WHERE code = ?").get(code);
+  const row = db.prepare("SELECT id FROM group_deals WHERE code = $1").get(code);
   return Boolean(row);
 }
 

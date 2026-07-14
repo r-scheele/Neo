@@ -1,0 +1,168 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { claimNextInboxEvent, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
+import { openDatabase, runMigrations } from "../src/db";
+import { createRuntimeWorkerHandlers, receiveWhatsAppCallback, WebhookReceiptError } from "../src/provider-runtime";
+import { mockLogisticsProvider } from "../src/shipments";
+import { mockPaymentProvider } from "../src/payments";
+import {
+  createMockWhatsAppSignature,
+  mockConversationPlanner,
+  mockWhatsAppProvider,
+  type WhatsAppOutboundMessage,
+  type WhatsAppProvider,
+} from "../src/whatsapp";
+
+test("verified WhatsApp receipt survives a worker crash and outbox delivery remains duplicate-safe", async () => {
+  const db = openDatabase("file::memory:");
+  runMigrations(db);
+  let sends = 0;
+  let deliveredContext: WhatsAppOutboundMessage["commandContext"];
+  const provider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    sendMessage(message) {
+      sends += 1;
+      deliveredContext = message.commandContext;
+      return { providerMessageId: `provider-${sends}`, rawPayload: { accepted: true } };
+    },
+  };
+  const rawBody = JSON.stringify({
+    eventId: "durable-wa-1",
+    providerMessageId: "wamid-durable-1",
+    fromPhoneNumber: "+2348000000001",
+    messageType: "text",
+    body: "hello",
+  });
+
+  try {
+    const receipt = receiveWhatsAppCallback(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody), now: "2026-07-14T10:00:00.000Z" });
+    assert.equal(receipt.event.status, "pending");
+    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM message_events").get() as { count: number }).count, 0);
+    assert.equal(receiveWhatsAppCallback(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody) }).duplicate, true);
+
+    const handlers = createRuntimeWorkerHandlers(db, {
+      whatsappProvider: provider,
+      paymentProvider: mockPaymentProvider,
+      logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner,
+      whatsappDeliveryMode: "outbox",
+      paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox",
+      automatedCommerceWritesEnabled: true,
+    });
+    const claimed = claimNextInboxEvent(db, "crashing-worker", { now: "2026-07-14T10:00:00.000Z", leaseMs: 1 });
+    assert.equal(claimed?.id, receipt.event.id);
+    await handlers.inbox(claimed!);
+    assert.equal(getInboxEvent(db, receipt.event.id).status, "processing");
+    const queued = db.prepare("SELECT id FROM outbox_commands WHERE command_type = 'whatsapp_send'").get() as { id: string };
+    assert.equal(getOutboxCommand(db, queued.id).status, "pending");
+    assert.equal(sends, 0);
+
+    await runDurableWorkerOnce(db, handlers, {
+      workerId: "restarted-worker",
+      now: "2099-07-14T10:00:00.002Z",
+      afterHandler(kind) { if (kind === "outbox") throw new Error("crash after provider success and local persistence"); },
+    });
+    assert.equal(getInboxEvent(db, receipt.event.id).status, "completed");
+    assert.equal(getOutboxCommand(db, queued.id).status, "dead_letter");
+    assert.equal(sends, 1);
+    assert.equal(deliveredContext?.idempotencyKey, `${receipt.event.id}:whatsapp_response:0`);
+    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM message_events WHERE direction = 'outbound'").get() as { count: number }).count, 1);
+    replayOutboxCommand(db, queued.id, { actorType: "admin", actorId: "ops-1" }, "2099-07-14T10:00:00.003Z");
+    await runDurableWorkerOnce(db, handlers, { workerId: "reconciliation-worker", now: "2099-07-14T10:00:00.003Z" });
+    assert.equal(getOutboxCommand(db, queued.id).status, "completed");
+    assert.equal(sends, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("invalid and malformed signed WhatsApp callbacks fail before durable receipt", () => {
+  const db = openDatabase("file::memory:");
+  runMigrations(db);
+  try {
+    assert.throws(
+      () => receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody: "{}", signature: "invalid" }),
+      (error) => error instanceof WebhookReceiptError && error.status === 401,
+    );
+    const malformed = "{}";
+    assert.throws(
+      () => receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody: malformed, signature: createMockWhatsAppSignature(malformed) }),
+      (error) => error instanceof WebhookReceiptError && error.status === 400 && error.message === "Malformed signed WhatsApp event.",
+    );
+    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM inbox_events").get() as { count: number }).count, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test("an ambiguous WhatsApp timeout enters reconciliation instead of blind retry", async () => {
+  const db = openDatabase("file::memory:");
+  runMigrations(db);
+  const provider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    sendMessage() { throw new Error("Meta request timed out after the socket closed"); },
+  };
+  try {
+    const command = enqueueOutboxCommand(db, {
+      commandType: "whatsapp_send",
+      aggregateType: "conversation",
+      aggregateId: "chat-timeout",
+      payload: { message: { toPhoneNumber: "+2348000000001", messageType: "text", body: "Hello" } },
+      idempotencyKey: "inbound-timeout:whatsapp_response:0",
+      orderingSequence: 0,
+      provider: provider.name,
+    }).command;
+    const handlers = createRuntimeWorkerHandlers(db, {
+      whatsappProvider: provider,
+      paymentProvider: mockPaymentProvider,
+      logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner,
+      whatsappDeliveryMode: "outbox",
+      paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox",
+      automatedCommerceWritesEnabled: true,
+    });
+
+    await runDurableWorkerOnce(db, handlers);
+
+    assert.equal(getOutboxCommand(db, command.id).status, "reconciling");
+    assert.equal(getOutboxCommand(db, command.id).reconciliationStatus, "pending");
+  } finally {
+    db.close();
+  }
+});
+
+test("a late WhatsApp event is interpreted read-only and requests fresh confirmation", async () => {
+  const db = openDatabase("file::memory:");
+  runMigrations(db);
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: mockWhatsAppProvider,
+    paymentProvider: mockPaymentProvider,
+    logisticsProvider: mockLogisticsProvider,
+    conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: "direct",
+    paymentDeliveryMode: "outbox",
+    logisticsDeliveryMode: "outbox",
+    automatedCommerceWritesEnabled: true,
+  });
+  const phone = "+2348000000042";
+  const callback = (eventId: string, occurredAt: string, providerSequence: string, now: string) => {
+    const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: phone, messageType: "text", body: "yes", occurredAt, providerSequence });
+    return receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody, signature: createMockWhatsAppSignature(rawBody), now });
+  };
+  try {
+    callback("newer", "2026-07-14T10:00:02.000Z", "102", "2026-07-14T10:00:02.000Z");
+    await runDurableWorkerOnce(db, handlers, { now: "2026-07-14T10:00:02.000Z" });
+    callback("older", "2026-07-14T10:00:01.000Z", "101", "2026-07-14T10:00:03.000Z");
+    const result = await runDurableWorkerOnce(db, handlers, { now: "2026-07-14T10:00:03.000Z" });
+    assert.equal(result.inbox?.outcome, "late_read_only");
+    assert.equal(result.inbox?.writeEligible, false);
+    const outbound = db.prepare("SELECT body FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, rowid DESC LIMIT 1").get() as { body: string };
+    assert.match(outbound.body, /arrived after a newer one/i);
+    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM orders").get() as { count: number }).count, 0);
+  } finally {
+    await db.close();
+  }
+});

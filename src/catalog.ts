@@ -229,7 +229,7 @@ export function createProduct(
     `INSERT INTO products (
       id, store_id, title, description, category, images_json, base_price, currency,
       status, ai_generated_fields_json, moderation_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
   ).run(
     id,
     input.storeId,
@@ -274,7 +274,7 @@ export function createProductVariant(
   db.prepare(
     `INSERT INTO product_variants (
       id, product_id, sku, name, attributes_json, price, quantity_available, reserved_quantity, weight_kg, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, $10, $11)`,
   ).run(
     id,
     input.productId,
@@ -294,7 +294,7 @@ export function createProductVariant(
 }
 
 export function getProduct(db: AppDatabase, id: string): ProductRecord {
-  const row = db.prepare("SELECT * FROM products WHERE id = ?").get(id) as ProductRow | undefined;
+  const row = db.prepare("SELECT * FROM products WHERE id = $1").get(id) as ProductRow | undefined;
 
   if (!row) {
     throw new Error(`Product not found: ${id}`);
@@ -304,7 +304,7 @@ export function getProduct(db: AppDatabase, id: string): ProductRecord {
 }
 
 export function getProductVariant(db: AppDatabase, id: string): ProductVariantRecord {
-  const row = db.prepare("SELECT * FROM product_variants WHERE id = ?").get(id) as VariantRow | undefined;
+  const row = db.prepare("SELECT * FROM product_variants WHERE id = $1").get(id) as VariantRow | undefined;
 
   if (!row) {
     throw new Error(`Product variant not found: ${id}`);
@@ -376,9 +376,8 @@ export function searchPublishedProducts(db: AppDatabase, query: string, limit = 
   return [...byProduct.values()].slice(0, limit).map(mapSearchResult);
 }
 
-export function publishedCatalogueVariant(db: AppDatabase, variantId: string): CatalogueSearchResult | undefined {
-  const row = db
-    .prepare(
+export async function publishedCatalogueVariant(db: AppDatabase, variantId: string): Promise<CatalogueSearchResult | undefined> {
+  const row = await db.queryOne<ProductSearchRow>(
       `SELECT
         products.*,
         product_variants.id AS variant_id,
@@ -404,12 +403,12 @@ export function publishedCatalogueVariant(db: AppDatabase, variantId: string): C
        INNER JOIN product_variants ON product_variants.product_id = products.id
        INNER JOIN stores ON stores.id = products.store_id
        INNER JOIN merchants ON merchants.id = stores.merchant_id
-       WHERE product_variants.id = ?
+       WHERE product_variants.id = $1
          AND products.status = 'published'
          AND product_variants.status = 'active'
          AND product_variants.quantity_available > product_variants.reserved_quantity`,
-    )
-    .get(required(variantId, "Product variant id")) as ProductSearchRow | undefined;
+      [required(variantId, "Product variant id")],
+    );
 
   return row ? mapSearchResult(row) : undefined;
 }
@@ -433,7 +432,7 @@ export function applyProductTitlePriceRepairs(db: AppDatabase, repairs: ProductT
     const current = getProduct(db, repair.productId);
     if (current.title !== repair.currentTitle || current.basePrice !== repair.basePrice) continue;
     const updatedAt = new Date().toISOString();
-    db.prepare("UPDATE products SET title = ?, updated_at = ? WHERE id = ?").run(repair.repairedTitle, updatedAt, repair.productId);
+    db.prepare("UPDATE products SET title = $1, updated_at = $2 WHERE id = $3").run(repair.repairedTitle, updatedAt, repair.productId);
     insertAuditLog(db, {
       actor,
       action: "product.title_price_suffix_repaired",
@@ -484,9 +483,8 @@ export function getPublicProductPage(db: AppDatabase, storeSlug: string, product
   };
 }
 
-export function catalogueSummaryForStore(db: AppDatabase, storeId: string): StoreCatalogueSummary {
-  const row = db
-    .prepare(
+export async function catalogueSummaryForStore(db: AppDatabase, storeId: string): Promise<StoreCatalogueSummary> {
+  const row = await db.queryOne<StoreCatalogueSummary>(
       `SELECT
         COUNT(DISTINCT products.id) AS totalProducts,
         COUNT(DISTINCT CASE WHEN products.status = 'published' THEN products.id END) AS publishedProducts,
@@ -494,9 +492,11 @@ export function catalogueSummaryForStore(db: AppDatabase, storeId: string): Stor
         COALESCE(SUM(CASE WHEN product_variants.status = 'active' THEN product_variants.quantity_available - product_variants.reserved_quantity ELSE 0 END), 0) AS availableForSale
        FROM products
        LEFT JOIN product_variants ON product_variants.product_id = products.id
-       WHERE products.store_id = ?`,
-    )
-    .get(required(storeId, "Store id")) as StoreCatalogueSummary;
+       WHERE products.store_id = $1`,
+      [required(storeId, "Store id")],
+    );
+
+  if (!row) throw new Error("Catalogue summary query returned no row.");
 
   return {
     totalProducts: row.totalProducts,
@@ -506,14 +506,12 @@ export function catalogueSummaryForStore(db: AppDatabase, storeId: string): Stor
   };
 }
 
-export function sellerCatalogueForStore(db: AppDatabase, storeId: string): SellerCatalogueItem[] {
-  const products = db
-    .prepare("SELECT * FROM products WHERE store_id = ? ORDER BY updated_at DESC, created_at DESC")
-    .all(required(storeId, "Store id")) as ProductRow[];
+export async function sellerCatalogueForStore(db: AppDatabase, storeId: string): Promise<SellerCatalogueItem[]> {
+  const products = await db.query<ProductRow>("SELECT * FROM products WHERE store_id = $1 ORDER BY updated_at DESC, created_at DESC", [required(storeId, "Store id")]);
 
-  return products.map((row) => {
+  return await Promise.all(products.map(async (row) => {
     const product = mapProduct(row);
-    const variants = db.prepare("SELECT * FROM product_variants WHERE product_id = ? ORDER BY created_at ASC").all(product.id) as VariantRow[];
+    const variants = await db.query<VariantRow>("SELECT * FROM product_variants WHERE product_id = $1 ORDER BY created_at ASC", [product.id]);
     const mappedVariants = variants.map(mapVariant);
 
     return {
@@ -523,7 +521,7 @@ export function sellerCatalogueForStore(db: AppDatabase, storeId: string): Selle
       reservedQuantity: mappedVariants.reduce((sum, variant) => sum + variant.reservedQuantity, 0),
       availableForSale: mappedVariants.reduce((sum, variant) => sum + variant.availableForSale, 0),
     };
-  });
+  }));
 }
 
 export function updateProductForStore(
@@ -545,8 +543,8 @@ export function updateProductForStore(
 
   db.prepare(
     `UPDATE products
-     SET title = ?, description = ?, category = ?, images_json = ?, base_price = ?, ai_generated_fields_json = ?, moderation_status = ?, updated_at = ?
-     WHERE id = ?`,
+     SET title = $1, description = $2, category = $3, images_json = $4, base_price = $5, ai_generated_fields_json = $6, moderation_status = $7, updated_at = $8
+     WHERE id = $9`,
   ).run(
     required(input.title, "Product title"),
     optional(input.description),
@@ -579,8 +577,8 @@ export function updateProductVariantForStore(
 
   db.prepare(
     `UPDATE product_variants
-     SET sku = ?, name = ?, attributes_json = ?, price = ?, weight_kg = ?, updated_at = ?
-     WHERE id = ?`,
+     SET sku = $1, name = $2, attributes_json = $3, price = $4, weight_kg = $5, updated_at = $6
+     WHERE id = $7`,
   ).run(
     required(input.sku, "Variant SKU"),
     required(input.name, "Variant name"),
@@ -628,7 +626,7 @@ export function publishProduct(db: AppDatabase, productId: string): ProductRecor
     .prepare(
       `SELECT COUNT(*) AS count
        FROM product_variants
-       WHERE product_id = ? AND status = 'active' AND quantity_available > reserved_quantity`,
+       WHERE product_id = $1 AND status = 'active' AND quantity_available > reserved_quantity`,
     )
     .get(productId) as { count: number };
 
@@ -646,7 +644,7 @@ export function hideProduct(db: AppDatabase, productId: string): ProductRecord {
 export function updateProductStatus(db: AppDatabase, productId: string, status: ProductStatus): ProductRecord {
   assertProductStatus(status);
 
-  db.prepare("UPDATE products SET status = ?, updated_at = ? WHERE id = ?").run(status, new Date().toISOString(), productId);
+  db.prepare("UPDATE products SET status = $1, updated_at = $2 WHERE id = $3").run(status, new Date().toISOString(), productId);
   return getProduct(db, productId);
 }
 
@@ -678,21 +676,14 @@ export function reserveInventory(db: AppDatabase, variantId: string, quantity: n
   assertPositiveQuantity(quantity, "Reservation quantity");
 
   const product = productForVariant(db, variantId);
-  const before = getProductVariant(db, variantId);
-
   if (product.status !== "published") {
     throw new Error("Only published products can be reserved.");
   }
-
-  if (before.status !== "active") {
-    throw new Error("Only active variants can be reserved.");
-  }
-
-  if (before.availableForSale < quantity) {
-    throw new Error("Insufficient stock available to reserve.");
-  }
-
-  updateVariantStock(db, variantId, before.quantityAvailable, before.reservedQuantity + quantity, before.status);
+  const changed = db.prepare(
+    `UPDATE product_variants SET reserved_quantity = reserved_quantity + $1, updated_at = $2
+     WHERE id = $3 AND status = 'active' AND quantity_available - reserved_quantity >= $4`,
+  ).run(quantity, new Date().toISOString(), variantId, quantity);
+  if (Number(changed.changes) !== 1) throw new Error("Insufficient stock available to reserve.");
   appendInventoryLedger(db, variantId, "order_reserved", quantity, "Order reserved stock", actorId);
   return getProductVariant(db, variantId);
 }
@@ -737,7 +728,7 @@ export function dispatchReservedInventory(db: AppDatabase, variantId: string, qu
 
 export function inventoryLedgerForVariant(db: AppDatabase, variantId: string) {
   return db
-    .prepare("SELECT * FROM inventory_ledger WHERE product_variant_id = ? ORDER BY rowid ASC")
+    .prepare("SELECT * FROM inventory_ledger WHERE product_variant_id = $1 ORDER BY rowid ASC")
     .all(variantId) as Array<{
     id: string;
     product_variant_id: string;
@@ -756,7 +747,7 @@ function appendInventoryLedger(db: AppDatabase, variantId: string, type: Invento
 
   db.prepare(
     `INSERT INTO inventory_ledger (id, product_variant_id, type, quantity_delta, reason, actor_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
   ).run(randomUUID(), variantId, type, quantityDelta, reason, optional(actorId), new Date().toISOString());
 }
 
@@ -765,7 +756,7 @@ function updateVariantStock(db: AppDatabase, variantId: string, quantityAvailabl
     throw new Error("Invalid stock state.");
   }
 
-  db.prepare("UPDATE product_variants SET quantity_available = ?, reserved_quantity = ?, status = ?, updated_at = ? WHERE id = ?").run(
+  db.prepare("UPDATE product_variants SET quantity_available = $1, reserved_quantity = $2, status = $3, updated_at = $4 WHERE id = $5").run(
     quantityAvailable,
     reservedQuantity,
     status,
@@ -780,7 +771,7 @@ function productForVariant(db: AppDatabase, variantId: string): ProductRecord {
       `SELECT products.*
        FROM products
        INNER JOIN product_variants ON product_variants.product_id = products.id
-       WHERE product_variants.id = ?`,
+       WHERE product_variants.id = $1`,
     )
     .get(variantId) as ProductRow | undefined;
 
@@ -802,7 +793,7 @@ function syncProductStockStatus(db: AppDatabase, productId: string): void {
     .prepare(
       `SELECT COUNT(*) AS count
        FROM product_variants
-       WHERE product_id = ? AND status = 'active' AND quantity_available > reserved_quantity`,
+       WHERE product_id = $1 AND status = 'active' AND quantity_available > reserved_quantity`,
     )
     .get(productId) as { count: number };
 
@@ -810,7 +801,7 @@ function syncProductStockStatus(db: AppDatabase, productId: string): void {
 }
 
 function assertProductBelongsToStore(db: AppDatabase, storeId: string, productId: string): void {
-  const row = db.prepare("SELECT id FROM products WHERE id = ? AND store_id = ?").get(required(productId, "Product id"), required(storeId, "Store id"));
+  const row = db.prepare("SELECT id FROM products WHERE id = $1 AND store_id = $2").get(required(productId, "Product id"), required(storeId, "Store id"));
 
   if (!row) {
     throw new Error("Product not found for this seller store.");
@@ -823,7 +814,7 @@ function assertVariantBelongsToStore(db: AppDatabase, storeId: string, variantId
       `SELECT product_variants.id
        FROM product_variants
        INNER JOIN products ON products.id = product_variants.product_id
-       WHERE product_variants.id = ? AND products.store_id = ?`,
+       WHERE product_variants.id = $1 AND products.store_id = $2`,
     )
     .get(required(variantId, "Variant id"), required(storeId, "Store id"));
 
@@ -918,7 +909,7 @@ function storefrontBySlug(db: AppDatabase, storeSlug: string): Omit<PublicStoref
         merchants.status AS merchant_status
        FROM stores
        INNER JOIN merchants ON merchants.id = stores.merchant_id
-       WHERE stores.slug = ?`,
+       WHERE stores.slug = $1`,
     )
     .get(required(storeSlug, "Store slug")) as StorefrontRow | undefined;
 
@@ -976,14 +967,14 @@ function publicProductsForStore(db: AppDatabase, storeId: string, productId?: st
        INNER JOIN product_variants ON product_variants.product_id = products.id
        INNER JOIN stores ON stores.id = products.store_id
        INNER JOIN merchants ON merchants.id = stores.merchant_id
-       WHERE products.store_id = ?
-         AND (? IS NULL OR products.id = ?)
+       WHERE products.store_id = $1
+         ${productId ? "AND products.id = $2" : ""}
          AND products.status = 'published'
          AND product_variants.status = 'active'
          AND product_variants.quantity_available > product_variants.reserved_quantity
        ORDER BY products.updated_at DESC, product_variants.price ASC`,
     )
-    .all(storeId, productId ?? null, productId ?? null) as ProductSearchRow[];
+    .all(...(productId ? [storeId, productId] : [storeId])) as ProductSearchRow[];
   const byProduct = new Map<string, ProductSearchRow>();
 
   for (const row of rows) {

@@ -28,7 +28,7 @@ import { latestPaymentReceiptForPayment, paymentForOrder, processPaymentWebhook,
 import { riskFlagsForMerchantContext } from "../src/risk";
 import { createPrivacyDeletionRequest, privacyDeletionRequestForPhone } from "../src/privacy";
 import { createOrderReview, reviewForOrder } from "../src/reviews";
-import { createMetaWhatsAppProvider } from "../src/whatsapp";
+import { createMetaWhatsAppProvider, mockWhatsAppProvider, type WhatsAppProvider } from "../src/whatsapp";
 import { createShipment, processTrackingWebhook, shipmentForOrder, type LogisticsProvider } from "../src/shipments";
 import {
   getOrderDisputePage,
@@ -263,9 +263,9 @@ test("product detail page renders price, stock, delivery, returns, and WhatsApp 
   });
 });
 
-test("public store and product pages render verified buyer review signals", () => {
-  withWebDb((db) => {
-    const { fixture, checkout } = createDeliveredCheckoutFixture(db);
+test("public store and product pages render verified buyer review signals", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = await createDeliveredCheckoutFixture(db);
 
     createOrderReview(db, {
       buyerId: checkout.buyer.id,
@@ -289,9 +289,9 @@ test("public store and product pages render verified buyer review signals", () =
   });
 });
 
-test("buyer reviews require delivered orders", () => {
-  withWebDb((db) => {
-    const { checkout } = createPaidCheckoutFixture(db);
+test("buyer reviews require delivered orders", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = await createPaidCheckoutFixture(db);
 
     assert.throws(
       () =>
@@ -394,13 +394,13 @@ test("checkout page renders order summary, address fields, and payment option", 
   });
 });
 
-test("checkout submit stores address, creates order, reserves stock, and initiates payment", () => {
-  withWebDb((db) => {
+test("checkout submit stores address, creates order, reserves stock, and initiates payment", async () => {
+  await withWebDbAsync(async (db) => {
     const fixture = createStoreFixture(db);
     const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
     assert.ok(productPage);
 
-    const checkout = submitCheckout(db, productPage, {
+    const checkout = await submitCheckout(db, productPage, {
       buyerName: "Ada Buyer",
       phoneNumber: "+2348090001111",
       line1: "4 Buyer Street",
@@ -409,7 +409,7 @@ test("checkout submit stores address, creates order, reserves stock, and initiat
       quantity: 2,
       paymentMethod: "bank_transfer",
     });
-    const buyer = findUserByPhoneNumber(db, "+2348090001111");
+    const buyer = await findUserByPhoneNumber(db, "+2348090001111");
     const payment = paymentForOrder(db, checkout.order.id);
     const addressCount = (db.prepare("SELECT COUNT(*) AS count FROM addresses WHERE id = ?").get(checkout.deliveryAddressId) as { count: number }).count;
     const variant = getProductVariant(db, productPage.selected.variant.id);
@@ -434,13 +434,13 @@ test("creator referral link redirects to checkout and attributes the buyer order
       roles: ["buyer"],
       name: "Ada Creator",
     });
-    const creator = createCreatorProfile(db, {
+    const creator = await createCreatorProfile(db, {
       actor: { actorType: "user", actorId: creatorUser.id },
       displayName: "Ada Creator",
       handle: "ada-creator",
       userId: creatorUser.id,
     });
-    const campaign = createAffiliateCampaign(db, {
+    const campaign = await createAffiliateCampaign(db, {
       actor: { actorType: "user", actorId: fixture.ownerId },
       merchantId: fixture.merchantId,
       title: "Creator launch",
@@ -624,6 +624,9 @@ test("Paystack webhook confirms payment and sends Meta WhatsApp updates when moc
           id: 45678,
           reference: payment.providerReference,
           status: "success",
+          amount: payment.amount,
+          currency: payment.currency,
+          metadata: { orderId: order.id, orderNumber: order.orderNumber },
           paid_at: "2026-07-05T12:00:00.000Z",
           customer: { first_name: "Ada", last_name: "Buyer", email: "ada@example.com" },
         },
@@ -637,11 +640,12 @@ test("Paystack webhook confirms payment and sends Meta WhatsApp updates when moc
         },
         body: rawBody,
       });
+      await waitUntil(() => paymentForOrder(db, order.id)?.status === "confirmed" && metaMessages.length === 2);
       const confirmedOrder = getOrder(db, order.id);
       const confirmedPayment = paymentForOrder(db, order.id);
       const outbound = db.prepare("SELECT provider, body FROM message_events WHERE direction = 'outbound' ORDER BY rowid ASC").all() as { provider: string; body: string }[];
 
-      assert.equal(webhookResponse.status, 202);
+      assert.equal(webhookResponse.status, 200);
       assert.equal(confirmedPayment?.status, "confirmed");
       assert.equal(confirmedOrder.status, "paid");
       assert.equal(metaMessages.length, 2);
@@ -712,6 +716,7 @@ test("Flutterwave webhook confirms payment once and sends Meta WhatsApp updates"
       assert.equal(first.status, 200);
       assert.equal(second.status, 200);
       assert.equal(secondBody.duplicate, true);
+      await waitUntil(() => paymentForOrder(db, order.id)?.status === "confirmed" && metaMessages.length === 2);
       assert.equal(paymentForOrder(db, order.id)?.status, "confirmed");
       assert.equal(getOrder(db, order.id).status, "paid");
       assert.equal(metaMessages.length, 2);
@@ -722,12 +727,12 @@ test("Flutterwave webhook confirms payment once and sends Meta WhatsApp updates"
   });
 });
 
-test("order tracking page renders payment status, shipment milestones, and WhatsApp support", () => {
-  withWebDb((db) => {
+test("order tracking page renders payment status, shipment milestones, and WhatsApp support", async () => {
+  await withWebDbAsync(async (db) => {
     const fixture = createStoreFixture(db);
     const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
     assert.ok(productPage);
-    const checkout = submitCheckout(db, productPage, {
+    const checkout = await submitCheckout(db, productPage, {
       buyerName: "Ada Buyer",
       phoneNumber: "+2348090001111",
       line1: "4 Buyer Street",
@@ -761,7 +766,7 @@ test("order tracking page renders payment status, shipment milestones, and Whats
       },
     });
 
-    const trackingPage = getOrderTrackingPage(db, checkout.order.orderNumber);
+    const trackingPage = await getOrderTrackingPage(db, checkout.order.orderNumber);
     assert.ok(trackingPage);
     const html = renderOrderTrackingPage(trackingPage);
 
@@ -775,10 +780,10 @@ test("order tracking page renders payment status, shipment milestones, and Whats
   });
 });
 
-test("dispute intake page renders issue choices and evidence upload", () => {
-  withWebDb((db) => {
-    const { checkout } = createPaidCheckoutFixture(db);
-    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+test("dispute intake page renders issue choices and evidence upload", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = await createPaidCheckoutFixture(db);
+    const disputePage = await getOrderDisputePage(db, checkout.order.orderNumber);
     assert.ok(disputePage);
 
     const html = renderDisputeIntakePage(disputePage);
@@ -791,15 +796,15 @@ test("dispute intake page renders issue choices and evidence upload", () => {
   });
 });
 
-test("seller dashboard page renders shell and onboarding progress", () => {
-  withWebDb((db) => {
+test("seller dashboard page renders shell and onboarding progress", async () => {
+  await withWebDbAsync(async (db) => {
     const fixture = createStoreFixture(db);
-    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
     assert.ok(owner);
-    const merchant = merchantForOwner(db, owner.id);
+    const merchant = await merchantForOwner(db, owner.id);
     assert.ok(merchant);
 
-    const html = renderSellerDashboardPage(getSellerDashboardPage(db, { merchant, user: owner }));
+    const html = renderSellerDashboardPage(await getSellerDashboardPage(db, { merchant, user: owner }));
 
     assert.match(html, /Neo Seller/);
     assert.match(html, /Ada Beauty Store/);
@@ -809,15 +814,15 @@ test("seller dashboard page renders shell and onboarding progress", () => {
   });
 });
 
-test("seller catalogue page renders products, create form, and listing helper panel", () => {
-  withWebDb((db) => {
+test("seller catalogue page renders products, create form, and listing helper panel", async () => {
+  await withWebDbAsync(async (db) => {
     const fixture = createStoreFixture(db);
-    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
     assert.ok(owner);
-    const merchant = merchantForOwner(db, owner.id);
+    const merchant = await merchantForOwner(db, owner.id);
     assert.ok(merchant);
 
-    const html = renderSellerCataloguePage(getSellerCataloguePage(db, { merchant, user: owner }));
+    const html = renderSellerCataloguePage(await getSellerCataloguePage(db, { merchant, user: owner }));
 
     assert.match(html, /Catalogue studio/);
     assert.match(html, /Lagos Glow Wig/);
@@ -827,17 +832,17 @@ test("seller catalogue page renders products, create form, and listing helper pa
   });
 });
 
-test("seller catalogue action creates, publishes, and edits stock", () => {
-  withWebDb((db) => {
+test("seller catalogue action creates, publishes, and edits stock", async () => {
+  await withWebDbAsync(async (db) => {
     const fixture = createStoreFixture(db);
-    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
     assert.ok(owner);
-    const merchant = merchantForOwner(db, owner.id);
+    const merchant = await merchantForOwner(db, owner.id);
     assert.ok(merchant);
 
     submitSellerCatalogueAction(
       db,
-      getSellerCataloguePage(db, { merchant, user: owner }),
+      await getSellerCataloguePage(db, { merchant, user: owner }),
       new URLSearchParams({
         intent: "create_publish",
         title: "Ankara Maxi Dress",
@@ -850,7 +855,7 @@ test("seller catalogue action creates, publishes, and edits stock", () => {
       }).toString(),
     );
 
-    const page = getSellerCataloguePage(db, { merchant, user: owner });
+    const page = await getSellerCataloguePage(db, { merchant, user: owner });
     const created = page.items.find((item) => item.product.title === "Ankara Maxi Dress");
     assert.ok(created);
     assert.equal(created.product.status, "published");
@@ -875,22 +880,22 @@ test("seller catalogue action creates, publishes, and edits stock", () => {
       }).toString(),
     );
 
-    const updated = getSellerCataloguePage(db, { merchant, user: owner }).items.find((item) => item.product.id === created.product.id);
+    const updated = (await getSellerCataloguePage(db, { merchant, user: owner })).items.find((item) => item.product.id === created.product.id);
     assert.ok(updated);
     assert.equal(updated.availableForSale, 8);
     assert.equal(updated.variants[0]?.price, 27_000_00);
   });
 });
 
-test("seller orders page renders paid orders and fulfilment actions", () => {
-  withWebDb((db) => {
-    const { fixture, checkout } = createPaidCheckoutFixture(db);
-    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+test("seller orders page renders paid orders and fulfilment actions", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
+    const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
     assert.ok(owner);
-    const merchant = merchantForOwner(db, owner.id);
+    const merchant = await merchantForOwner(db, owner.id);
     assert.ok(merchant);
 
-    const html = renderSellerOrdersPage(getSellerOrdersPage(db, { merchant, user: owner }));
+    const html = renderSellerOrdersPage(await getSellerOrdersPage(db, { merchant, user: owner }));
 
     assert.match(html, /Orders inbox/);
     assert.match(html, new RegExp(checkout.order.orderNumber));
@@ -902,33 +907,33 @@ test("seller orders page renders paid orders and fulfilment actions", () => {
 
 test("seller order actions quote then confirm dispatch", async () => {
   await withWebDbAsync(async (db) => {
-    const { fixture, checkout } = createPaidCheckoutFixture(db);
-    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
+    const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
     assert.ok(owner);
-    const merchant = merchantForOwner(db, owner.id);
+    const merchant = await merchantForOwner(db, owner.id);
     assert.ok(merchant);
     const session = { merchant, user: owner };
 
-    let page = getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
+    let page = await getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
     assert.ok(page);
     await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "confirm_stock" }).toString());
 
-    page = getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
+    page = await getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
     assert.ok(page);
     assert.equal(page.order.status, "accepted");
     await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "mark_preparing" }).toString());
 
-    page = getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
+    page = await getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
     assert.ok(page);
     assert.equal(page.order.status, "preparing");
     await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "mark_ready" }).toString());
 
-    page = getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
+    page = await getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
     assert.ok(page);
     assert.equal(page.order.status, "ready_for_dispatch");
     await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "request_dispatch" }).toString());
 
-    page = getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
+    page = await getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
     assert.ok(page?.pendingQuote);
     assert.equal(shipmentForOrder(db, checkout.order.id), undefined);
     await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "confirm_dispatch" }).toString());
@@ -939,30 +944,30 @@ test("seller order actions quote then confirm dispatch", async () => {
     assert.equal(updated.status, "ready_for_dispatch");
     assert.equal(updated.shipmentId, shipment.id);
 
-    const html = renderSellerOrderDetailPage(getSellerOrderDetailPage(db, session, checkout.order.orderNumber)!);
+    const html = renderSellerOrderDetailPage((await getSellerOrderDetailPage(db, session, checkout.order.orderNumber))!);
     assert.match(html, /Dispatch has been requested/);
     assert.match(html, /NEO-MOCK-/);
   });
 });
 
-test("seller order detail is scoped to the owning merchant", () => {
-  withWebDb((db) => {
-    const { checkout } = createPaidCheckoutFixture(db);
+test("seller order detail is scoped to the owning merchant", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = await createPaidCheckoutFixture(db);
     createOtherSellerFixture(db);
-    const otherOwner = findUserByPhoneNumber(db, "+2348022223333");
+    const otherOwner = await findUserByPhoneNumber(db, "+2348022223333");
     assert.ok(otherOwner);
-    const otherMerchant = merchantForOwner(db, otherOwner.id);
+    const otherMerchant = await merchantForOwner(db, otherOwner.id);
     assert.ok(otherMerchant);
 
-    assert.equal(getSellerOrderDetailPage(db, { merchant: otherMerchant, user: otherOwner }, checkout.order.orderNumber), undefined);
+    assert.equal(await getSellerOrderDetailPage(db, { merchant: otherMerchant, user: otherOwner }, checkout.order.orderNumber), undefined);
   });
 });
 
 test("seller payout ledger shows pending, eligible, and held order-linked payouts", async () => {
   await withWebDbAsync(async (db) => {
-    const { fixture, checkout: pendingCheckout } = createPaidCheckoutFixture(db);
-    const eligibleCheckout = createPaidCheckoutForFixture(db, fixture, "+2348090002222", "eligible");
-    const heldCheckout = createPaidCheckoutForFixture(db, fixture, "+2348090003333", "held");
+    const { fixture, checkout: pendingCheckout } = await createPaidCheckoutFixture(db);
+    const eligibleCheckout = await createPaidCheckoutForFixture(db, fixture, "+2348090002222", "eligible");
+    const heldCheckout = await createPaidCheckoutForFixture(db, fixture, "+2348090003333", "held");
 
     const shipment = createShipment(db, {
       orderId: eligibleCheckout.order.id,
@@ -978,25 +983,25 @@ test("seller payout ledger shows pending, eligible, and held order-linked payout
         description: "Delivered to buyer",
       },
     });
-    const disputePage = getOrderDisputePage(db, heldCheckout.order.orderNumber);
+    const disputePage = await getOrderDisputePage(db, heldCheckout.order.orderNumber);
     assert.ok(disputePage);
     const evidencePath = await createPrivateUploadPath(db, testEnv, {
       orderId: heldCheckout.order.id,
       ownerUserId: heldCheckout.buyer.id,
       purpose: "dispute_evidence",
     });
-    submitOrderDispute(db, disputePage, {
+    await submitOrderDispute(db, disputePage, {
       buyerPhoneNumber: "+2348090003333",
       type: "wrong_item",
       buyerClaim: "I received a different item.",
       evidenceUrls: [evidencePath],
     });
 
-    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
     assert.ok(owner);
-    const merchant = merchantForOwner(db, owner.id);
+    const merchant = await merchantForOwner(db, owner.id);
     assert.ok(merchant);
-    const page = getSellerPayoutsPage(db, { merchant, user: owner });
+    const page = await getSellerPayoutsPage(db, { merchant, user: owner });
     const statuses = new Set(page.ledger.items.map((item) => item.payout.status));
     const html = renderSellerPayoutsPage(page);
 
@@ -1031,15 +1036,15 @@ test("risk rules flag payout holds separately from monitor-only signals", () => 
   assert.equal(flags.find((flag) => flag.code === "merchant_not_verified")?.severity, "medium");
 });
 
-test("seller payout ledger holds delivered payouts when merchant risk flags require review", () => {
-  withWebDb((db) => {
-    const { fixture, checkout } = createPaidCheckoutFixture(db);
-    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+test("seller payout ledger holds delivered payouts when merchant risk flags require review", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
+    const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
     assert.ok(owner);
-    const merchant = merchantForOwner(db, owner.id);
+    const merchant = await merchantForOwner(db, owner.id);
     assert.ok(merchant);
 
-    updateMerchantVerificationStatus(db, merchant.id, "pending", { actorType: "admin", actorId: "risk-test" }, "KYC review pending.");
+    await updateMerchantVerificationStatus(db, merchant.id, "pending", { actorType: "admin", actorId: "risk-test" }, "KYC review pending.");
     const shipment = createShipment(db, {
       orderId: checkout.order.id,
       pickupAddressId: fixture.pickupAddressId,
@@ -1055,7 +1060,7 @@ test("seller payout ledger holds delivered payouts when merchant risk flags requ
       },
     });
 
-    const page = getSellerPayoutsPage(db, { merchant: getMerchant(db, merchant.id), user: owner });
+    const page = await getSellerPayoutsPage(db, { merchant: await getMerchant(db, merchant.id), user: owner });
     const payout = page.ledger.items.find((item) => item.order.id === checkout.order.id)?.payout;
     const html = renderSellerPayoutsPage(page);
 
@@ -1067,28 +1072,28 @@ test("seller payout ledger holds delivered payouts when merchant risk flags requ
   });
 });
 
-test("seller payout ledger is scoped to the owning merchant", () => {
-  withWebDb((db) => {
-    const { checkout } = createPaidCheckoutFixture(db);
+test("seller payout ledger is scoped to the owning merchant", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = await createPaidCheckoutFixture(db);
     createOtherSellerFixture(db);
-    const otherOwner = findUserByPhoneNumber(db, "+2348022223333");
+    const otherOwner = await findUserByPhoneNumber(db, "+2348022223333");
     assert.ok(otherOwner);
-    const otherMerchant = merchantForOwner(db, otherOwner.id);
+    const otherMerchant = await merchantForOwner(db, otherOwner.id);
     assert.ok(otherMerchant);
 
-    const html = renderSellerPayoutsPage(getSellerPayoutsPage(db, { merchant: otherMerchant, user: otherOwner }));
+    const html = renderSellerPayoutsPage(await getSellerPayoutsPage(db, { merchant: otherMerchant, user: otherOwner }));
 
     assert.doesNotMatch(html, new RegExp(checkout.order.orderNumber));
     assert.match(html, /No confirmed payments/);
   });
 });
 
-test("seller customer CRM segments buyers from merchant order history", () => {
-  withWebDb((db) => {
+test("seller customer CRM segments buyers from merchant order history", async () => {
+  await withWebDbAsync(async (db) => {
     const fixture = createStoreFixture(db);
     const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
     assert.ok(productPage);
-    const unpaidCheckout = submitCheckout(db, productPage, {
+    const unpaidCheckout = await submitCheckout(db, productPage, {
       buyerName: "Ada Buyer",
       phoneNumber: "+2348090001111",
       line1: "4 Buyer Street",
@@ -1096,17 +1101,17 @@ test("seller customer CRM segments buyers from merchant order history", () => {
       state: "Lagos",
       paymentMethod: "bank_transfer",
     });
-    createPaidCheckoutForFixture(db, fixture, "+2348090001111", "repeat");
-    const inactiveCheckout = createPaidCheckoutForFixture(db, fixture, "+2348090004444", "inactive");
+    await createPaidCheckoutForFixture(db, fixture, "+2348090001111", "repeat");
+    const inactiveCheckout = await createPaidCheckoutForFixture(db, fixture, "+2348090004444", "inactive");
     db.prepare("UPDATE orders SET created_at = ?, updated_at = ? WHERE id = ?").run("2026-01-01T10:00:00.000Z", "2026-01-01T10:00:00.000Z", inactiveCheckout.order.id);
 
-    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
     assert.ok(owner);
-    const merchant = merchantForOwner(db, owner.id);
+    const merchant = await merchantForOwner(db, owner.id);
     assert.ok(merchant);
-    const page = getSellerCustomersPage(db, { merchant, user: owner });
+    const page = await getSellerCustomersPage(db, { merchant, user: owner });
     const repeatCustomer = page.customers.find((customer) => customer.buyer.phoneNumber === "+2348090001111");
-    const inactivePage = getSellerCustomersPage(db, { merchant, user: owner }, { segment: "inactive" });
+    const inactivePage = await getSellerCustomersPage(db, { merchant, user: owner }, { segment: "inactive" });
     const html = renderSellerCustomersPage(page);
 
     assert.ok(repeatCustomer);
@@ -1124,16 +1129,16 @@ test("seller customer CRM segments buyers from merchant order history", () => {
   });
 });
 
-test("seller customer CRM is scoped to the owning merchant", () => {
-  withWebDb((db) => {
-    const { checkout } = createPaidCheckoutFixture(db);
+test("seller customer CRM is scoped to the owning merchant", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = await createPaidCheckoutFixture(db);
     createOtherSellerFixture(db);
-    const otherOwner = findUserByPhoneNumber(db, "+2348022223333");
+    const otherOwner = await findUserByPhoneNumber(db, "+2348022223333");
     assert.ok(otherOwner);
-    const otherMerchant = merchantForOwner(db, otherOwner.id);
+    const otherMerchant = await merchantForOwner(db, otherOwner.id);
     assert.ok(otherMerchant);
 
-    const html = renderSellerCustomersPage(getSellerCustomersPage(db, { merchant: otherMerchant, user: otherOwner }));
+    const html = renderSellerCustomersPage(await getSellerCustomersPage(db, { merchant: otherMerchant, user: otherOwner }));
 
     assert.doesNotMatch(html, new RegExp(checkout.order.orderNumber));
     assert.match(html, /No customers match this view yet/);
@@ -1142,8 +1147,8 @@ test("seller customer CRM is scoped to the owning merchant", () => {
 
 test("dispute submit creates return case, links evidence, marks order disputed, and audits", async () => {
   await withWebDbAsync(async (db) => {
-    const { checkout } = createPaidCheckoutFixture(db);
-    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+    const { checkout } = await createPaidCheckoutFixture(db);
+    const disputePage = await getOrderDisputePage(db, checkout.order.orderNumber);
     assert.ok(disputePage);
     const evidencePath = await createPrivateUploadPath(db, testEnv, {
       orderId: checkout.order.id,
@@ -1151,13 +1156,13 @@ test("dispute submit creates return case, links evidence, marks order disputed, 
       purpose: "dispute_evidence",
     });
 
-    const returnCase = submitOrderDispute(db, disputePage, {
+    const returnCase = await submitOrderDispute(db, disputePage, {
       buyerPhoneNumber: "+2348090001111",
       type: "wrong_item",
       buyerClaim: "I received a different item from what I ordered.",
       evidenceUrls: [evidencePath],
     });
-    const updatedPage = getOrderDisputePage(db, checkout.order.orderNumber);
+    const updatedPage = await getOrderDisputePage(db, checkout.order.orderNumber);
     assert.ok(updatedPage);
     const order = db.prepare("SELECT status FROM orders WHERE id = ?").get(checkout.order.id) as { status: string };
 
@@ -1174,13 +1179,13 @@ test("dispute submit creates return case, links evidence, marks order disputed, 
   });
 });
 
-test("dispute submit blocks a phone number that does not own the order", () => {
-  withWebDb((db) => {
-    const { checkout } = createPaidCheckoutFixture(db);
-    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+test("dispute submit blocks a phone number that does not own the order", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = await createPaidCheckoutFixture(db);
+    const disputePage = await getOrderDisputePage(db, checkout.order.orderNumber);
     assert.ok(disputePage);
 
-    assert.throws(
+    await assert.rejects(
       () =>
         submitOrderDispute(db, disputePage, {
           buyerPhoneNumber: "+2348011112222",
@@ -1196,8 +1201,8 @@ test("dispute submit blocks a phone number that does not own the order", () => {
 
 test("dispute submit validates private evidence uploads before storing a case", async () => {
   await withWebDbAsync(async (db) => {
-    const { checkout } = createPaidCheckoutFixture(db);
-    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+    const { checkout } = await createPaidCheckoutFixture(db);
+    const disputePage = await getOrderDisputePage(db, checkout.order.orderNumber);
     assert.ok(disputePage);
     const receiptPath = await createPrivateUploadPath(db, testEnv, {
       orderId: checkout.order.id,
@@ -1210,7 +1215,7 @@ test("dispute submit validates private evidence uploads before storing a case", 
       "/uploads/not-real",
       receiptPath,
     ] as const) {
-      assert.throws(
+      await assert.rejects(
         () =>
           submitOrderDispute(db, disputePage, {
             buyerPhoneNumber: "+2348090001111",
@@ -1228,15 +1233,15 @@ test("dispute submit validates private evidence uploads before storing a case", 
 
 test("admin dispute resolution transitions cases with an audit reason", async () => {
   await withWebDbAsync(async (db) => {
-    const { checkout } = createPaidCheckoutFixture(db);
-    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+    const { checkout } = await createPaidCheckoutFixture(db);
+    const disputePage = await getOrderDisputePage(db, checkout.order.orderNumber);
     assert.ok(disputePage);
     const evidencePath = await createPrivateUploadPath(db, testEnv, {
       orderId: checkout.order.id,
       ownerUserId: checkout.buyer.id,
       purpose: "dispute_evidence",
     });
-    const returnCase = submitOrderDispute(db, disputePage, {
+    const returnCase = await submitOrderDispute(db, disputePage, {
       buyerPhoneNumber: "+2348090001111",
       type: "wrong_item",
       buyerClaim: "I received a different shade from what I ordered.",
@@ -1322,7 +1327,7 @@ test("checkout can be completed through the HTTP server", async () => {
       assert.match(body, /Continue in WhatsApp/);
       assert.equal((db.prepare("SELECT COUNT(*) AS count FROM orders").get() as { count: number }).count, 1);
       assert.equal((db.prepare("SELECT COUNT(*) AS count FROM payments").get() as { count: number }).count, 1);
-      assert.ok(findUserByPhoneNumber(db, "+2348090001111")?.roles.includes("buyer"));
+      assert.ok((await findUserByPhoneNumber(db, "+2348090001111"))?.roles.includes("buyer"));
 
       const order = db.prepare("SELECT order_number FROM orders LIMIT 1").get() as { order_number: string };
       const lockedTrackingResponse = await fetch(`${baseUrl}/orders/${order.order_number}`);
@@ -1349,7 +1354,7 @@ test("repeated buyer tracking claims send one order-specific WhatsApp link", asy
     const fixture = createStoreFixture(db);
     const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
     assert.ok(productPage);
-    const checkout = submitCheckout(db, productPage, {
+    const checkout = await submitCheckout(db, productPage, {
       buyerName: "Ada Buyer",
       phoneNumber: "+2348090001111",
       line1: "4 Buyer Street",
@@ -1394,7 +1399,7 @@ test("buyer submits payment proof from authenticated order tracking", async () =
       const baseUrl = await listen(server);
       const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
       assert.ok(productPage);
-      const checkout = submitCheckout(db, productPage, {
+      const checkout = await submitCheckout(db, productPage, {
         buyerName: "Ada Buyer",
         phoneNumber: "+2348090001111",
         line1: "4 Buyer Street",
@@ -1443,7 +1448,7 @@ test("buyer submits payment proof from authenticated order tracking", async () =
 
 test("buyer submits a delivery review from authenticated order tracking", async () => {
   await withWebDbAsync(async (db) => {
-    const { checkout } = createDeliveredCheckoutFixture(db);
+    const { checkout } = await createDeliveredCheckoutFixture(db);
     const server = createAppServer({ db, env: testEnv });
 
     try {
@@ -1491,7 +1496,7 @@ test("buyer submits a delivery review from authenticated order tracking", async 
 
 test("dispute can be submitted through the HTTP server", async () => {
   await withWebDbAsync(async (db) => {
-    const { checkout } = createPaidCheckoutFixture(db);
+    const { checkout } = await createPaidCheckoutFixture(db);
     const server = createAppServer({ db, env: testEnv });
 
     try {
@@ -1570,6 +1575,42 @@ test("seller dashboard claim flow sends a WhatsApp magic link and shows only own
   });
 });
 
+test("seller dashboard notifications use the outbox without calling Meta inline", async () => {
+  await withWebDbAsync(async (db) => {
+    createStoreFixture(db);
+    let sends = 0;
+    const provider: WhatsAppProvider = {
+      ...mockWhatsAppProvider,
+      sendMessage(message) {
+        sends += 1;
+        return mockWhatsAppProvider.sendMessage(message);
+      },
+    };
+    const server = createAppServer({
+      db,
+      env: { ...testEnv, PROCESS_ROLE: "web", WHATSAPP_DELIVERY_MODE: "outbox" },
+      whatsappProvider: provider,
+    });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/seller/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: "0801 234 5678" }),
+      });
+      const command = db.prepare("SELECT status, idempotency_key FROM outbox_commands WHERE command_type = 'whatsapp_send'").get() as { status: string; idempotency_key: string } | undefined;
+
+      assert.equal(response.status, 202);
+      assert.equal(sends, 0);
+      assert.equal(command?.status, "pending");
+      assert.match(command?.idempotency_key ?? "", /^seller-challenge:/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
 test("seller catalogue can create a published product through the HTTP server", async () => {
   await withWebDbAsync(async (db) => {
     const fixture = createStoreFixture(db);
@@ -1620,7 +1661,7 @@ test("seller catalogue can create a published product through the HTTP server", 
 
 test("seller orders inbox processes a paid order through the HTTP server", async () => {
   await withWebDbAsync(async (db) => {
-    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
     const server = createAppServer({ db, env: testEnv });
 
     try {
@@ -1671,7 +1712,7 @@ test("seller orders inbox processes a paid order through the HTTP server", async
 
 test("concurrent dispatch confirmations book the provider exactly once", async () => {
   await withWebDbAsync(async (db) => {
-    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
     let bookingCalls = 0;
     const provider: LogisticsProvider = {
       name: "mock",
@@ -1702,7 +1743,7 @@ test("concurrent dispatch confirmations book the provider exactly once", async (
 
 test("seller payout ledger is viewable through the HTTP server", async () => {
   await withWebDbAsync(async (db) => {
-    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
     const server = createAppServer({ db, env: testEnv });
 
     try {
@@ -1754,7 +1795,7 @@ test("seller customer follow-up sends through the HTTP server with mock WhatsApp
     const fixture = createStoreFixture(db);
     const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
     assert.ok(productPage);
-    const checkout = submitCheckout(db, productPage, {
+    const checkout = await submitCheckout(db, productPage, {
       buyerName: "Ada Buyer",
       phoneNumber: "+2348090001111",
       line1: "4 Buyer Street",
@@ -1762,7 +1803,7 @@ test("seller customer follow-up sends through the HTTP server with mock WhatsApp
       state: "Lagos",
       paymentMethod: "bank_transfer",
     });
-    const buyer = findUserByPhoneNumber(db, "+2348090001111");
+    const buyer = await findUserByPhoneNumber(db, "+2348090001111");
     assert.ok(buyer);
     const server = createAppServer({ db, env: testEnv });
 
@@ -1806,7 +1847,7 @@ test("seller customer follow-up sends through Meta WhatsApp when mock mode is di
     const fixture = createStoreFixture(db);
     const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
     assert.ok(productPage);
-    const checkout = submitCheckout(db, productPage, {
+    const checkout = await submitCheckout(db, productPage, {
       buyerName: "Ada Buyer",
       phoneNumber: "+2348090001111",
       line1: "4 Buyer Street",
@@ -1814,7 +1855,7 @@ test("seller customer follow-up sends through Meta WhatsApp when mock mode is di
       state: "Lagos",
       paymentMethod: "bank_transfer",
     });
-    const buyer = findUserByPhoneNumber(db, "+2348090001111");
+    const buyer = await findUserByPhoneNumber(db, "+2348090001111");
     assert.ok(buyer);
 
     const env: RuntimeEnv = {
@@ -1880,7 +1921,7 @@ test("admin dashboard claim flow sends a step-up link and searches core records"
     });
     const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
     assert.ok(productPage);
-    const checkout = submitCheckout(db, productPage, {
+    const checkout = await submitCheckout(db, productPage, {
       buyerName: "Ada Buyer",
       phoneNumber: "+2348090001111",
       line1: "4 Buyer Street",
@@ -2000,7 +2041,7 @@ test("admin verification queue approves merchants with notes and WhatsApp notifi
 
       assert.equal(decisionResponse.status, 303);
       assert.equal(decisionResponse.headers.get("location"), "/admin/verification");
-      assert.equal(getMerchant(db, merchant.id).verificationStatus, "verified");
+      assert.equal((await getMerchant(db, merchant.id)).verificationStatus, "verified");
       assert.match(logs.at(-1)?.after_snapshot ?? "", /Bank name matches seller profile/);
       assert.match(outbound?.body ?? "", /Tola Fabrics is now verified/);
       assert.match(outbound?.body ?? "", /Bank name matches seller profile/);
@@ -2020,7 +2061,7 @@ test("admin payment reconciliation confirms failed payments with a required reas
     });
     const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
     assert.ok(productPage);
-    const checkout = submitCheckout(db, productPage, {
+    const checkout = await submitCheckout(db, productPage, {
       buyerName: "Ada Buyer",
       phoneNumber: "+2348090002222",
       line1: "8 Buyer Street",
@@ -2096,7 +2137,7 @@ test("admin payment reconciliation reviews buyer receipt proof", async () => {
     });
     const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
     assert.ok(productPage);
-    const checkout = submitCheckout(db, productPage, {
+    const checkout = await submitCheckout(db, productPage, {
       buyerName: "Ada Buyer",
       phoneNumber: "+2348090003333",
       line1: "12 Buyer Street",
@@ -2165,8 +2206,8 @@ test("admin payment reconciliation reviews buyer receipt proof", async () => {
 
 test("admin dispute centre resolves cases and notifies buyer and seller", async () => {
   await withWebDbAsync(async (db) => {
-    const { checkout } = createPaidCheckoutFixture(db);
-    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+    const { checkout } = await createPaidCheckoutFixture(db);
+    const disputePage = await getOrderDisputePage(db, checkout.order.orderNumber);
     assert.ok(disputePage);
     const evidencePath = await createPrivateUploadPath(db, testEnv, {
       orderId: checkout.order.id,
@@ -2174,7 +2215,7 @@ test("admin dispute centre resolves cases and notifies buyer and seller", async 
       purpose: "dispute_evidence",
       fileName: "wrong-shade.png",
     });
-    const returnCase = submitOrderDispute(db, disputePage, {
+    const returnCase = await submitOrderDispute(db, disputePage, {
       buyerPhoneNumber: "+2348090001111",
       type: "wrong_item",
       buyerClaim: "I received a different shade from what I ordered.",
@@ -2248,12 +2289,12 @@ test("admin dispute centre resolves cases and notifies buyer and seller", async 
 
 test("admin risk holds page shows flagged merchants and held payout state", async () => {
   await withWebDbAsync(async (db) => {
-    const { fixture, checkout } = createPaidCheckoutFixture(db);
-    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
+    const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
     assert.ok(owner);
-    const merchant = merchantForOwner(db, owner.id);
+    const merchant = await merchantForOwner(db, owner.id);
     assert.ok(merchant);
-    updateMerchantVerificationStatus(db, merchant.id, "pending", { actorType: "admin", actorId: "risk-admin-test" }, "KYC review pending.");
+    await updateMerchantVerificationStatus(db, merchant.id, "pending", { actorType: "admin", actorId: "risk-admin-test" }, "KYC review pending.");
     const shipment = createShipment(db, {
       orderId: checkout.order.id,
       pickupAddressId: fixture.pickupAddressId,
@@ -2287,7 +2328,7 @@ test("admin risk holds page shows flagged merchants and held payout state", asyn
       const cookie = await adminCookieFor(db, baseUrl);
       const response = await fetch(`${baseUrl}/admin/risk`, { headers: { cookie } });
       const body = await response.text();
-      const payout = getSellerPayoutsPage(db, { merchant: getMerchant(db, merchant.id), user: owner }).ledger.items[0]?.payout;
+      const payout = (await getSellerPayoutsPage(db, { merchant: await getMerchant(db, merchant.id), user: owner })).ledger.items[0]?.payout;
 
       assert.equal(response.status, 200);
       assert.equal(payout?.status, "held");
@@ -2504,7 +2545,7 @@ test("signed Meta status callbacks are acknowledged without creating chat messag
 
 test("Kwik webhook verifies signature and processes duplicate tracking events once", async () => {
   await withWebDbAsync(async (db) => {
-    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
     const secret = "kwik-webhook-test";
     const provider: LogisticsProvider = {
       name: "kwik",
@@ -2523,9 +2564,10 @@ test("Kwik webhook verifies signature and processes duplicate tracking events on
       assert.equal(invalid.status, 401);
       const first = await fetch(`${baseUrl}/webhooks/kwik`, { method: "POST", headers: { "content-type": "application/json", "x-kwik-signature": signature }, body: rawBody });
       const duplicate = await fetch(`${baseUrl}/webhooks/kwik`, { method: "POST", headers: { "content-type": "application/json", "x-kwik-signature": signature }, body: rawBody });
-      assert.equal(first.status, 202);
+      assert.equal(first.status, 200);
       assert.equal((await first.json() as { duplicate: boolean }).duplicate, false);
       assert.equal((await duplicate.json() as { duplicate: boolean }).duplicate, true);
+      await waitUntil(() => shipmentForOrder(db, checkout.order.id)?.status === "in_transit");
       assert.equal(shipmentForOrder(db, checkout.order.id)?.status, "in_transit");
     } finally {
       await close(server);
@@ -2535,7 +2577,7 @@ test("Kwik webhook verifies signature and processes duplicate tracking events on
 
 test("Sendbox callback verifies its callback token and processes duplicate tracking events once", async () => {
   await withWebDbAsync(async (db) => {
-    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
     const callbackToken = "sendbox-callback-token";
     const provider: LogisticsProvider = {
       name: "sendbox",
@@ -2557,6 +2599,7 @@ test("Sendbox callback verifies its callback token and processes duplicate track
       assert.equal(first.status, 200);
       assert.equal((await first.json() as { duplicate: boolean }).duplicate, false);
       assert.equal((await duplicate.json() as { duplicate: boolean }).duplicate, true);
+      await waitUntil(() => shipmentForOrder(db, checkout.order.id)?.status === "in_transit");
       assert.equal(shipmentForOrder(db, checkout.order.id)?.status, "in_transit");
     } finally {
       await close(server);
@@ -2712,11 +2755,11 @@ function createOtherSellerFixture(db: AppDatabase) {
   });
 }
 
-function createPaidCheckoutFixture(db: AppDatabase) {
+async function createPaidCheckoutFixture(db: AppDatabase) {
   const fixture = createStoreFixture(db);
   const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
   assert.ok(productPage);
-  const checkout = submitCheckout(db, productPage, {
+  const checkout = await submitCheckout(db, productPage, {
     buyerName: "Ada Buyer",
     phoneNumber: "+2348090001111",
     line1: "4 Buyer Street",
@@ -2737,8 +2780,8 @@ function createPaidCheckoutFixture(db: AppDatabase) {
   return { fixture, checkout };
 }
 
-function createDeliveredCheckoutFixture(db: AppDatabase) {
-  const { fixture, checkout } = createPaidCheckoutFixture(db);
+async function createDeliveredCheckoutFixture(db: AppDatabase) {
+  const { fixture, checkout } = await createPaidCheckoutFixture(db);
   const shipment = createShipment(db, {
     orderId: checkout.order.id,
     pickupAddressId: fixture.pickupAddressId,
@@ -2758,10 +2801,10 @@ function createDeliveredCheckoutFixture(db: AppDatabase) {
   return { fixture, checkout: { ...checkout, order: getOrder(db, checkout.order.id) }, shipment };
 }
 
-function createPaidCheckoutForFixture(db: AppDatabase, fixture: ReturnType<typeof createStoreFixture>, phoneNumber: string, eventSuffix: string) {
+async function createPaidCheckoutForFixture(db: AppDatabase, fixture: ReturnType<typeof createStoreFixture>, phoneNumber: string, eventSuffix: string) {
   const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
   assert.ok(productPage);
-  const checkout = submitCheckout(db, productPage, {
+  const checkout = await submitCheckout(db, productPage, {
     buyerName: `Buyer ${eventSuffix}`,
     phoneNumber,
     line1: `${eventSuffix} Buyer Street`,
@@ -2880,6 +2923,14 @@ async function withWebDbAsync(fn: (db: AppDatabase) => Promise<void>): Promise<v
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 1_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for asynchronous worker state.");
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
 

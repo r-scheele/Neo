@@ -84,8 +84,8 @@ test("enforces merchant owner foreign key", () => {
   });
 });
 
-test("audits merchant status changes", () => {
-  withDatabase((db) => {
+test("audits merchant status changes", async () => {
+  await withDatabaseAsync(async (db) => {
     const owner = createUser(db, {
       phoneNumber: "+2348012345678",
       roles: ["merchant_owner"],
@@ -97,11 +97,11 @@ test("audits merchant status changes", () => {
       whatsappNumber: owner.phoneNumber,
     });
 
-    const pending = updateMerchantVerificationStatus(db, merchant.id, "pending", {
+    const pending = await updateMerchantVerificationStatus(db, merchant.id, "pending", {
       actorType: "user",
       actorId: owner.id,
     }, "Seller submitted CAC and bank details.");
-    const active = updateMerchantStatus(db, merchant.id, "active", {
+    const active = await updateMerchantStatus(db, merchant.id, "active", {
       actorType: "admin",
       actorId: "ops-admin-1",
       ipAddress: "127.0.0.1",
@@ -110,7 +110,7 @@ test("audits merchant status changes", () => {
 
     assert.equal(pending.verificationStatus, "pending");
     assert.equal(active.status, "active");
-    assert.equal(getMerchant(db, merchant.id).status, "active");
+    assert.equal((await getMerchant(db, merchant.id)).status, "active");
     assert.equal(logs.length, 2);
     assert.equal(logs[0]?.action, "merchant.verification_status_changed");
     assert.match(logs[0]?.before_snapshot ?? "", /"verificationStatus":"unverified"/);
@@ -138,6 +138,19 @@ function withDatabase(fn: (db: AppDatabase) => void): void {
     fn(db);
   } finally {
     db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function withDatabaseAsync(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "neo-sqlite-"));
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+
+  try {
+    runMigrations(db);
+    await fn(db);
+  } finally {
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }

@@ -9,23 +9,28 @@ import { auditLogsForEntity } from "../src/audit";
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { getOutboxCommand } from "../src/durable-queue";
 import type { RuntimeEnv } from "../src/env";
 import { createOrderFromVariant, getOrder } from "../src/orders";
+import { reconcileProviderCommandSucceeded } from "../src/provider-runtime";
 import {
   assertManualPaymentReconciliationAllowed,
   canTransitionPaymentStatus,
   createFlutterwavePaymentProvider,
   createPaystackPaymentProvider,
+  deliverPaymentInitializationCommand,
   initiatePayment,
   initiatePaymentAsync,
   latestPaymentReceiptForPayment,
   mockPaymentProvider,
   paymentForOrder,
   processPaymentWebhook,
+  queuePaymentInitialization,
   reconcilePaymentManually,
   reviewPaymentReceipt,
   submitPaymentReceipt,
   type PaymentProvider,
+  type PaymentInitializeCommandPayload,
 } from "../src/payments";
 import { createPrivateUploadPath } from "./helpers/private-upload";
 
@@ -157,12 +162,16 @@ test("Paystack webhook verifies the raw-body signature before confirming payment
         provider,
         actor: { actorType: "user", actorId: fixture.buyerId },
       });
+      const order = getOrder(db, fixture.orderId);
       const rawBody = JSON.stringify({
         event: "charge.success",
         data: {
           id: 12345,
           reference: payment.providerReference,
           status: "success",
+          amount: payment.amount,
+          currency: payment.currency,
+          metadata: { orderId: order.id, orderNumber: order.orderNumber },
           paid_at: "2026-07-05T12:00:00.000Z",
           customer: { first_name: "Ada", last_name: "Buyer", email: "ada@example.com" },
         },
@@ -186,6 +195,52 @@ test("Paystack webhook verifies the raw-body signature before confirming payment
       assert.equal(result.payment.status, "confirmed");
       assert.equal(result.payment.payerName, "Ada Buyer");
       assert.equal(result.order.status, "paid");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+test("Paystack rejects missing or mismatched amount, currency, reference, status, and order metadata", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    const provider = createPaystackPaymentProvider({ secretKey: "sk_test_paystack", baseUrl: "https://paystack.test" });
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () => new Response(JSON.stringify({ status: true, data: { authorization_url: "https://checkout.paystack.test/pay/neo", reference: "paystack-mismatch-ref" } }), { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch;
+      const payment = await initiatePaymentAsync(db, { orderId: fixture.orderId, method: "payment_link", provider, actor: { actorType: "user", actorId: fixture.buyerId } });
+      const order = getOrder(db, fixture.orderId);
+      const base = {
+        event: "charge.success",
+        data: {
+          id: 98765,
+          reference: payment.providerReference,
+          status: "success",
+          amount: payment.amount,
+          currency: payment.currency,
+          metadata: { orderId: order.id, orderNumber: order.orderNumber },
+        },
+      };
+      const cases: Array<{ name: string; payload: unknown; error: RegExp }> = [
+        { name: "missing amount", payload: { ...base, data: { ...base.data, amount: undefined } }, error: /amount/i },
+        { name: "wrong amount", payload: { ...base, data: { ...base.data, amount: payment.amount + 1 } }, error: /amount mismatch/i },
+        { name: "missing currency", payload: { ...base, data: { ...base.data, currency: undefined } }, error: /currency/i },
+        { name: "wrong currency", payload: { ...base, data: { ...base.data, currency: "USD" } }, error: /currency/i },
+        { name: "missing status", payload: { ...base, data: { ...base.data, status: undefined } }, error: /status/i },
+        { name: "wrong status", payload: { ...base, data: { ...base.data, status: "processing" } }, error: /status/i },
+        { name: "missing metadata", payload: { ...base, data: { ...base.data, metadata: undefined } }, error: /metadata/i },
+        { name: "wrong order id", payload: { ...base, data: { ...base.data, metadata: { ...base.data.metadata, orderId: "wrong-order" } } }, error: /order id mismatch/i },
+        { name: "wrong order number", payload: { ...base, data: { ...base.data, metadata: { ...base.data.metadata, orderNumber: "NEO-WRONG" } } }, error: /order number mismatch/i },
+        { name: "wrong reference", payload: { ...base, data: { ...base.data, reference: "wrong-reference" } }, error: /Payment not found/i },
+      ];
+
+      for (const item of cases) {
+        const rawBody = JSON.stringify(item.payload);
+        const signature = createHmac("sha512", "sk_test_paystack").update(rawBody).digest("hex");
+        assert.throws(() => processPaymentWebhook(db, { provider, payload: { rawBody, signature } }), item.error, item.name);
+      }
+      assert.equal(paymentForOrder(db, order.id)?.status, "pending");
+      assert.equal(getOrder(db, order.id).status, "payment_pending");
+      assert.equal((db.prepare("SELECT COUNT(*) AS count FROM payment_webhook_events").get() as { count: number }).count, 0);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -219,12 +274,66 @@ test("Flutterwave provider initializes hosted checkout with integrity fields", a
       assert.equal(requestBody?.amount, 26_000);
       assert.equal(requestBody?.currency, "NGN");
       assert.equal(requestBody?.redirect_url, "https://neo.example/orders/NEO-20260705-ABC123");
-      assert.match(String(requestBody?.tx_ref), /^NEO-\d{8}-[A-Z0-9]+-[a-f0-9]{8}$/i);
+      assert.equal(requestBody?.tx_ref, `${getOrder(db, fixture.orderId).orderNumber}-P1`);
       assert.match(String(requestBody?.payload_hash), /^[a-f0-9]{64}$/);
       assert.equal((requestBody?.customer as { email?: string }).email?.includes("@neo.africa"), true);
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+test("queued payment initialization uses one stable provider key and persists success before completion", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    let calls = 0;
+    let idempotencyKey: string | undefined;
+    const provider: PaymentProvider = {
+      name: "paystack",
+      initiatePayment(request) {
+        calls += 1;
+        idempotencyKey = request.idempotencyKey;
+        return { providerReference: "paystack-stable-1", method: "payment_link", status: "pending", checkoutUrl: "https://pay.test/stable" };
+      },
+      parseWebhook: mockPaymentProvider.parseWebhook,
+    };
+    const payment = queuePaymentInitialization(db, {
+      orderId: fixture.orderId,
+      method: "payment_link",
+      provider,
+      actor: { actorType: "user", actorId: fixture.buyerId },
+      traceId: "trace-payment-1",
+    });
+    const commandRow = db.prepare("SELECT id FROM outbox_commands WHERE action_id = ?").get(payment.id) as { id: string };
+    const command = getOutboxCommand<PaymentInitializeCommandPayload>(db, commandRow.id);
+    assert.equal(payment.providerReference, `outbox:${command.id}`);
+    const delivered = await deliverPaymentInitializationCommand(db, command, provider);
+    assert.equal(delivered.providerReference, "paystack-stable-1");
+    assert.equal(idempotencyKey, command.idempotencyKey);
+    assert.equal(paymentForOrder(db, fixture.orderId)?.checkoutUrl, "https://pay.test/stable");
+    await deliverPaymentInitializationCommand(db, command, provider);
+    assert.equal(calls, 1);
+  });
+});
+
+test("payment reconciliation restores a provider-success result before completing the command", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    const payment = queuePaymentInitialization(db, {
+      orderId: fixture.orderId, method: "payment_link", provider: { ...mockPaymentProvider, name: "paystack" },
+      actor: { actorType: "user", actorId: fixture.buyerId }, traceId: "trace-payment-reconcile",
+    });
+    const commandRow = db.prepare("SELECT id FROM outbox_commands WHERE action_id = ?").get(payment.id) as { id: string };
+    const response = { providerReference: "paystack-reconciled-1", method: "payment_link", status: "pending", checkoutUrl: "https://pay.test/reconciled" };
+    db.prepare("UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', provider_reference = ?, response_json = ? WHERE id = ?")
+      .run(response.providerReference, JSON.stringify(response), commandRow.id);
+
+    const reconciled = reconcileProviderCommandSucceeded(db, commandRow.id, {
+      actor: { actorType: "admin", actorId: "ops-1" }, note: "Confirmed in Paystack dashboard",
+    });
+
+    assert.equal(reconciled.status, "completed");
+    assert.equal(reconciled.reconciliationStatus, "succeeded");
+    assert.equal(paymentForOrder(db, fixture.orderId)?.providerReference, response.providerReference);
+    assert.equal(paymentForOrder(db, fixture.orderId)?.checkoutUrl, response.checkoutUrl);
   });
 });
 
@@ -265,9 +374,9 @@ test("Flutterwave webhook verifies HMAC, amount, currency, and duplicate event i
   });
 });
 
-test("initiates a mock payment and links it to the order", () => {
-  withPaymentFixture((db, fixture) => {
-    const payment = initiatePayment(db, {
+test("initiates a mock payment and links it to the order", async () => {
+  await withPaymentFixture(async (db, fixture) => {
+    const payment = await initiatePayment(db, {
       orderId: fixture.orderId,
       actor: { actorType: "user", actorId: fixture.buyerId },
     });
@@ -289,9 +398,9 @@ test("initiates a mock payment and links it to the order", () => {
   });
 });
 
-test("confirmed mock webhook moves payment and order to confirmed/paid", () => {
-  withPaymentFixture((db, fixture) => {
-    const payment = initiatePayment(db, {
+test("confirmed mock webhook moves payment and order to confirmed/paid", async () => {
+  await withPaymentFixture(async (db, fixture) => {
+    const payment = await initiatePayment(db, {
       orderId: fixture.orderId,
       actor: { actorType: "user", actorId: fixture.buyerId },
     });
@@ -322,9 +431,9 @@ test("confirmed mock webhook moves payment and order to confirmed/paid", () => {
   });
 });
 
-test("duplicate mock webhooks do not duplicate side effects", () => {
-  withPaymentFixture((db, fixture) => {
-    const payment = initiatePayment(db, {
+test("duplicate mock webhooks do not duplicate side effects", async () => {
+  await withPaymentFixture(async (db, fixture) => {
+    const payment = await initiatePayment(db, {
       orderId: fixture.orderId,
       actor: { actorType: "user", actorId: fixture.buyerId },
     });
@@ -352,9 +461,9 @@ test("duplicate mock webhooks do not duplicate side effects", () => {
   });
 });
 
-test("failed webhook updates payment without marking order paid", () => {
-  withPaymentFixture((db, fixture) => {
-    const payment = initiatePayment(db, {
+test("failed webhook updates payment without marking order paid", async () => {
+  await withPaymentFixture(async (db, fixture) => {
+    const payment = await initiatePayment(db, {
       orderId: fixture.orderId,
       actor: { actorType: "user", actorId: fixture.buyerId },
     });
@@ -371,9 +480,9 @@ test("failed webhook updates payment without marking order paid", () => {
   });
 });
 
-test("manual reconciliation can confirm a failed payment with an admin audit reason", () => {
-  withPaymentFixture((db, fixture) => {
-    const payment = initiatePayment(db, {
+test("manual reconciliation can confirm a failed payment with an admin audit reason", async () => {
+  await withPaymentFixture(async (db, fixture) => {
+    const payment = await initiatePayment(db, {
       orderId: fixture.orderId,
       actor: { actorType: "user", actorId: fixture.buyerId },
     });
@@ -411,7 +520,7 @@ test("buyers submit payment receipts and admins review them", async () => {
       roles: ["ops_admin"],
       name: "Ops Admin",
     });
-    const payment = initiatePayment(db, {
+    const payment = await initiatePayment(db, {
       orderId: fixture.orderId,
       actor: { actorType: "user", actorId: fixture.buyerId },
     });
@@ -610,7 +719,7 @@ async function withPaymentFixtureAsync(
   }
 }
 
-function withPaymentFixture(
+async function withPaymentFixture(
   fn: (
     db: AppDatabase,
     fixture: {
@@ -619,8 +728,8 @@ function withPaymentFixture(
       storeId: string;
       orderId: string;
     },
-  ) => void,
-): void {
+  ) => Promise<void>,
+): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-payments-"));
   const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
 
@@ -671,7 +780,7 @@ function withPaymentFixture(
       actor: { actorType: "user", actorId: buyer.id },
     });
 
-    fn(db, {
+    await fn(db, {
       buyerId: buyer.id,
       merchantId: merchant.id,
       storeId: store.id,

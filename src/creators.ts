@@ -34,7 +34,7 @@ export type CreatorRecord = {
   updatedAt: string;
 };
 
-export function createCreatorProfile(
+export async function createCreatorProfile(
   db: AppDatabase,
   input: {
     actor: AuditActor;
@@ -42,9 +42,9 @@ export function createCreatorProfile(
     handle: string;
     userId: string;
   },
-): CreatorRecord {
+): Promise<CreatorRecord> {
   assertCanManageCreatorUser(input.actor, input.userId);
-  getUser(db, input.userId);
+  await getUser(db, input.userId);
 
   const now = new Date().toISOString();
   const id = randomUUID();
@@ -53,10 +53,10 @@ export function createCreatorProfile(
     `INSERT INTO creators (
       id, user_id, display_name, handle, verification_status,
       payout_account_id, payout_account_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'unverified', NULL, 'unsubmitted', ?, ?)`,
+    ) VALUES ($1, $2, $3, $4, 'unverified', NULL, 'unsubmitted', $5, $6)`,
   ).run(id, input.userId, required(input.displayName, "Creator display name"), normalizeHandle(input.handle), now, now);
 
-  addUserRole(db, input.userId, "creator");
+  await addUserRole(db, input.userId, "creator");
   const creator = getCreatorProfile(db, id);
   insertAuditLog(db, {
     actor: input.actor,
@@ -70,7 +70,7 @@ export function createCreatorProfile(
 }
 
 export function getCreatorProfile(db: AppDatabase, id: string): CreatorRecord {
-  const row = db.prepare("SELECT * FROM creators WHERE id = ?").get(id) as CreatorRow | undefined;
+  const row = db.prepare("SELECT * FROM creators WHERE id = $1").get(id) as CreatorRow | undefined;
 
   if (!row) {
     throw new Error(`Creator not found: ${id}`);
@@ -80,12 +80,12 @@ export function getCreatorProfile(db: AppDatabase, id: string): CreatorRecord {
 }
 
 export function creatorForUser(db: AppDatabase, userId: string): CreatorRecord | undefined {
-  const row = db.prepare("SELECT * FROM creators WHERE user_id = ?").get(required(userId, "User")) as CreatorRow | undefined;
+  const row = db.prepare("SELECT * FROM creators WHERE user_id = $1").get(required(userId, "User")) as CreatorRow | undefined;
   return row ? mapCreator(row) : undefined;
 }
 
 export function creatorByHandle(db: AppDatabase, handle: string): CreatorRecord | undefined {
-  const row = db.prepare("SELECT * FROM creators WHERE handle = ?").get(normalizeHandle(handle)) as CreatorRow | undefined;
+  const row = db.prepare("SELECT * FROM creators WHERE handle = $1").get(normalizeHandle(handle)) as CreatorRow | undefined;
   return row ? mapCreator(row) : undefined;
 }
 
@@ -155,8 +155,8 @@ function updateCreator(
 
   db.prepare(
     `UPDATE creators
-     SET display_name = ?, verification_status = ?, payout_account_id = ?, payout_account_status = ?, updated_at = ?
-     WHERE id = ?`,
+     SET display_name = $1, verification_status = $2, payout_account_id = $3, payout_account_status = $4, updated_at = $5
+     WHERE id = $6`,
   ).run(
     afterValues.displayName,
     afterValues.verificationStatus,

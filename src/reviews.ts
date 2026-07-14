@@ -85,7 +85,7 @@ export function createOrderReview(
   db.prepare(
     `INSERT INTO reviews (
       id, order_id, product_id, merchant_id, buyer_id, rating, comment, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'published', ?, ?)`,
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'published', $8, $9)`,
   ).run(id, order.id, order.product_id, order.merchant_id, order.buyer_id, input.rating, comment, now, now);
 
   const review = getReview(db, id);
@@ -101,7 +101,7 @@ export function createOrderReview(
 }
 
 export function getReview(db: AppDatabase, id: string): ReviewRecord {
-  const row = db.prepare("SELECT * FROM reviews WHERE id = ?").get(required(id, "Review id")) as ReviewRow | undefined;
+  const row = db.prepare("SELECT * FROM reviews WHERE id = $1").get(required(id, "Review id")) as ReviewRow | undefined;
 
   if (!row) {
     throw new Error(`Review not found: ${id}`);
@@ -111,13 +111,13 @@ export function getReview(db: AppDatabase, id: string): ReviewRecord {
 }
 
 export function reviewForOrder(db: AppDatabase, orderId: string): ReviewRecord | undefined {
-  const row = db.prepare("SELECT * FROM reviews WHERE order_id = ?").get(required(orderId, "Order id")) as ReviewRow | undefined;
+  const row = db.prepare("SELECT * FROM reviews WHERE order_id = $1").get(required(orderId, "Order id")) as ReviewRow | undefined;
   return row ? mapReview(row) : undefined;
 }
 
 export function reviewSummaryForMerchant(db: AppDatabase, merchantId: string): ReviewSummary {
   return reviewSummary(
-    db.prepare("SELECT COUNT(*) AS count, AVG(rating) AS average_rating FROM reviews WHERE merchant_id = ? AND status = 'published'").get(required(merchantId, "Merchant id")) as
+    db.prepare("SELECT COUNT(*) AS count, AVG(rating) AS average_rating FROM reviews WHERE merchant_id = $1 AND status = 'published'").get(required(merchantId, "Merchant id")) as
       | ReviewSummaryRow
       | undefined,
   );
@@ -125,7 +125,7 @@ export function reviewSummaryForMerchant(db: AppDatabase, merchantId: string): R
 
 export function reviewSummaryForProduct(db: AppDatabase, productId: string): ReviewSummary {
   return reviewSummary(
-    db.prepare("SELECT COUNT(*) AS count, AVG(rating) AS average_rating FROM reviews WHERE product_id = ? AND status = 'published'").get(required(productId, "Product id")) as
+    db.prepare("SELECT COUNT(*) AS count, AVG(rating) AS average_rating FROM reviews WHERE product_id = $1 AND status = 'published'").get(required(productId, "Product id")) as
       | ReviewSummaryRow
       | undefined,
   );
@@ -143,9 +143,9 @@ function publicReviews(column: "merchant_id" | "product_id", db: AppDatabase, id
   const rows = db
     .prepare(
       `SELECT * FROM reviews
-       WHERE ${column} = ? AND status = 'published' AND comment IS NOT NULL
+       WHERE ${column} = $1 AND status = 'published' AND comment IS NOT NULL
        ORDER BY created_at DESC, rowid DESC
-       LIMIT ?`,
+       LIMIT $2`,
     )
     .all(required(id, "Review target id"), Math.max(0, limit)) as ReviewRow[];
 
@@ -166,7 +166,7 @@ function orderReviewContext(db: AppDatabase, orderId: string): OrderReviewContex
         order_items.product_id
        FROM orders
        LEFT JOIN order_items ON order_items.order_id = orders.id
-       WHERE orders.id = ?
+       WHERE orders.id = $1
        ORDER BY order_items.rowid ASC
        LIMIT 1`,
     )

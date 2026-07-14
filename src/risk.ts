@@ -33,8 +33,8 @@ export type MerchantRiskContext = {
   verificationStatus: MerchantVerificationStatus;
 };
 
-export function merchantRiskContext(db: AppDatabase, merchantId: string): MerchantRiskContext {
-  const merchant = getMerchant(db, merchantId);
+export async function merchantRiskContext(db: AppDatabase, merchantId: string): Promise<MerchantRiskContext> {
+  const merchant = await getMerchant(db, merchantId);
   const recentCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
   return {
@@ -72,8 +72,8 @@ export function merchantRiskContext(db: AppDatabase, merchantId: string): Mercha
   };
 }
 
-export function riskFlagsForMerchant(db: AppDatabase, merchantId: string): RiskFlag[] {
-  return riskFlagsForMerchantContext(merchantRiskContext(db, merchantId));
+export async function riskFlagsForMerchant(db: AppDatabase, merchantId: string): Promise<RiskFlag[]> {
+  return riskFlagsForMerchantContext(await merchantRiskContext(db, merchantId));
 }
 
 export function riskFlagsForMerchantContext(context: MerchantRiskContext): RiskFlag[] {
@@ -148,8 +148,8 @@ export function riskFlagsForMerchantContext(context: MerchantRiskContext): RiskF
   return flags;
 }
 
-export function payoutHoldReasonForMerchant(db: AppDatabase, merchantId: string): string | undefined {
-  const holdFlags = riskFlagsForMerchant(db, merchantId).filter((flag) => flag.holdPayouts);
+export async function payoutHoldReasonForMerchant(db: AppDatabase, merchantId: string): Promise<string | undefined> {
+  const holdFlags = (await riskFlagsForMerchant(db, merchantId)).filter((flag) => flag.holdPayouts);
 
   if (holdFlags.length === 0) {
     return undefined;

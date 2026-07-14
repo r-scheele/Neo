@@ -21,31 +21,31 @@ const UNPAID_STATUSES = new Set<OrderStatus>(["awaiting_payment", "payment_pendi
 const SPEND_STATUSES = new Set<OrderStatus>(["paid", "accepted", "preparing", "ready_for_dispatch", "dispatched", "in_transit", "delivered", "completed", "disputed", "refund_requested"]);
 const INACTIVE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 
-export function sellerCustomersForMerchant(
+export async function sellerCustomersForMerchant(
   db: AppDatabase,
   merchantId: string,
   options: { now?: Date; segment?: SellerCustomerSegment } = {},
-): SellerCustomerRecord[] {
+): Promise<SellerCustomerRecord[]> {
   const grouped = new Map<string, OrderRecord[]>();
 
-  for (const order of ordersForMerchant(db, merchantId)) {
+  for (const order of await ordersForMerchant(db, merchantId)) {
     grouped.set(order.buyerId, [...(grouped.get(order.buyerId) ?? []), order]);
   }
 
   const now = options.now ?? new Date();
-  const customers = [...grouped.entries()].map(([buyerId, orders]) => customerFromOrders(db, buyerId, orders, now));
+  const customers = await Promise.all([...grouped.entries()].map(([buyerId, orders]) => customerFromOrders(db, buyerId, orders, now)));
   const filtered = options.segment ? customers.filter((customer) => customer.segments.includes(options.segment!)) : customers;
 
   return filtered.sort((left, right) => customerPriority(right) - customerPriority(left) || Date.parse(right.lastOrderAt) - Date.parse(left.lastOrderAt));
 }
 
-export function sellerCustomerForMerchant(
+export async function sellerCustomerForMerchant(
   db: AppDatabase,
   merchantId: string,
   buyerId: string,
   options: { now?: Date } = {},
-): SellerCustomerRecord | undefined {
-  return sellerCustomersForMerchant(db, merchantId, { now: options.now }).find((customer) => customer.buyer.id === buyerId);
+): Promise<SellerCustomerRecord | undefined> {
+  return (await sellerCustomersForMerchant(db, merchantId, { now: options.now })).find((customer) => customer.buyer.id === buyerId);
 }
 
 export function sellerCustomerSegmentCounts(customers: SellerCustomerRecord[]): Record<"all" | SellerCustomerSegment, number> {
@@ -75,7 +75,7 @@ export function sellerFollowUpBody(merchant: Pick<MerchantRecord, "businessName"
   return `Hi, ${merchant.businessName} has fresh stock on Neo. Reply here and we can help you pick the right item fast.`;
 }
 
-function customerFromOrders(db: AppDatabase, buyerId: string, orders: OrderRecord[], now: Date): SellerCustomerRecord {
+async function customerFromOrders(db: AppDatabase, buyerId: string, orders: OrderRecord[], now: Date): Promise<SellerCustomerRecord> {
   const sortedOrders = [...orders].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
   const unpaidOrders = sortedOrders.filter((order) => UNPAID_STATUSES.has(order.status)).length;
   const confirmedOrders = sortedOrders.filter((order) => SPEND_STATUSES.has(order.status)).length;
@@ -96,7 +96,7 @@ function customerFromOrders(db: AppDatabase, buyerId: string, orders: OrderRecor
   }
 
   return {
-    buyer: getUser(db, buyerId),
+    buyer: await getUser(db, buyerId),
     confirmedOrders,
     lastOrderAt,
     orders: sortedOrders,

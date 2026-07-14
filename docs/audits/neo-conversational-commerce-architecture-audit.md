@@ -3,25 +3,40 @@
 **Audit date:** 14 July 2026  
 **Scope:** complete `neo-app` repository, with emphasis on WhatsApp ingestion, AI planning, commerce state, deterministic services, payments, delivery, observability, privacy, resilience, and evaluation.  
 **Method:** source and schema inspection, documentation reconciliation, full automated verification, and targeted failure/concurrency probes.  
-**Change policy:** audit and implementation plan only. No production code was changed.
+**Original change policy:** audit and implementation plan only. No production code was changed during the audit.
 
 > Repository maintenance update, 14 July 2026: the project is now tracked in a private GitHub repository, has a baseline CI workflow, README, security guidance, dependency updates, and branch checks. The architectural findings below describe the audited runtime and remain open unless their implementation status is explicitly changed in a later audit.
 
+## Implementation status
+
+Safety Programme Phases 0 and 1 are complete. Phase 2 infrastructure passes a 278-test corpus (275 SQLite compatibility tests plus strict real-Postgres parity including Postgres-only cases), typecheck, migrations, environment validation, and dependency audit. Postgres now owns production persistence, ordered worker claims, conversation locks/versions, and shared rate limits. Seven end-to-end async service slices cover seller workspace and direct store lookup, owner-to-merchant lookup, phone-to-user lookup, user/merchant-by-ID lookup and related mutations/audits, exact published-variant revalidation, merchant order detail/listing, seller catalogue summary/listing, and order-by-reference tracking through authentication, identity, risk/payout, payments, web, and WhatsApp callers. Checkout, group-deal conversion, and WhatsApp ingestion now use scoped async transactions. Phase 2 remains open because the remaining deterministic services/tests still use a synchronous compatibility surface and local development still permits SQLite.
+
+| Finding | Status | Implementation evidence |
+|---|---|---|
+| P0-1 address/order confirmation | Resolved in Safety Phase 0 | Migration `025_pending_actions.sql`, `src/pending-actions.ts`, staged address/cart handling, live pre-order quote, digest-bound WhatsApp confirmation, revalidation, replay/expiry/change tests. |
+| P0-2 provider atomicity/recovery | Resolved in Safety Phase 1 | Migration `026_conversation_inbox_outbox.sql`, `src/durable-queue.ts`, `src/provider-runtime.ts`, transactional provider commands, stable keys, leases, reconciliation, dead letters, and audited CLI replay. |
+| P1-1 durable receipt before planning | Resolved in Safety Phase 1 | Signed callbacks commit normalized/redacted `inbox_events` and return HTTP 200 before worker planning; invalid signatures return 401 and malformed signed events return sanitized 400 responses. |
+| P1-2 conversation concurrency/order | Resolved in Safety Phase 2 | Unique conversation identity, provider occurrence/sequence markers, `SKIP LOCKED` claims, advisory locks, optimistic state versions, late read-only outcomes, and duplicate/multi-instance tests. |
+| P1-3 production SQLite runtime | Partially resolved in Safety Phase 2 | Postgres runtime, production SQLite rejection, shared rate limits, guarded inventory, parity/load tests, copy tooling, seven async service slices, and scoped checkout/WhatsApp transactions are implemented; remaining service/test callers still need conversion and SQLite must become isolated-test-only. |
+| P1-4 Paystack value validation | Resolved in Safety Phase 0 | Paystack now requires reference, allowed status, integer minor-unit amount, currency, order ID, and order number before confirmation. |
+| P1-6 fabricated delivery claims | Resolved in Safety Phase 0 | Recommendation labels are neutral; delivery provider/service/fee/window/expiry appear only from a current quote. |
+| All other findings | Open | Retain their phased ownership below. |
+
 ## Executive verdict
 
-Neo is **not ready for unsupervised production conversational commerce**. It is suitable for a tightly controlled single-instance pilot with mocked payment/logistics or closely supervised live providers, but it does not yet have the durable event processing, explicit action confirmation, distributed concurrency controls, idempotent side-effect delivery, operational handoff, or production Postgres runtime required for safe autonomous ordering.
+Neo has the Phase 0/1 safety boundary and most Phase 2 Postgres concurrency infrastructure, but it is **not approved for multi-instance or general production operation**. Complete the async caller/test cutover first; live callback, provider-idempotency, reconciliation, deterministic tools/handoff, privacy fulfilment, and SRE gates also remain.
 
-The strongest parts are the deterministic domain services, strict OpenAI structured-output schema, allowlisted state changes, signed and deduplicated provider webhooks, inventory-ledger accounting, ownership checks, authenticated web surfaces, audit records, and broad unit/E2E coverage. The principal weakness is the seam between those components: a Meta webhook synchronously invokes the model, opens one SQLite transaction, performs commerce work and external sends, then acknowledges Meta. The transaction cannot make OpenAI, Meta, payment, or courier calls atomic. A crash or database error can therefore lose an inbound event or repeat a successful external action.
+The strongest parts are the deterministic domain services, action-bound confirmation, durable provider boundary, Postgres concurrency controls, strict OpenAI structured-output schema, allowlisted state changes, inventory-ledger accounting, ownership checks, authenticated web surfaces, audit records, and broad unit/E2E coverage.
 
 **Priority counts:** 2 P0, 8 P1, 7 P2, 3 P3.
 
 **Top five missing or unsafe capabilities:**
 
-1. A durable inbox, transactional outbox, worker queue, and dead-letter/replay path.
-2. Backend-owned, action-bound confirmation before order creation/payment initiation.
-3. Per-conversation ordering plus Postgres concurrency controls and optimistic state versions.
-4. Real deterministic multi-intent tool execution, especially delivery quotes and seller reputation.
-5. Operational human handoff with ownership, SLA, transcript, and resume semantics.
+1. Per-conversation ordering plus Postgres concurrency controls and optimistic state versions.
+2. Real deterministic multi-intent tool execution, especially delivery quotes and seller reputation.
+3. Operational human handoff with ownership, SLA, transcript, and resume semantics.
+4. Verified privacy deletion/anonymization with retention and legal holds.
+5. Durable telemetry, replay, grading, dashboards, and release drills.
 
 ## Audit boundaries and evidence quality
 
@@ -35,7 +50,7 @@ The strongest parts are the deterministic domain services, strict OpenAI structu
 
 | Check | Result |
 |---|---|
-| `npm test` | 251/251 passed |
+| `npm test` | 272/272 passed after Safety Phases 0 and 1 |
 | `npm run typecheck` | Passed |
 | `npm run env:check` | Passed for the current local environment |
 | `npm audit --omit=dev` | 0 known vulnerabilities |
@@ -45,7 +60,9 @@ The strongest parts are the deterministic domain services, strict OpenAI structu
 
 The dynamic probes used in-memory/test databases and injected provider doubles. They did not mutate the repository or live provider state.
 
-## Current runtime map
+## Original audited runtime map
+
+The following map records the pre-remediation runtime inspected by the audit. It is retained as historical evidence and is superseded for P0-1, P0-2, P1-1, P1-4, and P1-6 by the implementation-status table and finding status notes above.
 
 ### Inbound WhatsApp path
 
@@ -120,14 +137,16 @@ The allowed status vocabulary is used exactly as requested.
 | Versioning and replay | Missing | Decisions lack model snapshot, prompt/schema/tool/policy versions, release, latency, token/cost, and immutable replay envelope. |
 | Tracing and observability | Partially implemented | JSON logs and in-process counters exist; no distributed traces, persistent metrics, SLOs, alerts, queue depth, cost, or business-funnel telemetry. |
 | Privacy and deletion | Incorrectly implemented | Intake/review exists, but “completed” only changes request status; no deletion/anonymization or retention enforcement exists. |
-| Idempotency | Partially implemented | Provider event unique keys handle sequential duplicates; external commands lack a transactional outbox and stable command keys across all providers. |
+| Idempotency | Implemented for the current single-instance provider boundary | Callback receipts and Meta/payment/courier commands have durable unique keys, ordering, leases, restart recovery, reconciliation, dead letters, and audited replay. Multi-instance proof remains Phase 2. |
 | Concurrency and message ordering | Missing | No per-session queue/lock, provider timestamp/sequence, optimistic version, or conflict retry. Concurrent use of one SQLite connection fails. |
-| Provider failure handling | Incorrectly implemented | Planner errors are not durably recorded; synchronous webhook returns 400; external success can be rolled back locally. |
+| Provider failure handling | Partially implemented | Durable receipt, asynchronous processing, bounded retries, dead letters, stable payment references, and ambiguous Meta/courier reconciliation are implemented. Circuit breaking and production telemetry remain later gates. |
 | End-to-end production behavior | Cannot verify | Local mocked E2E is strong, but deployed callbacks, credentials, worker recovery, load, alerts, and live PSP/courier behavior were not run. |
 
 ## Prioritized findings
 
 ### P0-1 — Address completion is treated as order/payment confirmation
+
+- **Status (14 July 2026): Resolved in Safety Programme Phase 0.** Address and cart payloads stage validated data only. `place_order` uses a one-time canonical payload digest and action-specific WhatsApp reply ID; execution revalidates price, stock, pickup/address binding, quote, and expiry before creating the address/order/payment.
 
 - **Expected:** address collection is a data step; a buyer must see and explicitly confirm a server-calculated order summary bound to product, variant, quantity, address, delivery choice/quote, total, currency, and expiry before Neo creates an order or initiates payment.
 - **Actual/evidence:** `src/whatsapp.ts:1514-1559` creates the address, reserves inventory via `createOrderFromVariant()`, calls `initiatePaymentAsync()`, and sends payment instructions immediately when the address Flow returns. `src/whatsapp.ts:3184-3193` globally counts any address Flow, catalogue order, or recommendation selection as confirmation.
@@ -137,6 +156,8 @@ The allowed status vocabulary is used exactly as requested.
 
 ### P0-2 — External side effects are not atomic or idempotently recoverable
 
+- **Status (14 July 2026): Resolved in Safety Programme Phase 1 for the supported single-instance runtime.** Provider commands are committed to `outbox_commands` with stable keys before delivery. Worker leases recover after restart; known transient failures back off; ambiguous Meta/courier outcomes reconcile; completed commands persist provider references; dead letters and replay/reconciliation actions are visible and audited.
+
 - **Expected:** durable state commits before provider delivery through a transactional outbox; every external command has a stable idempotency key and retry/reconciliation state.
 - **Actual/evidence:** `src/whatsapp.ts:2291-2321`, `src/payments.ts:625-653`, and `src/shipments.ts:256-355` call providers before local persistence. WhatsApp calls often occur inside the outer transaction. Flutterwave generates a new random `tx_ref` per call (`src/payments.ts:280-306`). Shipment booking uses a process-local `Map` guard only.
 - **Reproduction:** inject an outbound provider that succeeds, then force the `message_events` insert to violate its unique key. Retrying the inbound event sends twice while no outbound row from the failed attempts survives. The audit probe observed exactly that.
@@ -144,6 +165,8 @@ The allowed status vocabulary is used exactly as requested.
 - **Remediation/test:** add `inbox_events`, `outbox_commands`, command status/attempts, stable idempotency keys, provider reconciliation IDs, and a worker. Test provider-success/DB-failure, crash after claim, timeout with later success, duplicate worker claim, and replay.
 
 ### P1-1 — OpenAI runs before durable inbound receipt
+
+- **Status (14 July 2026): Resolved in Safety Programme Phase 1.** The HTTP layer verifies and durably stores a redacted provider envelope before returning HTTP 200. Planning and callback processing run from `inbox_events` in the database-backed worker, with leases, typed errors, retries, dead letters, and replay.
 
 - **Expected:** verify and durably store the provider event, acknowledge Meta quickly, then plan asynchronously with retries/dead-letter handling.
 - **Actual/evidence:** `src/whatsapp.ts:625-658` invokes the planner before `BEGIN` or any insert. `src/dev-server.ts:143-173` waits synchronously and maps non-signature failures to HTTP 400.
@@ -153,6 +176,8 @@ The allowed status vocabulary is used exactly as requested.
 
 ### P1-2 — Same-conversation concurrency and out-of-order messages are unsafe
 
+- **Status (14 July 2026): Resolved in Safety Programme Phase 2.** Postgres inbox claims partition conversations, advisory locks serialize handlers, state updates compare versions, and provider ordering markers classify late events as read-only with fresh-confirmation recovery.
+
 - **Expected:** events for one conversation are serialized by provider timestamp/sequence; duplicates and stale events are deterministically rejected or reconciled; state updates use optimistic versions.
 - **Actual/evidence:** `chat_sessions` has only a non-unique `(channel, phone_number)` index (`db/migrations/006_whatsapp_channel.sql`), no version, and no provider occurrence time. `ingestWhatsAppWebhook()` uses one shared `DatabaseSync` connection and unconditional session updates.
 - **Reproduction:** two distinct simultaneous events for the same phone caused one success and one `cannot start a transaction within a transaction`; the failure was not recorded because it occurred before the decision catch boundary.
@@ -161,6 +186,8 @@ The allowed status vocabulary is used exactly as requested.
 
 ### P1-3 — Production runtime is SQLite-only
 
+- **Status (14 July 2026): Partially resolved in Safety Programme Phase 2.** Production accepts only Postgres and real-Postgres parity/concurrency/copy gates pass. The remaining work is the literal all-async service/test caller port and restriction of SQLite to isolated pure/unit tests.
+
 - **Expected:** the documented production Postgres target backs all runtime services and supports multiple workers/instances safely.
 - **Actual/evidence:** `src/db.ts:3-20` aliases every service to `DatabaseSync`; `src/db.ts:66-81` accepts only `file:` URLs; `src/env.ts:183-189` rejects Postgres runtime URLs. `src/postgres-migrations.ts` only applies schema.
 - **Reproduction:** configure `DATABASE_URL=postgres://...`; environment validation rejects it before startup.
@@ -168,6 +195,8 @@ The allowed status vocabulary is used exactly as requested.
 - **Remediation/test:** introduce a small async query/transaction interface, port services incrementally, run the suite against real Postgres, and remove production SQLite acceptance only after parity/load/recovery tests.
 
 ### P1-4 — Paystack success is accepted without amount/currency validation
+
+- **Status (14 July 2026): Resolved in Safety Programme Phase 0.** Signed Paystack events fail closed when reference, status, minor-unit amount, currency, order ID, or order number is missing or mismatched.
 
 - **Expected:** every PSP confirmation is signed and must match provider reference, order identity, amount, currency, and allowed status.
 - **Actual/evidence:** `src/payments.ts:238-269` parses Paystack reference/status/customer but not `data.amount` or `data.currency`. Generic checks at `src/payments.ts:745-750` run only when those optional fields are present. Flutterwave does supply them.
@@ -184,6 +213,8 @@ The allowed status vocabulary is used exactly as requested.
 - **Remediation/test:** build a backend plan compiler with read dependencies, action dependencies, authorization, confirmation gates, and response composition. Fail closed when a required tool is absent.
 
 ### P1-6 — Delivery speed and promises are fabricated from unrelated data
+
+- **Status (14 July 2026): Resolved in Safety Programme Phase 0.** Catalogue ranking uses `Best value`, `In stock`, and `Popular`; free-text delivery promises are not rendered. Confirmable delivery copy requires a current adapter quote with provider, service, fee, window, and expiry.
 
 - **Expected:** delivery labels and promises come only from a courier/serviceability quote or explicit seller fulfilment data with provenance and expiry.
 - **Actual/evidence:** `src/whatsapp.ts:1048-1069` labels the highest-stock result “Fastest delivery.” `deliveryPromiseFromResult()` at `src/whatsapp.ts:4849-4857` extracts “today/tomorrow/delivery” from free-text catalogue/store/merchant text.
@@ -250,6 +281,8 @@ The allowed status vocabulary is used exactly as requested.
 - **Remediation/test:** implement normalized cart/items, cancellation eligibility, refund command/outbox, payout hold/stock compensation, and buyer/seller notices.
 
 ### P2-7 — Provider failure policies are inconsistent
+
+- **Status (14 July 2026): Partially resolved in Safety Programme Phase 1.** Provider command requests now carry command ID, stable idempotency key, attempt, timeout, and trace context. Flutterwave references are stable; queue failures use bounded backoff; unknown Meta/courier timeout outcomes reconcile. Circuit breakers and durable provider SLO telemetry remain open.
 
 - **Expected:** each adapter declares timeout, retryability, idempotency, reconciliation, circuit breaking, and safe customer copy.
 - **Actual/evidence:** OpenAI has bounded retry and timeout; Meta has timeout but no durable retry; Paystack initialization has no timeout signal; Flutterwave has timeout but random retry reference; image-send failures are swallowed while other send failures roll back; HTTP errors expose internal messages.
@@ -372,6 +405,8 @@ The model remains an interpreter, never a commerce authority. A deterministic co
 
 ### Phase 0 — Stop unsafe action authorization (complexity: M)
 
+**Status: Complete on 14 July 2026.** Acceptance passed with the full 260-test suite. Production commerce writes remain disabled pending Phase 1.
+
 - **Tasks:** remove address/cart/selection as universal confirmation; define consequential-action policy; add canonical action summaries/digests and one-time confirmation; require Paystack amount/currency; remove heuristic delivery labels/promises.
 - **Primary files:** `src/whatsapp.ts`, `src/payments.ts`, `src/catalog.ts`, `src/conversation-state.ts`, tests.
 - **Migration:** `025_pending_actions.sql` with action ID/type, actor/session, canonical payload hash, displayed payload, status, expiry, confirmation event, and unique open-action constraints.
@@ -381,6 +416,8 @@ The model remains an interpreter, never a commerce authority. A deterministic co
 
 ### Phase 1 — Durable inbox/outbox on the current single instance (complexity: L)
 
+**Status: Complete on 14 July 2026.** Acceptance passed with the full 272-test suite, focused crash/restart/duplicate/timeout/reconciliation coverage, typecheck, environment validation, migration checks, and dependency audit.
+
 - **Tasks:** thin webhook acknowledgment; persist verified inbound first; queue planner work; transactional outbox for Meta/payment/courier commands; stable idempotency keys; typed retries, leases, dead letters, and reconciliation UI/CLI.
 - **Primary files:** new `src/inbox.ts`, `src/outbox.ts`, `src/workers/*`; refactor `src/dev-server.ts`, `src/whatsapp.ts`, `src/payments.ts`, `src/shipments.ts`, `src/observability.ts`.
 - **Migration:** `026_conversation_inbox_outbox.sql`.
@@ -389,6 +426,8 @@ The model remains an interpreter, never a commerce authority. A deterministic co
 - **Tests:** crash matrix, timeout-later-success, duplicate claims, restart recovery, provider reconciliation.
 
 ### Phase 2 — Postgres runtime and ordered concurrency (complexity: XL)
+
+**Status: In progress on 14 July 2026.** The 278-test corpus passes across SQLite compatibility and strict full-suite real-Postgres parity, including two-web/two-worker database load coverage, lock/lease/late/duplicate tests, guarded inventory reservation, copy verification, typecheck, and production SQLite rejection. Seven async micro-slices port seller workspace/direct-store, owner-to-merchant, phone-to-user, user/merchant-by-ID, exact published-variant, merchant order detail/listing, seller catalogue summary/listing, and order-by-reference reads plus their authentication, identity, risk/payout, payment, web, and WhatsApp call chains. User and merchant creation now return canonical records without legacy follow-up reads; role and merchant status/verification mutations plus their audit writes are async. Checkout and group-deal conversion use scoped async transactions; WhatsApp ingestion no longer holds a manual connection-wide transaction across awaited work, and failure recording remains outside rollback. A regression test rejects legacy database methods on the ported read, mutation, and audit paths. Remaining: convert every other service/test caller to async database methods, remove the Postgres legacy statement worker/surface, restrict SQLite to isolated pure/unit tests, and repeat the gate.
 
 - **Tasks:** async database interface; port all runtime queries; conversation partitioning/advisory locks; unique session key; optimistic state versions; occurred-at/sequence handling; shared rate limits.
 - **Primary files:** `src/db.ts`, all service modules, `src/dev-server.ts`, migration tooling, Docker/deploy docs.
@@ -417,6 +456,6 @@ The model remains an interpreter, never a commerce authority. A deterministic co
 
 ## Final production-readiness decision
 
-Do **not** enable unsupervised live payment and automated courier execution through the current synchronous WhatsApp runtime. Before broader public testing, complete Phase 0 and Phase 1. Before horizontal scaling or production claims of reliable autonomous commerce, complete Phase 2. Phase 3 is required before Neo can truthfully claim robust compound conversation handling, resumable shopping goals, buyer delivery answers, cancellation/refund self-service, or human fallback. Phase 4 supplies the evidence and operational controls needed to sustain those capabilities safely.
+Phases 0 and 1 provide the current safety boundary. Complete the remaining Phase 2 async caller cutover before multiple replicas or reliability claims. Phase 3 is required before Neo can truthfully claim robust compound conversation handling, resumable shopping goals, buyer delivery answers, cancellation/refund self-service, or human fallback. Phase 4 supplies the evidence and operational controls needed for general production approval.
 
-The recommended next implementation slice is **Phase 0 only**: action-bound confirmation, Paystack value validation, and removal of unsupported delivery claims. Stop after its acceptance tests pass, then implement the inbox/outbox boundary as a separate architecture slice.
+The recommended next implementation slice remains **Phase 2 only**: port product/variant and order-by-ID reads with their write/audit dependencies. Do not begin Phase 3 yet.

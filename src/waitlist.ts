@@ -49,8 +49,8 @@ export function joinSellerWaitlist(
   if (existing) {
     db.prepare(
       `UPDATE waitlist_leads
-       SET raw_phone_number = ?, source = ?, consent_text = ?, updated_at = ?
-       WHERE id = ?`,
+       SET raw_phone_number = $1, source = $2, consent_text = $3, updated_at = $4
+       WHERE id = $5`,
     ).run(input.phoneNumber, source, consentText, now, existing.id);
 
     return { lead: getWaitlistLead(db, existing.id), duplicate: true };
@@ -59,19 +59,19 @@ export function joinSellerWaitlist(
   const id = randomUUID();
   db.prepare(
     `INSERT INTO waitlist_leads (id, raw_phone_number, phone_number, source, consent_text, status, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'joined', ?, ?)`,
+     VALUES ($1, $2, $3, $4, $5, 'joined', $6, $7)`,
   ).run(id, input.phoneNumber, phoneNumber, source, consentText, now, now);
 
   return { lead: getWaitlistLead(db, id), duplicate: false };
 }
 
 function findWaitlistLeadByPhone(db: AppDatabase, phoneNumber: string): WaitlistLeadRecord | undefined {
-  const row = db.prepare("SELECT * FROM waitlist_leads WHERE phone_number = ?").get(phoneNumber) as WaitlistLeadRow | undefined;
+  const row = db.prepare("SELECT * FROM waitlist_leads WHERE phone_number = $1").get(phoneNumber) as WaitlistLeadRow | undefined;
   return row ? mapWaitlistLead(row) : undefined;
 }
 
 function getWaitlistLead(db: AppDatabase, id: string): WaitlistLeadRecord {
-  const row = db.prepare("SELECT * FROM waitlist_leads WHERE id = ?").get(id) as WaitlistLeadRow | undefined;
+  const row = db.prepare("SELECT * FROM waitlist_leads WHERE id = $1").get(id) as WaitlistLeadRow | undefined;
 
   if (!row) {
     throw new Error(`Waitlist lead not found: ${id}`);

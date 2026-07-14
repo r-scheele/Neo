@@ -2,6 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 export type AppEnv = "local" | "test" | "production";
+export type ProcessRole = "all" | "web" | "worker";
+export type ProviderDeliveryMode = "direct" | "outbox";
 
 export type RuntimeEnv = {
   APP_ENV: AppEnv;
@@ -12,6 +14,11 @@ export type RuntimeEnv = {
   DATABASE_URL?: string;
   POSTGRES_DATABASE_URL?: string;
   RUN_LIVE_INTEGRATION_TESTS: boolean;
+  AUTOMATED_COMMERCE_WRITES_ENABLED?: boolean;
+  PROCESS_ROLE?: ProcessRole;
+  WHATSAPP_DELIVERY_MODE?: ProviderDeliveryMode;
+  PAYMENT_DELIVERY_MODE?: ProviderDeliveryMode;
+  LOGISTICS_DELIVERY_MODE?: ProviderDeliveryMode;
   MOCK_WHATSAPP_PROVIDER: boolean;
   MOCK_PAYMENT_PROVIDER: boolean;
   MOCK_LOGISTICS_PROVIDER: boolean;
@@ -164,6 +171,17 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const appUrl = readUrl(source.APP_URL, appEnv, issues);
   const mockFlags = readMockFlags(source, appEnv, issues);
   const runLiveIntegrationTests = readBoolean(source.RUN_LIVE_INTEGRATION_TESTS, false, "RUN_LIVE_INTEGRATION_TESTS", issues);
+  const automatedCommerceWritesEnabled = readBoolean(
+    source.AUTOMATED_COMMERCE_WRITES_ENABLED,
+    appEnv !== "production",
+    "AUTOMATED_COMMERCE_WRITES_ENABLED",
+    issues,
+  );
+  const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
+  const defaultDeliveryMode: ProviderDeliveryMode = appEnv === "production" ? "outbox" : "direct";
+  const whatsappDeliveryMode = readEnum(source.WHATSAPP_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "WHATSAPP_DELIVERY_MODE", issues);
+  const paymentDeliveryMode = readEnum(source.PAYMENT_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "PAYMENT_DELIVERY_MODE", issues);
+  const logisticsDeliveryMode = readEnum(source.LOGISTICS_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "LOGISTICS_DELIVERY_MODE", issues);
   const databaseUrl = blankToUndefined(source.DATABASE_URL) ?? (appEnv === "production" ? undefined : "file:./data/neo-dev.sqlite");
   const optionalStrings = readOptionalStrings(source);
   const optionalUrls = readOptionalUrls(source, issues);
@@ -175,6 +193,11 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     DOCS_URL: optionalUrls.DOCS_URL ?? appUrl,
     DATABASE_URL: databaseUrl,
     RUN_LIVE_INTEGRATION_TESTS: runLiveIntegrationTests,
+    AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
+    PROCESS_ROLE: processRole,
+    WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
+    PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
+    LOGISTICS_DELIVERY_MODE: logisticsDeliveryMode,
     ...mockFlags,
     ...optionalStrings,
     ...optionalUrls,
@@ -185,11 +208,20 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   }
 
   if (databaseUrl && !isSupportedRuntimeDatabaseUrl(databaseUrl)) {
-    issues.push("DATABASE_URL must be a SQLite file: URL until the Postgres runtime query adapter is wired.");
+    issues.push("DATABASE_URL must be a SQLite file: URL for local/test or a postgres:// URL.");
+  }
+
+  if (appEnv === "production" && databaseUrl && !/^postgres(?:ql)?:\/\//i.test(databaseUrl)) {
+    issues.push("Production DATABASE_URL must use Postgres; SQLite is not supported after the Phase 2 cutover.");
   }
 
   if (appEnv === "production" && !env.AUTH_SESSION_SECRET) {
     issues.push("AUTH_SESSION_SECRET is required when APP_ENV=production.");
+  }
+
+  if (appEnv === "production" && env.AUTOMATED_COMMERCE_WRITES_ENABLED
+    && [env.WHATSAPP_DELIVERY_MODE, env.PAYMENT_DELIVERY_MODE, env.LOGISTICS_DELIVERY_MODE].some((mode) => mode !== "outbox")) {
+    issues.push("AUTOMATED_COMMERCE_WRITES_ENABLED requires outbox delivery for WhatsApp, payments, and logistics in production.");
   }
 
   if (!env.MOCK_WHATSAPP_PROVIDER) {
@@ -432,6 +464,14 @@ function readBoolean(value: string | undefined, defaultValue: boolean, field: st
   return defaultValue;
 }
 
+function readEnum<const T extends readonly string[]>(value: string | undefined, defaultValue: T[number], allowed: T, field: string, issues: string[]): T[number] {
+  const normalized = blankToUndefined(value)?.toLowerCase();
+  if (!normalized) return defaultValue;
+  if (allowed.includes(normalized)) return normalized as T[number];
+  issues.push(`${field} must be one of: ${allowed.join(", ")}.`);
+  return defaultValue;
+}
+
 function parseDotEnvValue(rawValue: string): string {
   const trimmed = rawValue.trim();
   const quote = trimmed[0];
@@ -450,7 +490,7 @@ function blankToUndefined(value: string | undefined): string | undefined {
 }
 
 function isSupportedRuntimeDatabaseUrl(databaseUrl: string): boolean {
-  return databaseUrl === ":memory:" || databaseUrl === "file::memory:" || databaseUrl.startsWith("file:");
+  return databaseUrl === ":memory:" || databaseUrl === "file::memory:" || databaseUrl.startsWith("file:") || /^postgres(?:ql)?:\/\//i.test(databaseUrl);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

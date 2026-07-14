@@ -8,12 +8,12 @@ Neo is WhatsApp-first conversational commerce for Nigerian buyers and sellers. B
 
 Neo is a TypeScript/Node.js service with a server-rendered web fallback and admin surfaces. The commerce services, Meta WhatsApp integration, hosted payment adapters, delivery adapters, authentication, reviews, disputes, and privacy-request intake are implemented and covered by automated tests.
 
-The current runtime still uses SQLite and must run as a single application instance. Postgres schema migrations are available, but the service query layer has not yet moved to Postgres. Durable inbox/outbox processing, distributed rate limits, and stronger conversation concurrency controls remain required before unsupervised production use. See the [architecture audit](docs/audits/neo-conversational-commerce-architecture-audit.md) for the prioritized findings.
+Postgres is the production runtime. Verified provider callbacks are durably received before asynchronous processing, Meta/payment/courier commands use a transactional outbox, conversation work is serialized with advisory locks and optimistic state versions, and rate limits are shared in the database. Production validation rejects SQLite. Seller workspace, direct store and owner-merchant lookup, phone-to-user lookup, user/merchant-by-ID lookup, catalogue summary/listing, merchant order detail/listing, and buyer order-reference tracking reads are async; related role/merchant mutations and audit writes plus checkout, group-deal, and WhatsApp ingestion use the async contract. Phase 2 is not yet closed because the remaining deterministic services retain a synchronous compatibility surface and local development still permits SQLite; keep deployment single-instance until callers/tests are fully async and SQLite is test-only. See the [architecture audit](docs/audits/neo-conversational-commerce-architecture-audit.md).
 
 ## Stack
 
 - Node.js 24 and TypeScript
-- Built-in `node:sqlite` runtime database with plain SQL migrations
+- Postgres production runtime, with a local/test SQLite compatibility adapter and plain SQL migrations
 - Meta WhatsApp Cloud API and Commerce Catalog
 - OpenAI Responses API for constrained conversation planning
 - Paystack and Flutterwave hosted checkout
@@ -43,26 +43,29 @@ Do not commit `.env` or provider secrets. Production configuration rejects test-
 npm run env:check
 npm run typecheck
 npm test
+npm run test:postgres
 npm audit --omit=dev
+npm run queue:ops -- inspect
 ```
 
 The same baseline runs on every pull request and push to `main`. Live provider checks are explicit commands because they require credentials and can create external side effects.
 
 ## Database migrations
 
-SQLite runtime migrations:
+Local SQLite migrations:
 
 ```sh
 npm run db:migrate
 ```
 
-Postgres schema-readiness check:
+Postgres runtime migrations and parity:
 
 ```sh
 POSTGRES_DATABASE_URL=postgresql://... npm run db:migrate:postgres
+POSTGRES_DATABASE_URL=postgresql://... npm run test:postgres
 ```
 
-The Postgres command migrates schema only; it does not make the current service runtime Postgres-backed.
+Use `npm run db:copy:postgres` for a no-write SQLite cutover report, then repeat with `--apply` only during the documented write freeze.
 
 ## Documentation
 

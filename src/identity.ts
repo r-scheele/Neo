@@ -2,7 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 
 import { insertAuditLog, type AuditActor } from "./audit";
 import { getMerchant } from "./commerce";
-import { runInTransaction, type AppDatabase } from "./db";
+import type { AppDatabase } from "./db";
 import type { RuntimeEnv } from "./env";
 
 export type BankOption = { code: string; name: string };
@@ -84,7 +84,7 @@ export function createIdentityProviderFromEnv(env: RuntimeEnv): IdentityProvider
 }
 
 export async function submitMerchantPayoutAccount(db: AppDatabase, input: { merchantId: string; bankCode: string; accountNumber: string; encryptionSecret: string; provider: IdentityProvider; actor: AuditActor }): Promise<MerchantPayoutAccount> {
-  getMerchant(db, input.merchantId);
+  await getMerchant(db, input.merchantId);
   const bankCode = required(input.bankCode, "Bank");
   const accountNumber = required(input.accountNumber, "Account number");
   if (!/^\d{10}$/.test(accountNumber)) throw new Error("Account number must be 10 digits.");
@@ -96,29 +96,29 @@ export async function submitMerchantPayoutAccount(db: AppDatabase, input: { merc
 
   const now = new Date().toISOString();
   const id = randomUUID();
-  db.prepare(`INSERT INTO merchant_payout_accounts (id, merchant_id, provider, bank_code, bank_name, account_number_encrypted, account_number_last4, resolved_account_name, provider_reference, status, confirmed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_confirmation', NULL, ?, ?)`)
+  db.prepare(`INSERT INTO merchant_payout_accounts (id, merchant_id, provider, bank_code, bank_name, account_number_encrypted, account_number_last4, resolved_account_name, provider_reference, status, confirmed_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending_confirmation', NULL, $10, $11)`)
     .run(id, input.merchantId, input.provider.name, bankCode, bank.name, encryptAccountNumber(accountNumber, input.encryptionSecret), accountNumber.slice(-4), required(resolved.accountName, "Resolved account name"), resolved.providerReference ?? null, now, now);
   const account = getMerchantPayoutAccount(db, input.merchantId, id);
   insertAuditLog(db, { actor: input.actor, action: "merchant.payout_account_resolved", entityType: "merchant_payout_account", entityId: id, before: null, after: publicAccount(account) });
   return account;
 }
 
-export function confirmMerchantPayoutAccount(db: AppDatabase, input: { merchantId: string; payoutAccountId: string; confirm: boolean; actor: AuditActor }): MerchantPayoutAccount {
+export async function confirmMerchantPayoutAccount(db: AppDatabase, input: { merchantId: string; payoutAccountId: string; confirm: boolean; actor: AuditActor }): Promise<MerchantPayoutAccount> {
   const account = getMerchantPayoutAccount(db, input.merchantId, input.payoutAccountId);
   if (account.status !== "pending_confirmation") throw new Error("This payout account is no longer awaiting confirmation.");
   const now = new Date().toISOString();
 
-  return runInTransaction(db, () => {
+  return await db.transaction(async () => {
     if (!input.confirm) {
-      db.prepare("UPDATE merchant_payout_accounts SET status = 'declined', updated_at = ? WHERE id = ?").run(now, account.id);
+      db.prepare("UPDATE merchant_payout_accounts SET status = 'declined', updated_at = $1 WHERE id = $2").run(now, account.id);
     } else {
       const replaced = activePayoutAccountForMerchant(db, input.merchantId);
-      db.prepare("UPDATE merchant_payout_accounts SET status = 'replaced', updated_at = ? WHERE merchant_id = ? AND status = 'confirmed'").run(now, input.merchantId);
+      db.prepare("UPDATE merchant_payout_accounts SET status = 'replaced', updated_at = $1 WHERE merchant_id = $2 AND status = 'confirmed'").run(now, input.merchantId);
       if (replaced) insertAuditLog(db, { actor: input.actor, action: "merchant.payout_account_replaced", entityType: "merchant_payout_account", entityId: replaced.id, before: publicAccount(replaced), after: publicAccount(getMerchantPayoutAccount(db, input.merchantId, replaced.id)) });
-      db.prepare("UPDATE merchant_payout_accounts SET status = 'confirmed', confirmed_at = ?, updated_at = ? WHERE id = ?").run(now, now, account.id);
-      const beforeMerchant = getMerchant(db, input.merchantId);
-      db.prepare("UPDATE merchants SET kyc_level = 'bank_verified', updated_at = ? WHERE id = ?").run(now, input.merchantId);
-      const afterMerchant = getMerchant(db, input.merchantId);
+      db.prepare("UPDATE merchant_payout_accounts SET status = 'confirmed', confirmed_at = $1, updated_at = $2 WHERE id = $3").run(now, now, account.id);
+      const beforeMerchant = await getMerchant(db, input.merchantId);
+      await db.execute("UPDATE merchants SET kyc_level = 'bank_verified', updated_at = $1 WHERE id = $2", [now, input.merchantId]);
+      const afterMerchant = await getMerchant(db, input.merchantId);
       if (beforeMerchant.kycLevel !== afterMerchant.kycLevel) insertAuditLog(db, { actor: input.actor, action: "merchant.kyc_level_changed", entityType: "merchant", entityId: input.merchantId, before: beforeMerchant, after: afterMerchant });
     }
     const after = getMerchantPayoutAccount(db, input.merchantId, account.id);
@@ -128,22 +128,22 @@ export function confirmMerchantPayoutAccount(db: AppDatabase, input: { merchantI
 }
 
 export function payoutAccountsForMerchant(db: AppDatabase, merchantId: string): MerchantPayoutAccount[] {
-  return (db.prepare("SELECT * FROM merchant_payout_accounts WHERE merchant_id = ? ORDER BY rowid DESC").all(merchantId) as PayoutAccountRow[]).map(mapAccount);
+  return (db.prepare("SELECT * FROM merchant_payout_accounts WHERE merchant_id = $1 ORDER BY rowid DESC").all(merchantId) as PayoutAccountRow[]).map(mapAccount);
 }
 
 export function activePayoutAccountForMerchant(db: AppDatabase, merchantId: string): MerchantPayoutAccount | undefined {
-  const row = db.prepare("SELECT * FROM merchant_payout_accounts WHERE merchant_id = ? AND status = 'confirmed' ORDER BY rowid DESC LIMIT 1").get(merchantId) as PayoutAccountRow | undefined;
+  const row = db.prepare("SELECT * FROM merchant_payout_accounts WHERE merchant_id = $1 AND status = 'confirmed' ORDER BY rowid DESC LIMIT 1").get(merchantId) as PayoutAccountRow | undefined;
   return row ? mapAccount(row) : undefined;
 }
 
 export function decryptMerchantPayoutAccountNumber(db: AppDatabase, merchantId: string, payoutAccountId: string, secret: string): string {
-  const row = db.prepare("SELECT * FROM merchant_payout_accounts WHERE id = ? AND merchant_id = ?").get(payoutAccountId, merchantId) as PayoutAccountRow | undefined;
+  const row = db.prepare("SELECT * FROM merchant_payout_accounts WHERE id = $1 AND merchant_id = $2").get(payoutAccountId, merchantId) as PayoutAccountRow | undefined;
   if (!row) throw new Error("Payout account not found.");
   return decryptAccountNumber(row.account_number_encrypted, secret);
 }
 
 function getMerchantPayoutAccount(db: AppDatabase, merchantId: string, id: string): MerchantPayoutAccount {
-  const row = db.prepare("SELECT * FROM merchant_payout_accounts WHERE id = ? AND merchant_id = ?").get(id, merchantId) as PayoutAccountRow | undefined;
+  const row = db.prepare("SELECT * FROM merchant_payout_accounts WHERE id = $1 AND merchant_id = $2").get(id, merchantId) as PayoutAccountRow | undefined;
   if (!row) throw new Error("Payout account not found.");
   return mapAccount(row);
 }

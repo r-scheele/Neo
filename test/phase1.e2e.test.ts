@@ -12,7 +12,7 @@ import { createOrderFromVariant, getOrder, transitionOrderStatus } from "../src/
 import { initiatePayment, processPaymentWebhook } from "../src/payments";
 import { createShipment, processTrackingWebhook, trackingEventsForShipment } from "../src/shipments";
 
-test("Phase 1 backend flow completes buyer order through payment, shipment, tracking, and completion", () => {
+test("Phase 1 backend flow completes buyer order through payment, shipment, tracking, and completion", async () => {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase1-e2e-"));
   const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
 
@@ -90,7 +90,7 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
     assert.equal(order.status, "awaiting_payment");
     assert.equal(getProductVariant(db, variant.id).reservedQuantity, 1);
 
-    const payment = initiatePayment(db, {
+    const payment = await initiatePayment(db, {
       orderId: order.id,
       actor: { actorType: "user", actorId: buyer.id },
     });

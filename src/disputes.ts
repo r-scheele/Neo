@@ -41,7 +41,7 @@ export function canTransitionReturnCaseStatus(from: DisputeStatus, to: DisputeSt
   return (RETURN_CASE_STATUS_TRANSITIONS[from] ?? []).includes(to);
 }
 
-export function openReturnCase(
+export async function openReturnCase(
   db: AppDatabase,
   input: {
     orderId: string;
@@ -50,7 +50,7 @@ export function openReturnCase(
     buyerClaim: string;
     evidenceUrls: string[];
   },
-): ReturnCaseRecord {
+): Promise<ReturnCaseRecord> {
   assertDisputeType(input.type);
   const buyerClaim = required(input.buyerClaim, "Issue details");
   const evidencePaths = input.evidenceUrls.map((url) => required(url, "Evidence file")).filter(Boolean);
@@ -59,9 +59,9 @@ export function openReturnCase(
     throw new Error("Add at least one evidence photo or video file.");
   }
 
-  return runInTransaction(db, () => {
+  return await db.transaction(async () => {
     const order = getOrder(db, input.orderId);
-    const buyer = getUser(db, order.buyerId);
+    const buyer = await getUser(db, order.buyerId);
 
     if (!samePhoneNumber(buyer.phoneNumber, input.buyerPhoneNumber)) {
       throw new Error("This phone number does not match the buyer on this order.");
@@ -92,7 +92,7 @@ export function openReturnCase(
       `INSERT INTO return_cases (
         id, order_id, buyer_id, merchant_id, type, status, buyer_claim,
         merchant_response, evidence_urls_json, resolution, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'opened', ?, NULL, ?, NULL, ?, ?)`,
+      ) VALUES ($1, $2, $3, $4, $5, 'opened', $6, NULL, $7, NULL, $8, $9)`,
     ).run(id, order.id, order.buyerId, order.merchantId, input.type, buyerClaim, JSON.stringify(evidenceUrls), now, now);
 
     const returnCase = getReturnCase(db, id);
@@ -133,8 +133,8 @@ export function resolveReturnCase(
 
     db.prepare(
       `UPDATE return_cases
-       SET status = ?, merchant_response = ?, resolution = ?, updated_at = ?
-       WHERE id = ?`,
+       SET status = $1, merchant_response = $2, resolution = $3, updated_at = $4
+       WHERE id = $5`,
     ).run(input.nextStatus, merchantResponse ?? before.merchantResponse ?? null, resolution, new Date().toISOString(), before.id);
 
     const after = getReturnCase(db, before.id);
@@ -151,7 +151,7 @@ export function resolveReturnCase(
 }
 
 export function getReturnCase(db: AppDatabase, id: string): ReturnCaseRecord {
-  const row = db.prepare("SELECT * FROM return_cases WHERE id = ?").get(id) as ReturnCaseRow | undefined;
+  const row = db.prepare("SELECT * FROM return_cases WHERE id = $1").get(id) as ReturnCaseRow | undefined;
 
   if (!row) {
     throw new Error(`Return case not found: ${id}`);
@@ -161,7 +161,7 @@ export function getReturnCase(db: AppDatabase, id: string): ReturnCaseRecord {
 }
 
 export function latestReturnCaseForOrder(db: AppDatabase, orderId: string): ReturnCaseRecord | undefined {
-  const row = db.prepare("SELECT * FROM return_cases WHERE order_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(orderId) as ReturnCaseRow | undefined;
+  const row = db.prepare("SELECT * FROM return_cases WHERE order_id = $1 ORDER BY created_at DESC, rowid DESC LIMIT 1").get(orderId) as ReturnCaseRow | undefined;
   return row ? mapReturnCase(row) : undefined;
 }
 

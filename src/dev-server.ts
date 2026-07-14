@@ -1,19 +1,21 @@
 import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
+import { queueSnapshot, runDurableWorkerOnce } from "./durable-queue";
 import { apiUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "./env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "./identity";
 import { createObservability, type Observability } from "./observability";
-import { createPaymentProviderFromEnv } from "./payments";
-import { createLogisticsProviderFromEnv, processTrackingWebhook, type LogisticsProvider } from "./shipments";
+import { createPaymentProviderFromEnv, type PaymentProvider } from "./payments";
+import { createLogisticsProviderFromEnv, type LogisticsProvider } from "./shipments";
+import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCallback, receiveWhatsAppCallback, WebhookReceiptError } from "./provider-runtime";
+import { consumeRateLimit, type RateLimitRule } from "./rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "./uploads";
 import { renderDocumentationHomePage, webResponseForRequest } from "./web";
 import {
   createConversationPlannerFromEnv,
   createMetaWhatsAppProviderFromEnv,
-  ingestWhatsAppWebhook,
-  isMetaWhatsAppNonMessageWebhook,
-  processWhatsAppPaymentWebhook,
+  mockConversationPlanner,
+  mockWhatsAppProvider,
   type WhatsAppProvider,
 } from "./whatsapp";
 
@@ -21,14 +23,7 @@ const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-type RateLimitBucket = {
-  count: number;
-  resetAt: number;
-};
-
-type RateLimitRule = typeof AUTH_RATE_LIMIT;
-
-export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; logisticsProvider?: LogisticsProvider; whatsappProvider?: WhatsAppProvider } = {}) {
+export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider } = {}) {
   const env = input.env ?? readEnv();
   const db = input.db ?? openDatabase(env.DATABASE_URL);
   const ownsDb = !input.db;
@@ -36,10 +31,40 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
   const uploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
   const identityProvider = input.identityProvider ?? createIdentityProviderFromEnv(env);
   const logisticsProvider = input.logisticsProvider ?? createLogisticsProviderFromEnv(env);
-  const whatsappProvider = input.whatsappProvider ?? whatsappProviderForEnv(env);
-  const rateLimitBuckets = new Map<string, RateLimitBucket>();
-
+  const whatsappProvider = input.whatsappProvider ?? whatsappProviderForEnv(env) ?? mockWhatsAppProvider;
+  const paymentProvider = input.paymentProvider ?? createPaymentProviderFromEnv(env);
   runMigrations(db);
+  const workerHandlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider,
+    paymentProvider,
+    logisticsProvider,
+    conversationPlanner: createConversationPlannerFromEnv(env) ?? mockConversationPlanner,
+    whatsappDeliveryMode: env.WHATSAPP_DELIVERY_MODE ?? "direct",
+    paymentDeliveryMode: env.PAYMENT_DELIVERY_MODE ?? "direct",
+    logisticsDeliveryMode: env.LOGISTICS_DELIVERY_MODE ?? "direct",
+    appUrl: env.APP_URL,
+    metaCatalogId: env.META_COMMERCE_CATALOG_ID,
+    addressFlowId: env.META_WHATSAPP_ADDRESS_FLOW_ID,
+    verificationFlowId: env.META_WHATSAPP_VERIFICATION_FLOW_ID,
+    identityHashSecret: env.AUTH_SESSION_SECRET,
+    automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? env.APP_ENV !== "production",
+  });
+  let workerRunning = false;
+  let shuttingDown = false;
+  const runWorker = async () => {
+    if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web") return;
+    workerRunning = true;
+    try {
+      for (let index = 0; index < 50 && !shuttingDown; index += 1) {
+        const result = await runDurableWorkerOnce(db, workerHandlers);
+        if (!result.inbox && !result.outbox) break;
+      }
+    } finally {
+      workerRunning = false;
+    }
+  };
+  const workerInterval = env.PROCESS_ROLE === "web" ? undefined : setInterval(() => void runWorker(), 250);
+  if (env.PROCESS_ROLE !== "worker") workerInterval?.unref();
 
   const server = createServer(async (request, response) => {
     const startedAt = Date.now();
@@ -56,7 +81,7 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
     };
 
     try {
-      const rateLimit = checkRateLimit(rateLimitBuckets, request, url);
+      const rateLimit = await checkRateLimit(db, request, url);
       if (rateLimit) {
         observability.log({
           event: "rate_limit.blocked",
@@ -125,6 +150,11 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         return;
       }
 
+      if (request.method === "GET" && url.pathname === "/health/queues") {
+        send(200, "application/json", JSON.stringify({ ok: true, ...queueSnapshot(db) }));
+        return;
+      }
+
       if (request.method === "GET" && url.pathname === "/webhooks/whatsapp") {
         const mode = url.searchParams.get("hub.mode");
         const token = url.searchParams.get("hub.verify_token");
@@ -145,31 +175,16 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         const signature = headerValue(request.headers["x-hub-signature-256"]) ?? headerValue(request.headers["x-neo-whatsapp-signature"]);
 
         try {
-          const provider = whatsappProvider;
-          if (provider?.name === "meta" && provider.verifyWebhookSignature(rawBody, signature) && isMetaWhatsAppNonMessageWebhook(rawBody)) {
-            observability.recordProviderEvent({ ok: true, operation: "webhook.ignored", provider: "whatsapp", status: 200 });
-            send(200, "application/json", JSON.stringify({ ok: true, ignored: true }));
-            return;
-          }
-          const result = await ingestWhatsAppWebhook(db, {
-            rawBody,
-            signature,
-            provider,
-            conversationPlanner: createConversationPlannerFromEnv(env),
-            paymentProvider: env.MOCK_PAYMENT_PROVIDER ? undefined : createPaymentProviderFromEnv(env),
-            logisticsProvider,
-            appUrl: env.APP_URL,
-            metaCatalogId: env.META_COMMERCE_CATALOG_ID,
-            addressFlowId: env.META_WHATSAPP_ADDRESS_FLOW_ID,
-            verificationFlowId: env.META_WHATSAPP_VERIFICATION_FLOW_ID,
-            identityHashSecret: env.AUTH_SESSION_SECRET,
-          });
-          observability.recordProviderEvent({ ok: true, operation: "webhook.ingest", provider: "whatsapp", status: 202 });
-          send(202, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, chatSessionId: result.session.id, messageEventId: result.message.id }));
+          const result = receiveWhatsAppCallback(db, { provider: whatsappProvider, rawBody, signature });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200 });
+          send(200, "application/json", JSON.stringify(result.event.eventType === "whatsapp_status"
+            ? { ok: true, ignored: true }
+            : { ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof Error && error.message.includes("signature") ? 401 : 400;
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof Error ? error.message : "WhatsApp webhook failed." }));
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed WhatsApp event." }));
         }
         return;
       }
@@ -179,23 +194,20 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         const signature = headerValue(request.headers["x-paystack-signature"]);
 
         try {
-          const provider = createPaymentProviderFromEnv(env);
+          const provider = paymentProvider;
 
           if (provider.name !== "paystack") {
             throw new Error("Paystack webhook requires the Paystack payment provider.");
           }
 
-          const result = await processWhatsAppPaymentWebhook(db, {
-            provider,
-            whatsappProvider: whatsappProviderForEnv(env),
-            payload: { rawBody, signature },
-          });
-          observability.recordProviderEvent({ ok: true, operation: "webhook.ingest", provider: "paystack", status: 202 });
-          send(202, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, orderNumber: result.order.orderNumber, paymentId: result.payment.id }));
+          const result = receivePaymentCallback(db, { provider, payload: { rawBody, signature }, rawBody });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof Error && error.message.includes("signature") ? 401 : 400;
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "paystack", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof Error ? error.message : "Paystack webhook failed." }));
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Paystack event." }));
         }
         return;
       }
@@ -206,19 +218,16 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         const legacySignature = headerValue(request.headers["verif-hash"]);
 
         try {
-          const provider = createPaymentProviderFromEnv(env);
+          const provider = paymentProvider;
           if (provider.name !== "flutterwave") throw new Error("Flutterwave webhook requires the Flutterwave payment provider.");
-          const result = await processWhatsAppPaymentWebhook(db, {
-            provider,
-            whatsappProvider: whatsappProviderForEnv(env),
-            payload: { rawBody, signature, legacySignature },
-          });
-          observability.recordProviderEvent({ ok: true, operation: "webhook.ingest", provider: "flutterwave", status: 200 });
-          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, orderNumber: result.order.orderNumber, paymentId: result.payment.id }));
+          const result = receivePaymentCallback(db, { provider, payload: { rawBody, signature, legacySignature }, rawBody });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "flutterwave", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof Error && error.message.includes("signature") ? 401 : 400;
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "flutterwave", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof Error ? error.message : "Flutterwave webhook failed." }));
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Flutterwave event." }));
         }
         return;
       }
@@ -228,14 +237,15 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         const signature = headerValue(request.headers["x-kwik-signature"]) ?? headerValue(request.headers["x-kwik-webhook-signature"]);
         try {
           const provider = logisticsProvider;
-          if (provider.name !== "kwik" || !provider.verifyWebhook?.(rawBody, signature)) throw new Error("Invalid Kwik webhook signature.");
-          const result = processTrackingWebhook(db, { provider, payload: JSON.parse(rawBody) });
-          observability.recordProviderEvent({ ok: true, operation: "webhook.ingest", provider: "kwik", status: 202 });
-          send(202, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, orderNumber: result.order.orderNumber, shipmentId: result.shipment.id }));
+          if (provider.name !== "kwik") throw new WebhookReceiptError(400, "Kwik webhook requires the Kwik logistics provider.");
+          const result = receiveLogisticsCallback(db, { provider, rawBody, signature });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "kwik", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof Error && error.message.includes("signature") ? 401 : 400;
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "kwik", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof Error ? error.message : "Kwik webhook failed." }));
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Kwik event." }));
         }
         return;
       }
@@ -245,14 +255,15 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         const signature = url.searchParams.get("token") ?? headerValue(request.headers["x-sendbox-signature"]);
         try {
           const provider = logisticsProvider;
-          if (provider.name !== "sendbox" || !provider.verifyWebhook?.(rawBody, signature)) throw new Error("Invalid Sendbox webhook signature.");
-          const result = processTrackingWebhook(db, { provider, payload: JSON.parse(rawBody) });
-          observability.recordProviderEvent({ ok: true, operation: "webhook.ingest", provider: "sendbox", status: 200 });
-          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, orderNumber: result.order.orderNumber, shipmentId: result.shipment.id }));
+          if (provider.name !== "sendbox") throw new WebhookReceiptError(400, "Sendbox webhook requires the Sendbox logistics provider.");
+          const result = receiveLogisticsCallback(db, { provider, rawBody, signature });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "sendbox", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof Error && error.message.includes("signature") ? 401 : 400;
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "sendbox", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof Error ? error.message : "Sendbox webhook failed." }));
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Sendbox event." }));
         }
         return;
       }
@@ -265,6 +276,7 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         uploadStorage,
         identityProvider,
         logisticsProvider,
+        whatsappProvider,
       });
 
       if (webResponse) {
@@ -281,8 +293,19 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
   });
 
   if (ownsDb) {
-    server.on("close", () => db.close());
+    server.on("close", () => { void db.close(); });
   }
+  const originalClose = server.close.bind(server);
+  server.close = ((callback?: (error?: Error) => void) => {
+    shuttingDown = true;
+    if (workerInterval) clearInterval(workerInterval);
+    const closeWhenIdle = () => {
+      if (workerRunning) { setTimeout(closeWhenIdle, 5); return; }
+      originalClose(callback);
+    };
+    closeWhenIdle();
+    return server;
+  }) as typeof server.close;
 
   return server;
 }
@@ -305,16 +328,26 @@ function matchesDistinctOrigin(requestHost: string, targetUrl: string, publicUrl
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
+  const env = readEnv();
   const port = Number.parseInt(process.env.PORT ?? "3000", 10);
   const host = process.env.HOST?.trim() || "0.0.0.0";
-  const server = createAppServer();
+  const server = createAppServer({ env });
 
-  server.listen(port, host, () => {
-    console.log(`Neo running at http://${host}:${port}`);
-  });
+  if (env.PROCESS_ROLE === "worker") {
+    console.log("Neo durable worker running without an HTTP listener.");
+  } else {
+    server.listen(port, host, () => {
+      console.log(`Neo running at http://${host}:${port}`);
+    });
+  }
 
   const shutdown = (signal: string) => {
     console.log(`${signal} received; closing Neo.`);
+    if (env.PROCESS_ROLE === "worker") {
+      server.emit("close");
+      process.exitCode = 0;
+      return;
+    }
     server.close((error) => {
       if (error) {
         console.error(error);
@@ -369,32 +402,21 @@ class RequestBodyTooLargeError extends Error {
   }
 }
 
-function checkRateLimit(
-  buckets: Map<string, RateLimitBucket>,
+async function checkRateLimit(
+  db: AppDatabase,
   request: IncomingMessage,
   url: URL,
-): { retryAfterSeconds: number; rule: string } | undefined {
+): Promise<{ retryAfterSeconds: number; rule: string } | undefined> {
   const rule = rateLimitRule(request.method, url.pathname);
 
   if (!rule) {
     return undefined;
   }
 
-  const now = Date.now();
   const remoteAddress = request.socket.remoteAddress ?? "unknown";
   const key = `${rule.name}:${remoteAddress}:${request.method ?? "UNKNOWN"}:${url.pathname}`;
-  const existing = buckets.get(key);
-  const bucket = existing && existing.resetAt > now ? existing : { count: 0, resetAt: now + rule.windowMs };
-
-  // ponytail: in-process limiter; move to proxy/Redis when Neo runs multiple app instances.
-  bucket.count += 1;
-  buckets.set(key, bucket);
-
-  if (bucket.count <= rule.max) {
-    return undefined;
-  }
-
-  return { retryAfterSeconds: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)), rule: rule.name };
+  const decision = await consumeRateLimit(db, key, rule);
+  return decision.allowed ? undefined : { retryAfterSeconds: decision.retryAfterSeconds, rule: rule.name };
 }
 
 function rateLimitRule(method: string | undefined, pathname: string): RateLimitRule | undefined {
@@ -402,7 +424,9 @@ function rateLimitRule(method: string | undefined, pathname: string): RateLimitR
     return AUTH_RATE_LIMIT;
   }
 
-  if ((method === "GET" || method === "POST") && pathname === "/webhooks/whatsapp") {
+  // Signed POST callbacks must reach durable receipt and return their signature/payload result;
+  // the GET verification surface remains rate-limited against unauthenticated probing.
+  if (method === "GET" && pathname === "/webhooks/whatsapp") {
     return WEBHOOK_RATE_LIMIT;
   }
 
