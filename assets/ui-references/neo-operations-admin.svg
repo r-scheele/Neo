@@ -1,0 +1,60 @@
+<svg width="1200" height="820" viewBox="0 0 1200 820" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
+  <title id="title">Neo operations admin risk holds reference</title>
+  <desc id="desc">Operations admin dashboard showing risk flags, merchant payout holds, and monitor-only payment signals.</desc>
+  <rect width="1200" height="820" fill="#F6F3EE"/>
+  <rect x="56" y="50" width="1088" height="720" rx="8" fill="#FFFDF8" stroke="#D9D0BF"/>
+  <rect x="56" y="50" width="232" height="720" rx="8" fill="#102318"/>
+  <text x="88" y="104" fill="#FFFDF8" font-family="Inter, Arial, sans-serif" font-size="26" font-weight="800">Neo Ops</text>
+  <text x="88" y="136" fill="#BFD7C5" font-family="Inter, Arial, sans-serif" font-size="13">Admin workspace</text>
+  <text x="108" y="203" fill="#D9E7DD" font-family="Inter, Arial, sans-serif" font-size="14">Overview</text>
+  <text x="108" y="255" fill="#D9E7DD" font-family="Inter, Arial, sans-serif" font-size="14">Verification queue</text>
+  <text x="108" y="303" fill="#D9E7DD" font-family="Inter, Arial, sans-serif" font-size="14">Reconciliation</text>
+  <text x="108" y="351" fill="#D9E7DD" font-family="Inter, Arial, sans-serif" font-size="14">Disputes</text>
+  <rect x="88" y="378" width="172" height="36" rx="8" fill="#12823D"/>
+  <text x="108" y="401" fill="#FFFDF8" font-family="Inter, Arial, sans-serif" font-size="14" font-weight="700">Risk holds</text>
+
+  <text x="336" y="112" fill="#111827" font-family="Inter, Arial, sans-serif" font-size="34" font-weight="850">Risk holds</text>
+  <text x="336" y="146" fill="#647067" font-family="Inter, Arial, sans-serif" font-size="15">Review suspicious merchant, order, and payment patterns before payouts are released.</text>
+  <rect x="910" y="88" width="156" height="34" rx="17" fill="#F2F7F1" stroke="#D9D0BF"/>
+  <text x="934" y="110" fill="#102318" font-family="Inter, Arial, sans-serif" font-size="13" font-weight="800">Step-up active</text>
+
+  <g font-family="Inter, Arial, sans-serif">
+    <rect x="336" y="244" width="162" height="86" rx="8" fill="#F2F7F1" stroke="#D9D0BF"/>
+    <text x="356" y="274" fill="#647067" font-size="13">Flagged merchants</text>
+    <text x="356" y="308" fill="#111827" font-size="28" font-weight="850">4</text>
+    <rect x="516" y="244" width="162" height="86" rx="8" fill="#FFF0D7" stroke="#D9D0BF"/>
+    <text x="536" y="274" fill="#647067" font-size="13">Payout holds</text>
+    <text x="536" y="308" fill="#111827" font-size="28" font-weight="850">2</text>
+    <rect x="696" y="244" width="162" height="86" rx="8" fill="#FFF3F0" stroke="#D9D0BF"/>
+    <text x="716" y="274" fill="#647067" font-size="13">High risk</text>
+    <text x="716" y="308" fill="#111827" font-size="28" font-weight="850">3</text>
+    <rect x="876" y="244" width="162" height="86" rx="8" fill="#F2F7F1" stroke="#D9D0BF"/>
+    <text x="896" y="274" fill="#647067" font-size="13">Monitor</text>
+    <text x="896" y="308" fill="#111827" font-size="28" font-weight="850">2</text>
+  </g>
+
+  <rect x="336" y="374" width="760" height="134" rx="8" fill="#FFFFFF" stroke="#D9D0BF"/>
+  <text x="360" y="410" fill="#111827" font-family="Inter, Arial, sans-serif" font-size="18" font-weight="850">Ada Beauty Store</text>
+  <text x="360" y="442" fill="#647067" font-family="Inter, Arial, sans-serif" font-size="14">Beauty · +234 801 234 5678 · 3 orders</text>
+  <rect x="360" y="462" width="132" height="24" rx="12" fill="#FFF0D7"/>
+  <text x="378" y="479" fill="#965C00" font-family="Inter, Arial, sans-serif" font-size="12" font-weight="800">Pending verification</text>
+  <rect x="506" y="462" width="100" height="24" rx="12" fill="#FFF3F0"/>
+  <text x="526" y="479" fill="#7C2B20" font-family="Inter, Arial, sans-serif" font-size="12" font-weight="800">Payout hold</text>
+  <text x="760" y="410" fill="#111827" font-family="Inter, Arial, sans-serif" font-size="16" font-weight="850">Merchant not verified</text>
+  <text x="760" y="442" fill="#647067" font-family="Inter, Arial, sans-serif" font-size="14">Merchant verification is pending. Payouts held.</text>
+  <text x="760" y="474" fill="#647067" font-family="Inter, Arial, sans-serif" font-size="14">Owner: +234 801 234 5678</text>
+
+  <rect x="336" y="532" width="760" height="134" rx="8" fill="#FFFFFF" stroke="#D9D0BF"/>
+  <text x="360" y="568" fill="#111827" font-family="Inter, Arial, sans-serif" font-size="18" font-weight="850">Tola Fabrics</text>
+  <text x="360" y="600" fill="#647067" font-family="Inter, Arial, sans-serif" font-size="14">Fashion · +234 808 111 2222 · 9 orders</text>
+  <rect x="360" y="620" width="112" height="24" rx="12" fill="#FFF3F0"/>
+  <text x="380" y="637" fill="#7C2B20" font-family="Inter, Arial, sans-serif" font-size="12" font-weight="800">High risk</text>
+  <rect x="486" y="620" width="100" height="24" rx="12" fill="#FFF3F0"/>
+  <text x="506" y="637" fill="#7C2B20" font-family="Inter, Arial, sans-serif" font-size="12" font-weight="800">Payout hold</text>
+  <text x="760" y="568" fill="#111827" font-family="Inter, Arial, sans-serif" font-size="16" font-weight="850">Repeated disputes</text>
+  <text x="760" y="600" fill="#647067" font-family="Inter, Arial, sans-serif" font-size="14">2 open disputes need trust review. Payouts held.</text>
+  <text x="760" y="632" fill="#647067" font-family="Inter, Arial, sans-serif" font-size="14">Next: resolve dispute queue before release.</text>
+
+  <rect x="336" y="690" width="760" height="44" rx="8" fill="#F2F7F1" stroke="#D9D0BF"/>
+  <text x="360" y="718" fill="#647067" font-family="Inter, Arial, sans-serif" font-size="14">Green Market: 3 failed or expired payments need reconciliation review. Monitor only.</text>
+</svg>

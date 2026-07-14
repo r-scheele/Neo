@@ -1,0 +1,4398 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  adminDisputeCentrePage,
+  adminPaymentReconciliationPage,
+  adminRiskPage,
+  adminVerificationQueuePage,
+  adminDashboardPage,
+  applyMerchantVerificationDecision,
+  merchantVerificationNotificationBody,
+  type AdminAuditRow,
+  type AdminDashboardPage,
+  type AdminDisputeCentrePage,
+  type AdminDisputeRow,
+  type AdminMerchantRow,
+  type AdminOrderRow,
+  type AdminPaymentRow,
+  type AdminPaymentReconciliationPage,
+  type AdminPaymentReconciliationRow,
+  type AdminRiskMerchantRow,
+  type AdminRiskPage,
+  type AdminShipmentRow,
+  type AdminVerificationMerchantRow,
+  type AdminVerificationQueuePage,
+  type MerchantVerificationDecision,
+} from "./admin";
+import { affiliateLinkByCode, affiliateLinkTargetByCode, attributeOrderToAffiliateLink, recordAffiliateClick } from "./affiliates";
+import {
+  adminSessionContext,
+  adminSessionCookie,
+  adminVerifyPath,
+  createAdminAuthChallenge,
+  verifyAdminAuthChallenge,
+  type AdminSessionContext,
+} from "./admin-auth";
+import {
+  buyerOrderSessionContext,
+  buyerOrderSessionCookie,
+  buyerOrderVerifyPath,
+  createBuyerOrderAuthChallenge,
+  hasRecentBuyerOrderAuthChallenge,
+  verifyBuyerOrderAuthChallenge,
+} from "./buyer-auth";
+import {
+  catalogueSummaryForStore,
+  createProduct,
+  createProductVariant,
+  getPublicProductPage,
+  getPublicStorefront,
+  hideProductForStore,
+  publishProductForStore,
+  sellerCatalogueForStore,
+  setVariantStockForStore,
+  type CatalogueSearchResult,
+  type ProductVariantRecord,
+  type PublicProductPage,
+  type PublicStorefront,
+  type SellerCatalogueItem,
+  type StoreCatalogueSummary,
+  updateProductForStore,
+  updateProductVariantForStore,
+} from "./catalog";
+import { addUserRole, createAddress, createUser, findUserByPhoneNumber, getMerchant, getStore, getUser, storeForMerchant, type MerchantRecord, type StoreRecord, type UserRecord } from "./commerce";
+import {
+  sellerCustomerForMerchant,
+  sellerCustomersForMerchant,
+  sellerCustomerSegmentCounts,
+  sellerFollowUpBody,
+  type SellerCustomerRecord,
+  type SellerCustomerSegment,
+  type SellerFollowUpTemplate,
+} from "./customers";
+import { runInTransaction, type AppDatabase } from "./db";
+import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "./domain";
+import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "./disputes";
+import { apiUrl, docsUrl, publicSiteUrl, type RuntimeEnv } from "./env";
+import { groupDealPageByCode, joinGroupDeal, type GroupDealJoinResult, type GroupDealPage } from "./group-deals";
+import {
+  activePayoutAccountForMerchant,
+  confirmMerchantPayoutAccount,
+  createIdentityProviderFromEnv,
+  payoutAccountsForMerchant,
+  submitMerchantPayoutAccount,
+  type BankOption,
+  type IdentityProvider,
+  type MerchantPayoutAccount,
+} from "./identity";
+import { normalizeNigerianWhatsAppPhone } from "./phone";
+import { privacyRequestsForReview, reviewPrivacyRequest, type PrivacyRequestRecord } from "./privacy";
+import {
+  createOrderFromVariant,
+  getMerchantOrderByNumber,
+  getOrder,
+  getOrderByNumber,
+  ordersForMerchant,
+  transitionOrderStatus,
+  type OrderRecord,
+} from "./orders";
+import {
+  createPaymentProviderFromEnv,
+  initiatePayment,
+  initiatePaymentAsync,
+  latestPaymentReceiptForPayment,
+  paymentForOrder,
+  reconcilePaymentManually,
+  reviewPaymentReceipt,
+  submitPaymentReceipt,
+  type ManualPaymentReconciliationDecision,
+  type PaymentRecord,
+  type PaymentReceiptRecord,
+} from "./payments";
+import { payoutLedgerForMerchant, type PayoutLedger, type PayoutLedgerItem } from "./payouts";
+import { riskFlagsForMerchant, type RiskFlag } from "./risk";
+import { createOrderReview, reviewForOrder, type PublicReview, type ReviewRecord, type ReviewSummary } from "./reviews";
+import { createSellerAuthChallenge, sellerSessionContext, sellerSessionCookie, sellerVerifyPath, verifySellerAuthChallenge } from "./seller-auth";
+import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy } from "./seller-orders";
+import { createLogisticsProviderFromEnv, latestPendingShipmentQuote, shipmentForOrder, trackingEventsForShipment, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord, type TrackingEventRecord } from "./shipments";
+import { createPrivateUpload, createUploadStorageFromEnv, findPrivateUpload, privateUploadIdFromPath, privateUploadPath, removePrivateUpload, type IncomingUploadFile, type UploadStorage } from "./uploads";
+import { joinSellerWaitlist } from "./waitlist";
+import { createMetaWhatsAppProviderFromEnv, sendWhatsAppMessage, type WhatsAppProvider } from "./whatsapp";
+
+type WebRequestBody = string | Buffer;
+
+type WebRequestContext = {
+  contentType?: string;
+  cookie?: string;
+  uploadStorage?: UploadStorage;
+  identityProvider?: IdentityProvider;
+  logisticsProvider?: LogisticsProvider;
+};
+
+export type WebResponse = {
+  status: number;
+  contentType: string;
+  body: string | Buffer;
+  headers?: Record<string, string>;
+};
+
+export type CheckoutResult = {
+  buyer: UserRecord;
+  deliveryAddressId: string;
+  order: OrderRecord;
+  payment: PaymentRecord;
+};
+
+type CheckoutInput = {
+  buyerName: string;
+  phoneNumber: string;
+  line1: string;
+  city: string;
+  state: string;
+  quantity?: number;
+  paymentMethod: PaymentMethod;
+  affiliateCode?: string;
+};
+
+type DisputeInput = {
+  buyerPhoneNumber: string;
+  type: DisputeType;
+  buyerClaim: string;
+  evidenceUrls: string[];
+};
+
+type DisputeFormInput = Omit<DisputeInput, "evidenceUrls"> & {
+  evidenceFile: IncomingUploadFile;
+};
+
+type ReviewInput = {
+  comment?: string;
+  rating: number;
+};
+
+type GroupDealJoinInput = {
+  buyerName: string;
+  phoneNumber: string;
+  line1: string;
+  city: string;
+  state: string;
+};
+
+type SellerWaitlistInput = {
+  phoneNumber: string;
+  consent: boolean;
+  source?: string;
+};
+
+const OPS_ADMIN_ROLES: UserRole[] = ["ops_admin", "super_admin"];
+const CSRF_FIELD_NAME = "csrfToken";
+const NEO_LANDING_PAGE = readFileSync(new URL("../landing.html", import.meta.url), "utf8");
+const SEED_CATALOGUE_ASSET_ROOT = resolve(fileURLToPath(new URL("../assets/seed/catalogue/", import.meta.url)));
+const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
+  ["/assets/neo-logo.png", { body: readFileSync(new URL("../assets/brand/neo-logo.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/neo-logo-mark.png", { body: readFileSync(new URL("../assets/brand/neo-logo-mark.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/neo-logo.svg", { body: readFileSync(new URL("../assets/brand/neo-logo.svg", import.meta.url)), contentType: "image/svg+xml" }],
+  ["/assets/landing/buyer-entry.jpg", { body: readFileSync(new URL("../assets/landing/buyer-entry.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/buyer-entry.png", { body: readFileSync(new URL("../assets/landing/buyer-entry.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/seller-entry.jpg", { body: readFileSync(new URL("../assets/landing/seller-entry.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/seller-entry.png", { body: readFileSync(new URL("../assets/landing/seller-entry.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/hero-whatsapp-start.jpg", { body: readFileSync(new URL("../assets/landing/hero-whatsapp-start.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/hero-whatsapp-start.png", { body: readFileSync(new URL("../assets/landing/hero-whatsapp-start.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-native-catalog.jpg", { body: readFileSync(new URL("../assets/landing/buyer-native-catalog.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/buyer-native-catalog.png", { body: readFileSync(new URL("../assets/landing/buyer-native-catalog.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-native-group-deal.jpg", { body: readFileSync(new URL("../assets/landing/buyer-native-group-deal.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/buyer-native-group-deal.png", { body: readFileSync(new URL("../assets/landing/buyer-native-group-deal.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-native-tracking-review.jpg", { body: readFileSync(new URL("../assets/landing/buyer-native-tracking-review.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/buyer-native-tracking-review.png", { body: readFileSync(new URL("../assets/landing/buyer-native-tracking-review.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/seller-native-publish.jpg", { body: readFileSync(new URL("../assets/landing/seller-native-publish.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/seller-native-publish.png", { body: readFileSync(new URL("../assets/landing/seller-native-publish.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/seller-native-order.jpg", { body: readFileSync(new URL("../assets/landing/seller-native-order.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/seller-native-order.png", { body: readFileSync(new URL("../assets/landing/seller-native-order.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/hero-phone.avif", { body: readFileSync(new URL("../assets/landing/hero-phone.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/hero-phone.png", { body: readFileSync(new URL("../assets/landing/hero-phone.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-chat-full.jpg", { body: readFileSync(new URL("../assets/landing/buyer-chat-full.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/buyer-chat-full.png", { body: readFileSync(new URL("../assets/landing/buyer-chat-full.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-ask.avif", { body: readFileSync(new URL("../assets/landing/buyer-ask.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/buyer-ask.png", { body: readFileSync(new URL("../assets/landing/buyer-ask.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-compare.avif", { body: readFileSync(new URL("../assets/landing/buyer-compare.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/buyer-compare.png", { body: readFileSync(new URL("../assets/landing/buyer-compare.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-pay.avif", { body: readFileSync(new URL("../assets/landing/buyer-pay.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/buyer-pay.png", { body: readFileSync(new URL("../assets/landing/buyer-pay.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/seller-flow.avif", { body: readFileSync(new URL("../assets/landing/seller-flow.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/seller-flow.png", { body: readFileSync(new URL("../assets/landing/seller-flow.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/why-whatsapp.avif", { body: readFileSync(new URL("../assets/landing/why-whatsapp.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/why-whatsapp.png", { body: readFileSync(new URL("../assets/landing/why-whatsapp.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/seller-product-upload-handbag.avif", { body: readFileSync(new URL("../assets/landing/seller-product-upload-handbag.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/seller-product-upload-handbag.jpg", { body: readFileSync(new URL("../assets/landing/seller-product-upload-handbag.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/seller-product-upload-handbag.png", { body: readFileSync(new URL("../assets/landing/seller-product-upload-handbag.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-compare-mens-loafers.avif", { body: readFileSync(new URL("../assets/landing/buyer-compare-mens-loafers.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/buyer-compare-mens-loafers.png", { body: readFileSync(new URL("../assets/landing/buyer-compare-mens-loafers.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-group-buy-air-fryer.avif", { body: readFileSync(new URL("../assets/landing/buyer-group-buy-air-fryer.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/buyer-group-buy-air-fryer.jpg", { body: readFileSync(new URL("../assets/landing/buyer-group-buy-air-fryer.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/buyer-group-buy-air-fryer.png", { body: readFileSync(new URL("../assets/landing/buyer-group-buy-air-fryer.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-group-buy-groceries.avif", { body: readFileSync(new URL("../assets/landing/buyer-group-buy-groceries.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/buyer-group-buy-groceries.png", { body: readFileSync(new URL("../assets/landing/buyer-group-buy-groceries.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-compare-power-banks.avif", { body: readFileSync(new URL("../assets/landing/buyer-compare-power-banks.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/buyer-compare-power-banks.png", { body: readFileSync(new URL("../assets/landing/buyer-compare-power-banks.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-school-bundle.avif", { body: readFileSync(new URL("../assets/landing/buyer-school-bundle.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/buyer-school-bundle.jpg", { body: readFileSync(new URL("../assets/landing/buyer-school-bundle.jpg", import.meta.url)), contentType: "image/jpeg" }],
+  ["/assets/landing/buyer-school-bundle.png", { body: readFileSync(new URL("../assets/landing/buyer-school-bundle.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/seller-paid-order-delivery.avif", { body: readFileSync(new URL("../assets/landing/seller-paid-order-delivery.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/seller-paid-order-delivery.png", { body: readFileSync(new URL("../assets/landing/seller-paid-order-delivery.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/landing/buyer-tracking-review-chair.avif", { body: readFileSync(new URL("../assets/landing/buyer-tracking-review-chair.avif", import.meta.url)), contentType: "image/avif" }],
+  ["/assets/landing/buyer-tracking-review-chair.png", { body: readFileSync(new URL("../assets/landing/buyer-tracking-review-chair.png", import.meta.url)), contentType: "image/png" }],
+]);
+
+export type OrderTrackingPage = {
+  order: OrderRecord;
+  merchant: MerchantRecord;
+  store: StoreRecord;
+  payment?: PaymentRecord;
+  paymentReceipt?: PaymentReceiptRecord;
+  review?: ReviewRecord;
+  shipment?: ShipmentRecord;
+  trackingEvents: TrackingEventRecord[];
+};
+
+export type OrderDisputePage = OrderTrackingPage & {
+  returnCase?: ReturnCaseRecord;
+};
+
+export type SellerDashboardPage = {
+  catalogue: StoreCatalogueSummary;
+  merchant: MerchantRecord;
+  store?: StoreRecord;
+  user: UserRecord;
+  payoutAccount?: MerchantPayoutAccount;
+};
+
+export type SellerPayoutAccountPage = SellerDashboardPage & {
+  accounts: MerchantPayoutAccount[];
+  banks: BankOption[];
+};
+
+export type SellerCataloguePage = SellerDashboardPage & {
+  items: SellerCatalogueItem[];
+};
+
+export type SellerOrderListItem = {
+  buyer: UserRecord;
+  order: OrderRecord;
+  payment?: PaymentRecord;
+  shipment?: ShipmentRecord;
+};
+
+export type SellerOrdersPage = SellerDashboardPage & {
+  filterStatus?: OrderStatus;
+  orders: SellerOrderListItem[];
+  statusCounts: Partial<Record<OrderStatus, number>>;
+};
+
+export type SellerOrderDetailPage = SellerDashboardPage &
+  SellerOrderListItem & {
+    orderStore: StoreRecord;
+    trackingEvents: TrackingEventRecord[];
+    pendingQuote?: ShipmentQuoteRecord;
+  };
+
+export type SellerPayoutsPage = SellerDashboardPage & {
+  ledger: PayoutLedger;
+  riskFlags: RiskFlag[];
+};
+
+export type SellerCustomersPage = SellerDashboardPage & {
+  counts: Record<"all" | SellerCustomerSegment, number>;
+  customers: SellerCustomerRecord[];
+  segment?: SellerCustomerSegment;
+};
+
+export async function webResponseForRequest(
+  db: AppDatabase,
+  env: RuntimeEnv,
+  method: string | undefined,
+  requestUrl: string | undefined,
+  rawBody?: WebRequestBody,
+  request?: WebRequestContext,
+): Promise<WebResponse | undefined> {
+  if (method !== "GET" && method !== "POST") {
+    return undefined;
+  }
+
+  const url = new URL(requestUrl ?? "/", env.APP_URL);
+  const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  const textBody = bodyText(rawBody);
+
+  const publicAsset = method === "GET" ? PUBLIC_ASSETS.get(url.pathname) : undefined;
+  if (publicAsset) {
+    return {
+      status: 200,
+      contentType: publicAsset.contentType,
+      body: publicAsset.body,
+      headers: { "Cache-Control": "public, max-age=86400" },
+    };
+  }
+
+  if (method === "GET" && url.pathname.startsWith("/assets/seed/catalogue/")) {
+    const asset = seedCatalogueAsset(url.pathname);
+    if (asset) return asset;
+  }
+
+  if (parts.length === 0 && method === "GET") {
+    return htmlResponse(NEO_LANDING_PAGE);
+  }
+
+  if (method === "GET" && parts.length === 1) {
+    if (parts[0] === "docs") return htmlResponse(renderDocumentationHomePage(env));
+    if (parts[0] === "privacy") return htmlResponse(renderPrivacyPolicyPage());
+    if (parts[0] === "terms") return htmlResponse(renderTermsPage());
+    if (parts[0] === "data-deletion") return htmlResponse(renderDataDeletionPage());
+  }
+
+  if (parts[0] === "admin") {
+    return adminWebResponse(db, env, method, parts, url, textBody, request);
+  }
+
+  if (parts[0] === "seller") {
+    return sellerWebResponse(db, env, method, parts, url, textBody, request?.cookie, request?.identityProvider, request?.logisticsProvider);
+  }
+
+  if (parts[0] === "r" && parts.length === 2 && method === "GET") {
+    const target = affiliateLinkTargetByCode(db, parts[1] ?? "");
+
+    if (!target) {
+      return notFoundResponse("We could not find that creator link.");
+    }
+
+    recordAffiliateClick(db, target.link.code, { path: url.pathname });
+    return redirectResponse(`/stores/${encodeURIComponent(target.storeSlug)}/products/${encodeURIComponent(target.productId)}?ref=${encodeURIComponent(target.link.code)}`);
+  }
+
+  if (parts[0] === "deals" && parts.length === 2) {
+    const page = groupDealPageByCode(db, parts[1] ?? "");
+
+    if (!page) {
+      return notFoundResponse("We could not find that group deal.");
+    }
+
+    if (method === "GET") {
+      return htmlResponse(renderGroupDealPage(page));
+    }
+
+    try {
+      const result = submitGroupDealJoin(db, page, parseGroupDealJoinForm(textBody));
+      return {
+        status: 201,
+        contentType: "text/html; charset=utf-8",
+        body: renderGroupDealPage(result.page, undefined, groupDealJoinNotice(result)),
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Group deal join failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderGroupDealPage(groupDealPageByCode(db, page.deal.code) ?? page, message) };
+    }
+  }
+
+  if (parts[0] === "orders") {
+    return buyerOrderWebResponse(db, env, method, parts, url, rawBody ?? "", request);
+  }
+
+  if (parts[0] === "waitlist" && parts.length === 1) {
+    if (method === "GET") {
+      return htmlResponse(renderSellerWaitlistPage());
+    }
+
+    try {
+      const result = joinSellerWaitlist(db, parseSellerWaitlistForm(textBody));
+      const notice = result.duplicate ? "You are already on the seller waitlist. We will use this WhatsApp number for updates." : "You are on the seller waitlist. We will send early access updates on WhatsApp.";
+
+      return { status: result.duplicate ? 200 : 201, contentType: "text/html; charset=utf-8", body: renderSellerWaitlistPage(undefined, notice) };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Waitlist signup failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerWaitlistPage(message) };
+    }
+  }
+
+  if (parts[0] !== "stores") {
+    return undefined;
+  }
+
+  if (parts.length === 2) {
+    const storefront = getPublicStorefront(db, parts[1] ?? "");
+    return storefront ? htmlResponse(renderStoreCataloguePage(storefront)) : notFoundResponse("We could not find that store yet.");
+  }
+
+  if (parts.length === 4 && parts[2] === "products") {
+    const productPage = getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "");
+    return productPage ? htmlResponse(renderProductDetailPage(productPage, url.searchParams.get("ref") ?? undefined)) : notFoundResponse("We could not find that product yet.");
+  }
+
+  if (parts.length === 5 && parts[2] === "products" && parts[4] === "checkout") {
+    const productPage = getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "");
+
+    if (!productPage) {
+      return notFoundResponse("We could not find that product for checkout.");
+    }
+
+    if (method === "GET") {
+      return htmlResponse(renderCheckoutPage(productPage, undefined, url.searchParams.get("ref") ?? undefined));
+    }
+
+    try {
+      const input = parseCheckoutForm(textBody);
+      const checkout = await submitCheckoutForEnv(db, env, productPage, {
+        ...input,
+        affiliateCode: input.affiliateCode ?? optionalText(url.searchParams.get("ref") ?? undefined),
+      });
+      return { status: 201, contentType: "text/html; charset=utf-8", body: renderCheckoutConfirmationPage(productPage, checkout) };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Checkout failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(productPage, message, url.searchParams.get("ref") ?? undefined) };
+    }
+  }
+
+  return notFoundResponse("That Neo page does not exist yet.");
+}
+
+function seedCatalogueAsset(pathname: string): WebResponse | undefined {
+  const relativePath = decodeURIComponent(pathname.slice("/assets/seed/catalogue/".length));
+  const assetPath = resolve(SEED_CATALOGUE_ASSET_ROOT, relativePath);
+
+  if (!assetPath.startsWith(`${SEED_CATALOGUE_ASSET_ROOT}${sep}`) || !assetPath.endsWith(".webp")) return undefined;
+
+  try {
+    return {
+      status: 200,
+      contentType: "image/webp",
+      body: readFileSync(assetPath),
+      headers: { "Cache-Control": "public, max-age=31536000, immutable" },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+async function buyerOrderWebResponse(
+  db: AppDatabase,
+  env: RuntimeEnv,
+  method: string,
+  parts: string[],
+  url: URL,
+  rawBody: WebRequestBody,
+  request: WebRequestContext | undefined,
+): Promise<WebResponse> {
+  const orderNumber = parts[1] ?? "";
+  const textBody = bodyText(rawBody);
+  const uploadStorage = requestUploadStorage(env, request);
+
+  if (parts.length === 3 && parts[2] === "verify" && method === "GET") {
+    if (!env.AUTH_SESSION_SECRET) {
+      return serverErrorResponse("Buyer order sessions are not configured.");
+    }
+
+    try {
+      const verifiedSession = verifyBuyerOrderAuthChallenge(db, url.searchParams.get("token") ?? "");
+      const order = getOrder(db, verifiedSession.orderId);
+      return redirectResponse(orderTrackingPath(order), {
+        "Set-Cookie": buyerOrderSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Order link failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderBuyerOrderClaimPage(orderNumber, message) };
+    }
+  }
+
+  if (parts.length === 4 && parts[2] === "uploads" && method === "GET") {
+    const order = getOrderByNumber(db, orderNumber);
+    if (!order) {
+      return notFoundResponse("We could not find that order yet.");
+    }
+    const session = buyerOrderSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET, orderNumber);
+    if (!session) {
+      return forbiddenResponse("Verify this order before opening proof files.");
+    }
+    return privateUploadResponse(db, uploadStorage, parts[3] ?? "", { orderId: order.id });
+  }
+
+  if (parts.length !== 2 && !(parts.length === 3 && (parts[2] === "dispute" || parts[2] === "receipt" || parts[2] === "review"))) {
+    return notFoundResponse("That order page does not exist yet.");
+  }
+
+  if (!getOrderByNumber(db, orderNumber)) {
+    return notFoundResponse("We could not find that order yet.");
+  }
+
+  const session = buyerOrderSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET, orderNumber);
+
+  if (parts.length === 2) {
+    if (method === "POST") {
+      if (!env.AUTH_SESSION_SECRET) {
+        return serverErrorResponse("Buyer order sessions are not configured.");
+      }
+
+      try {
+        const form = parseBuyerOrderClaimForm(textBody);
+        const alreadySent = hasRecentBuyerOrderAuthChallenge(db, orderNumber, form.phoneNumber);
+        if (!alreadySent) {
+          const challenge = createBuyerOrderAuthChallenge(db, orderNumber, form.phoneNumber);
+          await sendBuyerOrderMagicLink(db, env, challenge.phoneNumber, orderNumber, buyerOrderVerifyPath(challenge));
+        }
+        const notice = alreadySent ? "A secure link was already sent. Check the latest Neo message in WhatsApp." : "Check WhatsApp for your secure order link.";
+        return { status: 202, contentType: "text/html; charset=utf-8", body: renderBuyerOrderClaimPage(orderNumber, undefined, notice) };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Order access failed.";
+        if (message.includes("does not match")) {
+          return { status: 202, contentType: "text/html; charset=utf-8", body: renderBuyerOrderClaimPage(orderNumber, undefined, "If the details match, we will send a secure order link on WhatsApp.") };
+        }
+        return { status: 400, contentType: "text/html; charset=utf-8", body: renderBuyerOrderClaimPage(orderNumber, message) };
+      }
+    }
+
+    if (session) {
+      const trackingPage = getOrderTrackingPage(db, orderNumber);
+      if (trackingPage) {
+        return htmlResponse(renderOrderTrackingPage(trackingPage, undefined, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET)));
+      }
+    }
+
+    return htmlResponse(renderBuyerOrderClaimPage(orderNumber));
+  }
+
+  if (!session) {
+    const action = parts[2] === "receipt" ? "submitting payment proof" : parts[2] === "review" ? "leaving a review" : "opening a case";
+    return method === "GET" ? htmlResponse(renderBuyerOrderClaimPage(orderNumber, undefined, `Verify this order before ${action}.`)) : forbiddenResponse(`Verify this order before ${action}.`);
+  }
+
+  if (parts[2] === "receipt") {
+    if (method !== "POST") {
+      return notFoundResponse("That order page does not exist yet.");
+    }
+
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET, request?.contentType);
+    if (csrfError) return csrfError;
+
+    const trackingPage = getOrderTrackingPage(db, orderNumber);
+
+    if (!trackingPage?.payment) {
+      return notFoundResponse("We could not find a payment for this order.");
+    }
+
+    try {
+      const form = parsePaymentReceiptForm(rawBody, request?.contentType);
+      const upload = await createPrivateUpload(db, uploadStorage, {
+        file: form.receiptFile,
+        orderId: session.order.id,
+        ownerUserId: session.user.id,
+        purpose: "payment_receipt",
+      });
+      try {
+        submitPaymentReceipt(db, {
+          buyerId: session.user.id,
+          paymentId: trackingPage.payment.id,
+          receiptUrl: privateUploadPath(upload),
+        });
+      } catch (error) {
+        await removePrivateUpload(db, uploadStorage, upload.id);
+        throw error;
+      }
+      return redirectResponse(orderTrackingPath(session.order));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Payment proof upload failed.";
+      return {
+        status: 400,
+        contentType: "text/html; charset=utf-8",
+        body: renderOrderTrackingPage(getOrderTrackingPage(db, orderNumber) ?? trackingPage, message, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET)),
+      };
+    }
+  }
+
+  if (parts[2] === "review") {
+    if (method !== "POST") {
+      return notFoundResponse("That order page does not exist yet.");
+    }
+
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET, request?.contentType);
+    if (csrfError) return csrfError;
+
+    try {
+      const form = parseReviewForm(textBody);
+      createOrderReview(db, {
+        buyerId: session.user.id,
+        orderId: session.order.id,
+        rating: form.rating,
+        comment: form.comment,
+      });
+      return redirectResponse(orderTrackingPath(session.order));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Review failed.";
+      const trackingPage = getOrderTrackingPage(db, orderNumber);
+      return trackingPage
+        ? { status: 400, contentType: "text/html; charset=utf-8", body: renderOrderTrackingPage(trackingPage, message, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET)) }
+        : notFoundResponse("We could not find that order for review.");
+    }
+  }
+
+  const disputePage = getOrderDisputePage(db, orderNumber);
+
+  if (!disputePage) {
+    return notFoundResponse("We could not find that order for a return case.");
+  }
+
+  if (method === "GET") {
+    return htmlResponse(disputePage.returnCase ? renderReturnCaseStatusPage(disputePage) : renderDisputeIntakePage(disputePage));
+  }
+
+  try {
+    const form = parseDisputeForm(rawBody, request?.contentType);
+    const upload = await createPrivateUpload(db, uploadStorage, {
+      file: form.evidenceFile,
+      orderId: session.order.id,
+      ownerUserId: session.user.id,
+      purpose: "dispute_evidence",
+    });
+    let returnCase: ReturnCaseRecord;
+    try {
+      returnCase = submitOrderDispute(db, disputePage, { ...form, evidenceUrls: [privateUploadPath(upload)] });
+    } catch (error) {
+      await removePrivateUpload(db, uploadStorage, upload.id);
+      throw error;
+    }
+    const updatedPage = getOrderDisputePage(db, disputePage.order.orderNumber);
+    return {
+      status: 201,
+      contentType: "text/html; charset=utf-8",
+      body: renderReturnCaseStatusPage(updatedPage ? { ...updatedPage, returnCase } : { ...disputePage, returnCase }),
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Return case failed.";
+    return { status: 400, contentType: "text/html; charset=utf-8", body: renderDisputeIntakePage(disputePage, message) };
+  }
+}
+
+async function adminWebResponse(
+  db: AppDatabase,
+  env: RuntimeEnv,
+  method: string,
+  parts: string[],
+  url: URL,
+  rawBody: string,
+  request: WebRequestContext | undefined,
+): Promise<WebResponse> {
+  const session = adminSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET);
+  const csrfToken = session ? csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET) : undefined;
+
+  if (parts.length === 3 && parts[1] === "uploads" && method === "GET") {
+    if (!session) {
+      return forbiddenResponse("Step up as an admin to open proof files.");
+    }
+    return privateUploadResponse(db, requestUploadStorage(env, request), parts[2] ?? "");
+  }
+
+  if (parts.length === 1 && method === "GET") {
+    return session ? htmlResponse(renderAdminDashboardPage(adminDashboardPage(db, url.searchParams.get("q") ?? ""), session)) : htmlResponse(renderAdminClaimPage());
+  }
+
+  if (parts.length === 2 && parts[1] === "verification") {
+    if (!session) {
+      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to review merchants.");
+    }
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) {
+      return forbiddenResponse("Ops admin access is required.");
+    }
+
+    if (method === "GET") {
+      return htmlResponse(renderAdminVerificationQueuePage(adminVerificationQueuePage(db), session, undefined, csrfToken));
+    }
+
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+
+    try {
+      await submitAdminVerificationDecision(db, env, session, rawBody);
+      return redirectResponse("/admin/verification");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Merchant verification update failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminVerificationQueuePage(adminVerificationQueuePage(db), session, message, csrfToken) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "reconciliation") {
+    if (!session) {
+      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to reconcile payments.");
+    }
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) {
+      return forbiddenResponse("Ops admin access is required.");
+    }
+
+    if (method === "GET") {
+      return htmlResponse(renderAdminPaymentReconciliationPage(adminPaymentReconciliationPage(db), session, undefined, csrfToken));
+    }
+
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+
+    try {
+      submitAdminPaymentReconciliation(db, session, rawBody);
+      return redirectResponse("/admin/reconciliation");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Payment reconciliation failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPaymentReconciliationPage(adminPaymentReconciliationPage(db), session, message, csrfToken) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "disputes") {
+    if (!session) {
+      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to review disputes.");
+    }
+
+    if (method === "GET") {
+      return htmlResponse(renderAdminDisputeCentrePage(adminDisputeCentrePage(db), session, undefined, csrfToken));
+    }
+
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+
+    try {
+      await submitAdminDisputeDecision(db, env, session, rawBody);
+      return redirectResponse("/admin/disputes");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Dispute update failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminDisputeCentrePage(adminDisputeCentrePage(db), session, message, csrfToken) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "privacy") {
+    if (!session) {
+      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to review privacy requests.");
+    }
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) {
+      return forbiddenResponse("Ops admin access is required.");
+    }
+
+    if (method === "GET") {
+      return htmlResponse(renderAdminPrivacyRequestsPage(privacyRequestsForReview(db), session, undefined, csrfToken));
+    }
+
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+
+    try {
+      submitAdminPrivacyReview(db, session, rawBody);
+      return redirectResponse("/admin/privacy");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Privacy request review failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPrivacyRequestsPage(privacyRequestsForReview(db), session, message, csrfToken) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "risk" && method === "GET") {
+    if (!session) {
+      return htmlResponse(renderAdminClaimPage());
+    }
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) {
+      return forbiddenResponse("Ops admin access is required.");
+    }
+
+    return htmlResponse(renderAdminRiskPage(adminRiskPage(db), session));
+  }
+
+  if (parts.length === 2 && parts[1] === "claim") {
+    if (method === "GET") {
+      return htmlResponse(renderAdminClaimPage());
+    }
+
+    try {
+      const challenge = createAdminAuthChallenge(db, parseAdminClaimForm(rawBody).phoneNumber);
+      await sendAdminStepUpLink(db, env, challenge.phoneNumber, adminVerifyPath(challenge));
+      return { status: 202, contentType: "text/html; charset=utf-8", body: renderAdminStepUpSentPage(env, challenge.phoneNumber, adminVerifyPath(challenge)) };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Admin step-up failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminClaimPage(message) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "verify" && method === "GET") {
+    if (!env.AUTH_SESSION_SECRET) {
+      return serverErrorResponse("Admin sessions are not configured.");
+    }
+
+    try {
+      const verifiedSession = verifyAdminAuthChallenge(db, url.searchParams.get("token") ?? "");
+      return redirectResponse("/admin", {
+        "Set-Cookie": adminSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Admin step-up failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminClaimPage(message) };
+    }
+  }
+
+  return notFoundResponse("That admin page does not exist yet.");
+}
+
+export function renderStoreCataloguePage(storefront: PublicStorefront): string {
+  const title = `${storefront.store.name} on Neo`;
+  const products = storefront.products.length
+    ? storefront.products.map((product) => productCard(storefront, product)).join("")
+    : `<p class="empty">No in-stock products are public yet. Continue in WhatsApp to ask the seller what is available.</p>`;
+
+  return pageShell(
+    title,
+    `
+      <main>
+        <section class="store-head">
+          <p class="eyebrow">${escapeHtml(storefront.merchant.category)}</p>
+          <h1>${escapeHtml(storefront.store.name)}</h1>
+          <p class="lede">${escapeHtml(storefront.store.description ?? `${storefront.merchant.businessName} sells through Neo with payment and order updates handled in WhatsApp.`)}</p>
+          <div class="badges">
+            ${trustBadges(storefront)}
+          </div>
+          <div class="actions">
+            <a class="primary" href="${escapeAttr(whatsappLink(storefront.merchant.whatsappNumber, `I want to shop from ${storefront.store.name} on Neo`))}">Continue in WhatsApp</a>
+          </div>
+        </section>
+        <section class="section-head">
+          <h2>Available now</h2>
+          <p>${storefront.products.length} in-stock ${storefront.products.length === 1 ? "item" : "items"}</p>
+        </section>
+        <section class="product-grid">${products}</section>
+        ${reviewHighlights("Buyer reviews", storefront.reviewSummary, storefront.recentReviews)}
+      </main>
+    `,
+  );
+}
+
+export function renderProductDetailPage(page: PublicProductPage, affiliateCode?: string): string {
+  const product = page.selected.product;
+  const variant = page.selected.variant;
+  const image = safeImageUrl(product.images[0]);
+  const checkoutHref = checkoutPath(page, affiliateCode);
+
+  return pageShell(
+    `${product.title} from ${page.store.name}`,
+    `
+      <main>
+        <nav class="crumb"><a href="/stores/${escapeAttr(page.store.slug)}">Back to ${escapeHtml(page.store.name)}</a></nav>
+        <section class="product-detail">
+          ${image ? `<img class="hero-image" src="${escapeAttr(image)}" alt="${escapeAttr(product.title)}">` : `<div class="image-fallback">${escapeHtml(product.category)}</div>`}
+          <div class="detail-copy">
+            <p class="eyebrow">${escapeHtml(product.category)}</p>
+            <h1>${escapeHtml(product.title)}</h1>
+            <p class="price">${formatPrice(variant.price, product.currency)}</p>
+            <p class="stock">${variant.availableForSale} available from ${escapeHtml(page.store.name)}</p>
+            <div class="badges">${trustBadges(page)}</div>
+            <div class="actions">
+              <a class="primary" href="${escapeAttr(checkoutHref)}">Order now</a>
+              <a class="secondary" href="${escapeAttr(whatsappLink(page.merchant.whatsappNumber, `I have a question about ${product.title}`))}">Continue in WhatsApp</a>
+            </div>
+          </div>
+        </section>
+        <section class="info-grid">
+          <article>
+            <h2>Details</h2>
+            <p>${escapeHtml(product.description ?? `${product.title} from ${page.merchant.businessName}.`)}</p>
+          </article>
+          <article>
+            <h2>Delivery estimate</h2>
+            <p>Dispatch estimate is 1-3 days after payment confirmation. Final delivery timing is confirmed in WhatsApp.</p>
+          </article>
+          <article>
+            <h2>Return terms</h2>
+            <p>Check the item on arrival. If something is wrong, message Neo in WhatsApp so the issue can be reviewed with the seller.</p>
+          </article>
+          <article>
+            <h2>Buyer reviews</h2>
+            <p>${escapeHtml(reviewSummaryCopy(page.productReviewSummary))}</p>
+          </article>
+        </section>
+        ${reviewHighlights(`Reviews for ${product.title}`, page.productReviewSummary, page.productRecentReviews)}
+      </main>
+    `,
+  );
+}
+
+export function renderGroupDealPage(page: GroupDealPage, error?: string, notice?: string): string {
+  const image = safeImageUrl(page.product.images[0]);
+  const progress = Math.min(100, Math.round((page.joinedCount / page.deal.threshold) * 100));
+  const remainingCopy =
+    page.remainingToSuccess === 0
+      ? "Threshold reached"
+      : `${page.remainingToSuccess} more ${page.remainingToSuccess === 1 ? "buyer" : "buyers"} needed`;
+  const dealHref = groupDealPath(page);
+  const shareText = `Join this Neo group deal for ${page.product.title}: ${formatPrice(page.deal.discountedPrice, page.deal.currency)}. Open ${dealHref}`;
+
+  return pageShell(
+    `${page.product.title} group deal`,
+    `
+      <main>
+        <nav class="crumb"><a href="/stores/${escapeAttr(page.store.slug)}">Back to ${escapeHtml(page.store.name)}</a></nav>
+        <section class="product-detail deal-detail">
+          ${image ? `<img class="hero-image" src="${escapeAttr(image)}" alt="${escapeAttr(page.product.title)}">` : `<div class="image-fallback">${escapeHtml(page.product.category)}</div>`}
+          <div class="detail-copy">
+            <p class="eyebrow">Group deal</p>
+            <h1>${escapeHtml(page.deal.title)}</h1>
+            <p class="lede">${escapeHtml(page.product.description ?? `${page.product.title} from ${page.store.name}.`)}</p>
+            <div class="price-row">
+              <span><small>Regular</small><s>${formatPrice(page.deal.regularPrice, page.deal.currency)}</s></span>
+              <strong><small>Group price</small>${formatPrice(page.deal.discountedPrice, page.deal.currency)}</strong>
+            </div>
+            <div class="badges">
+              <span>${escapeHtml(titleCase(page.deal.status))}</span>
+              <span>${escapeHtml(page.store.name)}</span>
+              <span>${escapeHtml(groupDealTrustCopy(page))}</span>
+            </div>
+            <div class="actions">
+              <a class="primary" href="${escapeAttr(whatsappShareLink(shareText))}">Share to WhatsApp</a>
+              <a class="secondary" href="${escapeAttr(dealHref)}">Copy deal link</a>
+            </div>
+          </div>
+        </section>
+        <section class="deal-layout">
+          <article class="summary">
+            <h2>Group progress</h2>
+            <div class="deal-progress" aria-label="${escapeAttr(`${progress}% complete`)}"><span style="width: ${progress}%"></span></div>
+            <p class="price">${page.joinedCount} / ${page.deal.threshold} joined</p>
+            <p class="muted">${escapeHtml(remainingCopy)} · Deadline ${escapeHtml(formatDateTime(page.deal.deadlineAt))}</p>
+            <p class="muted">${page.product.availableForSale} currently available from ${escapeHtml(page.store.name)}.</p>
+          </article>
+          <article class="summary">
+            <h2>${escapeHtml(groupDealPanelTitle(page))}</h2>
+            ${notice ? `<p class="success" role="status">${escapeHtml(notice)}</p>` : ""}
+            ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+            ${groupDealJoinPanel(page)}
+          </article>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderSellerWaitlistPage(error?: string, notice?: string): string {
+  return pageShell(
+    "Sell more with Neo",
+    `
+      <main>
+        <section class="seller-auth">
+          <div>
+            <p class="eyebrow">Built for sellers on WhatsApp</p>
+            <h1>Sell more without spending all day on WhatsApp.</h1>
+            <p class="lede">Keep products, orders, payments, stock, and customer follow-ups in one place, so you can focus on selling.</p>
+            <div class="badges">
+              <span>Know what needs action</span>
+              <span>Know when you get paid</span>
+              <span>Keep buyers informed</span>
+            </div>
+          </div>
+          <form class="checkout-form" method="post" action="/waitlist">
+            <h2>Get seller early access</h2>
+            ${notice ? `<p class="success" role="status">${escapeHtml(notice)}</p>` : ""}
+            ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+            <label>WhatsApp number <input name="phoneNumber" autocomplete="tel" inputmode="tel" placeholder="08012345678" required></label>
+            <input type="hidden" name="source" value="seller_waitlist">
+            <label class="chip consent"><input name="consent" type="checkbox" value="yes" required> Your number is safe with us. Send me Neo early access updates on WhatsApp.</label>
+            <button class="primary submit" type="submit">Get early access</button>
+          </form>
+        </section>
+        <section class="section-head">
+          <h2>What gets easier with Neo</h2>
+          <p>Practical help for the work sellers already do every day.</p>
+        </section>
+        <section class="info-grid">
+          <article>
+            <h2>Never lose track of an order</h2>
+            <p>See paid orders, what needs attention, and what is ready for dispatch.</p>
+          </article>
+          <article>
+            <h2>Know when payment lands</h2>
+            <p>Give buyers clear payment confirmation and keep the order moving.</p>
+          </article>
+          <article>
+            <h2>Stay ahead of stock</h2>
+            <p>Know what is available before promising an item to a buyer.</p>
+          </article>
+          <article>
+            <h2>Bring customers back</h2>
+            <p>See order history and follow up with customers on WhatsApp.</p>
+          </article>
+          <article>
+            <h2>Build trust before checkout</h2>
+            <p>Show verification, real buyer reviews, payment status, and clear issue support.</p>
+          </article>
+          <article>
+            <h2>Spend less time on admin</h2>
+            <p>Manage products, fulfilment, payouts, and customer follow-ups from one clear workspace.</p>
+          </article>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderCheckoutPage(page: PublicProductPage, error?: string, affiliateCode?: string): string {
+  const product = page.selected.product;
+  const variant = page.selected.variant;
+  const hiddenAffiliateCode = affiliateCode ? `<input type="hidden" name="affiliateCode" value="${escapeAttr(affiliateCode)}">` : "";
+
+  return pageShell(
+    `Checkout ${product.title}`,
+    `
+      <main>
+        <nav class="crumb"><a href="${escapeAttr(productPath(page, affiliateCode))}">Back to product</a></nav>
+        <section class="checkout-layout">
+          <form class="checkout-form" method="post" action="${escapeAttr(checkoutPath(page, affiliateCode))}">
+            ${hiddenAffiliateCode}
+            <p class="eyebrow">Checkout</p>
+            <h1>${escapeHtml(product.title)}</h1>
+            ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+            <fieldset>
+              <legend>Quantity</legend>
+              <label>How many <input name="quantity" type="number" inputmode="numeric" min="1" max="${variant.availableForSale}" value="1" required></label>
+            </fieldset>
+            <fieldset>
+              <legend>Delivery address</legend>
+              <label>Full name <input name="buyerName" autocomplete="name" required></label>
+              <label>WhatsApp phone <input name="phoneNumber" autocomplete="tel" inputmode="tel" required></label>
+              <label>Street address <input name="line1" autocomplete="street-address" required></label>
+              <div class="field-row">
+                <label>City <input name="city" autocomplete="address-level2" required></label>
+                <label>State <input name="state" autocomplete="address-level1" required></label>
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>Payment option</legend>
+              <label>Method
+                <select name="paymentMethod">
+                  <option value="bank_transfer">Pay by transfer</option>
+                </select>
+              </label>
+            </fieldset>
+            <button class="primary submit" type="submit">Create order</button>
+          </form>
+          <aside class="summary">
+            <h2>Order summary</h2>
+            <p>${escapeHtml(product.title)}</p>
+            <p>${variant.availableForSale} available</p>
+            <p class="price">${formatPrice(variant.price, product.currency)} each</p>
+            <p class="muted">Payment is confirmed before dispatch. Delivery timing is confirmed in WhatsApp.</p>
+          </aside>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderCheckoutConfirmationPage(page: PublicProductPage, checkout: CheckoutResult): string {
+  const trackingHref = orderTrackingPath(checkout.order);
+  const paymentArticle = checkout.payment.checkoutUrl
+    ? `
+          <article>
+            <h2>Secure checkout</h2>
+            <p>Use Neo's hosted payment link to complete this order. Payment confirmation updates this page and WhatsApp.</p>
+          </article>`
+    : `
+          <article>
+            <h2>Bank transfer</h2>
+            <p>${escapeHtml(checkout.payment.bankName ?? "Neo collections")}<br>${escapeHtml(checkout.payment.virtualAccountNumber ?? checkout.payment.providerReference)}<br>${escapeHtml(checkout.payment.accountName ?? "Neo")}</p>
+          </article>`;
+  const paymentAction = checkout.payment.checkoutUrl ? `<a class="primary" href="${escapeAttr(checkout.payment.checkoutUrl)}">Open secure checkout</a>` : "";
+
+  return pageShell(
+    `Order ${checkout.order.orderNumber}`,
+    `
+      <main>
+        <section class="store-head">
+          <p class="eyebrow">Order created</p>
+          <h1>${escapeHtml(checkout.order.orderNumber)}</h1>
+          <p class="lede">${checkout.payment.checkoutUrl ? "Complete payment securely to reserve" : "Pay by transfer to reserve"} ${escapeHtml(page.selected.product.title)} from ${escapeHtml(page.store.name)}.</p>
+          <div class="badges">${trustBadges(page)}</div>
+        </section>
+        <section class="info-grid">
+          <article>
+            <h2>Amount</h2>
+            <p class="price">${formatPrice(checkout.payment.amount, checkout.payment.currency)}</p>
+          </article>
+          ${paymentArticle}
+          <article>
+            <h2>Reference</h2>
+            <p>${escapeHtml(checkout.payment.neoReference)}</p>
+          </article>
+        </section>
+        <div class="actions">
+          ${paymentAction}
+          <a class="${checkout.payment.checkoutUrl ? "secondary" : "primary"}" href="${escapeAttr(trackingHref)}">Track order</a>
+          <a class="secondary" href="${escapeAttr(whatsappLink(page.merchant.whatsappNumber, `I created order ${checkout.order.orderNumber} for ${page.selected.product.title}`))}">Continue in WhatsApp</a>
+          <a class="secondary" href="/stores/${escapeAttr(page.store.slug)}/products/${escapeAttr(page.selected.product.id)}">Back to product</a>
+        </div>
+      </main>
+    `,
+  );
+}
+
+async function sellerWebResponse(
+  db: AppDatabase,
+  env: RuntimeEnv,
+  method: string,
+  parts: string[],
+  url: URL,
+  rawBody: string,
+  cookieHeader: string | undefined,
+  injectedIdentityProvider?: IdentityProvider,
+  injectedLogisticsProvider?: LogisticsProvider,
+): Promise<WebResponse> {
+  const session = sellerSessionContext(db, cookieHeader, env.AUTH_SESSION_SECRET);
+  const csrfToken = session ? csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET) : undefined;
+
+  if (parts.length === 1 && method === "GET") {
+    return session ? htmlResponse(renderSellerDashboardPage(getSellerDashboardPage(db, session))) : htmlResponse(renderSellerClaimPage());
+  }
+
+  if (parts.length === 2 && parts[1] === "claim") {
+    if (method === "GET") {
+      return htmlResponse(renderSellerClaimPage());
+    }
+
+    try {
+      const challenge = createSellerAuthChallenge(db, parseSellerClaimForm(rawBody).phoneNumber);
+      await sendSellerMagicLink(db, env, challenge.phoneNumber, sellerVerifyPath(challenge));
+      return { status: 202, contentType: "text/html; charset=utf-8", body: renderSellerMagicLinkSentPage(env, challenge.phoneNumber, sellerVerifyPath(challenge)) };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Seller claim failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerClaimPage(message) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "verify" && method === "GET") {
+    if (!env.AUTH_SESSION_SECRET) {
+      return serverErrorResponse("Seller dashboard sessions are not configured.");
+    }
+
+    try {
+      const verifiedSession = verifySellerAuthChallenge(db, url.searchParams.get("token") ?? "");
+      return redirectResponse("/seller", {
+        "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Magic link failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerClaimPage(message) };
+    }
+  }
+
+  if (parts.length >= 2 && parts[1] === "orders") {
+    if (!session) {
+      return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as a seller to manage orders.");
+    }
+
+    if (parts.length === 2 && method === "GET") {
+      const filterStatus = parseOrderStatusFilter(url.searchParams.get("status"));
+      return htmlResponse(renderSellerOrdersPage(getSellerOrdersPage(db, session, { filterStatus }), undefined, csrfToken));
+    }
+
+    if (parts.length === 3) {
+      const orderNumber = parts[2] ?? "";
+
+      if (method === "POST") {
+        const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+        if (csrfError) return csrfError;
+      }
+
+      const detailPage = getSellerOrderDetailPage(db, session, orderNumber);
+
+      if (!detailPage) {
+        return notFoundResponse("We could not find that seller order.");
+      }
+
+      if (method === "GET") {
+        return htmlResponse(renderSellerOrderDetailPage(detailPage, undefined, csrfToken));
+      }
+
+      try {
+        await submitSellerOrderAction(db, detailPage, rawBody, injectedLogisticsProvider ?? createLogisticsProviderFromEnv(env));
+        return redirectResponse(`/seller/orders/${encodeURIComponent(orderNumber)}`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Order update failed.";
+        return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerOrderDetailPage(getSellerOrderDetailPage(db, session, orderNumber) ?? detailPage, message, csrfToken) };
+      }
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "payouts" && method === "GET") {
+    return session ? htmlResponse(renderSellerPayoutsPage(getSellerPayoutsPage(db, session))) : htmlResponse(renderSellerClaimPage());
+  }
+
+  if (parts.length === 2 && parts[1] === "payout-account") {
+    if (!session) return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as a seller to manage payout details.");
+    if (!env.AUTH_SESSION_SECRET) return serverErrorResponse("Seller payout encryption is not configured.");
+    const provider = injectedIdentityProvider ?? createIdentityProviderFromEnv(env);
+    const page = async (): Promise<SellerPayoutAccountPage> => ({
+      ...getSellerDashboardPage(db, session),
+      accounts: payoutAccountsForMerchant(db, session.merchant.id),
+      banks: await provider.listBanks(),
+    });
+
+    if (method === "GET") {
+      try {
+        return htmlResponse(renderSellerPayoutAccountPage(await page(), undefined, csrfToken));
+      } catch (error) {
+        return { status: 503, contentType: "text/html; charset=utf-8", body: renderSellerPayoutAccountPage({ ...getSellerDashboardPage(db, session), accounts: payoutAccountsForMerchant(db, session.merchant.id), banks: [] }, error instanceof Error ? error.message : "Bank list unavailable.", csrfToken) };
+      }
+    }
+
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    const form = new URLSearchParams(rawBody);
+    try {
+      const intent = required(form.get("intent") ?? undefined, "Payout action");
+      if (intent === "resolve") {
+        await submitMerchantPayoutAccount(db, { merchantId: session.merchant.id, bankCode: form.get("bankCode") ?? "", accountNumber: form.get("accountNumber") ?? "", encryptionSecret: env.AUTH_SESSION_SECRET, provider, actor: { actorType: "user", actorId: session.user.id } });
+      } else if (intent === "confirm" || intent === "decline") {
+        confirmMerchantPayoutAccount(db, { merchantId: session.merchant.id, payoutAccountId: form.get("payoutAccountId") ?? "", confirm: intent === "confirm", actor: { actorType: "user", actorId: session.user.id } });
+      } else {
+        throw new Error("Choose a supported payout action.");
+      }
+      return redirectResponse("/seller/payout-account");
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerPayoutAccountPage(await page(), error instanceof Error ? error.message : "Payout account update failed.", csrfToken) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "customers") {
+    if (!session) {
+      return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as a seller to manage customers.");
+    }
+
+    const segment = parseCustomerSegment(url.searchParams.get("segment"));
+
+    if (method === "GET") {
+      return htmlResponse(renderSellerCustomersPage(getSellerCustomersPage(db, session, { segment }), undefined, csrfToken));
+    }
+
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+
+    try {
+      await submitSellerCustomerFollowUp(db, getSellerCustomersPage(db, session, { segment }), rawBody, whatsappProviderForEnv(env));
+      return redirectResponse(segment ? `/seller/customers?segment=${encodeURIComponent(segment)}` : "/seller/customers");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Follow-up failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerCustomersPage(getSellerCustomersPage(db, session, { segment }), message, csrfToken) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "catalogue") {
+    if (!session) {
+      return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as a seller to manage catalogue.");
+    }
+
+    if (method === "GET") {
+      return htmlResponse(renderSellerCataloguePage(getSellerCataloguePage(db, session), undefined, csrfToken));
+    }
+
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+
+    try {
+      submitSellerCatalogueAction(db, getSellerCataloguePage(db, session), rawBody);
+      return redirectResponse("/seller/catalogue");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Catalogue update failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerCataloguePage(getSellerCataloguePage(db, session), message, csrfToken) };
+    }
+  }
+
+  return notFoundResponse("That seller dashboard page does not exist yet.");
+}
+
+export function getSellerDashboardPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): SellerDashboardPage {
+  const store = storeForMerchant(db, session.merchant.id);
+
+  return {
+    merchant: session.merchant,
+    store,
+    user: session.user,
+    payoutAccount: activePayoutAccountForMerchant(db, session.merchant.id),
+    catalogue: store ? catalogueSummaryForStore(db, store.id) : { totalProducts: 0, publishedProducts: 0, activeVariants: 0, availableForSale: 0 },
+  };
+}
+
+export function renderSellerPayoutAccountPage(page: SellerPayoutAccountPage, error?: string, csrfToken?: string): string {
+  const pending = page.accounts.find((account) => account.status === "pending_confirmation");
+  return pageShell(
+    `${page.merchant.businessName} payout account`,
+    `<main class="seller-shell">
+      ${sellerSidebar("payout-account")}
+      <section class="seller-main">
+        <div class="seller-topline"><div><p class="eyebrow">Payout setup</p><h1>Confirm where Neo should pay you</h1><p class="lede">Neo resolves the bank account name first. Confirm only if the displayed name is yours.</p></div></div>
+        ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
+        ${pending ? `<section class="seller-panel"><h2>Confirm resolved account</h2><p><strong>${escapeHtml(pending.resolvedAccountName)}</strong><br>${escapeHtml(pending.bankName)} · account ending ${escapeHtml(pending.accountNumberLast4)}</p><form class="inline-actions" method="post" action="/seller/payout-account">${csrfInput(csrfToken)}<input type="hidden" name="payoutAccountId" value="${escapeAttr(pending.id)}"><button class="primary" name="intent" value="confirm" type="submit">Yes, this is my account</button><button class="secondary" name="intent" value="decline" type="submit">No, use another account</button></form></section>` : ""}
+        ${page.payoutAccount ? `<section class="seller-panel"><h2>Active payout account</h2><p><strong>${escapeHtml(page.payoutAccount.resolvedAccountName)}</strong><br>${escapeHtml(page.payoutAccount.bankName)} · ending ${escapeHtml(page.payoutAccount.accountNumberLast4)}</p><span class="badge">Bank verified</span></section>` : ""}
+        <form class="seller-panel catalogue-form" method="post" action="/seller/payout-account">
+          ${csrfInput(csrfToken)}<input type="hidden" name="intent" value="resolve"><h2>${page.payoutAccount ? "Replace payout account" : "Add payout account"}</h2>
+          <label>Bank <select name="bankCode" required><option value="">Choose bank</option>${page.banks.map((bank) => `<option value="${escapeAttr(bank.code)}">${escapeHtml(bank.name)}</option>`).join("")}</select></label>
+          <label>10-digit account number <input name="accountNumber" inputmode="numeric" autocomplete="off" pattern="[0-9]{10}" maxlength="10" required></label>
+          <button class="primary submit" type="submit" ${page.banks.length ? "" : "disabled"}>Resolve account name</button>
+        </form>
+      </section>
+    </main>`,
+  );
+}
+
+export function getSellerCataloguePage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): SellerCataloguePage {
+  const dashboard = getSellerDashboardPage(db, session);
+
+  return {
+    ...dashboard,
+    items: dashboard.store ? sellerCatalogueForStore(db, dashboard.store.id) : [],
+  };
+}
+
+export function getSellerOrdersPage(
+  db: AppDatabase,
+  session: { merchant: MerchantRecord; user: UserRecord },
+  options: { filterStatus?: OrderStatus } = {},
+): SellerOrdersPage {
+  const dashboard = getSellerDashboardPage(db, session);
+  const allOrders = ordersForMerchant(db, session.merchant.id);
+  const orders = options.filterStatus ? ordersForMerchant(db, session.merchant.id, { status: options.filterStatus }) : allOrders;
+
+  return {
+    ...dashboard,
+    filterStatus: options.filterStatus,
+    orders: orders.map((order) => sellerOrderListItem(db, order)),
+    statusCounts: statusCounts(allOrders),
+  };
+}
+
+export function getSellerOrderDetailPage(
+  db: AppDatabase,
+  session: { merchant: MerchantRecord; user: UserRecord },
+  orderNumber: string,
+): SellerOrderDetailPage | undefined {
+  const order = getMerchantOrderByNumber(db, session.merchant.id, orderNumber);
+
+  if (!order) {
+    return undefined;
+  }
+
+  const dashboard = getSellerDashboardPage(db, session);
+  const shipment = shipmentForOrder(db, order.id);
+
+  return {
+    ...dashboard,
+    ...sellerOrderListItem(db, order),
+    orderStore: getStore(db, order.storeId),
+    trackingEvents: shipment ? trackingEventsForShipment(db, shipment.id) : [],
+    pendingQuote: latestPendingShipmentQuote(db, order.id),
+  };
+}
+
+export function getSellerPayoutsPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): SellerPayoutsPage {
+  return {
+    ...getSellerDashboardPage(db, session),
+    ledger: payoutLedgerForMerchant(db, session.merchant.id),
+    riskFlags: riskFlagsForMerchant(db, session.merchant.id),
+  };
+}
+
+export function getSellerCustomersPage(
+  db: AppDatabase,
+  session: { merchant: MerchantRecord; user: UserRecord },
+  options: { segment?: SellerCustomerSegment } = {},
+): SellerCustomersPage {
+  const allCustomers = sellerCustomersForMerchant(db, session.merchant.id);
+
+  return {
+    ...getSellerDashboardPage(db, session),
+    counts: sellerCustomerSegmentCounts(allCustomers),
+    customers: sellerCustomersForMerchant(db, session.merchant.id, { segment: options.segment }),
+    segment: options.segment,
+  };
+}
+
+export async function submitSellerOrderAction(db: AppDatabase, page: SellerOrderDetailPage, rawBody: string, logisticsProvider?: LogisticsProvider): Promise<void> {
+  const form = new URLSearchParams(rawBody);
+  const intent = required(form.get("intent") ?? undefined, "Order action");
+  const action = nextSellerOrderAction(page.order, page.pendingQuote);
+
+  if (!action || action.intent !== intent) {
+    throw new Error("Choose a supported order action.");
+  }
+
+  await applySellerOrderAction(db, {
+    merchant: page.merchant,
+    user: page.user,
+    order: page.order,
+    intent: action.intent,
+    logisticsProvider,
+  });
+}
+
+export function renderSellerClaimPage(error?: string): string {
+  return pageShell(
+    "Seller dashboard access",
+    `
+      <main>
+        <section class="seller-auth">
+          <div>
+            <p class="eyebrow">Seller dashboard</p>
+            <h1>Claim dashboard access</h1>
+            <p class="lede">Use the WhatsApp phone already linked to your Neo merchant. We will send a magic link to confirm it is you.</p>
+          </div>
+          <form class="checkout-form" method="post" action="/seller/claim">
+            ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+            <label>Seller WhatsApp phone <input name="phoneNumber" autocomplete="tel" inputmode="tel" required></label>
+            <button class="primary submit" type="submit">Send magic link</button>
+          </form>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderSellerMagicLinkSentPage(env: RuntimeEnv, phoneNumber: string, verifyPath: string): string {
+  const localLink = env.APP_ENV === "production" ? "" : `<p class="muted">Local test link: <a href="${escapeAttr(verifyPath)}">Open dashboard magic link</a></p>`;
+
+  return pageShell(
+    "Seller magic link sent",
+    `
+      <main>
+        <section class="store-head">
+          <p class="eyebrow">Check WhatsApp</p>
+          <h1>Magic link sent</h1>
+          <p class="lede">We sent a seller dashboard sign-in link to ${escapeHtml(phoneNumber)}. The link expires soon and opens only your merchant workspace.</p>
+          <div class="actions">
+            <a class="primary" href="/seller">Back to seller dashboard</a>
+          </div>
+          ${localLink}
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderAdminClaimPage(error?: string): string {
+  return pageShell(
+    "Neo admin access",
+    `
+      <main>
+        <section class="seller-auth">
+          <div>
+            <p class="eyebrow">Operations admin</p>
+            <h1>Step up to admin access</h1>
+            <p class="lede">Use an admin WhatsApp phone. Neo sends a short-lived step-up link before showing operational data.</p>
+          </div>
+          <form class="checkout-form" method="post" action="/admin/claim">
+            ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+            <label>Admin WhatsApp phone <input name="phoneNumber" autocomplete="tel" inputmode="tel" required></label>
+            <button class="primary submit" type="submit">Send step-up link</button>
+          </form>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderAdminStepUpSentPage(env: RuntimeEnv, phoneNumber: string, verifyPath: string): string {
+  const localLink = env.APP_ENV === "production" ? "" : `<p class="muted">Local test link: <a href="${escapeAttr(verifyPath)}">Open admin step-up link</a></p>`;
+
+  return pageShell(
+    "Admin step-up sent",
+    `
+      <main>
+        <section class="store-head">
+          <p class="eyebrow">Check WhatsApp</p>
+          <h1>Step-up link sent</h1>
+          <p class="lede">We sent an admin access link to ${escapeHtml(phoneNumber)}. It is short-lived and only opens the operations workspace.</p>
+          <div class="actions">
+            <a class="primary" href="/admin">Back to admin</a>
+          </div>
+          ${localLink}
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderAdminDashboardPage(page: AdminDashboardPage, session: AdminSessionContext): string {
+  return pageShell(
+    "Neo operations admin",
+    `
+      <main class="seller-shell">
+        ${adminSidebar("overview")}
+        <section class="seller-main">
+          <div class="seller-topline">
+            <div>
+              <p class="eyebrow">Operations admin</p>
+              <h1>System search</h1>
+              <p class="lede">Inspect merchants, orders, payments, shipments, and audit history without editing live records.</p>
+            </div>
+            <div class="seller-status">
+              <span>${escapeHtml(titleCase(session.role))}</span>
+              <span>Step-up active</span>
+            </div>
+          </div>
+          <form class="seller-panel catalogue-form" method="get" action="/admin">
+            <label>Search core records <input name="q" value="${escapeAttr(page.query)}" placeholder="Order number, merchant, phone, payment reference, tracking number"></label>
+            <button class="primary" type="submit">Search</button>
+          </form>
+          <section class="seller-metrics" aria-label="Operations totals">
+            ${sellerMetric("Merchants", String(page.counts.merchants))}
+            ${sellerMetric("Orders", String(page.counts.orders))}
+            ${sellerMetric("Payments", String(page.counts.payments))}
+            ${sellerMetric("Shipments", String(page.counts.shipments))}
+            ${sellerMetric("Audit logs", String(page.counts.auditLogs))}
+          </section>
+          ${adminSection("Merchants", page.merchants.map(adminMerchantCard), "No merchants match this search.")}
+          ${adminSection("Orders", page.orders.map(adminOrderCard), "No orders match this search.")}
+          ${adminSection("Payments", page.payments.map(adminPaymentCard), "No payments match this search.")}
+          ${adminSection("Shipments", page.shipments.map(adminShipmentCard), "No shipments match this search.")}
+          ${adminSection("Audit logs", page.audits.map(adminAuditCard), "No audit logs match this search.")}
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderAdminVerificationQueuePage(page: AdminVerificationQueuePage, session: AdminSessionContext, error?: string, csrfToken?: string): string {
+  return pageShell(
+    "Neo merchant verification queue",
+    `
+      <main class="seller-shell">
+        ${adminSidebar("verification")}
+        <section class="seller-main">
+          <div class="seller-topline">
+            <div>
+              <p class="eyebrow">Operations admin</p>
+              <h1>Merchant verification queue</h1>
+              <p class="lede">Review pending sellers, record the reason, and notify the merchant on WhatsApp.</p>
+            </div>
+            <div class="seller-status">
+              <span>${escapeHtml(titleCase(session.role))}</span>
+              <span>Step-up active</span>
+            </div>
+          </div>
+          ${error ? `<p class="form-error">${escapeHtml(error)}</p>` : ""}
+          <section class="seller-metrics" aria-label="Verification totals">
+            ${sellerMetric("Needs review", String(page.counts.reviewQueue))}
+            ${sellerMetric("Pending", String(page.counts.pending))}
+            ${sellerMetric("Rejected", String(page.counts.rejected))}
+            ${sellerMetric("Suspended", String(page.counts.suspended))}
+          </section>
+          <section class="seller-panel">
+            <div class="section-head">
+              <div>
+                <h2>Review merchants</h2>
+                <p>${page.merchants.length} ${page.merchants.length === 1 ? "merchant" : "merchants"} in the review queue.</p>
+              </div>
+            </div>
+            <div class="seller-order-list">
+              ${page.merchants.length ? page.merchants.map((item) => adminVerificationMerchantCard(item, csrfToken)).join("") : `<p class="empty">No merchants need verification review right now.</p>`}
+            </div>
+          </section>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderAdminPaymentReconciliationPage(page: AdminPaymentReconciliationPage, session: AdminSessionContext, error?: string, csrfToken?: string): string {
+  return pageShell(
+    "Neo payment reconciliation",
+    `
+      <main class="seller-shell">
+        ${adminSidebar("reconciliation")}
+        <section class="seller-main">
+          <div class="seller-topline">
+            <div>
+              <p class="eyebrow">Operations admin</p>
+              <h1>Payment reconciliation</h1>
+              <p class="lede">Review unsettled payment states, record the reason, and safely mark payments confirmed or failed.</p>
+            </div>
+            <div class="seller-status">
+              <span>${escapeHtml(titleCase(session.role))}</span>
+              <span>Step-up active</span>
+            </div>
+          </div>
+          ${error ? `<p class="form-error">${escapeHtml(error)}</p>` : ""}
+          <section class="seller-metrics" aria-label="Payment reconciliation totals">
+            ${sellerMetric("Needs review", String(page.counts.reviewQueue))}
+            ${sellerMetric("Open", String(page.counts.open))}
+            ${sellerMetric("Failed", String(page.counts.failed))}
+            ${sellerMetric("Expired", String(page.counts.expired))}
+          </section>
+          <section class="seller-panel">
+            <div class="section-head">
+              <div>
+                <h2>Review payments</h2>
+                <p>${page.payments.length} ${page.payments.length === 1 ? "payment" : "payments"} need operational review.</p>
+              </div>
+            </div>
+            <div class="seller-order-list">
+              ${page.payments.length ? page.payments.map((item) => adminPaymentReconciliationCard(item, csrfToken)).join("") : `<p class="empty">No payment mismatches need review right now.</p>`}
+            </div>
+          </section>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderAdminDisputeCentrePage(page: AdminDisputeCentrePage, session: AdminSessionContext, error?: string, csrfToken?: string): string {
+  return pageShell(
+    "Neo dispute centre",
+    `
+      <main class="seller-shell">
+        ${adminSidebar("disputes")}
+        <section class="seller-main">
+          <div class="seller-topline">
+            <div>
+              <p class="eyebrow">Operations admin</p>
+              <h1>Dispute centre</h1>
+              <p class="lede">Review buyer evidence, capture the merchant response, and resolve the case with an audited action.</p>
+            </div>
+            <div class="seller-status">
+              <span>${escapeHtml(titleCase(session.role))}</span>
+              <span>Step-up active</span>
+            </div>
+          </div>
+          ${error ? `<p class="form-error">${escapeHtml(error)}</p>` : ""}
+          <section class="seller-metrics" aria-label="Dispute totals">
+            ${sellerMetric("Needs review", String(page.counts.reviewQueue))}
+            ${sellerMetric("Open", String(page.counts.opened))}
+            ${sellerMetric("Waiting", String(page.counts.waiting))}
+            ${sellerMetric("Resolved", String(page.counts.resolved))}
+          </section>
+          <section class="seller-panel">
+            <div class="section-head">
+              <div>
+                <h2>Review disputes</h2>
+                <p>${page.disputes.length} ${page.disputes.length === 1 ? "case" : "cases"} in the admin view.</p>
+              </div>
+            </div>
+            <div class="seller-order-list">
+              ${page.disputes.length ? page.disputes.map((item) => adminDisputeCard(item, csrfToken)).join("") : `<p class="empty">No disputes need review right now.</p>`}
+            </div>
+          </section>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderAdminRiskPage(page: AdminRiskPage, session: AdminSessionContext): string {
+  return pageShell(
+    "Neo risk holds",
+    `
+      <main class="seller-shell">
+        ${adminSidebar("risk")}
+        <section class="seller-main">
+          <div class="seller-topline">
+            <div>
+              <p class="eyebrow">Operations admin</p>
+              <h1>Risk holds</h1>
+              <p class="lede">Review suspicious merchant, order, and payment patterns before payouts are released.</p>
+            </div>
+            <div class="seller-status">
+              <span>${escapeHtml(titleCase(session.role))}</span>
+              <span>Step-up active</span>
+            </div>
+          </div>
+          <section class="seller-metrics" aria-label="Risk totals">
+            ${sellerMetric("Flagged merchants", String(page.counts.flagged))}
+            ${sellerMetric("Payout holds", String(page.counts.payoutHolds))}
+            ${sellerMetric("High risk", String(page.counts.high))}
+            ${sellerMetric("Monitor", String(page.counts.monitor))}
+          </section>
+          <section class="seller-panel">
+            <div class="section-head">
+              <div>
+                <h2>Merchant risk review</h2>
+                <p>${page.merchants.length} ${page.merchants.length === 1 ? "merchant" : "merchants"} need operational attention.</p>
+              </div>
+            </div>
+            <div class="seller-order-list">
+              ${page.merchants.length ? page.merchants.map(adminRiskMerchantCard).join("") : `<p class="empty">No risk flags need review right now.</p>`}
+            </div>
+          </section>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderAdminPrivacyRequestsPage(requests: PrivacyRequestRecord[], session: AdminSessionContext, error?: string, csrfToken?: string): string {
+  const open = requests.filter((request) => request.status === "pending" || request.status === "in_review");
+  return pageShell(
+    "Neo privacy requests",
+    `<main class="seller-shell">
+      ${adminSidebar("privacy")}
+      <section class="seller-main">
+        <div class="seller-topline">
+          <div><p class="eyebrow">Operations admin</p><h1>Privacy requests</h1><p class="lede">Verify the requester, document retained legal records, and audit every closure.</p></div>
+          <div class="seller-status"><span>${escapeHtml(titleCase(session.role))}</span><span>Step-up active</span></div>
+        </div>
+        ${error ? `<p class="form-error">${escapeHtml(error)}</p>` : ""}
+        <section class="seller-metrics" aria-label="Privacy request totals">
+          ${sellerMetric("Open", String(open.length))}
+          ${sellerMetric("Pending", String(requests.filter((request) => request.status === "pending").length))}
+          ${sellerMetric("In review", String(requests.filter((request) => request.status === "in_review").length))}
+          ${sellerMetric("Closed", String(requests.length - open.length))}
+        </section>
+        <section class="seller-panel"><div class="section-head"><div><h2>Deletion requests</h2><p>${requests.length} total requests.</p></div></div>
+          <div class="seller-order-list">${requests.length ? requests.map((request) => adminPrivacyRequestCard(request, csrfToken)).join("") : `<p class="empty">No privacy requests have been submitted.</p>`}</div>
+        </section>
+      </section>
+    </main>`,
+  );
+}
+
+export function renderSellerDashboardPage(page: SellerDashboardPage): string {
+  const checklist = sellerChecklist(page);
+  const doneCount = checklist.filter((item) => item.done).length;
+
+  return pageShell(
+    `${page.merchant.businessName} seller dashboard`,
+    `
+      <main class="seller-shell">
+        ${sellerSidebar("overview")}
+        <section class="seller-main">
+          <div class="seller-topline">
+            <div>
+              <p class="eyebrow">Seller dashboard</p>
+              <h1>${escapeHtml(page.merchant.businessName)}</h1>
+              <p class="lede">${escapeHtml(page.store?.name ?? "Store setup pending")} · ${escapeHtml(titleCase(page.merchant.category))}</p>
+            </div>
+            <div class="seller-status">
+              <span>${escapeHtml(titleCase(page.merchant.verificationStatus))}</span>
+              <span>${escapeHtml(titleCase(page.merchant.kycLevel))} KYC</span>
+            </div>
+          </div>
+          <section class="seller-metrics" aria-label="Seller dashboard summary">
+            ${sellerMetric("Published products", String(page.catalogue.publishedProducts))}
+            ${sellerMetric("Available stock", String(page.catalogue.availableForSale))}
+            ${sellerMetric("WhatsApp", page.merchant.whatsappNumber)}
+          </section>
+          <section class="seller-panel">
+            <div class="section-head">
+              <div>
+                <h2>Onboarding checklist</h2>
+                <p>${doneCount} of ${checklist.length} complete</p>
+              </div>
+              <a class="secondary" href="${escapeAttr(whatsappLink(page.merchant.whatsappNumber, "I need help finishing my Neo seller setup"))}">WhatsApp support</a>
+            </div>
+            <ol class="seller-checklist">
+              ${checklist.map(checklistItem).join("")}
+            </ol>
+          </section>
+          <section class="seller-panel">
+            <div class="section-head">
+              <div>
+                <h2>Today</h2>
+                <p>WhatsApp remains active for daily selling.</p>
+              </div>
+            </div>
+            <div class="seller-next-grid">
+              <article><strong>Catalogue</strong><p>${page.catalogue.totalProducts} total products · ${page.catalogue.activeVariants} active variants</p></article>
+              <article><strong>Orders</strong><p><a href="/seller/orders">Open orders inbox</a></p></article>
+              <article><strong>Payouts</strong><p><a href="/seller/payouts">Open payout ledger</a></p></article>
+            </div>
+          </section>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderSellerCataloguePage(page: SellerCataloguePage, error?: string, csrfToken?: string): string {
+  const defaultCategory = page.merchant.category || "general";
+  const products = page.items.length
+    ? page.items.map((item) => sellerCatalogueItemForm(item, page, csrfToken)).join("")
+    : `<p class="empty">No products yet. Create a draft here or keep adding products through WhatsApp.</p>`;
+
+  return pageShell(
+    `${page.merchant.businessName} catalogue studio`,
+    `
+      <main class="seller-shell">
+        ${sellerSidebar("catalogue")}
+        <section class="seller-main">
+          <div class="seller-topline">
+            <div>
+              <p class="eyebrow">Catalogue studio</p>
+              <h1>${escapeHtml(page.store?.name ?? page.merchant.businessName)}</h1>
+              <p class="lede">Create products, tune prices, adjust stock, and publish without leaving the seller dashboard.</p>
+            </div>
+            <div class="seller-status">
+              <span>${page.catalogue.totalProducts} products</span>
+              <span>${page.catalogue.availableForSale} available</span>
+            </div>
+          </div>
+          ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+          <section class="catalogue-grid">
+            <form class="seller-panel catalogue-form" method="post" action="/seller/catalogue">
+              ${csrfInput(csrfToken)}
+              <div class="section-head">
+                <div>
+                  <h2>Create product</h2>
+                  <p>Start with one default variant. Add more variant depth later when bulk tooling exists.</p>
+                </div>
+              </div>
+              <input type="hidden" name="imageUrl" value="">
+              <label>Title <input name="title" required placeholder="Example: Lagos Glow Wig"></label>
+              <label>Category <input name="category" required value="${escapeAttr(defaultCategory)}"></label>
+              <label>Description <textarea name="description" placeholder="Short, truthful product details"></textarea></label>
+              <div class="field-row">
+                <label>Price (NGN) <input name="priceNaira" inputmode="decimal" required placeholder="18500"></label>
+                <label>Stock <input name="stock" inputmode="numeric" required placeholder="5"></label>
+              </div>
+              <div class="field-row">
+                <label>Variant name <input name="variantName" value="Default" required></label>
+                <label>SKU <input name="sku" placeholder="Auto if blank"></label>
+              </div>
+              <div class="actions">
+                <button class="primary" name="intent" value="create_publish" type="submit">Create and publish</button>
+                <button class="secondary" name="intent" value="create_draft" type="submit">Create draft</button>
+              </div>
+            </form>
+            <aside class="seller-panel seller-ai-panel">
+              <p class="eyebrow">Listing helper</p>
+              <h2>Snap it, speak it, publish it</h2>
+              <p>Turn rough seller notes into a clearer title, description, price, and first stock count before publishing.</p>
+              <ul>
+                <li>Use one clear title buyers can search.</li>
+                <li>Keep the price in naira, not screenshots.</li>
+                <li>Update stock here when WhatsApp sales happen outside Neo.</li>
+              </ul>
+            </aside>
+          </section>
+          <section class="section-head">
+            <div>
+              <h2>Product list</h2>
+              <p>${page.items.length} ${page.items.length === 1 ? "listing" : "listings"} in this store</p>
+            </div>
+          </section>
+          <section class="catalogue-list">${products}</section>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderSellerOrdersPage(page: SellerOrdersPage, error?: string, csrfToken?: string): string {
+  const orders = page.orders.length
+    ? page.orders.map((item) => sellerOrderCard(item, false, csrfToken)).join("")
+    : `<p class="empty">No orders match this view yet. Paid buyer orders will appear here when payment is confirmed.</p>`;
+
+  return pageShell(
+    `${page.merchant.businessName} orders inbox`,
+    `
+      <main class="seller-shell">
+        ${sellerSidebar("orders")}
+        <section class="seller-main">
+          <div class="seller-topline">
+            <div>
+              <p class="eyebrow">Orders inbox</p>
+              <h1>Today’s orders</h1>
+              <p class="lede">Review paid orders, confirm stock, prepare packages, and request dispatch from one protected seller workspace.</p>
+            </div>
+            <div class="seller-status">
+              <span>${countStatuses(page.statusCounts, ["paid"])} needs stock check</span>
+              <span>${countStatuses(page.statusCounts, ["accepted", "preparing"])} being prepared</span>
+              <span>${countStatuses(page.statusCounts, ["ready_for_dispatch"])} ready</span>
+            </div>
+          </div>
+          ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+          <nav class="seller-filter-row" aria-label="Order status filters">
+            ${sellerOrderFilterLink("All", undefined, page.filterStatus)}
+            ${sellerOrderFilterLink("Paid", "paid", page.filterStatus)}
+            ${sellerOrderFilterLink("Accepted", "accepted", page.filterStatus)}
+            ${sellerOrderFilterLink("Preparing", "preparing", page.filterStatus)}
+            ${sellerOrderFilterLink("Ready", "ready_for_dispatch", page.filterStatus)}
+            ${sellerOrderFilterLink("In transit", "in_transit", page.filterStatus)}
+            ${sellerOrderFilterLink("Delivered", "delivered", page.filterStatus)}
+          </nav>
+          <section class="seller-order-list">${orders}</section>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderSellerPayoutsPage(page: SellerPayoutsPage): string {
+  const items = page.ledger.items.length
+    ? page.ledger.items.map(payoutItemCard).join("")
+    : `<p class="empty">No confirmed payments are ready for payout tracking yet.</p>`;
+  const holdFlags = page.riskFlags.filter((flag) => flag.holdPayouts);
+
+  return pageShell(
+    `${page.merchant.businessName} payout ledger`,
+    `
+      <main class="seller-shell">
+        ${sellerSidebar("payouts")}
+        <section class="seller-main">
+          <div class="seller-topline">
+            <div>
+              <p class="eyebrow">Payout ledger</p>
+              <h1>Payouts</h1>
+              <p class="lede">Track pending, eligible, paid, and held payouts for confirmed orders.</p>
+            </div>
+            <div class="seller-status">
+              <span>${formatPrice(page.ledger.totals.pending ?? 0, "NGN")} pending</span>
+              <span>${formatPrice(page.ledger.totals.eligible ?? 0, "NGN")} eligible</span>
+              <span>${formatPrice(page.ledger.totals.held ?? 0, "NGN")} held</span>
+            </div>
+          </div>
+          <section class="seller-metrics" aria-label="Payout summary">
+            ${sellerMetric("Pending", formatPrice(page.ledger.totals.pending ?? 0, "NGN"))}
+            ${sellerMetric("Eligible", formatPrice(page.ledger.totals.eligible ?? 0, "NGN"))}
+            ${sellerMetric("Paid", formatPrice(page.ledger.totals.paid ?? 0, "NGN"))}
+          </section>
+          ${
+            holdFlags.length
+              ? `<section class="seller-panel">
+                  <div class="section-head">
+                    <div>
+                      <h2>Payout review</h2>
+                      <p>Neo trust review is holding payouts until the flagged items are cleared.</p>
+                    </div>
+                  </div>
+                  ${riskFlagList(holdFlags)}
+                </section>`
+              : ""
+          }
+          <section class="seller-panel">
+            <div class="section-head">
+              <div>
+                <h2>Payout account</h2>
+                <p>Bank details are managed with Neo support.</p>
+              </div>
+            </div>
+            <p class="muted">Message support when you need to update payout details.</p>
+          </section>
+          <section class="seller-payout-list">${items}</section>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderSellerCustomersPage(page: SellerCustomersPage, error?: string, csrfToken?: string): string {
+  const customers = page.customers.length
+    ? page.customers.map((customer) => customerCard(page, customer, csrfToken)).join("")
+    : `<p class="empty">No customers match this view yet.</p>`;
+
+  return pageShell(
+    `${page.merchant.businessName} customers`,
+    `
+      <main class="seller-shell">
+        ${sellerSidebar("customers")}
+        <section class="seller-main">
+          <div class="seller-topline">
+            <div>
+              <p class="eyebrow">Customers</p>
+              <h1>Follow-ups</h1>
+              <p class="lede">See recent buyers, spot unpaid orders, and send helpful WhatsApp nudges.</p>
+            </div>
+            <div class="seller-status">
+              <span>${page.counts.all} customers</span>
+              <span>${page.counts.unpaid} unpaid</span>
+              <span>${page.counts.repeat} repeat</span>
+            </div>
+          </div>
+          ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+          <nav class="seller-filter-row" aria-label="Customer segment filters">
+            ${customerSegmentLink("All", undefined, page.segment)}
+            ${customerSegmentLink("Unpaid", "unpaid", page.segment)}
+            ${customerSegmentLink("Repeat", "repeat", page.segment)}
+            ${customerSegmentLink("Inactive", "inactive", page.segment)}
+          </nav>
+          <section class="seller-order-list">${customers}</section>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderSellerOrderDetailPage(page: SellerOrderDetailPage, error?: string, csrfToken?: string): string {
+  return pageShell(
+    `${page.order.orderNumber} seller order`,
+    `
+      <main class="seller-shell">
+        ${sellerSidebar("orders")}
+        <section class="seller-main">
+          <nav class="crumb"><a href="/seller/orders">Back to orders</a></nav>
+          <div class="seller-topline">
+            <div>
+              <p class="eyebrow">Order detail</p>
+              <h1>${escapeHtml(page.order.orderNumber)}</h1>
+              <p class="lede">${escapeHtml(page.buyer.name ?? "Buyer")} · ${escapeHtml(page.buyer.phoneNumber)} · ${escapeHtml(page.orderStore.name)}</p>
+            </div>
+            <div class="seller-status">
+              <span>${escapeHtml(titleCase(page.order.status))}</span>
+              <span>${escapeHtml(formatPrice(page.order.total, page.order.currency))}</span>
+            </div>
+          </div>
+          ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+          <section class="seller-order-detail">
+            ${sellerOrderCard(page, true, csrfToken)}
+            <article class="seller-panel">
+              <div class="section-head">
+                <div>
+                  <h2>Fulfilment timeline</h2>
+                  <p>Payment and shipment state for the seller team.</p>
+                </div>
+              </div>
+              ${trackingTimeline({
+                order: page.order,
+                merchant: page.merchant,
+                store: page.orderStore,
+                payment: page.payment,
+                shipment: page.shipment,
+                trackingEvents: page.trackingEvents,
+              })}
+            </article>
+          </section>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function submitSellerCatalogueAction(db: AppDatabase, page: SellerCataloguePage, rawBody: string): void {
+  const storeId = page.store?.id;
+
+  if (!storeId) {
+    throw new Error("Store setup is required before catalogue editing.");
+  }
+
+  const form = new URLSearchParams(rawBody);
+  const intent = required(form.get("intent") ?? undefined, "Catalogue action");
+
+  if (intent === "publish") {
+    publishProductForStore(db, storeId, required(form.get("productId") ?? undefined, "Product id"));
+    return;
+  }
+
+  if (intent === "hide") {
+    hideProductForStore(db, storeId, required(form.get("productId") ?? undefined, "Product id"));
+    return;
+  }
+
+  if (intent === "create_draft" || intent === "create_publish") {
+    const input = parseSellerProductForm(form);
+
+    runInTransaction(db, () => {
+      const product = createProduct(db, {
+        storeId,
+        title: input.title,
+        description: input.description,
+        category: input.category,
+        images: input.images,
+        basePrice: input.price,
+        aiGeneratedFields: mockCatalogueSuggestion(input, page),
+      });
+      createProductVariant(db, {
+        productId: product.id,
+        sku: input.sku || `SKU-${product.id.slice(0, 8).toUpperCase()}`,
+        name: input.variantName,
+        price: input.price,
+        initialStock: input.stock,
+        actorId: page.user.id,
+      });
+
+      if (intent === "create_publish") {
+        publishProductForStore(db, storeId, product.id);
+      }
+    });
+    return;
+  }
+
+  if (intent === "save") {
+    const input = parseSellerProductForm(form);
+    const productId = required(form.get("productId") ?? undefined, "Product id");
+    const variantId = required(form.get("variantId") ?? undefined, "Variant id");
+
+    runInTransaction(db, () => {
+      updateProductForStore(db, storeId, productId, {
+        title: input.title,
+        description: input.description,
+        category: input.category,
+        images: input.images,
+        basePrice: input.price,
+        aiGeneratedFields: mockCatalogueSuggestion(input, page),
+      });
+      updateProductVariantForStore(db, storeId, variantId, {
+        sku: required(input.sku, "SKU"),
+        name: input.variantName,
+        price: input.price,
+      });
+      setVariantStockForStore(db, storeId, variantId, {
+        quantityAvailable: input.stock,
+        reason: "Seller dashboard stock update",
+        actorId: page.user.id,
+      });
+    });
+    return;
+  }
+
+  throw new Error("Choose a supported catalogue action.");
+}
+
+export async function submitSellerCustomerFollowUp(db: AppDatabase, page: SellerCustomersPage, rawBody: string, provider?: WhatsAppProvider): Promise<void> {
+  const form = new URLSearchParams(rawBody);
+  const buyerId = required(form.get("buyerId") ?? undefined, "Buyer");
+  const template = parseFollowUpTemplate(form.get("template"));
+  const customer = sellerCustomerForMerchant(db, page.merchant.id, buyerId);
+
+  if (!customer) {
+    throw new Error("Customer is not linked to this seller.");
+  }
+
+  await sendWhatsAppMessage(db, {
+    toPhoneNumber: customer.buyer.phoneNumber,
+    ...buyerWhatsAppActions(followUpBody(page, customer, template)),
+    provider,
+  });
+}
+
+export function getOrderTrackingPage(db: AppDatabase, orderNumber: string): OrderTrackingPage | undefined {
+  const order = getOrderByNumber(db, orderNumber);
+
+  if (!order) {
+    return undefined;
+  }
+
+  const payment = paymentForOrder(db, order.id);
+  const shipment = shipmentForOrder(db, order.id);
+
+  return {
+    order,
+    merchant: getMerchant(db, order.merchantId),
+    store: getStore(db, order.storeId),
+    payment,
+    paymentReceipt: payment ? latestPaymentReceiptForPayment(db, payment.id) : undefined,
+    review: reviewForOrder(db, order.id),
+    shipment,
+    trackingEvents: shipment ? trackingEventsForShipment(db, shipment.id) : [],
+  };
+}
+
+export function renderBuyerOrderClaimPage(orderNumber: string, error?: string, notice?: string): string {
+  return pageShell(
+    "Secure order access",
+    `
+      <main>
+        <section class="checkout-layout">
+          <form class="checkout-form" method="post" action="/orders/${escapeAttr(encodeURIComponent(orderNumber))}">
+            <p class="eyebrow">Secure order access</p>
+            <h1>Open your order</h1>
+            <p class="muted">Enter the buyer WhatsApp number for this order. Neo will send a secure link before showing tracking or return details.</p>
+            ${notice ? `<p class="notice">${escapeHtml(notice)}</p>` : ""}
+            ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+            <label>Buyer WhatsApp phone <input name="phoneNumber" autocomplete="tel" inputmode="tel" required></label>
+            <button class="primary submit" type="submit">Send secure link</button>
+          </form>
+          <aside class="summary">
+            <h2>Why this step?</h2>
+            <p>Order pages include payment and delivery updates, so Neo only opens them from the buyer's WhatsApp link.</p>
+          </aside>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderOrderTrackingPage(page: OrderTrackingPage, error?: string, csrfToken?: string): string {
+  const order = page.order;
+  const supportHref = whatsappLink(page.merchant.whatsappNumber, `I need help with order ${order.orderNumber}`);
+  const disputeHref = orderDisputePath(order);
+  const shipment = page.shipment;
+
+  return pageShell(
+    `Track ${order.orderNumber}`,
+    `
+      <main>
+        <nav class="crumb"><a href="/stores/${escapeAttr(page.store.slug)}">Back to ${escapeHtml(page.store.name)}</a></nav>
+        <section class="store-head">
+          <p class="eyebrow">Order tracking</p>
+          <h1>${escapeHtml(order.orderNumber)}</h1>
+          <p class="lede">${escapeHtml(trackingLead(page))}</p>
+          ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+          <div class="badges">${trustBadges(page)}</div>
+          <div class="actions">
+            <a class="primary" href="${escapeAttr(supportHref)}">Need help in WhatsApp</a>
+            <a class="secondary" href="${escapeAttr(disputeHref)}">Report an issue</a>
+            ${shipment?.trackingUrl ? `<a class="secondary" href="${escapeAttr(shipment.trackingUrl)}">Open courier tracking</a>` : ""}
+          </div>
+        </section>
+        <section class="info-grid">
+          <article>
+            <h2>Payment</h2>
+            <p>${escapeHtml(paymentStatusCopy(page.payment))}</p>
+          </article>
+          <article>
+            <h2>Delivery</h2>
+            <p>${escapeHtml(deliveryStatusCopy(page))}</p>
+          </article>
+          <article>
+            <h2>Order total</h2>
+            <p class="price">${formatPrice(order.total, order.currency)}</p>
+          </article>
+        </section>
+        ${paymentProofPanel(page, csrfToken)}
+        <section class="tracker">
+          <h2>Updates</h2>
+          ${trackingTimeline(page)}
+        </section>
+        ${orderReviewPanel(page, csrfToken)}
+      </main>
+    `,
+  );
+}
+
+export function getOrderDisputePage(db: AppDatabase, orderNumber: string): OrderDisputePage | undefined {
+  const trackingPage = getOrderTrackingPage(db, orderNumber);
+
+  if (!trackingPage) {
+    return undefined;
+  }
+
+  return {
+    ...trackingPage,
+    returnCase: latestReturnCaseForOrder(db, trackingPage.order.id),
+  };
+}
+
+export function renderDisputeIntakePage(page: OrderDisputePage, error?: string): string {
+  const order = page.order;
+  const firstItem = order.items[0];
+
+  return pageShell(
+    `Report issue for ${order.orderNumber}`,
+    `
+      <main>
+        <nav class="crumb"><a href="${escapeAttr(orderTrackingPath(order))}">Back to tracking</a></nav>
+        <section class="checkout-layout">
+          <form class="checkout-form" method="post" action="${escapeAttr(orderDisputePath(order))}" enctype="multipart/form-data">
+            <p class="eyebrow">Return case</p>
+            <h1>Report an issue</h1>
+            <p class="muted">Tell us what went wrong. We will review it with ${escapeHtml(page.store.name)} and keep the update clear.</p>
+            ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+            <fieldset>
+              <legend>Order</legend>
+              <p class="order-mini">${escapeHtml(firstItem?.titleSnapshot ?? order.orderNumber)} · ${formatPrice(order.total, order.currency)}</p>
+              <label>Buyer WhatsApp phone <input name="buyerPhoneNumber" autocomplete="tel" inputmode="tel" required></label>
+            </fieldset>
+            <fieldset>
+              <legend>What happened?</legend>
+              <div class="chip-grid">${DISPUTE_TYPES.map(disputeTypeOption).join("")}</div>
+            </fieldset>
+            <fieldset>
+              <legend>Evidence</legend>
+              <label>Please explain briefly <textarea name="buyerClaim" required placeholder="Example: I received a different item from what I ordered."></textarea></label>
+              <label>Add evidence photo or video <input name="evidenceFile" type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/quicktime,video/webm" required></label>
+              <p class="muted">Only Neo trust support uses this for review.</p>
+            </fieldset>
+            <button class="primary submit" type="submit">Submit issue</button>
+          </form>
+          <aside class="summary">
+            <h2>What happens next</h2>
+            <p>Neo opens a case, marks the order for review, and keeps the seller/admin trail in the system.</p>
+            <p class="muted">Use WhatsApp support if you need to add more photos or a short video after submitting.</p>
+            <div class="badges">${trustBadges(page)}</div>
+          </aside>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderReturnCaseStatusPage(page: OrderDisputePage): string {
+  const returnCase = page.returnCase;
+
+  if (!returnCase) {
+    return renderDisputeIntakePage(page);
+  }
+
+  return pageShell(
+    `Case ${returnCaseReference(returnCase)}`,
+    `
+      <main>
+        <nav class="crumb"><a href="${escapeAttr(orderTrackingPath(page.order))}">Back to tracking</a></nav>
+        <section class="store-head">
+          <p class="eyebrow">Case opened</p>
+          <h1>${escapeHtml(returnCaseReference(returnCase))}</h1>
+          <p class="lede">We have your report for ${escapeHtml(page.order.orderNumber)}. Neo trust support will review it with ${escapeHtml(page.store.name)}.</p>
+          <div class="badges">
+            <span>${escapeHtml(disputeTypeLabel(returnCase.type))}</span>
+            <span>${escapeHtml(titleCase(returnCase.status))}</span>
+            <span>${returnCase.evidenceUrls.length} evidence ${returnCase.evidenceUrls.length === 1 ? "file" : "files"}</span>
+          </div>
+          <div class="actions">
+            <a class="primary" href="${escapeAttr(whatsappLink(page.merchant.whatsappNumber, `I opened case ${returnCaseReference(returnCase)} for order ${page.order.orderNumber}`))}">WhatsApp support</a>
+          </div>
+        </section>
+        <section class="info-grid">
+          <article>
+            <h2>Your report</h2>
+            <p>${escapeHtml(returnCase.buyerClaim)}</p>
+          </article>
+          <article>
+            <h2>Evidence</h2>
+            <p>${returnCase.evidenceUrls.map((url, index) => `<a href="${escapeAttr(orderUploadHref(page.order, url))}">Evidence ${index + 1}</a>`).join("<br>")}</p>
+          </article>
+          <article>
+            <h2>Merchant response</h2>
+            <p>${escapeHtml(returnCase.merchantResponse ?? "Waiting for seller review.")}</p>
+          </article>
+          <article>
+            <h2>Resolution</h2>
+            <p>${escapeHtml(returnCase.resolution ?? "We will reply in WhatsApp after review. Keep the item and packaging safe for now.")}</p>
+          </article>
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function submitOrderDispute(db: AppDatabase, page: OrderDisputePage, input: DisputeInput): ReturnCaseRecord {
+  return openReturnCase(db, {
+    orderId: page.order.id,
+    buyerPhoneNumber: input.buyerPhoneNumber,
+    type: input.type,
+    buyerClaim: input.buyerClaim,
+    evidenceUrls: input.evidenceUrls,
+  });
+}
+
+export function submitCheckout(db: AppDatabase, page: PublicProductPage, input: CheckoutInput): CheckoutResult {
+  return runInTransaction(db, () => {
+    const buyer = findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
+    const address = createAddress(db, {
+      userId: buyer.id,
+      recipientName: input.buyerName,
+      phoneNumber: input.phoneNumber,
+      line1: input.line1,
+      city: input.city,
+      state: input.state,
+    });
+    const order = createOrderFromVariant(db, {
+      buyerId: buyer.id,
+      merchantId: page.selected.merchantId,
+      storeId: page.store.id,
+      productVariantId: page.selected.variant.id,
+      quantity: checkoutQuantity(input.quantity, page.selected.availableForSale),
+      deliveryAddressId: address.id,
+      actor: { actorType: "user", actorId: buyer.id },
+    });
+    attributeCheckoutOrder(db, input.affiliateCode, order.id, buyer.id);
+    const payment = initiatePayment(db, {
+      orderId: order.id,
+      method: input.paymentMethod,
+      actor: { actorType: "user", actorId: buyer.id },
+    });
+
+    return {
+      buyer,
+      deliveryAddressId: address.id,
+      order: getOrder(db, order.id),
+      payment,
+    };
+  });
+}
+
+export function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, input: GroupDealJoinInput): GroupDealJoinResult {
+  return runInTransaction(db, () => {
+    const buyer = findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
+    const address = createAddress(db, {
+      userId: buyer.id,
+      recipientName: input.buyerName,
+      phoneNumber: input.phoneNumber,
+      line1: input.line1,
+      city: input.city,
+      state: input.state,
+    });
+
+    return joinGroupDeal(db, {
+      actor: { actorType: "user", actorId: buyer.id },
+      code: page.deal.code,
+      buyerId: buyer.id,
+      deliveryAddressId: address.id,
+    });
+  });
+}
+
+export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, page: PublicProductPage, input: CheckoutInput): Promise<CheckoutResult> {
+  if (env.MOCK_PAYMENT_PROVIDER) {
+    return submitCheckout(db, page, input);
+  }
+
+  const created = runInTransaction(db, () => {
+    const buyer = findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
+    const address = createAddress(db, {
+      userId: buyer.id,
+      recipientName: input.buyerName,
+      phoneNumber: input.phoneNumber,
+      line1: input.line1,
+      city: input.city,
+      state: input.state,
+    });
+    const order = createOrderFromVariant(db, {
+      buyerId: buyer.id,
+      merchantId: page.selected.merchantId,
+      storeId: page.store.id,
+      productVariantId: page.selected.variant.id,
+      quantity: checkoutQuantity(input.quantity, page.selected.availableForSale),
+      deliveryAddressId: address.id,
+      actor: { actorType: "user", actorId: buyer.id },
+    });
+    attributeCheckoutOrder(db, input.affiliateCode, order.id, buyer.id);
+
+    return { buyer, deliveryAddressId: address.id, order };
+  });
+
+  try {
+    const payment = await initiatePaymentAsync(db, {
+      orderId: created.order.id,
+      method: "payment_link",
+      provider: createPaymentProviderFromEnv(env),
+      callbackUrl: new URL(orderTrackingPath(created.order), env.APP_URL).toString(),
+      actor: { actorType: "user", actorId: created.buyer.id },
+    });
+
+    return {
+      ...created,
+      order: getOrder(db, created.order.id),
+      payment,
+    };
+  } catch (error) {
+    cancelCheckoutOrder(db, created.order.id, created.buyer.id);
+    throw error;
+  }
+}
+
+function attributeCheckoutOrder(db: AppDatabase, affiliateCode: string | undefined, orderId: string, buyerId: string): void {
+  if (!affiliateCode) {
+    return;
+  }
+
+  const link = affiliateLinkByCode(db, affiliateCode);
+
+  if (!link) {
+    throw new Error("Affiliate code is not valid for this order.");
+  }
+
+  attributeOrderToAffiliateLink(db, {
+    actor: { actorType: "user", actorId: buyerId },
+    affiliateLinkId: link.id,
+    orderId,
+    buyerId,
+  });
+}
+
+function cancelCheckoutOrder(db: AppDatabase, orderId: string, buyerId: string): void {
+  const order = getOrder(db, orderId);
+
+  if (order.status === "cancelled") {
+    return;
+  }
+
+  if (["awaiting_payment", "payment_pending"].includes(order.status)) {
+    transitionOrderStatus(db, orderId, "cancelled", { actorType: "system", actorId: `checkout:${buyerId}` });
+  }
+}
+
+function whatsappProviderForEnv(env: RuntimeEnv): WhatsAppProvider | undefined {
+  return env.MOCK_WHATSAPP_PROVIDER ? undefined : createMetaWhatsAppProviderFromEnv(env);
+}
+
+function parseSellerClaimForm(rawBody: string): { phoneNumber: string } {
+  const form = new URLSearchParams(rawBody);
+  return {
+    phoneNumber: requiredPhone(form.get("phoneNumber") ?? undefined),
+  };
+}
+
+function parseBuyerOrderClaimForm(rawBody: string): { phoneNumber: string } {
+  const form = new URLSearchParams(rawBody);
+  return {
+    phoneNumber: requiredPhone(form.get("phoneNumber") ?? undefined),
+  };
+}
+
+function parsePaymentReceiptForm(rawBody: WebRequestBody, contentType: string | undefined): { receiptFile: IncomingUploadFile } {
+  const form = parseIncomingForm(rawBody, contentType);
+  return {
+    receiptFile: requiredFormFile(form, "receiptFile", "Receipt file"),
+  };
+}
+
+function parseReviewForm(rawBody: string): ReviewInput {
+  const form = new URLSearchParams(rawBody);
+  const rating = Number(form.get("rating") ?? "");
+
+  return {
+    rating,
+    comment: optionalText(form.get("comment") ?? undefined),
+  };
+}
+
+async function sendBuyerOrderMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, orderNumber: string, verifyPath: string): Promise<void> {
+  const link = new URL(verifyPath, env.APP_URL).toString();
+
+  await sendWhatsAppMessage(db, {
+    toPhoneNumber: phoneNumber,
+    ...whatsAppCta(`Secure tracking for order ${orderNumber} is ready. This link expires in 15 minutes.`, "Track order", link),
+    provider: whatsappProviderForEnv(env),
+  });
+}
+
+async function sendSellerMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, verifyPath: string): Promise<void> {
+  const link = new URL(verifyPath, env.APP_URL).toString();
+  const provider = env.MOCK_WHATSAPP_PROVIDER ? undefined : createMetaWhatsAppProviderFromEnv(env);
+
+  await sendWhatsAppMessage(db, {
+    toPhoneNumber: phoneNumber,
+    ...whatsAppCta("Your secure Neo seller dashboard link is ready.", "Open dashboard", link),
+    provider,
+  });
+}
+
+function parseAdminClaimForm(rawBody: string): { phoneNumber: string } {
+  const form = new URLSearchParams(rawBody);
+  return {
+    phoneNumber: requiredPhone(form.get("phoneNumber") ?? undefined),
+  };
+}
+
+async function submitAdminVerificationDecision(db: AppDatabase, env: RuntimeEnv, session: AdminSessionContext, rawBody: string): Promise<void> {
+  const form = parseAdminVerificationForm(rawBody);
+  const merchant = applyMerchantVerificationDecision(db, {
+    actor: { actorType: "admin", actorId: session.user.id },
+    decision: form.decision,
+    merchantId: form.merchantId,
+    note: form.note,
+  });
+
+  await sendWhatsAppMessage(db, {
+    toPhoneNumber: merchant.whatsappNumber,
+    ...sellerWhatsAppActions(merchantVerificationNotificationBody(merchant, form.decision, form.note)),
+    provider: whatsappProviderForEnv(env),
+  });
+}
+
+function submitAdminPaymentReconciliation(db: AppDatabase, session: AdminSessionContext, rawBody: string): void {
+  const form = parseAdminPaymentReconciliationForm(rawBody);
+
+  if (form.decision === "confirm_receipt" || form.decision === "reject_receipt") {
+    reviewPaymentReceipt(db, {
+      actor: { actorType: "admin", actorId: session.user.id },
+      decision: form.decision === "confirm_receipt" ? "confirm" : "reject",
+      receiptId: form.receiptId,
+      reason: form.reason,
+    });
+    return;
+  }
+
+  reconcilePaymentManually(db, {
+    actor: { actorType: "admin", actorId: session.user.id },
+    decision: form.decision,
+    paymentId: required(form.paymentId, "Payment"),
+    reason: form.reason,
+  });
+}
+
+function submitAdminPrivacyReview(db: AppDatabase, session: AdminSessionContext, rawBody: string): void {
+  const form = new URLSearchParams(rawBody);
+  const status = form.get("status");
+  if (status !== "in_review" && status !== "completed" && status !== "rejected") throw new Error("Choose a valid privacy review status.");
+
+  reviewPrivacyRequest(db, {
+    actor: { actorType: "admin", actorId: session.user.id },
+    requestId: required(form.get("requestId") ?? undefined, "Privacy request"),
+    status,
+    notes: required(form.get("notes") ?? undefined, "Review notes"),
+  });
+}
+
+async function submitAdminDisputeDecision(db: AppDatabase, env: RuntimeEnv, session: AdminSessionContext, rawBody: string): Promise<void> {
+  const form = parseAdminDisputeForm(rawBody);
+  const returnCase = resolveReturnCase(db, {
+    actor: { actorType: "admin", actorId: session.user.id },
+    merchantResponse: form.merchantResponse,
+    nextStatus: form.status,
+    resolution: form.resolution,
+    returnCaseId: form.returnCaseId,
+  });
+  const order = getOrder(db, returnCase.orderId);
+  const buyer = getUser(db, returnCase.buyerId);
+  const merchant = getMerchant(db, returnCase.merchantId);
+  const body = adminDisputeNotificationBody(returnCase, order, merchant);
+  const provider = whatsappProviderForEnv(env);
+
+  await sendWhatsAppMessage(db, {
+    toPhoneNumber: buyer.phoneNumber,
+    ...buyerWhatsAppActions(body),
+    provider,
+  });
+  await sendWhatsAppMessage(db, {
+    toPhoneNumber: merchant.whatsappNumber,
+    ...sellerWhatsAppActions(body),
+    provider,
+  });
+}
+
+function parseAdminVerificationForm(rawBody: string): { decision: MerchantVerificationDecision; merchantId: string; note?: string } {
+  const form = new URLSearchParams(rawBody);
+  const decision = form.get("decision");
+
+  if (decision !== "approve" && decision !== "reject" && decision !== "suspend") {
+    throw new Error("Choose approve, reject, or suspend.");
+  }
+
+  return {
+    decision,
+    merchantId: required(form.get("merchantId") ?? undefined, "Merchant"),
+    note: optionalText(form.get("note") ?? undefined),
+  };
+}
+
+function parseAdminPaymentReconciliationForm(rawBody: string):
+  | { decision: ManualPaymentReconciliationDecision; paymentId: string; reason: string; receiptId?: never }
+  | { decision: "confirm_receipt" | "reject_receipt"; paymentId?: never; reason: string; receiptId: string } {
+  const form = new URLSearchParams(rawBody);
+  const decision = form.get("decision");
+
+  if (decision === "confirm_receipt" || decision === "reject_receipt") {
+    return {
+      decision,
+      receiptId: required(form.get("receiptId") ?? undefined, "Receipt"),
+      reason: required(form.get("reason") ?? undefined, "Receipt review reason"),
+    };
+  }
+
+  if (decision !== "confirm" && decision !== "fail") {
+    throw new Error("Choose confirm, reject, or fail.");
+  }
+
+  return {
+    decision,
+    paymentId: required(form.get("paymentId") ?? undefined, "Payment"),
+    reason: required(form.get("reason") ?? undefined, "Reconciliation reason"),
+  };
+}
+
+function parseAdminDisputeForm(rawBody: string): { merchantResponse?: string; resolution: string; returnCaseId: string; status: DisputeStatus } {
+  const form = new URLSearchParams(rawBody);
+  const status = required(form.get("status") ?? undefined, "Case status");
+
+  if (!isDisputeStatus(status)) {
+    throw new Error("Choose a valid case status.");
+  }
+
+  if (!["evidence_requested", "merchant_response_requested", "approved", "rejected", "replacement_pending", "escalated"].includes(status)) {
+    throw new Error("Choose a supported dispute action.");
+  }
+
+  return {
+    merchantResponse: optionalText(form.get("merchantResponse") ?? undefined),
+    resolution: required(form.get("resolution") ?? undefined, "Resolution"),
+    returnCaseId: required(form.get("returnCaseId") ?? undefined, "Return case"),
+    status,
+  };
+}
+
+async function sendAdminStepUpLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, verifyPath: string): Promise<void> {
+  const link = new URL(verifyPath, env.APP_URL).toString();
+  const provider = env.MOCK_WHATSAPP_PROVIDER ? undefined : createMetaWhatsAppProviderFromEnv(env);
+
+  await sendWhatsAppMessage(db, {
+    toPhoneNumber: phoneNumber,
+    ...whatsAppCta("Your secure Neo admin step-up link is ready.", "Continue securely", link),
+    provider,
+  });
+}
+
+function whatsAppCta(body: string, buttonText: string, url: string) {
+  return {
+    messageType: "interactive" as const,
+    body,
+    interactive: { type: "cta_url" as const, body, buttonText, url },
+  };
+}
+
+function buyerWhatsAppActions(body: string) {
+  return {
+    messageType: "interactive" as const,
+    body,
+    interactive: {
+      type: "button" as const,
+      body,
+      buttons: [
+        { id: "Shop products", title: "Shop products" },
+        { id: "Track order", title: "Track order" },
+      ],
+    },
+  };
+}
+
+function sellerWhatsAppActions(body: string) {
+  return {
+    messageType: "interactive" as const,
+    body,
+    interactive: {
+      type: "button" as const,
+      body,
+      buttons: [
+        { id: "View orders", title: "View orders" },
+        { id: "Add product", title: "Add product" },
+      ],
+    },
+  };
+}
+
+function parseCustomerSegment(value: string | null): SellerCustomerSegment | undefined {
+  return value === "unpaid" || value === "repeat" || value === "inactive" ? value : undefined;
+}
+
+function parseFollowUpTemplate(value: string | null): SellerFollowUpTemplate {
+  if (value === "payment_reminder" || value === "thank_you" || value === "fresh_stock") {
+    return value;
+  }
+
+  throw new Error("Choose a supported follow-up template.");
+}
+
+function followUpPreview(page: SellerCustomersPage, customer: SellerCustomerRecord): string {
+  const template: SellerFollowUpTemplate = customer.unpaidOrders > 0 ? "payment_reminder" : customer.segments.includes("repeat") ? "thank_you" : "fresh_stock";
+  return `Draft: ${followUpBody(page, customer, template)}`;
+}
+
+function followUpBody(page: SellerCustomersPage, customer: SellerCustomerRecord, template: SellerFollowUpTemplate): string {
+  return sellerFollowUpBody(page.merchant, customer, template);
+}
+
+function customerSegmentLabel(segment: SellerCustomerSegment): string {
+  return segment === "unpaid" ? "Unpaid" : segment === "repeat" ? "Repeat" : "Inactive";
+}
+
+function adminSection(title: string, cards: string[], empty: string): string {
+  return `
+    <section class="seller-panel">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(title)}</h2>
+          <p>${cards.length} ${cards.length === 1 ? "result" : "results"}</p>
+        </div>
+      </div>
+      <div class="seller-order-list">${cards.length ? cards.join("") : `<p class="empty">${escapeHtml(empty)}</p>`}</div>
+    </section>
+  `;
+}
+
+function adminSidebar(active: "overview" | "verification" | "reconciliation" | "disputes" | "risk" | "privacy"): string {
+  const link = (href: string, key: "overview" | "verification" | "reconciliation" | "disputes" | "risk" | "privacy", label: string) =>
+    `<a href="${href}"${active === key ? ` aria-current="page"` : ""}>${label}</a>`;
+
+  return `
+    <aside class="seller-sidebar">
+      <strong>Neo Ops</strong>
+      ${link("/admin", "overview", "Overview")}
+      ${link("/admin/verification", "verification", "Verification queue")}
+      ${link("/admin/reconciliation", "reconciliation", "Reconciliation")}
+      ${link("/admin/disputes", "disputes", "Disputes")}
+      ${link("/admin/risk", "risk", "Risk holds")}
+      ${link("/admin/privacy", "privacy", "Privacy requests")}
+    </aside>
+  `;
+}
+
+function adminPrivacyRequestCard(request: PrivacyRequestRecord, csrfToken?: string): string {
+  const closed = request.status === "completed" || request.status === "rejected";
+  return `<article class="seller-panel seller-order-card">
+    <div class="section-head"><div><h2>${escapeHtml(request.confirmationCode)}</h2><p>${escapeHtml(request.phoneNumber)} · ${escapeHtml(formatDateTime(request.requestedAt))}</p></div><span class="order-status">${escapeHtml(titleCase(request.status))}</span></div>
+    ${request.resolutionNotes ? `<p class="muted">${escapeHtml(request.resolutionNotes)}</p>` : ""}
+    ${closed ? "" : `<form class="checkout-form" method="post" action="/admin/privacy">
+      ${csrfInput(csrfToken)}<input type="hidden" name="requestId" value="${escapeAttr(request.id)}">
+      <label>Review notes <textarea name="notes" rows="3" placeholder="Identity checks, systems reviewed, data deleted, and records retained with legal reason" required></textarea></label>
+      <div class="actions"><button class="secondary" type="submit" name="status" value="in_review">Start review</button><button class="primary" type="submit" name="status" value="completed">Mark completed</button><button class="secondary" type="submit" name="status" value="rejected">Reject</button></div>
+    </form>`}
+  </article>`;
+}
+
+function adminMerchantCard(item: AdminMerchantRow): string {
+  return `
+    <article class="seller-panel seller-order-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(item.businessName)}</h2>
+          <p>${escapeHtml(item.category)} · ${escapeHtml(item.whatsappNumber)} · ${item.orderCount} ${item.orderCount === 1 ? "order" : "orders"}</p>
+        </div>
+        <span class="order-status">${escapeHtml(titleCase(item.verificationStatus))}</span>
+      </div>
+      <div class="order-status-strip">
+        <span>Status: ${escapeHtml(titleCase(item.status))}</span>
+        <span>Owner: ${escapeHtml(item.ownerPhone)}</span>
+        <span>Store: ${escapeHtml(item.storeSlug ?? "No store")}</span>
+      </div>
+    </article>
+  `;
+}
+
+function adminVerificationMerchantCard(item: AdminVerificationMerchantRow, csrfToken?: string): string {
+  return `
+    <article class="seller-panel seller-order-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(item.businessName)}</h2>
+          <p>${escapeHtml(item.category)} · ${escapeHtml(item.whatsappNumber)} · ${item.orderCount} ${item.orderCount === 1 ? "order" : "orders"}</p>
+        </div>
+        <span class="order-status">${escapeHtml(titleCase(item.verificationStatus))}</span>
+      </div>
+      <div class="order-status-strip">
+        <span>KYC: ${escapeHtml(titleCase(item.kycLevel))}</span>
+        <span>Status: ${escapeHtml(titleCase(item.status))}</span>
+        <span>Owner: ${escapeHtml(item.ownerPhone)}</span>
+        <span>Store: ${escapeHtml(item.storeSlug ?? "No store")}</span>
+      </div>
+      <form class="checkout-form" method="post" action="/admin/verification">
+        ${csrfInput(csrfToken)}
+        <input type="hidden" name="merchantId" value="${escapeAttr(item.id)}">
+        <label>Decision note <textarea name="note" rows="2" placeholder="Why this decision is safe or what the seller must fix"></textarea></label>
+        <div class="actions">
+          <button class="primary" type="submit" name="decision" value="approve">Approve</button>
+          <button class="secondary" type="submit" name="decision" value="reject">Reject</button>
+          <button class="secondary" type="submit" name="decision" value="suspend">Suspend</button>
+        </div>
+      </form>
+    </article>
+  `;
+}
+
+function adminPaymentReconciliationCard(item: AdminPaymentReconciliationRow, csrfToken?: string): string {
+  return `
+    <article class="seller-panel seller-order-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(item.neoReference)}</h2>
+          <p>${escapeHtml(item.orderNumber)} · ${escapeHtml(item.businessName)} · ${formatPrice(item.amount, item.currency)}</p>
+        </div>
+        <span class="order-status">${escapeHtml(titleCase(item.status))}</span>
+      </div>
+      <div class="order-status-strip">
+        <span>Order: ${escapeHtml(titleCase(item.orderStatus))}</span>
+        <span>Buyer: ${escapeHtml(item.buyerPhone)}</span>
+        <span>Provider: ${escapeHtml(titleCase(item.provider))}</span>
+        <span>Provider ref: ${escapeHtml(item.providerReference)}</span>
+        ${item.receipt ? `<span>Receipt: ${escapeHtml(titleCase(item.receipt.status))}</span>` : ""}
+      </div>
+      <p class="muted">${escapeHtml(paymentReconciliationHint(item))}</p>
+      ${item.receipt ? adminPaymentReceiptBlock(item, csrfToken) : adminManualPaymentForm(item, csrfToken)}
+    </article>
+  `;
+}
+
+function paymentReconciliationHint(item: AdminPaymentReconciliationRow): string {
+  if (item.receipt?.status === "pending_review") {
+    return "Buyer submitted a receipt. Confirm only when the proof matches provider or bank records.";
+  }
+
+  if (item.status === "failed") {
+    return "Provider reported failure. Confirm only when an external payment record proves funds were captured.";
+  }
+
+  if (item.status === "expired") {
+    return "Payment expired without confirmation. Confirm only when late settlement is visible in the provider dashboard.";
+  }
+
+  return "Payment is still open. Mark failed only after checking provider settlement and buyer support context.";
+}
+
+function adminPaymentReceiptBlock(item: AdminPaymentReconciliationRow, csrfToken?: string): string {
+  const receipt = item.receipt;
+
+  if (!receipt) {
+    return "";
+  }
+
+  const receiptSummary = `
+    <div class="seller-order-items">
+      <p><span>Submitted</span><strong>${escapeHtml(formatDateTime(receipt.submittedAt))}</strong></p>
+      <p><span>Receipt</span><strong><a href="${escapeAttr(adminUploadHref(receipt.receiptUrl))}">Open uploaded proof</a></strong></p>
+      ${receipt.reviewNote ? `<p><span>Review note</span><strong>${escapeHtml(receipt.reviewNote)}</strong></p>` : ""}
+    </div>
+  `;
+
+  if (receipt.status !== "pending_review") {
+    return receiptSummary + adminManualPaymentForm(item, csrfToken);
+  }
+
+  return `
+    ${receiptSummary}
+    <form class="checkout-form" method="post" action="/admin/reconciliation">
+      ${csrfInput(csrfToken)}
+      <input type="hidden" name="receiptId" value="${escapeAttr(receipt.id)}">
+      <label>Receipt review reason <textarea name="reason" rows="2" placeholder="Reference the bank statement, PSP dashboard, or support ticket" required></textarea></label>
+      <div class="actions">
+        <button class="primary" type="submit" name="decision" value="confirm_receipt">Confirm receipt</button>
+        <button class="secondary" type="submit" name="decision" value="reject_receipt">Reject receipt</button>
+      </div>
+    </form>
+  `;
+}
+
+function adminManualPaymentForm(item: AdminPaymentReconciliationRow, csrfToken?: string): string {
+  return `
+    <form class="checkout-form" method="post" action="/admin/reconciliation">
+      ${csrfInput(csrfToken)}
+      <input type="hidden" name="paymentId" value="${escapeAttr(item.id)}">
+      <label>Reconciliation reason <textarea name="reason" rows="2" placeholder="Reference the PSP dashboard, bank statement, or support ticket" required></textarea></label>
+      <div class="actions">
+        <button class="primary" type="submit" name="decision" value="confirm">Mark confirmed</button>
+        <button class="secondary" type="submit" name="decision" value="fail">Mark failed</button>
+      </div>
+    </form>
+  `;
+}
+
+function adminDisputeCard(item: AdminDisputeRow, csrfToken?: string): string {
+  return `
+    <article class="seller-panel seller-order-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(returnCaseReference(item))}</h2>
+          <p>${escapeHtml(item.orderNumber)} · ${escapeHtml(item.businessName)} · ${formatPrice(item.total, "NGN")}</p>
+        </div>
+        <span class="order-status">${escapeHtml(titleCase(item.status))}</span>
+      </div>
+      <div class="order-status-strip">
+        <span>Issue: ${escapeHtml(disputeTypeLabel(item.type))}</span>
+        <span>Buyer: ${escapeHtml(item.buyerPhone)}</span>
+        <span>Seller: ${escapeHtml(item.whatsappNumber)}</span>
+      </div>
+      <div class="seller-order-list">
+        <p><strong>Buyer claim:</strong> ${escapeHtml(item.buyerClaim)}</p>
+        <p><strong>Evidence:</strong> ${item.evidenceUrls.map((url, index) => `<a href="${escapeAttr(adminUploadHref(url))}">Evidence ${index + 1}</a>`).join(" · ")}</p>
+        ${item.merchantResponse ? `<p><strong>Merchant response:</strong> ${escapeHtml(item.merchantResponse)}</p>` : ""}
+        ${item.resolution ? `<p><strong>Resolution:</strong> ${escapeHtml(item.resolution)}</p>` : ""}
+      </div>
+      <form class="checkout-form" method="post" action="/admin/disputes">
+        ${csrfInput(csrfToken)}
+        <input type="hidden" name="returnCaseId" value="${escapeAttr(item.id)}">
+        <label>Merchant response <textarea name="merchantResponse" rows="2" placeholder="Summarise the seller's response or what is still missing">${escapeHtml(item.merchantResponse ?? "")}</textarea></label>
+        <label>Resolution note <textarea name="resolution" rows="2" placeholder="Explain the next action for the buyer and seller" required></textarea></label>
+        <div class="actions">
+          <button class="secondary" type="submit" name="status" value="merchant_response_requested">Ask seller</button>
+          <button class="primary" type="submit" name="status" value="approved">Approve</button>
+          <button class="secondary" type="submit" name="status" value="rejected">Reject</button>
+          <button class="secondary" type="submit" name="status" value="escalated">Escalate</button>
+        </div>
+      </form>
+    </article>
+  `;
+}
+
+function adminDisputeNotificationBody(returnCase: ReturnCaseRecord, order: OrderRecord, merchant: MerchantRecord): string {
+  return `Case ${returnCaseReference(returnCase)} update for order ${order.orderNumber}: ${titleCase(returnCase.status)}.\n\nResolution: ${returnCase.resolution ?? "Neo trust support will follow up."}\n\nSeller: ${merchant.businessName}`;
+}
+
+function adminRiskMerchantCard(item: AdminRiskMerchantRow): string {
+  return `
+    <article class="seller-panel seller-order-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(item.businessName)}</h2>
+          <p>${escapeHtml(item.category)} · ${escapeHtml(item.whatsappNumber)} · ${item.orderCount} ${item.orderCount === 1 ? "order" : "orders"}</p>
+        </div>
+        <span class="order-status">${item.holdPayouts ? "Payouts held" : "Monitor"}</span>
+      </div>
+      <div class="order-status-strip">
+        <span>Verification: ${escapeHtml(titleCase(item.verificationStatus))}</span>
+        <span>Status: ${escapeHtml(titleCase(item.status))}</span>
+        <span>Owner: ${escapeHtml(item.ownerPhone)}</span>
+      </div>
+      ${riskFlagList(item.flags)}
+    </article>
+  `;
+}
+
+function riskFlagList(flags: RiskFlag[]): string {
+  return `
+    <div class="seller-order-items">
+      ${flags
+        .map(
+          (flag) => `
+            <p>
+              <strong>${escapeHtml(flag.label)}</strong>
+              <span>${escapeHtml(flag.reason)} ${flag.holdPayouts ? "Payouts held." : "Monitor only."}</span>
+            </p>
+          `,
+        )
+        .join("")}
+    </div>
+  `;
+}
+
+function adminOrderCard(item: AdminOrderRow): string {
+  return `
+    <article class="seller-panel seller-order-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(item.orderNumber)}</h2>
+          <p>${escapeHtml(item.businessName)} · ${escapeHtml(item.buyerPhone)} · ${formatPrice(item.total, item.currency)}</p>
+        </div>
+        <span class="order-status">${escapeHtml(titleCase(item.status))}</span>
+      </div>
+      <div class="order-status-strip">
+        <span>Created: ${escapeHtml(formatDateTime(item.createdAt))}</span>
+      </div>
+    </article>
+  `;
+}
+
+function adminPaymentCard(item: AdminPaymentRow): string {
+  return `
+    <article class="seller-panel seller-order-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(item.neoReference)}</h2>
+          <p>${escapeHtml(item.orderNumber)} · ${escapeHtml(item.businessName)} · ${formatPrice(item.amount, item.currency)}</p>
+        </div>
+        <span class="order-status">${escapeHtml(titleCase(item.status))}</span>
+      </div>
+      <div class="order-status-strip">
+        <span>Provider: ${escapeHtml(titleCase(item.provider))}</span>
+        <span>Provider ref: ${escapeHtml(item.providerReference)}</span>
+        <span>Created: ${escapeHtml(formatDateTime(item.createdAt))}</span>
+      </div>
+    </article>
+  `;
+}
+
+function adminShipmentCard(item: AdminShipmentRow): string {
+  return `
+    <article class="seller-panel seller-order-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(item.trackingNumber)}</h2>
+          <p>${escapeHtml(item.orderNumber)} · ${escapeHtml(item.businessName)}</p>
+        </div>
+        <span class="order-status">${escapeHtml(titleCase(item.status))}</span>
+      </div>
+      <div class="order-status-strip">
+        <span>Provider: ${escapeHtml(titleCase(item.provider))}</span>
+        <span>Created: ${escapeHtml(formatDateTime(item.createdAt))}</span>
+      </div>
+    </article>
+  `;
+}
+
+function adminAuditCard(item: AdminAuditRow): string {
+  return `
+    <article class="seller-panel seller-order-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(item.action)}</h2>
+          <p>${escapeHtml(item.entityType)} · ${escapeHtml(item.entityId)}</p>
+        </div>
+        <span class="order-status">${escapeHtml(titleCase(item.actorType))}</span>
+      </div>
+      <div class="order-status-strip">
+        <span>Actor: ${escapeHtml(item.actorId)}</span>
+        <span>Created: ${escapeHtml(formatDateTime(item.createdAt))}</span>
+      </div>
+    </article>
+  `;
+}
+
+function sellerMetric(label: string, value: string): string {
+  return `<article><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></article>`;
+}
+
+function sellerSidebar(active: "overview" | "catalogue" | "orders" | "payouts" | "payout-account" | "customers"): string {
+  const link = (href: string, key: "overview" | "catalogue" | "orders" | "payouts" | "payout-account" | "customers", label: string) =>
+    `<a href="${href}"${active === key ? ` aria-current="page"` : ""}>${label}</a>`;
+
+  return `
+    <aside class="seller-sidebar" aria-label="Seller dashboard navigation">
+      <strong>Neo Seller</strong>
+      ${link("/seller", "overview", "Overview")}
+      ${link("/seller/catalogue", "catalogue", "Catalogue")}
+      ${link("/seller/orders", "orders", "Orders")}
+      ${link("/seller/payouts", "payouts", "Payouts")}
+      ${link("/seller/payout-account", "payout-account", "Payout account")}
+      ${link("/seller/customers", "customers", "Customers")}
+      <span>Settings</span>
+    </aside>
+  `;
+}
+
+function customerSegmentLink(label: string, segment: SellerCustomerSegment | undefined, active: SellerCustomerSegment | undefined): string {
+  const href = segment ? `/seller/customers?segment=${encodeURIComponent(segment)}` : "/seller/customers";
+  const isActive = segment === active || (!segment && !active);
+
+  return `<a class="seller-filter${isActive ? " active" : ""}" href="${escapeAttr(href)}">${escapeHtml(label)}</a>`;
+}
+
+function customerCard(page: SellerCustomersPage, customer: SellerCustomerRecord, csrfToken?: string): string {
+  const latestOrder = customer.orders[0];
+  const currency = latestOrder?.currency ?? "NGN";
+  const segments = customer.segments.length ? customer.segments.map((segment) => `<span class="order-status">${escapeHtml(customerSegmentLabel(segment))}</span>`).join("") : `<span class="order-status">Recent</span>`;
+
+  return `
+    <article class="seller-panel seller-order-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(customer.buyer.name ?? customer.buyer.phoneNumber)}</h2>
+          <p>${escapeHtml(customer.buyer.phoneNumber)} · ${customer.totalOrders} ${customer.totalOrders === 1 ? "order" : "orders"} · ${formatPrice(customer.totalSpent, currency)}</p>
+        </div>
+        <div class="seller-status">${segments}</div>
+      </div>
+      <div class="seller-order-items">
+        ${customer.orders
+          .slice(0, 3)
+          .map((order) => `<p><strong>${escapeHtml(order.orderNumber)}</strong><span>${escapeHtml(titleCase(order.status))} · ${formatPrice(order.total, order.currency)}</span></p>`)
+          .join("")}
+      </div>
+      <div class="order-status-strip">
+        <span>Last order: ${latestOrder ? escapeHtml(formatDateTime(latestOrder.createdAt)) : "No order yet"}</span>
+        <span>${customer.unpaidOrders} unpaid · ${customer.confirmedOrders} confirmed</span>
+      </div>
+      <div class="inline-actions">
+        ${followUpForm(customer, "payment_reminder", "Payment nudge", customer.unpaidOrders === 0, csrfToken)}
+        ${followUpForm(customer, "thank_you", "Thank-you note", false, csrfToken)}
+        ${followUpForm(customer, "fresh_stock", "Fresh stock note", false, csrfToken)}
+      </div>
+      <p class="muted">${escapeHtml(followUpPreview(page, customer))}</p>
+    </article>
+  `;
+}
+
+function followUpForm(customer: SellerCustomerRecord, template: SellerFollowUpTemplate, label: string, disabled = false, csrfToken?: string): string {
+  return `
+    <form method="post" action="/seller/customers">
+      ${csrfInput(csrfToken)}
+      <input type="hidden" name="buyerId" value="${escapeAttr(customer.buyer.id)}">
+      <input type="hidden" name="template" value="${escapeAttr(template)}">
+      <button class="${disabled ? "secondary" : "primary"}" type="submit"${disabled ? " disabled" : ""}>${escapeHtml(label)}</button>
+    </form>
+  `;
+}
+
+function payoutItemCard(item: PayoutLedgerItem): string {
+  return `
+    <article class="seller-panel seller-payout-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(item.order.orderNumber)}</h2>
+          <p>${formatPrice(item.payout.amount, item.payout.currency)} · ${escapeHtml(item.order.items[0]?.titleSnapshot ?? "Order payout")}</p>
+        </div>
+        <span class="order-status">${escapeHtml(titleCase(item.payout.status))}</span>
+      </div>
+      <div class="order-status-strip">
+        <span>Order: ${escapeHtml(titleCase(item.order.status))}</span>
+        <span>Payment: ${escapeHtml(item.payment.neoReference)}</span>
+        <span>${escapeHtml(item.payout.reason ?? "No payout note yet.")}</span>
+      </div>
+      <a class="secondary order-detail-link" href="/seller/orders/${escapeAttr(encodeURIComponent(item.order.orderNumber))}">View linked order</a>
+    </article>
+  `;
+}
+
+function sellerOrderListItem(db: AppDatabase, order: OrderRecord): SellerOrderListItem {
+  const shipment = shipmentForOrder(db, order.id);
+
+  return {
+    order,
+    buyer: getUser(db, order.buyerId),
+    payment: paymentForOrder(db, order.id),
+    shipment,
+  };
+}
+
+function statusCounts(orders: OrderRecord[]): Partial<Record<OrderStatus, number>> {
+  const counts: Partial<Record<OrderStatus, number>> = {};
+
+  for (const order of orders) {
+    counts[order.status] = (counts[order.status] ?? 0) + 1;
+  }
+
+  return counts;
+}
+
+function countStatuses(counts: Partial<Record<OrderStatus, number>>, statuses: OrderStatus[]): number {
+  return statuses.reduce((total, status) => total + (counts[status] ?? 0), 0);
+}
+
+function sellerOrderFilterLink(label: string, status: OrderStatus | undefined, active: OrderStatus | undefined): string {
+  const href = status ? `/seller/orders?status=${encodeURIComponent(status)}` : "/seller/orders";
+  const isActive = status === active || (!status && !active);
+
+  return `<a class="seller-filter${isActive ? " active" : ""}" href="${escapeAttr(href)}">${escapeHtml(label)}</a>`;
+}
+
+function sellerOrderCard(item: SellerOrderListItem, detail = false, csrfToken?: string): string {
+  const order = item.order;
+  const firstItem = order.items[0];
+  const detailHref = `/seller/orders/${encodeURIComponent(order.orderNumber)}`;
+  const heading = detail ? escapeHtml(order.orderNumber) : `<a href="${escapeAttr(detailHref)}">${escapeHtml(order.orderNumber)}</a>`;
+  const quote = detail ? (item as SellerOrderDetailPage).pendingQuote : undefined;
+
+  return `
+    <article class="seller-panel seller-order-card">
+      <div class="section-head">
+        <div>
+          <h2>${heading}</h2>
+          <p>${escapeHtml(firstItem?.titleSnapshot ?? "Order item")} · ${escapeHtml(item.buyer.phoneNumber)} · ${formatPrice(order.total, order.currency)}</p>
+        </div>
+        <span class="order-status">${escapeHtml(titleCase(order.status))}</span>
+      </div>
+      <div class="seller-order-items">
+        ${order.items
+          .map((orderItem) => `<p><strong>${escapeHtml(orderItem.titleSnapshot)}</strong><span>${orderItem.quantity} x ${formatPrice(orderItem.priceSnapshot, order.currency)}</span></p>`)
+          .join("")}
+      </div>
+      <div class="order-status-strip">
+        <span>Payment: ${escapeHtml(sellerPaymentSummary(item.payment))}</span>
+        <span>Shipment: ${escapeHtml(sellerShipmentSummary(item.shipment))}</span>
+        <span>Updated: ${escapeHtml(formatDateTime(order.updatedAt))}</span>
+      </div>
+      ${quote ? `<p><strong>Delivery quote:</strong> ${formatPrice(quote.fee, quote.currency)} · ${escapeHtml(quote.promisedDeliveryWindow)} · expires ${escapeHtml(formatDateTime(quote.expiresAt))}</p>` : ""}
+      ${sellerOrderActionForm(order, csrfToken, quote)}
+      ${detail ? "" : `<a class="secondary order-detail-link" href="${escapeAttr(detailHref)}">View detail</a>`}
+    </article>
+  `;
+}
+
+function sellerOrderActionForm(order: OrderRecord, csrfToken?: string, quote?: ShipmentQuoteRecord): string {
+  const action = nextSellerOrderAction(order, quote);
+
+  if (!action) {
+    return `<p class="muted">${escapeHtml(sellerOrderNoActionCopy(order))}</p>`;
+  }
+
+  return `
+    <form class="order-action-bar" method="post" action="/seller/orders/${escapeAttr(encodeURIComponent(order.orderNumber))}">
+      ${csrfInput(csrfToken)}
+      <button class="primary" name="intent" value="${escapeAttr(action.intent)}" type="submit">${escapeHtml(action.label)}</button>
+    </form>
+  `;
+}
+
+function sellerPaymentSummary(payment: PaymentRecord | undefined): string {
+  return payment ? titleCase(payment.status) : "Not started";
+}
+
+function sellerShipmentSummary(shipment: ShipmentRecord | undefined): string {
+  return shipment ? `${titleCase(shipment.status)} ${shipment.trackingNumber}` : "Not requested";
+}
+
+function sellerChecklist(page: SellerDashboardPage): Array<{ done: boolean; label: string; value: string }> {
+  return [
+    {
+      done: page.merchant.verificationStatus === "verified",
+      label: "Business verification",
+      value: titleCase(page.merchant.verificationStatus),
+    },
+    {
+      done: Boolean(page.merchant.whatsappNumber),
+      label: "WhatsApp connection",
+      value: page.merchant.whatsappNumber ? "Connected" : "Not connected",
+    },
+    {
+      done: page.store?.status === "active",
+      label: "Store profile",
+      value: page.store ? titleCase(page.store.status) : "Missing",
+    },
+    {
+      done: page.catalogue.publishedProducts > 0,
+      label: "Catalogue",
+      value: `${page.catalogue.publishedProducts} live ${page.catalogue.publishedProducts === 1 ? "product" : "products"}`,
+    },
+    {
+      done: Boolean(page.payoutAccount),
+      label: "Payout setup",
+      value: page.payoutAccount ? `${page.payoutAccount.bankName} · ${page.payoutAccount.accountNumberLast4}` : "Pending payout account",
+    },
+  ];
+}
+
+function checklistItem(item: { done: boolean; label: string; value: string }): string {
+  return `
+    <li class="${item.done ? "done" : "current"}">
+      <strong>${escapeHtml(item.label)}</strong>
+      <span>${escapeHtml(item.value)}</span>
+    </li>
+  `;
+}
+
+function sellerCatalogueItemForm(item: SellerCatalogueItem, page: SellerCataloguePage, csrfToken?: string): string {
+  const product = item.product;
+  const variant = primaryVariant(item);
+  const imageUrl = product.images[0] ?? "";
+
+  return `
+    <article class="seller-panel catalogue-card">
+      <div class="section-head">
+        <div>
+          <h2>${escapeHtml(product.title)}</h2>
+          <p>${escapeHtml(titleCase(product.status))} · ${item.availableForSale} available · ${item.reservedQuantity} reserved</p>
+        </div>
+        <form class="inline-actions" method="post" action="/seller/catalogue">
+          ${csrfInput(csrfToken)}
+          <input type="hidden" name="productId" value="${escapeAttr(product.id)}">
+          ${
+            product.status === "published"
+              ? `<button class="secondary" name="intent" value="hide" type="submit">Hide</button>`
+              : `<button class="secondary" name="intent" value="publish" type="submit">Publish</button>`
+          }
+        </form>
+      </div>
+      ${
+        variant
+          ? `
+            <form class="catalogue-form compact" method="post" action="/seller/catalogue">
+              ${csrfInput(csrfToken)}
+              <input type="hidden" name="intent" value="save">
+              <input type="hidden" name="productId" value="${escapeAttr(product.id)}">
+              <input type="hidden" name="variantId" value="${escapeAttr(variant.id)}">
+              <input type="hidden" name="imageUrl" value="${escapeAttr(imageUrl)}">
+              <label>Title <input name="title" required value="${escapeAttr(product.title)}"></label>
+              <label>Category <input name="category" required value="${escapeAttr(product.category)}"></label>
+              <label>Description <textarea name="description">${escapeHtml(product.description ?? "")}</textarea></label>
+              <div class="field-row">
+                <label>Price (NGN) <input name="priceNaira" inputmode="decimal" required value="${escapeAttr(nairaInputValue(variant.price))}"></label>
+                <label>Stock <input name="stock" inputmode="numeric" required value="${escapeAttr(String(variant.quantityAvailable))}"></label>
+              </div>
+              <div class="field-row">
+                <label>Variant name <input name="variantName" required value="${escapeAttr(variant.name)}"></label>
+                <label>SKU <input name="sku" required value="${escapeAttr(variant.sku)}"></label>
+              </div>
+              <p class="muted">${escapeHtml(variantStatusCopy(variant))}</p>
+              <button class="primary submit" type="submit">Save changes</button>
+            </form>
+          `
+          : `<p class="empty">This product has no variant yet. Create a new listing for now; multi-variant repair comes later.</p>`
+      }
+    </article>
+  `;
+}
+
+function primaryVariant(item: SellerCatalogueItem): ProductVariantRecord | undefined {
+  return item.variants[0];
+}
+
+function variantStatusCopy(variant: ProductVariantRecord): string {
+  return `${titleCase(variant.status)} · ${variant.availableForSale} available after ${variant.reservedQuantity} reserved.`;
+}
+
+function groupDealJoinPanel(page: GroupDealPage): string {
+  if (page.deal.status === "successful") {
+    return `<p class="muted">The group reached its threshold. Neo created ${page.orders.length} ${page.orders.length === 1 ? "order" : "orders"} at the group price for joined buyers.</p>`;
+  }
+
+  if (page.deal.status === "expired") {
+    return `<p class="muted">This group deal expired before enough buyers joined. You can still message the seller or shop the normal product page.</p>`;
+  }
+
+  if (page.deal.status === "cancelled") {
+    return `<p class="muted">This group deal is no longer available.</p>`;
+  }
+
+  return `
+    <form class="catalogue-form" method="post" action="${escapeAttr(groupDealPath(page))}">
+      <label>Full name <input name="buyerName" autocomplete="name" required></label>
+      <label>WhatsApp phone <input name="phoneNumber" autocomplete="tel" inputmode="tel" required></label>
+      <label>Street address <input name="line1" autocomplete="street-address" required></label>
+      <div class="field-row">
+        <label>City <input name="city" autocomplete="address-level2" required></label>
+        <label>State <input name="state" autocomplete="address-level1" required></label>
+      </div>
+      <button class="primary submit" type="submit">Join group deal</button>
+    </form>
+  `;
+}
+
+function groupDealPanelTitle(page: GroupDealPage): string {
+  if (page.deal.status === "successful") {
+    return "Group unlocked";
+  }
+
+  if (page.deal.status === "expired") {
+    return "Deal expired";
+  }
+
+  if (page.deal.status === "cancelled") {
+    return "Deal unavailable";
+  }
+
+  return "Join this group";
+}
+
+function groupDealTrustCopy(page: GroupDealPage): string {
+  return page.merchant.verificationStatus === "verified" ? "Verified seller" : `${titleCase(page.merchant.kycLevel)} trust checks`;
+}
+
+function groupDealJoinNotice(result: GroupDealJoinResult): string {
+  if (result.page.deal.status === "successful" && result.order) {
+    return `Group unlocked. Your order ${result.order.orderNumber} was created at the group price.`;
+  }
+
+  if (result.page.deal.status === "successful") {
+    return "Group unlocked. Orders were created at the group price.";
+  }
+
+  return `You joined this group deal. ${result.page.remainingToSuccess} more ${result.page.remainingToSuccess === 1 ? "buyer is" : "buyers are"} needed.`;
+}
+
+function productCard(storefront: PublicStorefront, result: CatalogueSearchResult): string {
+  const image = safeImageUrl(result.product.images[0]);
+  const productHref = `/stores/${encodeURIComponent(storefront.store.slug)}/products/${encodeURIComponent(result.product.id)}`;
+  const checkoutHref = `${productHref}/checkout`;
+
+  return `
+    <article class="product-card">
+      <a class="product-link" href="${escapeAttr(productHref)}">
+        ${image ? `<img src="${escapeAttr(image)}" alt="${escapeAttr(result.product.title)}">` : `<div class="image-fallback">${escapeHtml(result.product.category)}</div>`}
+        <span>${escapeHtml(result.product.title)}</span>
+      </a>
+      <p class="price">${formatPrice(result.variant.price, result.product.currency)}</p>
+      <p>${result.availableForSale} available</p>
+      <div class="card-actions">
+        <a href="${escapeAttr(productHref)}">View product</a>
+        <a href="${escapeAttr(checkoutHref)}">Order now</a>
+      </div>
+    </article>
+  `;
+}
+
+function trustBadges(storefront: Pick<PublicStorefront, "merchant"> & { reviewSummary?: ReviewSummary }): string {
+  const verification = storefront.merchant.verificationStatus === "verified" ? "Verified seller" : "Registered seller";
+  const kyc = storefront.merchant.kycLevel === "none" ? "Basic trust checks pending" : `${titleCase(storefront.merchant.kycLevel)} checks`;
+  const reviews = storefront.reviewSummary ? `<span>${escapeHtml(reviewSummaryBadge(storefront.reviewSummary))}</span>` : "";
+
+  return `<span>${verification}</span><span>${kyc}</span>${reviews}<span>Payment updates in WhatsApp</span>`;
+}
+
+function reviewHighlights(title: string, summary: ReviewSummary, reviews: PublicReview[]): string {
+  const body = reviews.length
+    ? reviews
+        .map(
+          (review) => `
+            <article>
+              <h3>${escapeHtml(ratingCopy(review.rating))}</h3>
+              <p>${escapeHtml(review.comment ?? "")}</p>
+              <p class="muted">${escapeHtml(formatDateTime(review.createdAt))}</p>
+            </article>
+          `,
+        )
+        .join("")
+    : `<p class="empty">No buyer reviews yet. Completed buyers can leave the first rating from their order page.</p>`;
+
+  return `
+    <section class="section-head">
+      <h2>${escapeHtml(title)}</h2>
+      <p>${escapeHtml(reviewSummaryCopy(summary))}</p>
+    </section>
+    <section class="info-grid">${body}</section>
+  `;
+}
+
+function reviewSummaryBadge(summary: ReviewSummary): string {
+  return summary.count > 0 ? `${formatRating(summary.averageRating)}/5 from ${summary.count} ${summary.count === 1 ? "review" : "reviews"}` : "No buyer reviews yet";
+}
+
+function reviewSummaryCopy(summary: ReviewSummary): string {
+  return summary.count > 0
+    ? `${formatRating(summary.averageRating)} out of 5 from ${summary.count} verified ${summary.count === 1 ? "buyer review" : "buyer reviews"}.`
+    : "No verified buyer reviews yet.";
+}
+
+function ratingCopy(rating: number): string {
+  return `${rating}/5`;
+}
+
+function formatRating(rating: number | undefined): string {
+  return (rating ?? 0).toFixed(1);
+}
+
+function pageShell(title: string, body: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${escapeHtml(title)}</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/neo-logo.svg">
+  <style>
+    :root { color-scheme: light; --ink: #17211c; --muted: #5d665f; --line: #dfe5dd; --paper: #fbfcf8; --panel: #ffffff; --trust: #176b45; --sun: #b86b10; --soft: #eef4ef; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--ink); background: var(--paper); }
+    .site-brand { width: min(1120px, 100%); margin: 0 auto; padding: 14px 16px 0; }
+    .site-brand a { display: inline-flex; align-items: center; color: var(--ink); text-decoration: none; }
+    .neo-mark { width: 42px; height: 42px; overflow: hidden; border-radius: 50%; background: transparent; }
+    .neo-mark img { width: 100%; height: 100%; object-fit: contain; }
+    main { width: min(1120px, 100%); margin: 0 auto; padding: 16px; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 2.3rem; line-height: 1; max-width: 880px; overflow-wrap: anywhere; }
+    h2 { font-size: 1rem; }
+    a { color: inherit; }
+    .store-head { padding: 24px 0 20px; border-bottom: 1px solid var(--line); }
+    .eyebrow { color: var(--sun); font-weight: 700; text-transform: uppercase; font-size: .78rem; }
+    .lede { margin-top: 14px; color: var(--muted); max-width: 700px; font-size: 1.05rem; line-height: 1.6; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+    .badges span { border: 1px solid var(--line); background: var(--soft); border-radius: 999px; padding: 7px 10px; font-size: .86rem; color: #26362d; }
+    .actions, .card-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+    .primary, .secondary, .card-actions a { border-radius: 8px; padding: 12px 14px; text-decoration: none; font-weight: 750; }
+    .primary { background: var(--trust); color: white; }
+    .secondary, .card-actions a { border: 1px solid var(--line); background: white; }
+    .section-head { display: grid; align-items: end; gap: 8px; margin: 24px 0 12px; }
+    .section-head p, .stock, .product-card p, .crumb { color: var(--muted); }
+    .product-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+    .product-card { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 10px; }
+    .product-link { display: grid; gap: 10px; text-decoration: none; font-weight: 800; }
+    .product-card img, .hero-image, .image-fallback { width: 100%; aspect-ratio: 4 / 3; border-radius: 6px; object-fit: cover; background: #e9eee6; }
+    .image-fallback { display: grid; place-items: center; color: var(--muted); text-transform: uppercase; font-weight: 800; }
+    .price { margin-top: 10px; color: var(--trust); font-weight: 900; font-size: 1.2rem; }
+    .price-row { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 16px; align-items: end; }
+    .price-row span, .price-row strong { display: grid; gap: 4px; }
+    .price-row small { color: var(--muted); font-size: .72rem; text-transform: uppercase; font-weight: 800; }
+    .price-row strong { color: var(--trust); font-size: 1.4rem; }
+    .product-detail { display: grid; gap: 18px; padding-top: 12px; }
+    .detail-copy { align-self: center; }
+    .info-grid { display: grid; gap: 12px; margin-top: 18px; }
+    .info-grid article { border-top: 1px solid var(--line); padding-top: 14px; }
+    .info-grid p { margin-top: 8px; color: var(--muted); line-height: 1.55; }
+    .crumb { margin: 8px 0 10px; }
+    .empty { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 16px; color: var(--muted); }
+    .checkout-layout { display: grid; gap: 16px; }
+    .checkout-form, .summary { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 16px; }
+    fieldset { border: 0; padding: 0; margin: 18px 0 0; display: grid; gap: 12px; }
+    legend { font-weight: 850; margin-bottom: 4px; }
+    label { display: grid; gap: 6px; color: var(--muted); font-weight: 700; }
+    input, select { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font: inherit; color: var(--ink); background: white; }
+    textarea { width: 100%; min-height: 120px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font: inherit; color: var(--ink); background: white; resize: vertical; }
+    .field-row { display: grid; gap: 12px; grid-template-columns: 1fr; }
+    .submit { border: 0; margin-top: 18px; cursor: pointer; width: 100%; }
+    .summary h2 { margin-bottom: 10px; }
+    .muted { color: var(--muted); line-height: 1.55; margin-top: 10px; }
+    .error { margin-top: 14px; border: 1px solid #d89a9a; background: #fff3f0; color: #7c2b20; border-radius: 8px; padding: 10px; }
+    .success { margin-top: 14px; border: 1px solid #9bc9a9; background: #f1faf4; color: #176b45; border-radius: 8px; padding: 10px; }
+    .deal-layout { display: grid; gap: 16px; margin-top: 18px; }
+    .deal-progress { height: 12px; border-radius: 999px; background: var(--soft); border: 1px solid var(--line); overflow: hidden; }
+    .deal-progress span { display: block; height: 100%; background: var(--trust); border-radius: inherit; }
+    .tracker { margin-top: 24px; border-top: 1px solid var(--line); padding-top: 16px; }
+    .timeline { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 10px; }
+    .timeline li { border-left: 4px solid var(--line); padding: 4px 0 6px 12px; }
+    .timeline li.done { border-color: var(--trust); }
+    .timeline li.current { border-color: var(--sun); }
+    .timeline strong, .timeline span { display: block; }
+    .timeline span { color: var(--muted); margin-top: 4px; line-height: 1.5; }
+    .chip-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
+    .chip { border: 1px solid var(--line); border-radius: 999px; padding: 10px 12px; color: var(--ink); background: var(--soft); }
+    .chip input { width: auto; margin-right: 6px; }
+    .consent { grid-template-columns: auto 1fr; align-items: start; border-radius: 8px; line-height: 1.4; }
+    .consent input { margin-top: 3px; }
+    .order-mini { border: 1px solid var(--line); background: var(--soft); border-radius: 8px; padding: 12px; color: var(--ink); font-weight: 800; }
+    .seller-auth { display: grid; gap: 18px; padding: 24px 0; }
+    .seller-shell { display: grid; gap: 16px; }
+    .seller-sidebar { display: flex; gap: 8px; overflow-x: auto; border-bottom: 1px solid var(--line); padding-bottom: 12px; }
+    .seller-sidebar strong { margin-right: 8px; white-space: nowrap; }
+    .seller-sidebar a, .seller-sidebar span { flex: 0 0 auto; border: 1px solid var(--line); border-radius: 999px; padding: 8px 10px; text-decoration: none; color: var(--muted); background: white; font-size: .9rem; }
+    .seller-sidebar a[aria-current="page"] { background: var(--trust); color: white; border-color: var(--trust); }
+    .seller-main { min-width: 0; }
+    .seller-topline { display: grid; gap: 12px; padding: 8px 0 18px; border-bottom: 1px solid var(--line); }
+    .seller-status { display: flex; flex-wrap: wrap; gap: 8px; align-content: start; }
+    .seller-status span { border: 1px solid var(--line); background: var(--soft); border-radius: 999px; padding: 8px 10px; font-weight: 800; }
+    .seller-metrics, .seller-next-grid { display: grid; gap: 12px; margin-top: 16px; }
+    .seller-metrics article, .seller-next-grid article, .seller-panel { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 14px; }
+    .seller-metrics span { color: var(--muted); font-size: .86rem; }
+    .seller-metrics strong { display: block; margin-top: 6px; font-size: 1.25rem; overflow-wrap: anywhere; }
+    .seller-panel { margin-top: 16px; }
+    .seller-checklist { list-style: none; display: grid; gap: 10px; margin: 12px 0 0; padding: 0; }
+    .seller-checklist li { border-left: 4px solid var(--line); padding: 8px 0 8px 12px; }
+    .seller-checklist li.done { border-color: var(--trust); }
+    .seller-checklist li.current { border-color: var(--sun); }
+    .seller-checklist span, .seller-next-grid p { display: block; color: var(--muted); margin-top: 4px; line-height: 1.45; }
+    .catalogue-grid, .catalogue-list { display: grid; gap: 14px; margin-top: 16px; }
+    .catalogue-form { display: grid; gap: 12px; }
+    .catalogue-form.compact { margin-top: 12px; }
+    .catalogue-card .section-head { margin: 0; align-items: start; }
+    .seller-ai-panel ul { margin: 14px 0 0; padding-left: 18px; color: var(--muted); line-height: 1.55; }
+    .inline-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
+    .seller-filter-row, .order-action-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+    .seller-filter { border: 1px solid var(--line); border-radius: 999px; background: white; padding: 8px 10px; text-decoration: none; color: var(--muted); font-weight: 800; font-size: .9rem; }
+    .seller-filter.active { border-color: var(--trust); background: var(--trust); color: white; }
+    .seller-order-list, .seller-order-detail, .seller-payout-list { display: grid; gap: 12px; margin-top: 16px; }
+    .seller-order-card .section-head, .seller-payout-card .section-head { margin: 0; align-items: start; }
+    .order-status { border: 1px solid var(--line); border-radius: 999px; background: var(--soft); padding: 8px 10px; color: var(--trust); font-size: .86rem; font-weight: 850; white-space: nowrap; }
+    .seller-order-items { display: grid; gap: 8px; margin-top: 12px; }
+    .seller-order-items p, .order-status-strip { border-top: 1px solid var(--line); padding-top: 8px; }
+    .seller-order-items p { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; color: var(--muted); }
+    .seller-order-items strong { color: var(--ink); }
+    .order-status-strip { display: grid; gap: 6px; margin-top: 10px; color: var(--muted); font-size: .92rem; }
+    .order-detail-link { display: inline-flex; margin-top: 10px; }
+    button.primary, button.secondary { border: 0; cursor: pointer; font: inherit; }
+    button.secondary { border: 1px solid var(--line); }
+    .legal { max-width: 780px; margin: 0 auto; padding: 36px 16px; }
+    .legal section { margin-top: 28px; }
+    .legal h2 { font-size: 1.25rem; margin-bottom: 10px; }
+    .legal p, .legal li { color: var(--muted); line-height: 1.65; }
+    .legal ul, .legal ol { padding-left: 22px; }
+    .site-footer { width: min(1120px, 100%); margin: 36px auto 0; padding: 20px 16px 28px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 16px; color: var(--muted); font-size: .9rem; }
+    @media (min-width: 760px) {
+      main { padding: 28px; }
+      h1 { font-size: 4rem; }
+      .section-head { display: flex; gap: 16px; }
+      .product-detail { grid-template-columns: minmax(300px, 520px) 1fr; }
+      .info-grid { grid-template-columns: repeat(3, 1fr); }
+      .checkout-layout { grid-template-columns: minmax(360px, 1fr) 360px; align-items: start; }
+      .deal-layout { grid-template-columns: minmax(360px, 1fr) 420px; align-items: start; }
+      .field-row { grid-template-columns: 1fr 1fr; }
+      .seller-auth { grid-template-columns: minmax(340px, 1fr) 420px; align-items: start; }
+      .seller-shell { grid-template-columns: 220px 1fr; }
+      .seller-sidebar { display: grid; align-content: start; overflow: visible; border: 0; border-right: 1px solid var(--line); padding: 8px 16px 0 0; }
+      .seller-sidebar strong { margin: 0 0 10px; }
+      .seller-sidebar a, .seller-sidebar span { border-radius: 8px; }
+      .seller-topline { grid-template-columns: 1fr auto; align-items: start; }
+      .seller-metrics, .seller-next-grid { grid-template-columns: repeat(3, 1fr); }
+      .catalogue-grid { grid-template-columns: minmax(360px, 1fr) 360px; align-items: start; }
+      .order-status-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+<header class="site-brand"><a href="/" aria-label="Neo home"><span class="neo-mark"><img src="/assets/neo-logo.svg" alt=""></span></a></header>
+${body}
+<footer class="site-footer"><span>Neo</span><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></footer>
+</body>
+</html>`;
+}
+
+export function renderDocumentationHomePage(env: RuntimeEnv): string {
+  const publicUrl = publicSiteUrl(env);
+  const applicationUrl = env.APP_URL;
+  const serviceUrl = apiUrl(env);
+  const documentationUrl = docsUrl(env);
+
+  return pageShell(
+    "Neo documentation",
+    `<main class="legal">
+      <p class="eyebrow">Neo documentation</p>
+      <h1>Build and operate commerce with Neo.</h1>
+      <p class="lede">Neo is a WhatsApp-first commerce service for product discovery, seller catalogues, secure checkout, delivery coordination, and order support.</p>
+      <section><h2>Service surfaces</h2><ul>
+        <li><a href="${escapeAttr(publicUrl)}">shopwithneo.com</a> — product information, policies, and early access.</li>
+        <li><a href="${escapeAttr(applicationUrl)}">app.shopwithneo.com</a> — secure buyer, seller, and operations pages opened from Neo links.</li>
+        <li><a href="${escapeAttr(serviceUrl)}">api.shopwithneo.com</a> — provider callbacks and future partner APIs.</li>
+        <li><a href="${escapeAttr(documentationUrl)}">docs.shopwithneo.com</a> — this public service guide.</li>
+      </ul></section>
+      <section><h2>Current access model</h2><p>Buyer order pages use order-scoped WhatsApp magic links. Seller and operations pages use first-party WhatsApp authentication. Provider webhook endpoints require their configured signature or verification token. Neo does not publish private repository documentation, credentials, or unauthenticated administrative APIs here.</p></section>
+      <section><h2>Service status</h2><p>Automated systems can check <a href="${escapeAttr(new URL("/health", serviceUrl).toString())}">API health</a> and <a href="${escapeAttr(new URL("/ready", serviceUrl).toString())}">API readiness</a>. Provider-specific integration documentation will be added when a public partner API is available.</p></section>
+    </main>`,
+  );
+}
+
+export function renderPrivacyPolicyPage(): string {
+  return pageShell(
+    "Neo Privacy Policy",
+    `<main class="legal">
+      <p class="eyebrow">Effective 10 July 2026</p>
+      <h1>Neo Privacy Policy</h1>
+      <p class="lede">This notice explains how Neo handles personal information when buyers, sellers, creators, and support staff use our WhatsApp commerce and web services.</p>
+      <section><h2>Information we collect</h2><ul>
+        <li>Names, WhatsApp phone numbers, account roles, and seller business information.</li>
+        <li>WhatsApp messages and the conversation state needed to understand and complete requests.</li>
+        <li>Catalogue, order, delivery-address, payment-status, shipment, review, payout, and support-case information.</li>
+        <li>Receipts or dispute evidence you choose to upload. Neo does not collect or store raw card details.</li>
+        <li>Security, audit, webhook, and service-health records needed to operate and protect the service.</li>
+      </ul></section>
+      <section><h2>How we use information</h2><p>We use this information to create accounts and shops, recommend products, process orders and payments, coordinate delivery, provide seller tools and support, prevent abuse, keep required records, and improve Neo.</p></section>
+      <section><h2>Who receives information</h2><p>We share only what is needed with the buyer or seller involved in a transaction and with service providers that run Neo, including Meta for WhatsApp messaging, OpenAI for constrained conversation planning, Paystack for hosted payments, storage providers, hosting providers, and couriers once live delivery is available. Those providers process information under their own terms and safeguards.</p></section>
+      <section><h2>Retention and security</h2><p>We retain information only as long as needed for the service, fraud prevention, disputes, accounting, and legal obligations. Access is restricted by role, sensitive uploads are private, provider callbacks are signature-checked, and important actions are audited. No internet service can guarantee absolute security.</p></section>
+      <section><h2>Your choices and rights</h2><p>You may ask to access, correct, object to processing of, or delete your personal information. You may also withdraw optional marketing consent. Start a request using the instructions on our <a href="/data-deletion">data deletion page</a>. Some transaction or security records may be retained where the law requires or permits it.</p></section>
+      <section><h2>Changes</h2><p>We may update this notice as Neo and its providers change. The effective date above identifies the current version.</p></section>
+    </main>`,
+  );
+}
+
+export function renderTermsPage(): string {
+  return pageShell(
+    "Neo Terms of Service",
+    `<main class="legal">
+      <p class="eyebrow">Effective 10 July 2026</p>
+      <h1>Neo Terms of Service</h1>
+      <p class="lede">These terms apply when you use Neo to discover, sell, order, pay for, fulfil, or support products through WhatsApp and the web.</p>
+      <section><h2>Marketplace roles</h2><p>Neo provides commerce software and coordinates service providers. Sellers remain responsible for their products, descriptions, prices, stock, fulfilment, required licences, and compliance with applicable law. Buyers must provide accurate order and delivery information.</p></section>
+      <section><h2>Orders and payments</h2><p>An order is subject to stock and seller acceptance. Payments use hosted or provider-managed payment rails; Neo does not store raw card details. Payment confirmation must come from the payment provider or an authorised reconciliation review before fulfilment proceeds.</p></section>
+      <section><h2>Delivery, returns, and disputes</h2><p>Delivery estimates are not guarantees. Product-specific return terms and applicable consumer rights still apply. Buyers should report a problem promptly through the protected order page and provide truthful evidence. Neo may hold payouts while a dispute or fraud review is open.</p></section>
+      <section><h2>Acceptable use</h2><p>You must not use Neo for unlawful, deceptive, infringing, abusive, or fraudulent activity; impersonate another person or business; interfere with the service; or attempt to access another user's private information.</p></section>
+      <section><h2>Availability and liability</h2><p>Neo depends on third-party messaging, payment, hosting, storage, and delivery services. We work to keep the service reliable but cannot promise uninterrupted availability. Nothing in these terms removes rights or liabilities that cannot legally be excluded.</p></section>
+      <section><h2>Privacy and changes</h2><p>Our <a href="/privacy">Privacy Policy</a> explains our data practices. We may update these terms as Neo changes and will identify the current version by its effective date.</p></section>
+    </main>`,
+  );
+}
+
+export function renderDataDeletionPage(): string {
+  return pageShell(
+    "Delete your Neo data",
+    `<main class="legal">
+      <p class="eyebrow">Privacy request</p>
+      <h1>Delete your Neo data</h1>
+      <p class="lede">You can request deletion of personal information connected to your Neo WhatsApp number.</p>
+      <section><h2>How to request deletion</h2><ol>
+        <li>Open the official Neo WhatsApp conversation you used for Neo.</li>
+        <li>Send the exact message <strong>Delete my Neo data</strong> from that same phone number.</li>
+        <li>Complete the identity or order verification requested by Neo support.</li>
+        <li>Keep the confirmation reference sent after your request is accepted.</li>
+      </ol></section>
+      <section><h2>What happens next</h2><p>Neo will delete or de-identify eligible personal information after verification and normally complete the request within 30 days. We may retain limited transaction, dispute, fraud-prevention, audit, or legal records where required or permitted by law. Information held independently by Meta, payment providers, sellers, or other providers is governed by their own deletion processes.</p></section>
+      <section><h2>Need another privacy request?</h2><p>Use the same verified WhatsApp conversation to request access or correction, object to processing, or withdraw optional marketing consent.</p></section>
+    </main>`,
+  );
+}
+
+function htmlResponse(body: string): WebResponse {
+  return { status: 200, contentType: "text/html; charset=utf-8", body };
+}
+
+function redirectResponse(location: string, headers: Record<string, string> = {}): WebResponse {
+  return {
+    status: 303,
+    contentType: "text/html; charset=utf-8",
+    headers: { Location: location, ...headers },
+    body: pageShell("Redirecting", `<main><p class="empty">Redirecting to <a href="${escapeAttr(location)}">${escapeHtml(location)}</a>.</p></main>`),
+  };
+}
+
+function notFoundResponse(message: string): WebResponse {
+  return { status: 404, contentType: "text/html; charset=utf-8", body: pageShell("Not found", `<main><p class="empty">${escapeHtml(message)}</p></main>`) };
+}
+
+function serverErrorResponse(message: string): WebResponse {
+  return { status: 500, contentType: "text/html; charset=utf-8", body: pageShell("Server setup needed", `<main><p class="error" role="alert">${escapeHtml(message)}</p></main>`) };
+}
+
+function forbiddenResponse(message: string): WebResponse {
+  return { status: 403, contentType: "text/html; charset=utf-8", body: pageShell("Sign in required", `<main><p class="error" role="alert">${escapeHtml(message)}</p></main>`) };
+}
+
+function adminHasRole(session: AdminSessionContext, roles: readonly UserRole[]): boolean {
+  return roles.includes(session.role);
+}
+
+function csrfInput(token: string | undefined): string {
+  return token ? `<input type="hidden" name="${CSRF_FIELD_NAME}" value="${escapeAttr(token)}">` : "";
+}
+
+function csrfFailureResponse(rawBody: WebRequestBody, session: { session: { id: string } }, secret: string | undefined, contentType?: string): WebResponse | undefined {
+  const form = parseIncomingForm(rawBody, contentType);
+  return validCsrfToken(form.get(CSRF_FIELD_NAME), session.session.id, secret) ? undefined : forbiddenResponse("Security check failed. Refresh the page and try again.");
+}
+
+function csrfTokenForSession(sessionId: string, secret: string | undefined): string {
+  return `${sessionId}.${csrfSignature(sessionId, secret)}`;
+}
+
+function validCsrfToken(token: string | null, sessionId: string, secret: string | undefined): boolean {
+  if (!token) {
+    return false;
+  }
+
+  return safeEqual(token, csrfTokenForSession(sessionId, secret));
+}
+
+function csrfSignature(sessionId: string, secret: string | undefined): string {
+  return createHmac("sha256", required(secret, "AUTH_SESSION_SECRET")).update(`csrf:${sessionId}`).digest("base64url");
+}
+
+function safeEqual(left: string, right: string): boolean {
+  const leftBuffer = Buffer.from(left);
+  const rightBuffer = Buffer.from(right);
+  return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+type ParsedIncomingForm = {
+  files: Map<string, IncomingUploadFile>;
+  get(name: string): string | null;
+};
+
+async function privateUploadResponse(db: AppDatabase, storage: UploadStorage, uploadId: string, constraint: { orderId?: string } = {}): Promise<WebResponse> {
+  const upload = findPrivateUpload(db, uploadId);
+
+  if (!upload) {
+    return notFoundResponse("We could not find that uploaded file.");
+  }
+
+  if (constraint.orderId && upload.orderId !== constraint.orderId) {
+    return forbiddenResponse("That uploaded file is not linked to this order.");
+  }
+
+  return {
+    status: 200,
+    contentType: upload.contentType,
+    body: await storage.get(upload.storageKey),
+    headers: {
+      "Cache-Control": "private, no-store",
+      "Content-Disposition": `inline; filename="${headerFileName(upload.originalName)}"`,
+    },
+  };
+}
+
+function parseIncomingForm(rawBody: WebRequestBody, contentType: string | undefined): ParsedIncomingForm {
+  if (Buffer.isBuffer(rawBody) && contentType?.toLowerCase().startsWith("multipart/form-data")) {
+    return parseMultipartForm(rawBody, contentType);
+  }
+
+  const fields = new URLSearchParams(bodyText(rawBody));
+  return { files: new Map(), get: (name) => fields.get(name) };
+}
+
+function parseMultipartForm(rawBody: Buffer, contentType: string): ParsedIncomingForm {
+  const boundary = multipartBoundary(contentType);
+  const fields = new URLSearchParams();
+  const files = new Map<string, IncomingUploadFile>();
+
+  for (let part of rawBody.toString("latin1").split(`--${boundary}`)) {
+    if (!part || part === "--" || part === "--\r\n") {
+      continue;
+    }
+
+    if (part.startsWith("\r\n")) part = part.slice(2);
+    if (part.endsWith("\r\n")) part = part.slice(0, -2);
+    if (part.endsWith("--")) part = part.slice(0, -2);
+
+    const headerEnd = part.indexOf("\r\n\r\n");
+    if (headerEnd < 0) {
+      continue;
+    }
+
+    const headers = multipartHeaders(part.slice(0, headerEnd));
+    const disposition = headers.get("content-disposition") ?? "";
+    const name = multipartDispositionValue(disposition, "name");
+    if (!name) {
+      continue;
+    }
+
+    const content = part.slice(headerEnd + 4);
+    const fileName = multipartDispositionValue(disposition, "filename");
+
+    if (fileName !== undefined) {
+      files.set(name, {
+        contentType: headers.get("content-type") ?? "application/octet-stream",
+        data: Buffer.from(content, "latin1"),
+        fileName,
+      });
+    } else {
+      fields.append(name, Buffer.from(content, "latin1").toString("utf8"));
+    }
+  }
+
+  return { files, get: (name) => fields.get(name) };
+}
+
+function requiredFormFile(form: ParsedIncomingForm, name: string, label: string): IncomingUploadFile {
+  const file = form.files.get(name);
+
+  if (!file?.fileName || file.data.byteLength === 0) {
+    throw new Error(`${label} is required.`);
+  }
+
+  return file;
+}
+
+function bodyText(rawBody: WebRequestBody | undefined): string {
+  return Buffer.isBuffer(rawBody) ? rawBody.toString("utf8") : rawBody ?? "";
+}
+
+function requestUploadStorage(env: RuntimeEnv, request: WebRequestContext | undefined): UploadStorage {
+  return request?.uploadStorage ?? createUploadStorageFromEnv(env);
+}
+
+function orderUploadHref(order: Pick<OrderRecord, "orderNumber">, storedPath: string): string {
+  const uploadId = privateUploadIdFromPath(storedPath);
+  return uploadId ? `/orders/${encodeURIComponent(order.orderNumber)}/uploads/${encodeURIComponent(uploadId)}` : storedPath;
+}
+
+function adminUploadHref(storedPath: string): string {
+  const uploadId = privateUploadIdFromPath(storedPath);
+  return uploadId ? `/admin/uploads/${encodeURIComponent(uploadId)}` : storedPath;
+}
+
+function multipartBoundary(contentType: string): string {
+  const match = /(?:^|;\s*)boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
+  const boundary = match?.[1] ?? match?.[2];
+
+  if (!boundary) {
+    throw new Error("Multipart form is missing a boundary.");
+  }
+
+  return boundary;
+}
+
+function multipartHeaders(headerBlock: string): Map<string, string> {
+  const headers = new Map<string, string>();
+
+  for (const line of headerBlock.split("\r\n")) {
+    const separator = line.indexOf(":");
+    if (separator > 0) {
+      headers.set(line.slice(0, separator).trim().toLowerCase(), line.slice(separator + 1).trim());
+    }
+  }
+
+  return headers;
+}
+
+function multipartDispositionValue(disposition: string, name: string): string | undefined {
+  const match = new RegExp(`${name}="([^"]*)"`).exec(disposition);
+  return match?.[1];
+}
+
+function headerFileName(value: string): string {
+  return value.replace(/["\\\r\n]/g, "_");
+}
+
+function parseCheckoutForm(rawBody: string): CheckoutInput {
+  const form = new URLSearchParams(rawBody);
+  const paymentMethod = required(form.get("paymentMethod") ?? undefined, "Payment method");
+
+  if (!isPaymentMethod(paymentMethod)) {
+    throw new Error("Choose a supported payment method.");
+  }
+
+  return {
+    buyerName: required(form.get("buyerName") ?? undefined, "Full name"),
+    phoneNumber: requiredPhone(form.get("phoneNumber") ?? undefined),
+    line1: required(form.get("line1") ?? undefined, "Street address"),
+    city: required(form.get("city") ?? undefined, "City"),
+    state: required(form.get("state") ?? undefined, "State"),
+    quantity: checkoutQuantity(Number(form.get("quantity") ?? "1")),
+    paymentMethod,
+    affiliateCode: optionalText(form.get("affiliateCode") ?? undefined),
+  };
+}
+
+function checkoutQuantity(value: number | undefined, availableForSale?: number): number {
+  const quantity = value ?? 1;
+  if (!Number.isInteger(quantity) || quantity < 1) throw new Error("Quantity must be a positive whole number.");
+  if (availableForSale !== undefined && quantity > availableForSale) throw new Error(`Only ${availableForSale} currently available.`);
+  return quantity;
+}
+
+function parseGroupDealJoinForm(rawBody: string): GroupDealJoinInput {
+  const form = new URLSearchParams(rawBody);
+
+  return {
+    buyerName: required(form.get("buyerName") ?? undefined, "Full name"),
+    phoneNumber: requiredPhone(form.get("phoneNumber") ?? undefined),
+    line1: required(form.get("line1") ?? undefined, "Street address"),
+    city: required(form.get("city") ?? undefined, "City"),
+    state: required(form.get("state") ?? undefined, "State"),
+  };
+}
+
+function parseSellerWaitlistForm(rawBody: string): SellerWaitlistInput {
+  const form = new URLSearchParams(rawBody);
+
+  return {
+    phoneNumber: required(form.get("phoneNumber") ?? undefined, "WhatsApp phone"),
+    consent: form.get("consent") === "yes",
+    source: optionalText(form.get("source") ?? undefined),
+  };
+}
+
+function parseDisputeForm(rawBody: WebRequestBody, contentType: string | undefined): DisputeFormInput {
+  const form = parseIncomingForm(rawBody, contentType);
+  const type = required(form.get("issueType") ?? undefined, "Issue type");
+
+  if (!isDisputeType(type)) {
+    throw new Error("Choose a supported issue type.");
+  }
+
+  return {
+    buyerPhoneNumber: requiredPhone(form.get("buyerPhoneNumber") ?? undefined),
+    type,
+    buyerClaim: required(form.get("buyerClaim") ?? undefined, "Issue details"),
+    evidenceFile: requiredFormFile(form, "evidenceFile", "Evidence file"),
+  };
+}
+
+function parseSellerProductForm(form: URLSearchParams) {
+  const imageUrl = form.get("imageUrl")?.trim();
+
+  return {
+    title: required(form.get("title") ?? undefined, "Product title"),
+    category: required(form.get("category") ?? undefined, "Product category"),
+    description: form.get("description")?.trim() || undefined,
+    images: imageUrl ? [imageUrl] : [],
+    price: parseNairaInput(form.get("priceNaira") ?? undefined, "Product price"),
+    stock: parseWholeNumberInput(form.get("stock") ?? undefined, "Stock"),
+    variantName: required(form.get("variantName") ?? undefined, "Variant name"),
+    sku: form.get("sku")?.trim() || undefined,
+  };
+}
+
+function parseOrderStatusFilter(value: string | null): OrderStatus | undefined {
+  if (!value) {
+    return undefined;
+  }
+
+  return isOrderStatus(value) ? value : undefined;
+}
+
+function mockCatalogueSuggestion(input: ReturnType<typeof parseSellerProductForm>, page: SellerCataloguePage): Record<string, unknown> {
+  return {
+    provider: "mock",
+    source: "seller_dashboard",
+    suggestedTitle: input.title,
+    suggestedCategory: input.category || page.merchant.category,
+    note: "Keep the title searchable, price in naira, and stock current.",
+  };
+}
+
+function parseNairaInput(value: string | undefined, label: string): number {
+  const raw = required(value, label).replace(/[₦,\s]/g, "");
+  const amount = Number(raw);
+
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new Error(`${label} must be a valid naira amount.`);
+  }
+
+  return Math.round(amount * 100);
+}
+
+function parseWholeNumberInput(value: string | undefined, label: string): number {
+  const raw = required(value, label);
+  const amount = Number(raw);
+
+  if (!Number.isSafeInteger(amount) || amount < 0) {
+    throw new Error(`${label} must be a whole number.`);
+  }
+
+  return amount;
+}
+
+function findOrCreateBuyer(db: AppDatabase, phoneNumber: string, buyerName: string): UserRecord {
+  const existing = findUserByPhoneNumber(db, phoneNumber);
+
+  if (existing) {
+    return existing.roles.includes("buyer") ? existing : addUserRole(db, existing.id, "buyer");
+  }
+
+  return createUser(db, {
+    phoneNumber,
+    name: buyerName,
+    roles: ["buyer"],
+  });
+}
+
+function productPath(page: PublicProductPage, affiliateCode?: string): string {
+  const path = `/stores/${encodeURIComponent(page.store.slug)}/products/${encodeURIComponent(page.selected.product.id)}`;
+  return affiliateCode ? `${path}?ref=${encodeURIComponent(affiliateCode)}` : path;
+}
+
+function checkoutPath(page: PublicProductPage, affiliateCode?: string): string {
+  const path = `${productPath(page)}/checkout`;
+  return affiliateCode ? `${path}?ref=${encodeURIComponent(affiliateCode)}` : path;
+}
+
+function groupDealPath(page: Pick<GroupDealPage, "deal">): string {
+  return `/deals/${encodeURIComponent(page.deal.code)}`;
+}
+
+function whatsappLink(phoneNumber: string, text: string): string {
+  return `https://wa.me/${phoneNumber.replace(/\D/g, "")}?text=${encodeURIComponent(text)}`;
+}
+
+function whatsappShareLink(text: string): string {
+  return `https://wa.me/?text=${encodeURIComponent(text)}`;
+}
+
+function formatPrice(amountMinor: number, currency: string): string {
+  return `${currency} ${(amountMinor / 100).toLocaleString("en-NG", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function nairaInputValue(amountMinor: number): string {
+  return String(amountMinor / 100);
+}
+
+function safeImageUrl(value: string | undefined): string | undefined {
+  if (!value) {
+    return undefined;
+  }
+
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) ? url.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function titleCase(value: string): string {
+  return value
+    .replaceAll("_", " ")
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function orderTrackingPath(order: Pick<OrderRecord, "orderNumber">): string {
+  return `/orders/${encodeURIComponent(order.orderNumber)}`;
+}
+
+function orderDisputePath(order: Pick<OrderRecord, "orderNumber">): string {
+  return `/orders/${encodeURIComponent(order.orderNumber)}/dispute`;
+}
+
+function orderReceiptPath(order: Pick<OrderRecord, "orderNumber">): string {
+  return `/orders/${encodeURIComponent(order.orderNumber)}/receipt`;
+}
+
+function orderReviewPath(order: Pick<OrderRecord, "orderNumber">): string {
+  return `/orders/${encodeURIComponent(order.orderNumber)}/review`;
+}
+
+function disputeTypeOption(type: DisputeType): string {
+  return `<label class="chip"><input name="issueType" type="radio" value="${escapeAttr(type)}" required> ${escapeHtml(disputeTypeLabel(type))}</label>`;
+}
+
+function disputeTypeLabel(type: DisputeType): string {
+  const labels: Record<DisputeType, string> = {
+    wrong_item: "Wrong item",
+    damaged: "Damaged item",
+    not_delivered: "Not delivered",
+    late_delivery: "Late delivery",
+    fake_product: "Fake product",
+    missing_item: "Missing item",
+    other: "Other issue",
+  };
+  return labels[type];
+}
+
+function returnCaseReference(returnCase: Pick<ReturnCaseRecord, "id">): string {
+  return `DP-${returnCase.id.replaceAll("-", "").slice(0, 8).toUpperCase()}`;
+}
+
+function trackingLead(page: OrderTrackingPage): string {
+  if (page.shipment?.status === "delivered") {
+    return `Delivered from ${page.store.name}. If anything is wrong, message support while the return window is open.`;
+  }
+
+  if (page.shipment) {
+    return `Your order from ${page.store.name} is with ${titleCase(page.shipment.provider)} delivery. We will update each step here.`;
+  }
+
+  if (page.payment?.status === "confirmed") {
+    return `Payment is confirmed. ${page.store.name} is preparing dispatch.`;
+  }
+
+  return `We are waiting for payment confirmation before ${page.store.name} dispatches this order.`;
+}
+
+function paymentStatusCopy(payment: PaymentRecord | undefined): string {
+  if (!payment) {
+    return "Payment has not started yet.";
+  }
+
+  if (payment.status === "confirmed") {
+    return `Confirmed${payment.confirmedAt ? ` on ${formatDateTime(payment.confirmedAt)}` : ""}.`;
+  }
+
+  if (payment.status === "pending") {
+    return "Waiting for transfer confirmation. Pay the exact amount and use the order reference.";
+  }
+
+  return `${titleCase(payment.status)}. Message support if you already paid.`;
+}
+
+function paymentProofPanel(page: OrderTrackingPage, csrfToken?: string): string {
+  const payment = page.payment;
+
+  if (!payment) {
+    return "";
+  }
+
+  const receipt = page.paymentReceipt;
+
+  if (payment.status === "confirmed") {
+    return `
+      <section class="seller-panel">
+        <div class="section-head">
+          <div>
+            <h2>Payment proof</h2>
+            <p>${receipt?.status === "confirmed" ? "Receipt reviewed and payment confirmed." : "Payment confirmed by Neo."}</p>
+          </div>
+          ${receipt ? `<a class="secondary" href="${escapeAttr(orderUploadHref(page.order, receipt.receiptUrl))}">View receipt</a>` : ""}
+        </div>
+      </section>
+    `;
+  }
+
+  if (receipt?.status === "pending_review") {
+    return `
+      <section class="seller-panel">
+        <div class="section-head">
+          <div>
+            <h2>Payment proof</h2>
+            <p>Receipt uploaded on ${escapeHtml(formatDateTime(receipt.submittedAt))}. Neo ops is reviewing it before fulfillment moves forward.</p>
+          </div>
+          <a class="secondary" href="${escapeAttr(orderUploadHref(page.order, receipt.receiptUrl))}">View receipt</a>
+        </div>
+      </section>
+    `;
+  }
+
+  const rejectedCopy = receipt?.status === "rejected" ? `<p class="error" role="alert">Receipt rejected${receipt.reviewNote ? `: ${escapeHtml(receipt.reviewNote)}` : "."}</p>` : "";
+
+  return `
+    <section class="seller-panel">
+      <div class="section-head">
+        <div>
+          <h2>Payment proof</h2>
+          <p>Upload a clear receipt after bank transfer. Neo reviews it before marking payment confirmed.</p>
+        </div>
+      </div>
+      ${rejectedCopy}
+      <form class="checkout-form" method="post" action="${escapeAttr(orderReceiptPath(page.order))}" enctype="multipart/form-data">
+        ${csrfInput(csrfToken)}
+        <label>Receipt file <input name="receiptFile" type="file" accept="image/jpeg,image/png,image/webp,application/pdf" required></label>
+        <p class="muted">JPG, PNG, WEBP, or PDF. Files are stored privately for Neo review.</p>
+        <button class="primary submit" type="submit">Submit payment proof</button>
+      </form>
+    </section>
+  `;
+}
+
+function orderReviewPanel(page: OrderTrackingPage, csrfToken?: string): string {
+  if (page.review) {
+    return `
+      <section class="seller-panel">
+        <div class="section-head">
+          <div>
+            <h2>Your review</h2>
+            <p>${escapeHtml(ratingCopy(page.review.rating))}${page.review.comment ? ` - ${escapeHtml(page.review.comment)}` : ""}</p>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  if (!["delivered", "completed"].includes(page.order.status)) {
+    return "";
+  }
+
+  return `
+    <section class="seller-panel">
+      <div class="section-head">
+        <div>
+          <h2>Review this order</h2>
+          <p>Help the next buyer understand the seller, item, and delivery experience.</p>
+        </div>
+      </div>
+      <form class="checkout-form" method="post" action="${escapeAttr(orderReviewPath(page.order))}">
+        ${csrfInput(csrfToken)}
+        <label>Rating
+          <select name="rating" required>
+            <option value="">Choose rating</option>
+            <option value="5">5 - Excellent</option>
+            <option value="4">4 - Good</option>
+            <option value="3">3 - Okay</option>
+            <option value="2">2 - Poor</option>
+            <option value="1">1 - Bad</option>
+          </select>
+        </label>
+        <label>Comment <textarea name="comment" maxlength="500" rows="3" placeholder="Short note for future buyers"></textarea></label>
+        <button class="primary submit" type="submit">Submit review</button>
+      </form>
+    </section>
+  `;
+}
+
+function deliveryStatusCopy(page: OrderTrackingPage): string {
+  if (!page.shipment) {
+    return page.payment?.status === "confirmed" ? "Courier not assigned yet. The seller is preparing dispatch." : "Courier is assigned after payment confirmation.";
+  }
+
+  return `${titleCase(page.shipment.status)}. Tracking ${page.shipment.trackingNumber}. Estimated ${page.shipment.promisedDeliveryWindow}.`;
+}
+
+function trackingTimeline(page: OrderTrackingPage): string {
+  const items = [
+    timelineItem("Order created", formatDateTime(page.order.createdAt), "done"),
+    timelineItem(paymentTimelineTitle(page.payment), paymentTimelineText(page.payment), page.payment?.status === "confirmed" ? "done" : "current"),
+  ];
+
+  if (page.shipment) {
+    items.push(timelineItem("Courier assigned", `${page.shipment.trackingNumber} - ${page.shipment.promisedDeliveryWindow}`, "done"));
+
+    for (const event of page.trackingEvents) {
+      const description = event.location ? `${event.description} - ${event.location}` : event.description;
+      items.push(timelineItem(titleCase(event.status), `${description}. ${formatDateTime(event.occurredAt)}`, event.status === "delivered" ? "done" : "current"));
+    }
+  } else {
+    items.push(timelineItem("Courier assignment", "We will show pickup and delivery updates once dispatch starts.", "pending"));
+  }
+
+  return `<ol class="timeline">${items.join("")}</ol>`;
+}
+
+function paymentTimelineTitle(payment: PaymentRecord | undefined): string {
+  if (payment?.status === "confirmed") {
+    return "Payment confirmed";
+  }
+
+  if (payment) {
+    return "Payment pending";
+  }
+
+  return "Payment not started";
+}
+
+function paymentTimelineText(payment: PaymentRecord | undefined): string {
+  if (!payment) {
+    return "No payment record yet.";
+  }
+
+  if (payment.status === "confirmed") {
+    return payment.confirmedAt ? formatDateTime(payment.confirmedAt) : "Confirmed by Neo.";
+  }
+
+  return `Reference ${payment.neoReference}`;
+}
+
+function timelineItem(title: string, text: string, status: "done" | "current" | "pending"): string {
+  return `<li class="${status}"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(text)}</span></li>`;
+}
+
+function formatDateTime(value: string): string {
+  return new Intl.DateTimeFormat("en-NG", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "Africa/Lagos",
+  }).format(new Date(value));
+}
+
+function escapeHtml(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
+function escapeAttr(value: string): string {
+  return escapeHtml(value);
+}
+
+function required(value: string | undefined, label: string): string {
+  const trimmed = value?.trim();
+
+  if (!trimmed) {
+    throw new Error(`${label} is required.`);
+  }
+
+  return trimmed;
+}
+
+function optionalText(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function requiredPhone(value: string | undefined): string {
+  return normalizeNigerianWhatsAppPhone(required(value, "WhatsApp phone"));
+}

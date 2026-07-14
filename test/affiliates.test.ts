@@ -1,0 +1,380 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { auditLogsForEntity } from "../src/audit";
+import {
+  affiliateLinkTargetByCode,
+  attributeOrderToAffiliateLink,
+  attributionEventsForOrder,
+  createAffiliateCampaign,
+  createAffiliateLink,
+  recordAffiliateClick,
+} from "../src/affiliates";
+import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
+import { createMerchant, createStore, createUser } from "../src/commerce";
+import { createCreatorProfile } from "../src/creators";
+import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openReturnCase } from "../src/disputes";
+import type { RuntimeEnv } from "../src/env";
+import { createOrderFromVariant, getOrder, transitionOrderStatus } from "../src/orders";
+import { initiatePayment, processPaymentWebhook } from "../src/payments";
+import { calculateCreatorCommission, creatorPayoutForOrder, creatorPayoutsForCreator } from "../src/payouts";
+import { createPrivateUploadPath } from "./helpers/private-upload";
+
+test("creates merchant campaigns, links creator codes, and records clicks", () => {
+  withAffiliateDb((db) => {
+    const fixture = createAffiliateFixture(db);
+    const campaign = createAffiliateCampaign(db, {
+      actor: { actorType: "user", actorId: fixture.ownerId },
+      merchantId: fixture.merchantId,
+      title: "Beauty creator launch",
+      productIds: [fixture.productId],
+      commissionType: "percentage",
+      commissionValue: 1_000,
+    });
+    const link = createAffiliateLink(db, {
+      actor: { actorType: "user", actorId: fixture.ownerId },
+      campaignId: campaign.id,
+      creatorId: fixture.creatorId,
+      code: "AdaGlow10",
+    });
+    const target = affiliateLinkTargetByCode(db, "adaglow10");
+    const click = recordAffiliateClick(db, "adaglow10", { surface: "test" });
+    const campaignLogs = auditLogsForEntity(db, "campaign", campaign.id);
+    const linkLogs = auditLogsForEntity(db, "affiliate_link", link.id);
+
+    assert.equal(campaign.productIds[0], fixture.productId);
+    assert.equal(link.code, "adaglow10");
+    assert.equal(link.url, "/r/adaglow10");
+    assert.equal(target?.productId, fixture.productId);
+    assert.equal(target?.storeSlug, fixture.storeSlug);
+    assert.equal(click?.eventType, "click");
+    assert.equal(campaignLogs.at(-1)?.action, "affiliate_campaign.created");
+    assert.equal(linkLogs.at(-1)?.action, "affiliate_link.created");
+  });
+});
+
+test("validates campaign commission and product ownership rules", () => {
+  withAffiliateDb((db) => {
+    const fixture = createAffiliateFixture(db);
+    const other = createAffiliateFixture(db, "+2348095550000", "Other Store");
+
+    assert.throws(
+      () =>
+        createAffiliateCampaign(db, {
+          actor: { actorType: "user", actorId: fixture.ownerId },
+          merchantId: fixture.merchantId,
+          title: "Too rich",
+          productIds: [fixture.productId],
+          commissionType: "percentage",
+          commissionValue: 10_001,
+        }),
+      /10000 basis points/,
+    );
+    assert.throws(
+      () =>
+        createAffiliateCampaign(db, {
+          actor: { actorType: "user", actorId: fixture.ownerId },
+          merchantId: fixture.merchantId,
+          title: "Wrong stock",
+          productIds: [other.productId],
+          commissionType: "fixed",
+          commissionValue: 500_00,
+        }),
+      /belong to the merchant/,
+    );
+  });
+});
+
+test("calculates creator commission from campaign products", () => {
+  const order = {
+    items: [
+      { productId: "campaign-product", priceSnapshot: 10_000_00, quantity: 2 },
+      { productId: "other-product", priceSnapshot: 5_000_00, quantity: 1 },
+    ],
+  };
+
+  assert.equal(
+    calculateCreatorCommission({ commissionType: "percentage", commissionValue: 1_250, productIds: ["campaign-product"] }, order),
+    2_500_00,
+  );
+  assert.equal(calculateCreatorCommission({ commissionType: "fixed", commissionValue: 750_00, productIds: ["campaign-product"] }, order), 750_00);
+  assert.throws(
+    () => calculateCreatorCommission({ commissionType: "percentage", commissionValue: 1_000, productIds: ["missing-product"] }, order),
+    /commissionable campaign product/,
+  );
+});
+
+test("attributes an order only when the order contains a campaign product", () => {
+  withAffiliateDb((db) => {
+    const fixture = createAffiliateFixture(db);
+    const other = createAffiliateFixture(db, "+2348095551111", "Other Store");
+    const buyer = createUser(db, { phoneNumber: "+2348092223333", roles: ["buyer"], name: "Buyer" });
+    const campaign = createAffiliateCampaign(db, {
+      actor: { actorType: "user", actorId: fixture.ownerId },
+      merchantId: fixture.merchantId,
+      title: "Beauty creator launch",
+      productIds: [fixture.productId],
+      commissionType: "fixed",
+      commissionValue: 750_00,
+    });
+    const link = createAffiliateLink(db, {
+      actor: { actorType: "user", actorId: fixture.ownerId },
+      campaignId: campaign.id,
+      creatorId: fixture.creatorId,
+      code: "glow-buyer",
+    });
+    const order = createOrderFromVariant(db, {
+      buyerId: buyer.id,
+      merchantId: fixture.merchantId,
+      storeId: fixture.storeId,
+      productVariantId: fixture.variantId,
+      quantity: 1,
+      actor: { actorType: "user", actorId: buyer.id },
+    });
+    const otherOrder = createOrderFromVariant(db, {
+      buyerId: buyer.id,
+      merchantId: other.merchantId,
+      storeId: other.storeId,
+      productVariantId: other.variantId,
+      quantity: 1,
+      actor: { actorType: "user", actorId: buyer.id },
+    });
+
+    const attributed = attributeOrderToAffiliateLink(db, {
+      actor: { actorType: "user", actorId: buyer.id },
+      affiliateLinkId: link.id,
+      orderId: order.id,
+      buyerId: buyer.id,
+    });
+    const events = attributionEventsForOrder(db, order.id);
+    const orderLogs = auditLogsForEntity(db, "order", order.id);
+
+    assert.equal(getOrder(db, order.id).attributionId, link.id);
+    assert.equal(attributed.event.eventType, "order_created");
+    assert.equal(events.length, 1);
+    assert.equal(orderLogs.at(-1)?.action, "creator_order_attributed");
+    assert.throws(
+      () =>
+        attributeOrderToAffiliateLink(db, {
+          actor: { actorType: "user", actorId: buyer.id },
+          affiliateLinkId: link.id,
+          orderId: otherOrder.id,
+          buyerId: buyer.id,
+        }),
+      /does not contain a product/,
+    );
+  });
+});
+
+test("creates creator payout after attributed payment and marks it eligible after completion", () => {
+  withAffiliateDb((db) => {
+    const { creatorId, order, payment } = createAttributedPaidOrder(db);
+
+    const pending = creatorPayoutForOrder(db, order.id);
+
+    assert.equal(pending?.recipientType, "creator");
+    assert.equal(pending?.amount, 1_850_00);
+    assert.equal(pending?.paymentId, payment.id);
+    assert.equal(pending?.status, "pending");
+    assert.match(pending?.reason ?? "", /return window/);
+    assert.equal(creatorPayoutsForCreator(db, creatorId).length, 1);
+
+    for (const status of ["accepted", "preparing", "ready_for_dispatch", "dispatched", "in_transit", "delivered", "completed"] as const) {
+      transitionOrderStatus(db, order.id, status, { actorType: "system", actorId: "creator-payout-test" });
+    }
+
+    const eligible = creatorPayoutForOrder(db, order.id);
+    const logs = auditLogsForEntity(db, "payout", eligible?.id ?? "");
+
+    assert.equal(eligible?.id, pending?.id);
+    assert.equal(eligible?.status, "eligible");
+    assert.match(eligible?.reason ?? "", /creator commission/);
+    assert.equal(logs.at(0)?.action, "payout.created");
+    assert.equal(logs.at(-1)?.action, "payout.status_changed");
+  });
+});
+
+test("holds creator payout when an attributed order enters dispute review", async () => {
+  await withAffiliateDbAsync(async (db) => {
+    const { buyerId, buyerPhoneNumber, order } = createAttributedPaidOrder(db);
+    const pending = creatorPayoutForOrder(db, order.id);
+    const evidencePath = await createPrivateUploadPath(db, testEnv, {
+      orderId: order.id,
+      ownerUserId: buyerId,
+      purpose: "dispute_evidence",
+    });
+
+    openReturnCase(db, {
+      orderId: order.id,
+      buyerPhoneNumber,
+      type: "wrong_item",
+      buyerClaim: "The item delivered is different from the listing.",
+      evidenceUrls: [evidencePath],
+    });
+
+    const held = creatorPayoutForOrder(db, order.id);
+
+    assert.equal(pending?.status, "pending");
+    assert.equal(getOrder(db, order.id).status, "disputed");
+    assert.equal(held?.id, pending?.id);
+    assert.equal(held?.status, "held");
+    assert.match(held?.reason ?? "", /dispute or refund review/);
+  });
+});
+
+function createAffiliateFixture(db: AppDatabase, phoneNumber = "+2348091112222", storeName = "Ada Beauty Store") {
+  const owner = createUser(db, {
+    phoneNumber,
+    roles: ["merchant_owner"],
+    name: `${storeName} Owner`,
+  });
+  const merchant = createMerchant(db, {
+    ownerUserId: owner.id,
+    businessName: storeName,
+    category: "beauty",
+    whatsappNumber: owner.phoneNumber,
+    verificationStatus: "verified",
+    kycLevel: "basic",
+    status: "active",
+  });
+  const store = createStore(db, {
+    merchantId: merchant.id,
+    name: storeName,
+    slug: `${storeName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${merchant.id.slice(0, 8)}`,
+    status: "active",
+  });
+  const product = createProduct(db, {
+    storeId: store.id,
+    title: `${storeName} Wig`,
+    category: "beauty",
+    basePrice: 18_500_00,
+  });
+  const variant = createProductVariant(db, {
+    productId: product.id,
+    sku: `SKU-${product.id.slice(0, 8)}`,
+    name: "Default",
+    price: 18_500_00,
+    initialStock: 5,
+  });
+  publishProduct(db, product.id);
+
+  const creatorUser = createUser(db, {
+    phoneNumber: `${phoneNumber}9`,
+    roles: ["buyer"],
+    name: `${storeName} Creator`,
+  });
+  const creator = createCreatorProfile(db, {
+    actor: { actorType: "user", actorId: creatorUser.id },
+    displayName: `${storeName} Creator`,
+    handle: `${storeName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-creator`,
+    userId: creatorUser.id,
+  });
+
+  return {
+    ownerId: owner.id,
+    merchantId: merchant.id,
+    storeId: store.id,
+    storeSlug: store.slug,
+    productId: product.id,
+    variantId: variant.id,
+    creatorId: creator.id,
+  };
+}
+
+function createAttributedPaidOrder(db: AppDatabase) {
+  const fixture = createAffiliateFixture(db);
+  const buyer = createUser(db, { phoneNumber: "+2348092223333", roles: ["buyer"], name: "Buyer" });
+  const campaign = createAffiliateCampaign(db, {
+    actor: { actorType: "user", actorId: fixture.ownerId },
+    merchantId: fixture.merchantId,
+    title: "Beauty creator launch",
+    productIds: [fixture.productId],
+    commissionType: "percentage",
+    commissionValue: 1_000,
+  });
+  const link = createAffiliateLink(db, {
+    actor: { actorType: "user", actorId: fixture.ownerId },
+    campaignId: campaign.id,
+    creatorId: fixture.creatorId,
+    code: "paid-creator",
+  });
+  const order = createOrderFromVariant(db, {
+    buyerId: buyer.id,
+    merchantId: fixture.merchantId,
+    storeId: fixture.storeId,
+    productVariantId: fixture.variantId,
+    quantity: 1,
+    actor: { actorType: "user", actorId: buyer.id },
+  });
+
+  attributeOrderToAffiliateLink(db, {
+    actor: { actorType: "user", actorId: buyer.id },
+    affiliateLinkId: link.id,
+    orderId: order.id,
+    buyerId: buyer.id,
+  });
+
+  const payment = initiatePayment(db, {
+    actor: { actorType: "user", actorId: buyer.id },
+    orderId: order.id,
+  });
+
+  processPaymentWebhook(db, {
+    payload: {
+      eventId: `creator-payment-${order.id}`,
+      providerReference: payment.providerReference,
+      status: "confirmed",
+    },
+  });
+
+  return {
+    buyerId: buyer.id,
+    buyerPhoneNumber: buyer.phoneNumber,
+    creatorId: fixture.creatorId,
+    order: getOrder(db, order.id),
+    payment,
+  };
+}
+
+const testEnv: RuntimeEnv = {
+  APP_ENV: "test",
+  APP_URL: "http://127.0.0.1:3000",
+  DATABASE_URL: "file::memory:",
+  RUN_LIVE_INTEGRATION_TESTS: false,
+  MOCK_WHATSAPP_PROVIDER: true,
+  MOCK_PAYMENT_PROVIDER: true,
+  MOCK_LOGISTICS_PROVIDER: true,
+  MOCK_AI_PROVIDER: true,
+  MOCK_IDENTITY_PROVIDER: true,
+  MOCK_UPLOAD_PROVIDER: true,
+};
+
+function withAffiliateDb(fn: (db: AppDatabase) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), "neo-affiliates-"));
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+
+  try {
+    runMigrations(db);
+    fn(db);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function withAffiliateDbAsync(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "neo-affiliates-"));
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+
+  try {
+    runMigrations(db);
+    await fn(db);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}

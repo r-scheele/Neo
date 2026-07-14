@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
+import { createMerchant, createStore, createUser } from "../src/commerce";
+import { openDatabase, runMigrations } from "../src/db";
+import type { RuntimeEnv } from "../src/env";
+import { createMetaCatalogProviderFromEnv, metaCatalogItemForVariant, syncMetaCommerceCatalog, type MetaCatalogProvider, type MetaCatalogSyncItem } from "../src/meta-commerce";
+
+test("Meta catalog provider declares PRODUCT_ITEM for batch upserts", async () => {
+  const originalFetch = globalThis.fetch;
+  let requestBody: Record<string, unknown> | undefined;
+  let calls = 0;
+  globalThis.fetch = async (_input, init) => {
+    calls += 1;
+    if (init?.method === "POST") {
+      requestBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({ handles: ["batch-1"] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ data: [{ handle: "batch-1", status: "finished", errors_total_count: 0, errors: [], ids_of_invalid_requests: [] }] }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+
+  try {
+    const provider = createMetaCatalogProviderFromEnv({
+      META_WHATSAPP_ACCESS_TOKEN: "test-token",
+      META_COMMERCE_CATALOG_ID: "catalog-1",
+      META_GRAPH_API_VERSION: "v25.0",
+    } as RuntimeEnv);
+    await provider.upsert([{
+      productVariantId: "variant-1",
+      productRetailerId: "SKU-1",
+      name: "Structured Handbag",
+      description: "Dark brown leather handbag",
+      availability: "in stock",
+      condition: "new",
+      price: "48000.00 NGN",
+      link: "https://shopwithneo.com/stores/abeni-bags",
+      imageUrl: "https://shopwithneo.com/assets/landing/seller-product-upload-handbag.png",
+      brand: "Abeni Bags",
+      inventory: 6,
+    }]);
+
+    assert.equal(requestBody?.item_type, "PRODUCT_ITEM");
+    const request = (requestBody?.requests as Array<{ data: Record<string, unknown> }>)[0];
+    assert.equal(request.data.id, "SKU-1");
+    assert.equal(request.data.title, "Structured Handbag");
+    assert.equal(request.data.image_link, "https://shopwithneo.com/assets/landing/seller-product-upload-handbag.png");
+    assert.equal(request.data.link, "https://shopwithneo.com/stores/abeni-bags");
+    assert.equal("name" in request.data, false);
+    assert.equal("image_url" in request.data, false);
+    assert.equal(calls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Meta catalog provider rejects HTTP-200 validation errors", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ validation_status: [{ errors: [{ message: "Can not find required field id" }] }] }), { status: 200 });
+  try {
+    const provider = createMetaCatalogProviderFromEnv({
+      META_WHATSAPP_ACCESS_TOKEN: "test-token",
+      META_COMMERCE_CATALOG_ID: "catalog-1",
+    } as RuntimeEnv);
+    await assert.rejects(() => provider.upsert([catalogItem()]), /Can not find required field id/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Meta catalog provider rejects a finished batch with item errors", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_input, init) => init?.method === "POST"
+    ? new Response(JSON.stringify({ handles: ["batch-1"] }), { status: 200 })
+    : new Response(JSON.stringify({ data: [{ status: "finished", errors_total_count: 1, errors: [{ message: "Invalid product" }], ids_of_invalid_requests: ["SKU-1"] }] }), { status: 200 });
+  try {
+    const provider = createMetaCatalogProviderFromEnv({
+      META_WHATSAPP_ACCESS_TOKEN: "test-token",
+      META_COMMERCE_CATALOG_ID: "catalog-1",
+    } as RuntimeEnv);
+    await assert.rejects(() => provider.upsert([catalogItem()]), /Invalid product/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+function catalogItem(): MetaCatalogSyncItem {
+  return {
+    productVariantId: "variant-1",
+    productRetailerId: "SKU-1",
+    name: "Structured Handbag",
+    description: "Dark brown leather handbag",
+    availability: "in stock",
+    condition: "new",
+    price: "48000.00 NGN",
+    link: "https://shopwithneo.com/stores/abeni-bags",
+    imageUrl: "https://shopwithneo.com/assets/landing/seller-product-upload-handbag.png",
+    brand: "Abeni Bags",
+    inventory: 6,
+  };
+}
+
+test("Meta catalog sync uses Neo SKUs and skips unchanged items", async () => {
+  const db = openDatabase(":memory:");
+  runMigrations(db);
+  try {
+    const owner = createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
+    const merchant = createMerchant(db, { ownerUserId: owner.id, businessName: "Abeni Bags", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active" });
+    const store = createStore(db, { merchantId: merchant.id, name: "Abeni Bags", slug: "abeni-bags", status: "active" });
+    const product = createProduct(db, { storeId: store.id, title: "Structured Handbag", category: "fashion", description: "Dark brown leather handbag", images: ["https://shopwithneo.com/assets/landing/seller-product-upload-handbag.png"], basePrice: 4_800_000 });
+    const variant = createProductVariant(db, { productId: product.id, sku: "ABENI-BROWN-001", name: "Dark brown", price: 4_800_000, initialStock: 6 });
+    publishProduct(db, product.id);
+    const calls: MetaCatalogSyncItem[][] = [];
+    const provider: MetaCatalogProvider = { name: "mock", async upsert(items) { calls.push(items); return { handles: ["batch-1"] }; } };
+
+    const first = await syncMetaCommerceCatalog(db, { catalogId: "catalog-1", appUrl: "https://shopwithneo.com", provider });
+    const second = await syncMetaCommerceCatalog(db, { catalogId: "catalog-1", appUrl: "https://shopwithneo.com", provider });
+
+    assert.deepEqual(first, { attempted: 1, synced: 1, failed: 0 });
+    assert.deepEqual(second, { attempted: 0, synced: 0, failed: 0 });
+    assert.equal(calls[0]?.[0]?.productRetailerId, "ABENI-BROWN-001");
+    assert.equal(calls[0]?.[0]?.price, "48000.00 NGN");
+    assert.equal(calls[0]?.[0]?.inventory, 6);
+    assert.equal(metaCatalogItemForVariant(db, variant.id, "catalog-1")?.syncStatus, "synced");
+  } finally { db.close(); }
+});

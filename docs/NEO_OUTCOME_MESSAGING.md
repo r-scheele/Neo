@@ -1,0 +1,36 @@
+# Neo Outcome-First Messaging
+
+Public Neo marketing should describe the change in a buyer's or seller's day, not the technology behind it.
+
+Use this order for every claim:
+
+1. Name the problem that disappears.
+2. Name the capability the user gains.
+3. Explain how their day improves.
+4. Write one short, concrete sentence in simple en-NG.
+
+Avoid public acquisition copy such as "AI-powered", "LLM-based", "automation", "intelligent engine", or "commerce assistant". Technical provider names remain appropriate in internal operations, configuration, and engineering documentation.
+
+## Claim gate
+
+A public claim is ready only when its complete path is implemented, reachable, and covered by a runnable check. Partial or planned capabilities must not appear as current-tense promises.
+
+| Outcome that can be marketed now | Working product path |
+| --- | --- |
+| Find available products from multiple sellers | WhatsApp buyer discovery searches published, active, in-stock catalogue variants. |
+| Shop with clearer seller trust | Merchant verification, KYC state, verified buyer reviews, return terms, and support paths appear on public buyer pages. |
+| Know when payment is confirmed | Hosted checkout/payment webhooks update the order and notify buyer and seller through WhatsApp. |
+| Stop losing customer orders | The protected seller order inbox shows order, payment, shipment, and next fulfilment actions. |
+| Know what is in stock | Inventory changes use the append-only ledger and public discovery excludes unavailable products. |
+| Know where an order stands | Protected buyer tracking shows payment, shipment, and milestone state; WhatsApp tracking uses the same backend state. |
+| Resolve returns without an argument | Buyers submit private evidence, admins review structured cases, and decisions are audited. |
+| Bring customers back | Sellers see order-derived customer history and can send one-to-one WhatsApp follow-ups. |
+| Let real buyers build trust | Delivered/completed buyers can leave one verified review per order. |
+| Save together | Group-deal lite supports a threshold, deadline, participant progress, and discounted order conversion. |
+| Grow through referrals | Creator links record click and order attribution; eligible commissions use the payout ledger. |
+
+## Do not market as working yet
+
+Do not currently promise automatic receipt matching, nearby/geospatial seller discovery, reliable live delivery ETAs, negotiation, saved size history, automatic reordering, low-stock alerts, status/caption/poster generation, broadcast campaigns, customer notes, business insights and sales reports, expense tracking, supplier discovery, buyer-request feeds, trust scores, shared wishlists, gift purchasing, automatic post-purchase follow-up, live logistics dispatch, payout transfer execution, or fully automatic catalogue drafting. These remain partial or unimplemented paths in the current repo.
+
+The seller acquisition page at `/` and `/waitlist` uses only claims from the ready list above.

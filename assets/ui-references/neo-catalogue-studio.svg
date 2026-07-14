@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="960" viewBox="0 0 1440 960" role="img" aria-labelledby="title desc">
+  <title id="title">Neo catalogue studio reference</title>
+  <desc id="desc">Seller dashboard catalogue studio showing product list, edit form, AI suggestions, stock controls, and publish actions.</desc>
+  <rect width="1440" height="960" fill="#f8f6ef"/>
+  <rect x="64" y="64" width="1312" height="832" rx="28" fill="#fffdf8" stroke="#ded8cc"/>
+  <rect x="104" y="104" width="220" height="752" rx="16" fill="#123a29"/>
+  <text x="132" y="154" fill="#fffdf8" font-family="Inter, Arial, sans-serif" font-size="30" font-weight="800">Neo Seller</text>
+  <g fill="#d7eadc" font-family="Inter, Arial, sans-serif" font-size="20" font-weight="700">
+    <text x="132" y="228">Overview</text>
+    <rect x="124" y="260" width="160" height="50" rx="10" fill="#1e7a4d"/>
+    <text x="148" y="292" fill="#fffdf8">Catalogue</text>
+    <text x="132" y="362">Orders</text>
+    <text x="132" y="424">Payouts</text>
+    <text x="132" y="486">Customers</text>
+  </g>
+  <text x="372" y="145" fill="#17211c" font-family="Inter, Arial, sans-serif" font-size="46" font-weight="850">Catalogue studio</text>
+  <text x="374" y="184" fill="#5d665f" font-family="Inter, Arial, sans-serif" font-size="22">Snap it, speak it, publish it. Keep WhatsApp selling, manage bulk details here.</text>
+  <rect x="372" y="230" width="412" height="258" rx="18" fill="#fffaf2" stroke="#ded8cc"/>
+  <text x="400" y="272" fill="#17211c" font-family="Inter, Arial, sans-serif" font-size="26" font-weight="800">Products</text>
+  <g font-family="Inter, Arial, sans-serif">
+    <rect x="400" y="302" width="352" height="52" rx="10" fill="#eef4ef"/>
+    <text x="420" y="334" fill="#17211c" font-size="18" font-weight="800">Lagos Glow Wig</text>
+    <text x="610" y="334" fill="#176b45" font-size="18" font-weight="800">Published</text>
+    <rect x="400" y="368" width="352" height="52" rx="10" fill="#fffdf8" stroke="#ded8cc"/>
+    <text x="420" y="401" fill="#17211c" font-size="18" font-weight="800">Ankara Maxi Dress</text>
+    <text x="620" y="401" fill="#b86b10" font-size="18" font-weight="800">Draft</text>
+    <rect x="400" y="434" width="352" height="32" rx="8" fill="#176b45"/>
+    <text x="490" y="456" fill="#fffdf8" font-size="16" font-weight="800">Create product</text>
+  </g>
+  <rect x="824" y="230" width="500" height="520" rx="18" fill="#ffffff" stroke="#ded8cc"/>
+  <text x="852" y="272" fill="#17211c" font-family="Inter, Arial, sans-serif" font-size="26" font-weight="800">Edit listing</text>
+  <g font-family="Inter, Arial, sans-serif" font-size="16">
+    <text x="852" y="320" fill="#5d665f" font-weight="700">Title</text>
+    <rect x="852" y="334" width="420" height="48" rx="9" fill="#fffdf8" stroke="#ded8cc"/>
+    <text x="872" y="364" fill="#17211c" font-weight="800">Lagos Glow Wig</text>
+    <text x="852" y="420" fill="#5d665f" font-weight="700">Price and stock</text>
+    <rect x="852" y="434" width="194" height="48" rx="9" fill="#fffdf8" stroke="#ded8cc"/>
+    <text x="872" y="464" fill="#17211c" font-weight="800">₦18,500</text>
+    <rect x="1078" y="434" width="194" height="48" rx="9" fill="#fffdf8" stroke="#ded8cc"/>
+    <text x="1098" y="464" fill="#17211c" font-weight="800">5 in stock</text>
+    <text x="852" y="520" fill="#5d665f" font-weight="700">Description</text>
+    <rect x="852" y="534" width="420" height="92" rx="9" fill="#fffdf8" stroke="#ded8cc"/>
+    <text x="872" y="566" fill="#17211c">Soft black wig ready for Lagos dispatch.</text>
+    <rect x="852" y="656" width="132" height="50" rx="10" fill="#176b45"/>
+    <text x="888" y="688" fill="#fffdf8" font-weight="800">Save</text>
+    <rect x="1000" y="656" width="132" height="50" rx="10" fill="#fffaf2" stroke="#176b45"/>
+    <text x="1032" y="688" fill="#176b45" font-weight="800">Publish</text>
+    <rect x="1148" y="656" width="124" height="50" rx="10" fill="#fffaf2" stroke="#ded8cc"/>
+    <text x="1184" y="688" fill="#5d665f" font-weight="800">Hide</text>
+  </g>
+  <rect x="372" y="528" width="412" height="222" rx="18" fill="#eef4ef" stroke="#c8dacd"/>
+  <text x="400" y="570" fill="#17211c" font-family="Inter, Arial, sans-serif" font-size="24" font-weight="800">AI suggestion</text>
+  <text x="400" y="612" fill="#42604f" font-family="Inter, Arial, sans-serif" font-size="18">Suggested title: Ready-to-wear Lagos wig</text>
+  <text x="400" y="648" fill="#42604f" font-family="Inter, Arial, sans-serif" font-size="18">Price looks normal for beauty sellers.</text>
+  <text x="400" y="684" fill="#42604f" font-family="Inter, Arial, sans-serif" font-size="18">Add shade/length variant when ready.</text>
+  <rect x="400" y="710" width="156" height="18" rx="9" fill="#176b45"/>
+</svg>

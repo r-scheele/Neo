@@ -1,0 +1,111 @@
+import type { MerchantRecord, UserRecord } from "./commerce";
+import type { AppDatabase } from "./db";
+import type { OrderRecord } from "./orders";
+import { getOrder, transitionOrderStatus } from "./orders";
+import { confirmShipmentQuote, latestPendingShipmentQuote, requestShipmentQuote, shipmentForOrder, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord } from "./shipments";
+
+export type SellerOrderActionIntent = "confirm_stock" | "mark_preparing" | "mark_ready" | "request_dispatch" | "confirm_dispatch";
+
+export function nextSellerOrderAction(order: OrderRecord, quote?: ShipmentQuoteRecord): { intent: SellerOrderActionIntent; label: string } | undefined {
+  if (order.status === "paid") {
+    return { intent: "confirm_stock", label: "Confirm stock" };
+  }
+
+  if (order.status === "accepted") {
+    return { intent: "mark_preparing", label: "Mark preparing" };
+  }
+
+  if (order.status === "preparing") {
+    return { intent: "mark_ready", label: "Mark ready" };
+  }
+
+  if (order.status === "ready_for_dispatch" && !order.shipmentId) {
+    if (quote?.status === "pending" && new Date(quote.expiresAt).getTime() > Date.now()) return { intent: "confirm_dispatch", label: "Confirm dispatch" };
+    return { intent: "request_dispatch", label: "Request dispatch" };
+  }
+
+  return undefined;
+}
+
+export function sellerOrderNoActionCopy(order: OrderRecord): string {
+  if (["awaiting_payment", "payment_pending"].includes(order.status)) {
+    return "Waiting for buyer payment confirmation.";
+  }
+
+  if (order.status === "ready_for_dispatch" && order.shipmentId) {
+    return "Dispatch has been requested.";
+  }
+
+  if (["dispatched", "in_transit"].includes(order.status)) {
+    return "Courier delivery is in progress.";
+  }
+
+  if (order.status === "delivered") {
+    return "Delivered. Watch for buyer support or return cases.";
+  }
+
+  return "No seller action is available for this status.";
+}
+
+export async function applySellerOrderAction(
+  db: AppDatabase,
+  input: {
+    merchant: MerchantRecord;
+    user: UserRecord;
+    order: OrderRecord;
+    intent: SellerOrderActionIntent;
+    logisticsProvider?: LogisticsProvider;
+  },
+): Promise<{ order: OrderRecord; quote?: ShipmentQuoteRecord; shipment?: ShipmentRecord }> {
+  if (input.order.merchantId !== input.merchant.id) {
+    throw new Error("Order is not linked to this seller.");
+  }
+
+  const actor = { actorType: "user" as const, actorId: input.user.id };
+
+  if (input.intent === "confirm_stock") {
+    return { order: transitionOrderStatus(db, input.order.id, "accepted", actor) };
+  }
+
+  if (input.intent === "mark_preparing") {
+    return { order: transitionOrderStatus(db, input.order.id, "preparing", actor) };
+  }
+
+  if (input.intent === "mark_ready") {
+    return { order: transitionOrderStatus(db, input.order.id, "ready_for_dispatch", actor) };
+  }
+
+  if (input.order.status !== "ready_for_dispatch") {
+    throw new Error("Mark the order ready before requesting dispatch.");
+  }
+
+  if (!input.merchant.pickupAddressId && !input.order.deliveryAddressId) {
+    throw new Error("Add a merchant pickup address and ask the buyer to confirm the delivery address before requesting dispatch.");
+  }
+
+  if (!input.merchant.pickupAddressId) {
+    throw new Error("Add a merchant pickup address before requesting dispatch.");
+  }
+
+  if (!input.order.deliveryAddressId) {
+    throw new Error("Delivery address is missing for this order. Ask the buyer to complete web checkout or confirm the address in WhatsApp.");
+  }
+
+  const pendingQuote = latestPendingShipmentQuote(db, input.order.id);
+  if (input.intent === "confirm_dispatch") {
+    if (!pendingQuote) throw new Error("Request a fresh dispatch quote first.");
+    const shipment = await (input.logisticsProvider
+      ? confirmShipmentQuote(db, { quoteId: pendingQuote.id, orderId: input.order.id, provider: input.logisticsProvider, actor })
+      : confirmShipmentQuote(db, { quoteId: pendingQuote.id, orderId: input.order.id, actor }));
+    return { order: getOrder(db, input.order.id), shipment: shipmentForOrder(db, input.order.id) ?? shipment };
+  }
+
+  const quote = await (input.logisticsProvider
+    ? requestShipmentQuote(db, { orderId: input.order.id, pickupAddressId: input.merchant.pickupAddressId, deliveryAddressId: input.order.deliveryAddressId, provider: input.logisticsProvider, actor })
+    : requestShipmentQuote(db, { orderId: input.order.id, pickupAddressId: input.merchant.pickupAddressId, deliveryAddressId: input.order.deliveryAddressId, actor }));
+
+  return {
+    order: getOrder(db, input.order.id),
+    quote,
+  };
+}

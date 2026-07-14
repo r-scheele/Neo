@@ -1,0 +1,25 @@
+node_modules/
+.next/
+dist/
+coverage/
+*.tsbuildinfo
+data/*.sqlite
+data/*.sqlite-*
+data/*.db
+data/*.db-*
+
+# Local runtime and generated analysis artifacts
+artifacts/*.log
+artifacts/*.sqlite
+artifacts/*.sqlite-*
+graphify-out/
+supabase/.temp/
+
+.env
+.env.*
+!.env.example
+
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*

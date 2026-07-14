@@ -1,0 +1,684 @@
+import { createHmac } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { auditLogsForEntity } from "../src/audit";
+import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
+import { createMerchant, createStore, createUser } from "../src/commerce";
+import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import type { RuntimeEnv } from "../src/env";
+import { createOrderFromVariant, getOrder } from "../src/orders";
+import {
+  assertManualPaymentReconciliationAllowed,
+  canTransitionPaymentStatus,
+  createFlutterwavePaymentProvider,
+  createPaystackPaymentProvider,
+  initiatePayment,
+  initiatePaymentAsync,
+  latestPaymentReceiptForPayment,
+  mockPaymentProvider,
+  paymentForOrder,
+  processPaymentWebhook,
+  reconcilePaymentManually,
+  reviewPaymentReceipt,
+  submitPaymentReceipt,
+  type PaymentProvider,
+} from "../src/payments";
+import { createPrivateUploadPath } from "./helpers/private-upload";
+
+test("defines payment status transitions", () => {
+  assert.equal(canTransitionPaymentStatus("initiated", "pending"), true);
+  assert.equal(canTransitionPaymentStatus("pending", "confirmed"), true);
+  assert.equal(canTransitionPaymentStatus("confirmed", "refunded"), true);
+  assert.equal(canTransitionPaymentStatus("confirmed", "failed"), false);
+  assert.equal(canTransitionPaymentStatus("failed", "confirmed"), false);
+});
+
+test("defines manual payment reconciliation guardrails", () => {
+  assert.doesNotThrow(() =>
+    assertManualPaymentReconciliationAllowed({
+      decision: "confirm",
+      orderStatus: "payment_pending",
+      paymentStatus: "failed",
+      reason: "Provider dashboard shows late successful settlement.",
+    }),
+  );
+  assert.doesNotThrow(() =>
+    assertManualPaymentReconciliationAllowed({
+      decision: "fail",
+      orderStatus: "payment_pending",
+      paymentStatus: "pending",
+      reason: "Provider dashboard shows no settlement after support review.",
+    }),
+  );
+  assert.throws(
+    () =>
+      assertManualPaymentReconciliationAllowed({
+        decision: "confirm",
+        orderStatus: "payment_pending",
+        paymentStatus: "pending",
+      }),
+    /reason is required/,
+  );
+  assert.throws(
+    () =>
+      assertManualPaymentReconciliationAllowed({
+        decision: "fail",
+        orderStatus: "paid",
+        paymentStatus: "confirmed",
+        reason: "Support asked to reverse it.",
+      }),
+    /cannot be manually failed/,
+  );
+  assert.throws(
+    () =>
+      assertManualPaymentReconciliationAllowed({
+        decision: "confirm",
+        orderStatus: "cancelled",
+        paymentStatus: "expired",
+        reason: "Buyer says they paid late.",
+      }),
+    /Cannot confirm payment for order in cancelled status/,
+  );
+});
+
+test("mock payment provider satisfies provider contract", () => {
+  assertPaymentProviderContract(mockPaymentProvider);
+});
+
+test("Paystack provider initializes hosted checkout payments", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    const originalFetch = globalThis.fetch;
+    const provider = createPaystackPaymentProvider({ secretKey: "sk_test_paystack", baseUrl: "https://paystack.test" });
+    let requestBody: Record<string, unknown> | undefined;
+
+    try {
+      globalThis.fetch = (async (url, init) => {
+        assert.equal(url, "https://paystack.test/transaction/initialize");
+        assert.equal((init?.headers as Record<string, string>).authorization, "Bearer sk_test_paystack");
+        requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            status: true,
+            data: {
+              authorization_url: "https://checkout.paystack.test/pay/neo",
+              reference: requestBody.reference,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const payment = await initiatePaymentAsync(db, {
+        orderId: fixture.orderId,
+        method: "payment_link",
+        provider,
+        callbackUrl: "https://neo.example/orders/NEO-20260705-ABC123",
+        actor: { actorType: "user", actorId: fixture.buyerId },
+      });
+
+      assert.equal(payment.provider, "paystack");
+      assert.equal(payment.method, "payment_link");
+      assert.equal(payment.checkoutUrl, "https://checkout.paystack.test/pay/neo");
+      assert.equal(requestBody?.amount, 26_000_00);
+      assert.equal(requestBody?.currency, "NGN");
+      assert.equal(requestBody?.callback_url, "https://neo.example/orders/NEO-20260705-ABC123");
+      assert.equal(typeof requestBody?.email, "string");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+test("Paystack webhook verifies the raw-body signature before confirming payment", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    const provider = createPaystackPaymentProvider({ secretKey: "sk_test_paystack", baseUrl: "https://paystack.test" });
+    const originalFetch = globalThis.fetch;
+
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            status: true,
+            data: {
+              authorization_url: "https://checkout.paystack.test/pay/neo",
+              reference: "paystack-ref-1",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as typeof fetch;
+
+      const payment = await initiatePaymentAsync(db, {
+        orderId: fixture.orderId,
+        method: "payment_link",
+        provider,
+        actor: { actorType: "user", actorId: fixture.buyerId },
+      });
+      const rawBody = JSON.stringify({
+        event: "charge.success",
+        data: {
+          id: 12345,
+          reference: payment.providerReference,
+          status: "success",
+          paid_at: "2026-07-05T12:00:00.000Z",
+          customer: { first_name: "Ada", last_name: "Buyer", email: "ada@example.com" },
+        },
+      });
+      const signature = createHmac("sha512", "sk_test_paystack").update(rawBody).digest("hex");
+
+      assert.throws(
+        () =>
+          processPaymentWebhook(db, {
+            provider,
+            payload: { rawBody, signature: "bad" },
+          }),
+        /Invalid Paystack webhook signature/,
+      );
+
+      const result = processPaymentWebhook(db, {
+        provider,
+        payload: { rawBody, signature },
+      });
+
+      assert.equal(result.payment.status, "confirmed");
+      assert.equal(result.payment.payerName, "Ada Buyer");
+      assert.equal(result.order.status, "paid");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+test("Flutterwave provider initializes hosted checkout with integrity fields", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    const originalFetch = globalThis.fetch;
+    const provider = createFlutterwavePaymentProvider({ secretKey: "FLWSECK_TEST-neo", webhookSecret: "flutterwave-webhook", baseUrl: "https://flutterwave.test/v3" });
+    let requestBody: Record<string, unknown> | undefined;
+
+    try {
+      globalThis.fetch = (async (url, init) => {
+        assert.equal(url, "https://flutterwave.test/v3/payments");
+        assert.equal((init?.headers as Record<string, string>).authorization, "Bearer FLWSECK_TEST-neo");
+        requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(JSON.stringify({ status: "success", data: { link: "https://checkout.flutterwave.test/neo" } }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as typeof fetch;
+
+      const payment = await initiatePaymentAsync(db, {
+        orderId: fixture.orderId,
+        method: "payment_link",
+        provider,
+        callbackUrl: "https://neo.example/orders/NEO-20260705-ABC123",
+        actor: { actorType: "user", actorId: fixture.buyerId },
+      });
+
+      assert.equal(payment.provider, "flutterwave");
+      assert.equal(payment.checkoutUrl, "https://checkout.flutterwave.test/neo");
+      assert.equal(requestBody?.amount, 26_000);
+      assert.equal(requestBody?.currency, "NGN");
+      assert.equal(requestBody?.redirect_url, "https://neo.example/orders/NEO-20260705-ABC123");
+      assert.match(String(requestBody?.tx_ref), /^NEO-\d{8}-[A-Z0-9]+-[a-f0-9]{8}$/i);
+      assert.match(String(requestBody?.payload_hash), /^[a-f0-9]{64}$/);
+      assert.equal((requestBody?.customer as { email?: string }).email?.includes("@neo.africa"), true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+test("Flutterwave webhook verifies HMAC, amount, currency, and duplicate event identity", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    const originalFetch = globalThis.fetch;
+    const provider = createFlutterwavePaymentProvider({ secretKey: "FLWSECK_TEST-neo", webhookSecret: "flutterwave-webhook", baseUrl: "https://flutterwave.test/v3" });
+
+    try {
+      globalThis.fetch = (async () => new Response(JSON.stringify({ status: "success", data: { link: "https://checkout.flutterwave.test/neo" } }), { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch;
+      const payment = await initiatePaymentAsync(db, {
+        orderId: fixture.orderId,
+        provider,
+        callbackUrl: "https://neo.example/orders/NEO-20260705-ABC123",
+        actor: { actorType: "user", actorId: fixture.buyerId },
+      });
+      const event = (amount: number) => JSON.stringify({
+        id: "wbk_flutterwave_1",
+        type: "charge.completed",
+        data: { id: 321, tx_ref: payment.providerReference, status: "succeeded", amount, currency: "NGN", created_at: "2026-07-12T10:00:00.000Z", customer: { name: "Ada Buyer" } },
+      });
+      const signed = (rawBody: string) => createHmac("sha256", "flutterwave-webhook").update(rawBody).digest("base64");
+
+      assert.throws(() => processPaymentWebhook(db, { provider, payload: { rawBody: event(26_000), signature: "bad" } }), /Invalid Flutterwave webhook signature/);
+      const wrongAmount = event(25_000);
+      assert.throws(() => processPaymentWebhook(db, { provider, payload: { rawBody: wrongAmount, signature: signed(wrongAmount) } }), /Payment amount mismatch/);
+      const rawBody = event(26_000);
+      const result = processPaymentWebhook(db, { provider, payload: { rawBody, signature: signed(rawBody) } });
+      const duplicate = processPaymentWebhook(db, { provider, payload: { rawBody, signature: signed(rawBody) } });
+
+      assert.equal(result.payment.status, "confirmed");
+      assert.equal(result.payment.payerName, "Ada Buyer");
+      assert.equal(result.order.status, "paid");
+      assert.equal(duplicate.duplicate, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+test("initiates a mock payment and links it to the order", () => {
+  withPaymentFixture((db, fixture) => {
+    const payment = initiatePayment(db, {
+      orderId: fixture.orderId,
+      actor: { actorType: "user", actorId: fixture.buyerId },
+    });
+    const order = getOrder(db, fixture.orderId);
+    const orderLogs = auditLogsForEntity(db, "order", fixture.orderId);
+    const paymentLogs = auditLogsForEntity(db, "payment", payment.id);
+
+    assert.equal(payment.provider, "mock");
+    assert.equal(payment.method, "bank_transfer");
+    assert.equal(payment.status, "pending");
+    assert.equal(payment.amount, 26_000_00);
+    assert.equal(payment.neoReference, order.orderNumber);
+    assert.equal(payment.virtualAccountNumber, "0000000000");
+    assert.equal(order.status, "payment_pending");
+    assert.equal(order.paymentId, payment.id);
+    assert.equal(paymentForOrder(db, fixture.orderId)?.id, payment.id);
+    assert.equal(orderLogs.at(-1)?.action, "order.status_changed");
+    assert.equal(paymentLogs[0]?.action, "payment.initiated");
+  });
+});
+
+test("confirmed mock webhook moves payment and order to confirmed/paid", () => {
+  withPaymentFixture((db, fixture) => {
+    const payment = initiatePayment(db, {
+      orderId: fixture.orderId,
+      actor: { actorType: "user", actorId: fixture.buyerId },
+    });
+    const result = processPaymentWebhook(db, {
+      payload: {
+        eventId: "evt-confirm-1",
+        providerReference: payment.providerReference,
+        status: "confirmed",
+        payerName: "Ada Buyer",
+        confirmedAt: "2026-07-04T12:00:00.000Z",
+      },
+    });
+    const paymentLogs = auditLogsForEntity(db, "payment", payment.id);
+    const orderLogs = auditLogsForEntity(db, "order", fixture.orderId);
+
+    assert.equal(result.duplicate, false);
+    assert.equal(result.payment.status, "confirmed");
+    assert.equal(result.payment.payerName, "Ada Buyer");
+    assert.equal(result.payment.confirmedAt, "2026-07-04T12:00:00.000Z");
+    assert.equal(result.order.status, "paid");
+    assert.equal(paymentLogs.map((log) => log.action).join(","), "payment.initiated,payment.status_changed");
+    assert.deepEqual(
+      orderLogs.map((log) => log.action),
+      ["order.created", "order.status_changed", "order.status_changed"],
+    );
+    assert.match(orderLogs.at(-1)?.before_snapshot ?? "", /"status":"payment_pending"/);
+    assert.match(orderLogs.at(-1)?.after_snapshot ?? "", /"status":"paid"/);
+  });
+});
+
+test("duplicate mock webhooks do not duplicate side effects", () => {
+  withPaymentFixture((db, fixture) => {
+    const payment = initiatePayment(db, {
+      orderId: fixture.orderId,
+      actor: { actorType: "user", actorId: fixture.buyerId },
+    });
+    const payload = {
+      eventId: "evt-confirm-duplicate",
+      providerReference: payment.providerReference,
+      status: "confirmed",
+      payerName: "Ada Buyer",
+    };
+
+    processPaymentWebhook(db, { payload });
+    const firstPaymentLogs = auditLogsForEntity(db, "payment", payment.id).length;
+    const firstOrderLogs = auditLogsForEntity(db, "order", fixture.orderId).length;
+    const duplicate = processPaymentWebhook(db, { payload });
+    const secondPaymentLogs = auditLogsForEntity(db, "payment", payment.id).length;
+    const secondOrderLogs = auditLogsForEntity(db, "order", fixture.orderId).length;
+    const webhookEvents = db.prepare("SELECT COUNT(*) AS count FROM payment_webhook_events").get() as { count: number };
+
+    assert.equal(duplicate.duplicate, true);
+    assert.equal(duplicate.payment.status, "confirmed");
+    assert.equal(duplicate.order.status, "paid");
+    assert.equal(secondPaymentLogs, firstPaymentLogs);
+    assert.equal(secondOrderLogs, firstOrderLogs);
+    assert.equal(webhookEvents.count, 1);
+  });
+});
+
+test("failed webhook updates payment without marking order paid", () => {
+  withPaymentFixture((db, fixture) => {
+    const payment = initiatePayment(db, {
+      orderId: fixture.orderId,
+      actor: { actorType: "user", actorId: fixture.buyerId },
+    });
+    const result = processPaymentWebhook(db, {
+      payload: {
+        eventId: "evt-failed-1",
+        providerReference: payment.providerReference,
+        status: "failed",
+      },
+    });
+
+    assert.equal(result.payment.status, "failed");
+    assert.equal(result.order.status, "payment_pending");
+  });
+});
+
+test("manual reconciliation can confirm a failed payment with an admin audit reason", () => {
+  withPaymentFixture((db, fixture) => {
+    const payment = initiatePayment(db, {
+      orderId: fixture.orderId,
+      actor: { actorType: "user", actorId: fixture.buyerId },
+    });
+
+    processPaymentWebhook(db, {
+      payload: {
+        eventId: "evt-failed-before-admin-reconcile",
+        providerReference: payment.providerReference,
+        status: "failed",
+      },
+    });
+
+    const result = reconcilePaymentManually(db, {
+      actor: { actorType: "admin", actorId: "ops-admin-1" },
+      decision: "confirm",
+      paymentId: payment.id,
+      reason: "Provider dashboard shows late successful settlement.",
+    });
+    const paymentLogs = auditLogsForEntity(db, "payment", payment.id);
+    const orderLogs = auditLogsForEntity(db, "order", fixture.orderId);
+
+    assert.equal(result.payment.status, "confirmed");
+    assert.equal(result.order.status, "paid");
+    assert.equal(paymentForOrder(db, fixture.orderId)?.status, "confirmed");
+    assert.equal(paymentLogs.at(-1)?.action, "payment.reconciled_by_admin");
+    assert.match(paymentLogs.at(-1)?.after_snapshot ?? "", /late successful settlement/);
+    assert.match(orderLogs.at(-1)?.after_snapshot ?? "", /"status":"paid"/);
+  });
+});
+
+test("buyers submit payment receipts and admins review them", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    const admin = createUser(db, {
+      phoneNumber: "+2348077777777",
+      roles: ["ops_admin"],
+      name: "Ops Admin",
+    });
+    const payment = initiatePayment(db, {
+      orderId: fixture.orderId,
+      actor: { actorType: "user", actorId: fixture.buyerId },
+    });
+
+    assert.throws(
+      () =>
+        submitPaymentReceipt(db, {
+          buyerId: fixture.buyerId,
+          paymentId: payment.id,
+          receiptUrl: "/uploads/not-real",
+        }),
+      /must be uploaded through Neo private storage/,
+    );
+    assert.throws(
+      () =>
+        submitPaymentReceipt(db, {
+          buyerId: admin.id,
+          paymentId: payment.id,
+          receiptUrl: "/uploads/not-real",
+        }),
+      /Only this order's buyer/,
+    );
+
+    const receiptPath = await createPrivateUploadPath(db, testEnv, {
+      orderId: fixture.orderId,
+      ownerUserId: fixture.buyerId,
+      purpose: "payment_receipt",
+    });
+    const receipt = submitPaymentReceipt(db, {
+      buyerId: fixture.buyerId,
+      paymentId: payment.id,
+      receiptUrl: receiptPath,
+    });
+
+    assert.equal(receipt.status, "pending_review");
+    assert.equal(receipt.receiptUrl, receiptPath);
+    assert.equal(latestPaymentReceiptForPayment(db, payment.id)?.id, receipt.id);
+    assert.throws(
+      () =>
+        submitPaymentReceipt(db, {
+          buyerId: fixture.buyerId,
+          paymentId: payment.id,
+          receiptUrl: receiptPath,
+        }),
+      /already awaiting review/,
+    );
+
+    const rejected = reviewPaymentReceipt(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      decision: "reject",
+      receiptId: receipt.id,
+      reason: "Receipt amount does not match the order.",
+    });
+
+    assert.equal(rejected.receipt.status, "rejected");
+    assert.equal(rejected.payment.status, "pending");
+    assert.equal(rejected.order.status, "payment_pending");
+
+    const replacementPath = await createPrivateUploadPath(db, testEnv, {
+      orderId: fixture.orderId,
+      ownerUserId: fixture.buyerId,
+      purpose: "payment_receipt",
+      fileName: "replacement.png",
+      contentType: "image/png",
+    });
+    const replacement = submitPaymentReceipt(db, {
+      buyerId: fixture.buyerId,
+      paymentId: payment.id,
+      receiptUrl: replacementPath,
+    });
+    const confirmed = reviewPaymentReceipt(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      decision: "confirm",
+      receiptId: replacement.id,
+      reason: "Bank statement matches order reference.",
+    });
+    const receiptLogs = auditLogsForEntity(db, "payment_receipt", replacement.id);
+
+    assert.equal(confirmed.receipt.status, "confirmed");
+    assert.equal(confirmed.payment.status, "confirmed");
+    assert.equal(confirmed.order.status, "paid");
+    assert.equal(paymentForOrder(db, fixture.orderId)?.status, "confirmed");
+    assert.deepEqual(
+      receiptLogs.map((log) => log.action),
+      ["payment_receipt.submitted", "payment_receipt.reviewed"],
+    );
+  });
+});
+
+const testEnv: RuntimeEnv = {
+  APP_ENV: "test",
+  APP_URL: "http://127.0.0.1:3000",
+  DATABASE_URL: "file::memory:",
+  RUN_LIVE_INTEGRATION_TESTS: false,
+  MOCK_WHATSAPP_PROVIDER: true,
+  MOCK_PAYMENT_PROVIDER: true,
+  MOCK_LOGISTICS_PROVIDER: true,
+  MOCK_AI_PROVIDER: true,
+  MOCK_IDENTITY_PROVIDER: true,
+  MOCK_UPLOAD_PROVIDER: true,
+};
+
+function assertPaymentProviderContract(provider: PaymentProvider): void {
+  const initiated = provider.initiatePayment({
+    orderId: "order-1",
+    orderNumber: "NEO-20260704-ABC123",
+    amount: 10_000_00,
+    currency: "NGN",
+    method: "bank_transfer",
+  });
+  assert.ok(!(initiated instanceof Promise));
+  const event = provider.parseWebhook({
+    eventId: "evt-1",
+    providerReference: initiated.providerReference,
+    status: "confirmed",
+  });
+
+  assert.equal(provider.name, "mock");
+  assert.equal(initiated.method, "bank_transfer");
+  assert.equal(initiated.status, "pending");
+  assert.ok(initiated.providerReference);
+  assert.equal(event.status, "confirmed");
+  assert.equal(event.providerReference, initiated.providerReference);
+}
+
+async function withPaymentFixtureAsync(
+  fn: (
+    db: AppDatabase,
+    fixture: {
+      buyerId: string;
+      merchantId: string;
+      storeId: string;
+      orderId: string;
+    },
+  ) => Promise<void>,
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "neo-payments-"));
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+
+  try {
+    runMigrations(db);
+    const buyer = createUser(db, {
+      phoneNumber: "+2348011111111",
+      roles: ["buyer"],
+    });
+    const owner = createUser(db, {
+      phoneNumber: "+2348022222222",
+      roles: ["merchant_owner"],
+    });
+    const merchant = createMerchant(db, {
+      ownerUserId: owner.id,
+      businessName: "Ada Store",
+      category: "fashion",
+      whatsappNumber: owner.phoneNumber,
+    });
+    const store = createStore(db, {
+      merchantId: merchant.id,
+      name: "Ada Store",
+      slug: `ada-store-${Math.random().toString(36).slice(2)}`,
+    });
+    const product = createProduct(db, {
+      storeId: store.id,
+      title: "Ankara Dress",
+      category: "fashion",
+      basePrice: 25_000_00,
+    });
+    const variant = createProductVariant(db, {
+      productId: product.id,
+      sku: `ANK-${Math.random().toString(36).slice(2)}`,
+      name: "Small",
+      price: 25_000_00,
+      initialStock: 5,
+    });
+
+    publishProduct(db, product.id);
+
+    const order = createOrderFromVariant(db, {
+      buyerId: buyer.id,
+      merchantId: merchant.id,
+      storeId: store.id,
+      productVariantId: variant.id,
+      quantity: 1,
+      deliveryFee: 1_000_00,
+      actor: { actorType: "user", actorId: buyer.id },
+    });
+
+    await fn(db, {
+      buyerId: buyer.id,
+      merchantId: merchant.id,
+      storeId: store.id,
+      orderId: order.id,
+    });
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function withPaymentFixture(
+  fn: (
+    db: AppDatabase,
+    fixture: {
+      buyerId: string;
+      merchantId: string;
+      storeId: string;
+      orderId: string;
+    },
+  ) => void,
+): void {
+  const dir = mkdtempSync(join(tmpdir(), "neo-payments-"));
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+
+  try {
+    runMigrations(db);
+    const buyer = createUser(db, {
+      phoneNumber: "+2348011111111",
+      roles: ["buyer"],
+    });
+    const owner = createUser(db, {
+      phoneNumber: "+2348022222222",
+      roles: ["merchant_owner"],
+    });
+    const merchant = createMerchant(db, {
+      ownerUserId: owner.id,
+      businessName: "Ada Store",
+      category: "fashion",
+      whatsappNumber: owner.phoneNumber,
+    });
+    const store = createStore(db, {
+      merchantId: merchant.id,
+      name: "Ada Store",
+      slug: `ada-store-${Math.random().toString(36).slice(2)}`,
+    });
+    const product = createProduct(db, {
+      storeId: store.id,
+      title: "Ankara Dress",
+      category: "fashion",
+      basePrice: 25_000_00,
+    });
+    const variant = createProductVariant(db, {
+      productId: product.id,
+      sku: `ANK-${Math.random().toString(36).slice(2)}`,
+      name: "Small",
+      price: 25_000_00,
+      initialStock: 5,
+    });
+
+    publishProduct(db, product.id);
+
+    const order = createOrderFromVariant(db, {
+      buyerId: buyer.id,
+      merchantId: merchant.id,
+      storeId: store.id,
+      productVariantId: variant.id,
+      quantity: 1,
+      deliveryFee: 1_000_00,
+      actor: { actorType: "user", actorId: buyer.id },
+    });
+
+    fn(db, {
+      buyerId: buyer.id,
+      merchantId: merchant.id,
+      storeId: store.id,
+      orderId: order.id,
+    });
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}

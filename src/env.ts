@@ -1,0 +1,468 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+export type AppEnv = "local" | "test" | "production";
+
+export type RuntimeEnv = {
+  APP_ENV: AppEnv;
+  APP_URL: string;
+  PUBLIC_SITE_URL?: string;
+  API_URL?: string;
+  DOCS_URL?: string;
+  DATABASE_URL?: string;
+  POSTGRES_DATABASE_URL?: string;
+  RUN_LIVE_INTEGRATION_TESTS: boolean;
+  MOCK_WHATSAPP_PROVIDER: boolean;
+  MOCK_PAYMENT_PROVIDER: boolean;
+  MOCK_LOGISTICS_PROVIDER: boolean;
+  MOCK_AI_PROVIDER: boolean;
+  MOCK_IDENTITY_PROVIDER: boolean;
+  MOCK_UPLOAD_PROVIDER: boolean;
+  PAYMENT_PROVIDER?: string;
+  IDENTITY_PROVIDER?: string;
+  LOGISTICS_PROVIDER?: string;
+  EXPO_PUBLIC_SUPABASE_URL?: string;
+  EXPO_PUBLIC_SUPABASE_ANON_KEY?: string;
+  EXPO_PUBLIC_API_BASE_URL?: string;
+  EXPO_PUBLIC_POSTHOG_KEY?: string;
+  EXPO_PUBLIC_POSTHOG_HOST?: string;
+  SUPABASE_URL?: string;
+  SUPABASE_ANON_KEY?: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
+  AUTH_SESSION_SECRET?: string;
+  AUTH_OTP_PEPPER?: string;
+  META_APP_ID?: string;
+  META_APP_SECRET?: string;
+  META_BUSINESS_ID?: string;
+  META_GRAPH_API_VERSION?: string;
+  META_WHATSAPP_ACCESS_TOKEN?: string;
+  META_WHATSAPP_BUSINESS_ACCOUNT_ID?: string;
+  META_WHATSAPP_PHONE_NUMBER_ID?: string;
+  META_WHATSAPP_TEST_RECIPIENT_PHONE?: string;
+  META_WHATSAPP_WEBHOOK_VERIFY_TOKEN?: string;
+  META_COMMERCE_CATALOG_ID?: string;
+  META_WHATSAPP_ADDRESS_FLOW_ID?: string;
+  META_WHATSAPP_VERIFICATION_FLOW_ID?: string;
+  PAYSTACK_SECRET_KEY?: string;
+  PAYSTACK_WEBHOOK_SECRET?: string;
+  FLUTTERWAVE_SECRET_KEY?: string;
+  FLUTTERWAVE_WEBHOOK_SECRET?: string;
+  SENDBOX_API_KEY?: string;
+  SENDBOX_WEBHOOK_SECRET?: string;
+  SENDBOX_API_BASE_URL?: string;
+  KWIK_CLIENT_ID?: string;
+  KWIK_CLIENT_SECRET?: string;
+  KWIK_WEBHOOK_SECRET?: string;
+  KWIK_API_BASE_URL?: string;
+  MINIO_ENDPOINT?: string;
+  MINIO_ACCESS_KEY?: string;
+  MINIO_SECRET_KEY?: string;
+  MINIO_BUCKET?: string;
+  MINIO_REGION?: string;
+  PRIVATE_UPLOAD_DIR?: string;
+  AI_DRAFT_PROVIDER?: string;
+  AI_DRAFT_API_KEY?: string;
+  AI_DRAFT_BASE_URL?: string;
+  AI_DRAFT_MODEL?: string;
+  OPENAI_API_KEY?: string;
+};
+
+type EnvSource = Record<string, string | undefined>;
+
+const APP_ENVS = new Set<AppEnv>(["local", "test", "production"]);
+const BOOLEAN_FIELDS = [
+  "MOCK_WHATSAPP_PROVIDER",
+  "MOCK_PAYMENT_PROVIDER",
+  "MOCK_LOGISTICS_PROVIDER",
+  "MOCK_AI_PROVIDER",
+  "MOCK_IDENTITY_PROVIDER",
+  "MOCK_UPLOAD_PROVIDER",
+] as const;
+
+type BooleanField = (typeof BOOLEAN_FIELDS)[number];
+
+const OPTIONAL_STRING_FIELDS = [
+  "EXPO_PUBLIC_SUPABASE_ANON_KEY",
+  "EXPO_PUBLIC_POSTHOG_KEY",
+  "SUPABASE_ANON_KEY",
+  "SUPABASE_SERVICE_ROLE_KEY",
+  "AUTH_SESSION_SECRET",
+  "AUTH_OTP_PEPPER",
+  "PAYMENT_PROVIDER",
+  "IDENTITY_PROVIDER",
+  "LOGISTICS_PROVIDER",
+  "META_APP_ID",
+  "META_APP_SECRET",
+  "META_BUSINESS_ID",
+  "META_GRAPH_API_VERSION",
+  "META_WHATSAPP_ACCESS_TOKEN",
+  "META_WHATSAPP_BUSINESS_ACCOUNT_ID",
+  "META_WHATSAPP_PHONE_NUMBER_ID",
+  "META_WHATSAPP_TEST_RECIPIENT_PHONE",
+  "META_WHATSAPP_WEBHOOK_VERIFY_TOKEN",
+  "META_COMMERCE_CATALOG_ID",
+  "META_WHATSAPP_ADDRESS_FLOW_ID",
+  "META_WHATSAPP_VERIFICATION_FLOW_ID",
+  "PAYSTACK_SECRET_KEY",
+  "PAYSTACK_WEBHOOK_SECRET",
+  "FLUTTERWAVE_SECRET_KEY",
+  "FLUTTERWAVE_WEBHOOK_SECRET",
+  "SENDBOX_API_KEY",
+  "SENDBOX_WEBHOOK_SECRET",
+  "KWIK_CLIENT_ID",
+  "KWIK_CLIENT_SECRET",
+  "KWIK_WEBHOOK_SECRET",
+  "MINIO_ACCESS_KEY",
+  "MINIO_SECRET_KEY",
+  "MINIO_BUCKET",
+  "MINIO_REGION",
+  "PRIVATE_UPLOAD_DIR",
+  "AI_DRAFT_PROVIDER",
+  "AI_DRAFT_API_KEY",
+  "AI_DRAFT_MODEL",
+  "OPENAI_API_KEY",
+] as const;
+
+const OPTIONAL_URL_FIELDS = [
+  "PUBLIC_SITE_URL",
+  "API_URL",
+  "DOCS_URL",
+  "POSTGRES_DATABASE_URL",
+  "EXPO_PUBLIC_SUPABASE_URL",
+  "EXPO_PUBLIC_API_BASE_URL",
+  "EXPO_PUBLIC_POSTHOG_HOST",
+  "SUPABASE_URL",
+  "AI_DRAFT_BASE_URL",
+  "MINIO_ENDPOINT",
+  "SENDBOX_API_BASE_URL",
+  "KWIK_API_BASE_URL",
+] as const;
+
+export const LIVE_INTEGRATION_SECRET_FIELDS = [
+  "META_APP_SECRET",
+  "META_WHATSAPP_ACCESS_TOKEN",
+  "META_WHATSAPP_BUSINESS_ACCOUNT_ID",
+  "META_WHATSAPP_PHONE_NUMBER_ID",
+  "META_WHATSAPP_WEBHOOK_VERIFY_TOKEN",
+  "OPENAI_API_KEY",
+] as const;
+
+type OptionalStringField = (typeof OPTIONAL_STRING_FIELDS)[number];
+type OptionalUrlField = (typeof OPTIONAL_URL_FIELDS)[number];
+export type LiveIntegrationSecretField = (typeof LIVE_INTEGRATION_SECRET_FIELDS)[number];
+
+export class EnvError extends Error {
+  constructor(readonly issues: string[]) {
+    super(`Invalid environment:\n- ${issues.join("\n- ")}`);
+    this.name = "EnvError";
+  }
+}
+
+export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
+  const issues: string[] = [];
+  const appEnv = readAppEnv(source.APP_ENV, issues);
+  const appUrl = readUrl(source.APP_URL, appEnv, issues);
+  const mockFlags = readMockFlags(source, appEnv, issues);
+  const runLiveIntegrationTests = readBoolean(source.RUN_LIVE_INTEGRATION_TESTS, false, "RUN_LIVE_INTEGRATION_TESTS", issues);
+  const databaseUrl = blankToUndefined(source.DATABASE_URL) ?? (appEnv === "production" ? undefined : "file:./data/neo-dev.sqlite");
+  const optionalStrings = readOptionalStrings(source);
+  const optionalUrls = readOptionalUrls(source, issues);
+  const env: RuntimeEnv = {
+    APP_ENV: appEnv,
+    APP_URL: appUrl,
+    PUBLIC_SITE_URL: optionalUrls.PUBLIC_SITE_URL ?? appUrl,
+    API_URL: optionalUrls.API_URL ?? appUrl,
+    DOCS_URL: optionalUrls.DOCS_URL ?? appUrl,
+    DATABASE_URL: databaseUrl,
+    RUN_LIVE_INTEGRATION_TESTS: runLiveIntegrationTests,
+    ...mockFlags,
+    ...optionalStrings,
+    ...optionalUrls,
+  };
+
+  if (appEnv === "production" && !databaseUrl) {
+    issues.push("DATABASE_URL is required when APP_ENV=production.");
+  }
+
+  if (databaseUrl && !isSupportedRuntimeDatabaseUrl(databaseUrl)) {
+    issues.push("DATABASE_URL must be a SQLite file: URL until the Postgres runtime query adapter is wired.");
+  }
+
+  if (appEnv === "production" && !env.AUTH_SESSION_SECRET) {
+    issues.push("AUTH_SESSION_SECRET is required when APP_ENV=production.");
+  }
+
+  if (!env.MOCK_WHATSAPP_PROVIDER) {
+    for (const field of META_WHATSAPP_SECRET_FIELDS) {
+      if (!env[field]) {
+        issues.push(`MOCK_WHATSAPP_PROVIDER=false requires ${field}.`);
+      }
+    }
+  }
+
+  if (!env.MOCK_PAYMENT_PROVIDER) {
+    const paymentProvider = env.PAYMENT_PROVIDER ?? "paystack";
+
+    if (paymentProvider === "paystack") {
+      if (!env.PAYSTACK_SECRET_KEY) issues.push("PAYMENT_PROVIDER=paystack requires PAYSTACK_SECRET_KEY.");
+    } else if (paymentProvider === "flutterwave") {
+      if (!env.FLUTTERWAVE_SECRET_KEY) issues.push("PAYMENT_PROVIDER=flutterwave requires FLUTTERWAVE_SECRET_KEY.");
+      if (!env.FLUTTERWAVE_WEBHOOK_SECRET) issues.push("PAYMENT_PROVIDER=flutterwave requires FLUTTERWAVE_WEBHOOK_SECRET.");
+    } else {
+      issues.push(`PAYMENT_PROVIDER must be paystack or flutterwave, received ${paymentProvider}.`);
+    }
+  }
+
+  if (!env.MOCK_IDENTITY_PROVIDER) {
+    if ((env.IDENTITY_PROVIDER ?? "paystack") !== "paystack") {
+      issues.push(`IDENTITY_PROVIDER must be paystack, received ${env.IDENTITY_PROVIDER}.`);
+    } else if (!env.PAYSTACK_SECRET_KEY) {
+      issues.push("MOCK_IDENTITY_PROVIDER=false requires PAYSTACK_SECRET_KEY.");
+    }
+  }
+
+  if (!env.MOCK_LOGISTICS_PROVIDER) {
+    const logisticsProvider = env.LOGISTICS_PROVIDER ?? "kwik";
+    if (logisticsProvider === "kwik") {
+      for (const field of KWIK_SECRET_FIELDS) {
+        if (!env[field]) issues.push(`LOGISTICS_PROVIDER=kwik requires ${field}.`);
+      }
+    } else if (logisticsProvider === "sendbox") {
+      for (const field of SENDBOX_SECRET_FIELDS) {
+        if (!env[field]) issues.push(`LOGISTICS_PROVIDER=sendbox requires ${field}.`);
+      }
+    } else if (logisticsProvider === "manual") {
+      // Production-safe disabled boundary: no automated quote or booking calls.
+    } else {
+      issues.push(`LOGISTICS_PROVIDER must be kwik, sendbox, or manual, received ${logisticsProvider}.`);
+    }
+  }
+
+  if (!env.MOCK_AI_PROVIDER) {
+    const aiProvider = env.AI_DRAFT_PROVIDER ?? "openai";
+
+    if (aiProvider === "openai" && !(env.OPENAI_API_KEY || env.AI_DRAFT_API_KEY)) {
+      issues.push("AI_DRAFT_PROVIDER=openai requires OPENAI_API_KEY or AI_DRAFT_API_KEY.");
+    } else if (aiProvider !== "openai") {
+      issues.push(`AI_DRAFT_PROVIDER must be openai, received ${aiProvider}.`);
+    }
+  }
+
+  if (!env.MOCK_UPLOAD_PROVIDER) {
+    for (const field of MINIO_SECRET_FIELDS) {
+      if (!env[field]) {
+        issues.push(`MOCK_UPLOAD_PROVIDER=false requires ${field}.`);
+      }
+    }
+  }
+
+  if (runLiveIntegrationTests) {
+    for (const field of missingLiveIntegrationSecretNames(env)) {
+      issues.push(`RUN_LIVE_INTEGRATION_TESTS=true requires ${field}.`);
+    }
+  }
+
+  if (issues.length > 0) {
+    throw new EnvError(issues);
+  }
+
+  return env;
+}
+
+export function isFullyMocked(env: RuntimeEnv): boolean {
+  return BOOLEAN_FIELDS.every((field) => env[field]);
+}
+
+export function publicSiteUrl(env: RuntimeEnv): string {
+  return env.PUBLIC_SITE_URL ?? env.APP_URL;
+}
+
+export function apiUrl(env: RuntimeEnv): string {
+  return env.API_URL ?? env.APP_URL;
+}
+
+export function docsUrl(env: RuntimeEnv): string {
+  return env.DOCS_URL ?? env.APP_URL;
+}
+
+export function missingLiveIntegrationSecretNames(env: Partial<Record<LiveIntegrationSecretField, string | undefined>>): LiveIntegrationSecretField[] {
+  return LIVE_INTEGRATION_SECRET_FIELDS.filter((field) => !blankToUndefined(env[field]));
+}
+
+const META_WHATSAPP_SECRET_FIELDS = [
+  "META_APP_SECRET",
+  "META_WHATSAPP_ACCESS_TOKEN",
+  "META_WHATSAPP_BUSINESS_ACCOUNT_ID",
+  "META_WHATSAPP_PHONE_NUMBER_ID",
+  "META_WHATSAPP_WEBHOOK_VERIFY_TOKEN",
+] as const;
+
+const MINIO_SECRET_FIELDS = ["MINIO_ENDPOINT", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY", "MINIO_BUCKET"] as const;
+const KWIK_SECRET_FIELDS = ["KWIK_API_BASE_URL", "KWIK_CLIENT_ID", "KWIK_CLIENT_SECRET", "KWIK_WEBHOOK_SECRET"] as const;
+const SENDBOX_SECRET_FIELDS = ["SENDBOX_API_BASE_URL", "SENDBOX_API_KEY", "SENDBOX_WEBHOOK_SECRET"] as const;
+
+export function envSourceFromDotEnv(envFilePath = resolve(process.cwd(), ".env"), source: EnvSource = process.env): EnvSource {
+  const fileEnv = existsSync(envFilePath) ? parseDotEnv(readFileSync(envFilePath, "utf8")) : {};
+  return { ...fileEnv, ...source };
+}
+
+export function parseDotEnv(contents: string): EnvSource {
+  const source: EnvSource = {};
+
+  for (const line of contents.split(/\r?\n/)) {
+    const trimmed = line.trim();
+
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+
+    const withoutExport = trimmed.startsWith("export ") ? trimmed.slice("export ".length).trimStart() : trimmed;
+    const equalsIndex = withoutExport.indexOf("=");
+
+    if (equalsIndex <= 0) {
+      continue;
+    }
+
+    const key = withoutExport.slice(0, equalsIndex).trim();
+
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      continue;
+    }
+
+    source[key] = parseDotEnvValue(withoutExport.slice(equalsIndex + 1));
+  }
+
+  return source;
+}
+
+function readAppEnv(value: string | undefined, issues: string[]): AppEnv {
+  const appEnv = blankToUndefined(value) ?? "local";
+
+  if (!APP_ENVS.has(appEnv as AppEnv)) {
+    issues.push(`APP_ENV must be one of: ${Array.from(APP_ENVS).join(", ")}.`);
+    return "local";
+  }
+
+  return appEnv as AppEnv;
+}
+
+function readUrl(value: string | undefined, appEnv: AppEnv, issues: string[]): string {
+  const appUrl = blankToUndefined(value) ?? (appEnv === "production" ? undefined : "http://localhost:3000");
+
+  if (!appUrl) {
+    issues.push("APP_URL is required when APP_ENV=production.");
+    return "";
+  }
+
+  try {
+    return new URL(appUrl).toString().replace(/\/$/, "");
+  } catch {
+    issues.push("APP_URL must be a valid URL.");
+    return "";
+  }
+}
+
+function readMockFlags(source: EnvSource, appEnv: AppEnv, issues: string[]): Pick<RuntimeEnv, BooleanField> {
+  const defaultsToMock = appEnv !== "production";
+  const flags = {} as Pick<RuntimeEnv, BooleanField>;
+
+  for (const field of BOOLEAN_FIELDS) {
+    const value = readBoolean(source[field], defaultsToMock, field, issues);
+
+    if (appEnv === "production" && value) {
+      issues.push(`${field} must be false when APP_ENV=production.`);
+    }
+
+    flags[field] = value;
+  }
+
+  return flags;
+}
+
+function readOptionalStrings(source: EnvSource): Partial<Pick<RuntimeEnv, OptionalStringField>> {
+  const values = {} as Partial<Pick<RuntimeEnv, OptionalStringField>>;
+
+  for (const field of OPTIONAL_STRING_FIELDS) {
+    const value = blankToUndefined(source[field]);
+
+    if (value) {
+      values[field] = value;
+    }
+  }
+
+  return values;
+}
+
+function readOptionalUrls(source: EnvSource, issues: string[]): Partial<Pick<RuntimeEnv, OptionalUrlField>> {
+  const values = {} as Partial<Pick<RuntimeEnv, OptionalUrlField>>;
+
+  for (const field of OPTIONAL_URL_FIELDS) {
+    const value = blankToUndefined(source[field]);
+
+    if (!value) {
+      continue;
+    }
+
+    try {
+      values[field] = new URL(value).toString().replace(/\/$/, "");
+    } catch {
+      issues.push(`${field} must be a valid URL when set.`);
+    }
+  }
+
+  return values;
+}
+
+function readBoolean(value: string | undefined, defaultValue: boolean, field: string, issues: string[]): boolean {
+  const normalized = blankToUndefined(value)?.toLowerCase();
+
+  if (!normalized) {
+    return defaultValue;
+  }
+
+  if (["true", "1", "yes"].includes(normalized)) {
+    return true;
+  }
+
+  if (["false", "0", "no"].includes(normalized)) {
+    return false;
+  }
+
+  issues.push(`${field} must be true or false.`);
+  return defaultValue;
+}
+
+function parseDotEnvValue(rawValue: string): string {
+  const trimmed = rawValue.trim();
+  const quote = trimmed[0];
+
+  if ((quote === `"` || quote === `'`) && trimmed.endsWith(quote)) {
+    const inner = trimmed.slice(1, -1);
+    return quote === `"` ? inner.replace(/\\n/g, "\n").replace(/\\"/g, `"`).replace(/\\\\/g, "\\") : inner;
+  }
+
+  return trimmed.replace(/\s+#.*$/, "").trim();
+}
+
+function blankToUndefined(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function isSupportedRuntimeDatabaseUrl(databaseUrl: string): boolean {
+  return databaseUrl === ":memory:" || databaseUrl === "file::memory:" || databaseUrl.startsWith("file:");
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const env = readEnv();
+  console.log(`Environment OK for ${env.APP_ENV}. Local/test provider fallbacks: ${isFullyMocked(env) ? "enabled" : "partially disabled"}.`);
+  console.log(`Live integration tests: ${env.RUN_LIVE_INTEGRATION_TESTS ? "enabled" : "disabled"}.`);
+
+  const missingLiveSecrets = missingLiveIntegrationSecretNames(env);
+
+  if (missingLiveSecrets.length === 0) {
+    console.log("Live integration secret names required by this app: present.");
+  } else {
+    console.log(`Live integration secret names missing locally: ${missingLiveSecrets.join(", ")}.`);
+  }
+}

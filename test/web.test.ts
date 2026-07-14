@@ -1,0 +1,2945 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { createHmac } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Server } from "node:http";
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { auditLogsForEntity } from "../src/audit";
+import { createProduct, createProductVariant, getProductVariant, getPublicProductPage, getPublicStorefront, hideProduct, publishProduct } from "../src/catalog";
+import {
+  createAddress,
+  createMerchant,
+  createStore,
+  createUser,
+  findUserByPhoneNumber,
+  getMerchant,
+  merchantForOwner,
+  updateMerchantVerificationStatus,
+} from "../src/commerce";
+import { createAffiliateCampaign, createAffiliateLink, attributionEventsForOrder } from "../src/affiliates";
+import { createCreatorProfile } from "../src/creators";
+import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { createAppServer } from "../src/dev-server";
+import { canTransitionReturnCaseStatus, resolveReturnCase } from "../src/disputes";
+import type { RuntimeEnv } from "../src/env";
+import { latestPaymentReceiptForPayment, paymentForOrder, processPaymentWebhook, submitPaymentReceipt } from "../src/payments";
+import { riskFlagsForMerchantContext } from "../src/risk";
+import { createPrivacyDeletionRequest, privacyDeletionRequestForPhone } from "../src/privacy";
+import { createOrderReview, reviewForOrder } from "../src/reviews";
+import { createMetaWhatsAppProvider } from "../src/whatsapp";
+import { createShipment, processTrackingWebhook, shipmentForOrder, type LogisticsProvider } from "../src/shipments";
+import {
+  getOrderDisputePage,
+  getSellerOrderDetailPage,
+  getSellerOrdersPage,
+  getSellerPayoutsPage,
+  getSellerCustomersPage,
+  getOrderTrackingPage,
+  getSellerCataloguePage,
+  getSellerDashboardPage,
+  renderCheckoutPage,
+  renderDisputeIntakePage,
+  renderOrderTrackingPage,
+  renderProductDetailPage,
+  renderReturnCaseStatusPage,
+  renderDataDeletionPage,
+  renderDocumentationHomePage,
+  renderPrivacyPolicyPage,
+  renderTermsPage,
+  renderSellerCataloguePage,
+  renderSellerDashboardPage,
+  renderSellerOrderDetailPage,
+  renderSellerOrdersPage,
+  renderSellerPayoutsPage,
+  renderSellerCustomersPage,
+  renderStoreCataloguePage,
+  submitSellerOrderAction,
+  submitSellerCatalogueAction,
+  submitCheckout,
+  submitOrderDispute,
+  webResponseForRequest,
+} from "../src/web";
+import { getOrder } from "../src/orders";
+import { createPrivateUploadPath } from "./helpers/private-upload";
+
+test("routes public, app, API, and docs home pages by configured host", async () => {
+  await withWebDbAsync(async (db) => {
+    const env: RuntimeEnv = {
+      ...testEnv,
+      PUBLIC_SITE_URL: "https://shopwithneo.com",
+      APP_URL: "https://app.shopwithneo.com",
+      API_URL: "https://api.shopwithneo.com",
+      DOCS_URL: "https://docs.shopwithneo.com",
+    };
+    const server = createAppServer({ db, env });
+
+    try {
+      const baseUrl = await listen(server);
+      const publicResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "shopwithneo.com" } });
+      const appResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "app.shopwithneo.com" }, redirect: "manual" });
+      const apiResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "api.shopwithneo.com" } });
+      const docsResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
+
+      assert.equal(publicResponse.status, 200);
+      assert.match(await publicResponse.text(), /Send Neo one message/);
+      assert.equal(appResponse.status, 302);
+      assert.equal(appResponse.headers.get("location"), "https://shopwithneo.com");
+      assert.equal(apiResponse.status, 200);
+      assert.deepEqual(await apiResponse.json(), {
+        name: "Neo API",
+        status: "ok",
+        health: "https://api.shopwithneo.com/health",
+        ready: "https://api.shopwithneo.com/ready",
+        docs: "https://docs.shopwithneo.com",
+      });
+      assert.equal(docsResponse.status, 200);
+      assert.match(await docsResponse.text(), /Build and operate commerce with Neo/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("public legal pages describe privacy, terms, and deletion without exposing card data", async () => {
+  await withWebDbAsync(async (db) => {
+    const privacy = await webResponseForRequest(db, testEnv, "GET", "/privacy");
+    const terms = await webResponseForRequest(db, testEnv, "GET", "/terms");
+    const deletion = await webResponseForRequest(db, testEnv, "GET", "/data-deletion");
+    const logo = await webResponseForRequest(db, testEnv, "GET", "/assets/neo-logo.svg");
+
+    assert.equal(privacy?.status, 200);
+    assert.match(String(privacy?.body), /Neo Privacy Policy/);
+    assert.match(String(privacy?.body), /OpenAI for constrained conversation planning/);
+    assert.match(String(privacy?.body), /does not collect or store raw card details/);
+    assert.equal(terms?.status, 200);
+    assert.match(String(terms?.body), /Neo Terms of Service/);
+    assert.equal(deletion?.status, 200);
+    assert.match(String(deletion?.body), /Delete my Neo data/);
+    assert.match(String(deletion?.body), /within 30 days/);
+    assert.equal(logo?.status, 200);
+    assert.equal(logo?.contentType, "image/svg+xml");
+    assert.ok(Buffer.isBuffer(logo?.body));
+    assert.ok((logo?.body.length ?? 0) > 500);
+  });
+
+  for (const page of [renderPrivacyPolicyPage(), renderTermsPage(), renderDataDeletionPage()]) {
+    assert.match(page, /src="\/assets\/neo-logo\.svg"/);
+    assert.match(page, /rel="icon"/);
+    assert.match(page, /href="\/privacy"/);
+    assert.match(page, /href="\/terms"/);
+    assert.match(page, /href="\/data-deletion"/);
+  }
+
+  assert.match(renderDocumentationHomePage({
+    ...testEnv,
+    PUBLIC_SITE_URL: "https://shopwithneo.com",
+    APP_URL: "https://app.shopwithneo.com",
+    API_URL: "https://api.shopwithneo.com",
+    DOCS_URL: "https://docs.shopwithneo.com",
+  }), /https:\/\/api\.shopwithneo\.com\/ready/);
+});
+
+test("root explains Neo with only the essential native WhatsApp proofs and legal links", async () => {
+  await withWebDbAsync(async (db) => {
+    const landing = await webResponseForRequest(db, testEnv, "GET", "/");
+    assert.equal(landing?.status, 200);
+    const landingHtml = String(landing?.body);
+    assert.match(landingHtml, /Neo \| Buy and sell on WhatsApp/);
+    assert.match(landingHtml, /Just message Neo\./);
+    assert.match(landingHtml, /Buy what you need\. Sell what you have\. All inside WhatsApp\./);
+    assert.doesNotMatch(landingHtml, /[—–]/);
+    assert.doesNotMatch(landingHtml, /class="eyebrow"|AI commerce on WhatsApp/);
+    assert.match(landingHtml, /Buyers do not sign up\. Sellers start by sending one product\./);
+    assert.match(landingHtml, /Ask to buy\. Send to sell\./);
+    assert.match(landingHtml, /Send its photo, price and quantity\. Neo creates the shop and drafts the listing\./);
+    assert.match(landingHtml, /No new app to learn\./);
+    assert.match(landingHtml, /https:\/\/wa\.me\/2347041074812/);
+    assert.match(String(landing?.body), /href="\/privacy"/);
+    assert.match(String(landing?.body), /href="\/terms"/);
+    assert.match(String(landing?.body), /href="\/data-deletion"/);
+
+    for (const path of [
+      "/assets/neo-logo.png",
+      "/assets/neo-logo-mark.png",
+      "/assets/neo-logo.svg",
+      "/assets/landing/buyer-entry.jpg",
+      "/assets/landing/buyer-entry.png",
+      "/assets/landing/seller-entry.jpg",
+      "/assets/landing/seller-entry.png",
+      "/assets/landing/hero-whatsapp-start.jpg",
+      "/assets/landing/hero-whatsapp-start.png",
+      "/assets/landing/buyer-native-catalog.jpg",
+      "/assets/landing/buyer-native-catalog.png",
+      "/assets/landing/buyer-native-group-deal.jpg",
+      "/assets/landing/buyer-native-group-deal.png",
+      "/assets/landing/buyer-native-tracking-review.jpg",
+      "/assets/landing/buyer-native-tracking-review.png",
+      "/assets/landing/seller-native-publish.jpg",
+      "/assets/landing/seller-native-publish.png",
+      "/assets/landing/seller-native-order.jpg",
+      "/assets/landing/seller-native-order.png",
+      "/assets/landing/hero-phone.avif",
+      "/assets/landing/hero-phone.png",
+      "/assets/landing/buyer-chat-full.jpg",
+      "/assets/landing/buyer-chat-full.png",
+      "/assets/landing/buyer-ask.avif",
+      "/assets/landing/buyer-ask.png",
+      "/assets/landing/buyer-compare.avif",
+      "/assets/landing/buyer-compare.png",
+      "/assets/landing/buyer-pay.avif",
+      "/assets/landing/buyer-pay.png",
+      "/assets/landing/seller-flow.avif",
+      "/assets/landing/seller-flow.png",
+      "/assets/landing/why-whatsapp.avif",
+      "/assets/landing/why-whatsapp.png",
+      "/assets/landing/seller-product-upload-handbag.avif",
+      "/assets/landing/seller-product-upload-handbag.jpg",
+      "/assets/landing/seller-product-upload-handbag.png",
+      "/assets/landing/buyer-compare-mens-loafers.avif",
+      "/assets/landing/buyer-compare-mens-loafers.png",
+      "/assets/landing/buyer-group-buy-air-fryer.avif",
+      "/assets/landing/buyer-group-buy-air-fryer.jpg",
+      "/assets/landing/buyer-group-buy-air-fryer.png",
+      "/assets/landing/buyer-group-buy-groceries.avif",
+      "/assets/landing/buyer-group-buy-groceries.png",
+      "/assets/landing/buyer-compare-power-banks.avif",
+      "/assets/landing/buyer-compare-power-banks.png",
+      "/assets/landing/buyer-school-bundle.avif",
+      "/assets/landing/buyer-school-bundle.jpg",
+      "/assets/landing/buyer-school-bundle.png",
+      "/assets/landing/seller-paid-order-delivery.avif",
+      "/assets/landing/seller-paid-order-delivery.png",
+      "/assets/landing/buyer-tracking-review-chair.avif",
+      "/assets/landing/buyer-tracking-review-chair.png",
+    ]) {
+      const asset = await webResponseForRequest(db, testEnv, "GET", path);
+      assert.equal(asset?.status, 200, path);
+      assert.ok(Buffer.isBuffer(asset?.body), path);
+      assert.ok((asset?.body.length ?? 0) > (path.endsWith(".svg") ? 500 : 1_000), path);
+    }
+
+    const optimizedBuyerEntry = await webResponseForRequest(db, testEnv, "GET", "/assets/landing/buyer-entry.jpg");
+    assert.equal(optimizedBuyerEntry?.contentType, "image/jpeg");
+    assert.match(landingHtml, /loading="lazy" decoding="async"/);
+    assert.match(landingHtml, /buyer-entry\.jpg/);
+    assert.match(landingHtml, /seller-entry\.jpg/);
+    assert.match(landingHtml, /I%20want%20to%20buy/);
+    assert.match(landingHtml, /I%20want%20to%20sell%20a%20product/);
+    assert.equal(landingHtml.match(/<picture>/g)?.length, 2);
+    assert.doesNotMatch(landingHtml, /hero-whatsapp-start/);
+    assert.doesNotMatch(landingHtml, /buyer-native-catalog/);
+    assert.doesNotMatch(landingHtml, /seller-native-publish/);
+    assert.doesNotMatch(landingHtml, /buyer-native-group-deal/);
+    assert.doesNotMatch(landingHtml, /buyer-native-tracking-review/);
+    assert.doesNotMatch(landingHtml, /seller-native-order/);
+    assert.doesNotMatch(landingHtml, /action="\/waitlist"/);
+    assert.doesNotMatch(landingHtml, /buyer-school-bundle/);
+    assert.doesNotMatch(landingHtml, /buyer-group-buy-groceries/);
+    assert.doesNotMatch(landingHtml, /buyer-compare-power-banks/);
+  });
+});
+
+test("generated seed catalogue images are served as immutable WebP assets", async () => {
+  await withWebDbAsync(async (db) => {
+    const asset = await webResponseForRequest(db, testEnv, "GET", "/assets/seed/catalogue/category-01/product-01.webp");
+    const unsupported = await webResponseForRequest(db, testEnv, "GET", "/assets/seed/catalogue/category-01/product-01.png");
+
+    assert.equal(asset?.status, 200);
+    assert.equal(asset?.contentType, "image/webp");
+    assert.ok(Buffer.isBuffer(asset?.body));
+    assert.ok((asset?.body.length ?? 0) > 10_000);
+    assert.equal(asset?.headers?.["Cache-Control"], "public, max-age=31536000, immutable");
+    assert.equal(unsupported, undefined);
+  });
+});
+
+test("public storefront data only includes published in-stock products", () => {
+  withWebDb((db) => {
+    const fixture = createStoreFixture(db);
+    const storefront = getPublicStorefront(db, fixture.storeSlug);
+
+    assert.ok(storefront);
+    assert.equal(storefront.store.name, "Ada Beauty Store");
+    assert.equal(storefront.merchant.verificationStatus, "verified");
+    assert.deepEqual(
+      storefront.products.map((result) => result.product.title),
+      ["Lagos Glow Wig"],
+    );
+    assert.equal(getPublicProductPage(db, fixture.storeSlug, fixture.hiddenProductId), undefined);
+    assert.equal(getPublicProductPage(db, fixture.storeSlug, fixture.soldOutProductId), undefined);
+  });
+});
+
+test("store catalogue page renders trust signals and WhatsApp actions", () => {
+  withWebDb((db) => {
+    const fixture = createStoreFixture(db);
+    const storefront = getPublicStorefront(db, fixture.storeSlug);
+    assert.ok(storefront);
+
+    const html = renderStoreCataloguePage(storefront);
+
+    assert.match(html, /Ada Beauty Store/);
+    assert.match(html, /Verified seller/);
+    assert.match(html, /Lagos Glow Wig/);
+    assert.match(html, /Continue in WhatsApp/);
+    assert.match(html, /Order now/);
+    assert.match(html, new RegExp(`/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`));
+    assert.doesNotMatch(html, /Hidden Wig/);
+  });
+});
+
+test("product detail page renders price, stock, delivery, returns, and WhatsApp order link", () => {
+  withWebDb((db) => {
+    const fixture = createStoreFixture(db);
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(productPage);
+
+    const html = renderProductDetailPage(productPage);
+
+    assert.match(html, /NGN 18,500\.00/);
+    assert.match(html, /5 available/);
+    assert.match(html, /Delivery estimate/);
+    assert.match(html, /Return terms/);
+    assert.match(html, /https:\/\/wa\.me\/2348012345678/);
+    assert.match(html, new RegExp(`/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`));
+    assert.match(html, /Order now/);
+  });
+});
+
+test("public store and product pages render verified buyer review signals", () => {
+  withWebDb((db) => {
+    const { fixture, checkout } = createDeliveredCheckoutFixture(db);
+
+    createOrderReview(db, {
+      buyerId: checkout.buyer.id,
+      orderId: checkout.order.id,
+      rating: 5,
+      comment: "Fast delivery and the wig matched the photos.",
+    });
+
+    const storefront = getPublicStorefront(db, fixture.storeSlug);
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(storefront);
+    assert.ok(productPage);
+
+    const storeHtml = renderStoreCataloguePage(storefront);
+    const productHtml = renderProductDetailPage(productPage);
+
+    assert.match(storeHtml, /5\.0\/5 from 1 review/);
+    assert.match(storeHtml, /Fast delivery and the wig matched the photos/);
+    assert.match(productHtml, /5\.0 out of 5 from 1 verified buyer review/);
+    assert.match(productHtml, /Reviews for Lagos Glow Wig/);
+  });
+});
+
+test("buyer reviews require delivered orders", () => {
+  withWebDb((db) => {
+    const { checkout } = createPaidCheckoutFixture(db);
+
+    assert.throws(
+      () =>
+        createOrderReview(db, {
+          buyerId: checkout.buyer.id,
+          orderId: checkout.order.id,
+          rating: 5,
+          comment: "Looks good.",
+        }),
+      /Only delivered orders can be reviewed/,
+    );
+  });
+});
+
+test("seller waitlist captures normalized WhatsApp phone idempotently", async () => {
+  await withWebDbAsync(async (db) => {
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const page = await fetch(`${baseUrl}/waitlist`);
+      const pageBody = await page.text();
+      const home = await fetch(baseUrl);
+      const homeBody = await home.text();
+
+      assert.equal(page.status, 200);
+      assert.equal(home.status, 200);
+      assert.match(pageBody, /Sell more without spending all day on WhatsApp/);
+      assert.match(pageBody, /Never lose track of an order/);
+      assert.match(pageBody, /Know when payment lands/);
+      assert.match(pageBody, /Bring customers back/);
+      assert.match(pageBody, /Get early access/);
+      assert.doesNotMatch(pageBody.replace(/<style>[\s\S]*?<\/style>/, ""), /\b(?:AI|LLM|automation|intelligent)\b/i);
+      assert.match(homeBody, /Just message Neo\./);
+      assert.match(homeBody, /Buy what you need\. Sell what you have\. All inside WhatsApp\./);
+      assert.doesNotMatch(homeBody, /action="\/waitlist" method="post"/);
+
+      const joined = await fetch(`${baseUrl}/waitlist`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          phoneNumber: "0801 234 5678",
+          consent: "yes",
+          source: "seller_waitlist",
+        }),
+      });
+      const joinedBody = await joined.text();
+      const lead = db.prepare("SELECT phone_number, raw_phone_number, source, status FROM waitlist_leads").get() as { phone_number: string; raw_phone_number: string; source: string; status: string };
+
+      assert.equal(joined.status, 201);
+      assert.match(joinedBody, /You are on the seller waitlist/);
+      assert.equal(lead.phone_number, "+2348012345678");
+      assert.equal(lead.raw_phone_number, "0801 234 5678");
+      assert.equal(lead.source, "seller_waitlist");
+      assert.equal(lead.status, "joined");
+
+      const duplicate = await fetch(`${baseUrl}/waitlist`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          phoneNumber: "+234 801 234 5678",
+          consent: "yes",
+          source: "seller_waitlist",
+        }),
+      });
+      const duplicateBody = await duplicate.text();
+      const count = (db.prepare("SELECT COUNT(*) AS count FROM waitlist_leads").get() as { count: number }).count;
+
+      assert.equal(duplicate.status, 200);
+      assert.match(duplicateBody, /already on the seller waitlist/);
+      assert.equal(count, 1);
+
+      const invalid = await fetch(`${baseUrl}/waitlist`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: "12345", consent: "yes" }),
+      });
+
+      assert.equal(invalid.status, 400);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("checkout page renders order summary, address fields, and payment option", () => {
+  withWebDb((db) => {
+    const fixture = createStoreFixture(db);
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(productPage);
+
+    const html = renderCheckoutPage(productPage);
+
+    assert.match(html, /Order summary/);
+    assert.match(html, /Delivery address/);
+    assert.match(html, /Pay by transfer/);
+    assert.match(html, /Create order/);
+    assert.match(html, /name="phoneNumber"/);
+    assert.match(html, /name="quantity"/);
+  });
+});
+
+test("checkout submit stores address, creates order, reserves stock, and initiates payment", () => {
+  withWebDb((db) => {
+    const fixture = createStoreFixture(db);
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(productPage);
+
+    const checkout = submitCheckout(db, productPage, {
+      buyerName: "Ada Buyer",
+      phoneNumber: "+2348090001111",
+      line1: "4 Buyer Street",
+      city: "Yaba",
+      state: "Lagos",
+      quantity: 2,
+      paymentMethod: "bank_transfer",
+    });
+    const buyer = findUserByPhoneNumber(db, "+2348090001111");
+    const payment = paymentForOrder(db, checkout.order.id);
+    const addressCount = (db.prepare("SELECT COUNT(*) AS count FROM addresses WHERE id = ?").get(checkout.deliveryAddressId) as { count: number }).count;
+    const variant = getProductVariant(db, productPage.selected.variant.id);
+
+    assert.ok(buyer?.roles.includes("buyer"));
+    assert.equal(addressCount, 1);
+    assert.equal(checkout.order.deliveryAddressId, checkout.deliveryAddressId);
+    assert.equal(checkout.order.status, "payment_pending");
+    assert.equal(payment?.id, checkout.payment.id);
+    assert.equal(checkout.payment.status, "pending");
+    assert.equal(checkout.order.items[0]?.quantity, 2);
+    assert.equal(checkout.payment.amount, 37_000_00);
+    assert.equal(variant.availableForSale, 3);
+  });
+});
+
+test("creator referral link redirects to checkout and attributes the buyer order", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const creatorUser = createUser(db, {
+      phoneNumber: "+2348091010101",
+      roles: ["buyer"],
+      name: "Ada Creator",
+    });
+    const creator = createCreatorProfile(db, {
+      actor: { actorType: "user", actorId: creatorUser.id },
+      displayName: "Ada Creator",
+      handle: "ada-creator",
+      userId: creatorUser.id,
+    });
+    const campaign = createAffiliateCampaign(db, {
+      actor: { actorType: "user", actorId: fixture.ownerId },
+      merchantId: fixture.merchantId,
+      title: "Creator launch",
+      productIds: [fixture.productId],
+      commissionType: "percentage",
+      commissionValue: 1_000,
+    });
+    const link = createAffiliateLink(db, {
+      actor: { actorType: "user", actorId: fixture.ownerId },
+      campaignId: campaign.id,
+      creatorId: creator.id,
+      code: "AdaCreator10",
+    });
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const redirect = await fetch(`${baseUrl}/r/${link.code}`, { redirect: "manual" });
+      const location = redirect.headers.get("location");
+
+      assert.equal(redirect.status, 303);
+      assert.equal(location, `/stores/${fixture.storeSlug}/products/${fixture.productId}?ref=${link.code}`);
+
+      const checkoutResponse = await fetch(`${baseUrl}/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout?ref=${link.code}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          buyerName: "Referral Buyer",
+          phoneNumber: "+2348097770000",
+          line1: "10 Referral Road",
+          city: "Yaba",
+          state: "Lagos",
+          paymentMethod: "bank_transfer",
+        }),
+      });
+      const body = await checkoutResponse.text();
+      const order = latestOrder(db);
+      const events = attributionEventsForOrder(db, order.id);
+      const clickCount = (db.prepare("SELECT COUNT(*) AS count FROM attribution_events WHERE affiliate_link_id = ? AND event_type = 'click'").get(link.id) as { count: number }).count;
+
+      assert.equal(checkoutResponse.status, 201);
+      assert.match(body, new RegExp(order.orderNumber));
+      assert.equal(order.attributionId, link.id);
+      assert.equal(events.length, 1);
+      assert.equal(events[0]?.eventType, "order_created");
+      assert.equal(clickCount, 1);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("checkout uses Paystack hosted checkout when payment mock mode is disabled", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const env: RuntimeEnv = { ...testEnv, MOCK_PAYMENT_PROVIDER: false, PAYSTACK_SECRET_KEY: "sk_test_paystack" };
+    const server = createAppServer({ db, env });
+    const originalFetch = globalThis.fetch;
+
+    try {
+      globalThis.fetch = (async (url, init) => {
+        if (String(url) === "https://api.paystack.co/transaction/initialize") {
+          const body = JSON.parse(String(init?.body)) as { reference: string; amount: number; callback_url?: string };
+          assert.equal(body.amount, 18_500_00);
+          assert.match(body.callback_url ?? "", /\/orders\/NEO-/);
+
+          return new Response(
+            JSON.stringify({
+              status: true,
+              data: {
+                authorization_url: "https://checkout.paystack.test/pay/neo-web",
+                reference: body.reference,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        return originalFetch(url, init);
+      }) as typeof fetch;
+
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          buyerName: "Ada Buyer",
+          phoneNumber: "0809 000 1111",
+          line1: "4 Buyer Street",
+          city: "Yaba",
+          state: "Lagos",
+          paymentMethod: "bank_transfer",
+        }),
+      });
+      const body = await response.text();
+      const order = latestOrder(db);
+      const payment = paymentForOrder(db, order.id);
+
+      assert.equal(response.status, 201);
+      assert.match(body, /Open secure checkout/);
+      assert.match(body, /https:\/\/checkout\.paystack\.test\/pay\/neo-web/);
+      assert.equal(payment?.provider, "paystack");
+      assert.equal(payment?.method, "payment_link");
+      assert.equal(payment?.checkoutUrl, "https://checkout.paystack.test/pay/neo-web");
+      assert.equal(order.status, "payment_pending");
+    } finally {
+      globalThis.fetch = originalFetch;
+      await close(server);
+    }
+  });
+});
+
+test("Paystack webhook confirms payment and sends Meta WhatsApp updates when mocks are disabled", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const env: RuntimeEnv = {
+      ...testEnv,
+      MOCK_WHATSAPP_PROVIDER: false,
+      MOCK_PAYMENT_PROVIDER: false,
+      META_APP_SECRET: "meta-app-secret",
+      META_WHATSAPP_ACCESS_TOKEN: "meta-token",
+      META_WHATSAPP_BUSINESS_ACCOUNT_ID: "business-account",
+      META_WHATSAPP_PHONE_NUMBER_ID: "phone-number",
+      META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "verify-token",
+      PAYSTACK_SECRET_KEY: "sk_test_paystack",
+    };
+    const server = createAppServer({ db, env });
+    const originalFetch = globalThis.fetch;
+    const metaMessages: unknown[] = [];
+
+    try {
+      globalThis.fetch = (async (url, init) => {
+        const target = String(url);
+
+        if (target === "https://api.paystack.co/transaction/initialize") {
+          const body = JSON.parse(String(init?.body)) as { reference: string };
+          return new Response(
+            JSON.stringify({
+              status: true,
+              data: {
+                authorization_url: "https://checkout.paystack.test/pay/neo-webhook",
+                reference: body.reference,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (target.startsWith("https://graph.facebook.com/")) {
+          metaMessages.push(JSON.parse(String(init?.body)));
+          return new Response(JSON.stringify({ messages: [{ id: `wamid.${metaMessages.length}` }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+
+        return originalFetch(url, init);
+      }) as typeof fetch;
+
+      const baseUrl = await listen(server);
+      const checkoutResponse = await fetch(`${baseUrl}/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          buyerName: "Ada Buyer",
+          phoneNumber: "0809 000 1111",
+          line1: "4 Buyer Street",
+          city: "Yaba",
+          state: "Lagos",
+          paymentMethod: "bank_transfer",
+        }),
+      });
+      assert.equal(checkoutResponse.status, 201);
+
+      const order = latestOrder(db);
+      const payment = paymentForOrder(db, order.id);
+      assert.ok(payment);
+      const rawBody = JSON.stringify({
+        event: "charge.success",
+        data: {
+          id: 45678,
+          reference: payment.providerReference,
+          status: "success",
+          paid_at: "2026-07-05T12:00:00.000Z",
+          customer: { first_name: "Ada", last_name: "Buyer", email: "ada@example.com" },
+        },
+      });
+      const signature = createHmac("sha512", "sk_test_paystack").update(rawBody).digest("hex");
+      const webhookResponse = await fetch(`${baseUrl}/webhooks/paystack`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-paystack-signature": signature,
+        },
+        body: rawBody,
+      });
+      const confirmedOrder = getOrder(db, order.id);
+      const confirmedPayment = paymentForOrder(db, order.id);
+      const outbound = db.prepare("SELECT provider, body FROM message_events WHERE direction = 'outbound' ORDER BY rowid ASC").all() as { provider: string; body: string }[];
+
+      assert.equal(webhookResponse.status, 202);
+      assert.equal(confirmedPayment?.status, "confirmed");
+      assert.equal(confirmedOrder.status, "paid");
+      assert.equal(metaMessages.length, 2);
+      assert.deepEqual(
+        outbound.map((message) => message.provider),
+        ["meta", "meta"],
+      );
+      assert.match(outbound[0]?.body ?? "", /Payment confirmed/);
+      assert.match(outbound[1]?.body ?? "", /Prepare the order for dispatch/);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await close(server);
+    }
+  });
+});
+
+test("Flutterwave webhook confirms payment once and sends Meta WhatsApp updates", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const env: RuntimeEnv = {
+      ...testEnv,
+      MOCK_WHATSAPP_PROVIDER: false,
+      MOCK_PAYMENT_PROVIDER: false,
+      PAYMENT_PROVIDER: "flutterwave",
+      META_APP_SECRET: "meta-app-secret",
+      META_WHATSAPP_ACCESS_TOKEN: "meta-token",
+      META_WHATSAPP_BUSINESS_ACCOUNT_ID: "business-account",
+      META_WHATSAPP_PHONE_NUMBER_ID: "phone-number",
+      META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "verify-token",
+      FLUTTERWAVE_SECRET_KEY: "FLWSECK_TEST-neo",
+      FLUTTERWAVE_WEBHOOK_SECRET: "flutterwave-webhook",
+    };
+    const server = createAppServer({ db, env });
+    const originalFetch = globalThis.fetch;
+    const metaMessages: unknown[] = [];
+
+    try {
+      globalThis.fetch = (async (url, init) => {
+        const target = String(url);
+        if (target === "https://api.flutterwave.com/v3/payments") {
+          return new Response(JSON.stringify({ status: "success", data: { link: "https://checkout.flutterwave.test/neo-webhook" } }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (target.startsWith("https://graph.facebook.com/")) {
+          metaMessages.push(JSON.parse(String(init?.body)));
+          return new Response(JSON.stringify({ messages: [{ id: `wamid.flutterwave.${metaMessages.length}` }] }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return originalFetch(url, init);
+      }) as typeof fetch;
+
+      const baseUrl = await listen(server);
+      const checkoutResponse = await fetch(`${baseUrl}/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ buyerName: "Ada Buyer", phoneNumber: "0809 000 1111", line1: "4 Buyer Street", city: "Yaba", state: "Lagos", paymentMethod: "bank_transfer" }),
+      });
+      assert.equal(checkoutResponse.status, 201);
+
+      const order = latestOrder(db);
+      const payment = paymentForOrder(db, order.id);
+      assert.ok(payment);
+      const rawBody = JSON.stringify({ id: "wbk_http_flutterwave_1", type: "charge.completed", data: { id: 876, tx_ref: payment.providerReference, status: "succeeded", amount: payment.amount / 100, currency: payment.currency, created_at: "2026-07-12T12:00:00.000Z", customer: { name: "Ada Buyer" } } });
+      const signature = createHmac("sha256", "flutterwave-webhook").update(rawBody).digest("base64");
+      const sendWebhook = () => fetch(`${baseUrl}/webhooks/flutterwave`, { method: "POST", headers: { "content-type": "application/json", "flutterwave-signature": signature }, body: rawBody });
+      const first = await sendWebhook();
+      const second = await sendWebhook();
+      const secondBody = (await second.json()) as { duplicate: boolean };
+
+      assert.equal(first.status, 200);
+      assert.equal(second.status, 200);
+      assert.equal(secondBody.duplicate, true);
+      assert.equal(paymentForOrder(db, order.id)?.status, "confirmed");
+      assert.equal(getOrder(db, order.id).status, "paid");
+      assert.equal(metaMessages.length, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await close(server);
+    }
+  });
+});
+
+test("order tracking page renders payment status, shipment milestones, and WhatsApp support", () => {
+  withWebDb((db) => {
+    const fixture = createStoreFixture(db);
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(productPage);
+    const checkout = submitCheckout(db, productPage, {
+      buyerName: "Ada Buyer",
+      phoneNumber: "+2348090001111",
+      line1: "4 Buyer Street",
+      city: "Yaba",
+      state: "Lagos",
+      paymentMethod: "bank_transfer",
+    });
+
+    processPaymentWebhook(db, {
+      payload: {
+        eventId: "track-payment-1",
+        providerReference: checkout.payment.providerReference,
+        status: "confirmed",
+        confirmedAt: "2026-07-05T10:00:00.000Z",
+      },
+    });
+    const shipment = createShipment(db, {
+      orderId: checkout.order.id,
+      pickupAddressId: fixture.pickupAddressId,
+      deliveryAddressId: checkout.deliveryAddressId,
+      actor: { actorType: "user", actorId: checkout.buyer.id },
+    });
+    processTrackingWebhook(db, {
+      payload: {
+        eventId: "track-shipment-1",
+        trackingNumber: shipment.trackingNumber,
+        status: "in_transit",
+        description: "Package is moving through Lagos",
+        location: "Lagos",
+        occurredAt: "2026-07-05T13:00:00.000Z",
+      },
+    });
+
+    const trackingPage = getOrderTrackingPage(db, checkout.order.orderNumber);
+    assert.ok(trackingPage);
+    const html = renderOrderTrackingPage(trackingPage);
+
+    assert.match(html, new RegExp(checkout.order.orderNumber));
+    assert.match(html, /Payment confirmed/);
+    assert.match(html, /Package is moving through Lagos/);
+    assert.match(html, /Tracking NEO-MOCK-/);
+    assert.match(html, /Need help in WhatsApp/);
+    assert.match(html, /Report an issue/);
+    assert.match(html, /Open courier tracking/);
+  });
+});
+
+test("dispute intake page renders issue choices and evidence upload", () => {
+  withWebDb((db) => {
+    const { checkout } = createPaidCheckoutFixture(db);
+    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+    assert.ok(disputePage);
+
+    const html = renderDisputeIntakePage(disputePage);
+
+    assert.match(html, /Report an issue/);
+    assert.match(html, /Wrong item/);
+    assert.match(html, /Damaged item/);
+    assert.match(html, /Add evidence photo or video/);
+    assert.match(html, new RegExp(checkout.order.orderNumber));
+  });
+});
+
+test("seller dashboard page renders shell and onboarding progress", () => {
+  withWebDb((db) => {
+    const fixture = createStoreFixture(db);
+    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    assert.ok(owner);
+    const merchant = merchantForOwner(db, owner.id);
+    assert.ok(merchant);
+
+    const html = renderSellerDashboardPage(getSellerDashboardPage(db, { merchant, user: owner }));
+
+    assert.match(html, /Neo Seller/);
+    assert.match(html, /Ada Beauty Store/);
+    assert.match(html, /Onboarding checklist/);
+    assert.match(html, /4 of 5 complete/);
+    assert.match(html, /Payout setup/);
+  });
+});
+
+test("seller catalogue page renders products, create form, and listing helper panel", () => {
+  withWebDb((db) => {
+    const fixture = createStoreFixture(db);
+    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    assert.ok(owner);
+    const merchant = merchantForOwner(db, owner.id);
+    assert.ok(merchant);
+
+    const html = renderSellerCataloguePage(getSellerCataloguePage(db, { merchant, user: owner }));
+
+    assert.match(html, /Catalogue studio/);
+    assert.match(html, /Lagos Glow Wig/);
+    assert.match(html, /Create product/);
+    assert.match(html, /Listing helper/);
+    assert.match(html, /Create and publish/);
+  });
+});
+
+test("seller catalogue action creates, publishes, and edits stock", () => {
+  withWebDb((db) => {
+    const fixture = createStoreFixture(db);
+    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    assert.ok(owner);
+    const merchant = merchantForOwner(db, owner.id);
+    assert.ok(merchant);
+
+    submitSellerCatalogueAction(
+      db,
+      getSellerCataloguePage(db, { merchant, user: owner }),
+      new URLSearchParams({
+        intent: "create_publish",
+        title: "Ankara Maxi Dress",
+        category: "fashion",
+        description: "Ready-to-wear dress for weekend events.",
+        priceNaira: "25000",
+        stock: "3",
+        variantName: "Medium",
+        sku: "ANK-MED-001",
+      }).toString(),
+    );
+
+    const page = getSellerCataloguePage(db, { merchant, user: owner });
+    const created = page.items.find((item) => item.product.title === "Ankara Maxi Dress");
+    assert.ok(created);
+    assert.equal(created.product.status, "published");
+    assert.deepEqual(created.product.aiGeneratedFields?.source, "seller_dashboard");
+
+    const variant = created.variants[0];
+    assert.ok(variant);
+    submitSellerCatalogueAction(
+      db,
+      page,
+      new URLSearchParams({
+        intent: "save",
+        productId: created.product.id,
+        variantId: variant.id,
+        title: "Ankara Maxi Dress",
+        category: "fashion",
+        description: "Updated seller dashboard copy.",
+        priceNaira: "27000",
+        stock: "8",
+        variantName: "Medium",
+        sku: "ANK-MED-001",
+      }).toString(),
+    );
+
+    const updated = getSellerCataloguePage(db, { merchant, user: owner }).items.find((item) => item.product.id === created.product.id);
+    assert.ok(updated);
+    assert.equal(updated.availableForSale, 8);
+    assert.equal(updated.variants[0]?.price, 27_000_00);
+  });
+});
+
+test("seller orders page renders paid orders and fulfilment actions", () => {
+  withWebDb((db) => {
+    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    assert.ok(owner);
+    const merchant = merchantForOwner(db, owner.id);
+    assert.ok(merchant);
+
+    const html = renderSellerOrdersPage(getSellerOrdersPage(db, { merchant, user: owner }));
+
+    assert.match(html, /Orders inbox/);
+    assert.match(html, new RegExp(checkout.order.orderNumber));
+    assert.match(html, /Confirm stock/);
+    assert.match(html, /Payment: Confirmed/);
+    assert.match(html, /Shipment: Not requested/);
+  });
+});
+
+test("seller order actions quote then confirm dispatch", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    assert.ok(owner);
+    const merchant = merchantForOwner(db, owner.id);
+    assert.ok(merchant);
+    const session = { merchant, user: owner };
+
+    let page = getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
+    assert.ok(page);
+    await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "confirm_stock" }).toString());
+
+    page = getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
+    assert.ok(page);
+    assert.equal(page.order.status, "accepted");
+    await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "mark_preparing" }).toString());
+
+    page = getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
+    assert.ok(page);
+    assert.equal(page.order.status, "preparing");
+    await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "mark_ready" }).toString());
+
+    page = getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
+    assert.ok(page);
+    assert.equal(page.order.status, "ready_for_dispatch");
+    await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "request_dispatch" }).toString());
+
+    page = getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
+    assert.ok(page?.pendingQuote);
+    assert.equal(shipmentForOrder(db, checkout.order.id), undefined);
+    await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "confirm_dispatch" }).toString());
+
+    const updated = getOrder(db, checkout.order.id);
+    const shipment = shipmentForOrder(db, checkout.order.id);
+    assert.ok(shipment);
+    assert.equal(updated.status, "ready_for_dispatch");
+    assert.equal(updated.shipmentId, shipment.id);
+
+    const html = renderSellerOrderDetailPage(getSellerOrderDetailPage(db, session, checkout.order.orderNumber)!);
+    assert.match(html, /Dispatch has been requested/);
+    assert.match(html, /NEO-MOCK-/);
+  });
+});
+
+test("seller order detail is scoped to the owning merchant", () => {
+  withWebDb((db) => {
+    const { checkout } = createPaidCheckoutFixture(db);
+    createOtherSellerFixture(db);
+    const otherOwner = findUserByPhoneNumber(db, "+2348022223333");
+    assert.ok(otherOwner);
+    const otherMerchant = merchantForOwner(db, otherOwner.id);
+    assert.ok(otherMerchant);
+
+    assert.equal(getSellerOrderDetailPage(db, { merchant: otherMerchant, user: otherOwner }, checkout.order.orderNumber), undefined);
+  });
+});
+
+test("seller payout ledger shows pending, eligible, and held order-linked payouts", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout: pendingCheckout } = createPaidCheckoutFixture(db);
+    const eligibleCheckout = createPaidCheckoutForFixture(db, fixture, "+2348090002222", "eligible");
+    const heldCheckout = createPaidCheckoutForFixture(db, fixture, "+2348090003333", "held");
+
+    const shipment = createShipment(db, {
+      orderId: eligibleCheckout.order.id,
+      pickupAddressId: fixture.pickupAddressId,
+      deliveryAddressId: eligibleCheckout.deliveryAddressId,
+      actor: { actorType: "user", actorId: fixture.ownerId },
+    });
+    processTrackingWebhook(db, {
+      payload: {
+        eventId: "payout-delivered-1",
+        trackingNumber: shipment.trackingNumber,
+        status: "delivered",
+        description: "Delivered to buyer",
+      },
+    });
+    const disputePage = getOrderDisputePage(db, heldCheckout.order.orderNumber);
+    assert.ok(disputePage);
+    const evidencePath = await createPrivateUploadPath(db, testEnv, {
+      orderId: heldCheckout.order.id,
+      ownerUserId: heldCheckout.buyer.id,
+      purpose: "dispute_evidence",
+    });
+    submitOrderDispute(db, disputePage, {
+      buyerPhoneNumber: "+2348090003333",
+      type: "wrong_item",
+      buyerClaim: "I received a different item.",
+      evidenceUrls: [evidencePath],
+    });
+
+    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    assert.ok(owner);
+    const merchant = merchantForOwner(db, owner.id);
+    assert.ok(merchant);
+    const page = getSellerPayoutsPage(db, { merchant, user: owner });
+    const statuses = new Set(page.ledger.items.map((item) => item.payout.status));
+    const html = renderSellerPayoutsPage(page);
+
+    assert.deepEqual(statuses, new Set(["pending", "eligible", "held"]));
+    assert.match(html, /Payout ledger/);
+    assert.match(html, new RegExp(pendingCheckout.order.orderNumber));
+    assert.match(html, new RegExp(eligibleCheckout.order.orderNumber));
+    assert.match(html, new RegExp(heldCheckout.order.orderNumber));
+    assert.match(html, /Track pending, eligible, paid, and held payouts/);
+    assert.match(html, /Order has a dispute or refund review/);
+  });
+});
+
+test("risk rules flag payout holds separately from monitor-only signals", () => {
+  const flags = riskFlagsForMerchantContext({
+    businessName: "Ada Beauty Store",
+    failedPaymentCount: 2,
+    merchantId: "merchant-1",
+    merchantStatus: "active",
+    openDisputeCount: 2,
+    orderCount: 5,
+    paidRefundReviewCount: 0,
+    recentOrderCount: 12,
+    verificationStatus: "pending",
+  });
+
+  const holdCodes = flags.filter((flag) => flag.holdPayouts).map((flag) => flag.code);
+  const monitorCodes = flags.filter((flag) => !flag.holdPayouts).map((flag) => flag.code);
+
+  assert.deepEqual(holdCodes, ["merchant_not_verified", "many_disputes"]);
+  assert.deepEqual(monitorCodes, ["payment_mismatch", "order_spike"]);
+  assert.equal(flags.find((flag) => flag.code === "merchant_not_verified")?.severity, "medium");
+});
+
+test("seller payout ledger holds delivered payouts when merchant risk flags require review", () => {
+  withWebDb((db) => {
+    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    assert.ok(owner);
+    const merchant = merchantForOwner(db, owner.id);
+    assert.ok(merchant);
+
+    updateMerchantVerificationStatus(db, merchant.id, "pending", { actorType: "admin", actorId: "risk-test" }, "KYC review pending.");
+    const shipment = createShipment(db, {
+      orderId: checkout.order.id,
+      pickupAddressId: fixture.pickupAddressId,
+      deliveryAddressId: checkout.deliveryAddressId,
+      actor: { actorType: "admin", actorId: "risk-test" },
+    });
+    processTrackingWebhook(db, {
+      payload: {
+        eventId: "risk-hold-delivered-1",
+        trackingNumber: shipment.trackingNumber,
+        status: "delivered",
+        description: "Delivered to buyer",
+      },
+    });
+
+    const page = getSellerPayoutsPage(db, { merchant: getMerchant(db, merchant.id), user: owner });
+    const payout = page.ledger.items.find((item) => item.order.id === checkout.order.id)?.payout;
+    const html = renderSellerPayoutsPage(page);
+
+    assert.equal(getOrder(db, checkout.order.id).status, "delivered");
+    assert.equal(payout?.status, "held");
+    assert.match(payout?.reason ?? "", /Merchant verification is pending/);
+    assert.match(html, /Payout review/);
+    assert.match(html, /Merchant not verified/);
+  });
+});
+
+test("seller payout ledger is scoped to the owning merchant", () => {
+  withWebDb((db) => {
+    const { checkout } = createPaidCheckoutFixture(db);
+    createOtherSellerFixture(db);
+    const otherOwner = findUserByPhoneNumber(db, "+2348022223333");
+    assert.ok(otherOwner);
+    const otherMerchant = merchantForOwner(db, otherOwner.id);
+    assert.ok(otherMerchant);
+
+    const html = renderSellerPayoutsPage(getSellerPayoutsPage(db, { merchant: otherMerchant, user: otherOwner }));
+
+    assert.doesNotMatch(html, new RegExp(checkout.order.orderNumber));
+    assert.match(html, /No confirmed payments/);
+  });
+});
+
+test("seller customer CRM segments buyers from merchant order history", () => {
+  withWebDb((db) => {
+    const fixture = createStoreFixture(db);
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(productPage);
+    const unpaidCheckout = submitCheckout(db, productPage, {
+      buyerName: "Ada Buyer",
+      phoneNumber: "+2348090001111",
+      line1: "4 Buyer Street",
+      city: "Yaba",
+      state: "Lagos",
+      paymentMethod: "bank_transfer",
+    });
+    createPaidCheckoutForFixture(db, fixture, "+2348090001111", "repeat");
+    const inactiveCheckout = createPaidCheckoutForFixture(db, fixture, "+2348090004444", "inactive");
+    db.prepare("UPDATE orders SET created_at = ?, updated_at = ? WHERE id = ?").run("2026-01-01T10:00:00.000Z", "2026-01-01T10:00:00.000Z", inactiveCheckout.order.id);
+
+    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    assert.ok(owner);
+    const merchant = merchantForOwner(db, owner.id);
+    assert.ok(merchant);
+    const page = getSellerCustomersPage(db, { merchant, user: owner });
+    const repeatCustomer = page.customers.find((customer) => customer.buyer.phoneNumber === "+2348090001111");
+    const inactivePage = getSellerCustomersPage(db, { merchant, user: owner }, { segment: "inactive" });
+    const html = renderSellerCustomersPage(page);
+
+    assert.ok(repeatCustomer);
+    assert.deepEqual(new Set(repeatCustomer.segments), new Set(["unpaid", "repeat"]));
+    assert.equal(page.counts.all, 2);
+    assert.equal(page.counts.unpaid, 1);
+    assert.equal(page.counts.repeat, 1);
+    assert.deepEqual(
+      inactivePage.customers.map((customer) => customer.buyer.phoneNumber),
+      ["+2348090004444"],
+    );
+    assert.match(html, /Follow-ups/);
+    assert.match(html, /Payment nudge/);
+    assert.match(html, new RegExp(unpaidCheckout.order.orderNumber));
+  });
+});
+
+test("seller customer CRM is scoped to the owning merchant", () => {
+  withWebDb((db) => {
+    const { checkout } = createPaidCheckoutFixture(db);
+    createOtherSellerFixture(db);
+    const otherOwner = findUserByPhoneNumber(db, "+2348022223333");
+    assert.ok(otherOwner);
+    const otherMerchant = merchantForOwner(db, otherOwner.id);
+    assert.ok(otherMerchant);
+
+    const html = renderSellerCustomersPage(getSellerCustomersPage(db, { merchant: otherMerchant, user: otherOwner }));
+
+    assert.doesNotMatch(html, new RegExp(checkout.order.orderNumber));
+    assert.match(html, /No customers match this view yet/);
+  });
+});
+
+test("dispute submit creates return case, links evidence, marks order disputed, and audits", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = createPaidCheckoutFixture(db);
+    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+    assert.ok(disputePage);
+    const evidencePath = await createPrivateUploadPath(db, testEnv, {
+      orderId: checkout.order.id,
+      ownerUserId: checkout.buyer.id,
+      purpose: "dispute_evidence",
+    });
+
+    const returnCase = submitOrderDispute(db, disputePage, {
+      buyerPhoneNumber: "+2348090001111",
+      type: "wrong_item",
+      buyerClaim: "I received a different item from what I ordered.",
+      evidenceUrls: [evidencePath],
+    });
+    const updatedPage = getOrderDisputePage(db, checkout.order.orderNumber);
+    assert.ok(updatedPage);
+    const order = db.prepare("SELECT status FROM orders WHERE id = ?").get(checkout.order.id) as { status: string };
+
+    assert.equal(returnCase.status, "opened");
+    assert.equal(returnCase.orderId, checkout.order.id);
+    assert.deepEqual(returnCase.evidenceUrls, [evidencePath]);
+    assert.equal(order.status, "disputed");
+    assert.equal(auditLogsForEntity(db, "return_case", returnCase.id).at(-1)?.action, "return_case.opened");
+
+    const html = renderReturnCaseStatusPage(updatedPage);
+    assert.match(html, /Case opened/);
+    assert.match(html, /DP-/);
+    assert.match(html, /I received a different item/);
+  });
+});
+
+test("dispute submit blocks a phone number that does not own the order", () => {
+  withWebDb((db) => {
+    const { checkout } = createPaidCheckoutFixture(db);
+    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+    assert.ok(disputePage);
+
+    assert.throws(
+      () =>
+        submitOrderDispute(db, disputePage, {
+          buyerPhoneNumber: "+2348011112222",
+          type: "damaged",
+          buyerClaim: "The item arrived damaged.",
+          evidenceUrls: ["/uploads/not-real"],
+        }),
+      /does not match the buyer/,
+    );
+    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM return_cases").get() as { count: number }).count, 0);
+  });
+});
+
+test("dispute submit validates private evidence uploads before storing a case", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = createPaidCheckoutFixture(db);
+    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+    assert.ok(disputePage);
+    const receiptPath = await createPrivateUploadPath(db, testEnv, {
+      orderId: checkout.order.id,
+      ownerUserId: checkout.buyer.id,
+      purpose: "payment_receipt",
+    });
+
+    for (const evidenceUrl of [
+      "https://cdn.example/damage.jpg",
+      "/uploads/not-real",
+      receiptPath,
+    ] as const) {
+      assert.throws(
+        () =>
+          submitOrderDispute(db, disputePage, {
+            buyerPhoneNumber: "+2348090001111",
+            type: "damaged",
+            buyerClaim: "The item arrived damaged.",
+            evidenceUrls: [evidenceUrl],
+          }),
+        /must be uploaded through Neo private storage/,
+      );
+    }
+
+    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM return_cases").get() as { count: number }).count, 0);
+  });
+});
+
+test("admin dispute resolution transitions cases with an audit reason", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = createPaidCheckoutFixture(db);
+    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+    assert.ok(disputePage);
+    const evidencePath = await createPrivateUploadPath(db, testEnv, {
+      orderId: checkout.order.id,
+      ownerUserId: checkout.buyer.id,
+      purpose: "dispute_evidence",
+    });
+    const returnCase = submitOrderDispute(db, disputePage, {
+      buyerPhoneNumber: "+2348090001111",
+      type: "wrong_item",
+      buyerClaim: "I received a different shade from what I ordered.",
+      evidenceUrls: [evidencePath],
+    });
+
+    assert.equal(canTransitionReturnCaseStatus("opened", "approved"), true);
+    assert.equal(canTransitionReturnCaseStatus("approved", "rejected"), false);
+
+    const updated = resolveReturnCase(db, {
+      actor: { actorType: "admin", actorId: "ops-admin-1" },
+      merchantResponse: "Seller confirmed the wrong shade was packed.",
+      nextStatus: "approved",
+      resolution: "Approve replacement and ask seller to dispatch the correct item.",
+      returnCaseId: returnCase.id,
+    });
+    const logs = auditLogsForEntity(db, "return_case", returnCase.id);
+
+    assert.equal(updated.status, "approved");
+    assert.equal(updated.merchantResponse, "Seller confirmed the wrong shade was packed.");
+    assert.match(updated.resolution ?? "", /Approve replacement/);
+    assert.equal(logs.at(-1)?.action, "return_case.status_changed");
+    assert.match(logs.at(-1)?.after_snapshot ?? "", /Approve replacement/);
+    assert.throws(
+      () =>
+        resolveReturnCase(db, {
+          actor: { actorType: "admin", actorId: "ops-admin-1" },
+          nextStatus: "rejected",
+          resolution: "Changed our mind.",
+          returnCaseId: returnCase.id,
+        }),
+      /Cannot move case from approved to rejected/,
+    );
+  });
+});
+
+test("product link is viewable through the HTTP server", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/stores/${fixture.storeSlug}/products/${fixture.productId}`);
+      const body = await response.text();
+
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("content-type") ?? "", /text\/html/);
+      assert.match(body, /Lagos Glow Wig/);
+      assert.match(body, /Continue in WhatsApp/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("checkout can be completed through the HTTP server", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          buyerName: "Ada Buyer",
+          phoneNumber: "0809 000 1111",
+          line1: "4 Buyer Street",
+          city: "Yaba",
+          state: "Lagos",
+          paymentMethod: "bank_transfer",
+        }),
+      });
+      const body = await response.text();
+
+      assert.equal(response.status, 201);
+      assert.match(body, /Order created/);
+      assert.match(body, /Mock Bank/);
+      assert.match(body, /Track order/);
+      assert.match(body, /\/orders\/NEO-/);
+      assert.match(body, /Continue in WhatsApp/);
+      assert.equal((db.prepare("SELECT COUNT(*) AS count FROM orders").get() as { count: number }).count, 1);
+      assert.equal((db.prepare("SELECT COUNT(*) AS count FROM payments").get() as { count: number }).count, 1);
+      assert.ok(findUserByPhoneNumber(db, "+2348090001111")?.roles.includes("buyer"));
+
+      const order = db.prepare("SELECT order_number FROM orders LIMIT 1").get() as { order_number: string };
+      const lockedTrackingResponse = await fetch(`${baseUrl}/orders/${order.order_number}`);
+      const lockedTrackingBody = await lockedTrackingResponse.text();
+      const buyerCookie = await buyerOrderCookieFor(db, baseUrl, order.order_number, "0809 000 1111");
+      const trackingResponse = await fetch(`${baseUrl}/orders/${order.order_number}`, { headers: { cookie: buyerCookie } });
+      const trackingBody = await trackingResponse.text();
+
+      assert.equal(lockedTrackingResponse.status, 200);
+      assert.match(lockedTrackingBody, /Secure order access/);
+      assert.doesNotMatch(lockedTrackingBody, /Payment pending/);
+      assert.equal(trackingResponse.status, 200);
+      assert.match(trackingBody, /Order tracking/);
+      assert.match(trackingBody, /Payment pending/);
+      assert.match(trackingBody, /Courier assignment/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("repeated buyer tracking claims send one order-specific WhatsApp link", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(productPage);
+    const checkout = submitCheckout(db, productPage, {
+      buyerName: "Ada Buyer",
+      phoneNumber: "+2348090001111",
+      line1: "4 Buyer Street",
+      city: "Yaba",
+      state: "Lagos",
+      paymentMethod: "bank_transfer",
+    });
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const claim = () => fetch(`${baseUrl}/orders/${checkout.order.orderNumber}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: "+2348090001111" }),
+      });
+      const first = await claim();
+      const second = await claim();
+      const secondBody = await second.text();
+      const challengeCount = (db.prepare("SELECT COUNT(*) AS count FROM buyer_order_auth_challenges WHERE order_id = ?").get(checkout.order.id) as { count: number }).count;
+      const links = db.prepare("SELECT body FROM message_events WHERE direction = 'outbound' AND body LIKE 'Secure tracking for order %'").all() as { body: string }[];
+
+      assert.equal(first.status, 202);
+      assert.equal(second.status, 202);
+      assert.equal(challengeCount, 1);
+      assert.equal(links.length, 1);
+      assert.match(links[0]?.body ?? "", new RegExp(checkout.order.orderNumber));
+      assert.match(links[0]?.body ?? "", /expires in 15 minutes/i);
+      assert.match(secondBody, /already sent/i);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("buyer submits payment proof from authenticated order tracking", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+      assert.ok(productPage);
+      const checkout = submitCheckout(db, productPage, {
+        buyerName: "Ada Buyer",
+        phoneNumber: "+2348090001111",
+        line1: "4 Buyer Street",
+        city: "Yaba",
+        state: "Lagos",
+        paymentMethod: "bank_transfer",
+      });
+      const buyerCookie = await buyerOrderCookieFor(db, baseUrl, checkout.order.orderNumber, "+2348090001111");
+      const trackingResponse = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}`, { headers: { cookie: buyerCookie } });
+      const trackingBody = await trackingResponse.text();
+      const csrfToken = extractCsrfToken(trackingBody);
+
+      const blocked = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/receipt`, {
+        method: "POST",
+        headers: { cookie: buyerCookie },
+        body: receiptProofForm(),
+      });
+      const submitted = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/receipt`, {
+        method: "POST",
+        headers: { cookie: buyerCookie },
+        body: receiptProofForm(csrfToken),
+        redirect: "manual",
+      });
+      const receipt = latestPaymentReceiptForPayment(db, checkout.payment.id);
+      const updatedResponse = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}`, { headers: { cookie: buyerCookie } });
+      const updatedBody = await updatedResponse.text();
+      const uploadId = receipt?.receiptUrl.split("/").pop();
+      assert.ok(uploadId);
+      const proofResponse = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/uploads/${uploadId}`, { headers: { cookie: buyerCookie } });
+
+      assert.equal(blocked.status, 403);
+      assert.equal(submitted.status, 303);
+      assert.equal(submitted.headers.get("location"), `/orders/${checkout.order.orderNumber}`);
+      assert.equal(receipt?.status, "pending_review");
+      assert.match(receipt?.receiptUrl ?? "", /^\/uploads\/[0-9a-f-]{36}$/);
+      assert.match(updatedBody, /Receipt uploaded/);
+      assert.match(updatedBody, /Neo ops is reviewing/);
+      assert.equal(proofResponse.status, 200);
+      assert.match(proofResponse.headers.get("content-type") ?? "", /application\/pdf/);
+      assert.match(proofResponse.headers.get("cache-control") ?? "", /no-store/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("buyer submits a delivery review from authenticated order tracking", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = createDeliveredCheckoutFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const buyerCookie = await buyerOrderCookieFor(db, baseUrl, checkout.order.orderNumber, "+2348090001111");
+      const trackingResponse = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}`, { headers: { cookie: buyerCookie } });
+      const trackingBody = await trackingResponse.text();
+      const csrfToken = extractCsrfToken(trackingBody);
+
+      assert.match(trackingBody, /Review this order/);
+
+      const blocked = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/review`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie: buyerCookie },
+        body: new URLSearchParams({ rating: "5", comment: "Smooth delivery." }),
+      });
+      const submitted = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/review`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie: buyerCookie },
+        body: new URLSearchParams({ csrfToken, rating: "5", comment: "Smooth delivery." }),
+        redirect: "manual",
+      });
+      const review = reviewForOrder(db, checkout.order.id);
+      const updatedResponse = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}`, { headers: { cookie: buyerCookie } });
+      const updatedBody = await updatedResponse.text();
+      const duplicate = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/review`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie: buyerCookie },
+        body: new URLSearchParams({ csrfToken, rating: "4" }),
+      });
+
+      assert.equal(blocked.status, 403);
+      assert.equal(submitted.status, 303);
+      assert.equal(submitted.headers.get("location"), `/orders/${checkout.order.orderNumber}`);
+      assert.equal(review?.rating, 5);
+      assert.equal(review?.comment, "Smooth delivery.");
+      assert.match(updatedBody, /Your review/);
+      assert.match(updatedBody, /Smooth delivery/);
+      assert.equal(duplicate.status, 400);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("dispute can be submitted through the HTTP server", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = createPaidCheckoutFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const buyerCookie = await buyerOrderCookieFor(db, baseUrl, checkout.order.orderNumber, "+2348090001111");
+      const response = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/dispute`, {
+        method: "POST",
+        headers: { cookie: buyerCookie },
+        body: disputeEvidenceForm({
+          buyerPhoneNumber: "0809 000 1111",
+          issueType: "wrong_item",
+          buyerClaim: "I received a different item from what I ordered.",
+        }),
+      });
+      const body = await response.text();
+      const row = db.prepare("SELECT evidence_urls_json FROM return_cases LIMIT 1").get() as { evidence_urls_json: string } | undefined;
+      const evidencePath = (row ? (JSON.parse(row.evidence_urls_json) as string[]) : [])[0] ?? "";
+
+      assert.equal(response.status, 201);
+      assert.match(body, /Case opened/);
+      assert.match(body, /WhatsApp support/);
+      assert.equal((db.prepare("SELECT COUNT(*) AS count FROM return_cases").get() as { count: number }).count, 1);
+      assert.match(evidencePath, /^\/uploads\/[0-9a-f-]{36}$/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller dashboard claim flow sends a WhatsApp magic link and shows only owned merchant data", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    createOtherSellerFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const claimResponse = await fetch(`${baseUrl}/seller/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          phoneNumber: "0801 234 5678",
+        }),
+      });
+      const claimBody = await claimResponse.text();
+      const outbound = db.prepare("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { raw_payload: string } | undefined;
+      const token = outbound ? JSON.stringify(JSON.parse(outbound.raw_payload)).match(/token=([^"\\]+)/)?.[1] : undefined;
+
+      assert.equal(claimResponse.status, 202);
+      assert.match(claimBody, /Magic link sent/);
+      assert.ok(token);
+
+      const verifyResponse = await fetch(`${baseUrl}/seller/verify?token=${token}`, { redirect: "manual" });
+      const cookie = verifyResponse.headers.get("set-cookie");
+
+      assert.equal(verifyResponse.status, 303);
+      assert.equal(verifyResponse.headers.get("location"), "/seller");
+      assert.match(cookie ?? "", /HttpOnly/);
+
+      const dashboardResponse = await fetch(`${baseUrl}/seller`, {
+        headers: {
+          cookie: cookie?.split(";")[0] ?? "",
+        },
+      });
+      const dashboardBody = await dashboardResponse.text();
+
+      assert.equal(dashboardResponse.status, 200);
+      assert.match(dashboardBody, /Ada Beauty Store/);
+      assert.match(dashboardBody, /Onboarding checklist/);
+      assert.match(dashboardBody, /WhatsApp connection/);
+      assert.match(dashboardBody, /Payout setup/);
+      assert.doesNotMatch(dashboardBody, /Bola Gadgets/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller catalogue can create a published product through the HTTP server", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
+      const csrfToken = await csrfTokenForPath(baseUrl, "/seller/catalogue", cookie);
+      const response = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie,
+        },
+        body: new URLSearchParams({
+          csrfToken,
+          intent: "create_publish",
+          title: "Ankara Maxi Dress",
+          category: "fashion",
+          description: "Ready-to-wear dress for weekend events.",
+          priceNaira: "25000",
+          stock: "3",
+          variantName: "Medium",
+          sku: "ANK-MED-001",
+        }),
+        redirect: "manual",
+      });
+
+      assert.equal(response.status, 303);
+      assert.equal(response.headers.get("location"), "/seller/catalogue");
+
+      const catalogueResponse = await fetch(`${baseUrl}/seller/catalogue`, {
+        headers: { cookie },
+      });
+      const body = await catalogueResponse.text();
+      const product = db.prepare("SELECT status FROM products WHERE title = ?").get("Ankara Maxi Dress") as { status: string } | undefined;
+
+      assert.equal(catalogueResponse.status, 200);
+      assert.equal(product?.status, "published");
+      assert.match(body, /Ankara Maxi Dress/);
+      assert.match(body, /Listing helper/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller orders inbox processes a paid order through the HTTP server", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
+      const inboxResponse = await fetch(`${baseUrl}/seller/orders`, {
+        headers: { cookie },
+      });
+      const inboxBody = await inboxResponse.text();
+
+      assert.equal(inboxResponse.status, 200);
+      assert.match(inboxBody, new RegExp(checkout.order.orderNumber));
+      assert.match(inboxBody, /Confirm stock/);
+      const csrfToken = extractCsrfToken(inboxBody);
+
+      for (const intent of ["confirm_stock", "mark_preparing", "mark_ready", "request_dispatch", "confirm_dispatch"]) {
+        const response = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            cookie,
+          },
+          body: new URLSearchParams({ csrfToken, intent }),
+          redirect: "manual",
+        });
+        assert.equal(response.status, 303);
+        assert.equal(response.headers.get("location"), `/seller/orders/${checkout.order.orderNumber}`);
+      }
+
+      const order = getOrder(db, checkout.order.id);
+      const shipment = shipmentForOrder(db, checkout.order.id);
+      const detailResponse = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, {
+        headers: { cookie },
+      });
+      const detailBody = await detailResponse.text();
+
+      assert.equal(order.status, "ready_for_dispatch");
+      assert.ok(shipment);
+      assert.equal(order.shipmentId, shipment.id);
+      assert.equal(detailResponse.status, 200);
+      assert.match(detailBody, /Dispatch has been requested/);
+      assert.match(detailBody, /NEO-MOCK-/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("concurrent dispatch confirmations book the provider exactly once", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    let bookingCalls = 0;
+    const provider: LogisticsProvider = {
+      name: "mock",
+      quoteShipment: (request) => ({ providerReference: "concurrent-quote", fee: 250_000, currency: request.currency, promisedDeliveryWindow: "Today" }),
+      async createShipment(request) { bookingCalls += 1; await new Promise((resolve) => setTimeout(resolve, 20)); return { providerReference: "concurrent-booking", trackingNumber: "MOCK-CONCURRENT", status: "booked", quotedFee: request.quote.fee, promisedDeliveryWindow: request.quote.promisedDeliveryWindow }; },
+      parseTrackingWebhook: () => { throw new Error("Not used"); },
+    };
+    const server = createAppServer({ db, env: testEnv, logisticsProvider: provider });
+    try {
+      const baseUrl = await listen(server);
+      const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
+      const csrfToken = await csrfTokenForPath(baseUrl, `/seller/orders/${checkout.order.orderNumber}`, cookie);
+      for (const intent of ["confirm_stock", "mark_preparing", "mark_ready", "request_dispatch"]) {
+        const response = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent }), redirect: "manual" });
+        assert.equal(response.status, 303);
+      }
+      const confirm = () => fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "confirm_dispatch" }), redirect: "manual" });
+      const [first, second] = await Promise.all([confirm(), confirm()]);
+      assert.equal(first.status, 303);
+      assert.equal(second.status, 303);
+      assert.equal(bookingCalls, 1);
+      assert.equal(shipmentForOrder(db, checkout.order.id)?.trackingNumber, "MOCK-CONCURRENT");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller payout ledger is viewable through the HTTP server", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
+      const response = await fetch(`${baseUrl}/seller/payouts`, {
+        headers: { cookie },
+      });
+      const body = await response.text();
+
+      assert.equal(response.status, 200);
+      assert.match(body, /Payout ledger/);
+      assert.match(body, new RegExp(checkout.order.orderNumber));
+      assert.match(body, /View linked order/);
+      assert.match(body, /Bank details are managed with Neo support/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller resolves and confirms a payout account through the protected dashboard", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+    try {
+      const baseUrl = await listen(server);
+      const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
+      const csrfToken = await csrfTokenForPath(baseUrl, "/seller/payout-account", cookie);
+      const resolved = await fetch(`${baseUrl}/seller/payout-account`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "resolve", bankCode: "058", accountNumber: "0123456789" }), redirect: "manual" });
+      assert.equal(resolved.status, 303);
+      const account = db.prepare("SELECT id FROM merchant_payout_accounts ORDER BY rowid DESC LIMIT 1").get() as { id: string };
+      const confirmed = await fetch(`${baseUrl}/seller/payout-account`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "confirm", payoutAccountId: account.id }), redirect: "manual" });
+      assert.equal(confirmed.status, 303);
+      const page = await fetch(`${baseUrl}/seller/payout-account`, { headers: { cookie } });
+      const body = await page.text();
+      assert.match(body, /NEO TEST MERCHANT/);
+      assert.match(body, /ending 6789/);
+      assert.doesNotMatch(body, /0123456789/);
+      assert.equal((db.prepare("SELECT kyc_level FROM merchants LIMIT 1").get() as { kyc_level: string }).kyc_level, "bank_verified");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller customer follow-up sends through the HTTP server with mock WhatsApp", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(productPage);
+    const checkout = submitCheckout(db, productPage, {
+      buyerName: "Ada Buyer",
+      phoneNumber: "+2348090001111",
+      line1: "4 Buyer Street",
+      city: "Yaba",
+      state: "Lagos",
+      paymentMethod: "bank_transfer",
+    });
+    const buyer = findUserByPhoneNumber(db, "+2348090001111");
+    assert.ok(buyer);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
+      const pageResponse = await fetch(`${baseUrl}/seller/customers`, {
+        headers: { cookie },
+      });
+      const pageBody = await pageResponse.text();
+
+      assert.equal(pageResponse.status, 200);
+      assert.match(pageBody, /Follow-ups/);
+      assert.match(pageBody, new RegExp(checkout.order.orderNumber));
+      const csrfToken = extractCsrfToken(pageBody);
+
+      const sendResponse = await fetch(`${baseUrl}/seller/customers`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie,
+        },
+        body: new URLSearchParams({ buyerId: buyer.id, csrfToken, template: "payment_reminder" }),
+        redirect: "manual",
+      });
+      const outbound = db.prepare("SELECT provider, body FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { provider: string; body: string } | undefined;
+
+      assert.equal(sendResponse.status, 303);
+      assert.equal(sendResponse.headers.get("location"), "/seller/customers");
+      assert.equal(outbound?.provider, "mock");
+      assert.match(outbound?.body ?? "", new RegExp(checkout.order.orderNumber));
+      assert.match(outbound?.body ?? "", /still waiting for payment/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller customer follow-up sends through Meta WhatsApp when mock mode is disabled", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(productPage);
+    const checkout = submitCheckout(db, productPage, {
+      buyerName: "Ada Buyer",
+      phoneNumber: "+2348090001111",
+      line1: "4 Buyer Street",
+      city: "Yaba",
+      state: "Lagos",
+      paymentMethod: "bank_transfer",
+    });
+    const buyer = findUserByPhoneNumber(db, "+2348090001111");
+    assert.ok(buyer);
+
+    const env: RuntimeEnv = {
+      ...testEnv,
+      MOCK_WHATSAPP_PROVIDER: false,
+      META_APP_SECRET: "meta-app-secret",
+      META_WHATSAPP_ACCESS_TOKEN: "meta-token",
+      META_WHATSAPP_BUSINESS_ACCOUNT_ID: "business-account",
+      META_WHATSAPP_PHONE_NUMBER_ID: "phone-number",
+      META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "verify-token",
+    };
+    const server = createAppServer({ db, env });
+    const originalFetch = globalThis.fetch;
+    const metaMessages: unknown[] = [];
+
+    try {
+      globalThis.fetch = (async (url, init) => {
+        if (String(url).startsWith("https://graph.facebook.com/")) {
+          metaMessages.push(JSON.parse(String(init?.body)));
+          return new Response(JSON.stringify({ messages: [{ id: `wamid.followup.${metaMessages.length}` }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+
+        return originalFetch(url, init);
+      }) as typeof fetch;
+
+      const baseUrl = await listen(server);
+      const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
+      const csrfToken = await csrfTokenForPath(baseUrl, "/seller/customers", cookie);
+      const sendResponse = await fetch(`${baseUrl}/seller/customers`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie,
+        },
+        body: new URLSearchParams({ buyerId: buyer.id, csrfToken, template: "payment_reminder" }),
+        redirect: "manual",
+      });
+      const outbound = db.prepare("SELECT provider, body FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { provider: string; body: string } | undefined;
+
+      assert.equal(sendResponse.status, 303);
+      assert.equal(sendResponse.headers.get("location"), "/seller/customers");
+      assert.equal(metaMessages.length, 2);
+      assert.equal(outbound?.provider, "meta");
+      assert.match(outbound?.body ?? "", new RegExp(checkout.order.orderNumber));
+      assert.match(outbound?.body ?? "", /still waiting for payment/);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await close(server);
+    }
+  });
+});
+
+test("admin dashboard claim flow sends a step-up link and searches core records", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const admin = createUser(db, {
+      phoneNumber: "+2348077770000",
+      roles: ["ops_admin"],
+      name: "Ops Admin",
+    });
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(productPage);
+    const checkout = submitCheckout(db, productPage, {
+      buyerName: "Ada Buyer",
+      phoneNumber: "+2348090001111",
+      line1: "4 Buyer Street",
+      city: "Yaba",
+      state: "Lagos",
+      paymentMethod: "bank_transfer",
+    });
+    processPaymentWebhook(db, {
+      payload: {
+        eventId: `admin-payment-${checkout.order.id}`,
+        providerReference: checkout.payment.providerReference,
+        status: "confirmed",
+        confirmedAt: "2026-07-05T10:00:00.000Z",
+      },
+    });
+    const shipment = createShipment(db, {
+      orderId: checkout.order.id,
+      pickupAddressId: fixture.pickupAddressId,
+      deliveryAddressId: checkout.deliveryAddressId,
+      actor: { actorType: "admin", actorId: admin.id },
+    });
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const claimResponse = await fetch(`${baseUrl}/admin/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: "0807 777 0000" }),
+      });
+      const claimBody = await claimResponse.text();
+
+      assert.equal(claimResponse.status, 202);
+      assert.match(claimBody, /Step-up link sent/);
+
+      const cookie = await adminCookieFor(db, baseUrl);
+      const response = await fetch(`${baseUrl}/admin?q=${encodeURIComponent(checkout.order.orderNumber)}`, {
+        headers: { cookie },
+      });
+      const body = await response.text();
+
+      assert.equal(response.status, 200);
+      assert.match(body, /Operations admin/);
+      assert.match(body, /Ada Beauty Store/);
+      assert.match(body, new RegExp(checkout.order.orderNumber));
+      assert.match(body, new RegExp(checkout.payment.neoReference));
+      assert.match(body, new RegExp(shipment.trackingNumber));
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("admin verification queue approves merchants with notes and WhatsApp notification", async () => {
+  await withWebDbAsync(async (db) => {
+    const owner = createUser(db, {
+      phoneNumber: "+2348081112222",
+      roles: ["buyer", "merchant_owner"],
+      name: "Tola Seller",
+    });
+    const merchant = createMerchant(db, {
+      ownerUserId: owner.id,
+      businessName: "Tola Fabrics",
+      category: "fashion",
+      whatsappNumber: owner.phoneNumber,
+      verificationStatus: "pending",
+      kycLevel: "basic",
+      status: "active",
+    });
+    createStore(db, {
+      merchantId: merchant.id,
+      name: "Tola Fabrics",
+      slug: "tola-fabrics",
+      status: "active",
+    });
+    const admin = createUser(db, {
+      phoneNumber: "+2348077770001",
+      roles: ["ops_admin"],
+      name: "Ops Admin",
+    });
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const claimResponse = await fetch(`${baseUrl}/admin/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: admin.phoneNumber }),
+      });
+      assert.equal(claimResponse.status, 202);
+
+      const cookie = await adminCookieFor(db, baseUrl);
+      const queueResponse = await fetch(`${baseUrl}/admin/verification`, { headers: { cookie } });
+      const queueBody = await queueResponse.text();
+
+      assert.equal(queueResponse.status, 200);
+      assert.match(queueBody, /Merchant verification queue/);
+      assert.match(queueBody, /Tola Fabrics/);
+      const csrfToken = extractCsrfToken(queueBody);
+
+      const decisionResponse = await fetch(`${baseUrl}/admin/verification`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie,
+        },
+        body: new URLSearchParams({
+          csrfToken,
+          decision: "approve",
+          merchantId: merchant.id,
+          note: "Bank name matches seller profile.",
+        }),
+        redirect: "manual",
+      });
+      const logs = auditLogsForEntity(db, "merchant", merchant.id);
+      const outbound = db.prepare("SELECT body FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { body: string } | undefined;
+
+      assert.equal(decisionResponse.status, 303);
+      assert.equal(decisionResponse.headers.get("location"), "/admin/verification");
+      assert.equal(getMerchant(db, merchant.id).verificationStatus, "verified");
+      assert.match(logs.at(-1)?.after_snapshot ?? "", /Bank name matches seller profile/);
+      assert.match(outbound?.body ?? "", /Tola Fabrics is now verified/);
+      assert.match(outbound?.body ?? "", /Bank name matches seller profile/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("admin payment reconciliation confirms failed payments with a required reason", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const admin = createUser(db, {
+      phoneNumber: "+2348077770002",
+      roles: ["ops_admin"],
+      name: "Ops Admin",
+    });
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(productPage);
+    const checkout = submitCheckout(db, productPage, {
+      buyerName: "Ada Buyer",
+      phoneNumber: "+2348090002222",
+      line1: "8 Buyer Street",
+      city: "Yaba",
+      state: "Lagos",
+      paymentMethod: "bank_transfer",
+    });
+
+    processPaymentWebhook(db, {
+      payload: {
+        eventId: `admin-payment-failed-${checkout.order.id}`,
+        providerReference: checkout.payment.providerReference,
+        status: "failed",
+      },
+    });
+
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const claimResponse = await fetch(`${baseUrl}/admin/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: admin.phoneNumber }),
+      });
+      assert.equal(claimResponse.status, 202);
+
+      const cookie = await adminCookieFor(db, baseUrl);
+      const queueResponse = await fetch(`${baseUrl}/admin/reconciliation`, { headers: { cookie } });
+      const queueBody = await queueResponse.text();
+
+      assert.equal(queueResponse.status, 200);
+      assert.match(queueBody, /Payment reconciliation/);
+      assert.match(queueBody, new RegExp(checkout.payment.neoReference));
+      assert.match(queueBody, /Mark confirmed/);
+      const csrfToken = extractCsrfToken(queueBody);
+
+      const decisionResponse = await fetch(`${baseUrl}/admin/reconciliation`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie,
+        },
+        body: new URLSearchParams({
+          csrfToken,
+          decision: "confirm",
+          paymentId: checkout.payment.id,
+          reason: "Provider dashboard shows late successful settlement.",
+        }),
+        redirect: "manual",
+      });
+      const logs = auditLogsForEntity(db, "payment", checkout.payment.id);
+
+      assert.equal(decisionResponse.status, 303);
+      assert.equal(decisionResponse.headers.get("location"), "/admin/reconciliation");
+      assert.equal(paymentForOrder(db, checkout.order.id)?.status, "confirmed");
+      assert.equal(getOrder(db, checkout.order.id).status, "paid");
+      assert.equal(logs.at(-1)?.action, "payment.reconciled_by_admin");
+      assert.match(logs.at(-1)?.after_snapshot ?? "", /late successful settlement/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("admin payment reconciliation reviews buyer receipt proof", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const admin = createUser(db, {
+      phoneNumber: "+2348077770012",
+      roles: ["ops_admin"],
+      name: "Ops Admin",
+    });
+    const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(productPage);
+    const checkout = submitCheckout(db, productPage, {
+      buyerName: "Ada Buyer",
+      phoneNumber: "+2348090003333",
+      line1: "12 Buyer Street",
+      city: "Yaba",
+      state: "Lagos",
+      paymentMethod: "bank_transfer",
+    });
+    const receiptPath = await createPrivateUploadPath(db, testEnv, {
+      orderId: checkout.order.id,
+      ownerUserId: checkout.buyer.id,
+      purpose: "payment_receipt",
+    });
+    const receipt = submitPaymentReceipt(db, {
+      buyerId: checkout.buyer.id,
+      paymentId: checkout.payment.id,
+      receiptUrl: receiptPath,
+    });
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const claimResponse = await fetch(`${baseUrl}/admin/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: admin.phoneNumber }),
+      });
+      assert.equal(claimResponse.status, 202);
+
+      const cookie = await adminCookieFor(db, baseUrl);
+      const queueResponse = await fetch(`${baseUrl}/admin/reconciliation`, { headers: { cookie } });
+      const queueBody = await queueResponse.text();
+
+      assert.equal(queueResponse.status, 200);
+      assert.match(queueBody, /Confirm receipt/);
+      assert.match(queueBody, /Open uploaded proof/);
+      const csrfToken = extractCsrfToken(queueBody);
+
+      const decisionResponse = await fetch(`${baseUrl}/admin/reconciliation`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie,
+        },
+        body: new URLSearchParams({
+          csrfToken,
+          decision: "confirm_receipt",
+          receiptId: receipt.id,
+          reason: "Bank statement matches the Neo reference.",
+        }),
+        redirect: "manual",
+      });
+      const reviewed = latestPaymentReceiptForPayment(db, checkout.payment.id);
+      const paymentLogs = auditLogsForEntity(db, "payment", checkout.payment.id);
+
+      assert.equal(decisionResponse.status, 303);
+      assert.equal(decisionResponse.headers.get("location"), "/admin/reconciliation");
+      assert.equal(reviewed?.status, "confirmed");
+      assert.equal(paymentForOrder(db, checkout.order.id)?.status, "confirmed");
+      assert.equal(getOrder(db, checkout.order.id).status, "paid");
+      assert.equal(paymentLogs.at(-1)?.action, "payment.reconciled_by_admin");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("admin dispute centre resolves cases and notifies buyer and seller", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = createPaidCheckoutFixture(db);
+    const disputePage = getOrderDisputePage(db, checkout.order.orderNumber);
+    assert.ok(disputePage);
+    const evidencePath = await createPrivateUploadPath(db, testEnv, {
+      orderId: checkout.order.id,
+      ownerUserId: checkout.buyer.id,
+      purpose: "dispute_evidence",
+      fileName: "wrong-shade.png",
+    });
+    const returnCase = submitOrderDispute(db, disputePage, {
+      buyerPhoneNumber: "+2348090001111",
+      type: "wrong_item",
+      buyerClaim: "I received a different shade from what I ordered.",
+      evidenceUrls: [evidencePath],
+    });
+    const admin = createUser(db, {
+      phoneNumber: "+2348077770003",
+      roles: ["ops_admin"],
+      name: "Ops Admin",
+    });
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const claimResponse = await fetch(`${baseUrl}/admin/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: admin.phoneNumber }),
+      });
+      assert.equal(claimResponse.status, 202);
+
+      const cookie = await adminCookieFor(db, baseUrl);
+      const queueResponse = await fetch(`${baseUrl}/admin/disputes`, { headers: { cookie } });
+      const queueBody = await queueResponse.text();
+
+      assert.equal(queueResponse.status, 200);
+      assert.match(queueBody, /Dispute centre/);
+      assert.match(queueBody, /Evidence 1/);
+      assert.match(queueBody, /Ask seller/);
+      const csrfToken = extractCsrfToken(queueBody);
+
+      const decisionResponse = await fetch(`${baseUrl}/admin/disputes`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie,
+        },
+        body: new URLSearchParams({
+          csrfToken,
+          merchantResponse: "Seller confirmed the wrong shade was packed.",
+          resolution: "Approve replacement and ask seller to dispatch the correct item.",
+          returnCaseId: returnCase.id,
+          status: "approved",
+        }),
+        redirect: "manual",
+      });
+      const updated = db.prepare("SELECT status, merchant_response, resolution FROM return_cases WHERE id = ?").get(returnCase.id) as {
+        merchant_response: string;
+        resolution: string;
+        status: string;
+      };
+      const logs = auditLogsForEntity(db, "return_case", returnCase.id);
+      const outbound = db
+        .prepare("SELECT body FROM message_events WHERE direction = 'outbound' AND body LIKE '%Approve replacement%' ORDER BY rowid ASC")
+        .all() as Array<{ body: string }>;
+
+      assert.equal(decisionResponse.status, 303);
+      assert.equal(decisionResponse.headers.get("location"), "/admin/disputes");
+      assert.equal(updated.status, "approved");
+      assert.match(updated.merchant_response, /wrong shade/);
+      assert.match(updated.resolution, /Approve replacement/);
+      assert.equal(logs.at(-1)?.action, "return_case.status_changed");
+      assert.equal(outbound.length, 2);
+      assert.match(outbound[0]?.body ?? "", /Case DP-/);
+      assert.match(outbound[1]?.body ?? "", /Case DP-/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("admin risk holds page shows flagged merchants and held payout state", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const owner = findUserByPhoneNumber(db, fixture.sellerPhone);
+    assert.ok(owner);
+    const merchant = merchantForOwner(db, owner.id);
+    assert.ok(merchant);
+    updateMerchantVerificationStatus(db, merchant.id, "pending", { actorType: "admin", actorId: "risk-admin-test" }, "KYC review pending.");
+    const shipment = createShipment(db, {
+      orderId: checkout.order.id,
+      pickupAddressId: fixture.pickupAddressId,
+      deliveryAddressId: checkout.deliveryAddressId,
+      actor: { actorType: "admin", actorId: "risk-admin-test" },
+    });
+    processTrackingWebhook(db, {
+      payload: {
+        eventId: "admin-risk-delivered-1",
+        trackingNumber: shipment.trackingNumber,
+        status: "delivered",
+        description: "Delivered to buyer",
+      },
+    });
+    const admin = createUser(db, {
+      phoneNumber: "+2348077770004",
+      roles: ["ops_admin"],
+      name: "Ops Admin",
+    });
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const claimResponse = await fetch(`${baseUrl}/admin/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: admin.phoneNumber }),
+      });
+      assert.equal(claimResponse.status, 202);
+
+      const cookie = await adminCookieFor(db, baseUrl);
+      const response = await fetch(`${baseUrl}/admin/risk`, { headers: { cookie } });
+      const body = await response.text();
+      const payout = getSellerPayoutsPage(db, { merchant: getMerchant(db, merchant.id), user: owner }).ledger.items[0]?.payout;
+
+      assert.equal(response.status, 200);
+      assert.equal(payout?.status, "held");
+      assert.match(body, /Risk holds/);
+      assert.match(body, /Ada Beauty Store/);
+      assert.match(body, /Merchant not verified/);
+      assert.match(body, /Payouts held/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("ops admins review privacy requests with CSRF and an audit trail", async () => {
+  await withWebDbAsync(async (db) => {
+    const buyer = createUser(db, { phoneNumber: "+2348090004444", roles: ["buyer"], name: "Privacy Buyer" });
+    const opened = createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber }).request;
+    const admin = createUser(db, { phoneNumber: "+2348077770005", roles: ["ops_admin"], name: "Privacy Ops" });
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const claim = await fetch(`${baseUrl}/admin/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: admin.phoneNumber }),
+      });
+      assert.equal(claim.status, 202);
+
+      const cookie = await adminCookieFor(db, baseUrl);
+      const queue = await fetch(`${baseUrl}/admin/privacy`, { headers: { cookie } });
+      const queueBody = await queue.text();
+      const csrfToken = extractCsrfToken(queueBody);
+
+      assert.equal(queue.status, 200);
+      assert.match(queueBody, /Privacy requests/);
+      assert.match(queueBody, new RegExp(opened.confirmationCode));
+      assert.match(queueBody, new RegExp(buyer.phoneNumber.replace("+", "\\+")));
+
+      const completed = await fetch(`${baseUrl}/admin/privacy`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, requestId: opened.id, status: "completed", notes: "Identity verified; eligible profile data deleted; payment audit retained." }),
+        redirect: "manual",
+      });
+      const stored = privacyDeletionRequestForPhone(db, buyer.phoneNumber);
+      const audits = auditLogsForEntity(db, "privacy_request", opened.id);
+
+      assert.equal(completed.status, 303);
+      assert.equal(completed.headers.get("location"), "/admin/privacy");
+      assert.equal(stored?.status, "completed");
+      assert.match(stored?.resolutionNotes ?? "", /Identity verified/);
+      assert.deepEqual(audits.map((audit) => audit.action), ["privacy_request.opened", "privacy_request.completed"]);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("admin verification queue rejects unauthenticated decisions", async () => {
+  await withWebDbAsync(async (db) => {
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/admin/verification`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ decision: "reject", merchantId: "merchant-1" }),
+      });
+      const body = await response.text();
+
+      assert.equal(response.status, 403);
+      assert.match(body, /Step up as an admin/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("admin dispute centre rejects unauthenticated decisions", async () => {
+  await withWebDbAsync(async (db) => {
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/admin/disputes`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ returnCaseId: "case-1", status: "approved", resolution: "Approve replacement." }),
+      });
+      const body = await response.text();
+
+      assert.equal(response.status, 403);
+      assert.match(body, /Step up as an admin/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("admin claim rejects phones without an admin role", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = createStoreFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/admin/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: fixture.sellerPhone }),
+      });
+      const body = await response.text();
+
+      assert.equal(response.status, 400);
+      assert.match(body, /No admin user is linked/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller catalogue POST requires a seller session", async () => {
+  await withWebDbAsync(async (db) => {
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ intent: "create_draft" }),
+      });
+      const body = await response.text();
+
+      assert.equal(response.status, 403);
+      assert.match(body, /Sign in as a seller/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller dashboard claim rejects phones without a merchant", async () => {
+  await withWebDbAsync(async (db) => {
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/seller/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          phoneNumber: "+2348000000000",
+        }),
+      });
+      const body = await response.text();
+
+      assert.equal(response.status, 400);
+      assert.match(body, /No seller merchant is linked/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("WhatsApp webhook verification returns the Meta challenge", async () => {
+  await withWebDbAsync(async (db) => {
+    const server = createAppServer({ db, env: { ...testEnv, META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "verify-me" } });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=verify-me&hub.challenge=neo-challenge`);
+      const body = await response.text();
+
+      assert.equal(response.status, 200);
+      assert.equal(body, "neo-challenge");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("signed Meta status callbacks are acknowledged without creating chat messages", async () => {
+  await withWebDbAsync(async (db) => {
+    const secret = "meta-status-secret";
+    const provider = createMetaWhatsAppProvider({ appSecret: secret, accessToken: "test-token", phoneNumberId: "test-phone-id" });
+    const server = createAppServer({ db, env: testEnv, whatsappProvider: provider });
+    const rawBody = JSON.stringify({
+      object: "whatsapp_business_account",
+      entry: [{ id: "waba-1", changes: [{ field: "messages", value: { statuses: [{ id: "wamid.sent-1", status: "delivered" }] } }] }],
+    });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/webhooks/whatsapp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`,
+        },
+        body: rawBody,
+      });
+
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { ok: true, ignored: true });
+      assert.equal((db.prepare("SELECT COUNT(*) AS count FROM message_events").get() as { count: number }).count, 0);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("Kwik webhook verifies signature and processes duplicate tracking events once", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const secret = "kwik-webhook-test";
+    const provider: LogisticsProvider = {
+      name: "kwik",
+      quoteShipment: (request) => ({ providerReference: "kwik-quote", fee: 250_000, currency: request.currency, promisedDeliveryWindow: "Today" }),
+      createShipment: (request) => ({ providerReference: "kwik-job", trackingNumber: checkout.order.orderNumber, status: "booked", quotedFee: request.quote.fee, promisedDeliveryWindow: request.quote.promisedDeliveryWindow }),
+      verifyWebhook: (rawBody, signature) => signature === createHmac("sha256", secret).update(rawBody).digest("hex"),
+      parseTrackingWebhook: (payload) => { const body = payload as { id: string; trackingNumber: string; status: "in_transit" }; return { eventId: body.id, trackingNumber: body.trackingNumber, status: body.status, description: "Out for delivery", rawPayload: payload }; },
+    };
+    const shipment = await createShipment(db, { orderId: checkout.order.id, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: checkout.deliveryAddressId, provider, actor: { actorType: "user", actorId: fixture.ownerId } });
+    const server = createAppServer({ db, env: testEnv, logisticsProvider: provider });
+    try {
+      const baseUrl = await listen(server);
+      const rawBody = JSON.stringify({ id: "kwik-event-1", trackingNumber: shipment.trackingNumber, status: "in_transit" });
+      const signature = createHmac("sha256", secret).update(rawBody).digest("hex");
+      const invalid = await fetch(`${baseUrl}/webhooks/kwik`, { method: "POST", headers: { "content-type": "application/json", "x-kwik-signature": "invalid" }, body: rawBody });
+      assert.equal(invalid.status, 401);
+      const first = await fetch(`${baseUrl}/webhooks/kwik`, { method: "POST", headers: { "content-type": "application/json", "x-kwik-signature": signature }, body: rawBody });
+      const duplicate = await fetch(`${baseUrl}/webhooks/kwik`, { method: "POST", headers: { "content-type": "application/json", "x-kwik-signature": signature }, body: rawBody });
+      assert.equal(first.status, 202);
+      assert.equal((await first.json() as { duplicate: boolean }).duplicate, false);
+      assert.equal((await duplicate.json() as { duplicate: boolean }).duplicate, true);
+      assert.equal(shipmentForOrder(db, checkout.order.id)?.status, "in_transit");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("Sendbox callback verifies its callback token and processes duplicate tracking events once", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = createPaidCheckoutFixture(db);
+    const callbackToken = "sendbox-callback-token";
+    const provider: LogisticsProvider = {
+      name: "sendbox",
+      quoteShipment: (request) => ({ providerReference: "sendbox-quote", fee: 250_000, currency: request.currency, promisedDeliveryWindow: "Tomorrow" }),
+      createShipment: (request) => ({ providerReference: "sendbox-job", trackingNumber: "SBX-TRACK-WEB", status: "booked", quotedFee: request.quote.fee, promisedDeliveryWindow: request.quote.promisedDeliveryWindow }),
+      verifyWebhook: (_rawBody, signature) => signature === callbackToken,
+      parseTrackingWebhook: (payload) => { const body = payload as { event_id: string; tracking_code: string; status_code: "in_transit" }; return { eventId: body.event_id, trackingNumber: body.tracking_code, status: body.status_code, description: "In transit", rawPayload: payload }; },
+    };
+    db.prepare("UPDATE product_variants SET weight_kg = 2 WHERE id = ?").run(checkout.order.items[0]!.productVariantId);
+    const shipment = await createShipment(db, { orderId: checkout.order.id, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: checkout.deliveryAddressId, provider, actor: { actorType: "user", actorId: fixture.ownerId } });
+    const server = createAppServer({ db, env: testEnv, logisticsProvider: provider });
+    try {
+      const baseUrl = await listen(server);
+      const rawBody = JSON.stringify({ event_id: "sendbox-event-1", tracking_code: shipment.trackingNumber, status_code: "in_transit" });
+      const invalid = await fetch(`${baseUrl}/webhooks/sendbox?token=invalid`, { method: "POST", headers: { "content-type": "application/json" }, body: rawBody });
+      assert.equal(invalid.status, 401);
+      const first = await fetch(`${baseUrl}/webhooks/sendbox?token=${callbackToken}`, { method: "POST", headers: { "content-type": "application/json" }, body: rawBody });
+      const duplicate = await fetch(`${baseUrl}/webhooks/sendbox?token=${callbackToken}`, { method: "POST", headers: { "content-type": "application/json" }, body: rawBody });
+      assert.equal(first.status, 200);
+      assert.equal((await first.json() as { duplicate: boolean }).duplicate, false);
+      assert.equal((await duplicate.json() as { duplicate: boolean }).duplicate, true);
+      assert.equal(shipmentForOrder(db, checkout.order.id)?.status, "in_transit");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+const testEnv: RuntimeEnv = {
+  APP_ENV: "test",
+  APP_URL: "http://127.0.0.1:3000",
+  DATABASE_URL: "file::memory:",
+  RUN_LIVE_INTEGRATION_TESTS: false,
+  MOCK_WHATSAPP_PROVIDER: true,
+  MOCK_PAYMENT_PROVIDER: true,
+  MOCK_LOGISTICS_PROVIDER: true,
+  MOCK_AI_PROVIDER: true,
+  MOCK_IDENTITY_PROVIDER: true,
+  MOCK_UPLOAD_PROVIDER: true,
+  AUTH_SESSION_SECRET: "test-session-secret",
+};
+
+const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+const PDF_BYTES = Buffer.from("%PDF-1.4\n", "ascii");
+
+function receiptProofForm(csrfToken?: string): FormData {
+  const form = new FormData();
+  if (csrfToken) form.set("csrfToken", csrfToken);
+  form.set("receiptFile", new Blob([PDF_BYTES], { type: "application/pdf" }), "receipt.pdf");
+  return form;
+}
+
+function disputeEvidenceForm(input: { buyerClaim: string; buyerPhoneNumber: string; issueType: string }): FormData {
+  const form = new FormData();
+  form.set("buyerPhoneNumber", input.buyerPhoneNumber);
+  form.set("issueType", input.issueType);
+  form.set("buyerClaim", input.buyerClaim);
+  form.set("evidenceFile", new Blob([PNG_BYTES], { type: "image/png" }), "evidence.png");
+  return form;
+}
+
+function createStoreFixture(db: AppDatabase) {
+  const owner = createUser(db, {
+    phoneNumber: "+2348012345678",
+    roles: ["merchant_owner"],
+    name: "Ada Seller",
+  });
+  const pickupAddress = createAddress(db, {
+    userId: owner.id,
+    recipientName: "Ada Beauty Store",
+    phoneNumber: owner.phoneNumber,
+    line1: "12 Beauty Market Road",
+    city: "Ikeja",
+    state: "Lagos",
+  });
+  const merchant = createMerchant(db, {
+    ownerUserId: owner.id,
+    businessName: "Ada Beauty Store",
+    category: "beauty",
+    whatsappNumber: owner.phoneNumber,
+    pickupAddressId: pickupAddress.id,
+    verificationStatus: "verified",
+    kycLevel: "basic",
+    status: "active",
+  });
+  const store = createStore(db, {
+    merchantId: merchant.id,
+    name: "Ada Beauty Store",
+    slug: `ada-beauty-store-${merchant.id.slice(0, 8)}`,
+    description: "Beauty picks with confirmed stock and WhatsApp support.",
+    status: "active",
+  });
+  const product = createProduct(db, {
+    storeId: store.id,
+    title: "Lagos Glow Wig",
+    description: "Soft black wig ready for Lagos dispatch.",
+    category: "beauty",
+    images: ["https://cdn.example/wig.jpg"],
+    basePrice: 18_500_00,
+  });
+  createProductVariant(db, {
+    productId: product.id,
+    sku: `WIG-${product.id.slice(0, 8)}`,
+    name: "Default",
+    price: 18_500_00,
+    initialStock: 5,
+  });
+  publishProduct(db, product.id);
+
+  const hidden = createProduct(db, {
+    storeId: store.id,
+    title: "Hidden Wig",
+    category: "beauty",
+    basePrice: 20_000_00,
+  });
+  createProductVariant(db, {
+    productId: hidden.id,
+    sku: `HIDDEN-${hidden.id.slice(0, 8)}`,
+    name: "Default",
+    price: 20_000_00,
+    initialStock: 4,
+  });
+  hideProduct(db, hidden.id);
+
+  const soldOut = createProduct(db, {
+    storeId: store.id,
+    title: "Sold Out Wig",
+    category: "beauty",
+    basePrice: 15_000_00,
+    status: "published",
+  });
+  createProductVariant(db, {
+    productId: soldOut.id,
+    sku: `SOLD-${soldOut.id.slice(0, 8)}`,
+    name: "Default",
+    price: 15_000_00,
+    initialStock: 0,
+  });
+
+  return {
+    ownerId: owner.id,
+    merchantId: merchant.id,
+    sellerPhone: owner.phoneNumber,
+    storeId: store.id,
+    storeSlug: store.slug,
+    productId: product.id,
+    pickupAddressId: pickupAddress.id,
+    hiddenProductId: hidden.id,
+    soldOutProductId: soldOut.id,
+  };
+}
+
+function createOtherSellerFixture(db: AppDatabase) {
+  const owner = createUser(db, {
+    phoneNumber: "+2348022223333",
+    roles: ["merchant_owner"],
+    name: "Bola Seller",
+  });
+  const merchant = createMerchant(db, {
+    ownerUserId: owner.id,
+    businessName: "Bola Gadgets",
+    category: "electronics",
+    whatsappNumber: owner.phoneNumber,
+    verificationStatus: "verified",
+    kycLevel: "basic",
+    status: "active",
+  });
+
+  createStore(db, {
+    merchantId: merchant.id,
+    name: "Bola Gadgets",
+    slug: `bola-gadgets-${merchant.id.slice(0, 8)}`,
+    status: "active",
+  });
+}
+
+function createPaidCheckoutFixture(db: AppDatabase) {
+  const fixture = createStoreFixture(db);
+  const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+  assert.ok(productPage);
+  const checkout = submitCheckout(db, productPage, {
+    buyerName: "Ada Buyer",
+    phoneNumber: "+2348090001111",
+    line1: "4 Buyer Street",
+    city: "Yaba",
+    state: "Lagos",
+    paymentMethod: "bank_transfer",
+  });
+
+  processPaymentWebhook(db, {
+    payload: {
+      eventId: `dispute-payment-${checkout.order.id}`,
+      providerReference: checkout.payment.providerReference,
+      status: "confirmed",
+      confirmedAt: "2026-07-05T10:00:00.000Z",
+    },
+  });
+
+  return { fixture, checkout };
+}
+
+function createDeliveredCheckoutFixture(db: AppDatabase) {
+  const { fixture, checkout } = createPaidCheckoutFixture(db);
+  const shipment = createShipment(db, {
+    orderId: checkout.order.id,
+    pickupAddressId: fixture.pickupAddressId,
+    deliveryAddressId: checkout.deliveryAddressId,
+    actor: { actorType: "admin", actorId: "review-test" },
+  });
+
+  processTrackingWebhook(db, {
+    payload: {
+      eventId: `review-delivered-${checkout.order.id}`,
+      trackingNumber: shipment.trackingNumber,
+      status: "delivered",
+      description: "Delivered to buyer",
+    },
+  });
+
+  return { fixture, checkout: { ...checkout, order: getOrder(db, checkout.order.id) }, shipment };
+}
+
+function createPaidCheckoutForFixture(db: AppDatabase, fixture: ReturnType<typeof createStoreFixture>, phoneNumber: string, eventSuffix: string) {
+  const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+  assert.ok(productPage);
+  const checkout = submitCheckout(db, productPage, {
+    buyerName: `Buyer ${eventSuffix}`,
+    phoneNumber,
+    line1: `${eventSuffix} Buyer Street`,
+    city: "Yaba",
+    state: "Lagos",
+    paymentMethod: "bank_transfer",
+  });
+
+  processPaymentWebhook(db, {
+    payload: {
+      eventId: `payout-payment-${eventSuffix}-${checkout.order.id}`,
+      providerReference: checkout.payment.providerReference,
+      status: "confirmed",
+      confirmedAt: "2026-07-05T10:00:00.000Z",
+    },
+  });
+
+  return checkout;
+}
+
+function latestOrder(db: AppDatabase) {
+  const row = db.prepare("SELECT id FROM orders ORDER BY rowid DESC LIMIT 1").get() as { id: string } | undefined;
+  assert.ok(row);
+  return getOrder(db, row.id);
+}
+
+async function sellerCookieFor(db: AppDatabase, baseUrl: string, phoneNumber: string): Promise<string> {
+  const claimResponse = await fetch(`${baseUrl}/seller/claim`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ phoneNumber }),
+  });
+  assert.equal(claimResponse.status, 202);
+
+  const outbound = db.prepare("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { raw_payload: string } | undefined;
+  const token = outbound ? JSON.stringify(JSON.parse(outbound.raw_payload)).match(/token=([^"\\]+)/)?.[1] : undefined;
+  assert.ok(token);
+
+  const verifyResponse = await fetch(`${baseUrl}/seller/verify?token=${token}`, { redirect: "manual" });
+  const cookie = verifyResponse.headers.get("set-cookie");
+
+  assert.equal(verifyResponse.status, 303);
+  assert.ok(cookie);
+
+  return cookie.split(";")[0] ?? "";
+}
+
+async function adminCookieFor(db: AppDatabase, baseUrl: string): Promise<string> {
+  const outbound = db.prepare("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { raw_payload: string } | undefined;
+  const token = outbound ? JSON.stringify(JSON.parse(outbound.raw_payload)).match(/token=([^"\\]+)/)?.[1] : undefined;
+  assert.ok(token);
+
+  const verifyResponse = await fetch(`${baseUrl}/admin/verify?token=${token}`, { redirect: "manual" });
+  const cookie = verifyResponse.headers.get("set-cookie");
+
+  assert.equal(verifyResponse.status, 303);
+  assert.ok(cookie);
+
+  return cookie.split(";")[0] ?? "";
+}
+
+async function buyerOrderCookieFor(db: AppDatabase, baseUrl: string, orderNumber: string, phoneNumber: string): Promise<string> {
+  const claimResponse = await fetch(`${baseUrl}/orders/${orderNumber}`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ phoneNumber }),
+  });
+  assert.equal(claimResponse.status, 202);
+
+  const outbound = db.prepare("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { raw_payload: string } | undefined;
+  const token = outbound ? JSON.stringify(JSON.parse(outbound.raw_payload)).match(/token=([^"\\]+)/)?.[1] : undefined;
+  assert.ok(token);
+
+  const verifyResponse = await fetch(`${baseUrl}/orders/${orderNumber}/verify?token=${token}`, { redirect: "manual" });
+  const cookie = verifyResponse.headers.get("set-cookie");
+
+  assert.equal(verifyResponse.status, 303);
+  assert.ok(cookie);
+
+  return cookie.split(";")[0] ?? "";
+}
+
+async function csrfTokenForPath(baseUrl: string, path: string, cookie: string): Promise<string> {
+  const response = await fetch(`${baseUrl}${path}`, { headers: { cookie } });
+  const body = await response.text();
+  assert.equal(response.status, 200);
+  return extractCsrfToken(body);
+}
+
+function extractCsrfToken(html: string): string {
+  const token = html.match(/name="csrfToken" value="([^"]+)"/)?.[1];
+  assert.ok(token);
+  return token;
+}
+
+function withWebDb(fn: (db: AppDatabase) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), "neo-web-"));
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+
+  try {
+    runMigrations(db);
+    fn(db);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function withWebDbAsync(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "neo-web-"));
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+
+  try {
+    runMigrations(db);
+    await fn(db);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function listen(server: Server): Promise<string> {
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      resolve(`http://127.0.0.1:${address.port}`);
+    });
+  });
+}
+
+function close(server: Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+  });
+}

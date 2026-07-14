@@ -1,0 +1,38 @@
+{
+  "version": "7.2",
+  "screens": [
+    {
+      "id": "DELIVERY_ADDRESS",
+      "title": "Delivery address",
+      "terminal": true,
+      "success": true,
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "Where should we deliver?" },
+          { "type": "TextBody", "text": "Enter only the details the rider needs." },
+          { "type": "TextInput", "name": "recipient_name", "label": "Recipient name", "required": true },
+          { "type": "TextInput", "name": "line1", "label": "Street address", "required": true },
+          { "type": "TextInput", "name": "city", "label": "City or area", "required": true },
+          { "type": "TextInput", "name": "state", "label": "State", "required": true },
+          { "type": "TextInput", "name": "landmark", "label": "Landmark (optional)" },
+          {
+            "type": "Footer",
+            "label": "Use this address",
+            "on-click-action": {
+              "name": "complete",
+              "payload": {
+                "flow_type": "address",
+                "recipient_name": "${form.recipient_name}",
+                "line1": "${form.line1}",
+                "city": "${form.city}",
+                "state": "${form.state}",
+                "landmark": "${form.landmark}"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

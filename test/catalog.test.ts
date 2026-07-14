@@ -1,0 +1,518 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  adjustInventory,
+  applyProductTitlePriceRepairs,
+  createProduct,
+  createProductVariant,
+  dispatchReservedInventory,
+  getProduct,
+  getProductVariant,
+  hideProduct,
+  inventoryLedgerForVariant,
+  publishProductForStore,
+  publishProduct,
+  productTitlePriceRepairs,
+  releaseReservedInventory,
+  reserveInventory,
+  searchPublishedProducts,
+  sellerCatalogueForStore,
+  setVariantStockForStore,
+  updateProductForStore,
+  updateProductVariantForStore,
+} from "../src/catalog";
+import { auditLogsForEntity } from "../src/audit";
+import { createMerchant, createStore, createUser } from "../src/commerce";
+import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+
+test("creates and publishes a product with initial inventory", () => {
+  withCatalogue((db, storeId) => {
+    const product = createProduct(db, {
+      storeId,
+      title: "Lagos Glow Wig",
+      category: "beauty",
+      basePrice: 18_500_00,
+      images: ["https://cdn.example/wig.jpg"],
+    });
+    const variant = createProductVariant(db, {
+      productId: product.id,
+      sku: "WIG-BLK-001",
+      name: "Black",
+      attributes: { color: "black" },
+      price: 18_500_00,
+      initialStock: 5,
+      actorId: "seller-1",
+    });
+    const published = publishProduct(db, product.id);
+    const ledger = inventoryLedgerForVariant(db, variant.id);
+
+    assert.equal(product.status, "draft");
+    assert.equal(published.status, "published");
+    assert.equal(variant.availableForSale, 5);
+    assert.equal(ledger.length, 1);
+    assert.equal(ledger[0]?.type, "initial_stock");
+    assert.equal(ledger[0]?.quantity_delta, 5);
+  });
+});
+
+test("blocks publishing without in-stock active variants", () => {
+  withCatalogue((db, storeId) => {
+    const product = createProduct(db, {
+      storeId,
+      title: "Sold Out Bag",
+      category: "fashion",
+      basePrice: 12_000_00,
+    });
+    createProductVariant(db, {
+      productId: product.id,
+      sku: "BAG-001",
+      name: "Default",
+      price: 12_000_00,
+      initialStock: 0,
+    });
+
+    assert.throws(() => publishProduct(db, product.id), /in-stock variant/);
+  });
+});
+
+test("reserves and releases stock only for published products", () => {
+  withCatalogue((db, storeId) => {
+    const product = createProduct(db, {
+      storeId,
+      title: "Ankara Dress",
+      category: "fashion",
+      basePrice: 25_000_00,
+    });
+    const variant = createProductVariant(db, {
+      productId: product.id,
+      sku: "ANK-S",
+      name: "Small",
+      price: 25_000_00,
+      initialStock: 3,
+    });
+
+    assert.throws(() => reserveInventory(db, variant.id, 1), /published products/);
+
+    publishProduct(db, product.id);
+    const reserved = reserveInventory(db, variant.id, 2, "order-1");
+    const released = releaseReservedInventory(db, variant.id, 1, "order-1");
+    const ledger = inventoryLedgerForVariant(db, variant.id);
+
+    assert.equal(reserved.reservedQuantity, 2);
+    assert.equal(reserved.availableForSale, 1);
+    assert.equal(released.reservedQuantity, 1);
+    assert.equal(released.availableForSale, 2);
+    assert.deepEqual(
+      ledger.map((entry) => [entry.type, entry.quantity_delta]),
+      [
+        ["initial_stock", 3],
+        ["order_reserved", 2],
+        ["order_cancelled", -1],
+      ],
+    );
+  });
+});
+
+test("prevents overselling and stock reductions below reserved quantity", () => {
+  withCatalogue((db, storeId) => {
+    const product = createProduct(db, {
+      storeId,
+      title: "Bluetooth Speaker",
+      category: "gadgets",
+      basePrice: 35_000_00,
+    });
+    const variant = createProductVariant(db, {
+      productId: product.id,
+      sku: "SPK-001",
+      name: "Default",
+      price: 35_000_00,
+      initialStock: 2,
+    });
+
+    publishProduct(db, product.id);
+    reserveInventory(db, variant.id, 2);
+
+    assert.throws(() => reserveInventory(db, variant.id, 1), /Insufficient stock/);
+    assert.throws(() => adjustInventory(db, variant.id, { quantityDelta: -1, reason: "bad count" }), /reserved quantity/);
+  });
+});
+
+test("dispatching reserved stock updates variant and product out-of-stock state", () => {
+  withCatalogue((db, storeId) => {
+    const product = createProduct(db, {
+      storeId,
+      title: "Skincare Set",
+      category: "beauty",
+      basePrice: 42_000_00,
+    });
+    const variant = createProductVariant(db, {
+      productId: product.id,
+      sku: "SKIN-SET-001",
+      name: "Default",
+      price: 42_000_00,
+      initialStock: 1,
+    });
+
+    publishProduct(db, product.id);
+    reserveInventory(db, variant.id, 1, "order-1");
+    const dispatched = dispatchReservedInventory(db, variant.id, 1, "order-1");
+    const updatedProduct = getProduct(db, product.id);
+    const updatedVariant = getProductVariant(db, variant.id);
+    const ledger = inventoryLedgerForVariant(db, variant.id);
+
+    assert.equal(dispatched.quantityAvailable, 0);
+    assert.equal(dispatched.reservedQuantity, 0);
+    assert.equal(updatedVariant.status, "out_of_stock");
+    assert.equal(updatedProduct.status, "out_of_stock");
+    assert.equal(ledger.at(-1)?.type, "dispatched");
+    assert.equal(ledger.at(-1)?.quantity_delta, -1);
+  });
+});
+
+test("can hide a published product", () => {
+  withCatalogue((db, storeId) => {
+    const product = createProduct(db, {
+      storeId,
+      title: "Office Chair",
+      category: "home",
+      basePrice: 55_000_00,
+    });
+    createProductVariant(db, {
+      productId: product.id,
+      sku: "CHAIR-001",
+      name: "Default",
+      price: 55_000_00,
+      initialStock: 4,
+    });
+
+    publishProduct(db, product.id);
+    assert.equal(hideProduct(db, product.id).status, "hidden");
+  });
+});
+
+test("searches only published in-stock products", () => {
+  withCatalogue((db, storeId) => {
+    createAndPublish(db, storeId, "Lagos Glow Wig", "beauty", 18_500_00, 5);
+    const hidden = createAndPublish(db, storeId, "Hidden Wig", "beauty", 20_000_00, 4);
+    hideProduct(db, hidden.id);
+    const soldOut = createProduct(db, {
+      storeId,
+      title: "Sold Out Wig",
+      category: "beauty",
+      basePrice: 15_000_00,
+      status: "published",
+    });
+    createProductVariant(db, {
+      productId: soldOut.id,
+      sku: `SOLD-${soldOut.id.slice(0, 8)}`,
+      name: "Default",
+      price: 15_000_00,
+      initialStock: 0,
+    });
+    createAndPublish(db, storeId, "Ankara Dress", "fashion", 25_000_00, 3);
+
+    const results = searchPublishedProducts(db, "Show me affordable wigs", 3);
+
+    assert.equal(results.length, 1);
+    assert.equal(results[0]?.product.title, "Lagos Glow Wig");
+    assert.equal(results[0]?.availableForSale, 5);
+  });
+});
+
+test("catalogue title repair only removes a trailing price that matches the product price", () => {
+  withCatalogue((db, storeId) => {
+    const malformed = createAndPublish(db, storeId, "Round Pillow Case #25,000", "home", 25_000_00, 4);
+    createAndPublish(db, storeId, "Quran 20,000", "books", 20_000_00, 2);
+    createAndPublish(db, storeId, "Golden 5L Vegetable Oil", "groceries", 18_500_00, 3);
+    createAndPublish(db, storeId, "Collector Plate #12", "home", 9_000_00, 2);
+
+    const repairs = productTitlePriceRepairs(db);
+    assert.deepEqual(repairs.map((repair) => ({ current: repair.currentTitle, next: repair.repairedTitle })), [
+      { current: "Round Pillow Case #25,000", next: "Round Pillow Case" },
+    ]);
+
+    applyProductTitlePriceRepairs(db, repairs, { actorType: "system", actorId: "test-repair" });
+    assert.equal(getProduct(db, malformed.id).title, "Round Pillow Case");
+    assert.equal(auditLogsForEntity(db, "product", malformed.id).at(-1)?.action, "product.title_price_suffix_repaired");
+    assert.equal(productTitlePriceRepairs(db).length, 0);
+  });
+});
+
+test("search filters by buyer attributes and ranks delivery/location terms", () => {
+  withCatalogue((db, storeId) => {
+    createAndPublish(db, storeId, "Unverified Black Sneaker", "fashion", 60_000_00, 4, {
+      attributes: { color: "black", size: "42" },
+      variantName: "Black size 42",
+    });
+
+    const owner = createUser(db, {
+      phoneNumber: "+2348099990000",
+      roles: ["merchant_owner"],
+    });
+    const merchant = createMerchant(db, {
+      ownerUserId: owner.id,
+      businessName: "Verified Kicks",
+      category: "fashion",
+      whatsappNumber: owner.phoneNumber,
+      verificationStatus: "verified",
+    });
+    const verifiedStore = createStore(db, {
+      merchantId: merchant.id,
+      name: "Verified Kicks",
+      slug: `verified-kicks-${Math.random().toString(36).slice(2)}`,
+      description: "Lagos delivery available.",
+    });
+
+    createAndPublish(db, verifiedStore.id, "Neo Runner Sneaker", "fashion", 75_000_00, 5, {
+      attributes: { color: "black", size: "42" },
+      description: "Black leather sneakers with tomorrow delivery in Lagos.",
+      variantName: "Black size 42",
+    });
+    createAndPublish(db, verifiedStore.id, "Slow Black Sneaker", "fashion", 70_000_00, 5, {
+      attributes: { color: "black", size: "42" },
+      description: "Black sneakers with standard dispatch.",
+      variantName: "Black size 42",
+    });
+    createAndPublish(db, verifiedStore.id, "Wrong Size Black Sneaker", "fashion", 65_000_00, 5, {
+      attributes: { color: "black", size: "41" },
+      variantName: "Black size 41",
+    });
+    createAndPublish(db, verifiedStore.id, "Brown Runner Sneaker", "fashion", 65_000_00, 5, {
+      attributes: { color: "brown", size: "42" },
+      variantName: "Brown size 42",
+    });
+    createAndPublish(db, verifiedStore.id, "Premium Black Sneaker", "fashion", 95_000_00, 5, {
+      attributes: { color: "black", size: "42" },
+      variantName: "Black size 42",
+    });
+
+    const strict = searchPublishedProducts(db, "I need black sneakers size 42 budget around ₦80,000 from a verified seller", 5);
+    const delivery = searchPublishedProducts(db, "I need black sneakers size 42 under ₦80,000 from a verified seller with delivery tomorrow in Lagos", 5);
+
+    assert.deepEqual(
+      strict.map((result) => result.product.title),
+      ["Slow Black Sneaker", "Neo Runner Sneaker"],
+    );
+    assert.equal(delivery[0]?.product.title, "Neo Runner Sneaker");
+  });
+});
+
+test("search accepts a colour stated in a conversational product title", () => {
+  withCatalogue((db, storeId) => {
+    createAndPublish(db, storeId, "Black Leather Penny Loafers", "fashion", 42_500_00, 5);
+
+    const results = searchPublishedProducts(db, "black loafers under ₦50,000", 3);
+
+    assert.deepEqual(results.map((result) => result.product.title), ["Black Leather Penny Loafers"]);
+  });
+});
+
+test("search keeps conversational catalogue results relevant across products and budget phrasings", () => {
+  withCatalogue((db, storeId) => {
+    createAndPublish(db, storeId, "Nurture White Newborn Clothing Set", "fashion", 22_000_00, 5);
+    createAndPublish(db, storeId, "Baby Haven White Newborn Clothing Set", "fashion", 23_250_00, 5);
+    createAndPublish(db, storeId, "VoltHub Forest Green Wireless Earbuds", "gadgets", 22_500_00, 5);
+    createAndPublish(db, storeId, "USB-C Phone Charger", "gadgets", 14_500_00, 5);
+    createAndPublish(db, storeId, "Lagos Glow Wig", "beauty", 18_500_00, 5);
+    createAndPublish(db, storeId, "Compact Air Fryer", "home", 35_000_00, 5);
+    createAndPublish(db, storeId, "Red Bean Flour Pack", "food", 12_000_00, 5);
+    createAndPublish(db, storeId, "Black Leather Penny Loafers", "fashion", 42_500_00, 5);
+
+    const cases: { query: string; expectedTitles: string[] }[] = [
+      {
+        query: "Is there a cloth I can buy on neo for less than 40k?",
+        expectedTitles: ["Nurture White Newborn Clothing Set", "Baby Haven White Newborn Clothing Set"],
+      },
+      {
+        query: "Any clothes below 24k?",
+        expectedTitles: ["Nurture White Newborn Clothing Set", "Baby Haven White Newborn Clothing Set"],
+      },
+      {
+        query: "Do you have affordable newborn cloth on Neo?",
+        expectedTitles: ["Nurture White Newborn Clothing Set", "Baby Haven White Newborn Clothing Set"],
+      },
+      {
+        query: "Please show me fashion products under 30k",
+        expectedTitles: ["Nurture White Newborn Clothing Set", "Baby Haven White Newborn Clothing Set"],
+      },
+      {
+        query: "Show me wireless earbuds up to 23k",
+        expectedTitles: ["VoltHub Forest Green Wireless Earbuds"],
+      },
+      {
+        query: "Any gadgets below 15k?",
+        expectedTitles: ["USB-C Phone Charger"],
+      },
+      {
+        query: "Need food for less than 15k",
+        expectedTitles: ["Red Bean Flour Pack"],
+      },
+      {
+        query: "Can I buy a wig with a budget of 20k?",
+        expectedTitles: ["Lagos Glow Wig"],
+      },
+      {
+        query: "Air fryer no more than 40k",
+        expectedTitles: ["Compact Air Fryer"],
+      },
+      {
+        query: "Black loafers at most 50k",
+        expectedTitles: ["Black Leather Penny Loafers"],
+      },
+      {
+        query: "Clothing for delivery tomorrow in Lagos below 30k",
+        expectedTitles: ["Nurture White Newborn Clothing Set", "Baby Haven White Newborn Clothing Set"],
+      },
+      { query: "Tablet under 40k", expectedTitles: [] },
+      { query: "Clothes under 20k", expectedTitles: [] },
+      { query: "Earbuds less than 20k", expectedTitles: [] },
+    ];
+
+    for (const { query, expectedTitles } of cases) {
+      assert.deepEqual(
+        searchPublishedProducts(db, query, 5).map((result) => result.product.title),
+        expectedTitles,
+        query,
+      );
+    }
+  });
+});
+
+test("seller catalogue lists all store products and updates details through ownership guard", () => {
+  withCatalogue((db, storeId) => {
+    const product = createProduct(db, {
+      storeId,
+      title: "Lagos Glow Wig",
+      category: "beauty",
+      basePrice: 18_500_00,
+    });
+    const variant = createProductVariant(db, {
+      productId: product.id,
+      sku: "WIG-BLK-001",
+      name: "Black",
+      price: 18_500_00,
+      initialStock: 2,
+      actorId: "seller-1",
+    });
+
+    publishProductForStore(db, storeId, product.id);
+    updateProductForStore(db, storeId, product.id, {
+      title: "Lagos Glow Wig 12 inches",
+      category: "beauty",
+      description: "Soft black wig ready for Lagos dispatch.",
+      basePrice: 20_000_00,
+      aiGeneratedFields: { provider: "mock", source: "seller_dashboard" },
+    });
+    updateProductVariantForStore(db, storeId, variant.id, {
+      sku: "WIG-BLK-012",
+      name: "12 inches",
+      price: 20_000_00,
+    });
+    const updatedVariant = setVariantStockForStore(db, storeId, variant.id, {
+      quantityAvailable: 5,
+      reason: "Seller dashboard stock update",
+      actorId: "seller-1",
+    });
+    const items = sellerCatalogueForStore(db, storeId);
+    const ledger = inventoryLedgerForVariant(db, variant.id);
+
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.product.title, "Lagos Glow Wig 12 inches");
+    assert.equal(items[0]?.availableForSale, 5);
+    assert.equal(updatedVariant.sku, "WIG-BLK-012");
+    assert.equal(ledger.at(-1)?.type, "manual_adjustment");
+    assert.equal(ledger.at(-1)?.quantity_delta, 3);
+  });
+});
+
+test("seller catalogue updates cannot touch another store", () => {
+  withCatalogue((db, storeId) => {
+    const product = createAndPublish(db, storeId, "Lagos Glow Wig", "beauty", 18_500_00, 5);
+    const otherOwner = createUser(db, {
+      phoneNumber: "+2348022223333",
+      roles: ["merchant_owner"],
+    });
+    const otherMerchant = createMerchant(db, {
+      ownerUserId: otherOwner.id,
+      businessName: "Bola Gadgets",
+      category: "gadgets",
+      whatsappNumber: otherOwner.phoneNumber,
+    });
+    const otherStore = createStore(db, {
+      merchantId: otherMerchant.id,
+      name: "Bola Gadgets",
+      slug: `bola-gadgets-${otherMerchant.id.slice(0, 8)}`,
+    });
+
+    assert.throws(
+      () =>
+        updateProductForStore(db, otherStore.id, product.id, {
+          title: "Stolen listing",
+          category: "gadgets",
+          basePrice: 99_000_00,
+        }),
+      /seller store/,
+    );
+  });
+});
+
+function createAndPublish(
+  db: AppDatabase,
+  storeId: string,
+  title: string,
+  category: string,
+  price: number,
+  stock: number,
+  options: { attributes?: Record<string, string>; description?: string; variantName?: string } = {},
+) {
+  const product = createProduct(db, {
+    storeId,
+    title,
+    category,
+    description: options.description,
+    basePrice: price,
+  });
+  createProductVariant(db, {
+    productId: product.id,
+    sku: `${title.toUpperCase().replace(/[^A-Z0-9]+/g, "-")}-${product.id.slice(0, 8)}`,
+    name: options.variantName ?? "Default",
+    attributes: options.attributes,
+    price,
+    initialStock: stock,
+  });
+
+  return publishProduct(db, product.id);
+}
+
+function withCatalogue(fn: (db: AppDatabase, storeId: string) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), "neo-catalogue-"));
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+
+  try {
+    runMigrations(db);
+    const owner = createUser(db, {
+      phoneNumber: "+2348012345678",
+      roles: ["merchant_owner"],
+    });
+    const merchant = createMerchant(db, {
+      ownerUserId: owner.id,
+      businessName: "Ada Store",
+      category: "general",
+      whatsappNumber: owner.phoneNumber,
+    });
+    const store = createStore(db, {
+      merchantId: merchant.id,
+      name: "Ada Store",
+      slug: `ada-store-${Math.random().toString(36).slice(2)}`,
+    });
+
+    fn(db, store.id);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}

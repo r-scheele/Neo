@@ -1,0 +1,301 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { Client as MinioClient } from "minio";
+
+import type { AppDatabase } from "./db";
+import type { RuntimeEnv } from "./env";
+
+export type PrivateUploadPurpose = "payment_receipt" | "dispute_evidence";
+
+type PrivateUploadRow = {
+  id: string;
+  owner_user_id: string;
+  order_id: string | null;
+  purpose: PrivateUploadPurpose;
+  original_name: string;
+  content_type: string;
+  byte_size: number;
+  storage_key: string;
+  created_at: string;
+};
+
+export type PrivateUploadRecord = {
+  id: string;
+  ownerUserId: string;
+  orderId?: string;
+  purpose: PrivateUploadPurpose;
+  originalName: string;
+  contentType: string;
+  byteSize: number;
+  storageKey: string;
+  createdAt: string;
+};
+
+export type IncomingUploadFile = {
+  contentType: string;
+  data: Buffer;
+  fileName: string;
+};
+
+export type UploadStorage = {
+  get(key: string): Promise<Buffer>;
+  put(key: string, file: { contentType: string; data: Buffer }): Promise<void>;
+  remove(key: string): Promise<void>;
+};
+
+const MAX_UPLOAD_BYTES = 5_000_000;
+const UPLOAD_TYPES: Record<PrivateUploadPurpose, Record<string, string[]>> = {
+  payment_receipt: {
+    "application/pdf": [".pdf"],
+    "image/jpeg": [".jpg", ".jpeg"],
+    "image/png": [".png"],
+    "image/webp": [".webp"],
+  },
+  dispute_evidence: {
+    "image/gif": [".gif"],
+    "image/jpeg": [".jpg", ".jpeg"],
+    "image/png": [".png"],
+    "image/webp": [".webp"],
+    "video/mp4": [".mp4"],
+    "video/quicktime": [".mov"],
+    "video/webm": [".webm"],
+  },
+};
+
+export function createUploadStorageFromEnv(env: RuntimeEnv): UploadStorage {
+  return env.MOCK_UPLOAD_PROVIDER ? createLocalUploadStorage(env) : createMinioUploadStorage(env);
+}
+
+export async function createPrivateUpload(
+  db: AppDatabase,
+  storage: UploadStorage,
+  input: {
+    file: IncomingUploadFile;
+    orderId?: string;
+    ownerUserId: string;
+    purpose: PrivateUploadPurpose;
+  },
+): Promise<PrivateUploadRecord> {
+  const id = randomUUID();
+  const contentType = normalizeContentType(input.file.contentType);
+  const extension = uploadExtension(input.purpose, input.file.fileName, contentType);
+  const originalName = safeFileName(input.file.fileName);
+  const byteSize = input.file.data.byteLength;
+
+  if (byteSize <= 0) {
+    throw new Error("Upload file cannot be empty.");
+  }
+
+  if (byteSize > MAX_UPLOAD_BYTES) {
+    throw new Error("Upload file is too large. Use a file up to 5 MB.");
+  }
+
+  if (!looksLikeContentType(input.file.data, contentType)) {
+    throw new Error("Upload file content does not match the selected file type.");
+  }
+
+  const now = new Date().toISOString();
+  const storageKey = `${input.purpose}/${id}${extension}`;
+
+  await storage.put(storageKey, { contentType, data: input.file.data });
+
+  try {
+    db.prepare(
+      `INSERT INTO private_uploads (
+        id, owner_user_id, order_id, purpose, original_name, content_type, byte_size, storage_key, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(id, input.ownerUserId, input.orderId ?? null, input.purpose, originalName, contentType, byteSize, storageKey, now);
+  } catch (error) {
+    await storage.remove(storageKey).catch(() => undefined);
+    throw error;
+  }
+
+  return getPrivateUpload(db, id);
+}
+
+export async function removePrivateUpload(db: AppDatabase, storage: UploadStorage, uploadId: string): Promise<void> {
+  const upload = findPrivateUpload(db, uploadId);
+
+  if (!upload) {
+    return;
+  }
+
+  db.prepare("DELETE FROM private_uploads WHERE id = ?").run(upload.id);
+  await storage.remove(upload.storageKey).catch(() => undefined);
+}
+
+export function privateUploadPath(upload: Pick<PrivateUploadRecord, "id"> | string): string {
+  const id = typeof upload === "string" ? upload : upload.id;
+  return `/uploads/${encodeURIComponent(id)}`;
+}
+
+export function requirePrivateUpload(
+  db: AppDatabase,
+  path: string,
+  input: {
+    label: string;
+    orderId?: string;
+    ownerUserId?: string;
+    purpose: PrivateUploadPurpose;
+  },
+): PrivateUploadRecord {
+  const id = privateUploadIdFromPath(path);
+  const upload = id ? findPrivateUpload(db, id) : undefined;
+
+  if (
+    !upload ||
+    upload.purpose !== input.purpose ||
+    (input.ownerUserId && upload.ownerUserId !== input.ownerUserId) ||
+    (input.orderId && upload.orderId !== input.orderId)
+  ) {
+    throw new Error(`${input.label} must be uploaded through Neo private storage.`);
+  }
+
+  return upload;
+}
+
+export function findPrivateUpload(db: AppDatabase, id: string): PrivateUploadRecord | undefined {
+  const row = db.prepare("SELECT * FROM private_uploads WHERE id = ?").get(id) as PrivateUploadRow | undefined;
+  return row ? mapPrivateUpload(row) : undefined;
+}
+
+export function getPrivateUpload(db: AppDatabase, id: string): PrivateUploadRecord {
+  const upload = findPrivateUpload(db, id);
+
+  if (!upload) {
+    throw new Error(`Private upload not found: ${id}`);
+  }
+
+  return upload;
+}
+
+export function privateUploadIdFromPath(path: string): string | undefined {
+  const match = /^\/uploads\/([0-9a-f-]{36})$/i.exec(path.trim());
+  return match?.[1];
+}
+
+function createLocalUploadStorage(env: RuntimeEnv): UploadStorage {
+  const root = resolve(process.cwd(), env.PRIVATE_UPLOAD_DIR ?? join(tmpdir(), "neo-private-uploads"));
+
+  return {
+    async get(key) {
+      return readFileSync(localUploadPath(root, key));
+    },
+    async put(key, file) {
+      const path = localUploadPath(root, key);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, file.data, { flag: "wx" });
+    },
+    async remove(key) {
+      rmSync(localUploadPath(root, key), { force: true });
+    },
+  };
+}
+
+function createMinioUploadStorage(env: RuntimeEnv): UploadStorage {
+  const endpoint = new URL(required(env.MINIO_ENDPOINT, "MINIO_ENDPOINT"));
+  const bucket = required(env.MINIO_BUCKET, "MINIO_BUCKET");
+  const region = env.MINIO_REGION ?? "us-east-1";
+  const client = new MinioClient({
+    accessKey: required(env.MINIO_ACCESS_KEY, "MINIO_ACCESS_KEY"),
+    endPoint: endpoint.hostname,
+    port: endpoint.port ? Number(endpoint.port) : endpoint.protocol === "https:" ? 443 : 80,
+    secretKey: required(env.MINIO_SECRET_KEY, "MINIO_SECRET_KEY"),
+    useSSL: endpoint.protocol === "https:",
+  });
+  let ready: Promise<void> | undefined;
+
+  async function ensureBucket(): Promise<void> {
+    ready ??= client.bucketExists(bucket).then(async (exists) => {
+      if (!exists) {
+        await client.makeBucket(bucket, region);
+      }
+    });
+    await ready;
+  }
+
+  return {
+    async get(key) {
+      await ensureBucket();
+      const stream = await client.getObject(bucket, key);
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks);
+    },
+    async put(key, file) {
+      await ensureBucket();
+      await client.putObject(bucket, key, file.data, file.data.byteLength, { "Content-Type": file.contentType });
+    },
+    async remove(key) {
+      await ensureBucket();
+      await client.removeObject(bucket, key);
+    },
+  };
+}
+
+function localUploadPath(root: string, key: string): string {
+  return join(root, ...key.split("/"));
+}
+
+function mapPrivateUpload(row: PrivateUploadRow): PrivateUploadRecord {
+  return {
+    id: row.id,
+    ownerUserId: row.owner_user_id,
+    orderId: row.order_id ?? undefined,
+    purpose: row.purpose,
+    originalName: row.original_name,
+    contentType: row.content_type,
+    byteSize: row.byte_size,
+    storageKey: row.storage_key,
+    createdAt: row.created_at,
+  };
+}
+
+function normalizeContentType(value: string): string {
+  return required(value.split(";")[0]?.toLowerCase(), "Upload content type");
+}
+
+function uploadExtension(purpose: PrivateUploadPurpose, fileName: string, contentType: string): string {
+  const allowed = UPLOAD_TYPES[purpose][contentType];
+
+  if (!allowed) {
+    throw new Error(purpose === "payment_receipt" ? "Receipt upload must be a JPG, PNG, WEBP, or PDF file." : "Evidence upload must be a supported photo or video file.");
+  }
+
+  const extension = extname(fileName).toLowerCase();
+
+  if (extension && !allowed.includes(extension)) {
+    throw new Error("Upload file extension does not match the selected file type.");
+  }
+
+  return extension || (allowed[0] ?? ".bin");
+}
+
+function safeFileName(fileName: string): string {
+  return (basename(fileName).replace(/[^A-Za-z0-9._ -]/g, "_").slice(0, 120) || "upload").trim();
+}
+
+function looksLikeContentType(data: Buffer, contentType: string): boolean {
+  if (contentType === "application/pdf") return data.subarray(0, 5).toString("ascii") === "%PDF-";
+  if (contentType === "image/gif") return ["GIF87a", "GIF89a"].includes(data.subarray(0, 6).toString("ascii"));
+  if (contentType === "image/jpeg") return data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+  if (contentType === "image/png") return data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  if (contentType === "image/webp") return data.subarray(0, 4).toString("ascii") === "RIFF" && data.subarray(8, 12).toString("ascii") === "WEBP";
+  if (contentType === "video/mp4" || contentType === "video/quicktime") return data.length > 12 && data.subarray(4, 8).toString("ascii") === "ftyp";
+  if (contentType === "video/webm") return data.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+  return false;
+}
+
+function required(value: string | undefined, label: string): string {
+  const trimmed = value?.trim();
+
+  if (!trimmed) {
+    throw new Error(`${label} is required.`);
+  }
+
+  return trimmed;
+}

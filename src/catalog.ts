@@ -1,0 +1,1191 @@
+import { randomUUID } from "node:crypto";
+
+import { insertAuditLog, type AuditActor } from "./audit";
+import type { AppDatabase } from "./db";
+import { publicReviewsForMerchant, publicReviewsForProduct, reviewSummaryForMerchant, reviewSummaryForProduct, type PublicReview, type ReviewSummary } from "./reviews";
+import {
+  type Currency,
+  type InventoryLedgerType,
+  type KycLevel,
+  type MerchantStatus,
+  type MerchantVerificationStatus,
+  type ProductStatus,
+  type ProductVariantStatus,
+  type StoreStatus,
+  DEFAULT_CURRENCY,
+  isCurrency,
+  isInventoryLedgerType,
+  isProductStatus,
+  isProductVariantStatus,
+} from "./domain";
+
+type ProductRow = {
+  id: string;
+  store_id: string;
+  title: string;
+  description: string | null;
+  category: string;
+  images_json: string;
+  base_price: number;
+  currency: Currency;
+  status: ProductStatus;
+  ai_generated_fields_json: string | null;
+  moderation_status: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+type VariantRow = {
+  id: string;
+  product_id: string;
+  sku: string;
+  name: string;
+  attributes_json: string;
+  price: number;
+  quantity_available: number;
+  reserved_quantity: number;
+  weight_kg: number | null;
+  status: ProductVariantStatus;
+  created_at: string;
+  updated_at: string;
+};
+
+type ProductSearchRow = ProductRow & {
+  merchant_id: string;
+  merchant_category: string;
+  variant_id: string;
+  variant_product_id: string;
+  variant_sku: string;
+  variant_name: string;
+  variant_attributes_json: string;
+  variant_price: number;
+  variant_quantity_available: number;
+  variant_reserved_quantity: number;
+  variant_weight_kg: number | null;
+  variant_status: ProductVariantStatus;
+  variant_created_at: string;
+  variant_updated_at: string;
+  store_name: string;
+  store_description: string | null;
+  merchant_business_name: string;
+  merchant_description: string | null;
+  merchant_verification_status: MerchantVerificationStatus;
+};
+
+type SearchIntent = {
+  colors: string[];
+  hasConstraints: boolean;
+  maxPrice?: number;
+  rankingTerms: string[];
+  sizes: string[];
+  terms: string[];
+  verifiedOnly: boolean;
+};
+
+type SearchRelevance = {
+  productMatches: number;
+  rankingMatches: number;
+};
+
+type StorefrontRow = {
+  store_id: string;
+  store_slug: string;
+  store_name: string;
+  store_description: string | null;
+  store_logo_url: string | null;
+  store_public_catalogue_url: string | null;
+  store_status: StoreStatus;
+  merchant_id: string;
+  merchant_business_name: string;
+  merchant_category: string;
+  merchant_whatsapp_number: string;
+  merchant_verification_status: MerchantVerificationStatus;
+  merchant_kyc_level: KycLevel;
+  merchant_status: MerchantStatus;
+};
+
+export type ProductRecord = {
+  id: string;
+  storeId: string;
+  title: string;
+  description?: string;
+  category: string;
+  images: string[];
+  basePrice: number;
+  currency: Currency;
+  status: ProductStatus;
+  aiGeneratedFields?: Record<string, unknown>;
+  moderationStatus?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ProductVariantRecord = {
+  id: string;
+  productId: string;
+  sku: string;
+  name: string;
+  attributes: Record<string, string>;
+  price: number;
+  quantityAvailable: number;
+  reservedQuantity: number;
+  availableForSale: number;
+  weightKg?: number;
+  status: ProductVariantStatus;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type CatalogueSearchResult = {
+  product: ProductRecord;
+  variant: ProductVariantRecord;
+  storeId: string;
+  merchantId: string;
+  storeName: string;
+  storeDescription?: string;
+  merchantName: string;
+  merchantDescription?: string;
+  merchantVerificationStatus: MerchantVerificationStatus;
+  availableForSale: number;
+};
+
+export type PublicStorefront = {
+  store: {
+    id: string;
+    slug: string;
+    name: string;
+    description?: string;
+    logoUrl?: string;
+    publicCatalogueUrl?: string;
+    status: StoreStatus;
+  };
+  merchant: {
+    id: string;
+    businessName: string;
+    category: string;
+    whatsappNumber: string;
+    verificationStatus: MerchantVerificationStatus;
+    kycLevel: KycLevel;
+    status: MerchantStatus;
+  };
+  products: CatalogueSearchResult[];
+  recentReviews: PublicReview[];
+  reviewSummary: ReviewSummary;
+};
+
+export type PublicProductPage = PublicStorefront & {
+  productRecentReviews: PublicReview[];
+  productReviewSummary: ReviewSummary;
+  selected: CatalogueSearchResult;
+};
+
+export type StoreCatalogueSummary = {
+  totalProducts: number;
+  publishedProducts: number;
+  activeVariants: number;
+  availableForSale: number;
+};
+
+export type SellerCatalogueItem = {
+  availableForSale: number;
+  product: ProductRecord;
+  quantityAvailable: number;
+  reservedQuantity: number;
+  variants: ProductVariantRecord[];
+};
+
+export type ProductTitlePriceRepair = {
+  productId: string;
+  currentTitle: string;
+  repairedTitle: string;
+  basePrice: number;
+};
+
+export function createProduct(
+  db: AppDatabase,
+  input: {
+    storeId: string;
+    title: string;
+    description?: string;
+    category: string;
+    images?: string[];
+    basePrice: number;
+    currency?: Currency;
+    status?: ProductStatus;
+    aiGeneratedFields?: Record<string, unknown>;
+    moderationStatus?: string;
+  },
+): ProductRecord {
+  const now = new Date().toISOString();
+  const id = randomUUID();
+  const currency = input.currency ?? DEFAULT_CURRENCY;
+  const status = input.status ?? "draft";
+
+  assertCurrency(currency);
+  assertProductStatus(status);
+  assertMinorUnits(input.basePrice, "Product base price");
+
+  db.prepare(
+    `INSERT INTO products (
+      id, store_id, title, description, category, images_json, base_price, currency,
+      status, ai_generated_fields_json, moderation_status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    input.storeId,
+    required(input.title, "Product title"),
+    optional(input.description),
+    required(input.category, "Product category"),
+    JSON.stringify(input.images ?? []),
+    input.basePrice,
+    currency,
+    status,
+    input.aiGeneratedFields ? JSON.stringify(input.aiGeneratedFields) : null,
+    optional(input.moderationStatus),
+    now,
+    now,
+  );
+
+  return getProduct(db, id);
+}
+
+export function createProductVariant(
+  db: AppDatabase,
+  input: {
+    productId: string;
+    sku: string;
+    name: string;
+    attributes?: Record<string, string>;
+    price: number;
+    initialStock: number;
+    weightKg?: number;
+    status?: ProductVariantStatus;
+    actorId?: string;
+  },
+): ProductVariantRecord {
+  const now = new Date().toISOString();
+  const id = randomUUID();
+  const status = input.status ?? (input.initialStock > 0 ? "active" : "out_of_stock");
+
+  assertVariantStatus(status);
+  assertMinorUnits(input.price, "Variant price");
+  assertStockQuantity(input.initialStock, "Initial stock");
+
+  db.prepare(
+    `INSERT INTO product_variants (
+      id, product_id, sku, name, attributes_json, price, quantity_available, reserved_quantity, weight_kg, status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    input.productId,
+    required(input.sku, "Variant SKU"),
+    required(input.name, "Variant name"),
+    JSON.stringify(input.attributes ?? {}),
+    input.price,
+    input.initialStock,
+    input.weightKg ?? null,
+    status,
+    now,
+    now,
+  );
+
+  appendInventoryLedger(db, id, "initial_stock", input.initialStock, "Initial stock", input.actorId);
+  return getProductVariant(db, id);
+}
+
+export function getProduct(db: AppDatabase, id: string): ProductRecord {
+  const row = db.prepare("SELECT * FROM products WHERE id = ?").get(id) as ProductRow | undefined;
+
+  if (!row) {
+    throw new Error(`Product not found: ${id}`);
+  }
+
+  return mapProduct(row);
+}
+
+export function getProductVariant(db: AppDatabase, id: string): ProductVariantRecord {
+  const row = db.prepare("SELECT * FROM product_variants WHERE id = ?").get(id) as VariantRow | undefined;
+
+  if (!row) {
+    throw new Error(`Product variant not found: ${id}`);
+  }
+
+  return mapVariant(row);
+}
+
+export function searchPublishedProducts(db: AppDatabase, query: string, limit = 3): CatalogueSearchResult[] {
+  const intent = searchIntent(query);
+
+  if (intent.terms.length === 0 && !intent.hasConstraints) {
+    return [];
+  }
+
+  // ponytail: in-memory ranking is fine until catalogue size needs SQLite FTS.
+  const rows = db
+    .prepare(
+      `SELECT
+        products.*,
+        product_variants.id AS variant_id,
+        product_variants.product_id AS variant_product_id,
+        product_variants.sku AS variant_sku,
+        product_variants.name AS variant_name,
+        product_variants.attributes_json AS variant_attributes_json,
+        product_variants.price AS variant_price,
+        product_variants.quantity_available AS variant_quantity_available,
+        product_variants.reserved_quantity AS variant_reserved_quantity,
+        product_variants.weight_kg AS variant_weight_kg,
+        product_variants.status AS variant_status,
+        product_variants.created_at AS variant_created_at,
+        product_variants.updated_at AS variant_updated_at,
+        stores.name AS store_name,
+        stores.description AS store_description,
+        merchants.id AS merchant_id,
+        merchants.category AS merchant_category,
+        merchants.business_name AS merchant_business_name,
+        merchants.description AS merchant_description,
+        merchants.verification_status AS merchant_verification_status
+       FROM products
+       INNER JOIN product_variants ON product_variants.product_id = products.id
+       INNER JOIN stores ON stores.id = products.store_id
+       INNER JOIN merchants ON merchants.id = stores.merchant_id
+       WHERE products.status = 'published'
+         AND product_variants.status = 'active'
+         AND product_variants.quantity_available > product_variants.reserved_quantity`,
+    )
+    .all() as ProductSearchRow[];
+
+  const ranked = rows
+    .filter((row) => matchesSearchIntent(row, intent))
+    .map((row) => ({ row, relevance: searchRelevance(row, intent) }))
+    .filter((entry) => intent.terms.length === 0 || entry.relevance.productMatches > 0)
+    .sort(
+      (a, b) =>
+        b.relevance.productMatches - a.relevance.productMatches ||
+        b.relevance.rankingMatches - a.relevance.rankingMatches ||
+        a.row.variant_price - b.row.variant_price ||
+        b.row.variant_quantity_available - b.row.variant_reserved_quantity - (a.row.variant_quantity_available - a.row.variant_reserved_quantity),
+    );
+  const byProduct = new Map<string, ProductSearchRow>();
+
+  for (const { row } of ranked) {
+    if (!byProduct.has(row.id)) {
+      byProduct.set(row.id, row);
+    }
+  }
+
+  return [...byProduct.values()].slice(0, limit).map(mapSearchResult);
+}
+
+export function publishedCatalogueVariant(db: AppDatabase, variantId: string): CatalogueSearchResult | undefined {
+  const row = db
+    .prepare(
+      `SELECT
+        products.*,
+        product_variants.id AS variant_id,
+        product_variants.product_id AS variant_product_id,
+        product_variants.sku AS variant_sku,
+        product_variants.name AS variant_name,
+        product_variants.attributes_json AS variant_attributes_json,
+        product_variants.price AS variant_price,
+        product_variants.quantity_available AS variant_quantity_available,
+        product_variants.reserved_quantity AS variant_reserved_quantity,
+        product_variants.weight_kg AS variant_weight_kg,
+        product_variants.status AS variant_status,
+        product_variants.created_at AS variant_created_at,
+        product_variants.updated_at AS variant_updated_at,
+        stores.name AS store_name,
+        stores.description AS store_description,
+        merchants.id AS merchant_id,
+        merchants.category AS merchant_category,
+        merchants.business_name AS merchant_business_name,
+        merchants.description AS merchant_description,
+        merchants.verification_status AS merchant_verification_status
+       FROM products
+       INNER JOIN product_variants ON product_variants.product_id = products.id
+       INNER JOIN stores ON stores.id = products.store_id
+       INNER JOIN merchants ON merchants.id = stores.merchant_id
+       WHERE product_variants.id = ?
+         AND products.status = 'published'
+         AND product_variants.status = 'active'
+         AND product_variants.quantity_available > product_variants.reserved_quantity`,
+    )
+    .get(required(variantId, "Product variant id")) as ProductSearchRow | undefined;
+
+  return row ? mapSearchResult(row) : undefined;
+}
+
+export function productTitlePriceRepairs(db: AppDatabase): ProductTitlePriceRepair[] {
+  const rows = db.prepare("SELECT id, title, base_price FROM products WHERE status = 'published' ORDER BY rowid ASC").all() as Array<{ id: string; title: string; base_price: number }>;
+  return rows.flatMap((row) => {
+    const match = row.title.match(/\s*[-–—,:]?\s*(?:₦|#|ngn\b|\bn(?=\s*[0-9]))\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million)?\s*$/i);
+    if (!match?.[1] || match.index === undefined) return [];
+    const amount = Number(match[1].replaceAll(",", ""));
+    const suffix = match[2]?.toLowerCase();
+    const multiplier = suffix === "k" || suffix === "thousand" ? 1_000 : suffix === "m" || suffix === "million" ? 1_000_000 : 1;
+    const minor = Math.round(amount * multiplier * 100);
+    const repairedTitle = row.title.slice(0, match.index).replace(/[\s,:;.!?—–-]+$/g, "").trim();
+    return minor === row.base_price && repairedTitle ? [{ productId: row.id, currentTitle: row.title, repairedTitle, basePrice: row.base_price }] : [];
+  });
+}
+
+export function applyProductTitlePriceRepairs(db: AppDatabase, repairs: ProductTitlePriceRepair[], actor: AuditActor): void {
+  for (const repair of repairs) {
+    const current = getProduct(db, repair.productId);
+    if (current.title !== repair.currentTitle || current.basePrice !== repair.basePrice) continue;
+    const updatedAt = new Date().toISOString();
+    db.prepare("UPDATE products SET title = ?, updated_at = ? WHERE id = ?").run(repair.repairedTitle, updatedAt, repair.productId);
+    insertAuditLog(db, {
+      actor,
+      action: "product.title_price_suffix_repaired",
+      entityType: "product",
+      entityId: repair.productId,
+      before: { title: repair.currentTitle },
+      after: { title: repair.repairedTitle },
+    });
+  }
+}
+
+export function getPublicStorefront(db: AppDatabase, storeSlug: string): PublicStorefront | undefined {
+  const storefront = storefrontBySlug(db, storeSlug);
+
+  if (!storefront) {
+    return undefined;
+  }
+
+  return {
+    ...storefront,
+    products: publicProductsForStore(db, storefront.store.id),
+    recentReviews: publicReviewsForMerchant(db, storefront.merchant.id),
+    reviewSummary: reviewSummaryForMerchant(db, storefront.merchant.id),
+  };
+}
+
+export function getPublicProductPage(db: AppDatabase, storeSlug: string, productId: string): PublicProductPage | undefined {
+  const storefront = storefrontBySlug(db, storeSlug);
+
+  if (!storefront) {
+    return undefined;
+  }
+
+  const selected = publicProductsForStore(db, storefront.store.id, productId)[0];
+
+  if (!selected) {
+    return undefined;
+  }
+
+  return {
+    ...storefront,
+    products: publicProductsForStore(db, storefront.store.id),
+    productRecentReviews: publicReviewsForProduct(db, productId),
+    productReviewSummary: reviewSummaryForProduct(db, productId),
+    recentReviews: publicReviewsForMerchant(db, storefront.merchant.id),
+    reviewSummary: reviewSummaryForMerchant(db, storefront.merchant.id),
+    selected,
+  };
+}
+
+export function catalogueSummaryForStore(db: AppDatabase, storeId: string): StoreCatalogueSummary {
+  const row = db
+    .prepare(
+      `SELECT
+        COUNT(DISTINCT products.id) AS totalProducts,
+        COUNT(DISTINCT CASE WHEN products.status = 'published' THEN products.id END) AS publishedProducts,
+        COUNT(CASE WHEN product_variants.status = 'active' THEN product_variants.id END) AS activeVariants,
+        COALESCE(SUM(CASE WHEN product_variants.status = 'active' THEN product_variants.quantity_available - product_variants.reserved_quantity ELSE 0 END), 0) AS availableForSale
+       FROM products
+       LEFT JOIN product_variants ON product_variants.product_id = products.id
+       WHERE products.store_id = ?`,
+    )
+    .get(required(storeId, "Store id")) as StoreCatalogueSummary;
+
+  return {
+    totalProducts: row.totalProducts,
+    publishedProducts: row.publishedProducts,
+    activeVariants: row.activeVariants,
+    availableForSale: row.availableForSale,
+  };
+}
+
+export function sellerCatalogueForStore(db: AppDatabase, storeId: string): SellerCatalogueItem[] {
+  const products = db
+    .prepare("SELECT * FROM products WHERE store_id = ? ORDER BY updated_at DESC, created_at DESC")
+    .all(required(storeId, "Store id")) as ProductRow[];
+
+  return products.map((row) => {
+    const product = mapProduct(row);
+    const variants = db.prepare("SELECT * FROM product_variants WHERE product_id = ? ORDER BY created_at ASC").all(product.id) as VariantRow[];
+    const mappedVariants = variants.map(mapVariant);
+
+    return {
+      product,
+      variants: mappedVariants,
+      quantityAvailable: mappedVariants.reduce((sum, variant) => sum + variant.quantityAvailable, 0),
+      reservedQuantity: mappedVariants.reduce((sum, variant) => sum + variant.reservedQuantity, 0),
+      availableForSale: mappedVariants.reduce((sum, variant) => sum + variant.availableForSale, 0),
+    };
+  });
+}
+
+export function updateProductForStore(
+  db: AppDatabase,
+  storeId: string,
+  productId: string,
+  input: {
+    title: string;
+    description?: string;
+    category: string;
+    images?: string[];
+    basePrice: number;
+    aiGeneratedFields?: Record<string, unknown>;
+    moderationStatus?: string;
+  },
+): ProductRecord {
+  assertProductBelongsToStore(db, storeId, productId);
+  assertMinorUnits(input.basePrice, "Product base price");
+
+  db.prepare(
+    `UPDATE products
+     SET title = ?, description = ?, category = ?, images_json = ?, base_price = ?, ai_generated_fields_json = ?, moderation_status = ?, updated_at = ?
+     WHERE id = ?`,
+  ).run(
+    required(input.title, "Product title"),
+    optional(input.description),
+    required(input.category, "Product category"),
+    JSON.stringify(input.images ?? []),
+    input.basePrice,
+    input.aiGeneratedFields ? JSON.stringify(input.aiGeneratedFields) : null,
+    optional(input.moderationStatus),
+    new Date().toISOString(),
+    productId,
+  );
+
+  return getProduct(db, productId);
+}
+
+export function updateProductVariantForStore(
+  db: AppDatabase,
+  storeId: string,
+  variantId: string,
+  input: {
+    sku: string;
+    name: string;
+    attributes?: Record<string, string>;
+    price: number;
+    weightKg?: number;
+  },
+): ProductVariantRecord {
+  assertVariantBelongsToStore(db, storeId, variantId);
+  assertMinorUnits(input.price, "Variant price");
+
+  db.prepare(
+    `UPDATE product_variants
+     SET sku = ?, name = ?, attributes_json = ?, price = ?, weight_kg = ?, updated_at = ?
+     WHERE id = ?`,
+  ).run(
+    required(input.sku, "Variant SKU"),
+    required(input.name, "Variant name"),
+    JSON.stringify(input.attributes ?? {}),
+    input.price,
+    input.weightKg ?? null,
+    new Date().toISOString(),
+    variantId,
+  );
+
+  return getProductVariant(db, variantId);
+}
+
+export function setVariantStockForStore(
+  db: AppDatabase,
+  storeId: string,
+  variantId: string,
+  input: {
+    quantityAvailable: number;
+    reason: string;
+    actorId?: string;
+  },
+): ProductVariantRecord {
+  assertVariantBelongsToStore(db, storeId, variantId);
+  assertStockQuantity(input.quantityAvailable, "Available stock");
+
+  const current = getProductVariant(db, variantId);
+  const quantityDelta = input.quantityAvailable - current.quantityAvailable;
+
+  return quantityDelta === 0 ? current : adjustInventory(db, variantId, { quantityDelta, reason: input.reason, actorId: input.actorId });
+}
+
+export function publishProductForStore(db: AppDatabase, storeId: string, productId: string): ProductRecord {
+  assertProductBelongsToStore(db, storeId, productId);
+  return publishProduct(db, productId);
+}
+
+export function hideProductForStore(db: AppDatabase, storeId: string, productId: string): ProductRecord {
+  assertProductBelongsToStore(db, storeId, productId);
+  return hideProduct(db, productId);
+}
+
+export function publishProduct(db: AppDatabase, productId: string): ProductRecord {
+  const sellableCount = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM product_variants
+       WHERE product_id = ? AND status = 'active' AND quantity_available > reserved_quantity`,
+    )
+    .get(productId) as { count: number };
+
+  if (sellableCount.count === 0) {
+    throw new Error("Product needs at least one active in-stock variant before publishing.");
+  }
+
+  return updateProductStatus(db, productId, "published");
+}
+
+export function hideProduct(db: AppDatabase, productId: string): ProductRecord {
+  return updateProductStatus(db, productId, "hidden");
+}
+
+export function updateProductStatus(db: AppDatabase, productId: string, status: ProductStatus): ProductRecord {
+  assertProductStatus(status);
+
+  db.prepare("UPDATE products SET status = ?, updated_at = ? WHERE id = ?").run(status, new Date().toISOString(), productId);
+  return getProduct(db, productId);
+}
+
+export function adjustInventory(
+  db: AppDatabase,
+  variantId: string,
+  input: {
+    quantityDelta: number;
+    reason: string;
+    actorId?: string;
+  },
+): ProductVariantRecord {
+  assertInteger(input.quantityDelta, "Inventory adjustment");
+
+  const before = getProductVariant(db, variantId);
+  const nextQuantityAvailable = before.quantityAvailable + input.quantityDelta;
+
+  if (nextQuantityAvailable < before.reservedQuantity) {
+    throw new Error("Inventory adjustment cannot reduce available stock below reserved quantity.");
+  }
+
+  updateVariantStock(db, variantId, nextQuantityAvailable, before.reservedQuantity, nextQuantityAvailable === 0 ? "out_of_stock" : "active");
+  appendInventoryLedger(db, variantId, "manual_adjustment", input.quantityDelta, input.reason, input.actorId);
+  syncProductStockStatus(db, before.productId);
+  return getProductVariant(db, variantId);
+}
+
+export function reserveInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): ProductVariantRecord {
+  assertPositiveQuantity(quantity, "Reservation quantity");
+
+  const product = productForVariant(db, variantId);
+  const before = getProductVariant(db, variantId);
+
+  if (product.status !== "published") {
+    throw new Error("Only published products can be reserved.");
+  }
+
+  if (before.status !== "active") {
+    throw new Error("Only active variants can be reserved.");
+  }
+
+  if (before.availableForSale < quantity) {
+    throw new Error("Insufficient stock available to reserve.");
+  }
+
+  updateVariantStock(db, variantId, before.quantityAvailable, before.reservedQuantity + quantity, before.status);
+  appendInventoryLedger(db, variantId, "order_reserved", quantity, "Order reserved stock", actorId);
+  return getProductVariant(db, variantId);
+}
+
+export function releaseReservedInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): ProductVariantRecord {
+  assertPositiveQuantity(quantity, "Release quantity");
+
+  const before = getProductVariant(db, variantId);
+
+  if (before.reservedQuantity < quantity) {
+    throw new Error("Cannot release more stock than is reserved.");
+  }
+
+  const nextStatus = before.quantityAvailable > 0 ? "active" : "out_of_stock";
+  updateVariantStock(db, variantId, before.quantityAvailable, before.reservedQuantity - quantity, nextStatus);
+  appendInventoryLedger(db, variantId, "order_cancelled", -quantity, "Reserved stock released", actorId);
+  syncProductStockStatus(db, before.productId);
+  return getProductVariant(db, variantId);
+}
+
+export function dispatchReservedInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): ProductVariantRecord {
+  assertPositiveQuantity(quantity, "Dispatch quantity");
+
+  const before = getProductVariant(db, variantId);
+
+  if (before.reservedQuantity < quantity) {
+    throw new Error("Cannot dispatch more stock than is reserved.");
+  }
+
+  const nextQuantityAvailable = before.quantityAvailable - quantity;
+  const nextReservedQuantity = before.reservedQuantity - quantity;
+
+  if (nextQuantityAvailable < nextReservedQuantity) {
+    throw new Error("Dispatch would make stock negative.");
+  }
+
+  updateVariantStock(db, variantId, nextQuantityAvailable, nextReservedQuantity, nextQuantityAvailable === 0 ? "out_of_stock" : "active");
+  appendInventoryLedger(db, variantId, "dispatched", -quantity, "Reserved stock dispatched", actorId);
+  syncProductStockStatus(db, before.productId);
+  return getProductVariant(db, variantId);
+}
+
+export function inventoryLedgerForVariant(db: AppDatabase, variantId: string) {
+  return db
+    .prepare("SELECT * FROM inventory_ledger WHERE product_variant_id = ? ORDER BY rowid ASC")
+    .all(variantId) as Array<{
+    id: string;
+    product_variant_id: string;
+    type: InventoryLedgerType;
+    quantity_delta: number;
+    reason: string | null;
+    actor_id: string | null;
+    created_at: string;
+  }>;
+}
+
+function appendInventoryLedger(db: AppDatabase, variantId: string, type: InventoryLedgerType, quantityDelta: number, reason: string, actorId?: string): void {
+  if (!isInventoryLedgerType(type)) {
+    throw new Error(`Invalid inventory ledger type: ${type}`);
+  }
+
+  db.prepare(
+    `INSERT INTO inventory_ledger (id, product_variant_id, type, quantity_delta, reason, actor_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(randomUUID(), variantId, type, quantityDelta, reason, optional(actorId), new Date().toISOString());
+}
+
+function updateVariantStock(db: AppDatabase, variantId: string, quantityAvailable: number, reservedQuantity: number, status: ProductVariantStatus): void {
+  if (quantityAvailable < 0 || reservedQuantity < 0 || reservedQuantity > quantityAvailable) {
+    throw new Error("Invalid stock state.");
+  }
+
+  db.prepare("UPDATE product_variants SET quantity_available = ?, reserved_quantity = ?, status = ?, updated_at = ? WHERE id = ?").run(
+    quantityAvailable,
+    reservedQuantity,
+    status,
+    new Date().toISOString(),
+    variantId,
+  );
+}
+
+function productForVariant(db: AppDatabase, variantId: string): ProductRecord {
+  const row = db
+    .prepare(
+      `SELECT products.*
+       FROM products
+       INNER JOIN product_variants ON product_variants.product_id = products.id
+       WHERE product_variants.id = ?`,
+    )
+    .get(variantId) as ProductRow | undefined;
+
+  if (!row) {
+    throw new Error(`Product not found for variant: ${variantId}`);
+  }
+
+  return mapProduct(row);
+}
+
+function syncProductStockStatus(db: AppDatabase, productId: string): void {
+  const product = getProduct(db, productId);
+
+  if (!["published", "out_of_stock"].includes(product.status)) {
+    return;
+  }
+
+  const sellableCount = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM product_variants
+       WHERE product_id = ? AND status = 'active' AND quantity_available > reserved_quantity`,
+    )
+    .get(productId) as { count: number };
+
+  updateProductStatus(db, productId, sellableCount.count > 0 ? "published" : "out_of_stock");
+}
+
+function assertProductBelongsToStore(db: AppDatabase, storeId: string, productId: string): void {
+  const row = db.prepare("SELECT id FROM products WHERE id = ? AND store_id = ?").get(required(productId, "Product id"), required(storeId, "Store id"));
+
+  if (!row) {
+    throw new Error("Product not found for this seller store.");
+  }
+}
+
+function assertVariantBelongsToStore(db: AppDatabase, storeId: string, variantId: string): void {
+  const row = db
+    .prepare(
+      `SELECT product_variants.id
+       FROM product_variants
+       INNER JOIN products ON products.id = product_variants.product_id
+       WHERE product_variants.id = ? AND products.store_id = ?`,
+    )
+    .get(required(variantId, "Variant id"), required(storeId, "Store id"));
+
+  if (!row) {
+    throw new Error("Variant not found for this seller store.");
+  }
+}
+
+function mapProduct(row: ProductRow): ProductRecord {
+  return {
+    id: row.id,
+    storeId: row.store_id,
+    title: row.title,
+    description: row.description ?? undefined,
+    category: row.category,
+    images: JSON.parse(row.images_json) as string[],
+    basePrice: row.base_price,
+    currency: row.currency,
+    status: row.status,
+    aiGeneratedFields: row.ai_generated_fields_json ? (JSON.parse(row.ai_generated_fields_json) as Record<string, unknown>) : undefined,
+    moderationStatus: row.moderation_status ?? undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapVariant(row: VariantRow): ProductVariantRecord {
+  return {
+    id: row.id,
+    productId: row.product_id,
+    sku: row.sku,
+    name: row.name,
+    attributes: JSON.parse(row.attributes_json) as Record<string, string>,
+    price: row.price,
+    quantityAvailable: row.quantity_available,
+    reservedQuantity: row.reserved_quantity,
+    availableForSale: row.quantity_available - row.reserved_quantity,
+    weightKg: row.weight_kg ?? undefined,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapSearchResult(row: ProductSearchRow): CatalogueSearchResult {
+  const variant = mapVariant({
+    id: row.variant_id,
+    product_id: row.variant_product_id,
+    sku: row.variant_sku,
+    name: row.variant_name,
+    attributes_json: row.variant_attributes_json,
+    price: row.variant_price,
+    quantity_available: row.variant_quantity_available,
+    reserved_quantity: row.variant_reserved_quantity,
+    weight_kg: row.variant_weight_kg,
+    status: row.variant_status,
+    created_at: row.variant_created_at,
+    updated_at: row.variant_updated_at,
+  });
+
+  return {
+    product: mapProduct(row),
+    variant,
+    storeId: row.store_id,
+    merchantId: row.merchant_id,
+    storeName: row.store_name,
+    storeDescription: row.store_description ?? undefined,
+    merchantName: row.merchant_business_name,
+    merchantDescription: row.merchant_description ?? undefined,
+    merchantVerificationStatus: row.merchant_verification_status,
+    availableForSale: variant.availableForSale,
+  };
+}
+
+function storefrontBySlug(db: AppDatabase, storeSlug: string): Omit<PublicStorefront, "products" | "recentReviews" | "reviewSummary"> | undefined {
+  const row = db
+    .prepare(
+      `SELECT
+        stores.id AS store_id,
+        stores.slug AS store_slug,
+        stores.name AS store_name,
+        stores.description AS store_description,
+        stores.logo_url AS store_logo_url,
+        stores.public_catalogue_url AS store_public_catalogue_url,
+        stores.status AS store_status,
+        merchants.id AS merchant_id,
+        merchants.business_name AS merchant_business_name,
+        merchants.category AS merchant_category,
+        merchants.whatsapp_number AS merchant_whatsapp_number,
+        merchants.verification_status AS merchant_verification_status,
+        merchants.kyc_level AS merchant_kyc_level,
+        merchants.status AS merchant_status
+       FROM stores
+       INNER JOIN merchants ON merchants.id = stores.merchant_id
+       WHERE stores.slug = ?`,
+    )
+    .get(required(storeSlug, "Store slug")) as StorefrontRow | undefined;
+
+  if (!row) {
+    return undefined;
+  }
+
+  return {
+    store: {
+      id: row.store_id,
+      slug: row.store_slug,
+      name: row.store_name,
+      description: row.store_description ?? undefined,
+      logoUrl: row.store_logo_url ?? undefined,
+      publicCatalogueUrl: row.store_public_catalogue_url ?? undefined,
+      status: row.store_status,
+    },
+    merchant: {
+      id: row.merchant_id,
+      businessName: row.merchant_business_name,
+      category: row.merchant_category,
+      whatsappNumber: row.merchant_whatsapp_number,
+      verificationStatus: row.merchant_verification_status,
+      kycLevel: row.merchant_kyc_level,
+      status: row.merchant_status,
+    },
+  };
+}
+
+function publicProductsForStore(db: AppDatabase, storeId: string, productId?: string): CatalogueSearchResult[] {
+  const rows = db
+    .prepare(
+      `SELECT
+        products.*,
+        product_variants.id AS variant_id,
+        product_variants.product_id AS variant_product_id,
+        product_variants.sku AS variant_sku,
+        product_variants.name AS variant_name,
+        product_variants.attributes_json AS variant_attributes_json,
+        product_variants.price AS variant_price,
+        product_variants.quantity_available AS variant_quantity_available,
+        product_variants.reserved_quantity AS variant_reserved_quantity,
+        product_variants.weight_kg AS variant_weight_kg,
+        product_variants.status AS variant_status,
+        product_variants.created_at AS variant_created_at,
+        product_variants.updated_at AS variant_updated_at,
+        stores.name AS store_name,
+        stores.description AS store_description,
+        merchants.id AS merchant_id,
+        merchants.category AS merchant_category,
+        merchants.business_name AS merchant_business_name,
+        merchants.description AS merchant_description,
+        merchants.verification_status AS merchant_verification_status
+       FROM products
+       INNER JOIN product_variants ON product_variants.product_id = products.id
+       INNER JOIN stores ON stores.id = products.store_id
+       INNER JOIN merchants ON merchants.id = stores.merchant_id
+       WHERE products.store_id = ?
+         AND (? IS NULL OR products.id = ?)
+         AND products.status = 'published'
+         AND product_variants.status = 'active'
+         AND product_variants.quantity_available > product_variants.reserved_quantity
+       ORDER BY products.updated_at DESC, product_variants.price ASC`,
+    )
+    .all(storeId, productId ?? null, productId ?? null) as ProductSearchRow[];
+  const byProduct = new Map<string, ProductSearchRow>();
+
+  for (const row of rows) {
+    if (!byProduct.has(row.id)) {
+      byProduct.set(row.id, row);
+    }
+  }
+
+  return [...byProduct.values()].map(mapSearchResult);
+}
+
+function matchesSearchIntent(row: ProductSearchRow, intent: SearchIntent): boolean {
+  const variant = variantSearchText(row);
+  const productAndVariant = `${row.title} ${row.description ?? ""} ${variant}`.toLowerCase();
+
+  if (intent.maxPrice !== undefined && row.variant_price > intent.maxPrice) {
+    return false;
+  }
+
+  if (intent.verifiedOnly && row.merchant_verification_status !== "verified") {
+    return false;
+  }
+
+  if (intent.colors.length > 0 && !intent.colors.some((color) => termMatches(productAndVariant, color))) {
+    return false;
+  }
+
+  if (intent.sizes.length > 0 && !intent.sizes.some((size) => variantMatchesSize(row, size))) {
+    return false;
+  }
+
+  return true;
+}
+
+function searchRelevance(row: ProductSearchRow, intent: SearchIntent): SearchRelevance {
+  const productText = `${row.title} ${row.category} ${row.description ?? ""} ${variantSearchText(row)}`.toLowerCase();
+  const rankingText = `${productText} ${row.store_name} ${row.store_description ?? ""} ${row.merchant_category} ${row.merchant_business_name} ${row.merchant_description ?? ""}`.toLowerCase();
+
+  return {
+    productMatches: intent.terms.reduce((score, term) => score + (termMatches(productText, term) ? 1 : 0), 0),
+    rankingMatches: intent.rankingTerms.reduce((score, term) => score + (termMatches(rankingText, term) ? 1 : 0), 0),
+  };
+}
+
+function variantSearchText(row: ProductSearchRow): string {
+  const attributes = Object.entries(JSON.parse(row.variant_attributes_json) as Record<string, string>)
+    .flatMap(([key, value]) => [key, value])
+    .join(" ");
+  return `${row.variant_name} ${row.variant_sku} ${attributes}`.toLowerCase();
+}
+
+function variantMatchesSize(row: ProductSearchRow, size: string): boolean {
+  const attributes = JSON.parse(row.variant_attributes_json) as Record<string, string>;
+  const normalizedSize = size.toLowerCase();
+  const attributeMatch = Object.entries(attributes).some(
+    ([key, value]) => key.toLowerCase().includes("size") && value.toLowerCase() === normalizedSize,
+  );
+
+  if (attributeMatch) return true;
+
+  return row.variant_name
+    .toLowerCase()
+    .split(/[^a-z0-9.-]+/)
+    .includes(normalizedSize);
+}
+
+function termMatches(haystack: string, term: string): boolean {
+  const termStem = searchStem(term);
+
+  return searchWords(haystack).some((word) => {
+    const wordStem = searchStem(word);
+    return wordStem === termStem || (Math.min(wordStem.length, termStem.length) >= 4 && (wordStem.startsWith(termStem) || termStem.startsWith(wordStem)));
+  });
+}
+
+function searchTerms(query: string): string[] {
+  return query
+    .replace(PRICE_CEILING_PATTERN, " ")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(/\s+/)
+    .filter((term) => term.length > 1 && !SEARCH_STOP_WORDS.has(term) && !/^\d+(?:[km])?$/.test(term))
+    .slice(0, 12);
+}
+
+function searchIntent(query: string): SearchIntent {
+  const parsedTerms = searchTerms(query);
+  const colors = parsedTerms.filter((term) => COLOR_TERMS.has(term));
+  const sizes = [...query.toLowerCase().matchAll(/\bsizes?\s+([a-z0-9.-]+)/g)].map((match) => match[1] ?? "").filter(Boolean);
+  const maxPrice = priceCeiling(query);
+  const locationTerms = locationSearchTerms(query);
+  const rankingTerms = parsedTerms.filter((term) => SEARCH_RANKING_TERMS.has(term) || locationTerms.includes(term));
+  const terms = parsedTerms.filter((term) => !colors.includes(term) && !sizes.includes(term) && !rankingTerms.includes(term));
+  const verifiedOnly = /\bverified\b/i.test(query);
+
+  return {
+    colors,
+    hasConstraints: colors.length > 0 || sizes.length > 0 || maxPrice !== undefined || verifiedOnly,
+    maxPrice,
+    rankingTerms,
+    sizes,
+    terms,
+    verifiedOnly,
+  };
+}
+
+function priceCeiling(query: string): number | undefined {
+  const match = query.match(PRICE_CEILING_PATTERN);
+
+  if (!match) {
+    return undefined;
+  }
+
+  const amount = Number((match[1] ?? "").replace(/,/g, ""));
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return undefined;
+  }
+
+  const suffix = match[2]?.toLowerCase();
+  const naira = suffix === "m" ? amount * 1_000_000 : suffix === "k" ? amount * 1_000 : amount;
+  return Math.round(naira * 100);
+}
+
+function locationSearchTerms(query: string): string[] {
+  return [...query.toLowerCase().matchAll(/\b(?:in|to|around|near|within)\s+([a-z][a-z'-]*(?:\s+[a-z][a-z'-]*)?)/g)]
+    .flatMap((match) => searchWords(match[1] ?? ""))
+    .filter((term) => !SEARCH_STOP_WORDS.has(term));
+}
+
+function searchWords(value: string): string[] {
+  return value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+}
+
+function searchStem(value: string): string {
+  if (value.length > 5 && value.endsWith("ies")) return `${value.slice(0, -3)}y`;
+  if (value.length > 5 && value.endsWith("ing")) return value.slice(0, -3);
+  if (value.length > 5 && /(?:ches|shes|xes|zes|sses)$/.test(value)) return value.slice(0, -2);
+  if (value.length > 3 && value.endsWith("s") && !value.endsWith("ss")) return value.slice(0, -1);
+  return value;
+}
+
+const PRICE_CEILING_PATTERN = /\b(?:under|below|budget|around|max(?:imum)?|up to|less than|at most|not more than|no more than)\b\s*(?:of|is|around)?\s*(?:₦|ngn)?\s*([\d,.]+)\s*([km])?/i;
+const SEARCH_RANKING_TERMS = new Set(["deliver", "delivered", "delivery", "dispatch", "fast", "faster", "fastest", "nearby", "quick", "quickly", "today", "tomorrow"]);
+const SEARCH_STOP_WORDS = new Set([
+  "a", "an", "and", "any", "are", "around", "at", "available", "below", "budget", "buy", "can", "could", "do", "does", "find", "for", "from", "get", "have", "i", "in", "is", "item", "items", "less", "look", "looking", "max", "maximum", "me", "more", "my", "need", "neo", "of", "on", "option", "options", "or", "please", "product", "products", "seller", "sellers", "show", "size", "some", "something", "stock", "than", "that", "the", "there", "this", "to", "under", "up", "verified", "want", "wanted", "what", "which", "with", "would",
+]);
+const COLOR_TERMS = new Set(["black", "white", "red", "blue", "green", "yellow", "brown", "grey", "gray", "pink", "purple", "orange", "gold", "silver", "beige", "navy"]);
+
+function assertCurrency(currency: string): asserts currency is Currency {
+  if (!isCurrency(currency)) {
+    throw new Error(`Unsupported currency: ${currency}`);
+  }
+}
+
+function assertProductStatus(status: string): asserts status is ProductStatus {
+  if (!isProductStatus(status)) {
+    throw new Error(`Invalid product status: ${status}`);
+  }
+}
+
+function assertVariantStatus(status: string): asserts status is ProductVariantStatus {
+  if (!isProductVariantStatus(status)) {
+    throw new Error(`Invalid product variant status: ${status}`);
+  }
+}
+
+function assertMinorUnits(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${label} must be a non-negative integer minor-unit value.`);
+  }
+}
+
+function assertStockQuantity(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${label} must be a non-negative integer quantity.`);
+  }
+}
+
+function assertInteger(value: number, label: string): void {
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`${label} must be an integer.`);
+  }
+}
+
+function assertPositiveQuantity(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${label} must be a positive integer.`);
+  }
+}
+
+function required(value: string | undefined, label: string): string {
+  const trimmed = value?.trim();
+
+  if (!trimmed) {
+    throw new Error(`${label} is required.`);
+  }
+
+  return trimmed;
+}
+
+function optional(value: string | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+}

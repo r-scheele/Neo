@@ -1,0 +1,289 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { EnvError, envSourceFromDotEnv, isFullyMocked, parseDotEnv, readEnv } from "../src/env";
+
+test("defaults local development to mock providers", () => {
+  const env = readEnv({});
+
+  assert.equal(env.APP_ENV, "local");
+  assert.equal(env.APP_URL, "http://localhost:3000");
+  assert.equal(env.PUBLIC_SITE_URL, "http://localhost:3000");
+  assert.equal(env.API_URL, "http://localhost:3000");
+  assert.equal(env.DOCS_URL, "http://localhost:3000");
+  assert.equal(env.DATABASE_URL, "file:./data/neo-dev.sqlite");
+  assert.equal(env.RUN_LIVE_INTEGRATION_TESTS, false);
+  assert.equal(isFullyMocked(env), true);
+});
+
+test("parses dotenv files without exposing comments as values", () => {
+  const source = parseDotEnv(`
+    # local values
+    export APP_URL="http://localhost:4000"
+    EXPO_PUBLIC_SUPABASE_URL=https://example.supabase.co # safe public url
+    AI_DRAFT_MODEL='openrouter/free'
+  `);
+
+  assert.equal(source.APP_URL, "http://localhost:4000");
+  assert.equal(source.EXPO_PUBLIC_SUPABASE_URL, "https://example.supabase.co");
+  assert.equal(source.AI_DRAFT_MODEL, "openrouter/free");
+});
+
+test("loads dotenv files while keeping shell env precedence", () => {
+  const dir = mkdtempSync(join(tmpdir(), "neo-env-"));
+  const envFile = join(dir, ".env");
+
+  try {
+    writeFileSync(
+      envFile,
+      [
+        "APP_ENV=production",
+        "APP_URL=https://from-file.example",
+        "DATABASE_URL=file:./data/from-file.sqlite",
+        "EXPO_PUBLIC_API_BASE_URL=https://from-file.example/functions/v1",
+      ].join("\n"),
+    );
+
+    const source = envSourceFromDotEnv(envFile, { APP_URL: "https://from-shell.example" });
+
+    assert.equal(source.APP_ENV, "production");
+    assert.equal(source.APP_URL, "https://from-shell.example");
+    assert.equal(source.EXPO_PUBLIC_API_BASE_URL, "https://from-file.example/functions/v1");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects invalid booleans with clear errors", () => {
+  assert.throws(
+    () => readEnv({ MOCK_PAYMENT_PROVIDER: "sometimes" }),
+    (error) => error instanceof EnvError && error.message.includes("MOCK_PAYMENT_PROVIDER must be true or false."),
+  );
+});
+
+test("requires production app url and database url", () => {
+  assert.throws(
+    () =>
+      readEnv({
+        APP_ENV: "production",
+        MOCK_WHATSAPP_PROVIDER: "false",
+        MOCK_PAYMENT_PROVIDER: "false",
+        MOCK_LOGISTICS_PROVIDER: "false",
+        MOCK_AI_PROVIDER: "false",
+        MOCK_IDENTITY_PROVIDER: "false",
+        MOCK_UPLOAD_PROVIDER: "false",
+      }),
+    (error) =>
+      error instanceof EnvError &&
+      error.message.includes("APP_URL is required when APP_ENV=production.") &&
+      error.message.includes("DATABASE_URL is required when APP_ENV=production.") &&
+      error.message.includes("AUTH_SESSION_SECRET is required when APP_ENV=production."),
+  );
+});
+
+test("rejects Postgres database urls until the runtime query adapter is wired", () => {
+  assert.throws(
+    () =>
+      readEnv({
+        DATABASE_URL: "postgresql://user:pass@localhost:5432/neo",
+      }),
+    (error) => error instanceof EnvError && error.message.includes("DATABASE_URL must be a SQLite file: URL until the Postgres runtime query adapter is wired."),
+  );
+});
+
+test("accepts a migration-only Postgres database url", () => {
+  const env = readEnv({
+    POSTGRES_DATABASE_URL: "postgresql://user:pass@localhost:5432/neo",
+  });
+
+  assert.equal(env.DATABASE_URL, "file:./data/neo-dev.sqlite");
+  assert.equal(env.POSTGRES_DATABASE_URL, "postgresql://user:pass@localhost:5432/neo");
+});
+
+test("normalizes separate public, app, API, and docs origins", () => {
+  const env = readEnv({
+    PUBLIC_SITE_URL: "https://shopwithneo.com/",
+    APP_URL: "https://app.shopwithneo.com/",
+    API_URL: "https://api.shopwithneo.com/",
+    DOCS_URL: "https://docs.shopwithneo.com/",
+  });
+
+  assert.equal(env.PUBLIC_SITE_URL, "https://shopwithneo.com");
+  assert.equal(env.APP_URL, "https://app.shopwithneo.com");
+  assert.equal(env.API_URL, "https://api.shopwithneo.com");
+  assert.equal(env.DOCS_URL, "https://docs.shopwithneo.com");
+});
+
+test("rejects invalid specialized origins", () => {
+  assert.throws(
+    () => readEnv({ PUBLIC_SITE_URL: "not-a-url", API_URL: "also-not-a-url", DOCS_URL: "://bad" }),
+    (error) =>
+      error instanceof EnvError &&
+      error.message.includes("PUBLIC_SITE_URL must be a valid URL when set.") &&
+      error.message.includes("API_URL must be a valid URL when set.") &&
+      error.message.includes("DOCS_URL must be a valid URL when set."),
+  );
+});
+
+test("rejects mock providers in production", () => {
+  assert.throws(
+    () =>
+      readEnv({
+        APP_ENV: "production",
+        APP_URL: "https://neo.example",
+        DATABASE_URL: "file:./data/neo-production.sqlite",
+        MOCK_WHATSAPP_PROVIDER: "true",
+        MOCK_PAYMENT_PROVIDER: "false",
+        MOCK_LOGISTICS_PROVIDER: "false",
+        MOCK_AI_PROVIDER: "false",
+        MOCK_IDENTITY_PROVIDER: "false",
+        MOCK_UPLOAD_PROVIDER: "false",
+      }),
+    (error) => error instanceof EnvError && error.message.includes("MOCK_WHATSAPP_PROVIDER must be false"),
+  );
+});
+
+test("requires Meta WhatsApp secrets when WhatsApp mock mode is disabled", () => {
+  assert.throws(
+    () =>
+      readEnv({
+        MOCK_WHATSAPP_PROVIDER: "false",
+      }),
+    (error) =>
+      error instanceof EnvError &&
+      error.message.includes("MOCK_WHATSAPP_PROVIDER=false requires META_APP_SECRET.") &&
+      error.message.includes("MOCK_WHATSAPP_PROVIDER=false requires META_WHATSAPP_ACCESS_TOKEN.") &&
+      error.message.includes("MOCK_WHATSAPP_PROVIDER=false requires META_WHATSAPP_BUSINESS_ACCOUNT_ID.") &&
+      error.message.includes("MOCK_WHATSAPP_PROVIDER=false requires META_WHATSAPP_PHONE_NUMBER_ID.") &&
+      error.message.includes("MOCK_WHATSAPP_PROVIDER=false requires META_WHATSAPP_WEBHOOK_VERIFY_TOKEN."),
+  );
+});
+
+test("requires the selected live payment provider settings", () => {
+  assert.throws(
+    () =>
+      readEnv({
+        MOCK_PAYMENT_PROVIDER: "false",
+      }),
+    (error) => error instanceof EnvError && error.message.includes("PAYMENT_PROVIDER=paystack requires PAYSTACK_SECRET_KEY."),
+  );
+  assert.throws(
+    () => readEnv({ MOCK_PAYMENT_PROVIDER: "false", PAYMENT_PROVIDER: "flutterwave" }),
+    (error) => error instanceof EnvError && error.message.includes("PAYMENT_PROVIDER=flutterwave requires FLUTTERWAVE_SECRET_KEY.") && error.message.includes("PAYMENT_PROVIDER=flutterwave requires FLUTTERWAVE_WEBHOOK_SECRET."),
+  );
+  assert.throws(
+    () => readEnv({ MOCK_PAYMENT_PROVIDER: "false", PAYMENT_PROVIDER: "other" }),
+    (error) => error instanceof EnvError && error.message.includes("PAYMENT_PROVIDER must be paystack or flutterwave, received other."),
+  );
+  assert.equal(readEnv({ MOCK_PAYMENT_PROVIDER: "false", PAYMENT_PROVIDER: "flutterwave", FLUTTERWAVE_SECRET_KEY: "flw-secret", FLUTTERWAVE_WEBHOOK_SECRET: "flw-webhook" }).PAYMENT_PROVIDER, "flutterwave");
+});
+
+test("requires identity and selected logistics provider settings when mocks are disabled", () => {
+  assert.throws(() => readEnv({ MOCK_IDENTITY_PROVIDER: "false" }), (error) => error instanceof EnvError && error.message.includes("MOCK_IDENTITY_PROVIDER=false requires PAYSTACK_SECRET_KEY."));
+  assert.throws(() => readEnv({ MOCK_LOGISTICS_PROVIDER: "false" }), (error) => error instanceof EnvError && error.message.includes("KWIK_API_BASE_URL") && error.message.includes("KWIK_CLIENT_ID") && error.message.includes("KWIK_CLIENT_SECRET") && error.message.includes("KWIK_WEBHOOK_SECRET"));
+  assert.throws(() => readEnv({ MOCK_LOGISTICS_PROVIDER: "false", LOGISTICS_PROVIDER: "sendbox" }), (error) => error instanceof EnvError && error.message.includes("SENDBOX_API_BASE_URL") && error.message.includes("SENDBOX_API_KEY") && error.message.includes("SENDBOX_WEBHOOK_SECRET"));
+  assert.throws(() => readEnv({ MOCK_LOGISTICS_PROVIDER: "false", LOGISTICS_PROVIDER: "other" }), (error) => error instanceof EnvError && error.message.includes("LOGISTICS_PROVIDER must be kwik, sendbox, or manual"));
+  assert.equal(readEnv({ MOCK_LOGISTICS_PROVIDER: "false", LOGISTICS_PROVIDER: "sendbox", SENDBOX_API_BASE_URL: "https://sandbox.staging.sendbox.co", SENDBOX_API_KEY: "token", SENDBOX_WEBHOOK_SECRET: "secret" }).LOGISTICS_PROVIDER, "sendbox");
+  assert.equal(readEnv({ MOCK_LOGISTICS_PROVIDER: "false", LOGISTICS_PROVIDER: "manual" }).LOGISTICS_PROVIDER, "manual");
+});
+
+test("requires the selected provider key when AI mock mode is disabled", () => {
+  assert.throws(
+    () =>
+      readEnv({
+        MOCK_AI_PROVIDER: "false",
+      }),
+    (error) => error instanceof EnvError && error.message.includes("AI_DRAFT_PROVIDER=openai requires OPENAI_API_KEY or AI_DRAFT_API_KEY."),
+  );
+
+  assert.throws(
+    () =>
+      readEnv({
+        MOCK_AI_PROVIDER: "false",
+        AI_DRAFT_PROVIDER: "other",
+        AI_DRAFT_API_KEY: "unsupported-provider-key",
+      }),
+    (error) => error instanceof EnvError && error.message.includes("AI_DRAFT_PROVIDER must be openai, received other."),
+  );
+
+  assert.equal(
+    readEnv({
+      MOCK_AI_PROVIDER: "false",
+      AI_DRAFT_PROVIDER: "openai",
+      OPENAI_API_KEY: "openai-test-key",
+    }).AI_DRAFT_PROVIDER,
+    "openai",
+  );
+});
+
+test("requires MinIO settings when upload mock mode is disabled", () => {
+  assert.throws(
+    () =>
+      readEnv({
+        MOCK_UPLOAD_PROVIDER: "false",
+      }),
+    (error) =>
+      error instanceof EnvError &&
+      error.message.includes("MOCK_UPLOAD_PROVIDER=false requires MINIO_ENDPOINT.") &&
+      error.message.includes("MOCK_UPLOAD_PROVIDER=false requires MINIO_ACCESS_KEY.") &&
+      error.message.includes("MOCK_UPLOAD_PROVIDER=false requires MINIO_SECRET_KEY.") &&
+      error.message.includes("MOCK_UPLOAD_PROVIDER=false requires MINIO_BUCKET."),
+  );
+});
+
+test("accepts production config when mock providers are disabled", () => {
+  const env = readEnv({
+    APP_ENV: "production",
+    APP_URL: "https://neo.example",
+    DATABASE_URL: "file:./data/neo-production.sqlite",
+    MOCK_WHATSAPP_PROVIDER: "false",
+    MOCK_PAYMENT_PROVIDER: "false",
+    MOCK_LOGISTICS_PROVIDER: "false",
+    LOGISTICS_PROVIDER: "manual",
+    MOCK_AI_PROVIDER: "false",
+    MOCK_IDENTITY_PROVIDER: "false",
+    MOCK_UPLOAD_PROVIDER: "false",
+    AUTH_SESSION_SECRET: "production-session-secret",
+    META_APP_SECRET: "meta-app-secret",
+    META_WHATSAPP_ACCESS_TOKEN: "meta-token",
+    META_WHATSAPP_BUSINESS_ACCOUNT_ID: "business-account",
+    META_WHATSAPP_PHONE_NUMBER_ID: "phone-number",
+    META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "verify-token",
+    PAYSTACK_SECRET_KEY: "sk_test_live-provider",
+    OPENAI_API_KEY: "openai-live-provider",
+    MINIO_ENDPOINT: "https://minio.example",
+    MINIO_ACCESS_KEY: "minio-access",
+    MINIO_SECRET_KEY: "minio-secret",
+    MINIO_BUCKET: "neo-private-uploads",
+  });
+
+  assert.equal(env.APP_URL, "https://neo.example");
+  assert.equal(isFullyMocked(env), false);
+});
+
+test("requires local server secrets before live integration tests run", () => {
+  assert.throws(
+    () => readEnv({ RUN_LIVE_INTEGRATION_TESTS: "true" }),
+    (error) =>
+      error instanceof EnvError &&
+      error.message.includes("RUN_LIVE_INTEGRATION_TESTS=true requires META_WHATSAPP_ACCESS_TOKEN.") &&
+      error.message.includes("RUN_LIVE_INTEGRATION_TESTS=true requires OPENAI_API_KEY."),
+  );
+});
+
+test("accepts live integration test opt-in when required local secrets exist", () => {
+  const env = readEnv({
+    RUN_LIVE_INTEGRATION_TESTS: "true",
+    META_APP_SECRET: "meta-app-secret",
+    META_WHATSAPP_ACCESS_TOKEN: "meta-token",
+    META_WHATSAPP_BUSINESS_ACCOUNT_ID: "business-account",
+    META_WHATSAPP_PHONE_NUMBER_ID: "phone-number",
+    META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "verify-token",
+    OPENAI_API_KEY: "openai-key",
+  });
+
+  assert.equal(env.RUN_LIVE_INTEGRATION_TESTS, true);
+});

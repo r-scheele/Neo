@@ -1,0 +1,36 @@
+{
+  "name": "neo-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx src/dev-server.ts",
+    "start": "tsx src/dev-server.ts",
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --import tsx --test-reporter=spec \"test/**/*.test.ts\"",
+    "ai:smoke:openai": "node --import tsx scripts/openai-planner-smoke.ts",
+    "ai:eval:openai": "node --import tsx scripts/openai-planner-eval.ts",
+    "ai:review:conversations": "node --import tsx scripts/review-conversations.ts",
+    "seed:sellers": "node --import tsx scripts/seed-conversational-sellers.ts",
+    "whatsapp:smoke:meta": "node --import tsx scripts/meta-whatsapp-smoke.ts",
+    "meta:catalog:sync": "node --import tsx scripts/meta-commerce-setup.ts --catalog-only",
+    "meta:commerce:setup": "node --import tsx scripts/meta-commerce-setup.ts",
+    "catalog:repair-titles": "node --import tsx scripts/repair-catalogue-titles.ts",
+    "env:check": "node --import tsx src/env.ts",
+    "db:migrate": "node --import tsx src/migrate.ts",
+    "db:migrate:postgres": "node --import tsx src/migrate-postgres.ts"
+  },
+  "devDependencies": {
+    "@pixel-point/toolcraft": "^0.0.12",
+    "@types/node": "latest",
+    "@types/pg": "^8.20.0",
+    "agent-browser": "^0.31.1",
+    "typescript": "latest"
+  },
+  "dependencies": {
+    "minio": "^8.0.7",
+    "pg": "^8.22.0",
+    "tsx": "latest"
+  }
+}
