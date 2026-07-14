@@ -68,15 +68,15 @@ export async function applySellerOrderAction(
   const actor = { actorType: "user" as const, actorId: input.user.id };
 
   if (input.intent === "confirm_stock") {
-    return { order: transitionOrderStatus(db, input.order.id, "accepted", actor) };
+    return { order: await transitionOrderStatus(db, input.order.id, "accepted", actor) };
   }
 
   if (input.intent === "mark_preparing") {
-    return { order: transitionOrderStatus(db, input.order.id, "preparing", actor) };
+    return { order: await transitionOrderStatus(db, input.order.id, "preparing", actor) };
   }
 
   if (input.intent === "mark_ready") {
-    return { order: transitionOrderStatus(db, input.order.id, "ready_for_dispatch", actor) };
+    return { order: await transitionOrderStatus(db, input.order.id, "ready_for_dispatch", actor) };
   }
 
   if (input.order.status !== "ready_for_dispatch") {
@@ -95,32 +95,32 @@ export async function applySellerOrderAction(
     throw new Error("Delivery address is missing for this order. Ask the buyer to complete web checkout or confirm the address in WhatsApp.");
   }
 
-  const pendingQuote = latestPendingShipmentQuote(db, input.order.id);
+  const pendingQuote = await latestPendingShipmentQuote(db, input.order.id);
   if (input.intent === "confirm_dispatch") {
     if (!pendingQuote) throw new Error("Request a fresh dispatch quote first.");
     if (input.logisticsDeliveryMode === "outbox") {
       if (!input.logisticsProvider) throw new Error("A configured logistics provider is required for queued dispatch.");
-      queueShipmentBooking(db, {
+      await queueShipmentBooking(db, {
         quoteId: pendingQuote.id,
         orderId: input.order.id,
         provider: input.logisticsProvider,
         actor,
         traceId: input.traceId ?? `seller-order:${input.order.id}`,
       });
-      return { order: getOrder(db, input.order.id) };
+      return { order: await getOrder(db, input.order.id) };
     }
     const shipment = await (input.logisticsProvider
-      ? confirmShipmentQuote(db, { quoteId: pendingQuote.id, orderId: input.order.id, provider: input.logisticsProvider, actor })
-      : confirmShipmentQuote(db, { quoteId: pendingQuote.id, orderId: input.order.id, actor }));
-    return { order: getOrder(db, input.order.id), shipment: shipmentForOrder(db, input.order.id) ?? shipment };
+      ? await confirmShipmentQuote(db, { quoteId: pendingQuote.id, orderId: input.order.id, provider: input.logisticsProvider, actor })
+      : await confirmShipmentQuote(db, { quoteId: pendingQuote.id, orderId: input.order.id, actor }));
+    return { order: await getOrder(db, input.order.id), shipment: await shipmentForOrder(db, input.order.id) ?? shipment };
   }
 
   const quote = await (input.logisticsProvider
-    ? requestShipmentQuote(db, { orderId: input.order.id, pickupAddressId: input.merchant.pickupAddressId, deliveryAddressId: input.order.deliveryAddressId, provider: input.logisticsProvider, actor })
-    : requestShipmentQuote(db, { orderId: input.order.id, pickupAddressId: input.merchant.pickupAddressId, deliveryAddressId: input.order.deliveryAddressId, actor }));
+    ? await requestShipmentQuote(db, { orderId: input.order.id, pickupAddressId: input.merchant.pickupAddressId, deliveryAddressId: input.order.deliveryAddressId, provider: input.logisticsProvider, actor })
+    : await requestShipmentQuote(db, { orderId: input.order.id, pickupAddressId: input.merchant.pickupAddressId, deliveryAddressId: input.order.deliveryAddressId, actor }));
 
   return {
-    order: getOrder(db, input.order.id),
+    order: await getOrder(db, input.order.id),
     quote,
   };
 }

@@ -143,19 +143,19 @@ test("Sendbox provider quotes, books, authenticates callbacks, and normalizes tr
 
 test("quotes and creates a shipment for a paid order", async () => {
   await withShipmentFixture({ pay: true }, async (db, fixture) => {
-    const quote = quoteShipment(db, {
+    const quote = await quoteShipment(db, {
       orderId: fixture.orderId,
       pickupAddressId: fixture.pickupAddressId,
       deliveryAddressId: fixture.deliveryAddressId,
     });
-    const shipment = createShipment(db, {
+    const shipment = await createShipment(db, {
       orderId: fixture.orderId,
       pickupAddressId: fixture.pickupAddressId,
       deliveryAddressId: fixture.deliveryAddressId,
       quote,
       actor: { actorType: "user", actorId: fixture.merchantOwnerId },
     });
-    const order = getOrder(db, fixture.orderId);
+    const order = await getOrder(db, fixture.orderId);
     const shipmentLogs = auditLogsForEntity(db, "shipment", shipment.id);
     const orderLogs = auditLogsForEntity(db, "order", fixture.orderId);
 
@@ -166,7 +166,7 @@ test("quotes and creates a shipment for a paid order", async () => {
     assert.ok(shipment.trackingNumber);
     assert.equal(order.status, "accepted");
     assert.equal(order.shipmentId, shipment.id);
-    assert.equal(shipmentForOrder(db, fixture.orderId)?.id, shipment.id);
+    assert.equal((await shipmentForOrder(db, fixture.orderId))?.id, shipment.id);
     assert.equal(shipmentLogs[0]?.action, "shipment.created");
     assert.equal(orderLogs.at(-1)?.action, "order.status_changed");
     assert.match(orderLogs.at(-1)?.after_snapshot ?? "", /"shipmentId"/);
@@ -175,9 +175,9 @@ test("quotes and creates a shipment for a paid order", async () => {
 
 test("does not create a shipment for an unpaid order", async () => {
   await withShipmentFixture({ pay: false }, async (db, fixture) => {
-    assert.throws(
-      () =>
-        createShipment(db, {
+    await assert.rejects(
+      async () =>
+        await createShipment(db, {
           orderId: fixture.orderId,
           pickupAddressId: fixture.pickupAddressId,
           deliveryAddressId: fixture.deliveryAddressId,
@@ -191,26 +191,26 @@ test("does not create a shipment for an unpaid order", async () => {
 test("persists a quote and books only after explicit confirmation", async () => {
   await withShipmentFixture({ pay: true }, async (db, fixture) => {
     const actor = { actorType: "user" as const, actorId: fixture.merchantOwnerId };
-    const quote = requestShipmentQuote(db, { orderId: fixture.orderId, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: fixture.deliveryAddressId, actor });
+    const quote = await requestShipmentQuote(db, { orderId: fixture.orderId, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: fixture.deliveryAddressId, actor });
     assert.equal(quote.status, "pending");
-    assert.equal(shipmentForOrder(db, fixture.orderId), undefined);
-    assert.equal(latestPendingShipmentQuote(db, fixture.orderId)?.id, quote.id);
+    assert.equal(await shipmentForOrder(db, fixture.orderId), undefined);
+    assert.equal((await latestPendingShipmentQuote(db, fixture.orderId))?.id, quote.id);
 
-    const shipment = confirmShipmentQuote(db, { quoteId: quote.id, orderId: fixture.orderId, actor });
+    const shipment = await confirmShipmentQuote(db, { quoteId: quote.id, orderId: fixture.orderId, actor });
     assert.equal(shipment.status, "booked");
-    assert.equal(shipmentForOrder(db, fixture.orderId)?.id, shipment.id);
+    assert.equal((await shipmentForOrder(db, fixture.orderId))?.id, shipment.id);
     assert.equal((db.prepare("SELECT status FROM shipment_quotes WHERE id = ?").get(quote.id) as { status: string }).status, "accepted");
-    assert.equal(confirmShipmentQuote(db, { quoteId: quote.id, orderId: fixture.orderId, actor }).id, shipment.id);
+    assert.equal((await confirmShipmentQuote(db, { quoteId: quote.id, orderId: fixture.orderId, actor })).id, shipment.id);
   });
 });
 
 test("expired shipment quote cannot book", async () => {
   await withShipmentFixture({ pay: true }, async (db, fixture) => {
     const actor = { actorType: "user" as const, actorId: fixture.merchantOwnerId };
-    const quote = requestShipmentQuote(db, { orderId: fixture.orderId, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: fixture.deliveryAddressId, actor });
+    const quote = await requestShipmentQuote(db, { orderId: fixture.orderId, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: fixture.deliveryAddressId, actor });
     db.prepare("UPDATE shipment_quotes SET expires_at = ? WHERE id = ?").run("2020-01-01T00:00:00.000Z", quote.id);
-    assert.throws(() => confirmShipmentQuote(db, { quoteId: quote.id, orderId: fixture.orderId, actor }), /expired/);
-    assert.equal(shipmentForOrder(db, fixture.orderId), undefined);
+    await assert.rejects(async () => await confirmShipmentQuote(db, { quoteId: quote.id, orderId: fixture.orderId, actor }), /expired/);
+    assert.equal(await shipmentForOrder(db, fixture.orderId), undefined);
   });
 });
 
@@ -222,47 +222,47 @@ test("queued courier booking is stable per accepted quote and makes no inline pr
       createShipment(request) { bookingCalls += 1; return mockLogisticsProvider.createShipment(request); },
     };
     const actor = { actorType: "user" as const, actorId: fixture.merchantOwnerId };
-    const quote = requestShipmentQuote(db, { orderId: fixture.orderId, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: fixture.deliveryAddressId, actor });
-    const first = queueShipmentBooking(db, { quoteId: quote.id, orderId: fixture.orderId, provider, actor, traceId: "trace-courier-1" });
-    const duplicate = queueShipmentBooking(db, { quoteId: quote.id, orderId: fixture.orderId, provider, actor, traceId: "trace-courier-1" });
+    const quote = await requestShipmentQuote(db, { orderId: fixture.orderId, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: fixture.deliveryAddressId, actor });
+    const first = await queueShipmentBooking(db, { quoteId: quote.id, orderId: fixture.orderId, provider, actor, traceId: "trace-courier-1" });
+    const duplicate = await queueShipmentBooking(db, { quoteId: quote.id, orderId: fixture.orderId, provider, actor, traceId: "trace-courier-1" });
     assert.equal(duplicate.id, first.id);
     assert.equal(first.idempotencyKey, `logistics_book:${quote.id}`);
     assert.equal(bookingCalls, 0);
-    assert.equal(shipmentForOrder(db, fixture.orderId), undefined);
-    assert.equal(latestPendingShipmentQuote(db, fixture.orderId)?.status, "accepted");
+    assert.equal(await shipmentForOrder(db, fixture.orderId), undefined);
+    assert.equal((await latestPendingShipmentQuote(db, fixture.orderId))?.status, "accepted");
   });
 });
 
 test("courier reconciliation restores a provider-success booking before completing the command", async () => {
   await withShipmentFixture({ pay: true }, async (db, fixture) => {
     const actor = { actorType: "user" as const, actorId: fixture.merchantOwnerId };
-    const quote = requestShipmentQuote(db, { orderId: fixture.orderId, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: fixture.deliveryAddressId, actor });
-    const command = queueShipmentBooking(db, { quoteId: quote.id, orderId: fixture.orderId, provider: mockLogisticsProvider, actor, traceId: "trace-courier-reconcile" });
+    const quote = await requestShipmentQuote(db, { orderId: fixture.orderId, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: fixture.deliveryAddressId, actor });
+    const command = await queueShipmentBooking(db, { quoteId: quote.id, orderId: fixture.orderId, provider: mockLogisticsProvider, actor, traceId: "trace-courier-reconcile" });
     const response = { providerReference: "courier-reconciled-1", trackingNumber: "TRACK-RECONCILED-1", status: "booked",
       quotedFee: quote.fee, promisedDeliveryWindow: quote.promisedDeliveryWindow };
     db.prepare("UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', provider_reference = ?, response_json = ? WHERE id = ?")
       .run(response.providerReference, JSON.stringify(response), command.id);
 
-    const reconciled = reconcileProviderCommandSucceeded(db, command.id, {
+    const reconciled = await reconcileProviderCommandSucceeded(db, command.id, {
       actor: { actorType: "admin", actorId: "ops-1" }, note: "Confirmed in courier dashboard",
     });
 
     assert.equal(reconciled.status, "completed");
     assert.equal(reconciled.reconciliationStatus, "succeeded");
-    assert.equal(shipmentForOrder(db, fixture.orderId)?.providerReference, response.providerReference);
-    assert.equal(shipmentForOrder(db, fixture.orderId)?.trackingNumber, response.trackingNumber);
+    assert.equal((await shipmentForOrder(db, fixture.orderId))?.providerReference, response.providerReference);
+    assert.equal((await shipmentForOrder(db, fixture.orderId))?.trackingNumber, response.trackingNumber);
   });
 });
 
 test("tracking webhook updates shipment and order state", async () => {
   await withShipmentFixture({ pay: true }, async (db, fixture) => {
-    const shipment = createShipment(db, {
+    const shipment = await createShipment(db, {
       orderId: fixture.orderId,
       pickupAddressId: fixture.pickupAddressId,
       deliveryAddressId: fixture.deliveryAddressId,
       actor: { actorType: "user", actorId: fixture.merchantOwnerId },
     });
-    const result = processTrackingWebhook(db, {
+    const result = await processTrackingWebhook(db, {
       payload: {
         eventId: "ship-event-1",
         trackingNumber: shipment.trackingNumber,
@@ -272,7 +272,7 @@ test("tracking webhook updates shipment and order state", async () => {
         occurredAt: "2026-07-04T13:00:00.000Z",
       },
     });
-    const events = trackingEventsForShipment(db, shipment.id);
+    const events = await trackingEventsForShipment(db, shipment.id);
     const shipmentLogs = auditLogsForEntity(db, "shipment", shipment.id);
 
     assert.equal(result.duplicate, false);
@@ -290,7 +290,7 @@ test("tracking webhook updates shipment and order state", async () => {
 
 test("duplicate tracking webhooks do not duplicate side effects", async () => {
   await withShipmentFixture({ pay: true }, async (db, fixture) => {
-    const shipment = createShipment(db, {
+    const shipment = await createShipment(db, {
       orderId: fixture.orderId,
       pickupAddressId: fixture.pickupAddressId,
       deliveryAddressId: fixture.deliveryAddressId,
@@ -303,16 +303,16 @@ test("duplicate tracking webhooks do not duplicate side effects", async () => {
       description: "Delivered to buyer",
     };
 
-    processTrackingWebhook(db, { payload });
+    await processTrackingWebhook(db, { payload });
     const firstShipmentLogs = auditLogsForEntity(db, "shipment", shipment.id).length;
     const firstOrderLogs = auditLogsForEntity(db, "order", fixture.orderId).length;
-    const duplicate = processTrackingWebhook(db, { payload });
+    const duplicate = await processTrackingWebhook(db, { payload });
     const webhookEvents = db.prepare("SELECT COUNT(*) AS count FROM shipment_webhook_events").get() as { count: number };
 
     assert.equal(duplicate.duplicate, true);
     assert.equal(duplicate.shipment.status, "delivered");
     assert.equal(duplicate.order.status, "delivered");
-    assert.equal(trackingEventsForShipment(db, shipment.id).length, 1);
+    assert.equal((await trackingEventsForShipment(db, shipment.id)).length, 1);
     assert.equal(auditLogsForEntity(db, "shipment", shipment.id).length, firstShipmentLogs);
     assert.equal(auditLogsForEntity(db, "order", fixture.orderId).length, firstOrderLogs);
     assert.equal(webhookEvents.count, 1);
@@ -321,9 +321,9 @@ test("duplicate tracking webhooks do not duplicate side effects", async () => {
 
 test("unknown provider tracking status is recorded and audited without mutating state", async () => {
   await withShipmentFixture({ pay: true }, async (db, fixture) => {
-    const shipment = createShipment(db, { orderId: fixture.orderId, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: fixture.deliveryAddressId, actor: { actorType: "user", actorId: fixture.merchantOwnerId } });
+    const shipment = await createShipment(db, { orderId: fixture.orderId, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: fixture.deliveryAddressId, actor: { actorType: "user", actorId: fixture.merchantOwnerId } });
     const provider: LogisticsProvider = { ...mockLogisticsProvider, parseTrackingWebhook: () => ({ eventId: "ignored-1", trackingNumber: shipment.trackingNumber, ignored: true, description: "Unsupported status ignored", rawPayload: { status: "mystery" } }) };
-    const result = processTrackingWebhook(db, { provider, payload: { status: "mystery" } });
+    const result = await processTrackingWebhook(db, { provider, payload: { status: "mystery" } });
     assert.equal(result.shipment.status, "booked");
     assert.equal(result.trackingEvent, undefined);
     assert.equal((db.prepare("SELECT COUNT(*) AS count FROM shipment_webhook_events WHERE provider_event_id = 'ignored-1'").get() as { count: number }).count, 1);
@@ -385,15 +385,15 @@ async function withShipmentFixture(
 
   try {
     runMigrations(db);
-    const buyer = createUser(db, {
+    const buyer = await createUser(db, {
       phoneNumber: "+2348011111111",
       roles: ["buyer"],
     });
-    const owner = createUser(db, {
+    const owner = await createUser(db, {
       phoneNumber: "+2348022222222",
       roles: ["merchant_owner"],
     });
-    const pickupAddress = createAddress(db, {
+    const pickupAddress = await createAddress(db, {
       userId: owner.id,
       recipientName: "Ada Store",
       phoneNumber: owner.phoneNumber,
@@ -401,7 +401,7 @@ async function withShipmentFixture(
       city: "Ikeja",
       state: "Lagos",
     });
-    const deliveryAddress = createAddress(db, {
+    const deliveryAddress = await createAddress(db, {
       userId: buyer.id,
       recipientName: "Ada Buyer",
       phoneNumber: buyer.phoneNumber,
@@ -409,25 +409,25 @@ async function withShipmentFixture(
       city: "Yaba",
       state: "Lagos",
     });
-    const merchant = createMerchant(db, {
+    const merchant = await createMerchant(db, {
       ownerUserId: owner.id,
       businessName: "Ada Store",
       category: "fashion",
       whatsappNumber: owner.phoneNumber,
       pickupAddressId: pickupAddress.id,
     });
-    const store = createStore(db, {
+    const store = await createStore(db, {
       merchantId: merchant.id,
       name: "Ada Store",
       slug: `ada-store-${Math.random().toString(36).slice(2)}`,
     });
-    const product = createProduct(db, {
+    const product = await createProduct(db, {
       storeId: store.id,
       title: "Ankara Dress",
       category: "fashion",
       basePrice: 25_000_00,
     });
-    const variant = createProductVariant(db, {
+    const variant = await createProductVariant(db, {
       productId: product.id,
       sku: `ANK-${Math.random().toString(36).slice(2)}`,
       name: "Small",
@@ -435,9 +435,9 @@ async function withShipmentFixture(
       initialStock: 5,
     });
 
-    publishProduct(db, product.id);
+    await publishProduct(db, product.id);
 
-    const order = createOrderFromVariant(db, {
+    const order = await createOrderFromVariant(db, {
       buyerId: buyer.id,
       merchantId: merchant.id,
       storeId: store.id,
@@ -453,7 +453,7 @@ async function withShipmentFixture(
         actor: { actorType: "user", actorId: buyer.id },
       });
 
-      processPaymentWebhook(db, {
+      await processPaymentWebhook(db, {
         payload: {
           eventId: `payment-${Math.random().toString(36).slice(2)}`,
           providerReference: payment.providerReference,

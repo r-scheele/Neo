@@ -132,7 +132,7 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
       }
 
       if (request.method === "GET" && url.pathname === "/ready") {
-        db.prepare("SELECT 1 AS ok").get();
+        await db.queryOne("SELECT 1 AS ok");
         send(200, "application/json", JSON.stringify({ ok: true }));
         return;
       }
@@ -151,7 +151,7 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
       }
 
       if (request.method === "GET" && url.pathname === "/health/queues") {
-        send(200, "application/json", JSON.stringify({ ok: true, ...queueSnapshot(db) }));
+        send(200, "application/json", JSON.stringify({ ok: true, ...await queueSnapshot(db) }));
         return;
       }
 
@@ -175,7 +175,7 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         const signature = headerValue(request.headers["x-hub-signature-256"]) ?? headerValue(request.headers["x-neo-whatsapp-signature"]);
 
         try {
-          const result = receiveWhatsAppCallback(db, { provider: whatsappProvider, rawBody, signature });
+          const result = await receiveWhatsAppCallback(db, { provider: whatsappProvider, rawBody, signature });
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200 });
           send(200, "application/json", JSON.stringify(result.event.eventType === "whatsapp_status"
             ? { ok: true, ignored: true }
@@ -200,7 +200,7 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
             throw new Error("Paystack webhook requires the Paystack payment provider.");
           }
 
-          const result = receivePaymentCallback(db, { provider, payload: { rawBody, signature }, rawBody });
+          const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature }, rawBody });
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
@@ -220,7 +220,7 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         try {
           const provider = paymentProvider;
           if (provider.name !== "flutterwave") throw new Error("Flutterwave webhook requires the Flutterwave payment provider.");
-          const result = receivePaymentCallback(db, { provider, payload: { rawBody, signature, legacySignature }, rawBody });
+          const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature, legacySignature }, rawBody });
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "flutterwave", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
@@ -238,7 +238,7 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         try {
           const provider = logisticsProvider;
           if (provider.name !== "kwik") throw new WebhookReceiptError(400, "Kwik webhook requires the Kwik logistics provider.");
-          const result = receiveLogisticsCallback(db, { provider, rawBody, signature });
+          const result = await receiveLogisticsCallback(db, { provider, rawBody, signature });
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "kwik", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
@@ -256,7 +256,7 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         try {
           const provider = logisticsProvider;
           if (provider.name !== "sendbox") throw new WebhookReceiptError(400, "Sendbox webhook requires the Sendbox logistics provider.");
-          const result = receiveLogisticsCallback(db, { provider, rawBody, signature });
+          const result = await receiveLogisticsCallback(db, { provider, rawBody, signature });
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "sendbox", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());

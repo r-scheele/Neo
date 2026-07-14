@@ -15,8 +15,8 @@ import { createGroupDeal, groupDealPageByCode, joinGroupDeal } from "../src/grou
 
 test("group deal thresholds and deadlines stay deterministic", async () => {
   await withGroupDealDb(async (db) => {
-    const fixture = createGroupFixture(db);
-    const deal = createGroupDeal(db, {
+    const fixture = await createGroupFixture(db);
+    const deal = await createGroupDeal(db, {
       actor: { actorType: "user", actorId: fixture.ownerId },
       merchantId: fixture.merchantId,
       productVariantId: fixture.variantId,
@@ -27,13 +27,13 @@ test("group deal thresholds and deadlines stay deterministic", async () => {
       now: new Date("2026-07-07T10:00:00.000Z"),
     });
 
-    const activePage = groupDealPageByCode(db, "LIGHT3", { now: new Date("2026-07-07T11:00:00.000Z") });
+    const activePage = await groupDealPageByCode(db, "LIGHT3", { now: new Date("2026-07-07T11:00:00.000Z") });
     assert.ok(activePage);
     assert.equal(activePage.deal.status, "active");
     assert.equal(activePage.joinedCount, 0);
     assert.equal(activePage.remainingToSuccess, 3);
 
-    const expiredPage = groupDealPageByCode(db, deal.code, { now: new Date("2026-07-09T10:00:00.000Z") });
+    const expiredPage = await groupDealPageByCode(db, deal.code, { now: new Date("2026-07-09T10:00:00.000Z") });
     assert.ok(expiredPage);
     assert.equal(expiredPage.deal.status, "expired");
     assert.equal(auditLogsForEntity(db, "group_deal", deal.id).at(-1)?.action, "group_deal.expired");
@@ -42,8 +42,8 @@ test("group deal thresholds and deadlines stay deterministic", async () => {
 
 test("group deal completion converts joined buyers to discounted orders", async () => {
   await withGroupDealDb(async (db) => {
-    const fixture = createGroupFixture(db);
-    const deal = createGroupDeal(db, {
+    const fixture = await createGroupFixture(db);
+    const deal = await createGroupDeal(db, {
       actor: { actorType: "user", actorId: fixture.ownerId },
       merchantId: fixture.merchantId,
       productVariantId: fixture.variantId,
@@ -52,10 +52,10 @@ test("group deal completion converts joined buyers to discounted orders", async 
       deadlineAt: "2099-07-08T10:00:00.000Z",
       code: "GROUP2",
     });
-    const firstBuyer = createBuyerAddress(db, "+2348091000001", "First Buyer");
-    const secondBuyer = createBuyerAddress(db, "+2348091000002", "Second Buyer");
+    const firstBuyer = await createBuyerAddress(db, "+2348091000001", "First Buyer");
+    const secondBuyer = await createBuyerAddress(db, "+2348091000002", "Second Buyer");
 
-    const firstJoin = joinGroupDeal(db, {
+    const firstJoin = await joinGroupDeal(db, {
       actor: { actorType: "user", actorId: firstBuyer.buyerId },
       code: deal.code,
       buyerId: firstBuyer.buyerId,
@@ -65,13 +65,13 @@ test("group deal completion converts joined buyers to discounted orders", async 
     assert.equal(firstJoin.page.remainingToSuccess, 1);
     assert.equal(firstJoin.order, undefined);
 
-    const secondJoin = joinGroupDeal(db, {
+    const secondJoin = await joinGroupDeal(db, {
       actor: { actorType: "user", actorId: secondBuyer.buyerId },
       code: deal.code,
       buyerId: secondBuyer.buyerId,
       deliveryAddressId: secondBuyer.addressId,
     });
-    const completedPage = groupDealPageByCode(db, deal.code);
+    const completedPage = await groupDealPageByCode(db, deal.code);
     assert.ok(completedPage);
 
     assert.equal(secondJoin.page.deal.status, "successful");
@@ -83,15 +83,15 @@ test("group deal completion converts joined buyers to discounted orders", async 
       [13_500_00, 13_500_00],
     );
     assert.equal(completedPage.participants.every((participant) => participant.status === "converted"), true);
-    assert.equal(getProductVariant(db, fixture.variantId).availableForSale, 3);
+    assert.equal((await getProductVariant(db, fixture.variantId)).availableForSale, 3);
     assert.equal(auditLogsForEntity(db, "group_deal", deal.id).at(-1)?.action, "group_deal.completed");
   });
 });
 
 test("public group deal route supports share, success, and expiry states", async () => {
   await withGroupDealDb(async (db) => {
-    const fixture = createGroupFixture(db);
-    const deal = createGroupDeal(db, {
+    const fixture = await createGroupFixture(db);
+    const deal = await createGroupDeal(db, {
       actor: { actorType: "user", actorId: fixture.ownerId },
       merchantId: fixture.merchantId,
       productVariantId: fixture.variantId,
@@ -100,7 +100,7 @@ test("public group deal route supports share, success, and expiry states", async
       deadlineAt: "2099-07-08T10:00:00.000Z",
       code: "WEB2",
     });
-    const expiredDeal = createGroupDeal(db, {
+    const expiredDeal = await createGroupDeal(db, {
       actor: { actorType: "user", actorId: fixture.ownerId },
       merchantId: fixture.merchantId,
       productVariantId: fixture.variantId,
@@ -164,13 +164,13 @@ const testEnv: RuntimeEnv = {
   AUTH_SESSION_SECRET: "group-deals-session-secret",
 };
 
-function createGroupFixture(db: AppDatabase) {
-  const owner = createUser(db, {
+async function createGroupFixture(db: AppDatabase) {
+  const owner = await createUser(db, {
     phoneNumber: "+2348012345678",
     roles: ["merchant_owner"],
     name: "Ada Seller",
   });
-  const pickupAddress = createAddress(db, {
+  const pickupAddress = await createAddress(db, {
     userId: owner.id,
     recipientName: "Ada Solar Store",
     phoneNumber: owner.phoneNumber,
@@ -178,7 +178,7 @@ function createGroupFixture(db: AppDatabase) {
     city: "Ikeja",
     state: "Lagos",
   });
-  const merchant = createMerchant(db, {
+  const merchant = await createMerchant(db, {
     ownerUserId: owner.id,
     businessName: "Ada Solar Store",
     category: "home goods",
@@ -188,14 +188,14 @@ function createGroupFixture(db: AppDatabase) {
     kycLevel: "basic",
     status: "active",
   });
-  const store = createStore(db, {
+  const store = await createStore(db, {
     merchantId: merchant.id,
     name: "Ada Solar Store",
     slug: `ada-solar-store-${merchant.id.slice(0, 8)}`,
     description: "Solar products with confirmed Neo stock.",
     status: "active",
   });
-  const product = createProduct(db, {
+  const product = await createProduct(db, {
     storeId: store.id,
     title: "Solar Flood Light 100W",
     description: "Bright rechargeable flood light for homes and shops.",
@@ -203,14 +203,14 @@ function createGroupFixture(db: AppDatabase) {
     images: ["https://cdn.example/solar-light.jpg"],
     basePrice: 18_000_00,
   });
-  const variant = createProductVariant(db, {
+  const variant = await createProductVariant(db, {
     productId: product.id,
     sku: `SOLAR-${product.id.slice(0, 8)}`,
     name: "Default",
     price: 18_000_00,
     initialStock: 5,
   });
-  publishProduct(db, product.id);
+  await publishProduct(db, product.id);
 
   return {
     ownerId: owner.id,
@@ -222,13 +222,13 @@ function createGroupFixture(db: AppDatabase) {
   };
 }
 
-function createBuyerAddress(db: AppDatabase, phoneNumber: string, name: string) {
-  const buyer = createUser(db, {
+async function createBuyerAddress(db: AppDatabase, phoneNumber: string, name: string) {
+  const buyer = await createUser(db, {
     phoneNumber,
     roles: ["buyer"],
     name,
   });
-  const address = createAddress(db, {
+  const address = await createAddress(db, {
     userId: buyer.id,
     recipientName: name,
     phoneNumber,

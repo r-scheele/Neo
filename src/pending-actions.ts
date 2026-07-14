@@ -120,7 +120,7 @@ export class PendingActionError extends Error {
   }
 }
 
-export function createPendingPlaceOrderAction(
+export async function createPendingPlaceOrderAction(
   db: AppDatabase,
   input: {
     chatSessionId: string;
@@ -129,54 +129,59 @@ export function createPendingPlaceOrderAction(
     displayedSummary: string;
     now?: string;
   },
-): PendingActionRecord<PendingPlaceOrderPayload> {
+): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
   const now = input.now ?? new Date().toISOString();
   const canonicalPayload = canonicalJson(input.payload);
   const payloadDigest = digestCanonicalPayload(canonicalPayload);
   const id = randomUUID();
 
-  db.prepare(
-    `UPDATE pending_actions
-     SET status = 'invalidated', invalidated_at = $1, invalidation_reason = $2, updated_at = $3
-     WHERE chat_session_id = $4 AND action_type = 'place_order' AND status = 'awaiting_confirmation'`,
-  ).run(now, "Replaced by a newer checkout summary.", now, input.chatSessionId);
+  return await db.transaction(async (transaction) => {
+    await transaction.execute(
+      `UPDATE pending_actions
+       SET status = 'invalidated', invalidated_at = $1, invalidation_reason = $2, updated_at = $3
+       WHERE chat_session_id = $4 AND action_type = 'place_order' AND status = 'awaiting_confirmation'`,
+      [now, "Replaced by a newer checkout summary.", now, input.chatSessionId],
+    );
 
-  db.prepare(
-    `INSERT INTO pending_actions (
-      id, chat_session_id, actor_user_id, action_type, status, canonical_payload_json,
-      payload_digest, displayed_summary, expires_at, created_at, updated_at
-    ) VALUES ($1, $2, $3, 'place_order', 'awaiting_confirmation', $4, $5, $6, $7, $8, $9)`,
-  ).run(
-    id,
-    input.chatSessionId,
-    input.actorUserId,
-    canonicalPayload,
-    payloadDigest,
-    requiredText(input.displayedSummary, "Pending action summary"),
-    input.payload.expiresAt,
-    now,
-    now,
-  );
+    await transaction.execute(
+      `INSERT INTO pending_actions (
+        id, chat_session_id, actor_user_id, action_type, status, canonical_payload_json,
+        payload_digest, displayed_summary, expires_at, created_at, updated_at
+      ) VALUES ($1, $2, $3, 'place_order', 'awaiting_confirmation', $4, $5, $6, $7, $8, $9)`,
+      [
+        id,
+        input.chatSessionId,
+        input.actorUserId,
+        canonicalPayload,
+        payloadDigest,
+        requiredText(input.displayedSummary, "Pending action summary"),
+        input.payload.expiresAt,
+        now,
+        now,
+      ],
+    );
 
-  return getPendingAction(db, id);
+    return await getPendingAction(transaction, id);
+  });
 }
 
-export function getPendingAction(db: AppDatabase, id: string): PendingActionRecord<PendingPlaceOrderPayload> {
-  const row = db.prepare("SELECT * FROM pending_actions WHERE id = $1").get(id) as PendingActionRow | undefined;
+export async function getPendingAction(db: AppDatabase, id: string): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
+  const row = await db.queryOne<PendingActionRow>("SELECT * FROM pending_actions WHERE id = $1", [id]);
   if (!row) throw new PendingActionError("not_found", "Pending action not found.");
   return mapPendingAction(row);
 }
 
-export function latestOpenPendingAction(db: AppDatabase, chatSessionId: string, actionType: PendingActionType): PendingActionRecord<PendingPlaceOrderPayload> | undefined {
-  const row = db.prepare(
+export async function latestOpenPendingAction(db: AppDatabase, chatSessionId: string, actionType: PendingActionType): Promise<PendingActionRecord<PendingPlaceOrderPayload> | undefined> {
+  const row = await db.queryOne<PendingActionRow>(
     `SELECT * FROM pending_actions
      WHERE chat_session_id = $1 AND action_type = $2 AND status IN ('awaiting_confirmation', 'confirmed', 'executing')
      ORDER BY rowid DESC LIMIT 1`,
-  ).get(chatSessionId, actionType) as PendingActionRow | undefined;
+    [chatSessionId, actionType],
+  );
   return row ? mapPendingAction(row) : undefined;
 }
 
-export function beginPendingActionExecution(
+export async function beginPendingActionExecution(
   db: AppDatabase,
   input: {
     actionId: string;
@@ -187,26 +192,30 @@ export function beginPendingActionExecution(
     confirmationEventId: string;
     now?: string;
   },
-): PendingActionRecord<PendingPlaceOrderPayload> {
+): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
   const now = input.now ?? new Date().toISOString();
-  const action = validatePendingActionConfirmation(db, input);
+  const action = await validatePendingActionConfirmation(db, input);
 
-  const confirmed = db.prepare(
-    `UPDATE pending_actions
-     SET status = 'confirmed', confirmation_event_id = $1, confirmation_digest = $2, confirmed_at = $3, updated_at = $4
-     WHERE id = $5 AND status = 'awaiting_confirmation'`,
-  ).run(requiredText(input.confirmationEventId, "Confirmation event id"), input.payloadDigest, now, now, action.id);
-  if (Number(confirmed.changes) !== 1) throw new PendingActionError("not_open", "This confirmation has already been claimed.");
+  return await db.transaction(async (transaction) => {
+    const confirmed = await transaction.execute(
+      `UPDATE pending_actions
+       SET status = 'confirmed', confirmation_event_id = $1, confirmation_digest = $2, confirmed_at = $3, updated_at = $4
+       WHERE id = $5 AND status = 'awaiting_confirmation'`,
+      [requiredText(input.confirmationEventId, "Confirmation event id"), input.payloadDigest, now, now, action.id],
+    );
+    if (Number(confirmed.changes) !== 1) throw new PendingActionError("not_open", "This confirmation has already been claimed.");
 
-  const executing = db.prepare(
-    `UPDATE pending_actions SET status = 'executing', execution_started_at = $1, updated_at = $2
-     WHERE id = $3 AND status = 'confirmed'`,
-  ).run(now, now, action.id);
-  if (Number(executing.changes) !== 1) throw new PendingActionError("not_open", "This confirmation could not be claimed for execution.");
-  return getPendingAction(db, action.id);
+    const executing = await transaction.execute(
+      `UPDATE pending_actions SET status = 'executing', execution_started_at = $1, updated_at = $2
+       WHERE id = $3 AND status = 'confirmed'`,
+      [now, now, action.id],
+    );
+    if (Number(executing.changes) !== 1) throw new PendingActionError("not_open", "This confirmation could not be claimed for execution.");
+    return await getPendingAction(transaction, action.id);
+  });
 }
 
-export function validatePendingActionConfirmation(
+export async function validatePendingActionConfirmation(
   db: AppDatabase,
   input: {
     actionId: string;
@@ -216,23 +225,26 @@ export function validatePendingActionConfirmation(
     payloadDigest: string;
     now?: string;
   },
-): PendingActionRecord<PendingPlaceOrderPayload> {
+): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
   const now = input.now ?? new Date().toISOString();
-  const action = getPendingAction(db, input.actionId);
+  const action = await getPendingAction(db, input.actionId);
   if (action.actionType !== input.actionType) throw new PendingActionError("wrong_action", "Confirmation does not match this action.");
   if (action.chatSessionId !== input.chatSessionId || action.actorUserId !== input.actorUserId) {
     throw new PendingActionError("wrong_actor", "Confirmation does not belong to this conversation.");
   }
   if (action.status !== "awaiting_confirmation") throw new PendingActionError("not_open", "This confirmation has already been used or is no longer available.");
   if (Date.parse(action.expiresAt) <= Date.parse(now)) {
-    db.prepare("UPDATE pending_actions SET status = 'expired', expired_at = $1, updated_at = $2 WHERE id = $3 AND status = 'awaiting_confirmation'").run(now, now, action.id);
+    await db.execute(
+      "UPDATE pending_actions SET status = 'expired', expired_at = $1, updated_at = $2 WHERE id = $3 AND status = 'awaiting_confirmation'",
+      [now, now, action.id],
+    );
     throw new PendingActionError("expired", "This checkout summary has expired.");
   }
 
   const storedCanonicalPayload = canonicalJson(action.payload);
   const storedDigest = digestCanonicalPayload(storedCanonicalPayload);
   if (!safeDigestEqual(storedDigest, action.payloadDigest)) {
-    invalidatePendingAction(db, action.id, "Stored action payload failed its integrity check.", now);
+    await invalidatePendingAction(db, action.id, "Stored action payload failed its integrity check.", now);
     throw new PendingActionError("tampered", "This checkout summary is no longer valid.");
   }
   if (!safeDigestEqual(input.payloadDigest, action.payloadDigest)) {
@@ -241,50 +253,59 @@ export function validatePendingActionConfirmation(
   return action;
 }
 
-export function completePendingAction(
+export async function completePendingAction(
   db: AppDatabase,
   actionId: string,
   resultEntityIds: Record<string, string>,
   now: string = new Date().toISOString(),
-): PendingActionRecord<PendingPlaceOrderPayload> {
-  const result = db.prepare(
-    `UPDATE pending_actions
-     SET status = 'completed', result_entity_ids_json = $1, completed_at = $2, updated_at = $3
-     WHERE id = $4 AND status = 'executing'`,
-  ).run(canonicalJson(resultEntityIds), now, now, actionId);
-  if (Number(result.changes) !== 1) throw new PendingActionError("not_open", "Pending action is not executing.");
-  return getPendingAction(db, actionId);
+): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
+  return await db.transaction(async (transaction) => {
+    const result = await transaction.execute(
+      `UPDATE pending_actions
+       SET status = 'completed', result_entity_ids_json = $1, completed_at = $2, updated_at = $3
+       WHERE id = $4 AND status = 'executing'`,
+      [canonicalJson(resultEntityIds), now, now, actionId],
+    );
+    if (Number(result.changes) !== 1) throw new PendingActionError("not_open", "Pending action is not executing.");
+    return await getPendingAction(transaction, actionId);
+  });
 }
 
-export function cancelPendingAction(
+export async function cancelPendingAction(
   db: AppDatabase,
   input: { actionId: string; chatSessionId: string; actorUserId: string; now?: string },
-): PendingActionRecord<PendingPlaceOrderPayload> {
+): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
   const now = input.now ?? new Date().toISOString();
-  const action = getPendingAction(db, input.actionId);
-  if (action.chatSessionId !== input.chatSessionId || action.actorUserId !== input.actorUserId) {
-    throw new PendingActionError("wrong_actor", "Cancellation does not belong to this conversation.");
-  }
-  const result = db.prepare(
-    `UPDATE pending_actions SET status = 'cancelled', cancelled_at = $1, updated_at = $2
-     WHERE id = $3 AND status = 'awaiting_confirmation'`,
-  ).run(now, now, action.id);
-  if (Number(result.changes) !== 1) throw new PendingActionError("not_open", "This action can no longer be cancelled.");
-  return getPendingAction(db, action.id);
+  return await db.transaction(async (transaction) => {
+    const action = await getPendingAction(transaction, input.actionId);
+    if (action.chatSessionId !== input.chatSessionId || action.actorUserId !== input.actorUserId) {
+      throw new PendingActionError("wrong_actor", "Cancellation does not belong to this conversation.");
+    }
+    const result = await transaction.execute(
+      `UPDATE pending_actions SET status = 'cancelled', cancelled_at = $1, updated_at = $2
+       WHERE id = $3 AND status = 'awaiting_confirmation'`,
+      [now, now, action.id],
+    );
+    if (Number(result.changes) !== 1) throw new PendingActionError("not_open", "This action can no longer be cancelled.");
+    return await getPendingAction(transaction, action.id);
+  });
 }
 
-export function invalidatePendingAction(
+export async function invalidatePendingAction(
   db: AppDatabase,
   actionId: string,
   reason: string,
   now: string = new Date().toISOString(),
-): PendingActionRecord<PendingPlaceOrderPayload> {
-  db.prepare(
-    `UPDATE pending_actions
-     SET status = 'invalidated', invalidated_at = $1, invalidation_reason = $2, updated_at = $3
-     WHERE id = $4 AND status IN ('awaiting_confirmation', 'confirmed', 'executing')`,
-  ).run(now, requiredText(reason, "Invalidation reason"), now, actionId);
-  return getPendingAction(db, actionId);
+): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
+  return await db.transaction(async (transaction) => {
+    await transaction.execute(
+      `UPDATE pending_actions
+       SET status = 'invalidated', invalidated_at = $1, invalidation_reason = $2, updated_at = $3
+       WHERE id = $4 AND status IN ('awaiting_confirmation', 'confirmed', 'executing')`,
+      [now, requiredText(reason, "Invalidation reason"), now, actionId],
+    );
+    return await getPendingAction(transaction, actionId);
+  });
 }
 
 export function pendingActionConfirmationId(action: Pick<PendingActionRecord, "id" | "payloadDigest">): string {

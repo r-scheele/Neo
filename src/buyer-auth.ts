@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 
 import { getUser, type UserRecord } from "./commerce";
-import { runInTransaction, type AppDatabase } from "./db";
+import type { AppDatabase } from "./db";
 import { getOrder, getOrderByNumber, type OrderRecord } from "./orders";
 
 const BUYER_ORDER_SESSION_COOKIE = "neo_buyer_order_session";
@@ -69,10 +69,11 @@ export async function createBuyerOrderAuthChallenge(db: AppDatabase, orderNumber
   const token = randomBytes(32).toString("base64url");
   const expiresAt = new Date(now.getTime() + CHALLENGE_TTL_MS).toISOString();
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO buyer_order_auth_challenges (id, user_id, order_id, phone_number, token_hash, expires_at, consumed_at, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, NULL, $7)`,
-  ).run(id, buyer.id, order.id, buyer.phoneNumber, hashToken(token), expiresAt, now.toISOString());
+    [id, buyer.id, order.id, buyer.phoneNumber, hashToken(token), expiresAt, now.toISOString()],
+  );
 
   return {
     id,
@@ -91,40 +92,49 @@ export async function hasRecentBuyerOrderAuthChallenge(db: AppDatabase, orderNum
   }
   const now = new Date();
   const cutoff = new Date(now.getTime() - CHALLENGE_RESEND_WINDOW_MS).toISOString();
-  const row = db.prepare(
+  const row = await db.queryOne<{ id: string }>(
     `SELECT id FROM buyer_order_auth_challenges
      WHERE order_id = $1 AND user_id = $2 AND consumed_at IS NULL AND expires_at > $3 AND created_at >= $4
      ORDER BY created_at DESC LIMIT 1`,
-  ).get(order.id, buyer.id, now.toISOString(), cutoff) as { id: string } | undefined;
+    [order.id, buyer.id, now.toISOString(), cutoff],
+  );
   return Boolean(row);
 }
 
-export function verifyBuyerOrderAuthChallenge(db: AppDatabase, token: string): BuyerOrderSessionRecord {
+export async function verifyBuyerOrderAuthChallenge(db: AppDatabase, token: string): Promise<BuyerOrderSessionRecord> {
   const tokenHash = hashToken(required(token, "Magic link token"));
-  const challenge = db
-    .prepare(
+  return await db.transaction(async (transaction) => {
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const challenge = await transaction.queryOne<BuyerOrderAuthChallengeRow>(
       `SELECT * FROM buyer_order_auth_challenges
        WHERE token_hash = $1 AND consumed_at IS NULL AND expires_at > $2
        LIMIT 1`,
-    )
-    .get(tokenHash, new Date().toISOString()) as BuyerOrderAuthChallengeRow | undefined;
+      [tokenHash, nowIso],
+    );
 
-  if (!challenge) {
-    throw new Error("Order link is invalid or expired.");
-  }
+    if (!challenge) {
+      throw new Error("Order link is invalid or expired.");
+    }
 
-  return runInTransaction(db, () => {
-    const now = new Date();
     const sessionId = randomUUID();
     const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
 
-    db.prepare("UPDATE buyer_order_auth_challenges SET consumed_at = $1 WHERE id = $2").run(now.toISOString(), challenge.id);
-    db.prepare(
+    const claimed = await transaction.execute(
+      "UPDATE buyer_order_auth_challenges SET consumed_at = $1 WHERE id = $2 AND consumed_at IS NULL AND expires_at > $3",
+      [nowIso, challenge.id, nowIso],
+    );
+    if (Number(claimed.changes) !== 1) {
+      throw new Error("Order link is invalid or expired.");
+    }
+
+    await transaction.execute(
       `INSERT INTO buyer_order_sessions (id, user_id, order_id, expires_at, revoked_at, created_at)
        VALUES ($1, $2, $3, $4, NULL, $5)`,
-    ).run(sessionId, challenge.user_id, challenge.order_id, expiresAt, now.toISOString());
+      [sessionId, challenge.user_id, challenge.order_id, expiresAt, nowIso],
+    );
 
-    return getBuyerOrderSession(db, sessionId);
+    return await getBuyerOrderSession(transaction, sessionId);
   });
 }
 
@@ -140,13 +150,13 @@ export async function buyerOrderSessionContext(
     return undefined;
   }
 
-  const session = activeBuyerOrderSession(db, sessionId);
+  const session = await activeBuyerOrderSession(db, sessionId);
 
   if (!session) {
     return undefined;
   }
 
-  const order = getOrder(db, session.orderId);
+  const order = await getOrder(db, session.orderId);
   const user = await getUser(db, session.userId);
 
   if (order.orderNumber !== orderNumber || order.buyerId !== user.id) {
@@ -166,15 +176,16 @@ export function buyerOrderVerifyPath(challenge: Pick<BuyerOrderAuthChallenge, "o
   return `/orders/${encodeURIComponent(challenge.order.orderNumber)}/verify?token=${encodeURIComponent(challenge.token)}`;
 }
 
-function activeBuyerOrderSession(db: AppDatabase, sessionId: string): BuyerOrderSessionRecord | undefined {
-  const row = db
-    .prepare("SELECT * FROM buyer_order_sessions WHERE id = $1 AND revoked_at IS NULL AND expires_at > $2")
-    .get(sessionId, new Date().toISOString()) as BuyerOrderSessionRow | undefined;
+async function activeBuyerOrderSession(db: AppDatabase, sessionId: string): Promise<BuyerOrderSessionRecord | undefined> {
+  const row = await db.queryOne<BuyerOrderSessionRow>(
+    "SELECT * FROM buyer_order_sessions WHERE id = $1 AND revoked_at IS NULL AND expires_at > $2",
+    [sessionId, new Date().toISOString()],
+  );
   return row ? mapSession(row) : undefined;
 }
 
-function getBuyerOrderSession(db: AppDatabase, sessionId: string): BuyerOrderSessionRecord {
-  const row = db.prepare("SELECT * FROM buyer_order_sessions WHERE id = $1").get(sessionId) as BuyerOrderSessionRow | undefined;
+async function getBuyerOrderSession(db: AppDatabase, sessionId: string): Promise<BuyerOrderSessionRecord> {
+  const row = await db.queryOne<BuyerOrderSessionRow>("SELECT * FROM buyer_order_sessions WHERE id = $1", [sessionId]);
 
   if (!row) {
     throw new Error(`Buyer order session not found: ${sessionId}`);

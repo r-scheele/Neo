@@ -18,7 +18,7 @@ import { createShipment, processTrackingWebhook, trackingEventsForShipment } fro
 
 test("Phase 3 buyer web fallback flow opens product, checks out, tracks, and raises dispute", async () => {
   await withPhase3Db(async (db) => {
-    const fixture = createStoreFixture(db);
+    const fixture = await createStoreFixture(db);
     const server = createAppServer({ db, env: testEnv });
 
     try {
@@ -48,12 +48,12 @@ test("Phase 3 buyer web fallback flow opens product, checks out, tracks, and rai
       assert.match(checkoutBody, /Order created/);
       assert.match(checkoutBody, /Track order/);
 
-      const order = latestOrder(db);
-      const payment = paymentForOrder(db, order.id);
+      const order = await latestOrder(db);
+      const payment = await paymentForOrder(db, order.id);
       assert.ok(payment);
       assert.equal(order.status, "payment_pending");
 
-      processPaymentWebhook(db, {
+      await processPaymentWebhook(db, {
         payload: {
           eventId: "phase3-payment-confirmed",
           providerReference: payment.providerReference,
@@ -77,13 +77,13 @@ test("Phase 3 buyer web fallback flow opens product, checks out, tracks, and rai
       assert.match(paidTrackingBody, /Report an issue/);
 
       const deliveryAddressId = latestAddressIdForUser(db, order.buyerId);
-      const shipment = createShipment(db, {
+      const shipment = await createShipment(db, {
         orderId: order.id,
         pickupAddressId: fixture.pickupAddressId,
         deliveryAddressId,
         actor: { actorType: "user", actorId: fixture.ownerId },
       });
-      processTrackingWebhook(db, {
+      await processTrackingWebhook(db, {
         payload: {
           eventId: "phase3-delivered",
           trackingNumber: shipment.trackingNumber,
@@ -101,7 +101,7 @@ test("Phase 3 buyer web fallback flow opens product, checks out, tracks, and rai
       assert.match(deliveredTrackingBody, /Delivered to buyer/);
       assert.match(deliveredTrackingBody, /Report an issue/);
       assert.deepEqual(
-        trackingEventsForShipment(db, shipment.id).map((event) => event.status),
+        (await trackingEventsForShipment(db, shipment.id)).map((event) => event.status),
         ["delivered"],
       );
 
@@ -122,7 +122,7 @@ test("Phase 3 buyer web fallback flow opens product, checks out, tracks, and rai
         }),
       });
       const disputeBody = await disputeResponse.text();
-      const disputedOrder = getOrder(db, order.id);
+      const disputedOrder = await getOrder(db, order.id);
       const returnCase = latestReturnCaseForOrder(db, order.id);
 
       assert.equal(disputeResponse.status, 201);
@@ -164,13 +164,13 @@ function disputeEvidenceForm(input: { buyerClaim: string; buyerPhoneNumber: stri
   return form;
 }
 
-function createStoreFixture(db: AppDatabase) {
-  const owner = createUser(db, {
+async function createStoreFixture(db: AppDatabase) {
+  const owner = await createUser(db, {
     phoneNumber: "+2348012345678",
     roles: ["merchant_owner"],
     name: "Ada Seller",
   });
-  const pickupAddress = createAddress(db, {
+  const pickupAddress = await createAddress(db, {
     userId: owner.id,
     recipientName: "Ada Beauty Store",
     phoneNumber: owner.phoneNumber,
@@ -178,7 +178,7 @@ function createStoreFixture(db: AppDatabase) {
     city: "Ikeja",
     state: "Lagos",
   });
-  const merchant = createMerchant(db, {
+  const merchant = await createMerchant(db, {
     ownerUserId: owner.id,
     businessName: "Ada Beauty Store",
     category: "beauty",
@@ -188,14 +188,14 @@ function createStoreFixture(db: AppDatabase) {
     kycLevel: "basic",
     status: "active",
   });
-  const store = createStore(db, {
+  const store = await createStore(db, {
     merchantId: merchant.id,
     name: "Ada Beauty Store",
     slug: `ada-beauty-store-${merchant.id.slice(0, 8)}`,
     description: "Beauty picks with confirmed stock and WhatsApp support.",
     status: "active",
   });
-  const product = createProduct(db, {
+  const product = await createProduct(db, {
     storeId: store.id,
     title: "Lagos Glow Wig",
     description: "Soft black wig ready for Lagos dispatch.",
@@ -204,14 +204,14 @@ function createStoreFixture(db: AppDatabase) {
     basePrice: 18_500_00,
   });
 
-  createProductVariant(db, {
+  await createProductVariant(db, {
     productId: product.id,
     sku: `WIG-${product.id.slice(0, 8)}`,
     name: "Default",
     price: 18_500_00,
     initialStock: 5,
   });
-  publishProduct(db, product.id);
+  await publishProduct(db, product.id);
 
   return {
     ownerId: owner.id,
@@ -234,10 +234,10 @@ async function withPhase3Db(fn: (db: AppDatabase) => Promise<void>): Promise<voi
   }
 }
 
-function latestOrder(db: AppDatabase) {
+async function latestOrder(db: AppDatabase) {
   const row = db.prepare("SELECT id FROM orders ORDER BY rowid DESC LIMIT 1").get() as { id: string } | undefined;
   assert.ok(row);
-  return getOrder(db, row.id);
+  return await getOrder(db, row.id);
 }
 
 function latestAddressIdForUser(db: AppDatabase, userId: string): string {

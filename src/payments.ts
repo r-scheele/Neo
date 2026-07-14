@@ -1,8 +1,8 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
-import { type AuditActor, insertAuditLog } from "./audit";
+import { type AuditActor, insertAuditLogAsync } from "./audit";
 import { getUser } from "./commerce";
-import { runInTransaction, type AppDatabase } from "./db";
+import type { AppDatabase } from "./db";
 import { AmbiguousProviderError, enqueueOutboxCommand, type OutboxCommand } from "./durable-queue";
 import {
   type Currency,
@@ -436,7 +436,7 @@ export function assertManualPaymentReconciliationAllowed(input: {
   throw new Error("Choose confirm or fail.");
 }
 
-export function reconcilePaymentManually(
+export async function reconcilePaymentManually(
   db: AppDatabase,
   input: {
     actor: AuditActor;
@@ -444,10 +444,10 @@ export function reconcilePaymentManually(
     paymentId: string;
     reason: string;
   },
-): ManualPaymentReconciliationResult {
-  return runInTransaction(db, () => {
-    const beforePayment = getPayment(db, input.paymentId);
-    const beforeOrder = getOrder(db, beforePayment.orderId);
+): Promise<ManualPaymentReconciliationResult> {
+  return await db.transaction(async (transaction) => {
+    const beforePayment = await getPayment(transaction, input.paymentId);
+    const beforeOrder = await getOrder(transaction, beforePayment.orderId);
 
     assertManualPaymentReconciliationAllowed({
       decision: input.decision,
@@ -459,15 +459,13 @@ export function reconcilePaymentManually(
     const now = new Date().toISOString();
     const nextStatus: Extract<PaymentStatus, "confirmed" | "failed"> = input.decision === "confirm" ? "confirmed" : "failed";
 
-    db.prepare("UPDATE payments SET status = $1, confirmed_at = $2, updated_at = $3 WHERE id = $4").run(
-      nextStatus,
-      nextStatus === "confirmed" ? now : beforePayment.confirmedAt ?? null,
-      now,
-      beforePayment.id,
+    await transaction.execute(
+      "UPDATE payments SET status = $1, confirmed_at = $2, updated_at = $3 WHERE id = $4",
+      [nextStatus, nextStatus === "confirmed" ? now : beforePayment.confirmedAt ?? null, now, beforePayment.id],
     );
 
-    const afterPayment = getPayment(db, beforePayment.id);
-    insertAuditLog(db, {
+    const afterPayment = await getPayment(transaction, beforePayment.id);
+    await insertAuditLogAsync(transaction, {
       actor: input.actor,
       action: "payment.reconciled_by_admin",
       entityType: "payment",
@@ -485,9 +483,13 @@ export function reconcilePaymentManually(
     let afterOrder = beforeOrder;
 
     if (nextStatus === "confirmed") {
-      db.prepare("UPDATE orders SET status = 'paid', payment_id = $1, updated_at = $2 WHERE id = $3").run(afterPayment.id, now, beforeOrder.id);
-      afterOrder = getOrder(db, beforeOrder.id);
-      insertAuditLog(db, {
+      await transaction.execute("UPDATE orders SET status = 'paid', payment_id = $1, updated_at = $2 WHERE id = $3", [
+        afterPayment.id,
+        now,
+        beforeOrder.id,
+      ]);
+      afterOrder = await getOrder(transaction, beforeOrder.id);
+      await insertAuditLogAsync(transaction, {
         actor: input.actor,
         action: "order.status_changed",
         entityType: "order",
@@ -504,24 +506,24 @@ export function reconcilePaymentManually(
   });
 }
 
-export function submitPaymentReceipt(
+export async function submitPaymentReceipt(
   db: AppDatabase,
   input: {
     buyerId: string;
     paymentId: string;
     receiptUrl: string;
   },
-): PaymentReceiptRecord {
-  return runInTransaction(db, () => {
-    const payment = getPayment(db, input.paymentId);
-    const order = getOrder(db, payment.orderId);
+): Promise<PaymentReceiptRecord> {
+  return await db.transaction(async (transaction) => {
+    const payment = await getPayment(transaction, input.paymentId);
+    const order = await getOrder(transaction, payment.orderId);
 
     if (order.buyerId !== input.buyerId) {
       throw new Error("Only this order's buyer can submit payment proof.");
     }
 
     const receiptUrl = privateUploadPath(
-      requirePrivateUpload(db, input.receiptUrl, {
+      requirePrivateUpload(transaction, input.receiptUrl, {
         label: "Receipt proof",
         orderId: order.id,
         ownerUserId: input.buyerId,
@@ -533,7 +535,7 @@ export function submitPaymentReceipt(
       throw new Error("Payment proof can only be submitted before payment is confirmed.");
     }
 
-    const latest = latestPaymentReceiptForPayment(db, payment.id);
+    const latest = await latestPaymentReceiptForPayment(transaction, payment.id);
 
     if (latest?.status === "pending_review") {
       throw new Error("Payment proof is already awaiting review.");
@@ -542,15 +544,16 @@ export function submitPaymentReceipt(
     const now = new Date().toISOString();
     const id = randomUUID();
 
-    db.prepare(
+    await transaction.execute(
       `INSERT INTO payment_receipts (
         id, payment_id, order_id, buyer_id, receipt_url, status, reviewed_by_user_id,
         review_note, submitted_at, reviewed_at, updated_at
       ) VALUES ($1, $2, $3, $4, $5, 'pending_review', NULL, NULL, $6, NULL, $7)`,
-    ).run(id, payment.id, order.id, order.buyerId, receiptUrl, now, now);
+      [id, payment.id, order.id, order.buyerId, receiptUrl, now, now],
+    );
 
-    const receipt = getPaymentReceipt(db, id);
-    insertAuditLog(db, {
+    const receipt = await getPaymentReceipt(transaction, id);
+    await insertAuditLogAsync(transaction, {
       actor: { actorType: "user", actorId: order.buyerId },
       action: "payment_receipt.submitted",
       entityType: "payment_receipt",
@@ -562,7 +565,7 @@ export function submitPaymentReceipt(
   });
 }
 
-export function reviewPaymentReceipt(
+export async function reviewPaymentReceipt(
   db: AppDatabase,
   input: {
     actor: AuditActor;
@@ -570,28 +573,28 @@ export function reviewPaymentReceipt(
     reason: string;
     receiptId: string;
   },
-): PaymentReceiptReviewResult {
+): Promise<PaymentReceiptReviewResult> {
   if (input.decision !== "confirm" && input.decision !== "reject") {
     throw new Error("Choose confirm or reject.");
   }
 
   const reason = required(input.reason, "Receipt review reason");
 
-  return runInTransaction(db, () => {
-    const before = getPaymentReceipt(db, input.receiptId);
+  return await db.transaction(async (transaction) => {
+    const before = await getPaymentReceipt(transaction, input.receiptId);
 
     if (before.status !== "pending_review") {
       throw new Error("Payment proof has already been reviewed.");
     }
 
-    const payment = getPayment(db, before.paymentId);
+    const payment = await getPayment(transaction, before.paymentId);
     let result: ManualPaymentReconciliationResult = {
-      order: getOrder(db, payment.orderId),
+      order: await getOrder(transaction, payment.orderId),
       payment,
     };
 
     if (input.decision === "confirm" && payment.status !== "confirmed") {
-      result = reconcilePaymentManually(db, {
+      result = await reconcilePaymentManually(transaction, {
         actor: input.actor,
         decision: "confirm",
         paymentId: payment.id,
@@ -600,14 +603,15 @@ export function reviewPaymentReceipt(
     }
 
     const now = new Date().toISOString();
-    db.prepare(
+    await transaction.execute(
       `UPDATE payment_receipts
        SET status = $1, reviewed_by_user_id = $2, review_note = $3, reviewed_at = $4, updated_at = $5
        WHERE id = $6`,
-    ).run(input.decision === "confirm" ? "confirmed" : "rejected", input.actor.actorId, reason, now, now, before.id);
+      [input.decision === "confirm" ? "confirmed" : "rejected", input.actor.actorId, reason, now, now, before.id],
+    );
 
-    const receipt = getPaymentReceipt(db, before.id);
-    insertAuditLog(db, {
+    const receipt = await getPaymentReceipt(transaction, before.id);
+    await insertAuditLogAsync(transaction, {
       actor: input.actor,
       action: "payment_receipt.reviewed",
       entityType: "payment_receipt",
@@ -616,8 +620,8 @@ export function reviewPaymentReceipt(
       after: receipt,
     });
     return {
-      order: input.decision === "confirm" ? result.order : getOrder(db, payment.orderId),
-      payment: input.decision === "confirm" ? result.payment : getPayment(db, payment.id),
+      order: input.decision === "confirm" ? result.order : await getOrder(transaction, payment.orderId),
+      payment: input.decision === "confirm" ? result.payment : await getPayment(transaction, payment.id),
       receipt,
     };
   });
@@ -634,7 +638,7 @@ export async function initiatePayment(
 ): Promise<PaymentRecord> {
   const provider = input.provider ?? mockPaymentProvider;
   const method = input.method ?? "bank_transfer";
-  const order = getOrder(db, input.orderId);
+  const order = await getOrder(db, input.orderId);
 
   assertPaymentMethod(method);
   assertPaymentProviderName(provider.name);
@@ -643,7 +647,7 @@ export async function initiatePayment(
     throw new Error(`Cannot initiate payment for order in ${order.status} status.`);
   }
 
-  const existing = paymentForOrder(db, order.id);
+  const existing = await paymentForOrder(db, order.id);
 
   if (existing && existing.status !== "expired" && existing.status !== "failed") {
     return existing;
@@ -655,7 +659,7 @@ export async function initiatePayment(
     throw new Error("Use initiatePaymentAsync with async payment providers.");
   }
 
-  return persistInitiatedPayment(db, { actor: input.actor, order, provider, providerPayment });
+  return await persistInitiatedPayment(db, { actor: input.actor, order, provider, providerPayment });
 }
 
 export async function initiatePaymentAsync(
@@ -669,7 +673,7 @@ export async function initiatePaymentAsync(
   },
 ): Promise<PaymentRecord> {
   const method = input.method ?? "bank_transfer";
-  const order = getOrder(db, input.orderId);
+  const order = await getOrder(db, input.orderId);
 
   assertPaymentMethod(method);
   assertPaymentProviderName(input.provider.name);
@@ -678,23 +682,24 @@ export async function initiatePaymentAsync(
     throw new Error(`Cannot initiate payment for order in ${order.status} status.`);
   }
 
-  const existing = paymentForOrder(db, order.id);
+  const existing = await paymentForOrder(db, order.id);
 
   if (existing && existing.status !== "expired" && existing.status !== "failed") {
     return existing;
   }
 
-  const idempotencyKey = paymentAttemptKey(db, order);
+  const attempt = await paymentAttemptNumber(db, order.id);
+  const idempotencyKey = paymentAttemptKey(order, attempt);
   const providerPayment = await input.provider.initiatePayment({
     ...await paymentProviderRequest(db, order, method, input.callbackUrl),
     idempotencyKey,
-    attempt: paymentAttemptNumber(db, order.id),
+    attempt,
     traceId: `payment:${idempotencyKey}`,
   });
-  return persistInitiatedPayment(db, { actor: input.actor, order, provider: input.provider, providerPayment });
+  return await persistInitiatedPayment(db, { actor: input.actor, order, provider: input.provider, providerPayment });
 }
 
-export function queuePaymentInitialization(
+export async function queuePaymentInitialization(
   db: AppDatabase,
   input: {
     orderId: string;
@@ -705,19 +710,19 @@ export function queuePaymentInitialization(
     traceId: string;
     notification?: PaymentInitializeCommandPayload["notification"];
   },
-): PaymentRecord {
+): Promise<PaymentRecord> {
   const method = input.method ?? "bank_transfer";
-  const order = getOrder(db, input.orderId);
+  const order = await getOrder(db, input.orderId);
   assertPaymentMethod(method);
   assertPaymentProviderName(input.provider.name);
   if (!["awaiting_payment", "payment_pending"].includes(order.status)) throw new Error(`Cannot initiate payment for order in ${order.status} status.`);
-  const existing = paymentForOrder(db, order.id);
+  const existing = await paymentForOrder(db, order.id);
   if (existing && existing.status !== "expired" && existing.status !== "failed") return existing;
 
-  return runInTransaction(db, () => {
+  return await db.transaction(async (transaction) => {
     const paymentId = randomUUID();
     const idempotencyKey = `payment_initialize:${order.id}:${paymentId}`;
-    const { command } = enqueueOutboxCommand<PaymentInitializeCommandPayload>(db, {
+    const { command } = await enqueueOutboxCommand<PaymentInitializeCommandPayload>(transaction, {
       commandType: "payment_initialize",
       aggregateType: "order",
       aggregateId: order.id,
@@ -729,16 +734,16 @@ export function queuePaymentInitialization(
       traceId: input.traceId,
     });
     const now = new Date().toISOString();
-    db.prepare(
+    await transaction.execute(
       `INSERT INTO payments (
         id, order_id, provider, method, status, amount, currency, provider_reference, neo_reference,
         virtual_account_number, bank_name, account_name, checkout_url, payer_name, webhook_payload, confirmed_at, created_at, updated_at
       ) VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8, NULL, NULL, NULL, NULL, NULL, NULL, NULL, $9, $10)`,
-    ).run(paymentId, order.id, input.provider.name, method, order.total, order.currency, `outbox:${command.id}`, order.orderNumber, now, now);
-    db.prepare("UPDATE orders SET status = 'payment_pending', payment_id = $1, updated_at = $2 WHERE id = $3")
-      .run(paymentId, now, order.id);
-    const payment = getPayment(db, paymentId);
-    insertAuditLog(db, { actor: input.actor, action: "payment.initialization_queued", entityType: "payment", entityId: payment.id, before: null, after: { ...payment, commandId: command.id } });
+      [paymentId, order.id, input.provider.name, method, order.total, order.currency, `outbox:${command.id}`, order.orderNumber, now, now],
+    );
+    await transaction.execute("UPDATE orders SET status = 'payment_pending', payment_id = $1, updated_at = $2 WHERE id = $3", [paymentId, now, order.id]);
+    const payment = await getPayment(transaction, paymentId);
+    await insertAuditLogAsync(transaction, { actor: input.actor, action: "payment.initialization_queued", entityType: "payment", entityId: payment.id, before: null, after: { ...payment, commandId: command.id } });
     return payment;
   });
 }
@@ -749,14 +754,14 @@ export async function deliverPaymentInitializationCommand(
   provider: PaymentProvider,
 ): Promise<{ providerReference: string; response: PaymentProviderInitiation }> {
   if (command.provider !== provider.name) throw new Error(`Payment command provider ${command.provider} is not configured.`);
-  const payment = getPayment(db, command.payload.paymentId);
+  const payment = await getPayment(db, command.payload.paymentId);
   if (!payment.providerReference.startsWith("outbox:")) {
     return { providerReference: payment.providerReference, response: {
       providerReference: payment.providerReference, method: payment.method, status: payment.status,
       virtualAccountNumber: payment.virtualAccountNumber, bankName: payment.bankName, accountName: payment.accountName, checkoutUrl: payment.checkoutUrl,
     } };
   }
-  const order = getOrder(db, command.payload.orderId);
+  const order = await getOrder(db, command.payload.orderId);
   const request = {
     ...await paymentProviderRequest(db, order, command.payload.method, command.payload.callbackUrl),
     commandId: command.id,
@@ -769,50 +774,51 @@ export async function deliverPaymentInitializationCommand(
   assertPaymentStatus(providerPayment.status);
   assertPaymentMethod(providerPayment.method);
   try {
-    persistQueuedPaymentInitialization(db, command, providerPayment);
+    await persistQueuedPaymentInitialization(db, command, providerPayment);
   } catch (error) {
     throw new AmbiguousProviderError(error instanceof Error ? error.message : "Provider succeeded but payment persistence failed.", providerPayment.providerReference, providerPayment);
   }
   return { providerReference: providerPayment.providerReference, response: providerPayment };
 }
 
-export function recoverPaymentInitializationCommand(
+export async function recoverPaymentInitializationCommand(
   db: AppDatabase,
   command: OutboxCommand<PaymentInitializeCommandPayload>,
   providerPayment: PaymentProviderInitiation,
-): PaymentRecord {
-  return persistQueuedPaymentInitialization(db, command, providerPayment);
+): Promise<PaymentRecord> {
+  return await persistQueuedPaymentInitialization(db, command, providerPayment);
 }
 
-function persistQueuedPaymentInitialization(
+async function persistQueuedPaymentInitialization(
   db: AppDatabase,
   command: OutboxCommand<PaymentInitializeCommandPayload>,
   providerPayment: PaymentProviderInitiation,
-): PaymentRecord {
+): Promise<PaymentRecord> {
   assertPaymentStatus(providerPayment.status);
   assertPaymentMethod(providerPayment.method);
-  const order = getOrder(db, command.payload.orderId);
-  return runInTransaction(db, () => {
-    const before = getPayment(db, command.payload.paymentId);
+  const order = await getOrder(db, command.payload.orderId);
+  return await db.transaction(async (transaction) => {
+    const before = await getPayment(transaction, command.payload.paymentId);
     if (before.providerReference !== `outbox:${command.id}` && before.providerReference !== providerPayment.providerReference) {
       throw new Error("Queued payment was changed before provider result persistence.");
     }
-    db.prepare(
+    await transaction.execute(
       `UPDATE payments SET provider_reference = $1, method = $2, status = $3, virtual_account_number = $4, bank_name = $5,
        account_name = $6, checkout_url = $7, updated_at = $8 WHERE id = $9 AND provider_reference IN ($10, $11)`,
-    ).run(providerPayment.providerReference, providerPayment.method, providerPayment.status, providerPayment.virtualAccountNumber ?? null,
-      providerPayment.bankName ?? null, providerPayment.accountName ?? null, providerPayment.checkoutUrl ?? null,
-      new Date().toISOString(), before.id, `outbox:${command.id}`, providerPayment.providerReference);
-    const after = getPayment(db, before.id);
+      [providerPayment.providerReference, providerPayment.method, providerPayment.status, providerPayment.virtualAccountNumber ?? null,
+        providerPayment.bankName ?? null, providerPayment.accountName ?? null, providerPayment.checkoutUrl ?? null,
+        new Date().toISOString(), before.id, `outbox:${command.id}`, providerPayment.providerReference],
+    );
+    const after = await getPayment(transaction, before.id);
     if (after.providerReference !== providerPayment.providerReference) throw new Error("Queued payment result was not persisted.");
     if (before.providerReference !== after.providerReference) {
-      insertAuditLog(db, { actor: command.payload.actor, action: "payment.initiated", entityType: "payment", entityId: before.id, before, after });
+      await insertAuditLogAsync(transaction, { actor: command.payload.actor, action: "payment.initiated", entityType: "payment", entityId: before.id, before, after });
     }
     if (command.payload.notification) {
       const paymentBody = providerPayment.checkoutUrl
         ? `Your hosted payment link for ${order.orderNumber} is ready: ${providerPayment.checkoutUrl}`
         : `Payment instructions for ${order.orderNumber} are ready. Open Neo order tracking for the verified provider details.`;
-      enqueueOutboxCommand(db, {
+      await enqueueOutboxCommand(transaction, {
         commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: command.payload.notification.chatSessionId,
         payload: { chatSessionId: command.payload.notification.chatSessionId,
           message: { toPhoneNumber: command.payload.notification.phoneNumber, messageType: "text", body: paymentBody } },
@@ -824,7 +830,7 @@ function persistQueuedPaymentInitialization(
   });
 }
 
-function persistInitiatedPayment(
+async function persistInitiatedPayment(
   db: AppDatabase,
   input: {
     actor: AuditActor;
@@ -832,7 +838,7 @@ function persistInitiatedPayment(
     provider: PaymentProvider;
     providerPayment: PaymentProviderInitiation;
   },
-): PaymentRecord {
+): Promise<PaymentRecord> {
   const { order, provider, providerPayment } = input;
   const now = new Date().toISOString();
   const paymentId = randomUUID();
@@ -840,35 +846,22 @@ function persistInitiatedPayment(
   assertPaymentStatus(providerPayment.status);
   assertPaymentMethod(providerPayment.method);
 
-  return runInTransaction(db, () => {
-    db.prepare(
+  return await db.transaction(async (transaction) => {
+    await transaction.execute(
       `INSERT INTO payments (
         id, order_id, provider, method, status, amount, currency, provider_reference, neo_reference,
         virtual_account_number, bank_name, account_name, checkout_url, payer_name, webhook_payload, confirmed_at, created_at, updated_at
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL, NULL, NULL, $14, $15)`,
-    ).run(
-      paymentId,
-      order.id,
-      provider.name,
-      providerPayment.method,
-      providerPayment.status,
-      order.total,
-      order.currency,
-      providerPayment.providerReference,
-      order.orderNumber,
-      providerPayment.virtualAccountNumber ?? null,
-      providerPayment.bankName ?? null,
-      providerPayment.accountName ?? null,
-      providerPayment.checkoutUrl ?? null,
-      now,
-      now,
+      [paymentId, order.id, provider.name, providerPayment.method, providerPayment.status, order.total, order.currency,
+        providerPayment.providerReference, order.orderNumber, providerPayment.virtualAccountNumber ?? null,
+        providerPayment.bankName ?? null, providerPayment.accountName ?? null, providerPayment.checkoutUrl ?? null, now, now],
     );
 
-    const payment = getPayment(db, paymentId);
-    db.prepare("UPDATE orders SET status = 'payment_pending', payment_id = $1, updated_at = $2 WHERE id = $3").run(payment.id, now, order.id);
-    const updatedOrder = getOrder(db, order.id);
+    const payment = await getPayment(transaction, paymentId);
+    await transaction.execute("UPDATE orders SET status = 'payment_pending', payment_id = $1, updated_at = $2 WHERE id = $3", [payment.id, now, order.id]);
+    const updatedOrder = await getOrder(transaction, order.id);
 
-    insertAuditLog(db, {
+    await insertAuditLogAsync(transaction, {
       actor: input.actor,
       action: "payment.initiated",
       entityType: "payment",
@@ -876,7 +869,7 @@ function persistInitiatedPayment(
       before: null,
       after: payment,
     });
-    insertAuditLog(db, {
+    await insertAuditLogAsync(transaction, {
       actor: input.actor,
       action: "order.status_changed",
       entityType: "order",
@@ -888,49 +881,50 @@ function persistInitiatedPayment(
   });
 }
 
-function paymentAttemptNumber(db: AppDatabase, orderId: string): number {
-  const row = db.prepare("SELECT COUNT(*) AS count FROM payments WHERE order_id = $1").get(orderId) as { count: number };
-  return row.count + 1;
+async function paymentAttemptNumber(db: AppDatabase, orderId: string): Promise<number> {
+  const row = await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments WHERE order_id = $1", [orderId]);
+  return (row?.count ?? 0) + 1;
 }
 
-function paymentAttemptKey(db: AppDatabase, order: OrderRecord): string {
-  return `${order.orderNumber}-P${paymentAttemptNumber(db, order.id)}`;
+function paymentAttemptKey(order: OrderRecord, attempt: number): string {
+  return `${order.orderNumber}-P${attempt}`;
 }
 
-export function processPaymentWebhook(
+export async function processPaymentWebhook(
   db: AppDatabase,
   input: {
     provider?: PaymentProvider;
     payload: unknown;
     actor?: AuditActor;
   },
-): { payment: PaymentRecord; order: OrderRecord; duplicate: boolean } {
+): Promise<{ payment: PaymentRecord; order: OrderRecord; duplicate: boolean }> {
   const provider = input.provider ?? mockPaymentProvider;
   const event = provider.parseWebhook(input.payload);
-  return processPaymentWebhookEvent(db, { provider: provider.name, event, actor: input.actor });
+  return await processPaymentWebhookEvent(db, { provider: provider.name, event, actor: input.actor });
 }
 
-export function processPaymentWebhookEvent(
+export async function processPaymentWebhookEvent(
   db: AppDatabase,
   input: { provider: PaymentProviderName; event: PaymentWebhookEvent; actor?: AuditActor },
-): { payment: PaymentRecord; order: OrderRecord; duplicate: boolean } {
+): Promise<{ payment: PaymentRecord; order: OrderRecord; duplicate: boolean }> {
   const providerName = input.provider;
   const event = input.event;
   const actor = input.actor ?? { actorType: "provider", actorId: providerName };
 
-  return runInTransaction(db, () => {
-    const duplicate = db
-      .prepare("SELECT payment_id FROM payment_webhook_events WHERE provider = $1 AND provider_event_id = $2")
-      .get(providerName, event.eventId) as WebhookEventRow | undefined;
+  return await db.transaction(async (transaction) => {
+    const duplicate = await transaction.queryOne<WebhookEventRow>(
+      "SELECT payment_id FROM payment_webhook_events WHERE provider = $1 AND provider_event_id = $2",
+      [providerName, event.eventId],
+    );
 
     if (duplicate) {
-      const payment = getPayment(db, duplicate.payment_id);
-      const order = getOrder(db, payment.orderId);
+      const payment = await getPayment(transaction, duplicate.payment_id);
+      const order = await getOrder(transaction, payment.orderId);
       return { payment, order, duplicate: true };
     }
 
-    const beforePayment = paymentByProviderReference(db, providerName, event.providerReference);
-    const beforeOrder = getOrder(db, beforePayment.orderId);
+    const beforePayment = await paymentByProviderReference(transaction, providerName, event.providerReference);
+    const beforeOrder = await getOrder(transaction, beforePayment.orderId);
 
     if (providerName === "paystack" && (event.amount === undefined || event.currency === undefined || !event.orderId || !event.orderNumber)) {
       throw new Error("Paystack webhook is missing required amount, currency, or order metadata.");
@@ -948,10 +942,11 @@ export function processPaymentWebhookEvent(
       throw new Error(`Payment currency mismatch for ${event.providerReference}.`);
     }
 
-    db.prepare(
+    await transaction.execute(
       `INSERT INTO payment_webhook_events (id, payment_id, provider, provider_event_id, payload_json, processed_at)
        VALUES ($1, $2, $3, $4, $5, $6)`,
-    ).run(randomUUID(), beforePayment.id, providerName, event.eventId, JSON.stringify(event.rawPayload), new Date().toISOString());
+      [randomUUID(), beforePayment.id, providerName, event.eventId, JSON.stringify(event.rawPayload), new Date().toISOString()],
+    );
 
     let afterPayment = beforePayment;
     let afterOrder = beforeOrder;
@@ -961,20 +956,16 @@ export function processPaymentWebhookEvent(
         throw new Error(`Cannot move payment from ${beforePayment.status} to ${event.status}.`);
       }
 
-      db.prepare(
+      await transaction.execute(
         `UPDATE payments
          SET status = $1, payer_name = $2, webhook_payload = $3, confirmed_at = $4, updated_at = $5
          WHERE id = $6`,
-      ).run(
-        event.status,
-        event.payerName ?? beforePayment.payerName ?? null,
-        JSON.stringify(event.rawPayload),
-        event.status === "confirmed" ? event.confirmedAt ?? new Date().toISOString() : beforePayment.confirmedAt ?? null,
-        new Date().toISOString(),
-        beforePayment.id,
+        [event.status, event.payerName ?? beforePayment.payerName ?? null, JSON.stringify(event.rawPayload),
+          event.status === "confirmed" ? event.confirmedAt ?? new Date().toISOString() : beforePayment.confirmedAt ?? null,
+          new Date().toISOString(), beforePayment.id],
       );
-      afterPayment = getPayment(db, beforePayment.id);
-      insertAuditLog(db, {
+      afterPayment = await getPayment(transaction, beforePayment.id);
+      await insertAuditLogAsync(transaction, {
         actor,
         action: "payment.status_changed",
         entityType: "payment",
@@ -989,9 +980,9 @@ export function processPaymentWebhookEvent(
         throw new Error(`Cannot confirm payment for order in ${beforeOrder.status} status.`);
       }
 
-      db.prepare("UPDATE orders SET status = 'paid', payment_id = $1, updated_at = $2 WHERE id = $3").run(afterPayment.id, new Date().toISOString(), beforeOrder.id);
-      afterOrder = getOrder(db, beforeOrder.id);
-      insertAuditLog(db, {
+      await transaction.execute("UPDATE orders SET status = 'paid', payment_id = $1, updated_at = $2 WHERE id = $3", [afterPayment.id, new Date().toISOString(), beforeOrder.id]);
+      afterOrder = await getOrder(transaction, beforeOrder.id);
+      await insertAuditLogAsync(transaction, {
         actor,
         action: "order.status_changed",
         entityType: "order",
@@ -1005,8 +996,8 @@ export function processPaymentWebhookEvent(
   });
 }
 
-export function getPayment(db: AppDatabase, id: string): PaymentRecord {
-  const row = db.prepare("SELECT * FROM payments WHERE id = $1").get(id) as PaymentRow | undefined;
+export async function getPayment(db: AppDatabase, id: string): Promise<PaymentRecord> {
+  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Payment not found: ${id}`);
@@ -1015,8 +1006,8 @@ export function getPayment(db: AppDatabase, id: string): PaymentRecord {
   return mapPayment(row);
 }
 
-export function getPaymentReceipt(db: AppDatabase, id: string): PaymentReceiptRecord {
-  const row = db.prepare("SELECT * FROM payment_receipts WHERE id = $1").get(id) as PaymentReceiptRow | undefined;
+export async function getPaymentReceipt(db: AppDatabase, id: string): Promise<PaymentReceiptRecord> {
+  const row = await db.queryOne<PaymentReceiptRow>("SELECT * FROM payment_receipts WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Payment receipt not found: ${id}`);
@@ -1025,22 +1016,21 @@ export function getPaymentReceipt(db: AppDatabase, id: string): PaymentReceiptRe
   return mapPaymentReceipt(row);
 }
 
-export function latestPaymentReceiptForPayment(db: AppDatabase, paymentId: string): PaymentReceiptRecord | undefined {
-  const row = db.prepare("SELECT * FROM payment_receipts WHERE payment_id = $1 ORDER BY submitted_at DESC, rowid DESC LIMIT 1").get(paymentId) as
-    | PaymentReceiptRow
-    | undefined;
+export async function latestPaymentReceiptForPayment(db: AppDatabase, paymentId: string): Promise<PaymentReceiptRecord | undefined> {
+  const row = await db.queryOne<PaymentReceiptRow>(
+    "SELECT * FROM payment_receipts WHERE payment_id = $1 ORDER BY submitted_at DESC, rowid DESC LIMIT 1",
+    [paymentId],
+  );
   return row ? mapPaymentReceipt(row) : undefined;
 }
 
-export function paymentReceiptsForPayment(db: AppDatabase, paymentId: string): PaymentReceiptRecord[] {
-  return db
-    .prepare("SELECT * FROM payment_receipts WHERE payment_id = $1 ORDER BY submitted_at DESC, rowid DESC")
-    .all(paymentId)
-    .map((row) => mapPaymentReceipt(row as PaymentReceiptRow));
+export async function paymentReceiptsForPayment(db: AppDatabase, paymentId: string): Promise<PaymentReceiptRecord[]> {
+  return (await db.query<PaymentReceiptRow>("SELECT * FROM payment_receipts WHERE payment_id = $1 ORDER BY submitted_at DESC, rowid DESC", [paymentId]))
+    .map(mapPaymentReceipt);
 }
 
-export function paymentForOrder(db: AppDatabase, orderId: string): PaymentRecord | undefined {
-  const row = db.prepare("SELECT * FROM payments WHERE order_id = $1 ORDER BY rowid DESC LIMIT 1").get(orderId) as PaymentRow | undefined;
+export async function paymentForOrder(db: AppDatabase, orderId: string): Promise<PaymentRecord | undefined> {
+  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE order_id = $1 ORDER BY rowid DESC LIMIT 1", [orderId]);
   return row ? mapPayment(row) : undefined;
 }
 
@@ -1054,8 +1044,8 @@ const PAYMENT_STATUS_TRANSITIONS: Record<PaymentStatus, PaymentStatus[]> = {
   refunded: [],
 };
 
-function paymentByProviderReference(db: AppDatabase, provider: PaymentProviderName, providerReference: string): PaymentRecord {
-  const row = db.prepare("SELECT * FROM payments WHERE provider = $1 AND provider_reference = $2").get(provider, providerReference) as PaymentRow | undefined;
+async function paymentByProviderReference(db: AppDatabase, provider: PaymentProviderName, providerReference: string): Promise<PaymentRecord> {
+  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE provider = $1 AND provider_reference = $2", [provider, providerReference]);
 
   if (!row) {
     throw new Error(`Payment not found for provider reference: ${providerReference}`);

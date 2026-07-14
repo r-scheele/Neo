@@ -45,13 +45,13 @@ test("Phase 6 growth loop attributes creator orders, creates commission, and res
       });
       assert.equal(checkout.status, 201);
 
-      const attributedOrder = latestOrder(db);
-      const payment = paymentForOrder(db, attributedOrder.id);
+      const attributedOrder = await latestOrder(db);
+      const payment = await paymentForOrder(db, attributedOrder.id);
       assert.ok(payment);
       assert.equal(attributedOrder.attributionId, fixture.linkId);
-      assert.equal(attributionEventsForOrder(db, attributedOrder.id).length, 1);
+      assert.equal((await attributionEventsForOrder(db, attributedOrder.id)).length, 1);
 
-      processPaymentWebhook(db, {
+      await processPaymentWebhook(db, {
         payload: {
           eventId: `phase6-paid-${payment.id}`,
           providerReference: payment.providerReference,
@@ -60,20 +60,20 @@ test("Phase 6 growth loop attributes creator orders, creates commission, and res
         },
       });
 
-      const pendingPayout = creatorPayoutForOrder(db, attributedOrder.id);
+      const pendingPayout = await creatorPayoutForOrder(db, attributedOrder.id);
       assert.equal(pendingPayout?.recipientId, fixture.creatorId);
       assert.equal(pendingPayout?.amount, 2_400_00);
       assert.equal(pendingPayout?.status, "pending");
 
       for (const status of ["accepted", "preparing", "ready_for_dispatch", "dispatched", "in_transit", "delivered", "completed"] as const) {
-        transitionOrderStatus(db, attributedOrder.id, status, { actorType: "system", actorId: "phase6-e2e" });
+        await transitionOrderStatus(db, attributedOrder.id, status, { actorType: "system", actorId: "phase6-e2e" });
       }
 
-      const eligiblePayout = creatorPayoutForOrder(db, attributedOrder.id);
+      const eligiblePayout = await creatorPayoutForOrder(db, attributedOrder.id);
       assert.equal(eligiblePayout?.id, pendingPayout?.id);
       assert.equal(eligiblePayout?.status, "eligible");
 
-      const groupDeal = createGroupDeal(db, {
+      const groupDeal = await createGroupDeal(db, {
         actor: { actorType: "user", actorId: fixture.ownerId },
         merchantId: fixture.merchantId,
         productVariantId: fixture.variantId,
@@ -94,7 +94,7 @@ test("Phase 6 growth loop attributes creator orders, creates commission, and res
       assert.equal(secondJoin.status, 201);
       assert.match(await secondJoin.text(), /Group unlocked/);
 
-      const completedGroup = groupDealPageByCode(db, groupDeal.code);
+      const completedGroup = await groupDealPageByCode(db, groupDeal.code);
       assert.ok(completedGroup);
       assert.equal(completedGroup.deal.status, "successful");
       assert.deepEqual(
@@ -102,7 +102,7 @@ test("Phase 6 growth loop attributes creator orders, creates commission, and res
         [18_000_00, 18_000_00],
       );
 
-      const expiredDeal = createGroupDeal(db, {
+      const expiredDeal = await createGroupDeal(db, {
         actor: { actorType: "user", actorId: fixture.ownerId },
         merchantId: fixture.merchantId,
         productVariantId: fixture.variantId,
@@ -141,12 +141,12 @@ const testEnv: RuntimeEnv = {
 };
 
 async function createGrowthFixture(db: AppDatabase) {
-  const owner = createUser(db, {
+  const owner = await createUser(db, {
     phoneNumber: "+2348066660000",
     roles: ["merchant_owner"],
     name: "Phase Six Seller",
   });
-  const merchant = createMerchant(db, {
+  const merchant = await createMerchant(db, {
     ownerUserId: owner.id,
     businessName: "Phase Six Beauty",
     category: "beauty",
@@ -155,14 +155,14 @@ async function createGrowthFixture(db: AppDatabase) {
     kycLevel: "basic",
     status: "active",
   });
-  const store = createStore(db, {
+  const store = await createStore(db, {
     merchantId: merchant.id,
     name: "Phase Six Beauty",
     slug: `phase-six-beauty-${merchant.id.slice(0, 8)}`,
     description: "Creator-led beauty deals with confirmed stock.",
     status: "active",
   });
-  const product = createProduct(db, {
+  const product = await createProduct(db, {
     storeId: store.id,
     title: "Phase Six Glow Kit",
     description: "Beauty kit for creator and group-deal growth tests.",
@@ -170,16 +170,16 @@ async function createGrowthFixture(db: AppDatabase) {
     images: ["https://cdn.example/phase6-glow-kit.jpg"],
     basePrice: 24_000_00,
   });
-  const variant = createProductVariant(db, {
+  const variant = await createProductVariant(db, {
     productId: product.id,
     sku: `PH6-${product.id.slice(0, 8)}`,
     name: "Default",
     price: 24_000_00,
     initialStock: 8,
   });
-  publishProduct(db, product.id);
+  await publishProduct(db, product.id);
 
-  const creatorUser = createUser(db, {
+  const creatorUser = await createUser(db, {
     phoneNumber: "+2348066660005",
     roles: ["buyer"],
     name: "Phase Six Creator",
@@ -198,7 +198,7 @@ async function createGrowthFixture(db: AppDatabase) {
     commissionType: "percentage",
     commissionValue: 1_000,
   });
-  const link = createAffiliateLink(db, {
+  const link = await createAffiliateLink(db, {
     actor: { actorType: "user", actorId: owner.id },
     campaignId: campaign.id,
     creatorId: creator.id,
@@ -217,10 +217,10 @@ async function createGrowthFixture(db: AppDatabase) {
   };
 }
 
-function latestOrder(db: AppDatabase) {
+async function latestOrder(db: AppDatabase) {
   const row = db.prepare("SELECT id FROM orders ORDER BY rowid DESC LIMIT 1").get() as { id: string } | undefined;
   assert.ok(row);
-  return getOrder(db, row.id);
+  return await getOrder(db, row.id);
 }
 
 function postGroupJoin(baseUrl: string, code: string, buyerName: string, phoneNumber: string): Promise<Response> {

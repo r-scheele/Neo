@@ -306,7 +306,7 @@ export function detectConversationFailures(input: {
   return unique(failures);
 }
 
-export function insertConversationDecision(
+export async function insertConversationDecision(
   db: AppDatabase,
   input: {
     trace: ConversationDecisionTrace;
@@ -321,16 +321,15 @@ export function insertConversationDecision(
     failures: ConversationFailureCategory[];
     now: string;
   },
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.execute(
     `INSERT INTO conversation_decisions (
       id, chat_session_id, message_event_id, planner, provider_response_id, primary_intent,
       confidence, intents_json, entities_json, proposed_state_changes_json, required_tools_json,
       missing_information_json, requires_confirmation, response_plan, previous_state_json,
       confirmation_provided, next_state_json, tool_results_json, failure_flags_json, created_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
-  ).run(
-    input.trace.id,
+    [input.trace.id,
     input.chatSessionId,
     input.messageEventId,
     input.planner,
@@ -349,27 +348,27 @@ export function insertConversationDecision(
     JSON.stringify(input.nextState),
     JSON.stringify(input.toolResults),
     JSON.stringify(input.failures),
-    input.now,
+    input.now],
   );
 
   for (const category of input.failures) {
-    db.prepare(
+    await db.execute(
       `INSERT INTO conversation_failures (id, decision_id, category, status, details_json, created_at)
        VALUES ($1, $2, $3, 'pending_review', $4, $5)`,
-    ).run(randomUUID(), input.trace.id, category, JSON.stringify({ messageEventId: input.messageEventId }), input.now);
+      [randomUUID(), input.trace.id, category, JSON.stringify({ messageEventId: input.messageEventId }), input.now],
+    );
   }
 }
 
-export function recordConversationQualityReview(db: AppDatabase, review: ConversationQualityReview): void {
-  db.prepare(
+export async function recordConversationQualityReview(db: AppDatabase, review: ConversationQualityReview): Promise<void> {
+  await db.execute(
     `INSERT INTO conversation_quality_reviews (
       id, decision_id, reviewer_provider, reviewer_model, understood_user, preserved_state,
       used_correct_tools, unsupported_claims, advanced_transaction, requested_unnecessary_information,
       confirmation_handled, first_failure_point, failure_labels_json, suggested_test_case_json,
       proposed_prompt_change, status, created_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
-  ).run(
-    review.id,
+    [review.id,
     review.decisionId,
     review.reviewerProvider,
     review.reviewerModel,
@@ -385,11 +384,11 @@ export function recordConversationQualityReview(db: AppDatabase, review: Convers
     review.suggestedTestCase === undefined ? null : JSON.stringify(review.suggestedTestCase),
     review.proposedPromptChange ?? null,
     review.status,
-    review.createdAt,
+    review.createdAt],
   );
 }
 
-export function recordConversationProcessingFailure(
+export async function recordConversationProcessingFailure(
   db: AppDatabase,
   input: {
     provider: string;
@@ -400,9 +399,9 @@ export function recordConversationProcessingFailure(
     error: unknown;
     now: string;
   },
-): void {
+): Promise<void> {
   const message = input.error instanceof Error ? input.error.message : String(input.error);
-  db.prepare(
+  await db.execute(
     `INSERT INTO conversation_processing_failures (
        id, provider, provider_event_id, planner, category, error_message,
        decision_json, state_snapshot_json, created_at
@@ -412,34 +411,19 @@ export function recordConversationProcessingFailure(
        decision_json = excluded.decision_json,
        state_snapshot_json = excluded.state_snapshot_json,
        created_at = excluded.created_at`,
-  ).run(
-    randomUUID(),
+    [randomUUID(),
     input.provider,
     input.providerEventId,
     input.planner,
     redactReviewText(message).slice(0, 1_000),
     JSON.stringify(input.decision),
     JSON.stringify(input.stateSnapshot ?? {}),
-    input.now,
+    input.now],
   );
 }
 
-export function pendingConversationReviewCases(db: AppDatabase, limit = 100): ConversationReviewCase[] {
-  const rows = db.prepare(
-    `SELECT
-       decisions.id, decisions.primary_intent, decisions.confidence, decisions.intents_json,
-       decisions.entities_json, decisions.proposed_state_changes_json, decisions.required_tools_json,
-       decisions.missing_information_json, decisions.requires_confirmation, decisions.confirmation_provided, decisions.response_plan,
-       decisions.previous_state_json, decisions.next_state_json, decisions.tool_results_json,
-       decisions.failure_flags_json, decisions.created_at, messages.body
-     FROM conversation_decisions AS decisions
-     JOIN message_events AS messages ON messages.id = decisions.message_event_id
-     LEFT JOIN conversation_quality_reviews AS reviews ON reviews.decision_id = decisions.id
-     WHERE reviews.id IS NULL
-       AND decisions.failure_flags_json <> '[]'
-     ORDER BY decisions.created_at ASC
-     LIMIT $1`,
-  ).all(Math.max(1, Math.min(500, Math.trunc(limit)))) as Array<{
+export async function pendingConversationReviewCases(db: AppDatabase, limit = 100): Promise<ConversationReviewCase[]> {
+  const rows = await db.query<{
     id: string;
     primary_intent: string;
     confidence: number;
@@ -457,7 +441,22 @@ export function pendingConversationReviewCases(db: AppDatabase, limit = 100): Co
     failure_flags_json: string;
     created_at: string;
     body: string | null;
-  }>;
+  }>(
+    `SELECT
+       decisions.id, decisions.primary_intent, decisions.confidence, decisions.intents_json,
+       decisions.entities_json, decisions.proposed_state_changes_json, decisions.required_tools_json,
+       decisions.missing_information_json, decisions.requires_confirmation, decisions.confirmation_provided, decisions.response_plan,
+       decisions.previous_state_json, decisions.next_state_json, decisions.tool_results_json,
+       decisions.failure_flags_json, decisions.created_at, messages.body
+     FROM conversation_decisions AS decisions
+     JOIN message_events AS messages ON messages.id = decisions.message_event_id
+     LEFT JOIN conversation_quality_reviews AS reviews ON reviews.decision_id = decisions.id
+     WHERE reviews.id IS NULL
+       AND decisions.failure_flags_json <> '[]'
+     ORDER BY decisions.created_at ASC
+     LIMIT $1`,
+    [Math.max(1, Math.min(500, Math.trunc(limit)))],
+  );
 
   return rows.map((row) => ({
     decisionId: row.id,
@@ -482,14 +481,14 @@ export function pendingConversationReviewCases(db: AppDatabase, limit = 100): Co
   }));
 }
 
-export function conversationFailureClusters(db: AppDatabase): Array<{ category: ConversationFailureCategory; count: number }> {
-  return (db.prepare(
+export async function conversationFailureClusters(db: AppDatabase): Promise<Array<{ category: ConversationFailureCategory; count: number }>> {
+  return db.query<{ category: ConversationFailureCategory; count: number }>(
     `SELECT category, COUNT(*) AS count
      FROM conversation_failures
      WHERE status = 'pending_review'
      GROUP BY category
      ORDER BY count DESC, category ASC`,
-  ).all() as Array<{ category: ConversationFailureCategory; count: number }>);
+  );
 }
 
 function applyValidatedStateChange(state: CommerceSessionState, change: ConversationStateChange): void {

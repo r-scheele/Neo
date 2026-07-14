@@ -18,10 +18,10 @@ import {
 } from "../src/durable-queue";
 import { openDatabase, runMigrations } from "../src/db";
 
-test("durable inbox deduplicates receipt, leases once, and recovers an expired claim", () => {
+test("durable inbox deduplicates receipt, leases once, and recovers an expired claim", async () => {
   const db = queueDb();
   try {
-    const first = receiveInboxEvent(db, {
+    const first = await receiveInboxEvent(db, {
       provider: "meta",
       eventType: "whatsapp_message",
       providerEventId: "wamid-1",
@@ -30,7 +30,7 @@ test("durable inbox deduplicates receipt, leases once, and recovers an expired c
       payload: { body: "hello" },
       now: "2026-07-14T10:00:01.000Z",
     });
-    const duplicate = receiveInboxEvent(db, {
+    const duplicate = await receiveInboxEvent(db, {
       provider: "meta",
       eventType: "whatsapp_message",
       providerEventId: "wamid-1",
@@ -42,21 +42,21 @@ test("durable inbox deduplicates receipt, leases once, and recovers an expired c
     assert.equal(duplicate.event.id, first.event.id);
     assert.equal(duplicate.event.payloadHash, first.event.payloadHash);
 
-    const claimed = claimNextInboxEvent(db, "worker-a", { now: "2026-07-14T10:00:01.000Z", leaseMs: 1_000 });
+    const claimed = await claimNextInboxEvent(db, "worker-a", { now: "2026-07-14T10:00:01.000Z", leaseMs: 1_000 });
     assert.equal(claimed?.id, first.event.id);
-    assert.equal(claimNextInboxEvent(db, "worker-b", { now: "2026-07-14T10:00:01.500Z" }), undefined);
-    const recovered = claimNextInboxEvent(db, "worker-b", { now: "2026-07-14T10:00:02.001Z" });
+    assert.equal(await claimNextInboxEvent(db, "worker-b", { now: "2026-07-14T10:00:01.500Z" }), undefined);
+    const recovered = await claimNextInboxEvent(db, "worker-b", { now: "2026-07-14T10:00:02.001Z" });
     assert.equal(recovered?.id, first.event.id);
     assert.equal(recovered?.attempts, 2);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
 test("worker restart reuses the stable outbox key so the provider can deduplicate the command", async () => {
   const db = queueDb();
   try {
-    const queued = enqueueOutboxCommand(db, {
+    const queued = await enqueueOutboxCommand(db, {
       commandType: "whatsapp_send",
       aggregateType: "conversation",
       aggregateId: "chat-1",
@@ -67,7 +67,7 @@ test("worker restart reuses the stable outbox key so the provider can deduplicat
       traceId: "trace-1",
       now: "2026-07-14T10:00:00.000Z",
     });
-    assert.equal(enqueueOutboxCommand(db, {
+    assert.equal((await enqueueOutboxCommand(db, {
       commandType: "whatsapp_send",
       aggregateType: "conversation",
       aggregateId: "chat-1",
@@ -76,8 +76,8 @@ test("worker restart reuses the stable outbox key so the provider can deduplicat
       orderingSequence: 0,
       provider: "meta",
       now: "2026-07-14T10:00:00.000Z",
-    }).duplicate, true);
-    const second = enqueueOutboxCommand(db, {
+    })).duplicate, true);
+    const second = (await enqueueOutboxCommand(db, {
       commandType: "whatsapp_send",
       aggregateType: "conversation",
       aggregateId: "chat-1",
@@ -86,7 +86,7 @@ test("worker restart reuses the stable outbox key so the provider can deduplicat
       orderingSequence: 0,
       provider: "meta",
       now: "2026-07-14T10:00:00.000Z",
-    }).command;
+    })).command;
     assert.equal(queued.command.orderingSequence, 0);
     assert.equal(second.orderingSequence, 1);
 
@@ -106,8 +106,8 @@ test("worker restart reuses the stable outbox key so the provider can deduplicat
       afterHandler(kind) { if (kind === "outbox") throw new Error("crash after local/provider boundary"); },
     });
     assert.equal(providerCalls, 1);
-    assert.equal(getOutboxCommand(db, queued.command.id).status, "dead_letter");
-    replayOutboxCommand(db, queued.command.id, { actorType: "admin", actorId: "ops-1" }, "2026-07-14T10:00:01.000Z");
+    assert.equal((await getOutboxCommand(db, queued.command.id)).status, "dead_letter");
+    await replayOutboxCommand(db, queued.command.id, { actorType: "admin", actorId: "ops-1" }, "2026-07-14T10:00:01.000Z");
     await runDurableWorkerOnce(db, {
       inbox: () => undefined,
       outbox(command) {
@@ -119,48 +119,48 @@ test("worker restart reuses the stable outbox key so the provider can deduplicat
     }, { workerId: "worker-b", now: "2026-07-14T10:00:01.000Z" });
     assert.equal(providerCalls, 2);
     assert.equal(externalEffects, 1);
-    assert.equal(getOutboxCommand(db, queued.command.id).status, "completed");
+    assert.equal((await getOutboxCommand(db, queued.command.id)).status, "completed");
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
 test("transient failures back off while ambiguous provider outcomes require reconciliation", async () => {
   const db = queueDb();
   try {
-    const inbox = receiveInboxEvent(db, {
+    const inbox = (await receiveInboxEvent(db, {
       provider: "meta", eventType: "whatsapp_message", providerEventId: "retry-1", conversationKey: "phone-1",
       payload: { body: "hello" }, now: "2026-07-14T10:00:00.000Z", maxAttempts: 2,
-    }).event;
+    })).event;
     await runDurableWorkerOnce(db, {
       inbox: () => { throw new TransientProviderError("temporary planner timeout"); },
       outbox: () => undefined,
     }, { now: "2026-07-14T10:00:00.000Z" });
-    assert.equal(getInboxEvent(db, inbox.id).status, "retry");
+    assert.equal((await getInboxEvent(db, inbox.id)).status, "retry");
     db.prepare("UPDATE inbox_events SET next_attempt_at = ? WHERE id = ?").run("2026-07-14T10:00:01.000Z", inbox.id);
     await runDurableWorkerOnce(db, {
       inbox: () => { throw new TransientProviderError("temporary planner timeout"); },
       outbox: () => undefined,
     }, { now: "2026-07-14T10:00:01.000Z" });
-    assert.equal(getInboxEvent(db, inbox.id).status, "dead_letter");
-    replayInboxEvent(db, inbox.id, { actorType: "admin", actorId: "ops-1" }, "2026-07-14T10:00:02.000Z");
-    assert.equal(getInboxEvent(db, inbox.id).status, "pending");
+    assert.equal((await getInboxEvent(db, inbox.id)).status, "dead_letter");
+    await replayInboxEvent(db, inbox.id, { actorType: "admin", actorId: "ops-1" }, "2026-07-14T10:00:02.000Z");
+    assert.equal((await getInboxEvent(db, inbox.id)).status, "pending");
 
-    const command = enqueueOutboxCommand(db, {
+    const command = (await enqueueOutboxCommand(db, {
       commandType: "payment_initialize", aggregateType: "order", aggregateId: "order-1", payload: { paymentId: "payment-1" },
       idempotencyKey: "order-1:payment-1", orderingSequence: 0, provider: "paystack", now: "2026-07-14T10:00:02.000Z",
-    }).command;
+    })).command;
     await runDurableWorkerOnce(db, {
       inbox: () => undefined,
       outbox: () => { throw new AmbiguousProviderError("provider timed out after accepting request", "ps-ref-1", { accepted: true }); },
     }, { now: "2026-07-14T10:00:02.000Z" });
-    const reconciling = getOutboxCommand(db, command.id);
+    const reconciling = await getOutboxCommand(db, command.id);
     assert.equal(reconciling.status, "reconciling");
     assert.equal(reconciling.reconciliationStatus, "pending");
     assert.equal(reconciling.providerReference, "ps-ref-1");
-    assert.equal(claimNextOutboxCommand(db, "worker-c", { now: "2026-07-14T10:00:03.000Z" }), undefined);
-    assert.deepEqual(queueSnapshot(db).outbox, { reconciling: 1 });
-    const failed = resolveOutboxReconciliation(db, command.id, {
+    assert.equal(await claimNextOutboxCommand(db, "worker-c", { now: "2026-07-14T10:00:03.000Z" }), undefined);
+    assert.deepEqual((await queueSnapshot(db)).outbox, { reconciling: 1 });
+    const failed = await resolveOutboxReconciliation(db, command.id, {
       outcome: "failed",
       note: "Provider confirmed no transaction exists",
       actor: { actorType: "admin", actorId: "ops-1" },
@@ -168,9 +168,9 @@ test("transient failures back off while ambiguous provider outcomes require reco
     });
     assert.equal(failed.status, "dead_letter");
     assert.equal(failed.reconciliationStatus, "failed");
-    assert.equal(replayOutboxCommand(db, command.id, { actorType: "admin", actorId: "ops-1" }).status, "pending");
+    assert.equal((await replayOutboxCommand(db, command.id, { actorType: "admin", actorId: "ops-1" })).status, "pending");
   } finally {
-    db.close();
+    await db.close();
   }
 });
 

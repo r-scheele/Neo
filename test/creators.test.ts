@@ -18,7 +18,7 @@ import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
 
 test("creates a creator profile without requiring a merchant", async () => {
   await withCreatorDb(async (db) => {
-    const user = createUser(db, {
+    const user = await createUser(db, {
       phoneNumber: "+2348091112222",
       name: "Ada Creator",
       roles: ["buyer"],
@@ -36,8 +36,8 @@ test("creates a creator profile without requiring a merchant", async () => {
     assert.equal(creator.handle, "ada_styles");
     assert.equal(creator.verificationStatus, "unverified");
     assert.equal(creator.payoutAccountStatus, "unsubmitted");
-    assert.equal(creatorForUser(db, user.id)?.id, creator.id);
-    assert.equal(creatorByHandle(db, "ADA_STYLES")?.id, creator.id);
+    assert.equal((await creatorForUser(db, user.id))?.id, creator.id);
+    assert.equal((await creatorByHandle(db, "ADA_STYLES"))?.id, creator.id);
     assert.deepEqual((await getUser(db, user.id)).roles, ["buyer", "creator"]);
     assert.equal(merchantCount, 0);
     assert.equal(logs.at(-1)?.action, "creator.created");
@@ -46,7 +46,7 @@ test("creates a creator profile without requiring a merchant", async () => {
 
 test("creator payout and verification review states are auditable", async () => {
   await withCreatorDb(async (db) => {
-    const user = createUser(db, {
+    const user = await createUser(db, {
       phoneNumber: "+2348091113333",
       roles: ["creator"],
     });
@@ -57,17 +57,17 @@ test("creator payout and verification review states are auditable", async () => 
       userId: user.id,
     });
 
-    const submitted = submitCreatorPayoutAccount(db, {
+    const submitted = await submitCreatorPayoutAccount(db, {
       actor: { actorType: "user", actorId: user.id },
       creatorId: creator.id,
       payoutAccountId: "psp_acct_bola",
     });
-    const verifiedPayout = updateCreatorPayoutAccountStatus(db, {
+    const verifiedPayout = await updateCreatorPayoutAccountStatus(db, {
       actor: { actorType: "admin", actorId: "ops-admin-1" },
       creatorId: creator.id,
       status: "verified",
     });
-    const verifiedCreator = updateCreatorVerificationStatus(db, {
+    const verifiedCreator = await updateCreatorVerificationStatus(db, {
       actor: { actorType: "admin", actorId: "ops-admin-1" },
       creatorId: creator.id,
       status: "verified",
@@ -87,11 +87,11 @@ test("creator payout and verification review states are auditable", async () => 
 
 test("creator profile writes are scoped to the creator or admin", async () => {
   await withCreatorDb(async (db) => {
-    const user = createUser(db, {
+    const user = await createUser(db, {
       phoneNumber: "+2348091114444",
       roles: ["buyer"],
     });
-    const other = createUser(db, {
+    const other = await createUser(db, {
       phoneNumber: "+2348091115555",
       roles: ["buyer"],
     });
@@ -102,18 +102,18 @@ test("creator profile writes are scoped to the creator or admin", async () => {
       userId: user.id,
     });
 
-    assert.throws(
-      () =>
-        submitCreatorPayoutAccount(db, {
+    await assert.rejects(
+      async () =>
+        await submitCreatorPayoutAccount(db, {
           actor: { actorType: "user", actorId: other.id },
           creatorId: creator.id,
           payoutAccountId: "psp_acct_other",
         }),
       /Only the creator or an admin/,
     );
-    assert.throws(
-      () =>
-        updateCreatorVerificationStatus(db, {
+    await assert.rejects(
+      async () =>
+        await updateCreatorVerificationStatus(db, {
           actor: { actorType: "user", actorId: user.id },
           creatorId: creator.id,
           status: "verified",
@@ -125,11 +125,11 @@ test("creator profile writes are scoped to the creator or admin", async () => {
 
 test("creator handles are unique and validated", async () => {
   await withCreatorDb(async (db) => {
-    const first = createUser(db, {
+    const first = await createUser(db, {
       phoneNumber: "+2348091116666",
       roles: ["buyer"],
     });
-    const second = createUser(db, {
+    const second = await createUser(db, {
       phoneNumber: "+2348091117777",
       roles: ["buyer"],
     });

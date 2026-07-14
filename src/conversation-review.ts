@@ -127,12 +127,12 @@ export async function reviewPendingConversations(
   reviewer: ConversationQualityReviewer,
   limit = 25,
 ): Promise<{ reviewed: number; decisionIds: string[] }> {
-  const cases = pendingConversationReviewCases(db, limit);
+  const cases = await pendingConversationReviewCases(db, limit);
   const decisionIds: string[] = [];
 
   for (const reviewCase of cases) {
     const assessment = await reviewer.review(reviewCase);
-    recordConversationQualityReview(db, {
+    await recordConversationQualityReview(db, {
       id: randomUUID(),
       decisionId: reviewCase.decisionId,
       reviewerProvider: reviewer.provider,

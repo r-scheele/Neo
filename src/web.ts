@@ -73,7 +73,7 @@ import {
   type SellerCustomerSegment,
   type SellerFollowUpTemplate,
 } from "./customers";
-import { runInTransaction, type AppDatabase } from "./db";
+import type { AppDatabase } from "./db";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "./domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "./disputes";
 import { apiUrl, docsUrl, publicSiteUrl, type RuntimeEnv } from "./env";
@@ -318,18 +318,18 @@ export async function webResponseForRequest(
   }
 
   if (parts[0] === "r" && parts.length === 2 && method === "GET") {
-    const target = affiliateLinkTargetByCode(db, parts[1] ?? "");
+    const target = await affiliateLinkTargetByCode(db, parts[1] ?? "");
 
     if (!target) {
       return notFoundResponse("We could not find that creator link.");
     }
 
-    recordAffiliateClick(db, target.link.code, { path: url.pathname });
+    await recordAffiliateClick(db, target.link.code, { path: url.pathname });
     return redirectResponse(`/stores/${encodeURIComponent(target.storeSlug)}/products/${encodeURIComponent(target.productId)}?ref=${encodeURIComponent(target.link.code)}`);
   }
 
   if (parts[0] === "deals" && parts.length === 2) {
-    const page = groupDealPageByCode(db, parts[1] ?? "");
+    const page = await groupDealPageByCode(db, parts[1] ?? "");
 
     if (!page) {
       return notFoundResponse("We could not find that group deal.");
@@ -348,7 +348,7 @@ export async function webResponseForRequest(
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Group deal join failed.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderGroupDealPage(groupDealPageByCode(db, page.deal.code) ?? page, message) };
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderGroupDealPage(await groupDealPageByCode(db, page.deal.code) ?? page, message) };
     }
   }
 
@@ -450,8 +450,8 @@ async function buyerOrderWebResponse(
     }
 
     try {
-      const verifiedSession = verifyBuyerOrderAuthChallenge(db, url.searchParams.get("token") ?? "");
-      const order = getOrder(db, verifiedSession.orderId);
+      const verifiedSession = await verifyBuyerOrderAuthChallenge(db, url.searchParams.get("token") ?? "");
+      const order = await getOrder(db, verifiedSession.orderId);
       return redirectResponse(orderTrackingPath(order), {
         "Set-Cookie": buyerOrderSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
       });
@@ -545,7 +545,7 @@ async function buyerOrderWebResponse(
         purpose: "payment_receipt",
       });
       try {
-        submitPaymentReceipt(db, {
+        await submitPaymentReceipt(db, {
           buyerId: session.user.id,
           paymentId: trackingPage.payment.id,
           receiptUrl: privateUploadPath(upload),
@@ -648,7 +648,7 @@ async function adminWebResponse(
   }
 
   if (parts.length === 1 && method === "GET") {
-    return session ? htmlResponse(renderAdminDashboardPage(adminDashboardPage(db, url.searchParams.get("q") ?? ""), session)) : htmlResponse(renderAdminClaimPage());
+    return session ? htmlResponse(renderAdminDashboardPage(await adminDashboardPage(db, url.searchParams.get("q") ?? ""), session)) : htmlResponse(renderAdminClaimPage());
   }
 
   if (parts.length === 2 && parts[1] === "verification") {
@@ -660,7 +660,7 @@ async function adminWebResponse(
     }
 
     if (method === "GET") {
-      return htmlResponse(renderAdminVerificationQueuePage(adminVerificationQueuePage(db), session, undefined, csrfToken));
+      return htmlResponse(renderAdminVerificationQueuePage(await adminVerificationQueuePage(db), session, undefined, csrfToken));
     }
 
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
@@ -671,7 +671,7 @@ async function adminWebResponse(
       return redirectResponse("/admin/verification");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Merchant verification update failed.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminVerificationQueuePage(adminVerificationQueuePage(db), session, message, csrfToken) };
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminVerificationQueuePage(await adminVerificationQueuePage(db), session, message, csrfToken) };
     }
   }
 
@@ -684,18 +684,18 @@ async function adminWebResponse(
     }
 
     if (method === "GET") {
-      return htmlResponse(renderAdminPaymentReconciliationPage(adminPaymentReconciliationPage(db), session, undefined, csrfToken));
+      return htmlResponse(renderAdminPaymentReconciliationPage(await adminPaymentReconciliationPage(db), session, undefined, csrfToken));
     }
 
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
     if (csrfError) return csrfError;
 
     try {
-      submitAdminPaymentReconciliation(db, session, rawBody);
+      await submitAdminPaymentReconciliation(db, session, rawBody);
       return redirectResponse("/admin/reconciliation");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Payment reconciliation failed.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPaymentReconciliationPage(adminPaymentReconciliationPage(db), session, message, csrfToken) };
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPaymentReconciliationPage(await adminPaymentReconciliationPage(db), session, message, csrfToken) };
     }
   }
 
@@ -705,7 +705,7 @@ async function adminWebResponse(
     }
 
     if (method === "GET") {
-      return htmlResponse(renderAdminDisputeCentrePage(adminDisputeCentrePage(db), session, undefined, csrfToken));
+      return htmlResponse(renderAdminDisputeCentrePage(await adminDisputeCentrePage(db), session, undefined, csrfToken));
     }
 
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
@@ -716,7 +716,7 @@ async function adminWebResponse(
       return redirectResponse("/admin/disputes");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Dispute update failed.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminDisputeCentrePage(adminDisputeCentrePage(db), session, message, csrfToken) };
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminDisputeCentrePage(await adminDisputeCentrePage(db), session, message, csrfToken) };
     }
   }
 
@@ -1127,7 +1127,7 @@ async function sellerWebResponse(
     }
 
     try {
-      const verifiedSession = verifySellerAuthChallenge(db, url.searchParams.get("token") ?? "");
+      const verifiedSession = await verifySellerAuthChallenge(db, url.searchParams.get("token") ?? "");
       return redirectResponse("/seller", {
         "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
       });
@@ -1185,7 +1185,7 @@ async function sellerWebResponse(
     const provider = injectedIdentityProvider ?? createIdentityProviderFromEnv(env);
     const page = async (): Promise<SellerPayoutAccountPage> => ({
       ...await getSellerDashboardPage(db, session),
-      accounts: payoutAccountsForMerchant(db, session.merchant.id),
+      accounts: await payoutAccountsForMerchant(db, session.merchant.id),
       banks: await provider.listBanks(),
     });
 
@@ -1193,7 +1193,7 @@ async function sellerWebResponse(
       try {
         return htmlResponse(renderSellerPayoutAccountPage(await page(), undefined, csrfToken));
       } catch (error) {
-        return { status: 503, contentType: "text/html; charset=utf-8", body: renderSellerPayoutAccountPage({ ...await getSellerDashboardPage(db, session), accounts: payoutAccountsForMerchant(db, session.merchant.id), banks: [] }, error instanceof Error ? error.message : "Bank list unavailable.", csrfToken) };
+        return { status: 503, contentType: "text/html; charset=utf-8", body: renderSellerPayoutAccountPage({ ...await getSellerDashboardPage(db, session), accounts: await payoutAccountsForMerchant(db, session.merchant.id), banks: [] }, error instanceof Error ? error.message : "Bank list unavailable.", csrfToken) };
       }
     }
 
@@ -1253,7 +1253,7 @@ async function sellerWebResponse(
     if (csrfError) return csrfError;
 
     try {
-      submitSellerCatalogueAction(db, await getSellerCataloguePage(db, session), rawBody);
+      await submitSellerCatalogueAction(db, await getSellerCataloguePage(db, session), rawBody);
       return redirectResponse("/seller/catalogue");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Catalogue update failed.";
@@ -1271,7 +1271,7 @@ export async function getSellerDashboardPage(db: AppDatabase, session: { merchan
     merchant: session.merchant,
     store,
     user: session.user,
-    payoutAccount: activePayoutAccountForMerchant(db, session.merchant.id),
+    payoutAccount: await activePayoutAccountForMerchant(db, session.merchant.id),
     catalogue: store ? await catalogueSummaryForStore(db, store.id) : { totalProducts: 0, publishedProducts: 0, activeVariants: 0, availableForSale: 0 },
   };
 }
@@ -1336,14 +1336,14 @@ export async function getSellerOrderDetailPage(
   }
 
   const dashboard = await getSellerDashboardPage(db, session);
-  const shipment = shipmentForOrder(db, order.id);
+  const shipment = await shipmentForOrder(db, order.id);
 
   return {
     ...dashboard,
     ...await sellerOrderListItem(db, order),
     orderStore: await getStore(db, order.storeId),
-    trackingEvents: shipment ? trackingEventsForShipment(db, shipment.id) : [],
-    pendingQuote: latestPendingShipmentQuote(db, order.id),
+    trackingEvents: shipment ? await trackingEventsForShipment(db, shipment.id) : [],
+    pendingQuote: await latestPendingShipmentQuote(db, order.id),
   };
 }
 
@@ -2020,7 +2020,7 @@ export function renderSellerOrderDetailPage(page: SellerOrderDetailPage, error?:
   );
 }
 
-export function submitSellerCatalogueAction(db: AppDatabase, page: SellerCataloguePage, rawBody: string): void {
+export async function submitSellerCatalogueAction(db: AppDatabase, page: SellerCataloguePage, rawBody: string): Promise<void> {
   const storeId = page.store?.id;
 
   if (!storeId) {
@@ -2031,20 +2031,20 @@ export function submitSellerCatalogueAction(db: AppDatabase, page: SellerCatalog
   const intent = required(form.get("intent") ?? undefined, "Catalogue action");
 
   if (intent === "publish") {
-    publishProductForStore(db, storeId, required(form.get("productId") ?? undefined, "Product id"));
+    await publishProductForStore(db, storeId, required(form.get("productId") ?? undefined, "Product id"));
     return;
   }
 
   if (intent === "hide") {
-    hideProductForStore(db, storeId, required(form.get("productId") ?? undefined, "Product id"));
+    await hideProductForStore(db, storeId, required(form.get("productId") ?? undefined, "Product id"));
     return;
   }
 
   if (intent === "create_draft" || intent === "create_publish") {
     const input = parseSellerProductForm(form);
 
-    runInTransaction(db, () => {
-      const product = createProduct(db, {
+    await db.transaction(async (transaction) => {
+      const product = await createProduct(transaction, {
         storeId,
         title: input.title,
         description: input.description,
@@ -2053,7 +2053,7 @@ export function submitSellerCatalogueAction(db: AppDatabase, page: SellerCatalog
         basePrice: input.price,
         aiGeneratedFields: mockCatalogueSuggestion(input, page),
       });
-      createProductVariant(db, {
+      await createProductVariant(transaction, {
         productId: product.id,
         sku: input.sku || `SKU-${product.id.slice(0, 8).toUpperCase()}`,
         name: input.variantName,
@@ -2063,7 +2063,7 @@ export function submitSellerCatalogueAction(db: AppDatabase, page: SellerCatalog
       });
 
       if (intent === "create_publish") {
-        publishProductForStore(db, storeId, product.id);
+        await publishProductForStore(transaction, storeId, product.id);
       }
     });
     return;
@@ -2074,8 +2074,8 @@ export function submitSellerCatalogueAction(db: AppDatabase, page: SellerCatalog
     const productId = required(form.get("productId") ?? undefined, "Product id");
     const variantId = required(form.get("variantId") ?? undefined, "Variant id");
 
-    runInTransaction(db, () => {
-      updateProductForStore(db, storeId, productId, {
+    await db.transaction(async (transaction) => {
+      await updateProductForStore(transaction, storeId, productId, {
         title: input.title,
         description: input.description,
         category: input.category,
@@ -2083,12 +2083,12 @@ export function submitSellerCatalogueAction(db: AppDatabase, page: SellerCatalog
         basePrice: input.price,
         aiGeneratedFields: mockCatalogueSuggestion(input, page),
       });
-      updateProductVariantForStore(db, storeId, variantId, {
+      await updateProductVariantForStore(transaction, storeId, variantId, {
         sku: required(input.sku, "SKU"),
         name: input.variantName,
         price: input.price,
       });
-      setVariantStockForStore(db, storeId, variantId, {
+      await setVariantStockForStore(transaction, storeId, variantId, {
         quantityAvailable: input.stock,
         reason: "Seller dashboard stock update",
         actorId: page.user.id,
@@ -2124,18 +2124,18 @@ export async function getOrderTrackingPage(db: AppDatabase, orderNumber: string)
     return undefined;
   }
 
-  const payment = paymentForOrder(db, order.id);
-  const shipment = shipmentForOrder(db, order.id);
+  const payment = await paymentForOrder(db, order.id);
+  const shipment = await shipmentForOrder(db, order.id);
 
   return {
     order,
     merchant: await getMerchant(db, order.merchantId),
     store: await getStore(db, order.storeId),
     payment,
-    paymentReceipt: payment ? latestPaymentReceiptForPayment(db, payment.id) : undefined,
+    paymentReceipt: payment ? await latestPaymentReceiptForPayment(db, payment.id) : undefined,
     review: reviewForOrder(db, order.id),
     shipment,
-    trackingEvents: shipment ? trackingEventsForShipment(db, shipment.id) : [],
+    trackingEvents: shipment ? await trackingEventsForShipment(db, shipment.id) : [],
   };
 }
 
@@ -2330,7 +2330,7 @@ export async function submitOrderDispute(db: AppDatabase, page: OrderDisputePage
 export async function submitCheckout(db: AppDatabase, page: PublicProductPage, input: CheckoutInput): Promise<CheckoutResult> {
   return await db.transaction(async () => {
     const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
-    const address = createAddress(db, {
+    const address = await createAddress(db, {
       userId: buyer.id,
       recipientName: input.buyerName,
       phoneNumber: input.phoneNumber,
@@ -2338,7 +2338,7 @@ export async function submitCheckout(db: AppDatabase, page: PublicProductPage, i
       city: input.city,
       state: input.state,
     });
-    const order = createOrderFromVariant(db, {
+    const order = await createOrderFromVariant(db, {
       buyerId: buyer.id,
       merchantId: page.selected.merchantId,
       storeId: page.store.id,
@@ -2347,7 +2347,7 @@ export async function submitCheckout(db: AppDatabase, page: PublicProductPage, i
       deliveryAddressId: address.id,
       actor: { actorType: "user", actorId: buyer.id },
     });
-    attributeCheckoutOrder(db, input.affiliateCode, order.id, buyer.id);
+    await attributeCheckoutOrder(db, input.affiliateCode, order.id, buyer.id);
     const payment = await initiatePayment(db, {
       orderId: order.id,
       method: input.paymentMethod,
@@ -2357,7 +2357,7 @@ export async function submitCheckout(db: AppDatabase, page: PublicProductPage, i
     return {
       buyer,
       deliveryAddressId: address.id,
-      order: getOrder(db, order.id),
+      order: await getOrder(db, order.id),
       payment,
     };
   });
@@ -2366,7 +2366,7 @@ export async function submitCheckout(db: AppDatabase, page: PublicProductPage, i
 export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, input: GroupDealJoinInput): Promise<GroupDealJoinResult> {
   return await db.transaction(async () => {
     const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
-    const address = createAddress(db, {
+    const address = await createAddress(db, {
       userId: buyer.id,
       recipientName: input.buyerName,
       phoneNumber: input.phoneNumber,
@@ -2375,7 +2375,7 @@ export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, 
       state: input.state,
     });
 
-    return joinGroupDeal(db, {
+    return await joinGroupDeal(db, {
       actor: { actorType: "user", actorId: buyer.id },
       code: page.deal.code,
       buyerId: buyer.id,
@@ -2391,7 +2391,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
 
   const created = await db.transaction(async () => {
     const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
-    const address = createAddress(db, {
+    const address = await createAddress(db, {
       userId: buyer.id,
       recipientName: input.buyerName,
       phoneNumber: input.phoneNumber,
@@ -2399,7 +2399,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
       city: input.city,
       state: input.state,
     });
-    const order = createOrderFromVariant(db, {
+    const order = await createOrderFromVariant(db, {
       buyerId: buyer.id,
       merchantId: page.selected.merchantId,
       storeId: page.store.id,
@@ -2408,7 +2408,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
       deliveryAddressId: address.id,
       actor: { actorType: "user", actorId: buyer.id },
     });
-    attributeCheckoutOrder(db, input.affiliateCode, order.id, buyer.id);
+    await attributeCheckoutOrder(db, input.affiliateCode, order.id, buyer.id);
 
     return { buyer, deliveryAddressId: address.id, order };
   });
@@ -2416,7 +2416,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
   try {
     const provider = createPaymentProviderFromEnv(env);
     const payment = env.PAYMENT_DELIVERY_MODE === "outbox"
-      ? queuePaymentInitialization(db, {
+      ? await queuePaymentInitialization(db, {
           orderId: created.order.id,
           method: "payment_link",
           provider,
@@ -2434,27 +2434,27 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
 
     return {
       ...created,
-      order: getOrder(db, created.order.id),
+      order: await getOrder(db, created.order.id),
       payment,
     };
   } catch (error) {
-    cancelCheckoutOrder(db, created.order.id, created.buyer.id);
+    await cancelCheckoutOrder(db, created.order.id, created.buyer.id);
     throw error;
   }
 }
 
-function attributeCheckoutOrder(db: AppDatabase, affiliateCode: string | undefined, orderId: string, buyerId: string): void {
+async function attributeCheckoutOrder(db: AppDatabase, affiliateCode: string | undefined, orderId: string, buyerId: string): Promise<void> {
   if (!affiliateCode) {
     return;
   }
 
-  const link = affiliateLinkByCode(db, affiliateCode);
+  const link = await affiliateLinkByCode(db, affiliateCode);
 
   if (!link) {
     throw new Error("Affiliate code is not valid for this order.");
   }
 
-  attributeOrderToAffiliateLink(db, {
+  await attributeOrderToAffiliateLink(db, {
     actor: { actorType: "user", actorId: buyerId },
     affiliateLinkId: link.id,
     orderId,
@@ -2462,15 +2462,15 @@ function attributeCheckoutOrder(db: AppDatabase, affiliateCode: string | undefin
   });
 }
 
-function cancelCheckoutOrder(db: AppDatabase, orderId: string, buyerId: string): void {
-  const order = getOrder(db, orderId);
+async function cancelCheckoutOrder(db: AppDatabase, orderId: string, buyerId: string): Promise<void> {
+  const order = await getOrder(db, orderId);
 
   if (order.status === "cancelled") {
     return;
   }
 
   if (["awaiting_payment", "payment_pending"].includes(order.status)) {
-    transitionOrderStatus(db, orderId, "cancelled", { actorType: "system", actorId: `checkout:${buyerId}` });
+    await transitionOrderStatus(db, orderId, "cancelled", { actorType: "system", actorId: `checkout:${buyerId}` });
   }
 }
 
@@ -2564,11 +2564,11 @@ async function submitAdminVerificationDecision(db: AppDatabase, env: RuntimeEnv,
   });
 }
 
-function submitAdminPaymentReconciliation(db: AppDatabase, session: AdminSessionContext, rawBody: string): void {
+async function submitAdminPaymentReconciliation(db: AppDatabase, session: AdminSessionContext, rawBody: string): Promise<void> {
   const form = parseAdminPaymentReconciliationForm(rawBody);
 
   if (form.decision === "confirm_receipt" || form.decision === "reject_receipt") {
-    reviewPaymentReceipt(db, {
+    await reviewPaymentReceipt(db, {
       actor: { actorType: "admin", actorId: session.user.id },
       decision: form.decision === "confirm_receipt" ? "confirm" : "reject",
       receiptId: form.receiptId,
@@ -2577,7 +2577,7 @@ function submitAdminPaymentReconciliation(db: AppDatabase, session: AdminSession
     return;
   }
 
-  reconcilePaymentManually(db, {
+  await reconcilePaymentManually(db, {
     actor: { actorType: "admin", actorId: session.user.id },
     decision: form.decision,
     paymentId: required(form.paymentId, "Payment"),
@@ -2607,7 +2607,7 @@ async function submitAdminDisputeDecision(db: AppDatabase, env: RuntimeEnv, sess
     resolution: form.resolution,
     returnCaseId: form.returnCaseId,
   });
-  const order = getOrder(db, returnCase.orderId);
+  const order = await getOrder(db, returnCase.orderId);
   const buyer = await getUser(db, returnCase.buyerId);
   const merchant = await getMerchant(db, returnCase.merchantId);
   const body = adminDisputeNotificationBody(returnCase, order, merchant);
@@ -3181,12 +3181,12 @@ function payoutItemCard(item: PayoutLedgerItem): string {
 }
 
 async function sellerOrderListItem(db: AppDatabase, order: OrderRecord): Promise<SellerOrderListItem> {
-  const shipment = shipmentForOrder(db, order.id);
+  const shipment = await shipmentForOrder(db, order.id);
 
   return {
     order,
     buyer: await getUser(db, order.buyerId),
-    payment: paymentForOrder(db, order.id),
+    payment: await paymentForOrder(db, order.id),
     shipment,
   };
 }
@@ -4060,7 +4060,7 @@ async function findOrCreateBuyer(db: AppDatabase, phoneNumber: string, buyerName
     return existing.roles.includes("buyer") ? existing : await addUserRole(db, existing.id, "buyer");
   }
 
-  return createUser(db, {
+  return await createUser(db, {
     phoneNumber,
     name: buyerName,
     roles: ["buyer"],

@@ -90,7 +90,7 @@ export type StoreRecord = Omit<StoreRow, "merchant_id" | "logo_url" | "public_ca
 
 export { auditLogsForEntity, type AuditActor } from "./audit";
 
-export function createUser(
+export async function createUser(
   db: AppDatabase,
   input: {
     phoneNumber: string;
@@ -99,7 +99,7 @@ export function createUser(
     roles?: UserRole[];
     defaultLocation?: string;
   },
-): UserRecord {
+): Promise<UserRecord> {
   const now = new Date().toISOString();
   const roles = normalizeRoles(input.roles ?? ["buyer"]);
   const id = randomUUID();
@@ -108,10 +108,11 @@ export function createUser(
   const name = optional(input.name);
   const defaultLocation = optional(input.defaultLocation);
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO users (id, phone_number, email, name, roles_json, default_location, created_at, updated_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-  ).run(id, phoneNumber, email, name, JSON.stringify(roles), defaultLocation, now, now);
+    [id, phoneNumber, email, name, JSON.stringify(roles), defaultLocation, now, now],
+  );
 
   return { id, phoneNumber, email, name, roles, defaultLocation: defaultLocation ?? undefined, createdAt: now, updatedAt: now };
 }
@@ -147,7 +148,7 @@ export async function addUserRole(db: AppDatabase, userId: string, role: UserRol
   return await getUser(db, userId);
 }
 
-export function createAddress(
+export async function createAddress(
   db: AppDatabase,
   input: {
     userId: string;
@@ -163,22 +164,23 @@ export function createAddress(
     latitude?: number;
     longitude?: number;
   },
-) {
+): Promise<{ id: string; userId: string; createdAt: string; updatedAt: string }> {
   const now = new Date().toISOString();
   const id = randomUUID();
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO addresses (
       id, user_id, label, recipient_name, phone_number, line_1, line_2, city, state, country, landmark, latitude, longitude, created_at, updated_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
-  ).run(id, input.userId, optional(input.label), required(input.recipientName, "Recipient name"), required(input.phoneNumber, "Address phone number"),
+    [id, input.userId, optional(input.label), required(input.recipientName, "Recipient name"), required(input.phoneNumber, "Address phone number"),
     required(input.line1, "Address line 1"), optional(input.line2), required(input.city, "City"), required(input.state, "State"),
-    input.country ?? "Nigeria", optional(input.landmark), input.latitude ?? null, input.longitude ?? null, now, now);
+    input.country ?? "Nigeria", optional(input.landmark), input.latitude ?? null, input.longitude ?? null, now, now],
+  );
 
   return { id, userId: input.userId, createdAt: now, updatedAt: now };
 }
 
-export function createMerchant(
+export async function createMerchant(
   db: AppDatabase,
   input: {
     ownerUserId: string;
@@ -192,7 +194,7 @@ export function createMerchant(
     pickupAddressId?: string;
     status?: MerchantStatus;
   },
-): MerchantRecord {
+): Promise<MerchantRecord> {
   const now = new Date().toISOString();
   const id = randomUUID();
   const verificationStatus = input.verificationStatus ?? "unverified";
@@ -207,13 +209,14 @@ export function createMerchant(
 
   assertMerchantState(verificationStatus, kycLevel, status);
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO merchants (
       id, owner_user_id, business_name, business_type, category, description, whatsapp_number,
       verification_status, kyc_level, pickup_address_id, return_policy_id, status, created_at, updated_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-  ).run(id, input.ownerUserId, businessName, businessType, category, description, whatsappNumber, verificationStatus, kycLevel,
-    pickupAddressId, null, status, now, now);
+    [id, input.ownerUserId, businessName, businessType, category, description, whatsappNumber, verificationStatus, kycLevel,
+    pickupAddressId, null, status, now, now],
+  );
 
   return {
     id,
@@ -233,7 +236,7 @@ export function createMerchant(
   };
 }
 
-export function createStore(
+export async function createStore(
   db: AppDatabase,
   input: {
     merchantId: string;
@@ -244,7 +247,7 @@ export function createStore(
     publicCatalogueUrl?: string;
     status?: StoreStatus;
   },
-): StoreRecord {
+): Promise<StoreRecord> {
   const now = new Date().toISOString();
   const id = randomUUID();
   const status = input.status ?? "draft";
@@ -258,10 +261,11 @@ export function createStore(
     throw new Error(`Invalid store status: ${status}`);
   }
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO stores (id, merchant_id, name, slug, description, logo_url, public_catalogue_url, status, created_at, updated_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-  ).run(id, input.merchantId, name, slug, description, logoUrl, publicCatalogueUrl, status, now, now);
+    [id, input.merchantId, name, slug, description, logoUrl, publicCatalogueUrl, status, now, now],
+  );
 
   return {
     id,

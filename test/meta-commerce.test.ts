@@ -104,12 +104,12 @@ test("Meta catalog sync uses Neo SKUs and skips unchanged items", async () => {
   const db = openDatabase(":memory:");
   runMigrations(db);
   try {
-    const owner = createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
-    const merchant = createMerchant(db, { ownerUserId: owner.id, businessName: "Abeni Bags", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active" });
-    const store = createStore(db, { merchantId: merchant.id, name: "Abeni Bags", slug: "abeni-bags", status: "active" });
-    const product = createProduct(db, { storeId: store.id, title: "Structured Handbag", category: "fashion", description: "Dark brown leather handbag", images: ["https://shopwithneo.com/assets/landing/seller-entry.png"], basePrice: 4_800_000 });
-    const variant = createProductVariant(db, { productId: product.id, sku: "ABENI-BROWN-001", name: "Dark brown", price: 4_800_000, initialStock: 6 });
-    publishProduct(db, product.id);
+    const owner = await createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Abeni Bags", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active" });
+    const store = await createStore(db, { merchantId: merchant.id, name: "Abeni Bags", slug: "abeni-bags", status: "active" });
+    const product = await createProduct(db, { storeId: store.id, title: "Structured Handbag", category: "fashion", description: "Dark brown leather handbag", images: ["https://shopwithneo.com/assets/landing/seller-entry.png"], basePrice: 4_800_000 });
+    const variant = await createProductVariant(db, { productId: product.id, sku: "ABENI-BROWN-001", name: "Dark brown", price: 4_800_000, initialStock: 6 });
+    await publishProduct(db, product.id);
     const calls: MetaCatalogSyncItem[][] = [];
     const provider: MetaCatalogProvider = { name: "mock", async upsert(items) { calls.push(items); return { handles: ["batch-1"] }; } };
 

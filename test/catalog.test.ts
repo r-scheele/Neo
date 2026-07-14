@@ -29,16 +29,16 @@ import { auditLogsForEntity } from "../src/audit";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
 
-test("creates and publishes a product with initial inventory", () => {
-  withCatalogue((db, storeId) => {
-    const product = createProduct(db, {
+test("creates and publishes a product with initial inventory", async () => {
+  await withCatalogue(async (db, storeId) => {
+    const product = await createProduct(db, {
       storeId,
       title: "Lagos Glow Wig",
       category: "beauty",
       basePrice: 18_500_00,
       images: ["https://cdn.example/wig.jpg"],
     });
-    const variant = createProductVariant(db, {
+    const variant = await createProductVariant(db, {
       productId: product.id,
       sku: "WIG-BLK-001",
       name: "Black",
@@ -47,8 +47,8 @@ test("creates and publishes a product with initial inventory", () => {
       initialStock: 5,
       actorId: "seller-1",
     });
-    const published = publishProduct(db, product.id);
-    const ledger = inventoryLedgerForVariant(db, variant.id);
+    const published = await publishProduct(db, product.id);
+    const ledger = await inventoryLedgerForVariant(db, variant.id);
 
     assert.equal(product.status, "draft");
     assert.equal(published.status, "published");
@@ -59,15 +59,15 @@ test("creates and publishes a product with initial inventory", () => {
   });
 });
 
-test("blocks publishing without in-stock active variants", () => {
-  withCatalogue((db, storeId) => {
-    const product = createProduct(db, {
+test("blocks publishing without in-stock active variants", async () => {
+  await withCatalogue(async (db, storeId) => {
+    const product = await createProduct(db, {
       storeId,
       title: "Sold Out Bag",
       category: "fashion",
       basePrice: 12_000_00,
     });
-    createProductVariant(db, {
+    await createProductVariant(db, {
       productId: product.id,
       sku: "BAG-001",
       name: "Default",
@@ -75,19 +75,19 @@ test("blocks publishing without in-stock active variants", () => {
       initialStock: 0,
     });
 
-    assert.throws(() => publishProduct(db, product.id), /in-stock variant/);
+    await assert.rejects(async () => await publishProduct(db, product.id), /in-stock variant/);
   });
 });
 
-test("reserves and releases stock only for published products", () => {
-  withCatalogue((db, storeId) => {
-    const product = createProduct(db, {
+test("reserves and releases stock only for published products", async () => {
+  await withCatalogue(async (db, storeId) => {
+    const product = await createProduct(db, {
       storeId,
       title: "Ankara Dress",
       category: "fashion",
       basePrice: 25_000_00,
     });
-    const variant = createProductVariant(db, {
+    const variant = await createProductVariant(db, {
       productId: product.id,
       sku: "ANK-S",
       name: "Small",
@@ -95,12 +95,12 @@ test("reserves and releases stock only for published products", () => {
       initialStock: 3,
     });
 
-    assert.throws(() => reserveInventory(db, variant.id, 1), /published products/);
+    await assert.rejects(async () => await reserveInventory(db, variant.id, 1), /published products/);
 
-    publishProduct(db, product.id);
-    const reserved = reserveInventory(db, variant.id, 2, "order-1");
-    const released = releaseReservedInventory(db, variant.id, 1, "order-1");
-    const ledger = inventoryLedgerForVariant(db, variant.id);
+    await publishProduct(db, product.id);
+    const reserved = await reserveInventory(db, variant.id, 2, "order-1");
+    const released = await releaseReservedInventory(db, variant.id, 1, "order-1");
+    const ledger = await inventoryLedgerForVariant(db, variant.id);
 
     assert.equal(reserved.reservedQuantity, 2);
     assert.equal(reserved.availableForSale, 1);
@@ -117,15 +117,15 @@ test("reserves and releases stock only for published products", () => {
   });
 });
 
-test("prevents overselling and stock reductions below reserved quantity", () => {
-  withCatalogue((db, storeId) => {
-    const product = createProduct(db, {
+test("prevents overselling and stock reductions below reserved quantity", async () => {
+  await withCatalogue(async (db, storeId) => {
+    const product = await createProduct(db, {
       storeId,
       title: "Bluetooth Speaker",
       category: "gadgets",
       basePrice: 35_000_00,
     });
-    const variant = createProductVariant(db, {
+    const variant = await createProductVariant(db, {
       productId: product.id,
       sku: "SPK-001",
       name: "Default",
@@ -133,23 +133,23 @@ test("prevents overselling and stock reductions below reserved quantity", () => 
       initialStock: 2,
     });
 
-    publishProduct(db, product.id);
-    reserveInventory(db, variant.id, 2);
+    await publishProduct(db, product.id);
+    await reserveInventory(db, variant.id, 2);
 
-    assert.throws(() => reserveInventory(db, variant.id, 1), /Insufficient stock/);
-    assert.throws(() => adjustInventory(db, variant.id, { quantityDelta: -1, reason: "bad count" }), /reserved quantity/);
+    await assert.rejects(async () => await reserveInventory(db, variant.id, 1), /Insufficient stock/);
+    await assert.rejects(async () => await adjustInventory(db, variant.id, { quantityDelta: -1, reason: "bad count" }), /reserved quantity/);
   });
 });
 
-test("dispatching reserved stock updates variant and product out-of-stock state", () => {
-  withCatalogue((db, storeId) => {
-    const product = createProduct(db, {
+test("dispatching reserved stock updates variant and product out-of-stock state", async () => {
+  await withCatalogue(async (db, storeId) => {
+    const product = await createProduct(db, {
       storeId,
       title: "Skincare Set",
       category: "beauty",
       basePrice: 42_000_00,
     });
-    const variant = createProductVariant(db, {
+    const variant = await createProductVariant(db, {
       productId: product.id,
       sku: "SKIN-SET-001",
       name: "Default",
@@ -157,12 +157,12 @@ test("dispatching reserved stock updates variant and product out-of-stock state"
       initialStock: 1,
     });
 
-    publishProduct(db, product.id);
-    reserveInventory(db, variant.id, 1, "order-1");
-    const dispatched = dispatchReservedInventory(db, variant.id, 1, "order-1");
-    const updatedProduct = getProduct(db, product.id);
-    const updatedVariant = getProductVariant(db, variant.id);
-    const ledger = inventoryLedgerForVariant(db, variant.id);
+    await publishProduct(db, product.id);
+    await reserveInventory(db, variant.id, 1, "order-1");
+    const dispatched = await dispatchReservedInventory(db, variant.id, 1, "order-1");
+    const updatedProduct = await getProduct(db, product.id);
+    const updatedVariant = await getProductVariant(db, variant.id);
+    const ledger = await inventoryLedgerForVariant(db, variant.id);
 
     assert.equal(dispatched.quantityAvailable, 0);
     assert.equal(dispatched.reservedQuantity, 0);
@@ -173,15 +173,15 @@ test("dispatching reserved stock updates variant and product out-of-stock state"
   });
 });
 
-test("can hide a published product", () => {
-  withCatalogue((db, storeId) => {
-    const product = createProduct(db, {
+test("can hide a published product", async () => {
+  await withCatalogue(async (db, storeId) => {
+    const product = await createProduct(db, {
       storeId,
       title: "Office Chair",
       category: "home",
       basePrice: 55_000_00,
     });
-    createProductVariant(db, {
+    await createProductVariant(db, {
       productId: product.id,
       sku: "CHAIR-001",
       name: "Default",
@@ -189,31 +189,31 @@ test("can hide a published product", () => {
       initialStock: 4,
     });
 
-    publishProduct(db, product.id);
-    assert.equal(hideProduct(db, product.id).status, "hidden");
+    await publishProduct(db, product.id);
+    assert.equal((await hideProduct(db, product.id)).status, "hidden");
   });
 });
 
-test("searches only published in-stock products", () => {
-  withCatalogue((db, storeId) => {
-    createAndPublish(db, storeId, "Lagos Glow Wig", "beauty", 18_500_00, 5);
-    const hidden = createAndPublish(db, storeId, "Hidden Wig", "beauty", 20_000_00, 4);
-    hideProduct(db, hidden.id);
-    const soldOut = createProduct(db, {
+test("searches only published in-stock products", async () => {
+  await withCatalogue(async (db, storeId) => {
+    await createAndPublish(db, storeId, "Lagos Glow Wig", "beauty", 18_500_00, 5);
+    const hidden = await createAndPublish(db, storeId, "Hidden Wig", "beauty", 20_000_00, 4);
+    await hideProduct(db, hidden.id);
+    const soldOut = await createProduct(db, {
       storeId,
       title: "Sold Out Wig",
       category: "beauty",
       basePrice: 15_000_00,
       status: "published",
     });
-    createProductVariant(db, {
+    await createProductVariant(db, {
       productId: soldOut.id,
       sku: `SOLD-${soldOut.id.slice(0, 8)}`,
       name: "Default",
       price: 15_000_00,
       initialStock: 0,
     });
-    createAndPublish(db, storeId, "Ankara Dress", "fashion", 25_000_00, 3);
+    await createAndPublish(db, storeId, "Ankara Dress", "fashion", 25_000_00, 3);
 
     const results = searchPublishedProducts(db, "Show me affordable wigs", 3);
 
@@ -223,69 +223,69 @@ test("searches only published in-stock products", () => {
   });
 });
 
-test("catalogue title repair only removes a trailing price that matches the product price", () => {
-  withCatalogue((db, storeId) => {
-    const malformed = createAndPublish(db, storeId, "Round Pillow Case #25,000", "home", 25_000_00, 4);
-    createAndPublish(db, storeId, "Quran 20,000", "books", 20_000_00, 2);
-    createAndPublish(db, storeId, "Golden 5L Vegetable Oil", "groceries", 18_500_00, 3);
-    createAndPublish(db, storeId, "Collector Plate #12", "home", 9_000_00, 2);
+test("catalogue title repair only removes a trailing price that matches the product price", async () => {
+  await withCatalogue(async (db, storeId) => {
+    const malformed = await createAndPublish(db, storeId, "Round Pillow Case #25,000", "home", 25_000_00, 4);
+    await createAndPublish(db, storeId, "Quran 20,000", "books", 20_000_00, 2);
+    await createAndPublish(db, storeId, "Golden 5L Vegetable Oil", "groceries", 18_500_00, 3);
+    await createAndPublish(db, storeId, "Collector Plate #12", "home", 9_000_00, 2);
 
     const repairs = productTitlePriceRepairs(db);
     assert.deepEqual(repairs.map((repair) => ({ current: repair.currentTitle, next: repair.repairedTitle })), [
       { current: "Round Pillow Case #25,000", next: "Round Pillow Case" },
     ]);
 
-    applyProductTitlePriceRepairs(db, repairs, { actorType: "system", actorId: "test-repair" });
-    assert.equal(getProduct(db, malformed.id).title, "Round Pillow Case");
+    await applyProductTitlePriceRepairs(db, repairs, { actorType: "system", actorId: "test-repair" });
+    assert.equal((await getProduct(db, malformed.id)).title, "Round Pillow Case");
     assert.equal(auditLogsForEntity(db, "product", malformed.id).at(-1)?.action, "product.title_price_suffix_repaired");
     assert.equal(productTitlePriceRepairs(db).length, 0);
   });
 });
 
-test("search filters by buyer attributes and ranks delivery/location terms", () => {
-  withCatalogue((db, storeId) => {
-    createAndPublish(db, storeId, "Unverified Black Sneaker", "fashion", 60_000_00, 4, {
+test("search filters by buyer attributes and ranks delivery/location terms", async () => {
+  await withCatalogue(async (db, storeId) => {
+    await createAndPublish(db, storeId, "Unverified Black Sneaker", "fashion", 60_000_00, 4, {
       attributes: { color: "black", size: "42" },
       variantName: "Black size 42",
     });
 
-    const owner = createUser(db, {
+    const owner = await createUser(db, {
       phoneNumber: "+2348099990000",
       roles: ["merchant_owner"],
     });
-    const merchant = createMerchant(db, {
+    const merchant = await createMerchant(db, {
       ownerUserId: owner.id,
       businessName: "Verified Kicks",
       category: "fashion",
       whatsappNumber: owner.phoneNumber,
       verificationStatus: "verified",
     });
-    const verifiedStore = createStore(db, {
+    const verifiedStore = await createStore(db, {
       merchantId: merchant.id,
       name: "Verified Kicks",
       slug: `verified-kicks-${Math.random().toString(36).slice(2)}`,
       description: "Lagos delivery available.",
     });
 
-    createAndPublish(db, verifiedStore.id, "Neo Runner Sneaker", "fashion", 75_000_00, 5, {
+    await createAndPublish(db, verifiedStore.id, "Neo Runner Sneaker", "fashion", 75_000_00, 5, {
       attributes: { color: "black", size: "42" },
       description: "Black leather sneakers with tomorrow delivery in Lagos.",
       variantName: "Black size 42",
     });
-    createAndPublish(db, verifiedStore.id, "Slow Black Sneaker", "fashion", 70_000_00, 5, {
+    await createAndPublish(db, verifiedStore.id, "Slow Black Sneaker", "fashion", 70_000_00, 5, {
       attributes: { color: "black", size: "42" },
       description: "Black sneakers with standard dispatch.",
       variantName: "Black size 42",
     });
-    createAndPublish(db, verifiedStore.id, "Wrong Size Black Sneaker", "fashion", 65_000_00, 5, {
+    await createAndPublish(db, verifiedStore.id, "Wrong Size Black Sneaker", "fashion", 65_000_00, 5, {
       attributes: { color: "black", size: "41" },
       variantName: "Black size 41",
     });
-    createAndPublish(db, verifiedStore.id, "Brown Runner Sneaker", "fashion", 65_000_00, 5, {
+    await createAndPublish(db, verifiedStore.id, "Brown Runner Sneaker", "fashion", 65_000_00, 5, {
       attributes: { color: "brown", size: "42" },
       variantName: "Brown size 42",
     });
-    createAndPublish(db, verifiedStore.id, "Premium Black Sneaker", "fashion", 95_000_00, 5, {
+    await createAndPublish(db, verifiedStore.id, "Premium Black Sneaker", "fashion", 95_000_00, 5, {
       attributes: { color: "black", size: "42" },
       variantName: "Black size 42",
     });
@@ -301,9 +301,9 @@ test("search filters by buyer attributes and ranks delivery/location terms", () 
   });
 });
 
-test("search accepts a colour stated in a conversational product title", () => {
-  withCatalogue((db, storeId) => {
-    createAndPublish(db, storeId, "Black Leather Penny Loafers", "fashion", 42_500_00, 5);
+test("search accepts a colour stated in a conversational product title", async () => {
+  await withCatalogue(async (db, storeId) => {
+    await createAndPublish(db, storeId, "Black Leather Penny Loafers", "fashion", 42_500_00, 5);
 
     const results = searchPublishedProducts(db, "black loafers under ₦50,000", 3);
 
@@ -311,16 +311,16 @@ test("search accepts a colour stated in a conversational product title", () => {
   });
 });
 
-test("search keeps conversational catalogue results relevant across products and budget phrasings", () => {
-  withCatalogue((db, storeId) => {
-    createAndPublish(db, storeId, "Nurture White Newborn Clothing Set", "fashion", 22_000_00, 5);
-    createAndPublish(db, storeId, "Baby Haven White Newborn Clothing Set", "fashion", 23_250_00, 5);
-    createAndPublish(db, storeId, "VoltHub Forest Green Wireless Earbuds", "gadgets", 22_500_00, 5);
-    createAndPublish(db, storeId, "USB-C Phone Charger", "gadgets", 14_500_00, 5);
-    createAndPublish(db, storeId, "Lagos Glow Wig", "beauty", 18_500_00, 5);
-    createAndPublish(db, storeId, "Compact Air Fryer", "home", 35_000_00, 5);
-    createAndPublish(db, storeId, "Red Bean Flour Pack", "food", 12_000_00, 5);
-    createAndPublish(db, storeId, "Black Leather Penny Loafers", "fashion", 42_500_00, 5);
+test("search keeps conversational catalogue results relevant across products and budget phrasings", async () => {
+  await withCatalogue(async (db, storeId) => {
+    await createAndPublish(db, storeId, "Nurture White Newborn Clothing Set", "fashion", 22_000_00, 5);
+    await createAndPublish(db, storeId, "Baby Haven White Newborn Clothing Set", "fashion", 23_250_00, 5);
+    await createAndPublish(db, storeId, "VoltHub Forest Green Wireless Earbuds", "gadgets", 22_500_00, 5);
+    await createAndPublish(db, storeId, "USB-C Phone Charger", "gadgets", 14_500_00, 5);
+    await createAndPublish(db, storeId, "Lagos Glow Wig", "beauty", 18_500_00, 5);
+    await createAndPublish(db, storeId, "Compact Air Fryer", "home", 35_000_00, 5);
+    await createAndPublish(db, storeId, "Red Bean Flour Pack", "food", 12_000_00, 5);
+    await createAndPublish(db, storeId, "Black Leather Penny Loafers", "fashion", 42_500_00, 5);
 
     const cases: { query: string; expectedTitles: string[] }[] = [
       {
@@ -384,13 +384,13 @@ test("search keeps conversational catalogue results relevant across products and
 
 test("seller catalogue lists all store products and updates details through ownership guard", async () => {
   await withCatalogueAsync(async (db, storeId) => {
-    const product = createProduct(db, {
+    const product = await createProduct(db, {
       storeId,
       title: "Lagos Glow Wig",
       category: "beauty",
       basePrice: 18_500_00,
     });
-    const variant = createProductVariant(db, {
+    const variant = await createProductVariant(db, {
       productId: product.id,
       sku: "WIG-BLK-001",
       name: "Black",
@@ -400,25 +400,25 @@ test("seller catalogue lists all store products and updates details through owne
     });
 
     publishProductForStore(db, storeId, product.id);
-    updateProductForStore(db, storeId, product.id, {
+    await updateProductForStore(db, storeId, product.id, {
       title: "Lagos Glow Wig 12 inches",
       category: "beauty",
       description: "Soft black wig ready for Lagos dispatch.",
       basePrice: 20_000_00,
       aiGeneratedFields: { provider: "mock", source: "seller_dashboard" },
     });
-    updateProductVariantForStore(db, storeId, variant.id, {
+    await updateProductVariantForStore(db, storeId, variant.id, {
       sku: "WIG-BLK-012",
       name: "12 inches",
       price: 20_000_00,
     });
-    const updatedVariant = setVariantStockForStore(db, storeId, variant.id, {
+    const updatedVariant = await setVariantStockForStore(db, storeId, variant.id, {
       quantityAvailable: 5,
       reason: "Seller dashboard stock update",
       actorId: "seller-1",
     });
     const items = await sellerCatalogueForStore(db, storeId);
-    const ledger = inventoryLedgerForVariant(db, variant.id);
+    const ledger = await inventoryLedgerForVariant(db, variant.id);
 
     assert.equal(items.length, 1);
     assert.equal(items[0]?.product.title, "Lagos Glow Wig 12 inches");
@@ -429,28 +429,28 @@ test("seller catalogue lists all store products and updates details through owne
   });
 });
 
-test("seller catalogue updates cannot touch another store", () => {
-  withCatalogue((db, storeId) => {
-    const product = createAndPublish(db, storeId, "Lagos Glow Wig", "beauty", 18_500_00, 5);
-    const otherOwner = createUser(db, {
+test("seller catalogue updates cannot touch another store", async () => {
+  await withCatalogue(async (db, storeId) => {
+    const product = await createAndPublish(db, storeId, "Lagos Glow Wig", "beauty", 18_500_00, 5);
+    const otherOwner = await createUser(db, {
       phoneNumber: "+2348022223333",
       roles: ["merchant_owner"],
     });
-    const otherMerchant = createMerchant(db, {
+    const otherMerchant = await createMerchant(db, {
       ownerUserId: otherOwner.id,
       businessName: "Bola Gadgets",
       category: "gadgets",
       whatsappNumber: otherOwner.phoneNumber,
     });
-    const otherStore = createStore(db, {
+    const otherStore = await createStore(db, {
       merchantId: otherMerchant.id,
       name: "Bola Gadgets",
       slug: `bola-gadgets-${otherMerchant.id.slice(0, 8)}`,
     });
 
-    assert.throws(
-      () =>
-        updateProductForStore(db, otherStore.id, product.id, {
+    await assert.rejects(
+      async () =>
+        await updateProductForStore(db, otherStore.id, product.id, {
           title: "Stolen listing",
           category: "gadgets",
           basePrice: 99_000_00,
@@ -460,7 +460,7 @@ test("seller catalogue updates cannot touch another store", () => {
   });
 });
 
-function createAndPublish(
+async function createAndPublish(
   db: AppDatabase,
   storeId: string,
   title: string,
@@ -469,14 +469,14 @@ function createAndPublish(
   stock: number,
   options: { attributes?: Record<string, string>; description?: string; variantName?: string } = {},
 ) {
-  const product = createProduct(db, {
+  const product = await createProduct(db, {
     storeId,
     title,
     category,
     description: options.description,
     basePrice: price,
   });
-  createProductVariant(db, {
+  await createProductVariant(db, {
     productId: product.id,
     sku: `${title.toUpperCase().replace(/[^A-Z0-9]+/g, "-")}-${product.id.slice(0, 8)}`,
     name: options.variantName ?? "Default",
@@ -485,22 +485,11 @@ function createAndPublish(
     initialStock: stock,
   });
 
-  return publishProduct(db, product.id);
+  return await publishProduct(db, product.id);
 }
 
-function withCatalogue(fn: (db: AppDatabase, storeId: string) => void): void {
-  const fixture = openCatalogueFixture();
-
-  try {
-    fn(fixture.db, fixture.storeId);
-  } finally {
-    fixture.db.close();
-    rmSync(fixture.dir, { recursive: true, force: true });
-  }
-}
-
-async function withCatalogueAsync(fn: (db: AppDatabase, storeId: string) => Promise<void>): Promise<void> {
-  const fixture = openCatalogueFixture();
+async function withCatalogue(fn: (db: AppDatabase, storeId: string) => void | Promise<void>): Promise<void> {
+  const fixture = await openCatalogueFixture();
 
   try {
     await fn(fixture.db, fixture.storeId);
@@ -510,12 +499,23 @@ async function withCatalogueAsync(fn: (db: AppDatabase, storeId: string) => Prom
   }
 }
 
-function openCatalogueFixture(): { db: AppDatabase; dir: string; storeId: string } {
+async function withCatalogueAsync(fn: (db: AppDatabase, storeId: string) => Promise<void>): Promise<void> {
+  const fixture = await openCatalogueFixture();
+
+  try {
+    await fn(fixture.db, fixture.storeId);
+  } finally {
+    await fixture.db.close();
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+}
+
+async function openCatalogueFixture(): Promise<{ db: AppDatabase; dir: string; storeId: string }> {
   const dir = mkdtempSync(join(tmpdir(), "neo-catalogue-"));
   const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
   runMigrations(db);
-  const owner = createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
-  const merchant = createMerchant(db, { ownerUserId: owner.id, businessName: "Ada Store", category: "general", whatsappNumber: owner.phoneNumber });
-  const store = createStore(db, { merchantId: merchant.id, name: "Ada Store", slug: `ada-store-${Math.random().toString(36).slice(2)}` });
+  const owner = await createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
+  const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Ada Store", category: "general", whatsappNumber: owner.phoneNumber });
+  const store = await createStore(db, { merchantId: merchant.id, name: "Ada Store", slug: `ada-store-${Math.random().toString(36).slice(2)}` });
   return { db, dir, storeId: store.id };
 }

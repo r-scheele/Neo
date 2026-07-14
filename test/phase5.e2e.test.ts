@@ -20,19 +20,19 @@ import { submitCheckout } from "../src/web";
 
 test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates payouts", async () => {
   await withPhase5Db(async (db) => {
-    const merchant = createMerchantFixture(db, {
+    const merchant = await createMerchantFixture(db, {
       businessName: "Phase Five Fabrics",
       phoneNumber: "+2348055550001",
       slugPrefix: "phase-five-fabrics",
       verificationStatus: "pending",
     });
-    const riskyMerchant = createMerchantFixture(db, {
+    const riskyMerchant = await createMerchantFixture(db, {
       businessName: "Risk Review Gadgets",
       phoneNumber: "+2348055550002",
       slugPrefix: "risk-review-gadgets",
       verificationStatus: "pending",
     });
-    const admin = createUser(db, {
+    const admin = await createUser(db, {
       phoneNumber: "+2348077770500",
       roles: ["ops_admin"],
       name: "Phase Five Ops",
@@ -67,7 +67,7 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
       assert.equal((await getMerchant(db, merchant.merchantId)).verificationStatus, "verified");
 
       const disputedCheckout = await createCheckout(db, merchant, "+2348095550001", "disputed");
-      processPaymentWebhook(db, {
+      await processPaymentWebhook(db, {
         payload: {
           eventId: `phase5-failed-${disputedCheckout.payment.id}`,
           providerReference: disputedCheckout.payment.providerReference,
@@ -94,8 +94,8 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
         redirect: "manual",
       });
       assert.equal(reconciliationResponse.status, 303);
-      assert.equal(paymentForOrder(db, disputedCheckout.order.id)?.status, "confirmed");
-      assert.equal(getOrder(db, disputedCheckout.order.id).status, "paid");
+      assert.equal((await paymentForOrder(db, disputedCheckout.order.id))?.status, "confirmed");
+      assert.equal((await getOrder(db, disputedCheckout.order.id)).status, "paid");
 
       const buyerCookie = await buyerOrderCookieFor(db, baseUrl, disputedCheckout.order.orderNumber, "+2348095550001");
       const disputeResponse = await fetch(`${baseUrl}/orders/${disputedCheckout.order.orderNumber}/dispute`, {
@@ -135,10 +135,10 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
       assert.equal(latestReturnCaseForOrder(db, disputedCheckout.order.id)?.status, "approved");
 
       const normalCheckout = await createConfirmedCheckout(db, merchant, "+2348095550003", "normal");
-      deliverOrder(db, normalCheckout.order.id, merchant.pickupAddressId, normalCheckout.deliveryAddressId);
+      await deliverOrder(db, normalCheckout.order.id, merchant.pickupAddressId, normalCheckout.deliveryAddressId);
 
       const riskyCheckout = await createConfirmedCheckout(db, riskyMerchant, "+2348095550004", "risk");
-      deliverOrder(db, riskyCheckout.order.id, riskyMerchant.pickupAddressId, riskyCheckout.deliveryAddressId);
+      await deliverOrder(db, riskyCheckout.order.id, riskyMerchant.pickupAddressId, riskyCheckout.deliveryAddressId);
 
       const merchantLedger = await payoutLedgerForMerchant(db, merchant.merchantId);
       const disputedPayout = merchantLedger.items.find((item) => item.order.id === disputedCheckout.order.id)?.payout;
@@ -191,7 +191,7 @@ function disputeEvidenceForm(input: { buyerClaim: string; buyerPhoneNumber: stri
   return form;
 }
 
-function createMerchantFixture(
+async function createMerchantFixture(
   db: AppDatabase,
   input: {
     businessName: string;
@@ -200,12 +200,12 @@ function createMerchantFixture(
     verificationStatus: "pending" | "verified";
   },
 ) {
-  const owner = createUser(db, {
+  const owner = await createUser(db, {
     phoneNumber: input.phoneNumber,
     roles: ["merchant_owner"],
     name: `${input.businessName} Owner`,
   });
-  const pickupAddress = createAddress(db, {
+  const pickupAddress = await createAddress(db, {
     userId: owner.id,
     recipientName: input.businessName,
     phoneNumber: owner.phoneNumber,
@@ -213,7 +213,7 @@ function createMerchantFixture(
     city: "Ikeja",
     state: "Lagos",
   });
-  const merchant = createMerchant(db, {
+  const merchant = await createMerchant(db, {
     ownerUserId: owner.id,
     businessName: input.businessName,
     category: "fashion",
@@ -223,14 +223,14 @@ function createMerchantFixture(
     kycLevel: "basic",
     status: "active",
   });
-  const store = createStore(db, {
+  const store = await createStore(db, {
     merchantId: merchant.id,
     name: input.businessName,
     slug: `${input.slugPrefix}-${merchant.id.slice(0, 8)}`,
     description: `${input.businessName} sells through Neo with ops-backed payments.`,
     status: "active",
   });
-  const product = createProduct(db, {
+  const product = await createProduct(db, {
     storeId: store.id,
     title: `${input.businessName} Wrapper`,
     description: "Phase 5 E2E product with confirmed stock.",
@@ -238,14 +238,14 @@ function createMerchantFixture(
     images: ["https://cdn.example/phase5-product.jpg"],
     basePrice: 24_000_00,
   });
-  createProductVariant(db, {
+  await createProductVariant(db, {
     productId: product.id,
     sku: `PH5-${product.id.slice(0, 8)}`,
     name: "Default",
     price: 24_000_00,
     initialStock: 8,
   });
-  publishProduct(db, product.id);
+  await publishProduct(db, product.id);
 
   return {
     merchantId: merchant.id,
@@ -255,7 +255,7 @@ function createMerchantFixture(
   };
 }
 
-async function createCheckout(db: AppDatabase, fixture: ReturnType<typeof createMerchantFixture>, phoneNumber: string, suffix: string) {
+async function createCheckout(db: AppDatabase, fixture: Awaited<ReturnType<typeof createMerchantFixture>>, phoneNumber: string, suffix: string) {
   const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
   assert.ok(productPage);
   return await submitCheckout(db, productPage, {
@@ -268,9 +268,9 @@ async function createCheckout(db: AppDatabase, fixture: ReturnType<typeof create
   });
 }
 
-async function createConfirmedCheckout(db: AppDatabase, fixture: ReturnType<typeof createMerchantFixture>, phoneNumber: string, suffix: string) {
+async function createConfirmedCheckout(db: AppDatabase, fixture: Awaited<ReturnType<typeof createMerchantFixture>>, phoneNumber: string, suffix: string) {
   const checkout = await createCheckout(db, fixture, phoneNumber, suffix);
-  processPaymentWebhook(db, {
+  await processPaymentWebhook(db, {
     payload: {
       eventId: `phase5-confirmed-${suffix}-${checkout.payment.id}`,
       providerReference: checkout.payment.providerReference,
@@ -281,15 +281,15 @@ async function createConfirmedCheckout(db: AppDatabase, fixture: ReturnType<type
   return checkout;
 }
 
-function deliverOrder(db: AppDatabase, orderId: string, pickupAddressId: string, deliveryAddressId: string): void {
-  const shipment = createShipment(db, {
+async function deliverOrder(db: AppDatabase, orderId: string, pickupAddressId: string, deliveryAddressId: string): Promise<void> {
+  const shipment = await createShipment(db, {
     orderId,
     pickupAddressId,
     deliveryAddressId,
     actor: { actorType: "admin", actorId: "phase5-e2e" },
   });
 
-  processTrackingWebhook(db, {
+  await processTrackingWebhook(db, {
     payload: {
       eventId: `phase5-delivered-${orderId}`,
       trackingNumber: shipment.trackingNumber,

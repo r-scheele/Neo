@@ -19,5 +19,5 @@ try {
   const result = await reviewPendingConversations(db, reviewer, limit);
   console.log(JSON.stringify(result));
 } finally {
-  db.close();
+  await db.close();
 }

@@ -36,38 +36,43 @@ export type MerchantRiskContext = {
 export async function merchantRiskContext(db: AppDatabase, merchantId: string): Promise<MerchantRiskContext> {
   const merchant = await getMerchant(db, merchantId);
   const recentCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const failedPaymentCount = await count(
+    db,
+    `SELECT COUNT(*) AS count
+       FROM payments p
+       JOIN orders o ON o.id = p.order_id
+       WHERE o.merchant_id = $1 AND p.status IN ('failed', 'expired')`,
+    [merchant.id],
+  );
+  const openDisputeCount = await count(
+    db,
+    `SELECT COUNT(*) AS count
+       FROM return_cases
+       WHERE merchant_id = $1 AND status NOT IN ('approved', 'rejected', 'refunded', 'replacement_pending', 'closed')`,
+    [merchant.id],
+  );
+  const orderCount = await count(db, "SELECT COUNT(*) AS count FROM orders WHERE merchant_id = $1", [merchant.id]);
+  const paidRefundReviewCount = await count(
+    db,
+    `SELECT COUNT(*) AS count
+       FROM orders o
+       JOIN payments p ON p.order_id = o.id
+       WHERE o.merchant_id = $1
+         AND o.status IN ('cancelled', 'refund_requested', 'refunded')
+         AND p.status IN ('confirmed', 'refunded', 'partially_refunded')`,
+    [merchant.id],
+  );
+  const recentOrderCount = await count(db, "SELECT COUNT(*) AS count FROM orders WHERE merchant_id = $1 AND created_at >= $2", [merchant.id, recentCutoff]);
 
   return {
     businessName: merchant.businessName,
-    failedPaymentCount: count(
-      db,
-      `SELECT COUNT(*) AS count
-       FROM payments p
-       JOIN orders o ON o.id = p.order_id
-       WHERE o.merchant_id = ? AND p.status IN ('failed', 'expired')`,
-      merchant.id,
-    ),
+    failedPaymentCount,
     merchantId: merchant.id,
     merchantStatus: merchant.status,
-    openDisputeCount: count(
-      db,
-      `SELECT COUNT(*) AS count
-       FROM return_cases
-       WHERE merchant_id = ? AND status NOT IN ('approved', 'rejected', 'refunded', 'replacement_pending', 'closed')`,
-      merchant.id,
-    ),
-    orderCount: count(db, "SELECT COUNT(*) AS count FROM orders WHERE merchant_id = ?", merchant.id),
-    paidRefundReviewCount: count(
-      db,
-      `SELECT COUNT(*) AS count
-       FROM orders o
-       JOIN payments p ON p.order_id = o.id
-       WHERE o.merchant_id = ?
-         AND o.status IN ('cancelled', 'refund_requested', 'refunded')
-         AND p.status IN ('confirmed', 'refunded', 'partially_refunded')`,
-      merchant.id,
-    ),
-    recentOrderCount: count(db, "SELECT COUNT(*) AS count FROM orders WHERE merchant_id = ? AND created_at >= ?", merchant.id, recentCutoff),
+    openDisputeCount,
+    orderCount,
+    paidRefundReviewCount,
+    recentOrderCount,
     verificationStatus: merchant.verificationStatus,
   };
 }
@@ -158,7 +163,8 @@ export async function payoutHoldReasonForMerchant(db: AppDatabase, merchantId: s
   return `Risk review: ${holdFlags.map((flag) => flag.reason).join(" ")}`;
 }
 
-function count(db: AppDatabase, sql: string, ...params: Array<number | string>): number {
-  const row = db.prepare(sql).get(...params) as { count: number };
+async function count(db: AppDatabase, sql: string, params: Array<number | string>): Promise<number> {
+  const row = await db.queryOne<{ count: number }>(sql, params);
+  if (!row) throw new Error("Could not count merchant risk records.");
   return row.count;
 }

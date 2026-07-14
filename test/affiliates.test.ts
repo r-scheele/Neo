@@ -35,14 +35,14 @@ test("creates merchant campaigns, links creator codes, and records clicks", asyn
       commissionType: "percentage",
       commissionValue: 1_000,
     });
-    const link = createAffiliateLink(db, {
+    const link = await createAffiliateLink(db, {
       actor: { actorType: "user", actorId: fixture.ownerId },
       campaignId: campaign.id,
       creatorId: fixture.creatorId,
       code: "AdaGlow10",
     });
-    const target = affiliateLinkTargetByCode(db, "adaglow10");
-    const click = recordAffiliateClick(db, "adaglow10", { surface: "test" });
+    const target = await affiliateLinkTargetByCode(db, "adaglow10");
+    const click = await recordAffiliateClick(db, "adaglow10", { surface: "test" });
     const campaignLogs = auditLogsForEntity(db, "campaign", campaign.id);
     const linkLogs = auditLogsForEntity(db, "affiliate_link", link.id);
 
@@ -112,7 +112,7 @@ test("attributes an order only when the order contains a campaign product", asyn
   await withAffiliateDb(async (db) => {
     const fixture = await createAffiliateFixture(db);
     const other = await createAffiliateFixture(db, "+2348095551111", "Other Store");
-    const buyer = createUser(db, { phoneNumber: "+2348092223333", roles: ["buyer"], name: "Buyer" });
+    const buyer = await createUser(db, { phoneNumber: "+2348092223333", roles: ["buyer"], name: "Buyer" });
     const campaign = await createAffiliateCampaign(db, {
       actor: { actorType: "user", actorId: fixture.ownerId },
       merchantId: fixture.merchantId,
@@ -121,13 +121,13 @@ test("attributes an order only when the order contains a campaign product", asyn
       commissionType: "fixed",
       commissionValue: 750_00,
     });
-    const link = createAffiliateLink(db, {
+    const link = await createAffiliateLink(db, {
       actor: { actorType: "user", actorId: fixture.ownerId },
       campaignId: campaign.id,
       creatorId: fixture.creatorId,
       code: "glow-buyer",
     });
-    const order = createOrderFromVariant(db, {
+    const order = await createOrderFromVariant(db, {
       buyerId: buyer.id,
       merchantId: fixture.merchantId,
       storeId: fixture.storeId,
@@ -135,7 +135,7 @@ test("attributes an order only when the order contains a campaign product", asyn
       quantity: 1,
       actor: { actorType: "user", actorId: buyer.id },
     });
-    const otherOrder = createOrderFromVariant(db, {
+    const otherOrder = await createOrderFromVariant(db, {
       buyerId: buyer.id,
       merchantId: other.merchantId,
       storeId: other.storeId,
@@ -144,22 +144,22 @@ test("attributes an order only when the order contains a campaign product", asyn
       actor: { actorType: "user", actorId: buyer.id },
     });
 
-    const attributed = attributeOrderToAffiliateLink(db, {
+    const attributed = await attributeOrderToAffiliateLink(db, {
       actor: { actorType: "user", actorId: buyer.id },
       affiliateLinkId: link.id,
       orderId: order.id,
       buyerId: buyer.id,
     });
-    const events = attributionEventsForOrder(db, order.id);
+    const events = await attributionEventsForOrder(db, order.id);
     const orderLogs = auditLogsForEntity(db, "order", order.id);
 
-    assert.equal(getOrder(db, order.id).attributionId, link.id);
+    assert.equal((await getOrder(db, order.id)).attributionId, link.id);
     assert.equal(attributed.event.eventType, "order_created");
     assert.equal(events.length, 1);
     assert.equal(orderLogs.at(-1)?.action, "creator_order_attributed");
-    assert.throws(
-      () =>
-        attributeOrderToAffiliateLink(db, {
+    await assert.rejects(
+      async () =>
+        await attributeOrderToAffiliateLink(db, {
           actor: { actorType: "user", actorId: buyer.id },
           affiliateLinkId: link.id,
           orderId: otherOrder.id,
@@ -174,20 +174,20 @@ test("creates creator payout after attributed payment and marks it eligible afte
   await withAffiliateDb(async (db) => {
     const { creatorId, order, payment } = await createAttributedPaidOrder(db);
 
-    const pending = creatorPayoutForOrder(db, order.id);
+    const pending = await creatorPayoutForOrder(db, order.id);
 
     assert.equal(pending?.recipientType, "creator");
     assert.equal(pending?.amount, 1_850_00);
     assert.equal(pending?.paymentId, payment.id);
     assert.equal(pending?.status, "pending");
     assert.match(pending?.reason ?? "", /return window/);
-    assert.equal(creatorPayoutsForCreator(db, creatorId).length, 1);
+    assert.equal((await creatorPayoutsForCreator(db, creatorId)).length, 1);
 
     for (const status of ["accepted", "preparing", "ready_for_dispatch", "dispatched", "in_transit", "delivered", "completed"] as const) {
-      transitionOrderStatus(db, order.id, status, { actorType: "system", actorId: "creator-payout-test" });
+      await transitionOrderStatus(db, order.id, status, { actorType: "system", actorId: "creator-payout-test" });
     }
 
-    const eligible = creatorPayoutForOrder(db, order.id);
+    const eligible = await creatorPayoutForOrder(db, order.id);
     const logs = auditLogsForEntity(db, "payout", eligible?.id ?? "");
 
     assert.equal(eligible?.id, pending?.id);
@@ -201,7 +201,7 @@ test("creates creator payout after attributed payment and marks it eligible afte
 test("holds creator payout when an attributed order enters dispute review", async () => {
   await withAffiliateDbAsync(async (db) => {
     const { buyerId, buyerPhoneNumber, order } = await createAttributedPaidOrder(db);
-    const pending = creatorPayoutForOrder(db, order.id);
+    const pending = await creatorPayoutForOrder(db, order.id);
     const evidencePath = await createPrivateUploadPath(db, testEnv, {
       orderId: order.id,
       ownerUserId: buyerId,
@@ -216,10 +216,10 @@ test("holds creator payout when an attributed order enters dispute review", asyn
       evidenceUrls: [evidencePath],
     });
 
-    const held = creatorPayoutForOrder(db, order.id);
+    const held = await creatorPayoutForOrder(db, order.id);
 
     assert.equal(pending?.status, "pending");
-    assert.equal(getOrder(db, order.id).status, "disputed");
+    assert.equal((await getOrder(db, order.id)).status, "disputed");
     assert.equal(held?.id, pending?.id);
     assert.equal(held?.status, "held");
     assert.match(held?.reason ?? "", /dispute or refund review/);
@@ -227,12 +227,12 @@ test("holds creator payout when an attributed order enters dispute review", asyn
 });
 
 async function createAffiliateFixture(db: AppDatabase, phoneNumber = "+2348091112222", storeName = "Ada Beauty Store") {
-  const owner = createUser(db, {
+  const owner = await createUser(db, {
     phoneNumber,
     roles: ["merchant_owner"],
     name: `${storeName} Owner`,
   });
-  const merchant = createMerchant(db, {
+  const merchant = await createMerchant(db, {
     ownerUserId: owner.id,
     businessName: storeName,
     category: "beauty",
@@ -241,28 +241,28 @@ async function createAffiliateFixture(db: AppDatabase, phoneNumber = "+234809111
     kycLevel: "basic",
     status: "active",
   });
-  const store = createStore(db, {
+  const store = await createStore(db, {
     merchantId: merchant.id,
     name: storeName,
     slug: `${storeName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${merchant.id.slice(0, 8)}`,
     status: "active",
   });
-  const product = createProduct(db, {
+  const product = await createProduct(db, {
     storeId: store.id,
     title: `${storeName} Wig`,
     category: "beauty",
     basePrice: 18_500_00,
   });
-  const variant = createProductVariant(db, {
+  const variant = await createProductVariant(db, {
     productId: product.id,
     sku: `SKU-${product.id.slice(0, 8)}`,
     name: "Default",
     price: 18_500_00,
     initialStock: 5,
   });
-  publishProduct(db, product.id);
+  await publishProduct(db, product.id);
 
-  const creatorUser = createUser(db, {
+  const creatorUser = await createUser(db, {
     phoneNumber: `${phoneNumber}9`,
     roles: ["buyer"],
     name: `${storeName} Creator`,
@@ -287,7 +287,7 @@ async function createAffiliateFixture(db: AppDatabase, phoneNumber = "+234809111
 
 async function createAttributedPaidOrder(db: AppDatabase) {
   const fixture = await createAffiliateFixture(db);
-  const buyer = createUser(db, { phoneNumber: "+2348092223333", roles: ["buyer"], name: "Buyer" });
+  const buyer = await createUser(db, { phoneNumber: "+2348092223333", roles: ["buyer"], name: "Buyer" });
   const campaign = await createAffiliateCampaign(db, {
     actor: { actorType: "user", actorId: fixture.ownerId },
     merchantId: fixture.merchantId,
@@ -296,13 +296,13 @@ async function createAttributedPaidOrder(db: AppDatabase) {
     commissionType: "percentage",
     commissionValue: 1_000,
   });
-  const link = createAffiliateLink(db, {
+  const link = await createAffiliateLink(db, {
     actor: { actorType: "user", actorId: fixture.ownerId },
     campaignId: campaign.id,
     creatorId: fixture.creatorId,
     code: "paid-creator",
   });
-  const order = createOrderFromVariant(db, {
+  const order = await createOrderFromVariant(db, {
     buyerId: buyer.id,
     merchantId: fixture.merchantId,
     storeId: fixture.storeId,
@@ -311,7 +311,7 @@ async function createAttributedPaidOrder(db: AppDatabase) {
     actor: { actorType: "user", actorId: buyer.id },
   });
 
-  attributeOrderToAffiliateLink(db, {
+  await attributeOrderToAffiliateLink(db, {
     actor: { actorType: "user", actorId: buyer.id },
     affiliateLinkId: link.id,
     orderId: order.id,
@@ -323,7 +323,7 @@ async function createAttributedPaidOrder(db: AppDatabase) {
     orderId: order.id,
   });
 
-  processPaymentWebhook(db, {
+  await processPaymentWebhook(db, {
     payload: {
       eventId: `creator-payment-${order.id}`,
       providerReference: payment.providerReference,
@@ -335,7 +335,7 @@ async function createAttributedPaidOrder(db: AppDatabase) {
     buyerId: buyer.id,
     buyerPhoneNumber: buyer.phoneNumber,
     creatorId: fixture.creatorId,
-    order: getOrder(db, order.id),
+    order: await getOrder(db, order.id),
     payment,
   };
 }

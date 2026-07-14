@@ -45,7 +45,7 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     assert.equal(published.product?.status, "published");
     assert.equal(published.variant?.availableForSale, 5);
 
-    const pickup = createAddress(db, { userId: sellerUser.id, recipientName: "Lagos Glow Wigs", phoneNumber: sellerPhone, line1: "2 Seller Lane", city: "Ikeja", state: "Lagos" });
+    const pickup = await createAddress(db, { userId: sellerUser.id, recipientName: "Lagos Glow Wigs", phoneNumber: sellerPhone, line1: "2 Seller Lane", city: "Ikeja", state: "Lagos" });
     db.prepare("UPDATE merchants SET pickup_address_id = ? WHERE id = ?").run(pickup.id, merchant.id);
     const now = new Date().toISOString();
     db.prepare(`INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at) VALUES (?, 'phase2-catalog', ?, 'phase2-fingerprint', 'synced', ?, ?, ?)`).run(published.variant!.id, published.variant!.sku, now, now, now);
@@ -68,9 +68,9 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     assert.equal(staged.order, undefined);
     const action = db.prepare("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'").get() as { id: string; payload_digest: string };
     const ordered = await ingestBuyer({ eventId: "phase2-buyer-confirm", providerMessageId: "phase2-buyer-confirm", fromPhoneNumber: buyerPhone, messageType: "interactive", body: `confirm_order:${action.id}:${action.payload_digest}` });
-    const order = getOrder(db, ordered.order?.id ?? "");
-    const payment = paymentForOrder(db, order.id);
-    const reservedVariant = getProductVariant(db, published.variant?.id ?? "");
+    const order = await getOrder(db, ordered.order?.id ?? "");
+    const payment = await paymentForOrder(db, order.id);
+    const reservedVariant = await getProductVariant(db, published.variant?.id ?? "");
 
     assert.equal(search.session.state, "buyer_discovery_results");
     assert.equal(search.outboundMessage?.body, "I found 1 in-stock option. Open the cards to compare, add one product to your cart and send the cart here.");
@@ -92,10 +92,10 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
         confirmedAt: "2026-07-04T12:00:00.000Z",
       },
     });
-    const buyerSession = getChatSession(db, ordered.session.id);
-    const sellerSession = getChatSession(db, published.session.id);
-    const buyerEvents = messageEventsForSession(db, buyerSession.id);
-    const sellerEvents = messageEventsForSession(db, sellerSession.id);
+    const buyerSession = await getChatSession(db, ordered.session.id);
+    const sellerSession = await getChatSession(db, published.session.id);
+    const buyerEvents = await messageEventsForSession(db, buyerSession.id);
+    const sellerEvents = await messageEventsForSession(db, sellerSession.id);
 
     assert.equal(confirmed.duplicate, false);
     assert.equal(confirmed.payment.status, "confirmed");

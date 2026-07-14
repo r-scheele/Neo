@@ -17,10 +17,10 @@ import { webResponseForRequest } from "../src/web";
 
 test("production dashboard verify responses set Secure session cookies", async () => {
   await withSecurityDb(async (db) => {
-    const seller = createSellerFixture(db);
+    const seller = await createSellerFixture(db);
     const sellerChallenge = await createSellerAuthChallenge(db, seller.phoneNumber);
     const sellerResponse = await webResponseForRequest(db, productionEnv, "GET", `/seller/verify?token=${encodeURIComponent(sellerChallenge.token)}`);
-    const admin = createUser(db, {
+    const admin = await createUser(db, {
       phoneNumber: "+2348099990000",
       roles: ["ops_admin"],
       name: "Ops Admin",
@@ -97,7 +97,7 @@ test("rate limits auth and webhook boundaries", async () => {
 
 test("support admins cannot access ops-only admin pages", async () => {
   await withSecurityDb(async (db) => {
-    const support = createUser(db, {
+    const support = await createUser(db, {
       phoneNumber: "+2348099990001",
       roles: ["support_admin"],
       name: "Support Admin",
@@ -122,8 +122,8 @@ test("support admins cannot access ops-only admin pages", async () => {
 
 test("authenticated seller and admin POST actions require CSRF tokens", async () => {
   await withSecurityDb(async (db) => {
-    const seller = createSellerFixture(db);
-    const sellerSession = verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, seller.phoneNumber)).token);
+    const seller = await createSellerFixture(db);
+    const sellerSession = await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, seller.phoneNumber)).token);
     const sellerCookie = sellerSessionCookie(sellerSession, requiredSecret(testEnv.AUTH_SESSION_SECRET));
     const blockedSeller = await webResponseForRequest(
       db,
@@ -155,7 +155,7 @@ test("authenticated seller and admin POST actions require CSRF tokens", async ()
       { cookie: sellerCookie },
     );
 
-    const admin = createUser(db, {
+    const admin = await createUser(db, {
       phoneNumber: "+2348099990002",
       roles: ["ops_admin"],
       name: "Ops Admin",
@@ -191,36 +191,36 @@ test("authenticated seller and admin POST actions require CSRF tokens", async ()
 
 test("seller sessions cannot access another merchant's order, catalogue, or customers", async () => {
   await withSecurityDb(async (db) => {
-    const first = createSellerAccount(db, {
+    const first = await createSellerAccount(db, {
       businessName: "Ada Beauty Store",
       category: "beauty",
       phoneNumber: "+2348012345678",
     });
-    const second = createSellerAccount(db, {
+    const second = await createSellerAccount(db, {
       businessName: "Bola Gadgets",
       category: "electronics",
       phoneNumber: "+2348022223333",
     });
-    const product = createProduct(db, {
+    const product = await createProduct(db, {
       storeId: first.store.id,
       title: "Lagos Glow Wig",
       category: "beauty",
       basePrice: 18_500_00,
     });
-    const variant = createProductVariant(db, {
+    const variant = await createProductVariant(db, {
       productId: product.id,
       sku: "LGW-SECURITY",
       name: "Default",
       price: 18_500_00,
       initialStock: 3,
     });
-    publishProduct(db, product.id);
-    const buyer = createUser(db, {
+    await publishProduct(db, product.id);
+    const buyer = await createUser(db, {
       phoneNumber: "+2348090001111",
       roles: ["buyer"],
       name: "Ada Buyer",
     });
-    const order = createOrderFromVariant(db, {
+    const order = await createOrderFromVariant(db, {
       actor: { actorType: "user", actorId: buyer.id },
       buyerId: buyer.id,
       merchantId: first.merchant.id,
@@ -228,7 +228,7 @@ test("seller sessions cannot access another merchant's order, catalogue, or cust
       quantity: 1,
       storeId: first.store.id,
     });
-    const secondSession = verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, second.seller.phoneNumber)).token);
+    const secondSession = await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, second.seller.phoneNumber)).token);
     const secondCookie = sellerSessionCookie(secondSession, requiredSecret(testEnv.AUTH_SESSION_SECRET));
     const sellerPage = await webResponseForRequest(db, testEnv, "GET", "/seller/catalogue", undefined, { cookie: secondCookie });
     const csrfToken = extractCsrfToken(webBodyText(sellerPage?.body));
@@ -266,39 +266,39 @@ test("seller sessions cannot access another merchant's order, catalogue, or cust
     assert.match(webBodyText(cataloguePost?.body), /Product not found for this seller store/);
     assert.equal(customerPost?.status, 400);
     assert.match(webBodyText(customerPost?.body), /Customer is not linked to this seller/);
-    assert.equal(getProduct(db, product.id).status, "published");
-    assert.equal(getOrder(db, order.id).status, "awaiting_payment");
+    assert.equal((await getProduct(db, product.id)).status, "published");
+    assert.equal((await getOrder(db, order.id)).status, "awaiting_payment");
     assert.equal(messageCount(db), messagesBefore);
   });
 });
 
 test("buyer order pages require an order-scoped WhatsApp link", async () => {
   await withSecurityDb(async (db) => {
-    const seller = createSellerAccount(db, {
+    const seller = await createSellerAccount(db, {
       businessName: "Ada Beauty Store",
       category: "beauty",
       phoneNumber: "+2348012345678",
     });
-    const product = createProduct(db, {
+    const product = await createProduct(db, {
       storeId: seller.store.id,
       title: "Lagos Glow Wig",
       category: "beauty",
       basePrice: 18_500_00,
     });
-    const variant = createProductVariant(db, {
+    const variant = await createProductVariant(db, {
       productId: product.id,
       sku: "LGW-BUYER-AUTH",
       name: "Default",
       price: 18_500_00,
       initialStock: 2,
     });
-    publishProduct(db, product.id);
-    const buyer = createUser(db, {
+    await publishProduct(db, product.id);
+    const buyer = await createUser(db, {
       phoneNumber: "+2348090001111",
       roles: ["buyer"],
       name: "Ada Buyer",
     });
-    const order = createOrderFromVariant(db, {
+    const order = await createOrderFromVariant(db, {
       actor: { actorType: "user", actorId: buyer.id },
       buyerId: buyer.id,
       merchantId: seller.merchant.id,
@@ -387,15 +387,15 @@ async function withSecurityDb(fn: (db: AppDatabase) => Promise<void>): Promise<v
   }
 }
 
-function createSellerFixture(db: AppDatabase) {
-  return createSellerAccount(db, {
+async function createSellerFixture(db: AppDatabase) {
+  return (await createSellerAccount(db, {
     businessName: "Ada Beauty Store",
     category: "beauty",
     phoneNumber: "+2348012345678",
-  }).seller;
+  })).seller;
 }
 
-function createSellerAccount(
+async function createSellerAccount(
   db: AppDatabase,
   input: {
     businessName: string;
@@ -403,12 +403,12 @@ function createSellerAccount(
     phoneNumber: string;
   },
 ) {
-  const seller = createUser(db, {
+  const seller = await createUser(db, {
     phoneNumber: input.phoneNumber,
     roles: ["merchant_owner"],
     name: input.businessName,
   });
-  const pickupAddress = createAddress(db, {
+  const pickupAddress = await createAddress(db, {
     userId: seller.id,
     recipientName: input.businessName,
     phoneNumber: seller.phoneNumber,
@@ -416,7 +416,7 @@ function createSellerAccount(
     city: "Ikeja",
     state: "Lagos",
   });
-  const merchant = createMerchant(db, {
+  const merchant = await createMerchant(db, {
     ownerUserId: seller.id,
     businessName: input.businessName,
     category: input.category,
@@ -426,7 +426,7 @@ function createSellerAccount(
     kycLevel: "basic",
     status: "active",
   });
-  const store = createStore(db, {
+  const store = await createStore(db, {
     merchantId: merchant.id,
     name: input.businessName,
     slug: `${input.businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${merchant.id.slice(0, 8)}`,

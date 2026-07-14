@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { insertAuditLog, type AuditActor } from "./audit";
+import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
 import { publicReviewsForMerchant, publicReviewsForProduct, reviewSummaryForMerchant, reviewSummaryForProduct, type PublicReview, type ReviewSummary } from "./reviews";
 import {
@@ -201,7 +201,7 @@ export type ProductTitlePriceRepair = {
   basePrice: number;
 };
 
-export function createProduct(
+export async function createProduct(
   db: AppDatabase,
   input: {
     storeId: string;
@@ -215,7 +215,7 @@ export function createProduct(
     aiGeneratedFields?: Record<string, unknown>;
     moderationStatus?: string;
   },
-): ProductRecord {
+): Promise<ProductRecord> {
   const now = new Date().toISOString();
   const id = randomUUID();
   const currency = input.currency ?? DEFAULT_CURRENCY;
@@ -225,31 +225,32 @@ export function createProduct(
   assertProductStatus(status);
   assertMinorUnits(input.basePrice, "Product base price");
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO products (
       id, store_id, title, description, category, images_json, base_price, currency,
       status, ai_generated_fields_json, moderation_status, created_at, updated_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-  ).run(
-    id,
-    input.storeId,
-    required(input.title, "Product title"),
-    optional(input.description),
-    required(input.category, "Product category"),
-    JSON.stringify(input.images ?? []),
-    input.basePrice,
-    currency,
-    status,
-    input.aiGeneratedFields ? JSON.stringify(input.aiGeneratedFields) : null,
-    optional(input.moderationStatus),
-    now,
-    now,
+    [
+      id,
+      input.storeId,
+      required(input.title, "Product title"),
+      optional(input.description),
+      required(input.category, "Product category"),
+      JSON.stringify(input.images ?? []),
+      input.basePrice,
+      currency,
+      status,
+      input.aiGeneratedFields ? JSON.stringify(input.aiGeneratedFields) : null,
+      optional(input.moderationStatus),
+      now,
+      now,
+    ],
   );
 
-  return getProduct(db, id);
+  return await getProduct(db, id);
 }
 
-export function createProductVariant(
+export async function createProductVariant(
   db: AppDatabase,
   input: {
     productId: string;
@@ -262,7 +263,7 @@ export function createProductVariant(
     status?: ProductVariantStatus;
     actorId?: string;
   },
-): ProductVariantRecord {
+): Promise<ProductVariantRecord> {
   const now = new Date().toISOString();
   const id = randomUUID();
   const status = input.status ?? (input.initialStock > 0 ? "active" : "out_of_stock");
@@ -271,30 +272,31 @@ export function createProductVariant(
   assertMinorUnits(input.price, "Variant price");
   assertStockQuantity(input.initialStock, "Initial stock");
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO product_variants (
       id, product_id, sku, name, attributes_json, price, quantity_available, reserved_quantity, weight_kg, status, created_at, updated_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, $10, $11)`,
-  ).run(
-    id,
-    input.productId,
-    required(input.sku, "Variant SKU"),
-    required(input.name, "Variant name"),
-    JSON.stringify(input.attributes ?? {}),
-    input.price,
-    input.initialStock,
-    input.weightKg ?? null,
-    status,
-    now,
-    now,
+    [
+      id,
+      input.productId,
+      required(input.sku, "Variant SKU"),
+      required(input.name, "Variant name"),
+      JSON.stringify(input.attributes ?? {}),
+      input.price,
+      input.initialStock,
+      input.weightKg ?? null,
+      status,
+      now,
+      now,
+    ],
   );
 
-  appendInventoryLedger(db, id, "initial_stock", input.initialStock, "Initial stock", input.actorId);
-  return getProductVariant(db, id);
+  await appendInventoryLedger(db, id, "initial_stock", input.initialStock, "Initial stock", input.actorId);
+  return await getProductVariant(db, id);
 }
 
-export function getProduct(db: AppDatabase, id: string): ProductRecord {
-  const row = db.prepare("SELECT * FROM products WHERE id = $1").get(id) as ProductRow | undefined;
+export async function getProduct(db: AppDatabase, id: string): Promise<ProductRecord> {
+  const row = await db.queryOne<ProductRow>("SELECT * FROM products WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Product not found: ${id}`);
@@ -303,8 +305,8 @@ export function getProduct(db: AppDatabase, id: string): ProductRecord {
   return mapProduct(row);
 }
 
-export function getProductVariant(db: AppDatabase, id: string): ProductVariantRecord {
-  const row = db.prepare("SELECT * FROM product_variants WHERE id = $1").get(id) as VariantRow | undefined;
+export async function getProductVariant(db: AppDatabase, id: string): Promise<ProductVariantRecord> {
+  const row = await db.queryOne<VariantRow>("SELECT * FROM product_variants WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Product variant not found: ${id}`);
@@ -427,13 +429,13 @@ export function productTitlePriceRepairs(db: AppDatabase): ProductTitlePriceRepa
   });
 }
 
-export function applyProductTitlePriceRepairs(db: AppDatabase, repairs: ProductTitlePriceRepair[], actor: AuditActor): void {
+export async function applyProductTitlePriceRepairs(db: AppDatabase, repairs: ProductTitlePriceRepair[], actor: AuditActor): Promise<void> {
   for (const repair of repairs) {
-    const current = getProduct(db, repair.productId);
+    const current = await getProduct(db, repair.productId);
     if (current.title !== repair.currentTitle || current.basePrice !== repair.basePrice) continue;
     const updatedAt = new Date().toISOString();
-    db.prepare("UPDATE products SET title = $1, updated_at = $2 WHERE id = $3").run(repair.repairedTitle, updatedAt, repair.productId);
-    insertAuditLog(db, {
+    await db.execute("UPDATE products SET title = $1, updated_at = $2 WHERE id = $3", [repair.repairedTitle, updatedAt, repair.productId]);
+    await insertAuditLogAsync(db, {
       actor,
       action: "product.title_price_suffix_repaired",
       entityType: "product",
@@ -524,7 +526,7 @@ export async function sellerCatalogueForStore(db: AppDatabase, storeId: string):
   }));
 }
 
-export function updateProductForStore(
+export async function updateProductForStore(
   db: AppDatabase,
   storeId: string,
   productId: string,
@@ -537,30 +539,31 @@ export function updateProductForStore(
     aiGeneratedFields?: Record<string, unknown>;
     moderationStatus?: string;
   },
-): ProductRecord {
-  assertProductBelongsToStore(db, storeId, productId);
+): Promise<ProductRecord> {
+  await assertProductBelongsToStore(db, storeId, productId);
   assertMinorUnits(input.basePrice, "Product base price");
 
-  db.prepare(
+  await db.execute(
     `UPDATE products
      SET title = $1, description = $2, category = $3, images_json = $4, base_price = $5, ai_generated_fields_json = $6, moderation_status = $7, updated_at = $8
      WHERE id = $9`,
-  ).run(
-    required(input.title, "Product title"),
-    optional(input.description),
-    required(input.category, "Product category"),
-    JSON.stringify(input.images ?? []),
-    input.basePrice,
-    input.aiGeneratedFields ? JSON.stringify(input.aiGeneratedFields) : null,
-    optional(input.moderationStatus),
-    new Date().toISOString(),
-    productId,
+    [
+      required(input.title, "Product title"),
+      optional(input.description),
+      required(input.category, "Product category"),
+      JSON.stringify(input.images ?? []),
+      input.basePrice,
+      input.aiGeneratedFields ? JSON.stringify(input.aiGeneratedFields) : null,
+      optional(input.moderationStatus),
+      new Date().toISOString(),
+      productId,
+    ],
   );
 
-  return getProduct(db, productId);
+  return await getProduct(db, productId);
 }
 
-export function updateProductVariantForStore(
+export async function updateProductVariantForStore(
   db: AppDatabase,
   storeId: string,
   variantId: string,
@@ -571,28 +574,29 @@ export function updateProductVariantForStore(
     price: number;
     weightKg?: number;
   },
-): ProductVariantRecord {
-  assertVariantBelongsToStore(db, storeId, variantId);
+): Promise<ProductVariantRecord> {
+  await assertVariantBelongsToStore(db, storeId, variantId);
   assertMinorUnits(input.price, "Variant price");
 
-  db.prepare(
+  await db.execute(
     `UPDATE product_variants
      SET sku = $1, name = $2, attributes_json = $3, price = $4, weight_kg = $5, updated_at = $6
      WHERE id = $7`,
-  ).run(
-    required(input.sku, "Variant SKU"),
-    required(input.name, "Variant name"),
-    JSON.stringify(input.attributes ?? {}),
-    input.price,
-    input.weightKg ?? null,
-    new Date().toISOString(),
-    variantId,
+    [
+      required(input.sku, "Variant SKU"),
+      required(input.name, "Variant name"),
+      JSON.stringify(input.attributes ?? {}),
+      input.price,
+      input.weightKg ?? null,
+      new Date().toISOString(),
+      variantId,
+    ],
   );
 
-  return getProductVariant(db, variantId);
+  return await getProductVariant(db, variantId);
 }
 
-export function setVariantStockForStore(
+export async function setVariantStockForStore(
   db: AppDatabase,
   storeId: string,
   variantId: string,
@@ -601,54 +605,53 @@ export function setVariantStockForStore(
     reason: string;
     actorId?: string;
   },
-): ProductVariantRecord {
-  assertVariantBelongsToStore(db, storeId, variantId);
+): Promise<ProductVariantRecord> {
+  await assertVariantBelongsToStore(db, storeId, variantId);
   assertStockQuantity(input.quantityAvailable, "Available stock");
 
-  const current = getProductVariant(db, variantId);
+  const current = await getProductVariant(db, variantId);
   const quantityDelta = input.quantityAvailable - current.quantityAvailable;
 
-  return quantityDelta === 0 ? current : adjustInventory(db, variantId, { quantityDelta, reason: input.reason, actorId: input.actorId });
+  return quantityDelta === 0 ? current : await adjustInventory(db, variantId, { quantityDelta, reason: input.reason, actorId: input.actorId });
 }
 
-export function publishProductForStore(db: AppDatabase, storeId: string, productId: string): ProductRecord {
-  assertProductBelongsToStore(db, storeId, productId);
-  return publishProduct(db, productId);
+export async function publishProductForStore(db: AppDatabase, storeId: string, productId: string): Promise<ProductRecord> {
+  await assertProductBelongsToStore(db, storeId, productId);
+  return await publishProduct(db, productId);
 }
 
-export function hideProductForStore(db: AppDatabase, storeId: string, productId: string): ProductRecord {
-  assertProductBelongsToStore(db, storeId, productId);
-  return hideProduct(db, productId);
+export async function hideProductForStore(db: AppDatabase, storeId: string, productId: string): Promise<ProductRecord> {
+  await assertProductBelongsToStore(db, storeId, productId);
+  return await hideProduct(db, productId);
 }
 
-export function publishProduct(db: AppDatabase, productId: string): ProductRecord {
-  const sellableCount = db
-    .prepare(
+export async function publishProduct(db: AppDatabase, productId: string): Promise<ProductRecord> {
+  const sellableCount = await db.queryOne<{ count: number }>(
       `SELECT COUNT(*) AS count
        FROM product_variants
        WHERE product_id = $1 AND status = 'active' AND quantity_available > reserved_quantity`,
-    )
-    .get(productId) as { count: number };
+      [productId],
+    );
 
-  if (sellableCount.count === 0) {
+  if (!sellableCount || sellableCount.count === 0) {
     throw new Error("Product needs at least one active in-stock variant before publishing.");
   }
 
-  return updateProductStatus(db, productId, "published");
+  return await updateProductStatus(db, productId, "published");
 }
 
-export function hideProduct(db: AppDatabase, productId: string): ProductRecord {
-  return updateProductStatus(db, productId, "hidden");
+export async function hideProduct(db: AppDatabase, productId: string): Promise<ProductRecord> {
+  return await updateProductStatus(db, productId, "hidden");
 }
 
-export function updateProductStatus(db: AppDatabase, productId: string, status: ProductStatus): ProductRecord {
+export async function updateProductStatus(db: AppDatabase, productId: string, status: ProductStatus): Promise<ProductRecord> {
   assertProductStatus(status);
 
-  db.prepare("UPDATE products SET status = $1, updated_at = $2 WHERE id = $3").run(status, new Date().toISOString(), productId);
-  return getProduct(db, productId);
+  await db.execute("UPDATE products SET status = $1, updated_at = $2 WHERE id = $3", [status, new Date().toISOString(), productId]);
+  return await getProduct(db, productId);
 }
 
-export function adjustInventory(
+export async function adjustInventory(
   db: AppDatabase,
   variantId: string,
   input: {
@@ -656,58 +659,59 @@ export function adjustInventory(
     reason: string;
     actorId?: string;
   },
-): ProductVariantRecord {
+): Promise<ProductVariantRecord> {
   assertInteger(input.quantityDelta, "Inventory adjustment");
 
-  const before = getProductVariant(db, variantId);
+  const before = await getProductVariant(db, variantId);
   const nextQuantityAvailable = before.quantityAvailable + input.quantityDelta;
 
   if (nextQuantityAvailable < before.reservedQuantity) {
     throw new Error("Inventory adjustment cannot reduce available stock below reserved quantity.");
   }
 
-  updateVariantStock(db, variantId, nextQuantityAvailable, before.reservedQuantity, nextQuantityAvailable === 0 ? "out_of_stock" : "active");
-  appendInventoryLedger(db, variantId, "manual_adjustment", input.quantityDelta, input.reason, input.actorId);
-  syncProductStockStatus(db, before.productId);
-  return getProductVariant(db, variantId);
+  await updateVariantStock(db, variantId, nextQuantityAvailable, before.reservedQuantity, nextQuantityAvailable === 0 ? "out_of_stock" : "active");
+  await appendInventoryLedger(db, variantId, "manual_adjustment", input.quantityDelta, input.reason, input.actorId);
+  await syncProductStockStatus(db, before.productId);
+  return await getProductVariant(db, variantId);
 }
 
-export function reserveInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): ProductVariantRecord {
+export async function reserveInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): Promise<ProductVariantRecord> {
   assertPositiveQuantity(quantity, "Reservation quantity");
 
-  const product = productForVariant(db, variantId);
+  const product = await productForVariant(db, variantId);
   if (product.status !== "published") {
     throw new Error("Only published products can be reserved.");
   }
-  const changed = db.prepare(
+  const changed = await db.execute(
     `UPDATE product_variants SET reserved_quantity = reserved_quantity + $1, updated_at = $2
      WHERE id = $3 AND status = 'active' AND quantity_available - reserved_quantity >= $4`,
-  ).run(quantity, new Date().toISOString(), variantId, quantity);
+    [quantity, new Date().toISOString(), variantId, quantity],
+  );
   if (Number(changed.changes) !== 1) throw new Error("Insufficient stock available to reserve.");
-  appendInventoryLedger(db, variantId, "order_reserved", quantity, "Order reserved stock", actorId);
-  return getProductVariant(db, variantId);
+  await appendInventoryLedger(db, variantId, "order_reserved", quantity, "Order reserved stock", actorId);
+  return await getProductVariant(db, variantId);
 }
 
-export function releaseReservedInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): ProductVariantRecord {
+export async function releaseReservedInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): Promise<ProductVariantRecord> {
   assertPositiveQuantity(quantity, "Release quantity");
 
-  const before = getProductVariant(db, variantId);
+  const before = await getProductVariant(db, variantId);
 
   if (before.reservedQuantity < quantity) {
     throw new Error("Cannot release more stock than is reserved.");
   }
 
   const nextStatus = before.quantityAvailable > 0 ? "active" : "out_of_stock";
-  updateVariantStock(db, variantId, before.quantityAvailable, before.reservedQuantity - quantity, nextStatus);
-  appendInventoryLedger(db, variantId, "order_cancelled", -quantity, "Reserved stock released", actorId);
-  syncProductStockStatus(db, before.productId);
-  return getProductVariant(db, variantId);
+  await updateVariantStock(db, variantId, before.quantityAvailable, before.reservedQuantity - quantity, nextStatus);
+  await appendInventoryLedger(db, variantId, "order_cancelled", -quantity, "Reserved stock released", actorId);
+  await syncProductStockStatus(db, before.productId);
+  return await getProductVariant(db, variantId);
 }
 
-export function dispatchReservedInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): ProductVariantRecord {
+export async function dispatchReservedInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): Promise<ProductVariantRecord> {
   assertPositiveQuantity(quantity, "Dispatch quantity");
 
-  const before = getProductVariant(db, variantId);
+  const before = await getProductVariant(db, variantId);
 
   if (before.reservedQuantity < quantity) {
     throw new Error("Cannot dispatch more stock than is reserved.");
@@ -720,16 +724,14 @@ export function dispatchReservedInventory(db: AppDatabase, variantId: string, qu
     throw new Error("Dispatch would make stock negative.");
   }
 
-  updateVariantStock(db, variantId, nextQuantityAvailable, nextReservedQuantity, nextQuantityAvailable === 0 ? "out_of_stock" : "active");
-  appendInventoryLedger(db, variantId, "dispatched", -quantity, "Reserved stock dispatched", actorId);
-  syncProductStockStatus(db, before.productId);
-  return getProductVariant(db, variantId);
+  await updateVariantStock(db, variantId, nextQuantityAvailable, nextReservedQuantity, nextQuantityAvailable === 0 ? "out_of_stock" : "active");
+  await appendInventoryLedger(db, variantId, "dispatched", -quantity, "Reserved stock dispatched", actorId);
+  await syncProductStockStatus(db, before.productId);
+  return await getProductVariant(db, variantId);
 }
 
-export function inventoryLedgerForVariant(db: AppDatabase, variantId: string) {
-  return db
-    .prepare("SELECT * FROM inventory_ledger WHERE product_variant_id = $1 ORDER BY rowid ASC")
-    .all(variantId) as Array<{
+export async function inventoryLedgerForVariant(db: AppDatabase, variantId: string) {
+  return await db.query<{
     id: string;
     product_variant_id: string;
     type: InventoryLedgerType;
@@ -737,43 +739,40 @@ export function inventoryLedgerForVariant(db: AppDatabase, variantId: string) {
     reason: string | null;
     actor_id: string | null;
     created_at: string;
-  }>;
+  }>("SELECT * FROM inventory_ledger WHERE product_variant_id = $1 ORDER BY rowid ASC", [variantId]);
 }
 
-function appendInventoryLedger(db: AppDatabase, variantId: string, type: InventoryLedgerType, quantityDelta: number, reason: string, actorId?: string): void {
+async function appendInventoryLedger(db: AppDatabase, variantId: string, type: InventoryLedgerType, quantityDelta: number, reason: string, actorId?: string): Promise<void> {
   if (!isInventoryLedgerType(type)) {
     throw new Error(`Invalid inventory ledger type: ${type}`);
   }
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO inventory_ledger (id, product_variant_id, type, quantity_delta, reason, actor_id, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-  ).run(randomUUID(), variantId, type, quantityDelta, reason, optional(actorId), new Date().toISOString());
+    [randomUUID(), variantId, type, quantityDelta, reason, optional(actorId), new Date().toISOString()],
+  );
 }
 
-function updateVariantStock(db: AppDatabase, variantId: string, quantityAvailable: number, reservedQuantity: number, status: ProductVariantStatus): void {
+async function updateVariantStock(db: AppDatabase, variantId: string, quantityAvailable: number, reservedQuantity: number, status: ProductVariantStatus): Promise<void> {
   if (quantityAvailable < 0 || reservedQuantity < 0 || reservedQuantity > quantityAvailable) {
     throw new Error("Invalid stock state.");
   }
 
-  db.prepare("UPDATE product_variants SET quantity_available = $1, reserved_quantity = $2, status = $3, updated_at = $4 WHERE id = $5").run(
-    quantityAvailable,
-    reservedQuantity,
-    status,
-    new Date().toISOString(),
-    variantId,
+  await db.execute(
+    "UPDATE product_variants SET quantity_available = $1, reserved_quantity = $2, status = $3, updated_at = $4 WHERE id = $5",
+    [quantityAvailable, reservedQuantity, status, new Date().toISOString(), variantId],
   );
 }
 
-function productForVariant(db: AppDatabase, variantId: string): ProductRecord {
-  const row = db
-    .prepare(
+async function productForVariant(db: AppDatabase, variantId: string): Promise<ProductRecord> {
+  const row = await db.queryOne<ProductRow>(
       `SELECT products.*
        FROM products
        INNER JOIN product_variants ON product_variants.product_id = products.id
        WHERE product_variants.id = $1`,
-    )
-    .get(variantId) as ProductRow | undefined;
+      [variantId],
+    );
 
   if (!row) {
     throw new Error(`Product not found for variant: ${variantId}`);
@@ -782,41 +781,39 @@ function productForVariant(db: AppDatabase, variantId: string): ProductRecord {
   return mapProduct(row);
 }
 
-function syncProductStockStatus(db: AppDatabase, productId: string): void {
-  const product = getProduct(db, productId);
+async function syncProductStockStatus(db: AppDatabase, productId: string): Promise<void> {
+  const product = await getProduct(db, productId);
 
   if (!["published", "out_of_stock"].includes(product.status)) {
     return;
   }
 
-  const sellableCount = db
-    .prepare(
+  const sellableCount = await db.queryOne<{ count: number }>(
       `SELECT COUNT(*) AS count
        FROM product_variants
        WHERE product_id = $1 AND status = 'active' AND quantity_available > reserved_quantity`,
-    )
-    .get(productId) as { count: number };
+      [productId],
+    );
 
-  updateProductStatus(db, productId, sellableCount.count > 0 ? "published" : "out_of_stock");
+  await updateProductStatus(db, productId, (sellableCount?.count ?? 0) > 0 ? "published" : "out_of_stock");
 }
 
-function assertProductBelongsToStore(db: AppDatabase, storeId: string, productId: string): void {
-  const row = db.prepare("SELECT id FROM products WHERE id = $1 AND store_id = $2").get(required(productId, "Product id"), required(storeId, "Store id"));
+async function assertProductBelongsToStore(db: AppDatabase, storeId: string, productId: string): Promise<void> {
+  const row = await db.queryOne("SELECT id FROM products WHERE id = $1 AND store_id = $2", [required(productId, "Product id"), required(storeId, "Store id")]);
 
   if (!row) {
     throw new Error("Product not found for this seller store.");
   }
 }
 
-function assertVariantBelongsToStore(db: AppDatabase, storeId: string, variantId: string): void {
-  const row = db
-    .prepare(
+async function assertVariantBelongsToStore(db: AppDatabase, storeId: string, variantId: string): Promise<void> {
+  const row = await db.queryOne(
       `SELECT product_variants.id
        FROM product_variants
        INNER JOIN products ON products.id = product_variants.product_id
        WHERE product_variants.id = $1 AND products.store_id = $2`,
-    )
-    .get(required(variantId, "Variant id"), required(storeId, "Store id"));
+      [required(variantId, "Variant id"), required(storeId, "Store id")],
+    );
 
   if (!row) {
     throw new Error("Variant not found for this seller store.");

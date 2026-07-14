@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { type AuditActor, insertAuditLog } from "./audit";
+import { type AuditActor, insertAuditLogAsync } from "./audit";
 import { getCreatorProfile } from "./creators";
 import type { AppDatabase } from "./db";
 import {
@@ -125,58 +125,63 @@ export async function createAffiliateCampaign(
   }
 
   for (const productId of productIds) {
-    assertProductCanJoinCampaign(db, merchant.id, productId);
+    await assertProductCanJoinCampaign(db, merchant.id, productId);
   }
 
   const now = new Date().toISOString();
   const id = randomUUID();
 
-  db.prepare(
-    `INSERT INTO campaigns (
-      id, merchant_id, title, commission_type, commission_value, status,
-      starts_at, ends_at, created_at, updated_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-  ).run(
-    id,
-    merchant.id,
-    required(input.title, "Campaign title"),
-    input.commissionType,
-    input.commissionValue,
-    status,
-    input.startsAt ?? null,
-    input.endsAt ?? null,
-    now,
-    now,
-  );
+  return await db.transaction(async (transaction) => {
+    await transaction.execute(
+      `INSERT INTO campaigns (
+        id, merchant_id, title, commission_type, commission_value, status,
+        starts_at, ends_at, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        id,
+        merchant.id,
+        required(input.title, "Campaign title"),
+        input.commissionType,
+        input.commissionValue,
+        status,
+        input.startsAt ?? null,
+        input.endsAt ?? null,
+        now,
+        now,
+      ],
+    );
 
-  const insertProduct = db.prepare("INSERT INTO campaign_products (campaign_id, product_id, created_at) VALUES ($1, $2, $3)");
-  for (const productId of productIds) {
-    insertProduct.run(id, productId, now);
-  }
+    for (const productId of productIds) {
+      await transaction.execute(
+        "INSERT INTO campaign_products (campaign_id, product_id, created_at) VALUES ($1, $2, $3)",
+        [id, productId, now],
+      );
+    }
 
-  const campaign = getAffiliateCampaign(db, id);
-  insertAuditLog(db, {
-    actor: input.actor,
-    action: "affiliate_campaign.created",
-    entityType: "campaign",
-    entityId: campaign.id,
-    before: null,
-    after: campaign,
+    const campaign = await getAffiliateCampaign(transaction, id);
+    await insertAuditLogAsync(transaction, {
+      actor: input.actor,
+      action: "affiliate_campaign.created",
+      entityType: "campaign",
+      entityId: campaign.id,
+      before: null,
+      after: campaign,
+    });
+    return campaign;
   });
-  return campaign;
 }
 
-export function getAffiliateCampaign(db: AppDatabase, id: string): CampaignRecord {
-  const row = db.prepare("SELECT * FROM campaigns WHERE id = $1").get(required(id, "Campaign id")) as CampaignRow | undefined;
+export async function getAffiliateCampaign(db: AppDatabase, id: string): Promise<CampaignRecord> {
+  const row = await db.queryOne<CampaignRow>("SELECT * FROM campaigns WHERE id = $1", [required(id, "Campaign id")]);
 
   if (!row) {
     throw new Error(`Campaign not found: ${id}`);
   }
 
-  return mapCampaign(db, row);
+  return mapCampaign(row, await campaignProductIds(db, row.id));
 }
 
-export function createAffiliateLink(
+export async function createAffiliateLink(
   db: AppDatabase,
   input: {
     actor: AuditActor;
@@ -184,9 +189,11 @@ export function createAffiliateLink(
     creatorId: string;
     code?: string;
   },
-): AffiliateLinkRecord {
-  const campaign = getAffiliateCampaign(db, input.campaignId);
-  const creator = getCreatorProfile(db, input.creatorId);
+): Promise<AffiliateLinkRecord> {
+  const [campaign, creator] = await Promise.all([
+    getAffiliateCampaign(db, input.campaignId),
+    getCreatorProfile(db, input.creatorId),
+  ]);
 
   if (!campaignIsActive(campaign)) {
     throw new Error("Affiliate links can only be created for active campaigns.");
@@ -200,26 +207,29 @@ export function createAffiliateLink(
   const code = normalizeAffiliateCode(input.code ?? `${creator.handle}-${randomUUID().slice(0, 6)}`);
   const id = randomUUID();
 
-  db.prepare(
-    `INSERT INTO affiliate_links (
-      id, campaign_id, creator_id, code, url, status, created_at, updated_at
-    ) VALUES ($1, $2, $3, $4, $5, 'active', $6, $7)`,
-  ).run(id, campaign.id, creator.id, code, `/r/${encodeURIComponent(code)}`, now, now);
+  return await db.transaction(async (transaction) => {
+    await transaction.execute(
+      `INSERT INTO affiliate_links (
+        id, campaign_id, creator_id, code, url, status, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, 'active', $6, $7)`,
+      [id, campaign.id, creator.id, code, `/r/${encodeURIComponent(code)}`, now, now],
+    );
 
-  const link = getAffiliateLink(db, id);
-  insertAuditLog(db, {
-    actor: input.actor,
-    action: "affiliate_link.created",
-    entityType: "affiliate_link",
-    entityId: link.id,
-    before: null,
-    after: link,
+    const link = await getAffiliateLink(transaction, id);
+    await insertAuditLogAsync(transaction, {
+      actor: input.actor,
+      action: "affiliate_link.created",
+      entityType: "affiliate_link",
+      entityId: link.id,
+      before: null,
+      after: link,
+    });
+    return link;
   });
-  return link;
 }
 
-export function getAffiliateLink(db: AppDatabase, id: string): AffiliateLinkRecord {
-  const row = db.prepare("SELECT * FROM affiliate_links WHERE id = $1").get(required(id, "Affiliate link id")) as AffiliateLinkRow | undefined;
+export async function getAffiliateLink(db: AppDatabase, id: string): Promise<AffiliateLinkRecord> {
+  const row = await db.queryOne<AffiliateLinkRow>("SELECT * FROM affiliate_links WHERE id = $1", [required(id, "Affiliate link id")]);
 
   if (!row) {
     throw new Error(`Affiliate link not found: ${id}`);
@@ -228,32 +238,31 @@ export function getAffiliateLink(db: AppDatabase, id: string): AffiliateLinkReco
   return mapAffiliateLink(row);
 }
 
-export function affiliateLinkByCode(db: AppDatabase, code: string): AffiliateLinkRecord | undefined {
+export async function affiliateLinkByCode(db: AppDatabase, code: string): Promise<AffiliateLinkRecord | undefined> {
   const normalized = tryNormalizeAffiliateCode(code);
 
   if (!normalized) {
     return undefined;
   }
 
-  const row = db.prepare("SELECT * FROM affiliate_links WHERE code = $1").get(normalized) as AffiliateLinkRow | undefined;
+  const row = await db.queryOne<AffiliateLinkRow>("SELECT * FROM affiliate_links WHERE code = $1", [normalized]);
   return row ? mapAffiliateLink(row) : undefined;
 }
 
-export function affiliateLinkTargetByCode(db: AppDatabase, code: string): AffiliateLinkTarget | undefined {
-  const link = affiliateLinkByCode(db, code);
+export async function affiliateLinkTargetByCode(db: AppDatabase, code: string): Promise<AffiliateLinkTarget | undefined> {
+  const link = await affiliateLinkByCode(db, code);
 
   if (!link || link.status !== "active") {
     return undefined;
   }
 
-  const campaign = getAffiliateCampaign(db, link.campaignId);
+  const campaign = await getAffiliateCampaign(db, link.campaignId);
 
   if (!campaignIsActive(campaign)) {
     return undefined;
   }
 
-  const row = db
-    .prepare(
+  const row = await db.queryOne<{ store_slug: string; product_id: string }>(
       `SELECT stores.slug AS store_slug, products.id AS product_id
        FROM campaign_products
        INNER JOIN products ON products.id = campaign_products.product_id
@@ -266,27 +275,27 @@ export function affiliateLinkTargetByCode(db: AppDatabase, code: string): Affili
          AND product_variants.quantity_available > product_variants.reserved_quantity
        ORDER BY campaign_products.created_at ASC
        LIMIT 1`,
-    )
-    .get(campaign.id) as { store_slug: string; product_id: string } | undefined;
+      [campaign.id],
+    );
 
   return row ? { campaign, link, storeSlug: row.store_slug, productId: row.product_id } : undefined;
 }
 
-export function recordAffiliateClick(db: AppDatabase, code: string, metadata: Record<string, unknown> = {}): AttributionEventRecord | undefined {
-  const target = affiliateLinkTargetByCode(db, code);
+export async function recordAffiliateClick(db: AppDatabase, code: string, metadata: Record<string, unknown> = {}): Promise<AttributionEventRecord | undefined> {
+  const target = await affiliateLinkTargetByCode(db, code);
 
   if (!target) {
     return undefined;
   }
 
-  return recordAttributionEvent(db, {
+  return await recordAttributionEvent(db, {
     affiliateLinkId: target.link.id,
     eventType: "click",
     metadata: { ...metadata, code: target.link.code, campaignId: target.campaign.id },
   });
 }
 
-export function attributeOrderToAffiliateLink(
+export async function attributeOrderToAffiliateLink(
   db: AppDatabase,
   input: {
     actor: AuditActor;
@@ -294,50 +303,55 @@ export function attributeOrderToAffiliateLink(
     orderId: string;
     buyerId?: string;
   },
-): { orderId: string; event: AttributionEventRecord } {
-  const link = getAffiliateLink(db, input.affiliateLinkId);
-  const campaign = getAffiliateCampaign(db, link.campaignId);
+): Promise<{ orderId: string; event: AttributionEventRecord }> {
+  return await db.transaction(async (transaction) => {
+    const link = await getAffiliateLink(transaction, input.affiliateLinkId);
+    const campaign = await getAffiliateCampaign(transaction, link.campaignId);
 
-  if (link.status !== "active" || !campaignIsActive(campaign)) {
-    throw new Error("Affiliate link is not active.");
-  }
+    if (link.status !== "active" || !campaignIsActive(campaign)) {
+      throw new Error("Affiliate link is not active.");
+    }
 
-  const before = getOrder(db, input.orderId);
+    const before = await getOrder(transaction, input.orderId);
 
-  if (input.buyerId && before.buyerId !== input.buyerId) {
-    throw new Error("Affiliate attribution buyer does not match this order.");
-  }
+    if (input.buyerId && before.buyerId !== input.buyerId) {
+      throw new Error("Affiliate attribution buyer does not match this order.");
+    }
 
-  if (before.attributionId && before.attributionId !== link.id) {
-    throw new Error("Order is already attributed to a different affiliate link.");
-  }
+    if (before.attributionId && before.attributionId !== link.id) {
+      throw new Error("Order is already attributed to a different affiliate link.");
+    }
 
-  assertOrderMatchesCampaign(db, campaign.id, before.id);
+    await assertOrderMatchesCampaign(transaction, campaign.id, before.id);
 
-  if (!before.attributionId) {
-    db.prepare("UPDATE orders SET attribution_id = $1, updated_at = $2 WHERE id = $3").run(link.id, new Date().toISOString(), before.id);
-    insertAuditLog(db, {
-      actor: input.actor,
-      action: "creator_order_attributed",
-      entityType: "order",
-      entityId: before.id,
-      before,
-      after: getOrder(db, before.id),
+    if (!before.attributionId) {
+      await transaction.execute(
+        "UPDATE orders SET attribution_id = $1, updated_at = $2 WHERE id = $3",
+        [link.id, new Date().toISOString(), before.id],
+      );
+      await insertAuditLogAsync(transaction, {
+        actor: input.actor,
+        action: "creator_order_attributed",
+        entityType: "order",
+        entityId: before.id,
+        before,
+        after: await getOrder(transaction, before.id),
+      });
+    }
+
+    const event = await recordAttributionEvent(transaction, {
+      affiliateLinkId: link.id,
+      buyerId: input.buyerId ?? before.buyerId,
+      orderId: before.id,
+      eventType: "order_created",
+      metadata: { campaignId: campaign.id, code: link.code },
     });
-  }
 
-  const event = recordAttributionEvent(db, {
-    affiliateLinkId: link.id,
-    buyerId: input.buyerId ?? before.buyerId,
-    orderId: before.id,
-    eventType: "order_created",
-    metadata: { campaignId: campaign.id, code: link.code },
+    return { orderId: before.id, event };
   });
-
-  return { orderId: before.id, event };
 }
 
-export function recordAttributionEvent(
+export async function recordAttributionEvent(
   db: AppDatabase,
   input: {
     affiliateLinkId: string;
@@ -346,31 +360,36 @@ export function recordAttributionEvent(
     orderId?: string;
     metadata?: Record<string, unknown>;
   },
-): AttributionEventRecord {
+): Promise<AttributionEventRecord> {
   if (!isAttributionEventType(input.eventType)) {
     throw new Error(`Invalid attribution event type: ${input.eventType}`);
   }
 
-  getAffiliateLink(db, input.affiliateLinkId);
+  await getAffiliateLink(db, input.affiliateLinkId);
 
   const id = randomUUID();
   const createdAt = new Date().toISOString();
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO attribution_events (
       id, affiliate_link_id, buyer_id, order_id, event_type, metadata_json, created_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-  ).run(id, input.affiliateLinkId, input.buyerId ?? null, input.orderId ?? null, input.eventType, JSON.stringify(input.metadata ?? {}), createdAt);
+    [id, input.affiliateLinkId, input.buyerId ?? null, input.orderId ?? null, input.eventType, JSON.stringify(input.metadata ?? {}), createdAt],
+  );
 
-  return getAttributionEvent(db, id);
+  return await getAttributionEvent(db, id);
 }
 
-export function attributionEventsForOrder(db: AppDatabase, orderId: string): AttributionEventRecord[] {
-  return (db.prepare("SELECT * FROM attribution_events WHERE order_id = $1 ORDER BY rowid ASC").all(required(orderId, "Order id")) as AttributionEventRow[]).map(mapAttributionEvent);
+export async function attributionEventsForOrder(db: AppDatabase, orderId: string): Promise<AttributionEventRecord[]> {
+  const rows = await db.query<AttributionEventRow>(
+    "SELECT * FROM attribution_events WHERE order_id = $1 ORDER BY rowid ASC",
+    [required(orderId, "Order id")],
+  );
+  return rows.map(mapAttributionEvent);
 }
 
-function getAttributionEvent(db: AppDatabase, id: string): AttributionEventRecord {
-  const row = db.prepare("SELECT * FROM attribution_events WHERE id = $1").get(id) as AttributionEventRow | undefined;
+async function getAttributionEvent(db: AppDatabase, id: string): Promise<AttributionEventRecord> {
+  const row = await db.queryOne<AttributionEventRow>("SELECT * FROM attribution_events WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Attribution event not found: ${id}`);
@@ -379,8 +398,12 @@ function getAttributionEvent(db: AppDatabase, id: string): AttributionEventRecor
   return mapAttributionEvent(row);
 }
 
-function campaignProductIds(db: AppDatabase, campaignId: string): string[] {
-  return (db.prepare("SELECT product_id FROM campaign_products WHERE campaign_id = $1 ORDER BY created_at ASC").all(campaignId) as Array<{ product_id: string }>).map((row) => row.product_id);
+async function campaignProductIds(db: AppDatabase, campaignId: string): Promise<string[]> {
+  const rows = await db.query<{ product_id: string }>(
+    "SELECT product_id FROM campaign_products WHERE campaign_id = $1 ORDER BY created_at ASC",
+    [campaignId],
+  );
+  return rows.map((row) => row.product_id);
 }
 
 function assertMerchantActor(actor: AuditActor, ownerUserId: string): void {
@@ -419,9 +442,8 @@ function assertCampaignWindow(startsAt: string | undefined, endsAt: string | und
   }
 }
 
-function assertProductCanJoinCampaign(db: AppDatabase, merchantId: string, productId: string): void {
-  const row = db
-    .prepare(
+async function assertProductCanJoinCampaign(db: AppDatabase, merchantId: string, productId: string): Promise<void> {
+  const row = await db.queryOne<{ status: string; sellable_variants: number }>(
       `SELECT products.status AS status, COUNT(product_variants.id) AS sellable_variants
        FROM products
        INNER JOIN stores ON stores.id = products.store_id
@@ -430,8 +452,8 @@ function assertProductCanJoinCampaign(db: AppDatabase, merchantId: string, produ
          AND product_variants.quantity_available > product_variants.reserved_quantity
        WHERE products.id = $1 AND stores.merchant_id = $2
        GROUP BY products.id`,
-    )
-    .get(productId, merchantId) as { status: string; sellable_variants: number } | undefined;
+      [productId, merchantId],
+    );
 
   if (!row) {
     throw new Error("Campaign products must belong to the merchant.");
@@ -442,17 +464,16 @@ function assertProductCanJoinCampaign(db: AppDatabase, merchantId: string, produ
   }
 }
 
-function assertOrderMatchesCampaign(db: AppDatabase, campaignId: string, orderId: string): void {
-  const row = db
-    .prepare(
+async function assertOrderMatchesCampaign(db: AppDatabase, campaignId: string, orderId: string): Promise<void> {
+  const row = await db.queryOne<{ count: number }>(
       `SELECT COUNT(*) AS count
        FROM order_items
        INNER JOIN campaign_products ON campaign_products.product_id = order_items.product_id
        WHERE order_items.order_id = $1 AND campaign_products.campaign_id = $2`,
-    )
-    .get(orderId, campaignId) as { count: number };
+      [orderId, campaignId],
+    );
 
-  if (row.count === 0) {
+  if (!row || row.count === 0) {
     throw new Error("Order does not contain a product from this affiliate campaign.");
   }
 }
@@ -480,7 +501,7 @@ function tryNormalizeAffiliateCode(value: string): string | undefined {
   }
 }
 
-function mapCampaign(db: AppDatabase, row: CampaignRow): CampaignRecord {
+function mapCampaign(row: CampaignRow, productIds: string[]): CampaignRecord {
   if (!isCampaignCommissionType(row.commission_type)) {
     throw new Error(`Invalid campaign commission type: ${row.commission_type}`);
   }
@@ -498,7 +519,7 @@ function mapCampaign(db: AppDatabase, row: CampaignRow): CampaignRecord {
     status: row.status,
     startsAt: row.starts_at ?? undefined,
     endsAt: row.ends_at ?? undefined,
-    productIds: campaignProductIds(db, row.id),
+    productIds,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

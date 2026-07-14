@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 
 import { findUserByPhoneNumber, getMerchant, getUser, merchantForOwner, type MerchantRecord, type UserRecord } from "./commerce";
-import { runInTransaction, type AppDatabase } from "./db";
+import type { AppDatabase } from "./db";
 
 const SELLER_SESSION_COOKIE = "neo_seller_session";
 const CHALLENGE_TTL_MS = 15 * 60 * 1000;
@@ -65,10 +65,11 @@ export async function createSellerAuthChallenge(db: AppDatabase, phoneNumber: st
   const id = randomUUID();
   const expiresAt = new Date(now.getTime() + CHALLENGE_TTL_MS).toISOString();
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO seller_auth_challenges (id, user_id, merchant_id, phone_number, token_hash, expires_at, consumed_at, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, NULL, $7)`,
-  ).run(id, user.id, merchant.id, user.phoneNumber, hashToken(token), expiresAt, now.toISOString());
+    [id, user.id, merchant.id, user.phoneNumber, hashToken(token), expiresAt, now.toISOString()],
+  );
 
   return {
     id,
@@ -81,32 +82,40 @@ export async function createSellerAuthChallenge(db: AppDatabase, phoneNumber: st
   };
 }
 
-export function verifySellerAuthChallenge(db: AppDatabase, token: string): SellerSessionRecord {
+export async function verifySellerAuthChallenge(db: AppDatabase, token: string): Promise<SellerSessionRecord> {
   const tokenHash = hashToken(required(token, "Magic link token"));
-  const challenge = db
-    .prepare(
+  return await db.transaction(async (transaction) => {
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const challenge = await transaction.queryOne<SellerAuthChallengeRow>(
       `SELECT * FROM seller_auth_challenges
        WHERE token_hash = $1 AND consumed_at IS NULL AND expires_at > $2
        LIMIT 1`,
-    )
-    .get(tokenHash, new Date().toISOString()) as SellerAuthChallengeRow | undefined;
+      [tokenHash, nowIso],
+    );
 
-  if (!challenge) {
-    throw new Error("Magic link is invalid or expired.");
-  }
+    if (!challenge) {
+      throw new Error("Magic link is invalid or expired.");
+    }
 
-  return runInTransaction(db, () => {
-    const now = new Date();
     const sessionId = randomUUID();
     const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
 
-    db.prepare("UPDATE seller_auth_challenges SET consumed_at = $1 WHERE id = $2").run(now.toISOString(), challenge.id);
-    db.prepare(
+    const claimed = await transaction.execute(
+      "UPDATE seller_auth_challenges SET consumed_at = $1 WHERE id = $2 AND consumed_at IS NULL AND expires_at > $3",
+      [nowIso, challenge.id, nowIso],
+    );
+    if (Number(claimed.changes) !== 1) {
+      throw new Error("Magic link is invalid or expired.");
+    }
+
+    await transaction.execute(
       `INSERT INTO seller_sessions (id, user_id, merchant_id, expires_at, revoked_at, created_at)
        VALUES ($1, $2, $3, $4, NULL, $5)`,
-    ).run(sessionId, challenge.user_id, challenge.merchant_id, expiresAt, now.toISOString());
+      [sessionId, challenge.user_id, challenge.merchant_id, expiresAt, nowIso],
+    );
 
-    return getSellerSession(db, sessionId);
+    return await getSellerSession(transaction, sessionId);
   });
 }
 
@@ -117,7 +126,7 @@ export async function sellerSessionContext(db: AppDatabase, cookieHeader: string
     return undefined;
   }
 
-  const session = activeSellerSession(db, sessionId);
+  const session = await activeSellerSession(db, sessionId);
 
   if (!session) {
     return undefined;
@@ -143,15 +152,16 @@ export function sellerVerifyPath(challenge: Pick<SellerAuthChallenge, "token">):
   return `/seller/verify?token=${encodeURIComponent(challenge.token)}`;
 }
 
-function activeSellerSession(db: AppDatabase, sessionId: string): SellerSessionRecord | undefined {
-  const row = db
-    .prepare("SELECT * FROM seller_sessions WHERE id = $1 AND revoked_at IS NULL AND expires_at > $2")
-    .get(sessionId, new Date().toISOString()) as SellerSessionRow | undefined;
+async function activeSellerSession(db: AppDatabase, sessionId: string): Promise<SellerSessionRecord | undefined> {
+  const row = await db.queryOne<SellerSessionRow>(
+    "SELECT * FROM seller_sessions WHERE id = $1 AND revoked_at IS NULL AND expires_at > $2",
+    [sessionId, new Date().toISOString()],
+  );
   return row ? mapSession(row) : undefined;
 }
 
-function getSellerSession(db: AppDatabase, sessionId: string): SellerSessionRecord {
-  const row = db.prepare("SELECT * FROM seller_sessions WHERE id = $1").get(sessionId) as SellerSessionRow | undefined;
+async function getSellerSession(db: AppDatabase, sessionId: string): Promise<SellerSessionRecord> {
+  const row = await db.queryOne<SellerSessionRow>("SELECT * FROM seller_sessions WHERE id = $1", [sessionId]);
 
   if (!row) {
     throw new Error(`Seller session not found: ${sessionId}`);

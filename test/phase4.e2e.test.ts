@@ -15,7 +15,7 @@ import { shipmentForOrder } from "../src/shipments";
 
 test("Phase 4 seller dashboard flow creates product, processes order, views payout, and sends follow-up", async () => {
   await withPhase4Db(async (db) => {
-    const fixture = createSellerFixture(db);
+    const fixture = await createSellerFixture(db);
     const server = createAppServer({ db, env: testEnv });
 
     try {
@@ -79,11 +79,11 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
       assert.equal(checkoutResponse.status, 201);
       assert.match(checkoutBody, /Order created/);
 
-      const order = latestOrder(db);
-      const payment = paymentForOrder(db, order.id);
+      const order = await latestOrder(db);
+      const payment = await paymentForOrder(db, order.id);
       assert.ok(payment);
 
-      processPaymentWebhook(db, {
+      await processPaymentWebhook(db, {
         payload: {
           eventId: `phase4-payment-${order.id}`,
           providerReference: payment.providerReference,
@@ -114,8 +114,8 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
         assert.equal(actionResponse.headers.get("location"), `/seller/orders/${order.orderNumber}`);
       }
 
-      const processedOrder = getOrder(db, order.id);
-      const shipment = shipmentForOrder(db, order.id);
+      const processedOrder = await getOrder(db, order.id);
+      const shipment = await shipmentForOrder(db, order.id);
       assert.equal(processedOrder.status, "ready_for_dispatch");
       assert.ok(shipment);
 
@@ -169,13 +169,13 @@ const testEnv: RuntimeEnv = {
   AUTH_SESSION_SECRET: "phase4-session-secret",
 };
 
-function createSellerFixture(db: AppDatabase) {
-  const owner = createUser(db, {
+async function createSellerFixture(db: AppDatabase) {
+  const owner = await createUser(db, {
     phoneNumber: "+2348094440001",
     roles: ["merchant_owner"],
     name: "Phase Seller",
   });
-  const pickupAddress = createAddress(db, {
+  const pickupAddress = await createAddress(db, {
     userId: owner.id,
     recipientName: "Phase Four Store",
     phoneNumber: owner.phoneNumber,
@@ -183,7 +183,7 @@ function createSellerFixture(db: AppDatabase) {
     city: "Ikeja",
     state: "Lagos",
   });
-  const merchant = createMerchant(db, {
+  const merchant = await createMerchant(db, {
     ownerUserId: owner.id,
     businessName: "Phase Four Store",
     category: "fashion",
@@ -193,7 +193,7 @@ function createSellerFixture(db: AppDatabase) {
     kycLevel: "basic",
     status: "active",
   });
-  const store = createStore(db, {
+  const store = await createStore(db, {
     merchantId: merchant.id,
     name: "Phase Four Store",
     slug: `phase-four-store-${merchant.id.slice(0, 8)}`,
@@ -228,10 +228,10 @@ async function sellerCookieFor(db: AppDatabase, baseUrl: string, phoneNumber: st
   return cookie.split(";")[0] ?? "";
 }
 
-function latestOrder(db: AppDatabase) {
+async function latestOrder(db: AppDatabase) {
   const row = db.prepare("SELECT id FROM orders ORDER BY rowid DESC LIMIT 1").get() as { id: string } | undefined;
   assert.ok(row);
-  return getOrder(db, row.id);
+  return await getOrder(db, row.id);
 }
 
 async function withPhase4Db(fn: (db: AppDatabase) => Promise<void>): Promise<void> {

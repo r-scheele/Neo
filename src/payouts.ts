@@ -64,9 +64,9 @@ export type PayoutLedger = {
 export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: string): Promise<PayoutLedger> {
   // ponytail: sync-on-read is enough for MVP; move to payment/dispute jobs when payout volume matters.
   const riskHoldReason = await payoutHoldReasonForMerchant(db, merchantId);
-  const items = (await ordersForMerchant(db, merchantId))
-    .map((order) => {
-      const payment = paymentForOrder(db, order.id);
+  const items = (await Promise.all((await ordersForMerchant(db, merchantId))
+    .map(async (order) => {
+      const payment = await paymentForOrder(db, order.id);
 
       if (payment?.status !== "confirmed") {
         return undefined;
@@ -77,7 +77,7 @@ export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: strin
         payment,
         payout: ensureMerchantPayout(db, order, payment, riskHoldReason),
       };
-    })
+    })))
     .filter((item): item is PayoutLedgerItem => Boolean(item))
     .sort((left, right) => payoutRank(left.payout.status) - payoutRank(right.payout.status) || right.order.updatedAt.localeCompare(left.order.updatedAt));
 
@@ -87,21 +87,21 @@ export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: strin
   };
 }
 
-export function creatorPayoutForOrder(db: AppDatabase, orderId: string): PayoutRecord | undefined {
-  const order = getOrder(db, orderId);
+export async function creatorPayoutForOrder(db: AppDatabase, orderId: string): Promise<PayoutRecord | undefined> {
+  const order = await getOrder(db, orderId);
 
   if (!order.attributionId) {
     return undefined;
   }
 
-  const payment = paymentForOrder(db, order.id);
+  const payment = await paymentForOrder(db, order.id);
 
   if (payment?.status !== "confirmed") {
     return undefined;
   }
 
-  const link = getAffiliateLink(db, order.attributionId);
-  const campaign = getAffiliateCampaign(db, link.campaignId);
+  const link = await getAffiliateLink(db, order.attributionId);
+  const campaign = await getAffiliateCampaign(db, link.campaignId);
   const inferred = inferCreatorPayout(order, latestReturnCaseForOrder(db, order.id) !== undefined);
 
   return ensureOrderPayout(db, {
@@ -117,18 +117,18 @@ export function creatorPayoutForOrder(db: AppDatabase, orderId: string): PayoutR
   });
 }
 
-export function creatorPayoutsForCreator(db: AppDatabase, creatorId: string): PayoutRecord[] {
-  const rows = db
-    .prepare(
+export async function creatorPayoutsForCreator(db: AppDatabase, creatorId: string): Promise<PayoutRecord[]> {
+  const rows = await db.query<{ id: string }>(
       `SELECT orders.id
        FROM orders
        INNER JOIN affiliate_links ON affiliate_links.id = orders.attribution_id
        WHERE affiliate_links.creator_id = $1
        ORDER BY orders.updated_at DESC, orders.created_at DESC`,
-    )
-    .all(creatorId) as Array<{ id: string }>;
+      [creatorId],
+    );
 
-  return rows.map((row) => creatorPayoutForOrder(db, row.id)).filter((payout): payout is PayoutRecord => Boolean(payout));
+  return (await Promise.all(rows.map(async (row) => await creatorPayoutForOrder(db, row.id))))
+    .filter((payout): payout is PayoutRecord => Boolean(payout));
 }
 
 export function calculateCreatorCommission(

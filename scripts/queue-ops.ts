@@ -12,26 +12,26 @@ runMigrations(db);
 
 try {
   if (command === "inspect") {
-    console.log(JSON.stringify(queueSnapshot(db), null, 2));
+    console.log(JSON.stringify(await queueSnapshot(db), null, 2));
   } else if (command === "show-inbox" && id) {
-    console.log(JSON.stringify(getInboxEvent(db, id), null, 2));
+    console.log(JSON.stringify(await getInboxEvent(db, id), null, 2));
   } else if (command === "show-outbox" && id) {
-    console.log(JSON.stringify(getOutboxCommand(db, id), null, 2));
+    console.log(JSON.stringify(await getOutboxCommand(db, id), null, 2));
   } else if (command === "replay-inbox" && id) {
-    console.log(JSON.stringify(replayInboxEvent(db, id, { actorType: "admin", actorId }), null, 2));
+    console.log(JSON.stringify(await replayInboxEvent(db, id, { actorType: "admin", actorId }), null, 2));
   } else if (command === "replay-outbox" && id) {
-    console.log(JSON.stringify(replayOutboxCommand(db, id, { actorType: "admin", actorId }), null, 2));
+    console.log(JSON.stringify(await replayOutboxCommand(db, id, { actorType: "admin", actorId }), null, 2));
   } else if (command === "reconcile-succeeded" && id) {
-    console.log(JSON.stringify(reconcileProviderCommandSucceeded(db, id, {
+    console.log(JSON.stringify(await reconcileProviderCommandSucceeded(db, id, {
       providerReference, note, actor: { actorType: "admin", actorId },
     }), null, 2));
   } else if (command === "reconcile-failed" && id) {
-    console.log(JSON.stringify(resolveOutboxReconciliation(db, id, {
+    console.log(JSON.stringify(await resolveOutboxReconciliation(db, id, {
       outcome: "failed", providerReference, note, actor: { actorType: "admin", actorId },
     }), null, 2));
   } else {
     throw new Error("Usage: queue:ops inspect | show-inbox <id> | show-outbox <id> | replay-inbox <id> | replay-outbox <id> | reconcile-succeeded <id> --provider-reference=<ref> --note=<note> | reconcile-failed <id> --note=<note> [--actor=<admin-id>]");
   }
 } finally {
-  db.close();
+  await db.close();
 }

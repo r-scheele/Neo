@@ -16,15 +16,15 @@ import {
 } from "../src/commerce";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
 
-test("creates user, address, merchant, and store records", () => {
-  withDatabase((db) => {
-    const owner = createUser(db, {
+test("creates user, address, merchant, and store records", async () => {
+  await withDatabaseAsync(async (db) => {
+    const owner = await createUser(db, {
       phoneNumber: "+2348012345678",
       name: "Ada Seller",
       roles: ["buyer", "merchant_owner"],
       defaultLocation: "Lagos",
     });
-    const address = createAddress(db, {
+    const address = await createAddress(db, {
       userId: owner.id,
       recipientName: "Ada Seller",
       phoneNumber: owner.phoneNumber,
@@ -32,14 +32,14 @@ test("creates user, address, merchant, and store records", () => {
       city: "Ikeja",
       state: "Lagos",
     });
-    const merchant = createMerchant(db, {
+    const merchant = await createMerchant(db, {
       ownerUserId: owner.id,
       businessName: "Ada Beauty Store",
       category: "beauty",
       whatsappNumber: owner.phoneNumber,
       pickupAddressId: address.id,
     });
-    const store = createStore(db, {
+    const store = await createStore(db, {
       merchantId: merchant.id,
       name: "Ada Beauty Store",
       slug: "ada-beauty-store",
@@ -56,11 +56,10 @@ test("creates user, address, merchant, and store records", () => {
   });
 });
 
-test("rejects invalid roles before writing users", () => {
-  withDatabase((db) => {
-    assert.throws(
-      () =>
-        createUser(db, {
+test("rejects invalid roles before writing users", async () => {
+  await withDatabaseAsync(async (db) => {
+    await assert.rejects(
+      async () => await createUser(db, {
           phoneNumber: "+2348012345678",
           roles: ["admin" as never],
         }),
@@ -69,11 +68,10 @@ test("rejects invalid roles before writing users", () => {
   });
 });
 
-test("enforces merchant owner foreign key", () => {
-  withDatabase((db) => {
-    assert.throws(
-      () =>
-        createMerchant(db, {
+test("enforces merchant owner foreign key", async () => {
+  await withDatabaseAsync(async (db) => {
+    await assert.rejects(
+      async () => await createMerchant(db, {
           ownerUserId: "missing-user",
           businessName: "No Owner Store",
           category: "fashion",
@@ -86,11 +84,11 @@ test("enforces merchant owner foreign key", () => {
 
 test("audits merchant status changes", async () => {
   await withDatabaseAsync(async (db) => {
-    const owner = createUser(db, {
+    const owner = await createUser(db, {
       phoneNumber: "+2348012345678",
       roles: ["merchant_owner"],
     });
-    const merchant = createMerchant(db, {
+    const merchant = await createMerchant(db, {
       ownerUserId: owner.id,
       businessName: "Ada Beauty Store",
       category: "beauty",

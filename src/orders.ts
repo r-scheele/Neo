@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 
-import { type AuditActor, insertAuditLog } from "./audit";
+import { type AuditActor, insertAuditLogAsync } from "./audit";
 import { getProductVariant, releaseReservedInventory, reserveInventory } from "./catalog";
-import { runInTransaction, type AppDatabase } from "./db";
+import type { AppDatabase } from "./db";
 import {
   type CartStatus,
   type Currency,
@@ -120,30 +120,31 @@ export type OrderRecord = {
   items: OrderItemRecord[];
 };
 
-export function createCart(
+export async function createCart(
   db: AppDatabase,
   input: {
     buyerId: string;
     merchantId: string;
     sourceChannel?: SourceChannel;
   },
-): CartRecord {
+): Promise<CartRecord> {
   const now = new Date().toISOString();
   const id = randomUUID();
   const sourceChannel = input.sourceChannel ?? "whatsapp";
 
   assertSourceChannel(sourceChannel);
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO carts (id, buyer_id, merchant_id, status, source_channel, created_at, updated_at)
      VALUES ($1, $2, $3, 'active', $4, $5, $6)`,
-  ).run(id, input.buyerId, input.merchantId, sourceChannel, now, now);
+    [id, input.buyerId, input.merchantId, sourceChannel, now, now],
+  );
 
-  return getCart(db, id);
+  return await getCart(db, id);
 }
 
-export function getCart(db: AppDatabase, id: string): CartRecord {
-  const row = db.prepare("SELECT * FROM carts WHERE id = $1").get(id) as CartRow | undefined;
+export async function getCart(db: AppDatabase, id: string): Promise<CartRecord> {
+  const row = await db.queryOne<CartRow>("SELECT * FROM carts WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Cart not found: ${id}`);
@@ -152,7 +153,7 @@ export function getCart(db: AppDatabase, id: string): CartRecord {
   return mapCart(row);
 }
 
-export function createOrderFromVariant(
+export async function createOrderFromVariant(
   db: AppDatabase,
   input: {
     buyerId: string;
@@ -167,10 +168,10 @@ export function createOrderFromVariant(
     discount?: number;
     actor: AuditActor;
   },
-): OrderRecord {
+): Promise<OrderRecord> {
   assertPositiveQuantity(input.quantity, "Order quantity");
 
-  const sale = saleVariant(db, input.productVariantId);
+  const sale = await saleVariant(db, input.productVariantId);
 
   if (sale.store_id !== input.storeId) {
     throw new Error("Product variant does not belong to the selected store.");
@@ -190,45 +191,47 @@ export function createOrderFromVariant(
   const orderId = randomUUID();
   const orderNumber = createOrderReference();
 
-  return runInTransaction(db, () => {
-    db.prepare(
+  return await db.transaction(async (transaction) => {
+    await transaction.execute(
       `INSERT INTO orders (
         id, order_number, buyer_id, merchant_id, store_id, cart_id, status,
         subtotal, delivery_fee, service_fee, discount, total, currency,
         payment_id, shipment_id, attribution_id, delivery_address_id, created_at, updated_at
       ) VALUES ($1, $2, $3, $4, $5, $6, 'awaiting_payment', $7, $8, $9, $10, $11, $12, NULL, NULL, NULL, $13, $14, $15)`,
-    ).run(
-      orderId,
-      orderNumber,
-      input.buyerId,
-      input.merchantId,
-      input.storeId,
-      input.cartId ?? null,
-      totals.subtotal,
-      totals.deliveryFee,
-      totals.serviceFee,
-      totals.discount,
-      totals.total,
-      sale.currency,
-      input.deliveryAddressId ?? null,
-      now,
-      now,
+      [
+        orderId,
+        orderNumber,
+        input.buyerId,
+        input.merchantId,
+        input.storeId,
+        input.cartId ?? null,
+        totals.subtotal,
+        totals.deliveryFee,
+        totals.serviceFee,
+        totals.discount,
+        totals.total,
+        sale.currency,
+        input.deliveryAddressId ?? null,
+        now,
+        now,
+      ],
     );
 
-    db.prepare(
+    await transaction.execute(
       `INSERT INTO order_items (
         id, order_id, product_id, product_variant_id, title_snapshot, price_snapshot, quantity, image_snapshot, return_eligible, created_at
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9)`,
-    ).run(randomUUID(), orderId, sale.product_id, sale.variant_id, sale.product_title, sale.price, input.quantity, firstImage(sale.images_json), now);
+      [randomUUID(), orderId, sale.product_id, sale.variant_id, sale.product_title, sale.price, input.quantity, firstImage(sale.images_json), now],
+    );
 
-    reserveInventory(db, sale.variant_id, input.quantity, orderId);
+    await reserveInventory(transaction, sale.variant_id, input.quantity, orderId);
 
     if (input.cartId) {
-      updateCartStatus(db, input.cartId, "converted");
+      await updateCartStatus(transaction, input.cartId, "converted");
     }
 
-    const order = getOrder(db, orderId);
-    insertAuditLog(db, {
+    const order = await getOrder(transaction, orderId);
+    await insertAuditLogAsync(transaction, {
       actor: input.actor,
       action: "order.created",
       entityType: "order",
@@ -240,14 +243,14 @@ export function createOrderFromVariant(
   });
 }
 
-export function getOrder(db: AppDatabase, id: string): OrderRecord {
-  const row = db.prepare("SELECT * FROM orders WHERE id = $1").get(id) as OrderRow | undefined;
+export async function getOrder(db: AppDatabase, id: string): Promise<OrderRecord> {
+  const row = await db.queryOne<OrderRow>("SELECT * FROM orders WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Order not found: ${id}`);
   }
 
-  return mapOrder(row, orderItems(db, id));
+  return mapOrder(row, await orderItems(db, id));
 }
 
 export async function getOrderByNumber(db: AppDatabase, orderNumber: string): Promise<OrderRecord | undefined> {
@@ -303,24 +306,24 @@ export async function ordersForMerchant(
   }));
 }
 
-export function transitionOrderStatus(db: AppDatabase, orderId: string, nextStatus: OrderStatus, actor: AuditActor): OrderRecord {
+export async function transitionOrderStatus(db: AppDatabase, orderId: string, nextStatus: OrderStatus, actor: AuditActor): Promise<OrderRecord> {
   assertOrderStatus(nextStatus);
 
-  const before = getOrder(db, orderId);
+  const before = await getOrder(db, orderId);
   const allowed = ORDER_STATUS_TRANSITIONS[before.status] ?? [];
 
   if (!allowed.includes(nextStatus)) {
     throw new Error(`Cannot move order from ${before.status} to ${nextStatus}.`);
   }
 
-  return runInTransaction(db, () => {
+  return await db.transaction(async (transaction) => {
     if (nextStatus === "cancelled") {
-      releaseOrderReservations(db, before);
+      await releaseOrderReservations(transaction, before);
     }
 
-    db.prepare("UPDATE orders SET status = $1, updated_at = $2 WHERE id = $3").run(nextStatus, new Date().toISOString(), orderId);
-    const after = getOrder(db, orderId);
-    insertAuditLog(db, {
+    await transaction.execute("UPDATE orders SET status = $1, updated_at = $2 WHERE id = $3", [nextStatus, new Date().toISOString(), orderId]);
+    const after = await getOrder(transaction, orderId);
+    await insertAuditLogAsync(transaction, {
       actor,
       action: "order.status_changed",
       entityType: "order",
@@ -389,32 +392,31 @@ const ORDER_STATUS_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   disputed: ["refund_requested", "refunded"],
 };
 
-function releaseOrderReservations(db: AppDatabase, order: OrderRecord): void {
+async function releaseOrderReservations(db: AppDatabase, order: OrderRecord): Promise<void> {
   for (const item of order.items) {
-    const variant = getProductVariant(db, item.productVariantId);
+    const variant = await getProductVariant(db, item.productVariantId);
     const quantityToRelease = Math.min(item.quantity, variant.reservedQuantity);
 
     if (quantityToRelease > 0) {
-      releaseReservedInventory(db, item.productVariantId, quantityToRelease, order.id);
+      await releaseReservedInventory(db, item.productVariantId, quantityToRelease, order.id);
     }
   }
 }
 
-function updateCartStatus(db: AppDatabase, cartId: string, status: CartStatus): CartRecord {
+async function updateCartStatus(db: AppDatabase, cartId: string, status: CartStatus): Promise<CartRecord> {
   assertCartStatus(status);
-  db.prepare("UPDATE carts SET status = $1, updated_at = $2 WHERE id = $3").run(status, new Date().toISOString(), cartId);
-  return getCart(db, cartId);
+  await db.execute("UPDATE carts SET status = $1, updated_at = $2 WHERE id = $3", [status, new Date().toISOString(), cartId]);
+  return await getCart(db, cartId);
 }
 
-function orderItems(db: AppDatabase, orderId: string): OrderItemRecord[] {
-  return (db.prepare(ORDER_ITEMS_SQL).all(orderId) as OrderItemRow[]).map(mapOrderItem);
+async function orderItems(db: AppDatabase, orderId: string): Promise<OrderItemRecord[]> {
+  return (await db.query<OrderItemRow>(ORDER_ITEMS_SQL, [orderId])).map(mapOrderItem);
 }
 
 const ORDER_ITEMS_SQL = "SELECT * FROM order_items WHERE order_id = $1 ORDER BY rowid ASC";
 
-function saleVariant(db: AppDatabase, variantId: string): SaleVariantRow {
-  const row = db
-    .prepare(
+async function saleVariant(db: AppDatabase, variantId: string): Promise<SaleVariantRow> {
+  const row = await db.queryOne<SaleVariantRow>(
       `SELECT
         products.id AS product_id,
         products.title AS product_title,
@@ -430,8 +432,8 @@ function saleVariant(db: AppDatabase, variantId: string): SaleVariantRow {
       INNER JOIN products ON products.id = product_variants.product_id
       INNER JOIN stores ON stores.id = products.store_id
       WHERE product_variants.id = $1`,
-    )
-    .get(variantId) as SaleVariantRow | undefined;
+      [variantId],
+    );
 
   if (!row) {
     throw new Error(`Product variant not found: ${variantId}`);

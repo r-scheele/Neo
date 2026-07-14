@@ -60,7 +60,7 @@ export async function openReturnCase(
   }
 
   return await db.transaction(async () => {
-    const order = getOrder(db, input.orderId);
+    const order = await getOrder(db, input.orderId);
     const buyer = await getUser(db, order.buyerId);
 
     if (!samePhoneNumber(buyer.phoneNumber, input.buyerPhoneNumber)) {
@@ -97,7 +97,7 @@ export async function openReturnCase(
 
     const returnCase = getReturnCase(db, id);
     const actor: AuditActor = { actorType: "user", actorId: order.buyerId };
-    transitionOrderStatus(db, order.id, "disputed", actor);
+    await transitionOrderStatus(db, order.id, "disputed", actor);
     insertAuditLog(db, {
       actor,
       action: "return_case.opened",

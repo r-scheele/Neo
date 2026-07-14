@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AuditActor } from "./audit";
-import { runInTransaction, type AppDatabase } from "./db";
+import type { AppDatabase } from "./db";
 import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverShipmentBookingCommand, processTrackingWebhookEvent, recoverShipmentBookingCommand, type LogisticsBookCommandPayload, type LogisticsProvider, type LogisticsShipmentBooking, type LogisticsTrackingWebhookEvent } from "./shipments";
@@ -54,9 +54,9 @@ export function createOutboxWhatsAppProvider(
     name: provider.name,
     verifyWebhookSignature: provider.verifyWebhookSignature.bind(provider),
     parseInboundWebhook: provider.parseInboundWebhook.bind(provider),
-    sendMessage(message) {
+    async sendMessage(message) {
       const orderingSequence = sequence++;
-      const { command } = enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
+      const { command } = await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
         commandType: "whatsapp_send",
         aggregateType: "conversation",
         aggregateId: context.aggregateId,
@@ -81,9 +81,10 @@ export async function deliverWhatsAppOutboxCommand(
 ): Promise<{ providerReference: string; response?: unknown }> {
   if (command.provider !== provider.name) throw new Error(`WhatsApp command provider ${command.provider} is not configured.`);
   const queuedReference = `outbox:${command.id}`;
-  const alreadyDelivered = db.prepare(
+  const alreadyDelivered = await db.queryOne<{ provider_message_id: string; raw_payload: string | null }>(
     "SELECT provider_message_id, raw_payload FROM message_events WHERE direction = 'outbound' AND provider_message_id <> $1 AND raw_payload LIKE $2 LIMIT 1",
-  ).get(queuedReference, `%\"commandId\":\"${command.id}\"%`) as { provider_message_id: string; raw_payload: string | null } | undefined;
+    [queuedReference, `%\"commandId\":\"${command.id}\"%`],
+  );
   if (alreadyDelivered) return { providerReference: alreadyDelivered.provider_message_id, response: alreadyDelivered.raw_payload ? JSON.parse(alreadyDelivered.raw_payload) : undefined };
 
   let delivery;
@@ -99,74 +100,76 @@ export async function deliverWhatsAppOutboxCommand(
     throw error;
   }
   try {
-    persistWhatsAppOutboxDelivery(db, command, provider.name, delivery);
+    await persistWhatsAppOutboxDelivery(db, command, provider.name, delivery);
   } catch (error) {
     throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp send succeeded but local persistence failed.", delivery.providerMessageId, delivery.rawPayload ?? delivery);
   }
   return { providerReference: delivery.providerMessageId, response: delivery.rawPayload ?? delivery };
 }
 
-function persistWhatsAppOutboxDelivery(
+async function persistWhatsAppOutboxDelivery(
   db: AppDatabase,
   command: OutboxCommand<WhatsAppSendCommandPayload>,
   providerName: string,
   delivery: WhatsAppOutboundDelivery,
-): void {
+): Promise<void> {
   const queuedReference = `outbox:${command.id}`;
-  runInTransaction(db, () => {
+  await db.transaction(async (transaction) => {
     const rawPayload = JSON.stringify({ ...(objectValue(delivery.rawPayload)), commandId: command.id, idempotencyKey: command.idempotencyKey });
-    const updated = db.prepare(
+    const updated = await transaction.execute(
       `UPDATE message_events SET provider_message_id = $1, raw_payload = $2
        WHERE direction = 'outbound' AND provider_message_id = $3`,
-    ).run(delivery.providerMessageId, rawPayload, queuedReference);
+      [delivery.providerMessageId, rawPayload, queuedReference],
+    );
     if (Number(updated.changes) === 0 && command.payload.chatSessionId) {
-      const exists = db.prepare("SELECT id FROM message_events WHERE provider_message_id = $1").get(delivery.providerMessageId);
+      const exists = await transaction.queryOne("SELECT id FROM message_events WHERE provider_message_id = $1", [delivery.providerMessageId]);
       if (exists) return;
       const body = command.payload.message.body ?? command.payload.message.interactive?.body ?? null;
-      db.prepare(
+      await transaction.execute(
         `INSERT INTO message_events (
           id, chat_session_id, provider, direction, provider_message_id, message_type, body, media_url,
           parsed_intent, ai_response_id, raw_payload, created_at
         ) VALUES ($1, $2, $3, 'outbound', $4, $5, $6, $7, NULL, NULL, $8, $9)`,
-      ).run(randomUUID(), command.payload.chatSessionId, providerName, delivery.providerMessageId, command.payload.message.messageType,
-        body, command.payload.message.mediaUrl ?? null, rawPayload, new Date().toISOString());
+        [randomUUID(), command.payload.chatSessionId, providerName, delivery.providerMessageId, command.payload.message.messageType,
+          body, command.payload.message.mediaUrl ?? null, rawPayload, new Date().toISOString()],
+      );
     }
   });
 }
 
-export function reconcileProviderCommandSucceeded(
+export async function reconcileProviderCommandSucceeded(
   db: AppDatabase,
   id: string,
   input: { providerReference?: string; actor: AuditActor; note: string; now?: string },
 ) {
-  const command = getOutboxCommand(db, id);
+  const command = await getOutboxCommand(db, id);
   if (command.status !== "reconciling") throw new Error("Only reconciling outbox commands can be recovered.");
   const providerReference = input.providerReference ?? command.providerReference;
   if (!providerReference) throw new Error("Provider reference is required to reconcile a successful command.");
   if (command.commandType === "payment_initialize") {
     const response = requireObject(command.response, "Stored payment response") as PaymentProviderInitiation;
     if (response.providerReference !== providerReference) throw new Error("Payment reconciliation reference does not match the stored provider response.");
-    recoverPaymentInitializationCommand(db, command as OutboxCommand<PaymentInitializeCommandPayload>, response);
+    await recoverPaymentInitializationCommand(db, command as OutboxCommand<PaymentInitializeCommandPayload>, response);
   } else if (command.commandType === "logistics_book") {
     const response = requireObject(command.response, "Stored courier response") as LogisticsShipmentBooking;
     if (response.providerReference !== providerReference) throw new Error("Courier reconciliation reference does not match the stored provider response.");
-    recoverShipmentBookingCommand(db, command as OutboxCommand<LogisticsBookCommandPayload>, response);
+    await recoverShipmentBookingCommand(db, command as OutboxCommand<LogisticsBookCommandPayload>, response);
   } else if (command.commandType === "whatsapp_send") {
-    persistWhatsAppOutboxDelivery(db, command as OutboxCommand<WhatsAppSendCommandPayload>, command.provider,
+    await persistWhatsAppOutboxDelivery(db, command as OutboxCommand<WhatsAppSendCommandPayload>, command.provider,
       { providerMessageId: providerReference, rawPayload: command.response });
   }
-  return resolveOutboxReconciliation(db, id, { outcome: "succeeded", providerReference, actor: input.actor, note: input.note, now: input.now });
+  return await resolveOutboxReconciliation(db, id, { outcome: "succeeded", providerReference, actor: input.actor, note: input.note, now: input.now });
 }
 
 export function inboxTraceId(event: InboxEvent): string {
   return `inbox:${event.id}`;
 }
 
-export function receiveWhatsAppCallback(db: AppDatabase, input: { provider: WhatsAppProvider; rawBody: string; signature?: string; now?: string }) {
+export async function receiveWhatsAppCallback(db: AppDatabase, input: { provider: WhatsAppProvider; rawBody: string; signature?: string; now?: string }) {
   if (!input.provider.verifyWebhookSignature(input.rawBody, input.signature)) throw new WebhookReceiptError(401, "Invalid WhatsApp webhook signature.");
   if (input.provider.name === "meta" && isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
     const eventId = `status:${sha256(input.rawBody)}`;
-    return receiveInboxEvent(db, {
+    return await receiveInboxEvent(db, {
       provider: input.provider.name,
       eventType: "whatsapp_status",
       providerEventId: eventId,
@@ -182,7 +185,7 @@ export function receiveWhatsAppCallback(db: AppDatabase, input: { provider: What
   } catch (error) {
     throw new WebhookReceiptError(400, safeMalformedMessage(error, "Malformed signed WhatsApp event."));
   }
-  return receiveInboxEvent(db, {
+  return await receiveInboxEvent(db, {
     provider: input.provider.name,
     eventType: "whatsapp_message",
     providerEventId: event.eventId,
@@ -195,7 +198,7 @@ export function receiveWhatsAppCallback(db: AppDatabase, input: { provider: What
   });
 }
 
-export function receivePaymentCallback(db: AppDatabase, input: { provider: PaymentProvider; payload: unknown; rawBody: string; now?: string }) {
+export async function receivePaymentCallback(db: AppDatabase, input: { provider: PaymentProvider; payload: unknown; rawBody: string; now?: string }) {
   let event: PaymentWebhookEvent;
   try {
     event = input.provider.parseWebhook(input.payload);
@@ -204,7 +207,7 @@ export function receivePaymentCallback(db: AppDatabase, input: { provider: Payme
     throw new WebhookReceiptError(signature ? 401 : 400, signature ? "Invalid payment webhook signature." : "Malformed signed payment event.");
   }
   const redacted = { ...event, rawPayload: redactProviderPayload(event.rawPayload) };
-  return receiveInboxEvent(db, {
+  return await receiveInboxEvent(db, {
     provider: input.provider.name,
     eventType: "payment_callback",
     providerEventId: event.eventId,
@@ -216,7 +219,7 @@ export function receivePaymentCallback(db: AppDatabase, input: { provider: Payme
   });
 }
 
-export function receiveLogisticsCallback(db: AppDatabase, input: { provider: LogisticsProvider; rawBody: string; signature?: string; now?: string }) {
+export async function receiveLogisticsCallback(db: AppDatabase, input: { provider: LogisticsProvider; rawBody: string; signature?: string; now?: string }) {
   if (!input.provider.verifyWebhook?.(input.rawBody, input.signature)) throw new WebhookReceiptError(401, `Invalid ${input.provider.name} webhook signature.`);
   let event: LogisticsTrackingWebhookEvent;
   try {
@@ -225,7 +228,7 @@ export function receiveLogisticsCallback(db: AppDatabase, input: { provider: Log
     throw new WebhookReceiptError(400, "Malformed signed logistics event.");
   }
   const redacted = { ...event, rawPayload: redactProviderPayload(event.rawPayload) };
-  return receiveInboxEvent(db, {
+  return await receiveInboxEvent(db, {
     provider: input.provider.name,
     eventType: "logistics_callback",
     providerEventId: event.eventId,
@@ -245,8 +248,8 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         const provider = dependencies.whatsappDeliveryMode === "outbox"
           ? createOutboxWhatsAppProvider(db, dependencies.whatsappProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event) })
           : dependencies.whatsappProvider;
-        const lateEvent = isLateConversationEvent(db, event);
-        if (lateEvent) db.prepare("UPDATE inbox_events SET write_eligible = 0 WHERE id = $1").run(event.id);
+        const lateEvent = await isLateConversationEvent(db, event);
+        if (lateEvent) await db.execute("UPDATE inbox_events SET write_eligible = 0 WHERE id = $1", [event.id]);
         const result = await ingestWhatsAppWebhook(db, {
           verifiedEvent: event.payload as WhatsAppInboundWebhookEvent,
           provider,
@@ -279,7 +282,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         return { duplicate: result.duplicate, orderNumber: result.order.orderNumber, paymentId: result.payment.id };
       }
       if (event.eventType === "logistics_callback") {
-        const result = processTrackingWebhookEvent(db, {
+        const result = await processTrackingWebhookEvent(db, {
           provider: dependencies.logisticsProvider.name,
           event: event.payload as LogisticsTrackingWebhookEvent,
         });
@@ -296,15 +299,16 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
   };
 }
 
-function isLateConversationEvent(db: AppDatabase, event: InboxEvent): boolean {
-  const row = db.prepare(
-    `SELECT latest_processed_sequence, latest_processed_occurred_at, latest_processed_receipt_order
-     FROM chat_sessions WHERE conversation_identity = $1`,
-  ).get(`whatsapp:${event.conversationKey}`) as {
+async function isLateConversationEvent(db: AppDatabase, event: InboxEvent): Promise<boolean> {
+  const row = await db.queryOne<{
     latest_processed_sequence: string | null;
     latest_processed_occurred_at: string | null;
     latest_processed_receipt_order: number | null;
-  } | undefined;
+  }>(
+    `SELECT latest_processed_sequence, latest_processed_occurred_at, latest_processed_receipt_order
+     FROM chat_sessions WHERE conversation_identity = $1`,
+    [`whatsapp:${event.conversationKey}`],
+  );
   if (!row?.latest_processed_occurred_at) return false;
   if (event.providerSequence && row.latest_processed_sequence) return event.providerSequence <= row.latest_processed_sequence;
   if (event.occurredAt !== row.latest_processed_occurred_at) return event.occurredAt < row.latest_processed_occurred_at;

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
-import { type AuditActor, insertAuditLog } from "./audit";
-import { runInTransaction, type AppDatabase } from "./db";
+import { type AuditActor, insertAuditLogAsync } from "./audit";
+import type { AppDatabase } from "./db";
 import {
   type Currency,
   type GroupDealParticipantStatus,
@@ -160,7 +160,7 @@ export type GroupDealJoinResult = {
   order?: OrderRecord;
 };
 
-export function createGroupDeal(
+export async function createGroupDeal(
   db: AppDatabase,
   input: {
     actor: AuditActor;
@@ -173,10 +173,10 @@ export function createGroupDeal(
     title?: string;
     now?: Date;
   },
-): GroupDealRecord {
+): Promise<GroupDealRecord> {
   const now = validDate(input.now ?? new Date(), "Current time");
   const deadlineAt = validDate(input.deadlineAt, "Group deal deadline");
-  const target = productContextForVariant(db, input.productVariantId);
+  const target = await productContextForVariant(db, input.productVariantId);
 
   assertThreshold(input.threshold);
   assertSellableTarget(target);
@@ -195,46 +195,49 @@ export function createGroupDeal(
 
   assertDiscountedPrice(input.discountedPrice, target.variantPrice);
 
-  const id = randomUUID();
-  const code = uniqueGroupDealCode(db, input.code);
-  const createdAt = now.toISOString();
+  return await db.transaction(async (transaction) => {
+    const id = randomUUID();
+    const code = await uniqueGroupDealCode(transaction, input.code);
+    const createdAt = now.toISOString();
 
-  db.prepare(
-    `INSERT INTO group_deals (
-      id, merchant_id, store_id, product_id, product_variant_id, code, title, threshold,
-      regular_price, discounted_price, currency, status, deadline_at, completed_at, created_at, updated_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', $12, NULL, $13, $14)`,
-  ).run(
-    id,
-    target.merchantId,
-    target.storeId,
-    target.productId,
-    target.variantId,
-    code,
-    input.title?.trim() || target.productTitle,
-    input.threshold,
-    target.variantPrice,
-    input.discountedPrice,
-    target.productCurrency,
-    deadlineAt.toISOString(),
-    createdAt,
-    createdAt,
-  );
+    await transaction.execute(
+      `INSERT INTO group_deals (
+        id, merchant_id, store_id, product_id, product_variant_id, code, title, threshold,
+        regular_price, discounted_price, currency, status, deadline_at, completed_at, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', $12, NULL, $13, $14)`,
+      [
+        id,
+        target.merchantId,
+        target.storeId,
+        target.productId,
+        target.variantId,
+        code,
+        input.title?.trim() || target.productTitle,
+        input.threshold,
+        target.variantPrice,
+        input.discountedPrice,
+        target.productCurrency,
+        deadlineAt.toISOString(),
+        createdAt,
+        createdAt,
+      ],
+    );
 
-  const deal = getGroupDeal(db, id);
-  insertAuditLog(db, {
-    actor: input.actor,
-    action: "group_deal.created",
-    entityType: "group_deal",
-    entityId: deal.id,
-    before: null,
-    after: deal,
+    const deal = await getGroupDeal(transaction, id);
+    await insertAuditLogAsync(transaction, {
+      actor: input.actor,
+      action: "group_deal.created",
+      entityType: "group_deal",
+      entityId: deal.id,
+      before: null,
+      after: deal,
+    });
+    return deal;
   });
-  return deal;
 }
 
-export function getGroupDeal(db: AppDatabase, id: string): GroupDealRecord {
-  const row = db.prepare("SELECT * FROM group_deals WHERE id = $1").get(id) as GroupDealRow | undefined;
+export async function getGroupDeal(db: AppDatabase, id: string): Promise<GroupDealRecord> {
+  const row = await db.queryOne<GroupDealRow>("SELECT * FROM group_deals WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Group deal not found: ${id}`);
@@ -243,18 +246,18 @@ export function getGroupDeal(db: AppDatabase, id: string): GroupDealRecord {
   return mapGroupDeal(row);
 }
 
-export function groupDealPageByCode(db: AppDatabase, code: string, options: { now?: Date } = {}): GroupDealPage | undefined {
-  const deal = groupDealByCode(db, code);
+export async function groupDealPageByCode(db: AppDatabase, code: string, options: { now?: Date } = {}): Promise<GroupDealPage | undefined> {
+  const deal = await groupDealByCode(db, code);
 
   if (!deal) {
     return undefined;
   }
 
-  const synced = syncGroupDealDeadline(db, deal, validDate(options.now ?? new Date(), "Current time"));
-  return hydrateGroupDealPage(db, synced.id);
+  const synced = await syncGroupDealDeadline(db, deal, validDate(options.now ?? new Date(), "Current time"));
+  return await hydrateGroupDealPage(db, synced.id);
 }
 
-export function searchActiveGroupDeals(db: AppDatabase, query: string, options: { limit?: number; now?: Date } = {}): GroupDealPage[] {
+export async function searchActiveGroupDeals(db: AppDatabase, query: string, options: { limit?: number; now?: Date } = {}): Promise<GroupDealPage[]> {
   const now = validDate(options.now ?? new Date(), "Current time");
   const limit = Math.max(1, Math.min(10, options.limit ?? 3));
   const terms = query
@@ -262,12 +265,13 @@ export function searchActiveGroupDeals(db: AppDatabase, query: string, options: 
     .replaceAll(/[^a-z0-9]+/g, " ")
     .split(/\s+/)
     .filter((term) => term.length > 2 && !["buy", "deal", "group", "verified", "seller", "families", "together", "delivery", "from", "any", "there"].includes(term));
-  const rows = db
-    .prepare("SELECT code FROM group_deals WHERE status = 'active' AND deadline_at > $1 ORDER BY deadline_at ASC")
-    .all(now.toISOString()) as { code: string }[];
+  const rows = await db.query<{ code: string }>(
+    "SELECT code FROM group_deals WHERE status = 'active' AND deadline_at > $1 ORDER BY deadline_at ASC",
+    [now.toISOString()],
+  );
 
-  return rows
-    .map((row) => groupDealPageByCode(db, row.code, { now }))
+  return (await Promise.all(rows
+    .map(async (row) => await groupDealPageByCode(db, row.code, { now }))))
     .filter((page): page is GroupDealPage => Boolean(page))
     .map((page) => ({
       page,
@@ -279,7 +283,7 @@ export function searchActiveGroupDeals(db: AppDatabase, query: string, options: 
     .map((result) => result.page);
 }
 
-export function joinGroupDeal(
+export async function joinGroupDeal(
   db: AppDatabase,
   input: {
     actor: AuditActor;
@@ -288,21 +292,21 @@ export function joinGroupDeal(
     deliveryAddressId: string;
     now?: Date;
   },
-): GroupDealJoinResult {
+): Promise<GroupDealJoinResult> {
   const now = validDate(input.now ?? new Date(), "Current time");
 
-  return runInTransaction(db, () => {
-    const found = groupDealByCode(db, input.code);
+  return await db.transaction(async (transaction) => {
+    const found = await groupDealByCode(transaction, input.code);
 
     if (!found) {
       throw new Error("Group deal was not found.");
     }
 
-    const deal = syncGroupDealDeadline(db, found, now);
-    const existing = participantForBuyer(db, deal.id, input.buyerId);
+    const deal = await syncGroupDealDeadline(transaction, found, now);
+    const existing = await participantForBuyer(transaction, deal.id, input.buyerId);
 
     if (existing) {
-      return joinResult(db, deal.id, existing);
+      return await joinResult(transaction, deal.id, existing);
     }
 
     if (deal.status !== "active") {
@@ -312,14 +316,16 @@ export function joinGroupDeal(
     const participantId = randomUUID();
     const joinedAt = now.toISOString();
 
-    db.prepare(
+    await transaction.execute(
       `INSERT INTO group_deal_participants (
         id, group_deal_id, buyer_id, delivery_address_id, order_id, status, joined_at, updated_at
       ) VALUES ($1, $2, $3, $4, NULL, 'joined', $5, $6)`,
-    ).run(participantId, deal.id, input.buyerId, input.deliveryAddressId, joinedAt, joinedAt);
+      [participantId, deal.id, input.buyerId, input.deliveryAddressId, joinedAt, joinedAt],
+    );
 
-    const participant = getGroupDealParticipant(db, participantId);
-    insertAuditLog(db, {
+    const participant = await getGroupDealParticipant(transaction, participantId);
+    const joinedCount = await participantCount(transaction, deal.id);
+    await insertAuditLogAsync(transaction, {
       actor: input.actor,
       action: "group_deal.joined",
       entityType: "group_deal",
@@ -327,27 +333,27 @@ export function joinGroupDeal(
       before: null,
       after: {
         participant,
-        joinedCount: participantCount(db, deal.id),
+        joinedCount,
       },
     });
 
-    if (participantCount(db, deal.id) >= deal.threshold) {
-      completeGroupDeal(db, deal, now);
+    if (joinedCount >= deal.threshold) {
+      await completeGroupDeal(transaction, deal, now);
     }
 
-    const updatedParticipant = getGroupDealParticipant(db, participant.id);
-    return joinResult(db, deal.id, updatedParticipant);
+    const updatedParticipant = await getGroupDealParticipant(transaction, participant.id);
+    return await joinResult(transaction, deal.id, updatedParticipant);
   });
 }
 
-function completeGroupDeal(db: AppDatabase, deal: GroupDealRecord, now: Date): GroupDealRecord {
-  const before = getGroupDeal(db, deal.id);
+async function completeGroupDeal(db: AppDatabase, deal: GroupDealRecord, now: Date): Promise<GroupDealRecord> {
+  const before = await getGroupDeal(db, deal.id);
 
   if (before.status !== "active") {
     return before;
   }
 
-  const participants = participantsForDeal(db, deal.id);
+  const participants = await participantsForDeal(db, deal.id);
 
   if (participants.length < deal.threshold) {
     return before;
@@ -362,7 +368,7 @@ function completeGroupDeal(db: AppDatabase, deal: GroupDealRecord, now: Date): G
       continue;
     }
 
-    const order = createOrderFromVariant(db, {
+    const order = await createOrderFromVariant(db, {
       buyerId: participant.buyerId,
       merchantId: deal.merchantId,
       storeId: deal.storeId,
@@ -373,13 +379,19 @@ function completeGroupDeal(db: AppDatabase, deal: GroupDealRecord, now: Date): G
       actor,
     });
 
-    db.prepare("UPDATE group_deal_participants SET status = 'converted', order_id = $1, updated_at = $2 WHERE id = $3").run(order.id, updatedAt, participant.id);
+    await db.execute(
+      "UPDATE group_deal_participants SET status = 'converted', order_id = $1, updated_at = $2 WHERE id = $3",
+      [order.id, updatedAt, participant.id],
+    );
   }
 
-  db.prepare("UPDATE group_deals SET status = 'successful', completed_at = $1, updated_at = $2 WHERE id = $3").run(updatedAt, updatedAt, deal.id);
+  await db.execute(
+    "UPDATE group_deals SET status = 'successful', completed_at = $1, updated_at = $2 WHERE id = $3",
+    [updatedAt, updatedAt, deal.id],
+  );
 
-  const after = getGroupDeal(db, deal.id);
-  insertAuditLog(db, {
+  const after = await getGroupDeal(db, deal.id);
+  await insertAuditLogAsync(db, {
     actor,
     action: "group_deal.completed",
     entityType: "group_deal",
@@ -387,13 +399,13 @@ function completeGroupDeal(db: AppDatabase, deal: GroupDealRecord, now: Date): G
     before,
     after: {
       ...after,
-      convertedOrders: participantsForDeal(db, deal.id).filter((participant) => participant.orderId).length,
+      convertedOrders: (await participantsForDeal(db, deal.id)).filter((participant) => participant.orderId).length,
     },
   });
   return after;
 }
 
-function syncGroupDealDeadline(db: AppDatabase, deal: GroupDealRecord, now: Date): GroupDealRecord {
+async function syncGroupDealDeadline(db: AppDatabase, deal: GroupDealRecord, now: Date): Promise<GroupDealRecord> {
   if (deal.status !== "active") {
     return deal;
   }
@@ -402,18 +414,18 @@ function syncGroupDealDeadline(db: AppDatabase, deal: GroupDealRecord, now: Date
     return deal;
   }
 
-  return runInTransaction(db, () => {
-    const before = getGroupDeal(db, deal.id);
+  return await db.transaction(async (transaction) => {
+    const before = await getGroupDeal(transaction, deal.id);
 
     if (before.status !== "active") {
       return before;
     }
 
     const updatedAt = now.toISOString();
-    db.prepare("UPDATE group_deals SET status = 'expired', updated_at = $1 WHERE id = $2").run(updatedAt, deal.id);
+    await transaction.execute("UPDATE group_deals SET status = 'expired', updated_at = $1 WHERE id = $2", [updatedAt, deal.id]);
 
-    const after = getGroupDeal(db, deal.id);
-    insertAuditLog(db, {
+    const after = await getGroupDeal(transaction, deal.id);
+    await insertAuditLogAsync(transaction, {
       actor: { actorType: "system", actorId: "group-deal-expiry" },
       action: "group_deal.expired",
       entityType: "group_deal",
@@ -425,11 +437,14 @@ function syncGroupDealDeadline(db: AppDatabase, deal: GroupDealRecord, now: Date
   });
 }
 
-function hydrateGroupDealPage(db: AppDatabase, dealId: string): GroupDealPage {
-  const deal = getGroupDeal(db, dealId);
-  const context = productContextForVariant(db, deal.productVariantId);
-  const participants = participantsForDeal(db, deal.id);
-  const orders = participants.map((participant) => (participant.orderId ? getOrder(db, participant.orderId) : undefined)).filter((order): order is OrderRecord => Boolean(order));
+async function hydrateGroupDealPage(db: AppDatabase, dealId: string): Promise<GroupDealPage> {
+  const deal = await getGroupDeal(db, dealId);
+  const [context, participants] = await Promise.all([
+    productContextForVariant(db, deal.productVariantId),
+    participantsForDeal(db, deal.id),
+  ]);
+  const orders = (await Promise.all(participants.map(async (participant) => (participant.orderId ? await getOrder(db, participant.orderId) : undefined))))
+    .filter((order): order is OrderRecord => Boolean(order));
 
   return {
     deal,
@@ -461,18 +476,18 @@ function hydrateGroupDealPage(db: AppDatabase, dealId: string): GroupDealPage {
   };
 }
 
-function joinResult(db: AppDatabase, dealId: string, participant: GroupDealParticipantRecord): GroupDealJoinResult {
-  const page = hydrateGroupDealPage(db, dealId);
-  const updatedParticipant = getGroupDealParticipant(db, participant.id);
+async function joinResult(db: AppDatabase, dealId: string, participant: GroupDealParticipantRecord): Promise<GroupDealJoinResult> {
+  const page = await hydrateGroupDealPage(db, dealId);
+  const updatedParticipant = await getGroupDealParticipant(db, participant.id);
 
   return {
     page,
     participant: updatedParticipant,
-    order: updatedParticipant.orderId ? getOrder(db, updatedParticipant.orderId) : undefined,
+    order: updatedParticipant.orderId ? await getOrder(db, updatedParticipant.orderId) : undefined,
   };
 }
 
-function groupDealByCode(db: AppDatabase, code: string): GroupDealRecord | undefined {
+async function groupDealByCode(db: AppDatabase, code: string): Promise<GroupDealRecord | undefined> {
   let dealCode: string;
 
   try {
@@ -481,12 +496,12 @@ function groupDealByCode(db: AppDatabase, code: string): GroupDealRecord | undef
     return undefined;
   }
 
-  const row = db.prepare("SELECT * FROM group_deals WHERE code = $1").get(dealCode) as GroupDealRow | undefined;
+  const row = await db.queryOne<GroupDealRow>("SELECT * FROM group_deals WHERE code = $1", [dealCode]);
   return row ? mapGroupDeal(row) : undefined;
 }
 
-function getGroupDealParticipant(db: AppDatabase, id: string): GroupDealParticipantRecord {
-  const row = db.prepare("SELECT * FROM group_deal_participants WHERE id = $1").get(id) as GroupDealParticipantRow | undefined;
+async function getGroupDealParticipant(db: AppDatabase, id: string): Promise<GroupDealParticipantRecord> {
+  const row = await db.queryOne<GroupDealParticipantRow>("SELECT * FROM group_deal_participants WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Group deal participant not found: ${id}`);
@@ -495,26 +510,32 @@ function getGroupDealParticipant(db: AppDatabase, id: string): GroupDealParticip
   return mapParticipant(row);
 }
 
-function participantForBuyer(db: AppDatabase, groupDealId: string, buyerId: string): GroupDealParticipantRecord | undefined {
-  const row = db
-    .prepare("SELECT * FROM group_deal_participants WHERE group_deal_id = $1 AND buyer_id = $2")
-    .get(groupDealId, buyerId) as GroupDealParticipantRow | undefined;
+async function participantForBuyer(db: AppDatabase, groupDealId: string, buyerId: string): Promise<GroupDealParticipantRecord | undefined> {
+  const row = await db.queryOne<GroupDealParticipantRow>(
+    "SELECT * FROM group_deal_participants WHERE group_deal_id = $1 AND buyer_id = $2",
+    [groupDealId, buyerId],
+  );
   return row ? mapParticipant(row) : undefined;
 }
 
-function participantsForDeal(db: AppDatabase, groupDealId: string): GroupDealParticipantRecord[] {
-  const rows = db.prepare("SELECT * FROM group_deal_participants WHERE group_deal_id = $1 ORDER BY joined_at ASC, rowid ASC").all(groupDealId) as GroupDealParticipantRow[];
+async function participantsForDeal(db: AppDatabase, groupDealId: string): Promise<GroupDealParticipantRecord[]> {
+  const rows = await db.query<GroupDealParticipantRow>(
+    "SELECT * FROM group_deal_participants WHERE group_deal_id = $1 ORDER BY joined_at ASC, rowid ASC",
+    [groupDealId],
+  );
   return rows.map(mapParticipant);
 }
 
-function participantCount(db: AppDatabase, groupDealId: string): number {
-  const row = db.prepare("SELECT COUNT(*) AS count FROM group_deal_participants WHERE group_deal_id = $1").get(groupDealId) as { count: number };
-  return row.count;
+async function participantCount(db: AppDatabase, groupDealId: string): Promise<number> {
+  const row = await db.queryOne<{ count: number }>(
+    "SELECT COUNT(*) AS count FROM group_deal_participants WHERE group_deal_id = $1",
+    [groupDealId],
+  );
+  return row?.count ?? 0;
 }
 
-function productContextForVariant(db: AppDatabase, variantId: string): ProductContext {
-  const row = db
-    .prepare(
+async function productContextForVariant(db: AppDatabase, variantId: string): Promise<ProductContext> {
+  const row = await db.queryOne<ProductContextRow>(
       `SELECT
         merchants.id AS merchant_id,
         merchants.business_name AS merchant_business_name,
@@ -544,8 +565,8 @@ function productContextForVariant(db: AppDatabase, variantId: string): ProductCo
        INNER JOIN stores ON stores.id = products.store_id
        INNER JOIN merchants ON merchants.id = stores.merchant_id
        WHERE product_variants.id = $1`,
-    )
-    .get(variantId) as ProductContextRow | undefined;
+      [variantId],
+    );
 
   if (!row) {
     throw new Error(`Product variant not found: ${variantId}`);
@@ -667,11 +688,11 @@ function assertDiscountedPrice(discountedPrice: number, regularPrice: number): v
   }
 }
 
-function uniqueGroupDealCode(db: AppDatabase, requested?: string): string {
+async function uniqueGroupDealCode(db: AppDatabase, requested?: string): Promise<string> {
   if (requested) {
     const code = normalizeDealCode(requested);
 
-    if (groupDealCodeExists(db, code)) {
+    if (await groupDealCodeExists(db, code)) {
       throw new Error("Group deal code is already in use.");
     }
 
@@ -681,7 +702,7 @@ function uniqueGroupDealCode(db: AppDatabase, requested?: string): string {
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const code = normalizeDealCode(`DEAL-${randomUUID().replaceAll("-", "").slice(0, 8)}`);
 
-    if (!groupDealCodeExists(db, code)) {
+    if (!await groupDealCodeExists(db, code)) {
       return code;
     }
   }
@@ -689,8 +710,8 @@ function uniqueGroupDealCode(db: AppDatabase, requested?: string): string {
   throw new Error("Could not generate a unique group deal code.");
 }
 
-function groupDealCodeExists(db: AppDatabase, code: string): boolean {
-  const row = db.prepare("SELECT id FROM group_deals WHERE code = $1").get(code);
+async function groupDealCodeExists(db: AppDatabase, code: string): Promise<boolean> {
+  const row = await db.queryOne<{ id: string }>("SELECT id FROM group_deals WHERE code = $1", [code]);
   return Boolean(row);
 }
 

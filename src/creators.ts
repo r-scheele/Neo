@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { type AuditActor, insertAuditLog } from "./audit";
+import { type AuditActor, insertAuditLogAsync } from "./audit";
 import { addUserRole, getUser } from "./commerce";
 import type { AppDatabase } from "./db";
 import {
@@ -49,28 +49,31 @@ export async function createCreatorProfile(
   const now = new Date().toISOString();
   const id = randomUUID();
 
-  db.prepare(
-    `INSERT INTO creators (
-      id, user_id, display_name, handle, verification_status,
-      payout_account_id, payout_account_status, created_at, updated_at
-    ) VALUES ($1, $2, $3, $4, 'unverified', NULL, 'unsubmitted', $5, $6)`,
-  ).run(id, input.userId, required(input.displayName, "Creator display name"), normalizeHandle(input.handle), now, now);
+  return await db.transaction(async (transaction) => {
+    await transaction.execute(
+      `INSERT INTO creators (
+        id, user_id, display_name, handle, verification_status,
+        payout_account_id, payout_account_status, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, 'unverified', NULL, 'unsubmitted', $5, $6)`,
+      [id, input.userId, required(input.displayName, "Creator display name"), normalizeHandle(input.handle), now, now],
+    );
 
-  await addUserRole(db, input.userId, "creator");
-  const creator = getCreatorProfile(db, id);
-  insertAuditLog(db, {
-    actor: input.actor,
-    action: "creator.created",
-    entityType: "creator",
-    entityId: creator.id,
-    before: null,
-    after: creator,
+    await addUserRole(transaction, input.userId, "creator");
+    const creator = await getCreatorProfile(transaction, id);
+    await insertAuditLogAsync(transaction, {
+      actor: input.actor,
+      action: "creator.created",
+      entityType: "creator",
+      entityId: creator.id,
+      before: null,
+      after: creator,
+    });
+    return creator;
   });
-  return creator;
 }
 
-export function getCreatorProfile(db: AppDatabase, id: string): CreatorRecord {
-  const row = db.prepare("SELECT * FROM creators WHERE id = $1").get(id) as CreatorRow | undefined;
+export async function getCreatorProfile(db: AppDatabase, id: string): Promise<CreatorRecord> {
+  const row = await db.queryOne<CreatorRow>("SELECT * FROM creators WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Creator not found: ${id}`);
@@ -79,103 +82,106 @@ export function getCreatorProfile(db: AppDatabase, id: string): CreatorRecord {
   return mapCreator(row);
 }
 
-export function creatorForUser(db: AppDatabase, userId: string): CreatorRecord | undefined {
-  const row = db.prepare("SELECT * FROM creators WHERE user_id = $1").get(required(userId, "User")) as CreatorRow | undefined;
+export async function creatorForUser(db: AppDatabase, userId: string): Promise<CreatorRecord | undefined> {
+  const row = await db.queryOne<CreatorRow>("SELECT * FROM creators WHERE user_id = $1", [required(userId, "User")]);
   return row ? mapCreator(row) : undefined;
 }
 
-export function creatorByHandle(db: AppDatabase, handle: string): CreatorRecord | undefined {
-  const row = db.prepare("SELECT * FROM creators WHERE handle = $1").get(normalizeHandle(handle)) as CreatorRow | undefined;
+export async function creatorByHandle(db: AppDatabase, handle: string): Promise<CreatorRecord | undefined> {
+  const row = await db.queryOne<CreatorRow>("SELECT * FROM creators WHERE handle = $1", [normalizeHandle(handle)]);
   return row ? mapCreator(row) : undefined;
 }
 
-export function submitCreatorPayoutAccount(
+export async function submitCreatorPayoutAccount(
   db: AppDatabase,
   input: {
     actor: AuditActor;
     creatorId: string;
     payoutAccountId: string;
   },
-): CreatorRecord {
-  const before = getCreatorProfile(db, input.creatorId);
+): Promise<CreatorRecord> {
+  const before = await getCreatorProfile(db, input.creatorId);
   assertCanManageCreatorUser(input.actor, before.userId);
 
-  return updateCreator(db, before, input.actor, "creator.payout_account_submitted", {
+  return await updateCreator(db, before, input.actor, "creator.payout_account_submitted", {
     payoutAccountId: required(input.payoutAccountId, "Payout account"),
     payoutAccountStatus: "pending",
   });
 }
 
-export function updateCreatorVerificationStatus(
+export async function updateCreatorVerificationStatus(
   db: AppDatabase,
   input: {
     actor: AuditActor;
     creatorId: string;
     status: CreatorVerificationStatus;
   },
-): CreatorRecord {
+): Promise<CreatorRecord> {
   assertAdmin(input.actor);
 
   if (!isCreatorVerificationStatus(input.status)) {
     throw new Error(`Invalid creator verification status: ${input.status}`);
   }
 
-  return updateCreator(db, getCreatorProfile(db, input.creatorId), input.actor, "creator.verification_status_changed", {
+  return await updateCreator(db, await getCreatorProfile(db, input.creatorId), input.actor, "creator.verification_status_changed", {
     verificationStatus: input.status,
   });
 }
 
-export function updateCreatorPayoutAccountStatus(
+export async function updateCreatorPayoutAccountStatus(
   db: AppDatabase,
   input: {
     actor: AuditActor;
     creatorId: string;
     status: CreatorPayoutAccountStatus;
   },
-): CreatorRecord {
+): Promise<CreatorRecord> {
   assertAdmin(input.actor);
 
   if (!isCreatorPayoutAccountStatus(input.status)) {
     throw new Error(`Invalid creator payout account status: ${input.status}`);
   }
 
-  return updateCreator(db, getCreatorProfile(db, input.creatorId), input.actor, "creator.payout_account_status_changed", {
+  return await updateCreator(db, await getCreatorProfile(db, input.creatorId), input.actor, "creator.payout_account_status_changed", {
     payoutAccountStatus: input.status,
   });
 }
 
-function updateCreator(
+async function updateCreator(
   db: AppDatabase,
   before: CreatorRecord,
   actor: AuditActor,
   action: string,
   patch: Partial<Pick<CreatorRecord, "displayName" | "verificationStatus" | "payoutAccountId" | "payoutAccountStatus">>,
-): CreatorRecord {
+): Promise<CreatorRecord> {
   const afterValues = { ...before, ...patch };
 
-  db.prepare(
-    `UPDATE creators
-     SET display_name = $1, verification_status = $2, payout_account_id = $3, payout_account_status = $4, updated_at = $5
-     WHERE id = $6`,
-  ).run(
-    afterValues.displayName,
-    afterValues.verificationStatus,
-    afterValues.payoutAccountId ?? null,
-    afterValues.payoutAccountStatus,
-    new Date().toISOString(),
-    before.id,
-  );
+  return await db.transaction(async (transaction) => {
+    await transaction.execute(
+      `UPDATE creators
+       SET display_name = $1, verification_status = $2, payout_account_id = $3, payout_account_status = $4, updated_at = $5
+       WHERE id = $6`,
+      [
+        afterValues.displayName,
+        afterValues.verificationStatus,
+        afterValues.payoutAccountId ?? null,
+        afterValues.payoutAccountStatus,
+        new Date().toISOString(),
+        before.id,
+      ],
+    );
 
-  const after = getCreatorProfile(db, before.id);
-  insertAuditLog(db, {
-    actor,
-    action,
-    entityType: "creator",
-    entityId: before.id,
-    before,
-    after,
+    const after = await getCreatorProfile(transaction, before.id);
+    await insertAuditLogAsync(transaction, {
+      actor,
+      action,
+      entityType: "creator",
+      entityId: before.id,
+      before,
+      after,
+    });
+    return after;
   });
-  return after;
 }
 
 function assertCanManageCreatorUser(actor: AuditActor, userId: string): void {

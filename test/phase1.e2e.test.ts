@@ -19,17 +19,17 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
   try {
     runMigrations(db);
 
-    const buyer = createUser(db, {
+    const buyer = await createUser(db, {
       phoneNumber: "+2348011111111",
       roles: ["buyer"],
       name: "Ada Buyer",
     });
-    const owner = createUser(db, {
+    const owner = await createUser(db, {
       phoneNumber: "+2348022222222",
       roles: ["merchant_owner"],
       name: "Tola Seller",
     });
-    const pickupAddress = createAddress(db, {
+    const pickupAddress = await createAddress(db, {
       userId: owner.id,
       recipientName: "Tola Store",
       phoneNumber: owner.phoneNumber,
@@ -37,7 +37,7 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
       city: "Ikeja",
       state: "Lagos",
     });
-    const deliveryAddress = createAddress(db, {
+    const deliveryAddress = await createAddress(db, {
       userId: buyer.id,
       recipientName: buyer.name ?? "Ada Buyer",
       phoneNumber: buyer.phoneNumber,
@@ -45,7 +45,7 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
       city: "Yaba",
       state: "Lagos",
     });
-    const merchant = createMerchant(db, {
+    const merchant = await createMerchant(db, {
       ownerUserId: owner.id,
       businessName: "Tola Fashion",
       category: "fashion",
@@ -54,20 +54,20 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
       verificationStatus: "verified",
       kycLevel: "basic",
     });
-    const store = createStore(db, {
+    const store = await createStore(db, {
       merchantId: merchant.id,
       name: "Tola Fashion",
       slug: `tola-fashion-${Math.random().toString(36).slice(2)}`,
       status: "active",
     });
-    const product = createProduct(db, {
+    const product = await createProduct(db, {
       storeId: store.id,
       title: "Ankara Dress",
       category: "fashion",
       images: ["https://cdn.example/ankara.jpg"],
       basePrice: 25_000_00,
     });
-    const variant = createProductVariant(db, {
+    const variant = await createProductVariant(db, {
       productId: product.id,
       sku: `ANK-${Math.random().toString(36).slice(2)}`,
       name: "Medium",
@@ -76,9 +76,9 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
       weightKg: 0.8,
     });
 
-    publishProduct(db, product.id);
+    await publishProduct(db, product.id);
 
-    const order = createOrderFromVariant(db, {
+    const order = await createOrderFromVariant(db, {
       buyerId: buyer.id,
       merchantId: merchant.id,
       storeId: store.id,
@@ -88,13 +88,13 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
       actor: { actorType: "user", actorId: buyer.id },
     });
     assert.equal(order.status, "awaiting_payment");
-    assert.equal(getProductVariant(db, variant.id).reservedQuantity, 1);
+    assert.equal((await getProductVariant(db, variant.id)).reservedQuantity, 1);
 
     const payment = await initiatePayment(db, {
       orderId: order.id,
       actor: { actorType: "user", actorId: buyer.id },
     });
-    const paid = processPaymentWebhook(db, {
+    const paid = await processPaymentWebhook(db, {
       payload: {
         eventId: "phase1-payment-confirmed",
         providerReference: payment.providerReference,
@@ -105,17 +105,17 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
     assert.equal(paid.payment.status, "confirmed");
     assert.equal(paid.order.status, "paid");
 
-    const shipment = createShipment(db, {
+    const shipment = await createShipment(db, {
       orderId: order.id,
       pickupAddressId: pickupAddress.id,
       deliveryAddressId: deliveryAddress.id,
       actor: { actorType: "user", actorId: owner.id },
     });
     assert.equal(shipment.status, "booked");
-    assert.equal(getOrder(db, order.id).status, "accepted");
+    assert.equal((await getOrder(db, order.id)).status, "accepted");
 
-    dispatchReservedInventory(db, variant.id, 1, order.id);
-    processTrackingWebhook(db, {
+    await dispatchReservedInventory(db, variant.id, 1, order.id);
+    await processTrackingWebhook(db, {
       payload: {
         eventId: "phase1-picked-up",
         trackingNumber: shipment.trackingNumber,
@@ -124,7 +124,7 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
         location: "Ikeja",
       },
     });
-    processTrackingWebhook(db, {
+    await processTrackingWebhook(db, {
       payload: {
         eventId: "phase1-in-transit",
         trackingNumber: shipment.trackingNumber,
@@ -133,7 +133,7 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
         location: "Lagos",
       },
     });
-    const delivered = processTrackingWebhook(db, {
+    const delivered = await processTrackingWebhook(db, {
       payload: {
         eventId: "phase1-delivered",
         trackingNumber: shipment.trackingNumber,
@@ -145,15 +145,15 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
     assert.equal(delivered.shipment.status, "delivered");
     assert.equal(delivered.order.status, "delivered");
 
-    const completed = transitionOrderStatus(db, order.id, "completed", {
+    const completed = await transitionOrderStatus(db, order.id, "completed", {
       actorType: "system",
       actorId: "phase1-e2e",
     });
-    const finalVariant = getProductVariant(db, variant.id);
+    const finalVariant = await getProductVariant(db, variant.id);
     const orderLogs = auditLogsForEntity(db, "order", order.id);
     const shipmentLogs = auditLogsForEntity(db, "shipment", shipment.id);
-    const trackingEvents = trackingEventsForShipment(db, shipment.id);
-    const inventoryLedger = inventoryLedgerForVariant(db, variant.id);
+    const trackingEvents = await trackingEventsForShipment(db, shipment.id);
+    const inventoryLedger = await inventoryLedgerForVariant(db, variant.id);
 
     assert.equal(completed.status, "completed");
     assert.equal(finalVariant.quantityAvailable, 1);
