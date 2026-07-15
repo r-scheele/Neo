@@ -339,6 +339,8 @@ test("OpenAI conversation planner requests structured intent output", async () =
     assert.match(body.input[0]?.content ?? "", /must come from backend tools/);
     assert.match(body.input[0]?.content ?? "", /Assume fulfilment is delivery/);
     assert.match(body.input[0]?.content ?? "", /single missing detail/);
+    assert.match(body.input[0]?.content ?? "", /Correct obvious spelling mistakes/);
+    assert.match(body.input[0]?.content ?? "", /Never repeat a generic product prompt/);
     assert.equal(plan.intent, "seller_payouts");
     assert.equal(plan.roleContext, "seller");
     assert.equal(plan.action, "none");
@@ -682,12 +684,31 @@ test("OpenAI conversation planner corrects contextual shorthand routes", async (
         },
         intent: "seller_registration",
       },
+      {
+        input: {
+          body: "Share this group deal with my friends",
+          messageType: "text" as const,
+          session: { roleContext: "buyer" as const, currentIntent: "buyer_discovery", state: "buyer_order_payment_pending" },
+        },
+        intent: "buyer_discovery",
+        action: "share_group_deal",
+      },
+      {
+        input: {
+          body: "I've paid for it",
+          messageType: "text" as const,
+          session: { roleContext: "buyer" as const, currentIntent: "buyer_discovery", state: "buyer_order_payment_pending" },
+        },
+        intent: "buyer_discovery",
+        action: "payment_mark_paid",
+      },
     ];
 
     for (const testCase of cases) {
       const plan = await planner.plan(testCase.input);
       assert.equal(plan.intent, testCase.intent);
       assert.equal(plan.needsClarification, testCase.needsClarification ?? false);
+      assert.equal(plan.action, testCase.action ?? "none");
     }
   } finally {
     globalThis.fetch = originalFetch;
@@ -2287,6 +2308,112 @@ test("a concrete buyer clarification answer advances instead of repeating the sa
     assert.equal(result.session.state, "buyer_discovery_no_results");
     assert.match(result.outboundMessage?.body ?? "", /couldn't find an in-stock match/i);
     assert.notEqual(result.outboundMessage?.body, "What product should I look for?");
+  });
+});
+
+test("moderate-confidence product language reaches the real catalogue path instead of a prompt loop", async () => {
+  await withWhatsAppDb(async (db) => {
+    const owner = await createUser(db, { phoneNumber: "+2348044444490", roles: ["merchant_owner"] });
+    const merchant = await createMerchant(db, {
+      ownerUserId: owner.id,
+      businessName: "Sound House",
+      category: "gadgets",
+      whatsappNumber: owner.phoneNumber,
+      status: "active",
+    });
+    const store = await createStore(db, { merchantId: merchant.id, name: "Sound House", slug: "sound-house", status: "active" });
+    const product = await createProduct(db, {
+      storeId: store.id,
+      title: "Harman Kardon Onyx Studio 8 Speaker",
+      category: "speakers",
+      basePrice: 185_000_00,
+    });
+    await createProductVariant(db, { productId: product.id, sku: "ONYX-STUDIO-8", name: "Black", price: 185_000_00, initialStock: 3 });
+    await publishProduct(db, product.id);
+
+    const planner: ConversationPlanner = {
+      name: "moderate-confidence-product-planner",
+      plan(input) {
+        const correctedQuery = input.body === "Oynx speker" ? "Onyx speaker" : input.body ?? "";
+        return {
+          intent: "buyer_discovery",
+          roleContext: "buyer",
+          confidence: 0.78,
+          replyMode: "text",
+          action: "none",
+          selectionIndex: 0,
+          needsClarification: false,
+          clarificationQuestion: "",
+          language: "en-NG",
+          reason: "the buyer named a product",
+          intents: [{ type: "search_products", confidence: 0.78 }],
+          extractedEntities: { productQuery: correctedQuery },
+          proposedStateChanges: [{ operation: "set", path: "buyer.productQuery", value: correctedQuery }],
+          requiredTools: ["search_products"],
+          missingInformation: [],
+          requiresConfirmation: false,
+          responsePlan: "Search the catalogue for the named speaker.",
+        };
+      },
+    };
+
+    await ingestMockWhatsApp(db, "wa-event-onyx-loop-1", "Shop products", "+2348022222290", {
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+      needsClarification: true,
+      clarificationQuestion: "What would you like to buy?",
+    });
+    const exact = await ingestMockWhatsApp(db, "wa-event-onyx-loop-2", "Onyx speaker", "+2348022222290", { conversationPlanner: planner });
+
+    assert.equal(exact.session.state, "buyer_discovery_results");
+    assert.deepEqual(exact.recommendations?.map((item) => item.title), ["Harman Kardon Onyx Studio 8 Speaker"]);
+    assert.doesNotMatch(exact.outboundMessage?.body ?? "", /what product should i look for|what would you like to buy/i);
+
+    await ingestMockWhatsApp(db, "wa-event-onyx-typo-1", "Shop products", "+2348022222292", {
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+      needsClarification: true,
+      clarificationQuestion: "What would you like to buy?",
+    });
+    const corrected = await ingestMockWhatsApp(db, "wa-event-onyx-typo-2", "Oynx speker", "+2348022222292", { conversationPlanner: planner });
+
+    assert.equal(corrected.session.state, "buyer_discovery_results");
+    assert.deepEqual(corrected.recommendations?.map((item) => item.title), ["Harman Kardon Onyx Studio 8 Speaker"]);
+    assert.doesNotMatch(corrected.outboundMessage?.body ?? "", /what product should i look for|what would you like to buy/i);
+  });
+});
+
+test("an uncertain product correction asks one targeted question", async () => {
+  await withWhatsAppDb(async (db) => {
+    const result = await ingestMockWhatsApp(db, "wa-event-uncertain-product-1", "I think it is Onyx or Onix speaker", "+2348022222293", {
+      conversationPlanner: {
+        name: "uncertain-product-planner",
+        plan() {
+          return {
+            intent: "buyer_discovery",
+            roleContext: "buyer",
+            confidence: 0.48,
+            replyMode: "text",
+            action: "none",
+            selectionIndex: 0,
+            needsClarification: true,
+            clarificationQuestion: "Did you mean an Onyx speaker or a different speaker brand?",
+            language: "en-NG",
+            reason: "the brand is uncertain",
+            intents: [{ type: "search_products", confidence: 0.48 }],
+            extractedEntities: {},
+            proposedStateChanges: [],
+            requiredTools: [],
+            missingInformation: ["Which speaker brand the buyer means."],
+            requiresConfirmation: false,
+            responsePlan: "Ask one targeted brand question.",
+          };
+        },
+      },
+    });
+
+    assert.equal(result.session.state, "buyer_discovery_clarification");
+    assert.equal(result.outboundMessage?.body, "Did you mean an Onyx speaker or a different speaker brand?");
   });
 });
 

@@ -50,6 +50,25 @@ add("buyer-discovery", products.flatMap((product) => buyerFrames.map((frame) => 
   intent: "buyer_discovery", roleContext: "buyer",
 });
 
+add("buyer-typo-recovery", [
+  "Onyx speaker",
+  "Oynx speker",
+], {
+  intent: "buyer_discovery",
+  roleContext: "buyer",
+  needsClarification: false,
+  decisionIntents: ["search_products"],
+  entities: { productQuery: "Onyx speaker" },
+}, { roleContext: "buyer", currentIntent: "buyer_discovery", state: "buyer_discovery_clarification" });
+
+add("buyer-targeted-clarification", [
+  "I want the speaker, I think it is called Onyx or Onix",
+], {
+  intent: "buyer_discovery",
+  roleContext: "buyer",
+  decisionIntents: ["search_products"],
+}, { roleContext: "buyer", currentIntent: "buyer_discovery", state: "buyer_discovery_clarification" });
+
 const businesses = [
   "Abeni Bags", "Tolu's Kitchen", "Kano Leather", "Fresh Farm Foods", "Ada Kids Store", "HomeHub Abuja",
   "Ikeja Gadgets", "Zainab Textiles", "Mainland Furniture", "Glow Beauty", "Emeka Auto Parts", "Northside Groceries",

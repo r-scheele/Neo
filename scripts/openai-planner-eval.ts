@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 
 import { envSourceFromDotEnv } from "../src/env";
-import { createOpenAiConversationPlanner } from "../src/whatsapp";
+import { createOpenAiConversationPlanner, type ConversationPlannerInput } from "../src/whatsapp";
 import { conversationEvalCases } from "./conversation-eval-corpus";
 
 const env = envSourceFromDotEnv();
@@ -72,5 +72,8 @@ const groups = Object.fromEntries(
 mkdirSync("artifacts", { recursive: true });
 writeFileSync("artifacts/openai-conversation-eval.json", `${JSON.stringify({ total: results.length, passed: results.length - failed.length, groups, results }, null, 2)}\n`);
 console.log(JSON.stringify({ total: results.length, passed: results.length - failed.length, failed: failed.length, groups }, null, 2));
-for (const failure of failed.slice(0, 40)) console.log(`FAIL ${failure.id}: ${JSON.stringify(failure.errors)} | ${failure.input.body}`);
+for (const failure of failed.slice(0, 40)) {
+  const input = failure.input as ConversationPlannerInput;
+  console.log(`FAIL ${failure.id}: ${JSON.stringify(failure.errors)} | ${input.body}`);
+}
 if (failed.length > 0) process.exitCode = 1;

@@ -67,10 +67,11 @@ if (env.META_COMMERCE_CATALOG_ID) {
 
 async function findFlow(wabaId: string, name: string): Promise<{ id: string } | undefined> {
   const payload = await graph(`/${wabaId}/flows?fields=id,name,status`);
-  return Array.isArray(payload.data) ? payload.data.find((item): item is { id: string; name: string } => item?.name === name && typeof item.id === "string") : undefined;
+  const flows = Array.isArray(payload.data) ? payload.data as Array<{ id?: unknown; name?: unknown }> : [];
+  return flows.find((item): item is { id: string; name: string } => item.name === name && typeof item.id === "string");
 }
 
-async function graph(path: string, input: { method?: string; form?: Record<string, string>; body?: BodyInit } = {}): Promise<any> {
+async function graph(path: string, input: { method?: string; form?: Record<string, string>; body?: FormData } = {}): Promise<any> {
   const form = input.form ? new FormData() : undefined;
   for (const [key, value] of Object.entries(input.form ?? {})) form!.set(key, value);
   const response = await fetch(`https://graph.facebook.com/${version}${path}`, {

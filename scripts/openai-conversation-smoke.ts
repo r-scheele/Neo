@@ -1,0 +1,103 @@
+import assert from "node:assert/strict";
+
+import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
+import { createMerchant, createStore, createUser } from "../src/commerce";
+import { openDatabase, runMigrations } from "../src/db";
+import { envSourceFromDotEnv } from "../src/env";
+import {
+  createMockWhatsAppSignature,
+  createOpenAiConversationPlanner,
+  ingestWhatsAppWebhook,
+} from "../src/whatsapp";
+
+const env = envSourceFromDotEnv();
+const apiKey = env.OPENAI_API_KEY?.trim();
+if (!apiKey) throw new Error("OPENAI_API_KEY is required for the live conversation smoke test.");
+
+const planner = createOpenAiConversationPlanner({
+  apiKey,
+  baseUrl: env.AI_DRAFT_BASE_URL,
+  model: env.AI_DRAFT_MODEL,
+  requestTimeoutMs: 30_000,
+});
+const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+let sequence = 0;
+
+async function ingest(phoneNumber: string, body: string) {
+  sequence += 1;
+  const eventId = `openai-conversation-smoke-${sequence}`;
+  const rawBody = JSON.stringify({
+    eventId,
+    providerMessageId: `${eventId}-message`,
+    fromPhoneNumber: phoneNumber,
+    messageType: "text",
+    body,
+  });
+  return await ingestWhatsAppWebhook(db, {
+    rawBody,
+    signature: createMockWhatsAppSignature(rawBody),
+    conversationPlanner: planner,
+  });
+}
+
+async function startShopping(phoneNumber: string) {
+  const result = await ingest(phoneNumber, "Shop products");
+  assert.equal(result.session.state, "buyer_discovery_clarification");
+}
+
+try {
+  await runMigrations(db);
+  const owner = await createUser(db, { phoneNumber: "+2348045555500", roles: ["merchant_owner"] });
+  const merchant = await createMerchant(db, {
+    ownerUserId: owner.id,
+    businessName: "Sound House",
+    category: "gadgets",
+    whatsappNumber: owner.phoneNumber,
+    status: "active",
+  });
+  const store = await createStore(db, { merchantId: merchant.id, name: "Sound House", slug: "sound-house-smoke", status: "active" });
+  const product = await createProduct(db, {
+    storeId: store.id,
+    title: "Harman Kardon Onyx Studio 8 Speaker",
+    category: "speakers",
+    basePrice: 185_000_00,
+  });
+  await createProductVariant(db, { productId: product.id, sku: "ONYX-SMOKE-8", name: "Black", price: 185_000_00, initialStock: 3 });
+  await publishProduct(db, product.id);
+
+  await startShopping("+2348025555501");
+  const exact = await ingest("+2348025555501", "Onyx speaker");
+  assert.equal(exact.session.state, "buyer_discovery_results");
+  assert.deepEqual(exact.recommendations?.map((item) => item.title), ["Harman Kardon Onyx Studio 8 Speaker"]);
+  assert.doesNotMatch(exact.outboundMessage?.body ?? "", /what product should i look for|what would you like to buy/i);
+  console.log("PASS exact product request searches after the shopping prompt");
+
+  await startShopping("+2348025555502");
+  const typo = await ingest("+2348025555502", "Oynx speker");
+  assert.equal(typo.session.state, "buyer_discovery_results");
+  assert.deepEqual(typo.recommendations?.map((item) => item.title), ["Harman Kardon Onyx Studio 8 Speaker"]);
+  assert.doesNotMatch(typo.outboundMessage?.body ?? "", /what product should i look for|what would you like to buy/i);
+  console.log("PASS obvious spelling mistakes are corrected before catalogue search");
+
+  await startShopping("+2348025555503");
+  const uncertain = await ingest("+2348025555503", "I want the speaker, I think it is called Onyx or Onix");
+  assert.doesNotMatch(uncertain.outboundMessage?.body ?? "", /what product should i look for|what would you like to buy/i);
+  if (uncertain.session.state === "buyer_discovery_clarification") {
+    assert.match(uncertain.outboundMessage?.body ?? "", /did you mean.*onyx.*onix/i);
+  } else {
+    assert.equal(uncertain.session.state, "buyer_discovery_results");
+    assert.deepEqual(uncertain.recommendations?.map((item) => item.title), ["Harman Kardon Onyx Studio 8 Speaker"]);
+  }
+  console.log("PASS uncertain spelling is either grounded to a result or receives one targeted question");
+
+  await startShopping("+2348025555504");
+  const unavailable = await ingest("+2348025555504", "Bose SoundLink Max speaker");
+  assert.equal(unavailable.session.state, "buyer_discovery_no_results");
+  assert.match(unavailable.outboundMessage?.body ?? "", /couldn't find.*in-stock match.*from any Neo seller/i);
+  assert.doesNotMatch(unavailable.outboundMessage?.body ?? "", /what product should i look for|what would you like to buy/i);
+  console.log("PASS a complete unavailable-product request receives a truthful no-stock result");
+
+  console.log("Live OpenAI full-conversation smoke test passed 4/4 scenarios.");
+} finally {
+  await db.close();
+}

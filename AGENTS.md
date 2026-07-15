@@ -19,6 +19,7 @@ Use the repository and tests as the source of truth. Work on the highest-priorit
 - Phase 7.2 security and production-readiness work is active.
 - The 2026-07-15 production deployment is live at `https://shopwithneo.com` on PostgreSQL 17 with the verified SQLite-to-Postgres cutover totals (82 tables, 7,410 rows, zero source/target foreign-key violations, and matching inventory/order/payment totals). Meta callbacks/sends, Paystack test checkout/refund, MinIO lifecycle, and OpenAI planning have deployed evidence, but exact-target public-launch certification remains incomplete. The invite-only beta supports both emergency canonical phone allowlisting and private `wa.me` share-link enrollment: a signed token-bearing first message is redacted before conversation storage, creates one durable audited tester record, and authorizes later WhatsApp/web/Paystack-test/sandbox calls by phone. Optional sandbox logistics and payout adapters exercise booking/tracking and verification/transfer/reconciliation/ledger workflows without contacting a courier or moving money. Real courier credentials and a live payout adapter remain external integration work; sandbox success must never be recorded or marketed as live fulfilment or money movement. Health exposes only beta state, link-enrollment availability, and tester count.
 - Native WhatsApp product, cart, and address payloads bypass model clarification and execute their deterministic handlers. Same-shop multi-item carts continue through one address, quote, confirmation, order, and payment; a later “I sent the cart” message resumes the saved address flow instead of resetting product discovery.
+- Natural-language product discovery now defaults to the evaluated `gpt-5.6-luna` planner. A complete extracted product query reaches backend search even at moderate confidence; only genuinely unresolved low-confidence turns or the planner's explicit ambiguity decision ask a question. Obvious spelling mistakes are corrected into the grounded query, uncertain corrections receive one targeted question, and complete unavailable requests return the explicit any-seller no-stock result instead of repeating the generic product prompt. Deterministic tests cover the exact `Onyx speaker` production regression and low-confidence ambiguity boundary. `npm run ai:smoke:conversation` is the live pre-deployment gate through the real WhatsApp session/router/tool/search path, and the candidate model must also pass `npm run ai:smoke:openai`. The 392-test corpus passes as 382 applicable isolated SQLite tests with 10 Postgres-only skips and all 392 tests against real Postgres.
 - Production service origins derive canonical `app.`, `api.`, and `docs.` subdomains from `PUBLIC_SITE_URL` when a deployment console leaves specialized origins equal to the public root. Explicit distinct origins still win, while local development remains one-origin.
 - Safety Programme Phase 2 is complete. Postgres is required for every runtime environment, and application SQL uses Postgres-numbered parameters through the async-only query/execute/transaction/lock contract.
 - SQLite is restricted to callers that explicitly declare `isolated-test` or `migration-source`; it is not a local application runtime.
@@ -125,11 +126,12 @@ npm run test:postgres
 npm audit --omit=dev
 npm run queue:ops -- inspect
 npm run providers:certify -- plan
+npm run ai:smoke:conversation
 ```
 
 There is no lint command. Do not claim lint passed.
 
-Live checks such as `npm run ai:smoke:openai`, `npm run ai:eval:openai`, `npm run whatsapp:smoke:meta`, or catalogue synchronization require explicit credentials and may contact providers. Do not run side-effecting live commands as part of the normal test gate.
+Live checks such as `npm run ai:smoke:openai`, `npm run ai:smoke:conversation`, `npm run ai:eval:openai`, `npm run whatsapp:smoke:meta`, or catalogue synchronization require explicit credentials and may contact providers. Do not run side-effecting live commands as part of the normal test gate.
 
 ## Delivery discipline
 

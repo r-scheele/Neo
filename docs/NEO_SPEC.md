@@ -231,6 +231,8 @@ Every buyer-facing flow must show clear trust cues:
 
 Use en-NG style. Avoid luxury, futuristic, or over-designed copy. The product should feel reliable, local, and easy.
 
+Neo should treat a named product or category as a complete read-only discovery request even when wording is short or planner confidence is moderate. Obvious product spelling mistakes may be corrected into a grounded catalogue query; genuinely uncertain corrections should produce one specific “Did you mean …?” question. A complete product-like request must never fall back to a generic “What product should I look for?” loop. Catalogue availability, price, stock, seller trust, and delivery claims still come only from backend tools.
+
 ## 7. Core business objects
 
 ### User

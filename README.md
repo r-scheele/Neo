@@ -55,6 +55,8 @@ npm run providers:certify -- plan
 
 The same baseline runs on every pull request and push to `main`. Live provider checks are explicit commands because they require credentials and can create external side effects.
 
+Before changing the production conversation model or prompt, run `npm run ai:smoke:openai` and `npm run ai:smoke:conversation` with the candidate `AI_DRAFT_MODEL`. The first checks structured planner coverage; the second runs the real WhatsApp session, router, tool plan, catalogue search, typo recovery, targeted clarification, and no-stock response against an isolated database. A planner-only pass is not sufficient deployment evidence.
+
 `npm run providers:canary` is deliberately excluded from the baseline. It contacts the exact configured Meta, payment, courier, or MinIO provider only after explicit deployed-environment and credential-version labels plus any action confirmations are present, writes redacted evidence to a mode-0600 file, and never records certification. The separate recorder rejects evidence whose capability or complete target differs from the current deployment. Courier automation is quote-only because the current Kwik/Sendbox contract has no cleanup-safe cancellation operation; MinIO uses a synthetic put/read/retry/remove lifecycle and refuses to create a missing bucket. Follow the [live-provider certification runbook](docs/PROVIDER_CERTIFICATION.md) before using it.
 
 ## Database migrations
