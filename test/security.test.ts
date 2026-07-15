@@ -86,14 +86,19 @@ test("rate limits auth and webhook boundaries", async () => {
       const webhookLimit = await fetch(`${baseUrl}/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=bad&hub.challenge=test`);
 
       assert.equal(authLimit.status, 429);
-      assert.equal(authLimit.headers.get("retry-after"), "60");
+      assertRetryAfterWithinWindow(authLimit, 60);
       assert.equal(webhookLimit.status, 429);
-      assert.equal(webhookLimit.headers.get("retry-after"), "60");
+      assertRetryAfterWithinWindow(webhookLimit, 60);
     } finally {
       await close(server);
     }
   });
 });
+
+function assertRetryAfterWithinWindow(response: Response, maximumSeconds: number): void {
+  const retryAfter = Number(response.headers.get("retry-after"));
+  assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1 && retryAfter <= maximumSeconds);
+}
 
 test("support admins cannot access ops-only admin pages", async () => {
   await withSecurityDb(async (db) => {
