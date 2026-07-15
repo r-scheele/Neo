@@ -117,6 +117,14 @@ import {
 } from "./payments";
 import { paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, queuePaymentRefund, type PaymentAdjustmentAttempt } from "./payment-adjustments";
 import { settlementNegativeBalance, type SettlementNegativeBalance } from "./finance/ledger";
+import {
+  acknowledgeFinancialReconciliationCase,
+  financialReconciliationOperationsPage,
+  resolveFinancialReconciliationCase,
+  type FinancialReconciliationCase,
+  type FinancialReconciliationCaseEvent,
+  type FinancialReconciliationPeriod,
+} from "./finance/reconciliation";
 import { creatorPayoutsForCreator, payoutLedgerForMerchant, type PayoutLedger, type PayoutLedgerItem, type PayoutRecord } from "./payouts";
 import { payoutTransferAttemptsForOwner, queuePayoutTransfer, type PayoutTransferAttempt } from "./payout-execution";
 import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, resolvePayoutTransferManually, safelyReplayPayoutTransfer, type PayoutReconciliationEvidence, type PayoutProviderBalanceSnapshot } from "./payout-reconciliation";
@@ -742,6 +750,37 @@ async function adminWebResponse(
       return redirectResponse("/admin/payout-execution");
     } catch (error) {
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPayoutExecutionPage(await page(), session, error instanceof Error ? error.message : "Payout reconciliation failed.", csrfToken) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "financial-reconciliation") {
+    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to manage financial reconciliation cases.");
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    const page = async () => await financialReconciliationOperationsPage(db);
+    if (method === "GET") return htmlResponse(renderAdminFinancialReconciliationPage(await page(), session, undefined, csrfToken));
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    const form = new URLSearchParams(rawBody);
+    const actor = { actorType: "admin" as const, actorId: session.user.id };
+    try {
+      const action = required(form.get("action") ?? undefined, "Financial reconciliation action");
+      const caseId = required(form.get("caseId") ?? undefined, "Financial reconciliation case");
+      const note = required(form.get("note") ?? undefined, "Operations note");
+      if (action === "acknowledge") {
+        await acknowledgeFinancialReconciliationCase(db, { actor, caseId, note });
+      } else if (action === "resolve") {
+        await resolveFinancialReconciliationCase(db, {
+          actor,
+          caseId,
+          recoveryPeriodId: required(form.get("recoveryPeriodId") ?? undefined, "Balanced recovery period"),
+          note,
+        });
+      } else {
+        throw new Error("Choose a supported financial reconciliation action.");
+      }
+      return redirectResponse("/admin/financial-reconciliation");
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminFinancialReconciliationPage(await page(), session, error instanceof Error ? error.message : "Financial reconciliation action failed.", csrfToken) };
     }
   }
 
@@ -3176,8 +3215,8 @@ function adminSection(title: string, cards: string[], empty: string): string {
   `;
 }
 
-function adminSidebar(active: "overview" | "verification" | "payout-verification" | "payout-execution" | "payment-adjustments" | "reconciliation" | "disputes" | "risk" | "privacy" | "support"): string {
-  const link = (href: string, key: "overview" | "verification" | "payout-verification" | "payout-execution" | "payment-adjustments" | "reconciliation" | "disputes" | "risk" | "privacy" | "support", label: string) =>
+function adminSidebar(active: "overview" | "verification" | "payout-verification" | "payout-execution" | "financial-reconciliation" | "payment-adjustments" | "reconciliation" | "disputes" | "risk" | "privacy" | "support"): string {
+  const link = (href: string, key: "overview" | "verification" | "payout-verification" | "payout-execution" | "financial-reconciliation" | "payment-adjustments" | "reconciliation" | "disputes" | "risk" | "privacy" | "support", label: string) =>
     `<a href="${href}"${active === key ? ` aria-current="page"` : ""}>${label}</a>`;
 
   return `
@@ -3187,6 +3226,7 @@ function adminSidebar(active: "overview" | "verification" | "payout-verification
       ${link("/admin/verification", "verification", "Verification queue")}
       ${link("/admin/payout-verification", "payout-verification", "Payout recipients")}
       ${link("/admin/payout-execution", "payout-execution", "Payout execution")}
+      ${link("/admin/financial-reconciliation", "financial-reconciliation", "Financial reconciliation")}
       ${link("/admin/payment-adjustments", "payment-adjustments", "Refunds & chargebacks")}
       ${link("/admin/reconciliation", "reconciliation", "Reconciliation")}
       ${link("/admin/disputes", "disputes", "Disputes")}
@@ -3195,6 +3235,40 @@ function adminSidebar(active: "overview" | "verification" | "payout-verification
       ${link("/admin/support", "support", "Support queue")}
     </aside>
   `;
+}
+
+function renderAdminFinancialReconciliationPage(
+  page: {
+    periods: FinancialReconciliationPeriod[];
+    cases: FinancialReconciliationCase[];
+    events: FinancialReconciliationCaseEvent[];
+    alerts: Array<Record<string, unknown>>;
+  },
+  session: AdminSessionContext,
+  error?: string,
+  csrfToken?: string,
+): string {
+  const eventsFor = (caseId: string) => page.events.filter((event) => event.caseId === caseId).slice(0, 8);
+  const balancedRecoveryPeriods = (item: FinancialReconciliationCase) => page.periods.filter((period) => period.status === "balanced"
+    && period.environment === item.environment && period.provider === item.provider && period.currency === item.currency);
+  const cases = page.cases.length ? page.cases.map((item) => {
+    const history = eventsFor(item.id);
+    const recovery = balancedRecoveryPeriods(item);
+    const action = item.status === "open"
+      ? `<form class="checkout-form" method="post" action="/admin/financial-reconciliation">${csrfInput(csrfToken)}<input type="hidden" name="action" value="acknowledge"><input type="hidden" name="caseId" value="${escapeAttr(item.id)}"><label>Investigation acknowledgement <textarea name="note" rows="3" required placeholder="Evidence being reviewed, owner, and next check"></textarea></label><button class="primary" type="submit">Acknowledge and own</button></form>`
+      : item.status === "acknowledged"
+        ? `<form class="checkout-form" method="post" action="/admin/financial-reconciliation">${csrfInput(csrfToken)}<input type="hidden" name="action" value="resolve"><input type="hidden" name="caseId" value="${escapeAttr(item.id)}"><label>Balanced recovery period <select name="recoveryPeriodId" required><option value="">Choose reviewed evidence</option>${recovery.map((period) => `<option value="${escapeAttr(period.id)}">${escapeHtml(period.providerReference)} · ${escapeHtml(formatDateTime(period.periodEnd))}</option>`).join("")}</select></label><label>Resolution and recovery evidence <textarea name="note" rows="3" required placeholder="Root cause, correction, balanced period, and safe re-enable decision"></textarea></label><button class="primary" type="submit">Resolve with evidence</button></form>`
+        : `<p class="muted">Resolved with period ${escapeHtml(item.recoveryPeriodId ?? "not recorded")} at ${escapeHtml(formatDateTime(item.resolvedAt ?? item.updatedAt))}.</p>`;
+    return `<article class="seller-panel"><div class="section-head"><div><h2>${escapeHtml(titleCase(item.severity))} · ${escapeHtml(titleCase(item.provider))} ${escapeHtml(item.currency)}</h2><p>Case ${escapeHtml(item.id)} · ${item.occurrenceCount} ${item.occurrenceCount === 1 ? "occurrence" : "occurrences"}</p></div><span class="order-status">${escapeHtml(titleCase(item.status))}</span></div><p>${escapeHtml(item.summary)}</p><p class="muted">Owner ${escapeHtml(item.ownerAdminId)} · latest period ${escapeHtml(item.latestPeriodId)}</p>${history.length ? `<details><summary>Append-only case history</summary>${history.map((event) => `<p><strong>${escapeHtml(titleCase(event.eventType))}</strong> — ${escapeHtml(event.note)} <span class="muted">${escapeHtml(formatDateTime(event.createdAt))}</span></p>`).join("")}</details>` : ""}${action}</article>`;
+  }).join("") : `<p class="empty">No financial reconciliation cases have been recorded.</p>`;
+  const periods = page.periods.length ? page.periods.map((period) => `<tr><td>${escapeHtml(titleCase(period.provider))}</td><td>${escapeHtml(period.currency)}</td><td>${escapeHtml(formatDateTime(period.periodEnd))}</td><td>${escapeHtml(titleCase(period.status))}</td><td>opening ${period.openingDifference} · movement ${period.movementDifference} · closing ${period.closingDifference}</td><td>${escapeHtml(period.providerReference)}</td></tr>`).join("") : `<tr><td colspan="6">No reconciliation periods have been recorded.</td></tr>`;
+  return pageShell("Financial reconciliation", `<main class="seller-shell">${adminSidebar("financial-reconciliation")}<section class="seller-main">
+    <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Financial reconciliation</h1><p class="lede">Immutable provider-to-ledger periods, owned divergence cases, and evidence-gated recovery. An unresolved critical case blocks payout release.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
+    ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
+    <section class="seller-metrics" aria-label="Financial reconciliation totals"><article><span>Open alerts</span><strong>${page.alerts.length}</strong></article><article><span>Divergent periods</span><strong>${page.periods.filter((period) => period.status === "divergent").length}</strong></article><article><span>Unresolved cases</span><strong>${page.cases.filter((item) => item.status !== "resolved").length}</strong></article></section>
+    <section><h2>Owned operations cases</h2>${cases}</section>
+    <section class="seller-panel"><h2>Immutable settlement periods</h2><div class="table-wrap"><table><thead><tr><th>Provider</th><th>Currency</th><th>Period end</th><th>Status</th><th>Differences</th><th>Evidence</th></tr></thead><tbody>${periods}</tbody></table></div></section>
+  </section></main>`);
 }
 
 function renderAdminPayoutExecutionPage(

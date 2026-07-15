@@ -26,6 +26,7 @@ import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createAppServer } from "../src/dev-server";
 import { canTransitionReturnCaseStatus, resolveReturnCase } from "../src/disputes";
 import type { RuntimeEnv } from "../src/env";
+import { reconcileFinancialPeriod } from "../src/finance/reconciliation";
 import { latestPaymentReceiptForPayment, mockPaymentProvider, paymentForOrder, processPaymentWebhook, submitPaymentReceipt, type PaymentProvider } from "../src/payments";
 import { createMockPayoutProvider } from "../src/payout-provider";
 import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/payout-verification";
@@ -1838,6 +1839,84 @@ test("seller queues an eligible payout through the protected web outbox and ops 
       assert.equal(acceptedCallback.status, 200);
       assert.equal(duplicateCallback.status, 200);
       assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inbox_events WHERE event_type = 'payout_callback' AND provider_event_id = 'web-payout-callback-unknown'"))?.count, 1);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("ops admins acknowledge and resolve financial reconciliation divergence through the protected surface", async () => {
+  await withWebDbAsync(async (db) => {
+    const admin = await createUser(db, { phoneNumber: "+2348077770199", roles: ["ops_admin"], name: "Reconciliation Owner" });
+    const divergence = await reconcileFinancialPeriod(db, {
+      actor: { actorType: "system", actorId: "financial-reconciliation-worker" },
+      environment: "production-lagos-1",
+      provider: "paystack",
+      currency: "NGN",
+      periodStart: "2026-07-15T00:00:00.000Z",
+      periodEnd: "2026-07-16T00:00:00.000Z",
+      providerOpeningBalance: 0,
+      providerMovementTotal: 1,
+      providerClosingBalance: 1,
+      providerReference: "WEB-DIVERGENCE",
+      operationsOwnerId: admin.id,
+      evidence: { source: "web-test" },
+    });
+    const recovery = await reconcileFinancialPeriod(db, {
+      actor: { actorType: "system", actorId: "financial-reconciliation-worker" },
+      environment: "production-lagos-1",
+      provider: "paystack",
+      currency: "NGN",
+      periodStart: "2026-07-16T00:00:00.000Z",
+      periodEnd: "2026-07-17T00:00:00.000Z",
+      providerOpeningBalance: 0,
+      providerMovementTotal: 0,
+      providerClosingBalance: 0,
+      providerReference: "WEB-RECOVERY",
+      operationsOwnerId: admin.id,
+      evidence: { source: "web-test-recovery" },
+    });
+    const caseId = (await db.queryOne<{ id: string }>("SELECT id FROM financial_reconciliation_cases WHERE opened_period_id = $1", [divergence.id]))!.id;
+    const adminSession = await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, admin.phoneNumber)).token);
+    const cookie = adminSessionCookie(adminSession, testEnv.AUTH_SESSION_SECRET!);
+    const server = createAppServer({ db, env: testEnv });
+    try {
+      const baseUrl = await listen(server);
+      const unauthenticated = await fetch(`${baseUrl}/admin/financial-reconciliation`);
+      assert.equal(unauthenticated.status, 200);
+      assert.match(await unauthenticated.text(), /admin access/i);
+      const page = await fetch(`${baseUrl}/admin/financial-reconciliation`, { headers: { cookie } });
+      const pageBody = await page.text();
+      assert.equal(page.status, 200);
+      assert.match(pageBody, /Financial reconciliation/);
+      assert.match(pageBody, /Critical/);
+      assert.match(pageBody, /Paystack/);
+      assert.match(pageBody, /movement 1/);
+      const csrfToken = extractCsrfToken(pageBody);
+      const blocked = await fetch(`${baseUrl}/admin/financial-reconciliation`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ action: "acknowledge", caseId, note: "Cross-site attempt." }),
+        redirect: "manual",
+      });
+      assert.equal(blocked.status, 403);
+      const acknowledged = await fetch(`${baseUrl}/admin/financial-reconciliation`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, action: "acknowledge", caseId, note: "Investigating provider settlement evidence." }),
+        redirect: "manual",
+      });
+      assert.equal(acknowledged.status, 303);
+      const resolvePage = await fetch(`${baseUrl}/admin/financial-reconciliation`, { headers: { cookie } });
+      const resolveToken = extractCsrfToken(await resolvePage.text());
+      const resolved = await fetch(`${baseUrl}/admin/financial-reconciliation`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken: resolveToken, action: "resolve", caseId, recoveryPeriodId: recovery.id, note: "Balanced recovery evidence reviewed." }),
+        redirect: "manual",
+      });
+      assert.equal(resolved.status, 303);
+      assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM financial_reconciliation_cases WHERE id = $1", [caseId]))?.status, "resolved");
     } finally {
       await close(server);
     }

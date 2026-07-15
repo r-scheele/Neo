@@ -8,6 +8,7 @@ import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type Ou
 import type { Currency, PayoutRecipientType } from "./domain";
 import { latestReturnCaseForOrder } from "./disputes";
 import { ensurePaymentSettlement, postPayoutTransferJournal, recipientSettlementBalance, settlementNegativeBalance, settlementRecoveryAllocatedForPayment } from "./finance/ledger";
+import { assertFinancialReconciliationClear } from "./finance/reconciliation";
 import { assertPayoutExecutionAllowed } from "./finance/settlement-policy";
 import { getOrder } from "./orders";
 import { getPayment } from "./payments";
@@ -76,6 +77,7 @@ export async function queuePayoutTransfer(
     if (payout.status !== "eligible") throw new Error(`Only an eligible payout can enter processing; current status is ${payout.status}.`);
     if (!payout.paymentId || !payout.orderId) throw new Error("Payout execution requires linked payment and order records.");
     if (!Number.isSafeInteger(payout.amount) || payout.amount <= 0) throw new Error("Payout amount must be a positive integer in minor units.");
+    await assertFinancialReconciliationClear(db, payout.currency);
 
     const payment = await getPayment(db, payout.paymentId);
     const order = await getOrder(db, payout.orderId);
@@ -328,6 +330,7 @@ async function persistPayoutTransferSuccess(
 }
 
 async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTransferCommandPayload, provider: PayoutProvider): Promise<void> {
+  await assertFinancialReconciliationClear(db, payload.currency);
   const payout = await getPayout(db, payload.payoutId);
   if (payout.status !== "processing" || payout.amount !== payload.amount || payout.currency !== payload.currency || payout.paymentId !== payload.paymentId) throw new Error("Payout changed after transfer queuing.");
   const recipient = await activePayoutRecipientForOwner(db, payload.ownerType, payload.ownerId);

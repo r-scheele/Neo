@@ -10,7 +10,8 @@ import { createMerchant, createStore, createUser } from "../src/commerce";
 import { createCreatorProfile, updateCreatorVerificationStatus } from "../src/creators";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { AmbiguousProviderError, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
-import { recipientSettlementBalance, reverseJournalTransaction } from "../src/finance/ledger";
+import { platformClearingBalance, recipientSettlementBalance, reverseJournalTransaction } from "../src/finance/ledger";
+import { reconcileFinancialPeriod } from "../src/finance/reconciliation";
 import { createOrderFromVariant, transitionOrderStatus } from "../src/orders";
 import { getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhook } from "../src/payments";
 import { processPaymentAdjustmentEvent } from "../src/payment-adjustments";
@@ -48,6 +49,56 @@ test("queues one outbox-only merchant transfer, posts the paid journal, and queu
     await runDurableWorkerOnce(db, handlers(db, fixture.provider), { workerId: "notification-worker" });
     assert.equal((await getOutboxCommand(db, paidAttempt.notificationCommandId!)).status, "completed");
     await assert.rejects(() => queuePayoutTransfer(db, { actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider: fixture.provider, transfersEnabled: true }), /already been paid/);
+  });
+});
+
+test("blocks payout queuing while a critical financial reconciliation case is unresolved", async () => {
+  await withExecutablePayout(async (db, fixture) => {
+    const clearing = await platformClearingBalance(db, "NGN");
+    await reconcileFinancialPeriod(db, {
+      actor: { actorType: "system", actorId: "financial-reconciliation-worker" },
+      environment: "production-lagos-1",
+      provider: "mock-payments",
+      currency: "NGN",
+      periodStart: "2026-07-15T00:00:00.000Z",
+      periodEnd: "2026-07-16T00:00:00.000Z",
+      providerOpeningBalance: 0,
+      providerMovementTotal: clearing - 1,
+      providerClosingBalance: clearing - 1,
+      providerReference: "PAYOUT-BLOCK-QUEUE",
+      operationsOwnerId: fixture.adminId,
+      evidence: { drill: true },
+    });
+    await assert.rejects(
+      () => queuePayoutTransfer(db, { actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider: fixture.provider, transfersEnabled: true }),
+      /financial reconciliation divergence/i,
+    );
+    assert.equal(fixture.provider.transfers.length, 0);
+  });
+});
+
+test("blocks queued payout delivery when a critical divergence opens before the worker runs", async () => {
+  await withExecutablePayout(async (db, fixture) => {
+    const queued = await queuePayoutTransfer(db, { actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider: fixture.provider, transfersEnabled: true });
+    const clearing = await platformClearingBalance(db, "NGN");
+    await reconcileFinancialPeriod(db, {
+      actor: { actorType: "system", actorId: "financial-reconciliation-worker" },
+      environment: "production-lagos-1",
+      provider: "mock-payments",
+      currency: "NGN",
+      periodStart: "2026-07-15T00:00:00.000Z",
+      periodEnd: "2026-07-16T00:00:00.000Z",
+      providerOpeningBalance: 0,
+      providerMovementTotal: clearing - 1,
+      providerClosingBalance: clearing - 1,
+      providerReference: "PAYOUT-BLOCK-DELIVERY",
+      operationsOwnerId: fixture.adminId,
+      evidence: { drill: true },
+    });
+    const result = await runDurableWorkerOnce(db, handlers(db, fixture.provider), { workerId: "financial-divergence-worker" });
+    assert.equal(result.outbox?.status, "dead_letter");
+    assert.equal((await getPayoutTransferAttempt(db, queued.attempt.id)).status, "failed");
+    assert.equal(fixture.provider.transfers.length, 0);
   });
 });
 
