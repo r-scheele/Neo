@@ -98,6 +98,32 @@ test("invalid and malformed signed WhatsApp callbacks fail before durable receip
   }
 });
 
+test("closed beta durably ignores inbound messages from phones outside the invite list", async () => {
+  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  await runMigrations(db);
+  const rawBody = JSON.stringify({ eventId: "closed-beta-outsider", providerMessageId: "wamid-outsider", fromPhoneNumber: "+2348000000099", messageType: "text", body: "hello" });
+  try {
+    const receipt = await receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody, signature: createMockWhatsAppSignature(rawBody) });
+    const result = await runDurableWorkerOnce(db, createRuntimeWorkerHandlers(db, {
+      whatsappProvider: mockWhatsAppProvider,
+      paymentProvider: mockPaymentProvider,
+      logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner,
+      whatsappDeliveryMode: "outbox",
+      paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox",
+      automatedCommerceWritesEnabled: true,
+      closedBeta: { enabled: true, phoneNumbers: new Set(["+2348000000001"]), sandboxLogisticsEnabled: true, sandboxPayoutsEnabled: true },
+    }));
+    assert.equal(result.inbox?.outcome, "closed_beta_not_invited");
+    assert.equal((await getInboxEvent(db, receipt.event.id)).status, "completed");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 0);
+  } finally {
+    await db.close();
+  }
+});
+
 test("an ambiguous WhatsApp timeout enters reconciliation instead of blind retry", async () => {
   const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
   await runMigrations(db);

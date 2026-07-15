@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AuditActor } from "./audit";
+import { isClosedBetaPhoneAllowed, type ClosedBetaPolicy } from "./closed-beta";
 import type { AppDatabase } from "./db";
 import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
@@ -51,6 +52,7 @@ export type RuntimeWorkerDependencies = {
   paymentRefundsEnabled?: boolean;
   payoutEncryptionSecret?: string;
   automatedCommerceWritesEnabled: boolean;
+  closedBeta?: ClosedBetaPolicy;
 };
 
 export function createOutboxWhatsAppProvider(
@@ -281,13 +283,17 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
     async inbox(event: InboxEvent) {
       if (event.eventType === "whatsapp_status") return { ignored: true };
       if (event.eventType === "whatsapp_message") {
+        const inbound = event.payload as WhatsAppInboundWebhookEvent;
+        if (dependencies.closedBeta?.enabled && !isClosedBetaPhoneAllowed(dependencies.closedBeta, inbound.fromPhoneNumber)) {
+          return { outcome: "closed_beta_not_invited", ignored: true };
+        }
         const provider = dependencies.whatsappDeliveryMode === "outbox"
           ? createOutboxWhatsAppProvider(db, dependencies.whatsappProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event) })
           : dependencies.whatsappProvider;
         const lateEvent = await isLateConversationEvent(db, event);
         if (lateEvent) await db.execute("UPDATE inbox_events SET write_eligible = 0 WHERE id = $1", [event.id]);
         const result = await ingestWhatsAppWebhook(db, {
-          verifiedEvent: event.payload as WhatsAppInboundWebhookEvent,
+          verifiedEvent: inbound,
           provider,
           aiProvider: dependencies.aiProvider,
           conversationPlanner: dependencies.conversationPlanner,

@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
+import { closedBetaPolicy } from "./closed-beta";
 import { queueSnapshot, runDurableWorkerOnce } from "./durable-queue";
 import { apiUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "./env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "./identity";
@@ -50,14 +51,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     logistics: rawLogisticsProvider.name,
     payout: rawPayoutProvider.name,
   });
-  const uploadStorage = createCertifiedUploadStorage(db, rawUploadStorage, providerCertificationGate(env, certificationTargets.object_storage));
+  const betaPolicy = closedBetaPolicy(env);
+  const uploadStorage = createCertifiedUploadStorage(db, rawUploadStorage, providerCertificationGate(env, certificationTargets.object_storage), betaPolicy);
   const payoutProvider = createCertifiedPayoutProvider(db, rawPayoutProvider, providerCertificationGate(env, certificationTargets.payout));
-  const logisticsProvider = createCertifiedLogisticsProvider(db, rawLogisticsProvider, providerCertificationGate(env, certificationTargets.logistics));
-  const whatsappProvider = createCertifiedWhatsAppProvider(db, rawWhatsAppProvider, providerCertificationGate(env, certificationTargets.whatsapp));
+  const logisticsProvider = createCertifiedLogisticsProvider(db, rawLogisticsProvider, providerCertificationGate(env, certificationTargets.logistics), betaPolicy);
+  const whatsappProvider = createCertifiedWhatsAppProvider(db, rawWhatsAppProvider, providerCertificationGate(env, certificationTargets.whatsapp), betaPolicy);
   const paymentProvider = createCertifiedPaymentProvider(db, rawPaymentProvider, {
     payment: providerCertificationGate(env, certificationTargets.payment),
     refund: providerCertificationGate(env, certificationTargets.refund),
-  });
+  }, betaPolicy);
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     whatsappProvider,
     paymentProvider,
@@ -76,6 +78,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     paymentRefundsEnabled: env.PAYMENT_REFUNDS_ENABLED,
     payoutEncryptionSecret: env.AUTH_SESSION_SECRET,
     automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? env.APP_ENV !== "production",
+    closedBeta: betaPolicy,
   });
   let workerRunning = false;
   let shuttingDown = false;
@@ -155,7 +158,17 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }
 
       if (request.method === "GET" && url.pathname === "/health") {
-        send(200, "application/json", JSON.stringify({ ok: true, appEnv: env.APP_ENV, mockProvidersEnabled: isFullyMocked(env) }));
+        send(200, "application/json", JSON.stringify({
+          ok: true,
+          appEnv: env.APP_ENV,
+          mockProvidersEnabled: isFullyMocked(env),
+          closedBeta: {
+            enabled: betaPolicy.enabled,
+            testerCount: betaPolicy.phoneNumbers.size,
+            sandboxLogistics: betaPolicy.sandboxLogisticsEnabled,
+            sandboxPayouts: betaPolicy.sandboxPayoutsEnabled,
+          },
+        }));
         return;
       }
 

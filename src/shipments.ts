@@ -637,6 +637,7 @@ export async function trackingEventsForShipment(db: AppDatabase, shipmentId: str
 }
 
 export function createLogisticsProviderFromEnv(env: RuntimeEnv): LogisticsProvider {
+  if (env.CLOSED_BETA_PROVIDER_WRITES_ENABLED && env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED) return mockLogisticsProvider;
   if (env.MOCK_LOGISTICS_PROVIDER) return mockLogisticsProvider;
   const provider = env.LOGISTICS_PROVIDER ?? "kwik";
   if (provider === "kwik") return createKwikLogisticsProviderFromEnv(env);

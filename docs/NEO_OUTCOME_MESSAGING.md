@@ -35,4 +35,6 @@ Do not currently promise automatic receipt matching, nearby/geospatial seller di
 
 Roadmap placement does not make a claim marketable. Payout/refund execution is implemented behind disabled Phase 3B kill switches, while live-provider certification and continuous financial reconciliation remain Phase 4 gates; assisted photo/voice catalogue drafting, low-stock alerts, seller analytics, broadcasts/templates/consent, and monetization belong to Phase 5; wishlists, gifts, negotiation, supplier discovery, and geospatial discovery belong to Phase 6. Keep each item in future-tense language until its complete path, failure handling, and end-to-end gate pass.
 
+Closed-beta sandbox payout and courier journeys are testing surfaces only. Label them clearly as simulations, and do not use their successful execution to claim that money moved or a courier was booked. Paystack test checkout/refund activity is likewise not a live-money claim.
+
 The seller acquisition page at `/` and `/waitlist` uses only claims from the ready list above.

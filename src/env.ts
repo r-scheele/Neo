@@ -15,6 +15,10 @@ export type RuntimeEnv = {
   POSTGRES_DATABASE_URL?: string;
   RUN_LIVE_INTEGRATION_TESTS: boolean;
   AUTOMATED_COMMERCE_WRITES_ENABLED?: boolean;
+  CLOSED_BETA_PROVIDER_WRITES_ENABLED?: boolean;
+  CLOSED_BETA_PHONE_NUMBERS?: string[];
+  CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED?: boolean;
+  CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED?: boolean;
   PAYOUT_TRANSFERS_ENABLED?: boolean;
   PAYMENT_REFUNDS_ENABLED?: boolean;
   PROVIDER_CERTIFICATION_ENVIRONMENT?: string;
@@ -191,6 +195,15 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "AUTOMATED_COMMERCE_WRITES_ENABLED",
     issues,
   );
+  const closedBetaProviderWritesEnabled = readBoolean(
+    source.CLOSED_BETA_PROVIDER_WRITES_ENABLED,
+    false,
+    "CLOSED_BETA_PROVIDER_WRITES_ENABLED",
+    issues,
+  );
+  const closedBetaPhoneNumbers = readClosedBetaPhoneNumbers(source.CLOSED_BETA_PHONE_NUMBERS, issues);
+  const closedBetaSandboxLogisticsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED, false, "CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED", issues);
+  const closedBetaSandboxPayoutsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED, false, "CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED", issues);
   const payoutTransfersEnabled = readBoolean(source.PAYOUT_TRANSFERS_ENABLED, false, "PAYOUT_TRANSFERS_ENABLED", issues);
   const paymentRefundsEnabled = readBoolean(source.PAYMENT_REFUNDS_ENABLED, false, "PAYMENT_REFUNDS_ENABLED", issues);
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
@@ -210,6 +223,10 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     DATABASE_URL: databaseUrl,
     RUN_LIVE_INTEGRATION_TESTS: runLiveIntegrationTests,
     AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
+    CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
+    CLOSED_BETA_PHONE_NUMBERS: closedBetaPhoneNumbers,
+    CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED: closedBetaSandboxLogisticsEnabled,
+    CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED: closedBetaSandboxPayoutsEnabled,
     PAYOUT_TRANSFERS_ENABLED: payoutTransfersEnabled,
     PAYMENT_REFUNDS_ENABLED: paymentRefundsEnabled,
     PROCESS_ROLE: processRole,
@@ -238,8 +255,31 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     issues.push("AUTOMATED_COMMERCE_WRITES_ENABLED requires outbox delivery for WhatsApp, payments, and logistics in production.");
   }
 
-  if (appEnv === "production" && env.PAYOUT_TRANSFERS_ENABLED) {
+  if (appEnv === "production" && env.CLOSED_BETA_PROVIDER_WRITES_ENABLED) {
+    if (!env.AUTOMATED_COMMERCE_WRITES_ENABLED) {
+      issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires AUTOMATED_COMMERCE_WRITES_ENABLED=true.");
+    }
+    if ((env.CLOSED_BETA_PHONE_NUMBERS ?? []).length === 0) {
+      issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires at least one canonical CLOSED_BETA_PHONE_NUMBERS entry.");
+    }
+    if ((env.PAYMENT_PROVIDER ?? "paystack") !== "paystack" || !env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")) {
+      issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires Paystack test mode (PAYMENT_PROVIDER=paystack and a sk_test_ key).");
+    }
+    if (env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED && env.LOGISTICS_PROVIDER !== "manual") {
+      issues.push("CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED requires LOGISTICS_PROVIDER=manual so a real courier cannot be contacted accidentally.");
+    }
+    if (env.PAYOUT_TRANSFERS_ENABLED && !env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED) {
+      issues.push("Closed-beta payout transfers require CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=true until a live payout adapter is configured.");
+    }
+  }
+
+  if (appEnv === "production" && env.PAYOUT_TRANSFERS_ENABLED
+    && !(env.CLOSED_BETA_PROVIDER_WRITES_ENABLED && env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED)) {
     issues.push("PAYOUT_TRANSFERS_ENABLED cannot be enabled until a live payout transfer provider is configured and certified.");
+  }
+  if (appEnv === "production" && (env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED || env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED)
+    && !env.CLOSED_BETA_PROVIDER_WRITES_ENABLED) {
+    issues.push("Closed-beta sandbox providers require CLOSED_BETA_PROVIDER_WRITES_ENABLED=true.");
   }
   if (appEnv === "production" && !env.PROVIDER_CERTIFICATION_ENVIRONMENT) {
     issues.push("PROVIDER_CERTIFICATION_ENVIRONMENT is required in production so live evidence is scoped to the deployed environment.");
@@ -333,6 +373,19 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   }
 
   return env;
+}
+
+function readClosedBetaPhoneNumbers(value: string | undefined, issues: string[]): string[] {
+  if (!value?.trim()) return [];
+  const values = Array.from(new Set(value.split(",").map((item) => item.trim()).filter(Boolean)));
+  if (values.length > 20) issues.push("CLOSED_BETA_PHONE_NUMBERS supports at most 20 testers.");
+  for (const phoneNumber of values) {
+    if (!/^\+234[789]\d{9}$/.test(phoneNumber)) {
+      issues.push("CLOSED_BETA_PHONE_NUMBERS must contain canonical Nigerian WhatsApp numbers such as +2348012345678.");
+      break;
+    }
+  }
+  return values;
 }
 
 export function isFullyMocked(env: RuntimeEnv): boolean {

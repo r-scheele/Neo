@@ -90,6 +90,7 @@ export function createMockPayoutProvider(
     callbackSecret?: string;
     status?: PayoutTransferStatusResult | ((input: { idempotencyKey: string; providerReference?: string }) => Promise<PayoutTransferStatusResult> | PayoutTransferStatusResult);
     balance?: PayoutProviderBalance;
+    hostedUrl?: (input: { callbackUrl: string; ownerId: string; ownerType: PayoutRecipientType }, providerReference: string) => string;
   } = {},
 ): PayoutProvider & { starts: string[]; checks: string[]; transfers: string[]; callbackSignature(rawBody: string): string } {
   const starts: string[] = [];
@@ -112,7 +113,7 @@ export function createMockPayoutProvider(
       references.set(providerReference, { ownerId: input.ownerId, ownerType: input.ownerType });
       return {
         providerReference,
-        hostedUrl: `https://verify.example.test/session/${encodeURIComponent(providerReference)}`,
+        hostedUrl: options.hostedUrl?.(input, providerReference) ?? `https://verify.example.test/session/${encodeURIComponent(providerReference)}`,
         hostedUrlExpiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
       };
     },
@@ -186,5 +187,15 @@ export const disabledPayoutProvider: PayoutProvider = {
 };
 
 export function createPayoutProviderFromEnv(env: RuntimeEnv): PayoutProvider {
+  if (env.CLOSED_BETA_PROVIDER_WRITES_ENABLED && env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED) {
+    return createMockPayoutProvider({
+      hostedUrl: (input, providerReference) => {
+        const url = new URL(input.callbackUrl);
+        url.searchParams.set("sandbox", "approved");
+        url.searchParams.set("reference", providerReference.slice(-12));
+        return url.toString();
+      },
+    });
+  }
   return env.APP_ENV !== "production" && env.MOCK_IDENTITY_PROVIDER ? createMockPayoutProvider() : disabledPayoutProvider;
 }

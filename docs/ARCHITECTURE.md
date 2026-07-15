@@ -143,6 +143,8 @@ Every external system is selected behind an adapter boundary and configured by e
 
 Production environment validation rejects mock-provider flags and direct delivery when automated commerce writes are enabled. Provider callbacks must use the canonical API origin and remain signature-verified and idempotent.
 
+The invite-only production beta is a separate, explicit boundary: canonical phone allowlisting limits inbound WhatsApp and externally initiated commerce writes; Paystack must remain in test mode; and optional sandbox logistics/payout adapters exercise the complete durable workflow without booking a real courier or moving money. Health output exposes only beta state and tester count, never the allowlist. This boundary does not relax the exact-target certification required for public launch or for real money movement and fulfilment.
+
 ## Security boundaries
 
 - Shared POST-body cap: 6 MB; individual private uploads: 5 MB.

@@ -77,6 +77,7 @@ import type { AppDatabase } from "./db";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "./domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "./disputes";
 import { apiUrl, docsUrl, publicSiteUrl, type RuntimeEnv } from "./env";
+import { assertClosedBetaPhoneAllowed } from "./closed-beta";
 import { groupDealPageByCode, joinGroupDeal, type GroupDealJoinResult, type GroupDealPage } from "./group-deals";
 import {
   activePayoutAccountForMerchant,
@@ -295,6 +296,7 @@ export type SellerPayoutsPage = SellerDashboardPage & {
   attempts: PayoutTransferAttempt[];
   transfersEnabled: boolean;
   negativeBalance: SettlementNegativeBalance;
+  sandboxPayouts?: boolean;
 };
 
 export type CreatorPayoutsPage = {
@@ -305,6 +307,7 @@ export type CreatorPayoutsPage = {
   attempts: PayoutTransferAttempt[];
   transfersEnabled: boolean;
   negativeBalance: SettlementNegativeBalance;
+  sandboxPayouts?: boolean;
 };
 
 export type SellerCustomersPage = SellerDashboardPage & {
@@ -390,7 +393,9 @@ export async function webResponseForRequest(
     }
 
     try {
-      const result = await submitGroupDealJoin(db, page, parseGroupDealJoinForm(textBody));
+      const groupDealInput = parseGroupDealJoinForm(textBody);
+      assertClosedBetaPhoneAllowed(env, groupDealInput.phoneNumber);
+      const result = await submitGroupDealJoin(db, page, groupDealInput);
       return {
         status: 201,
         contentType: "text/html; charset=utf-8",
@@ -449,6 +454,7 @@ export async function webResponseForRequest(
 
     try {
       const input = parseCheckoutForm(textBody);
+      assertClosedBetaPhoneAllowed(env, input.phoneNumber);
       const checkout = await submitCheckoutForEnv(db, env, productPage, {
         ...input,
         affiliateCode: input.affiliateCode ?? optionalText(url.searchParams.get("ref") ?? undefined),
@@ -1369,7 +1375,7 @@ async function sellerWebResponse(
 
   if (parts.length === 2 && parts[1] === "payouts") {
     if (!session) return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as a seller to manage payouts.");
-    const page = async () => getSellerPayoutsPage(db, session, { transfersEnabled: env.PAYOUT_TRANSFERS_ENABLED ?? false });
+    const page = async () => getSellerPayoutsPage(db, session, { transfersEnabled: env.PAYOUT_TRANSFERS_ENABLED ?? false, sandboxPayouts: env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED });
     if (method === "GET") return htmlResponse(renderSellerPayoutsPage(await page(), undefined, csrfToken));
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
     if (csrfError) return csrfError;
@@ -1397,6 +1403,7 @@ async function sellerWebResponse(
       attempt: await latestPayoutVerificationAttemptForOwner(db, "merchant", session.merchant.id),
       eligibility: await payoutEligibilityForOwner(db, "merchant", session.merchant.id),
       recipient: await activePayoutRecipientForOwner(db, "merchant", session.merchant.id),
+      sandboxPayouts: env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED,
     });
     if (method === "GET") return htmlResponse(renderSellerPayoutVerificationPage(await page(), undefined, csrfToken));
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
@@ -1552,6 +1559,7 @@ async function creatorWebResponse(db: AppDatabase, env: RuntimeEnv, method: stri
       attempt: await latestPayoutVerificationAttemptForOwner(db, "creator", session.creator.id),
       eligibility: await payoutEligibilityForOwner(db, "creator", session.creator.id),
       recipient: await activePayoutRecipientForOwner(db, "creator", session.creator.id),
+      sandboxPayouts: env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED,
     });
     if (method === "GET") return htmlResponse(renderCreatorPayoutVerificationPage(await page(), undefined, csrfToken));
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
@@ -1582,6 +1590,7 @@ async function creatorWebResponse(db: AppDatabase, env: RuntimeEnv, method: stri
       attempts: await payoutTransferAttemptsForOwner(db, "creator", session.creator.id),
       transfersEnabled: env.PAYOUT_TRANSFERS_ENABLED ?? false,
       negativeBalance: await settlementNegativeBalance(db, { ownerType: "creator", ownerId: session.creator.id, currency: "NGN" }),
+      sandboxPayouts: env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED,
     });
     if (method === "GET") return htmlResponse(renderCreatorPayoutsPage(await page(), undefined, csrfToken));
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
@@ -1637,7 +1646,7 @@ export function renderSellerPayoutAccountPage(page: SellerPayoutAccountPage, err
   );
 }
 
-function renderSellerPayoutVerificationPage(page: { merchant: MerchantRecord; attempt?: PayoutVerificationAttempt; eligibility?: PayoutEligibilityRecord; recipient?: PayoutRecipientRecord }, error?: string, csrfToken?: string): string {
+function renderSellerPayoutVerificationPage(page: { merchant: MerchantRecord; attempt?: PayoutVerificationAttempt; eligibility?: PayoutEligibilityRecord; recipient?: PayoutRecipientRecord; sandboxPayouts?: boolean }, error?: string, csrfToken?: string): string {
   const attempt = page.attempt;
   const eligibility = page.eligibility;
   const canRefresh = attempt?.status === "awaiting_provider";
@@ -1647,13 +1656,14 @@ function renderSellerPayoutVerificationPage(page: { merchant: MerchantRecord; at
       ${sellerSidebar("payout-verification")}
       <section class="seller-main">
         <div class="seller-topline"><div><p class="eyebrow">Protected payout setup</p><h1>Verify who can receive payouts</h1><p class="lede">Identity and business details stay in the hosted provider flow. Never send BVN or NIN in WhatsApp or this dashboard.</p></div></div>
+        ${page.sandboxPayouts ? `<p class="form-error" role="status"><strong>Closed-beta simulation:</strong> this verifies the workflow only. No money will move.</p>` : ""}
         ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
         <section class="seller-panel"><h2>Current eligibility</h2><p><strong>${escapeHtml(titleCase(eligibility?.status ?? "not started"))}</strong></p><p class="muted">${escapeHtml(eligibility?.reason ?? "A confirmed bank name alone does not make this account payout eligible.")}</p>${eligibility?.coolingUntil ? `<p>Cooling until ${escapeHtml(formatDateTime(eligibility.coolingUntil))}.</p>` : ""}</section>
         ${page.recipient ? `<section class="seller-panel"><h2>Active provider recipient</h2><p><strong>${escapeHtml(page.recipient.accountName)}</strong><br>${escapeHtml(page.recipient.bankName)} · ending ${escapeHtml(page.recipient.accountNumberLast4)}</p><span class="badge">${escapeHtml(titleCase(page.recipient.status))}</span></section>` : ""}
         ${canRefresh ? `<form class="seller-panel" method="post" action="/seller/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="refresh"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><h2>Finished at the provider?</h2><p>Return here after the hosted check and ask Neo to refresh the result.</p><button class="primary" type="submit">Refresh verification result</button></form>` : ""}
         ${attempt?.status === "pending_review" ? `<section class="seller-panel"><h2>Operations review pending</h2><p>The provider check passed. Neo operations must review the recipient before it can become eligible.</p></section>` : ""}
         ${!attempt || ["approved", "rejected", "provider_failed", "expired", "cancelled"].includes(attempt.status) ? `<form class="seller-panel catalogue-form" method="post" action="/seller/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="start"><h2>${page.recipient ? "Replace payout recipient" : "Start protected verification"}</h2><label class="check"><input type="checkbox" name="consent" value="yes" required> I consent to the hosted provider checking identity/business details for payout eligibility under the current policy.</label><button class="primary submit" type="submit">Continue to secure provider</button></form>` : ""}
-        <section class="seller-panel"><h2>Money movement</h2><p>Transfer execution is not enabled. Verification and recipient approval do not send money.</p></section>
+        <section class="seller-panel"><h2>Money movement</h2><p>${page.sandboxPayouts ? "Sandbox transfers are enabled for workflow testing, but they do not send money." : "Transfer execution is not enabled. Verification and recipient approval do not send money."}</p></section>
       </section>
     </main>`,
   );
@@ -1663,9 +1673,9 @@ function renderCreatorClaimPage(error?: string): string {
   return pageShell("Creator payout access", `<main><p class="eyebrow">Creator access</p><h1>Open creator payout setup</h1><p class="lede">We send a one-time link to the WhatsApp number already tied to the creator profile.</p>${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}<form class="checkout-form" method="post" action="/creator/claim"><label>WhatsApp number <input name="phoneNumber" autocomplete="tel" required></label><button class="primary" type="submit">Send secure link</button></form></main>`);
 }
 
-function renderCreatorPayoutVerificationPage(page: { creator: CreatorRecord; attempt?: PayoutVerificationAttempt; eligibility?: PayoutEligibilityRecord; recipient?: PayoutRecipientRecord }, error?: string, csrfToken?: string): string {
+function renderCreatorPayoutVerificationPage(page: { creator: CreatorRecord; attempt?: PayoutVerificationAttempt; eligibility?: PayoutEligibilityRecord; recipient?: PayoutRecipientRecord; sandboxPayouts?: boolean }, error?: string, csrfToken?: string): string {
   const attempt = page.attempt;
-  return pageShell(`${page.creator.displayName} payout verification`, `<main><p class="eyebrow">Creator payouts</p><h1>Protected payout verification</h1><p class="lede">Identity details stay in the hosted provider flow. Never send BVN or NIN in WhatsApp or this page.</p>${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}<section><h2>Current eligibility</h2><p><strong>${escapeHtml(titleCase(page.eligibility?.status ?? "not started"))}</strong></p><p>${escapeHtml(page.eligibility?.reason ?? "Creator verification and an active provider recipient are required.")}</p></section>${page.recipient ? `<section><h2>Active recipient</h2><p>${escapeHtml(page.recipient.accountName)} · ${escapeHtml(page.recipient.bankName)} · ending ${escapeHtml(page.recipient.accountNumberLast4)}</p></section>` : ""}${attempt?.status === "awaiting_provider" ? `<form class="checkout-form" method="post" action="/creator/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="refresh"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><button class="primary" type="submit">Refresh provider result</button></form>` : ""}${!attempt || ["approved", "rejected", "provider_failed", "expired", "cancelled"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/creator/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="start"><label class="check"><input type="checkbox" name="consent" value="yes" required> I consent to hosted identity/business verification for payout eligibility.</label><button class="primary" type="submit">Continue to secure provider</button></form>` : ""}<section><h2>Money movement</h2><p>Transfers are not enabled. Verification and recipient approval do not send money.</p></section></main>`);
+  return pageShell(`${page.creator.displayName} payout verification`, `<main><p class="eyebrow">Creator payouts</p><h1>Protected payout verification</h1><p class="lede">Identity details stay in the hosted provider flow. Never send BVN or NIN in WhatsApp or this page.</p>${page.sandboxPayouts ? `<p class="form-error" role="status"><strong>Closed-beta simulation:</strong> this verifies the workflow only. No money will move.</p>` : ""}${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}<section><h2>Current eligibility</h2><p><strong>${escapeHtml(titleCase(page.eligibility?.status ?? "not started"))}</strong></p><p>${escapeHtml(page.eligibility?.reason ?? "Creator verification and an active provider recipient are required.")}</p></section>${page.recipient ? `<section><h2>Active recipient</h2><p>${escapeHtml(page.recipient.accountName)} · ${escapeHtml(page.recipient.bankName)} · ending ${escapeHtml(page.recipient.accountNumberLast4)}</p></section>` : ""}${attempt?.status === "awaiting_provider" ? `<form class="checkout-form" method="post" action="/creator/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="refresh"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><button class="primary" type="submit">Refresh provider result</button></form>` : ""}${!attempt || ["approved", "rejected", "provider_failed", "expired", "cancelled"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/creator/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="start"><label class="check"><input type="checkbox" name="consent" value="yes" required> I consent to hosted identity/business verification for payout eligibility.</label><button class="primary" type="submit">Continue to secure provider</button></form>` : ""}<section><h2>Money movement</h2><p>${page.sandboxPayouts ? "Sandbox transfers are enabled for workflow testing, but they do not send money." : "Transfers are not enabled. Verification and recipient approval do not send money."}</p></section></main>`);
 }
 
 export async function getSellerCataloguePage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): Promise<SellerCataloguePage> {
@@ -1717,7 +1727,7 @@ export async function getSellerOrderDetailPage(
   };
 }
 
-export async function getSellerPayoutsPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }, options: { transfersEnabled?: boolean } = {}): Promise<SellerPayoutsPage> {
+export async function getSellerPayoutsPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }, options: { transfersEnabled?: boolean; sandboxPayouts?: boolean } = {}): Promise<SellerPayoutsPage> {
   return {
     ...await getSellerDashboardPage(db, session),
     ledger: await payoutLedgerForMerchant(db, session.merchant.id),
@@ -1725,6 +1735,7 @@ export async function getSellerPayoutsPage(db: AppDatabase, session: { merchant:
     eligibility: await payoutEligibilityForOwner(db, "merchant", session.merchant.id),
     attempts: await payoutTransferAttemptsForOwner(db, "merchant", session.merchant.id),
     transfersEnabled: options.transfersEnabled ?? false,
+    sandboxPayouts: options.sandboxPayouts ?? false,
     negativeBalance: await settlementNegativeBalance(db, { ownerType: "merchant", ownerId: session.merchant.id, currency: "NGN" }),
   };
 }
@@ -2306,6 +2317,7 @@ export function renderSellerPayoutsPage(page: SellerPayoutsPage, error?: string,
             </div>
           </div>
           ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
+          ${page.sandboxPayouts ? `<p class="form-error" role="status"><strong>Closed-beta simulation:</strong> payout workflow only; no money will move.</p>` : ""}
           ${page.negativeBalance.amount > 0 ? `<section class="seller-panel"><h2>Settlement recovery</h2><p><strong>${formatPrice(page.negativeBalance.amount, page.negativeBalance.currency)} remains to be recovered.</strong></p><p class="muted">A refund or chargeback was confirmed after proceeds had already been paid. Historical entries remain unchanged; future eligible proceeds automatically reduce this visible balance before another payout can be sent.</p></section>` : ""}
           <section class="seller-panel"><h2>Transfer controls</h2><p><strong>${page.transfersEnabled ? "Controlled transfers enabled" : "Transfers paused"}</strong></p><p class="muted">${escapeHtml(page.eligibility?.reason ?? "Protected recipient verification and operations approval are required.")}</p></section>
           <section class="seller-metrics" aria-label="Payout summary">
@@ -2349,7 +2361,7 @@ export function renderCreatorPayoutsPage(page: CreatorPayoutsPage, error?: strin
     const canQueue = page.transfersEnabled && page.eligibility?.status === "eligible" && page.recipient?.status === "active" && payout.status === "eligible" && !attempt;
     return `<article class="seller-panel"><div class="section-head"><div><h2>${formatPrice(payout.amount, payout.currency)}</h2><p>${escapeHtml(payout.reason ?? "Creator commission")}</p></div><span class="order-status">${escapeHtml(titleCase(attempt?.status ?? payout.status))}</span></div>${canQueue ? `<form method="post" action="/creator/payouts">${csrfInput(csrfToken)}<input type="hidden" name="payoutId" value="${escapeAttr(payout.id)}"><button class="primary" type="submit">Send through payout provider</button></form>` : ""}</article>`;
   }).join("") : `<p class="empty">No creator commissions are ready for payout tracking yet.</p>`;
-  return pageShell(`${page.creator.displayName} payouts`, `<main><p class="eyebrow">Creator payouts</p><h1>Payout ledger</h1><p class="lede">Transfers use the same funded-balance, verified-recipient, kill-switch, and outbox gates as merchant payouts.</p>${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}${page.negativeBalance.amount > 0 ? `<section><h2>Settlement recovery</h2><p><strong>${formatPrice(page.negativeBalance.amount, page.negativeBalance.currency)} remains to be recovered.</strong></p><p>Future eligible commissions offset this balance before another transfer can be sent.</p></section>` : ""}<section><h2>Eligibility</h2><p><strong>${escapeHtml(titleCase(page.eligibility?.status ?? "not started"))}</strong></p><p>${escapeHtml(page.eligibility?.reason ?? "Complete protected verification before requesting a transfer.")}</p><p><a href="/creator/payout-verification">Manage protected verification</a></p></section>${items}</main>`);
+  return pageShell(`${page.creator.displayName} payouts`, `<main><p class="eyebrow">Creator payouts</p><h1>Payout ledger</h1><p class="lede">Transfers use the same funded-balance, verified-recipient, kill-switch, and outbox gates as merchant payouts.</p>${page.sandboxPayouts ? `<p class="form-error" role="status"><strong>Closed-beta simulation:</strong> payout workflow only; no money will move.</p>` : ""}${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}${page.negativeBalance.amount > 0 ? `<section><h2>Settlement recovery</h2><p><strong>${formatPrice(page.negativeBalance.amount, page.negativeBalance.currency)} remains to be recovered.</strong></p><p>Future eligible commissions offset this balance before another transfer can be sent.</p></section>` : ""}<section><h2>Eligibility</h2><p><strong>${escapeHtml(titleCase(page.eligibility?.status ?? "not started"))}</strong></p><p>${escapeHtml(page.eligibility?.reason ?? "Complete protected verification before requesting a transfer.")}</p><p><a href="/creator/payout-verification">Manage protected verification</a></p></section>${items}</main>`);
 }
 
 export function renderSellerCustomersPage(page: SellerCustomersPage, error?: string, csrfToken?: string): string {

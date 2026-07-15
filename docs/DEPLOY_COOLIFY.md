@@ -40,6 +40,10 @@ WHATSAPP_DELIVERY_MODE=outbox
 PAYMENT_DELIVERY_MODE=outbox
 LOGISTICS_DELIVERY_MODE=outbox
 AUTOMATED_COMMERCE_WRITES_ENABLED=false
+CLOSED_BETA_PROVIDER_WRITES_ENABLED=false
+CLOSED_BETA_PHONE_NUMBERS=
+CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED=false
+CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=false
 PAYOUT_TRANSFERS_ENABLED=false
 PAYMENT_REFUNDS_ENABLED=false
 PROVIDER_CERTIFICATION_ENVIRONMENT=production-lagos-1
@@ -57,7 +61,13 @@ MOCK_IDENTITY_PROVIDER=false
 MOCK_UPLOAD_PROVIDER=false
 ```
 
-Keep one `PROCESS_ROLE=all` instance. After the Postgres parity plus live callback drills pass in the deployed environment, web and worker replicas may be separated. Set the commerce-write kill switch to `true` only for a controlled rollout after live callback, provider-idempotency, and reconciliation drills pass. Keep `PAYOUT_TRANSFERS_ENABLED=false`; production validation rejects it until a live payout provider exists. `PAYMENT_REFUNDS_ENABLED` is accepted by configuration, but the runtime still blocks every live refund command unless the exact environment/provider/adapter/credential/callback target has a current certification.
+Keep one `PROCESS_ROLE=all` instance. After the Postgres parity plus live callback drills pass in the deployed environment, web and worker replicas may be separated. Outside the explicit invite-only beta below, set the commerce-write kill switch to `true` only after live callback, provider-idempotency, and reconciliation drills pass. Keep `PAYOUT_TRANSFERS_ENABLED=false` until a live payout provider exists; the only production exception is the explicitly labelled sandbox beta path, which moves no money. Live refunds still require exact environment/provider/adapter/credential/callback certification.
+
+### Invite-only closed beta
+
+An invite-only beta may exercise the implemented product before public-launch certification is complete. Set `CLOSED_BETA_PROVIDER_WRITES_ENABLED=true`, `AUTOMATED_COMMERCE_WRITES_ENABLED=true`, and list at most 20 canonical `+234...` numbers in `CLOSED_BETA_PHONE_NUMBERS`. Production validation requires Paystack `sk_test_` credentials and outbox delivery. WhatsApp ingestion, Meta sends, hosted-checkout initialization, web checkout, group-deal joins, and courier requests are restricted to those phones. Paystack refunds may be enabled only against test-mode transactions.
+
+When courier credentials are not yet available, `CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED=true` with `LOGISTICS_PROVIDER=manual` exercises quote, confirmation, booking, tracking, order synchronization, audit, and recovery without contacting a rider. When no payout adapter exists, `CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=true` may be combined with `PAYOUT_TRANSFERS_ENABLED=true` to exercise hosted verification, operations review, recipient cooling, outbox transfer, reconciliation, ledger posting, and notifications without moving money. These sandbox paths are beta verification tools, not evidence that live courier dispatch or live payout transfers are available. Disable both sandbox flags when real adapters and credentials are introduced.
 
 ## SQLite cutover and rollback
 

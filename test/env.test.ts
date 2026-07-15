@@ -98,6 +98,34 @@ test("production automated commerce writes require every provider boundary to us
   assert.equal(env.LOGISTICS_DELIVERY_MODE, "outbox");
 });
 
+test("production closed beta permits test refunds and explicit sandbox payout and courier workflows", () => {
+  const env = readEnv({
+    ...productionEnv(),
+    AUTOMATED_COMMERCE_WRITES_ENABLED: "true",
+    CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true",
+    CLOSED_BETA_PHONE_NUMBERS: "+2348000000001,+2348000000001",
+    CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED: "true",
+    CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED: "true",
+    PAYOUT_TRANSFERS_ENABLED: "true",
+    PAYMENT_REFUNDS_ENABLED: "true",
+    PAYOUT_CREDENTIAL_VERSION: "sandbox-payout-2026-07-a",
+  });
+  assert.deepEqual(env.CLOSED_BETA_PHONE_NUMBERS, ["+2348000000001"]);
+  assert.equal(env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED, true);
+  assert.equal(env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED, true);
+  assert.equal(env.PAYOUT_TRANSFERS_ENABLED, true);
+  assert.equal(env.PAYMENT_REFUNDS_ENABLED, true);
+
+  assert.throws(
+    () => readEnv({ ...productionEnv(), AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: "+2348000000001", PAYOUT_TRANSFERS_ENABLED: "true", PAYOUT_CREDENTIAL_VERSION: "sandbox-payout-2026-07-a" }),
+    (error) => error instanceof EnvError && error.message.includes("CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=true"),
+  );
+  assert.throws(
+    () => readEnv({ ...productionEnv(), AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: "+2348000000001", PAYSTACK_SECRET_KEY: "sk_live_not-allowed" }),
+    (error) => error instanceof EnvError && error.message.includes("requires Paystack test mode"),
+  );
+});
+
 test("process roles and provider delivery modes are validated", () => {
   assert.equal(readEnv({ APP_ENV: "test", PROCESS_ROLE: "worker", WHATSAPP_DELIVERY_MODE: "outbox" }).PROCESS_ROLE, "worker");
   assert.throws(() => readEnv({ APP_ENV: "test", PROCESS_ROLE: "sidecar" }), (error) => error instanceof EnvError && error.message.includes("PROCESS_ROLE"));

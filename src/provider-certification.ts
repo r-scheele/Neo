@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
 import { apiUrl, type RuntimeEnv } from "./env";
+import { isClosedBetaPhoneAllowed, type ClosedBetaPolicy } from "./closed-beta";
 import type { PaymentProvider } from "./payments";
 import type { PayoutProvider } from "./payout-provider";
 import type { LogisticsProvider } from "./shipments";
@@ -316,27 +317,27 @@ export function assertProviderCertificationEvidenceTarget(
   }
 }
 
-export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: WhatsAppProvider, gate: ProviderCertificationGate): WhatsAppProvider {
+export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: WhatsAppProvider, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy): WhatsAppProvider {
   return {
     name: provider.name,
     verifyWebhookSignature: (rawBody, signature) => provider.verifyWebhookSignature(rawBody, signature),
     parseInboundWebhook: (rawBody) => provider.parseInboundWebhook(rawBody),
     async sendMessage(message) {
-      await assertProviderCertification(db, gate);
+      if (!isClosedBetaPhoneAllowed(closedBeta, message.toPhoneNumber)) await assertProviderCertification(db, gate);
       return await provider.sendMessage(message);
     },
   };
 }
 
-export function createCertifiedPaymentProvider(db: AppDatabase, provider: PaymentProvider, gates: { payment: ProviderCertificationGate; refund: ProviderCertificationGate }): PaymentProvider {
+export function createCertifiedPaymentProvider(db: AppDatabase, provider: PaymentProvider, gates: { payment: ProviderCertificationGate; refund: ProviderCertificationGate }, closedBeta?: ClosedBetaPolicy): PaymentProvider {
   return {
     name: provider.name,
     async initiatePayment(request) {
-      await assertProviderCertification(db, gates.payment);
+      if (!isClosedBetaPhoneAllowed(closedBeta, request.customerPhone)) await assertProviderCertification(db, gates.payment);
       return await provider.initiatePayment(request);
     },
     createRefund: provider.createRefund ? async (request) => {
-      await assertProviderCertification(db, gates.refund);
+      if (!closedBeta?.enabled) await assertProviderCertification(db, gates.refund);
       return await provider.createRefund!(request);
     } : undefined,
     getRefundBalance: provider.getRefundBalance ? (currency) => provider.getRefundBalance!(currency) : undefined,
@@ -345,15 +346,15 @@ export function createCertifiedPaymentProvider(db: AppDatabase, provider: Paymen
   };
 }
 
-export function createCertifiedLogisticsProvider(db: AppDatabase, provider: LogisticsProvider, gate: ProviderCertificationGate): LogisticsProvider {
+export function createCertifiedLogisticsProvider(db: AppDatabase, provider: LogisticsProvider, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy): LogisticsProvider {
   return {
     name: provider.name,
     async quoteShipment(request) {
-      await assertProviderCertification(db, gate);
+      if (!isClosedBetaPhoneAllowed(closedBeta, request.delivery.phoneNumber)) await assertProviderCertification(db, gate);
       return await provider.quoteShipment(request);
     },
     async createShipment(request) {
-      await assertProviderCertification(db, gate);
+      if (!isClosedBetaPhoneAllowed(closedBeta, request.delivery.phoneNumber)) await assertProviderCertification(db, gate);
       return await provider.createShipment(request);
     },
     parseTrackingWebhook: (payload) => provider.parseTrackingWebhook(payload),
@@ -381,11 +382,11 @@ export function createCertifiedPayoutProvider(db: AppDatabase, provider: PayoutP
   };
 }
 
-export function createCertifiedUploadStorage(db: AppDatabase, storage: UploadStorage, gate: ProviderCertificationGate): UploadStorage {
+export function createCertifiedUploadStorage(db: AppDatabase, storage: UploadStorage, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy): UploadStorage {
   return {
     get: (key) => storage.get(key),
     async put(key, file) {
-      await assertProviderCertification(db, gate);
+      if (!closedBeta?.enabled) await assertProviderCertification(db, gate);
       await storage.put(key, file);
     },
     remove: (key) => storage.remove(key),
