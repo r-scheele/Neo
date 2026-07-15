@@ -130,6 +130,8 @@ Current limitations:
 
 Every external system is selected behind an adapter boundary and configured by environment variables.
 
+The runtime schema contains only Neo-owned application, provider, database, and deployment settings. Historical client-app backend, analytics, and API aliases are not parsed or documented and must not be copied into deployments.
+
 | Concern | Live adapters | Local/test behavior |
 |---|---|---|
 | WhatsApp | Meta Cloud API | Signed local provider double |

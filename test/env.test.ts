@@ -44,12 +44,12 @@ test("parses dotenv files without exposing comments as values", () => {
   const source = parseDotEnv(`
     # local values
     export APP_URL="http://localhost:4000"
-    EXPO_PUBLIC_SUPABASE_URL=https://example.supabase.co # safe public url
+    PUBLIC_SITE_URL=https://shopwithneo.com # safe public url
     AI_DRAFT_MODEL='openrouter/free'
   `);
 
   assert.equal(source.APP_URL, "http://localhost:4000");
-  assert.equal(source.EXPO_PUBLIC_SUPABASE_URL, "https://example.supabase.co");
+  assert.equal(source.PUBLIC_SITE_URL, "https://shopwithneo.com");
   assert.equal(source.AI_DRAFT_MODEL, "openrouter/free");
 });
 
@@ -64,7 +64,7 @@ test("loads dotenv files while keeping shell env precedence", () => {
         "APP_ENV=production",
         "APP_URL=https://from-file.example",
         "DATABASE_URL=file:./data/from-file.sqlite",
-        "EXPO_PUBLIC_API_BASE_URL=https://from-file.example/functions/v1",
+        "API_URL=https://api.from-file.example",
       ].join("\n"),
     );
 
@@ -72,7 +72,7 @@ test("loads dotenv files while keeping shell env precedence", () => {
 
     assert.equal(source.APP_ENV, "production");
     assert.equal(source.APP_URL, "https://from-shell.example");
-    assert.equal(source.EXPO_PUBLIC_API_BASE_URL, "https://from-file.example/functions/v1");
+    assert.equal(source.API_URL, "https://api.from-file.example");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
