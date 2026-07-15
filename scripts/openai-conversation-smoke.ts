@@ -97,7 +97,13 @@ try {
   assert.doesNotMatch(unavailable.outboundMessage?.body ?? "", /what product should i look for|what would you like to buy/i);
   console.log("PASS a complete unavailable-product request receives a truthful no-stock result");
 
-  console.log("Live OpenAI full-conversation smoke test passed 4/4 scenarios.");
+  const literalFollowUp = await ingest("+2348025555504", "Okay, how about Fitbit air?");
+  assert.equal(literalFollowUp.session.state, "buyer_discovery_no_results");
+  assert.match(literalFollowUp.outboundMessage?.body ?? "", /couldn't find.*in-stock match.*Fitbit Air.*from any Neo seller/i);
+  assert.doesNotMatch(literalFollowUp.outboundMessage?.body ?? "", /air fryer|did you mean/i);
+  console.log("PASS a concrete no-results follow-up is searched literally without a cross-category clarification");
+
+  console.log("Live OpenAI full-conversation smoke test passed 5/5 scenarios.");
 } finally {
   await db.close();
 }

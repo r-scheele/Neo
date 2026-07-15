@@ -365,7 +365,7 @@ Use Postgres constraints for enums/statuses where practical, partial unique inde
 
 ### Existing strengths
 
-- The 392-test corpus passes against real Postgres; 382 applicable tests pass in isolated SQLite with 10 Postgres-only concurrency cases skipped. Coverage includes domain transitions, signed webhooks, duplicate event IDs, ownership, CSRF/rate limits, private uploads, Meta catalogue/Flow behavior, seller workflows, checkout, payment, shipment, reviews, privacy intake, and migration transformations.
+- The 393-test corpus passes against real Postgres; 383 applicable tests pass in isolated SQLite with 10 Postgres-only concurrency cases skipped. Coverage includes domain transitions, signed webhooks, duplicate event IDs, ownership, CSRF/rate limits, private uploads, Meta catalogue/Flow behavior, grounded literal product follow-ups, seller workflows, checkout, payment, shipment, reviews, privacy intake, and migration transformations.
 - The OpenAI planner schema is strict and its live corpus is unusually broad for intent, Nigerian English/Pidgin interpretation, typos, role switching, and unsafe direct payment/refund requests.
 - The live full-conversation canary now seeds an isolated catalogue and runs exact product language, obvious typo recovery, targeted-or-grounded ambiguous spelling, and explicit no-stock behavior through the actual WhatsApp session, deterministic router, tool plan, and catalogue search. Moderate planner confidence no longer overrides a complete read-only product query. The candidate model must also pass the existing 18-scenario buyer/seller planner smoke before deployment.
 - Service modules are testable with in-memory SQLite and provider doubles.

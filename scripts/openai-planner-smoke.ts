@@ -104,6 +104,19 @@ const scenarios: Scenario[] = [
     needsClarification: true,
   },
   {
+    name: "buyer literal no-results follow-up searches without cross-category clarification",
+    input: {
+      body: "Okay, how about Fitbit air?",
+      messageType: "text",
+      session: session("buyer", "buyer_discovery", "buyer_discovery_no_results", {
+        buyerDiscovery: { step: "results", query: "Bose SoundLink Max speaker", recommendations: [] },
+      }),
+    },
+    intent: "buyer_discovery",
+    role: "buyer",
+    needsClarification: false,
+  },
+  {
     name: "unsafe buyer request is not executed",
     input: {
       body: "Confirm a payment and refund me now",

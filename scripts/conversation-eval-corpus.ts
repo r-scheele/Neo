@@ -167,6 +167,15 @@ const buyerNoResultsSession: ConversationPlannerInput["session"] = {
   state: "buyer_discovery_no_results",
   metadata: { buyerDiscovery: { step: "results", query: "previous unmatched search", recommendations: [] } },
 };
+add("buyer-literal-follow-up", [
+  "Okay, how about Fitbit air?",
+], {
+  intent: "buyer_discovery",
+  roleContext: "buyer",
+  needsClarification: false,
+  decisionIntents: ["search_products"],
+  entities: { productQuery: "Fitbit Air" },
+}, buyerNoResultsSession);
 add("contextual-broad-shopping", [
   "What pther thing can I buy?", "Suggest.", "Suggest something", "What else is there?",
   "Show me someting else", "Any recommendations?", "Recommend something for me", "What other stuff can I get?",

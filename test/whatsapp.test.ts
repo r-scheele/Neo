@@ -409,6 +409,50 @@ test("OpenAI conversation planner does not retry quota exhaustion", async () => 
   }
 });
 
+test("OpenAI conversation planner grounds a confident literal follow-up instead of inventing a cross-category clarification", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({
+    output_text: JSON.stringify({
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+      confidence: 0.87,
+      replyMode: "text",
+      action: "none",
+      selectionIndex: 0,
+      needsClarification: true,
+      clarificationQuestion: "Did you mean a Fitbit product or an air fryer?",
+      language: "en-NG",
+      reason: "Fitbit Air could refer to a Fitbit product or an air fryer.",
+      intents: [{ type: "search_products", confidence: 0.87 }],
+      extractedEntities: { productQuery: "Fitbit Air", requestedVariants: [] },
+      proposedStateChanges: [],
+      requiredTools: [],
+      missingInformation: ["Whether the user means a Fitbit product or an air fryer"],
+      requiresConfirmation: false,
+      confirmationProvided: false,
+      responsePlan: "Ask whether the user means a Fitbit product or an air fryer before searching.",
+    }),
+  }), { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch;
+
+  try {
+    const planner = createOpenAiConversationPlanner({ apiKey: "openai-test-key", model: "gpt-test" });
+    const plan = await planner.plan({
+      body: "Okay, how about fitbit air?",
+      messageType: "text",
+      session: { roleContext: "buyer", currentIntent: "buyer_discovery", state: "buyer_discovery_no_results" },
+    });
+
+    assert.equal(plan.intent, "buyer_discovery");
+    assert.equal(plan.needsClarification, false);
+    assert.equal(plan.clarificationQuestion, "");
+    assert.deepEqual(plan.missingInformation, []);
+    assert.ok(plan.requiredTools?.includes("search_products"));
+    assert.equal(plan.extractedEntities?.productQuery, "Fitbit Air");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("OpenAI conversation planner constrains unsafe and ambiguous requests", async () => {
   const originalFetch = globalThis.fetch;
   const outputs = [
@@ -2112,6 +2156,47 @@ test("an unavailable branded request never presents a partial-word product as in
     assert.equal(correction.session.state, "buyer_discovery_no_results");
     assert.equal(correction.recommendations?.length, 0);
     assert.match(correction.outboundMessage?.body ?? "", /couldn't find an in-stock match for “Fitbit air” from any Neo seller/i);
+
+    const exactProductionPlan: ConversationPlanner = {
+      name: "production-regression-planner",
+      plan() {
+        return {
+          intent: "buyer_discovery",
+          roleContext: "buyer",
+          confidence: 0.87,
+          replyMode: "text",
+          action: "none",
+          selectionIndex: 0,
+          needsClarification: true,
+          clarificationQuestion: "Did you mean a Fitbit product or an air fryer?",
+          language: "en-NG",
+          reason: "Fitbit Air could refer to a Fitbit product or an air fryer.",
+          intents: [{ type: "search_products", confidence: 0.87 }],
+          extractedEntities: { productQuery: "Fitbit Air", requestedVariants: [] },
+          proposedStateChanges: [],
+          requiredTools: [],
+          missingInformation: ["Whether the user means a Fitbit product or an air fryer"],
+          requiresConfirmation: false,
+          confirmationProvided: false,
+          responsePlan: "Ask whether the user means a Fitbit product or an air fryer before searching.",
+        };
+      },
+    };
+    const followUp = await ingestMockWhatsApp(db, "fitbit-literal-follow-up", "Okay, how about fitbit air?", phone, {
+      conversationPlanner: exactProductionPlan,
+    });
+    const decision = await db.queryOne<{ required_tools_json: string; missing_information_json: string; tool_results_json: string }>(
+      "SELECT required_tools_json, missing_information_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
+      [followUp.message.id],
+    );
+
+    assert.equal(followUp.session.state, "buyer_discovery_no_results");
+    assert.equal(followUp.recommendations?.length, 0);
+    assert.match(followUp.outboundMessage?.body ?? "", /couldn't find an in-stock match for “Fitbit Air” from any Neo seller/i);
+    assert.doesNotMatch(followUp.outboundMessage?.body ?? "", /air fryer|did you mean/i);
+    assert.deepEqual(JSON.parse(decision?.required_tools_json ?? "[]"), ["search_products"]);
+    assert.deepEqual(JSON.parse(decision?.missing_information_json ?? "[]"), []);
+    assert.deepEqual((JSON.parse(decision?.tool_results_json ?? "{}") as { executed?: string[] }).executed, ["search_products"]);
   });
 });
 
