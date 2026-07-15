@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { EnvError, envSourceFromDotEnv, isFullyMocked, parseDotEnv, readEnv } from "../src/env";
+import { EnvError, envSourceFromDotEnv, isFullyMocked, parseDotEnv, readEnv as readRuntimeEnv } from "../src/env";
+
+const TEST_DATABASE_URL = "postgresql://neo:neo@localhost:5432/neo_test";
+
+function readEnv(source: Record<string, string | undefined> = {}) {
+  return readRuntimeEnv({ DATABASE_URL: TEST_DATABASE_URL, ...source });
+}
 
 test("defaults local development to mock providers", () => {
   const env = readEnv({});
@@ -14,9 +20,24 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.PUBLIC_SITE_URL, "http://localhost:3000");
   assert.equal(env.API_URL, "http://localhost:3000");
   assert.equal(env.DOCS_URL, "http://localhost:3000");
-  assert.equal(env.DATABASE_URL, "file:./data/neo-dev.sqlite");
+  assert.equal(env.DATABASE_URL, TEST_DATABASE_URL);
   assert.equal(env.RUN_LIVE_INTEGRATION_TESTS, false);
+  assert.equal(env.PAYOUT_TRANSFERS_ENABLED, false);
+  assert.equal(env.PAYMENT_REFUNDS_ENABLED, false);
   assert.equal(isFullyMocked(env), true);
+});
+
+test("allows the refund switch only behind runtime certification evidence", () => {
+  assert.equal(readEnv({ APP_ENV: "test", PAYMENT_REFUNDS_ENABLED: "true" }).PAYMENT_REFUNDS_ENABLED, true);
+  assert.equal(readEnv({ ...productionEnv(), PAYMENT_REFUNDS_ENABLED: "true" }).PAYMENT_REFUNDS_ENABLED, true);
+});
+
+test("keeps payout transfer execution behind an independent kill switch", () => {
+  assert.equal(readEnv({ APP_ENV: "test", PAYOUT_TRANSFERS_ENABLED: "true" }).PAYOUT_TRANSFERS_ENABLED, true);
+  assert.throws(
+    () => readEnv({ ...productionEnv(), PAYOUT_TRANSFERS_ENABLED: "true" }),
+    (error) => error instanceof EnvError && error.message.includes("PAYOUT_TRANSFERS_ENABLED cannot be enabled until a live payout transfer provider is configured and certified."),
+  );
 });
 
 test("parses dotenv files without exposing comments as values", () => {
@@ -86,7 +107,7 @@ test("process roles and provider delivery modes are validated", () => {
 test("requires production app url and database url", () => {
   assert.throws(
     () =>
-      readEnv({
+      readRuntimeEnv({
         APP_ENV: "production",
         MOCK_WHATSAPP_PROVIDER: "false",
         MOCK_PAYMENT_PROVIDER: "false",
@@ -98,25 +119,29 @@ test("requires production app url and database url", () => {
     (error) =>
       error instanceof EnvError &&
       error.message.includes("APP_URL is required when APP_ENV=production.") &&
-      error.message.includes("DATABASE_URL is required when APP_ENV=production.") &&
+      error.message.includes("DATABASE_URL is required and must point to Postgres.") &&
       error.message.includes("AUTH_SESSION_SECRET is required when APP_ENV=production."),
   );
 });
 
-test("accepts Postgres runtime urls and rejects production SQLite", () => {
+test("requires Postgres for every runtime and rejects SQLite", () => {
   assert.equal(readEnv({ DATABASE_URL: "postgresql://user:pass@localhost:5432/neo" }).DATABASE_URL, "postgresql://user:pass@localhost:5432/neo");
   assert.throws(
+    () => readRuntimeEnv({ APP_ENV: "test", DATABASE_URL: "file::memory:" }),
+    (error) => error instanceof EnvError && error.message.includes("SQLite is restricted to isolated tests"),
+  );
+  assert.throws(
     () => readEnv({ ...productionEnv(), DATABASE_URL: "file:./data/neo-production.sqlite" }),
-    (error) => error instanceof EnvError && error.message.includes("Production DATABASE_URL must use Postgres"),
+    (error) => error instanceof EnvError && error.message.includes("SQLite is restricted to isolated tests"),
   );
 });
 
-test("accepts a migration-only Postgres database url", () => {
-  const env = readEnv({
+test("uses the Postgres migration URL as the runtime fallback", () => {
+  const env = readRuntimeEnv({
     POSTGRES_DATABASE_URL: "postgresql://user:pass@localhost:5432/neo",
   });
 
-  assert.equal(env.DATABASE_URL, "file:./data/neo-dev.sqlite");
+  assert.equal(env.DATABASE_URL, "postgresql://user:pass@localhost:5432/neo");
   assert.equal(env.POSTGRES_DATABASE_URL, "postgresql://user:pass@localhost:5432/neo");
 });
 
@@ -275,10 +300,34 @@ test("accepts production config when mock providers are disabled", () => {
     MINIO_ACCESS_KEY: "minio-access",
     MINIO_SECRET_KEY: "minio-secret",
     MINIO_BUCKET: "neo-private-uploads",
+    PROVIDER_CERTIFICATION_ENVIRONMENT: "production-lagos-1",
+    META_CREDENTIAL_VERSION: "meta-2026-07-a",
+    PAYMENT_CREDENTIAL_VERSION: "paystack-2026-07-a",
+    UPLOAD_CREDENTIAL_VERSION: "minio-2026-07-a",
   });
 
   assert.equal(env.APP_URL, "https://neo.example");
   assert.equal(isFullyMocked(env), false);
+});
+
+test("requires non-secret certification scope and credential rotation labels in production", () => {
+  const source = productionEnv();
+  delete source.PROVIDER_CERTIFICATION_ENVIRONMENT;
+  delete source.PAYMENT_CREDENTIAL_VERSION;
+  assert.throws(
+    () => readEnv(source),
+    (error) => error instanceof EnvError
+      && error.message.includes("PROVIDER_CERTIFICATION_ENVIRONMENT is required")
+      && error.message.includes("PAYMENT_CREDENTIAL_VERSION is required"),
+  );
+  assert.throws(
+    () => readEnv({ ...productionEnv(), META_CREDENTIAL_VERSION: "bad secret value" }),
+    (error) => error instanceof EnvError && error.message.includes("META_CREDENTIAL_VERSION must be a non-secret version label"),
+  );
+  assert.throws(
+    () => readEnv({ ...productionEnv(), PAYMENT_CREDENTIAL_VERSION: "sk_live_not-a-version" }),
+    (error) => error instanceof EnvError && error.message.includes("PAYMENT_CREDENTIAL_VERSION must be a non-secret version label"),
+  );
 });
 
 test("requires local server secrets before live integration tests run", () => {
@@ -329,5 +378,9 @@ function productionEnv(): Record<string, string> {
     MINIO_ACCESS_KEY: "minio-access",
     MINIO_SECRET_KEY: "minio-secret",
     MINIO_BUCKET: "neo-private-uploads",
+    PROVIDER_CERTIFICATION_ENVIRONMENT: "production-lagos-1",
+    META_CREDENTIAL_VERSION: "meta-2026-07-a",
+    PAYMENT_CREDENTIAL_VERSION: "paystack-2026-07-a",
+    UPLOAD_CREDENTIAL_VERSION: "minio-2026-07-a",
   };
 }

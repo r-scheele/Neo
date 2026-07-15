@@ -19,7 +19,7 @@ export async function copySqliteToPostgres(input: {
   postgresSchema?: string;
   apply?: boolean;
 }): Promise<DatabaseCopyReport> {
-  const source = openDatabase(input.sqliteUrl, { useTestPostgresOverride: false });
+  const source = openDatabase(input.sqliteUrl, { useTestPostgresOverride: false, sqlitePurpose: "migration-source" });
   const target = openDatabase(input.postgresUrl, { schema: input.postgresSchema, dropSchemaOnClose: false });
   try {
     const tables = await sqliteTables(source);
@@ -31,7 +31,7 @@ export async function copySqliteToPostgres(input: {
       return { mode: "dry-run", tables: sourceChecks, sourceForeignKeyViolations, moneyTotals, inventory };
     }
 
-    runMigrations(target);
+    await runMigrations(target);
     await assertTargetEmpty(target, tables);
     for (const table of await foreignKeyOrder(source, tables)) await copyTable(source, target, table);
     await reseedQueueSequences(target);
@@ -75,7 +75,7 @@ async function reseedQueueSequences(db: AppDatabase): Promise<void> {
 
 async function sqliteTables(db: AppDatabase): Promise<string[]> {
   const rows = await db.query<{ name: string }>(
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY rowid",
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
   );
   return rows.map((row) => row.name).filter((name) => !EXCLUDED_TABLES.has(name));
 }
@@ -97,7 +97,10 @@ async function foreignKeyOrder(db: AppDatabase, tables: string[]): Promise<strin
 
 async function copyTable(source: AppDatabase, target: AppDatabase, table: string): Promise<void> {
   const columns = (await source.query<{ name: string }>(`PRAGMA table_info(${identifier(table)})`)).map((row) => row.name);
-  const rows = await source.query<Record<string, unknown>>(`SELECT * FROM ${identifier(table)}`);
+  const order = table === "financial_journal_transactions"
+    ? " ORDER BY CASE WHEN reversal_of_transaction_id IS NULL THEN 0 ELSE 1 END, created_at, id"
+    : "";
+  const rows = await source.query<Record<string, unknown>>(`SELECT * FROM ${identifier(table)}${order}`);
   if (!columns.length || !rows.length) return;
   const sql = `INSERT INTO ${identifier(table)} (${columns.map(identifier).join(", ")}) VALUES (${columns.map((_, index) => `$${index + 1}`).join(", ")})`;
   await target.transaction(async (transaction) => {
@@ -125,6 +128,9 @@ async function tableChecks(db: AppDatabase, tables: string[]): Promise<DatabaseC
 async function sourceMoneyTotals(db: AppDatabase, tables: string[]): Promise<Record<string, number>> {
   const requested: Record<string, string[]> = {
     orders: ["subtotal", "delivery_fee", "total"], payments: ["amount"], merchant_payouts: ["gross_amount", "fee_amount", "net_amount"],
+    financial_journal_transactions: ["debit_total", "credit_total"],
+    payment_adjustment_attempts: ["amount"], settlement_reserve_lots: ["amount", "reserved_from_available"],
+    settlement_negative_balances: ["amount"], settlement_recovery_allocations: ["amount"],
   };
   const totals: Record<string, number> = {};
   for (const [table, columns] of Object.entries(requested)) {
@@ -194,7 +200,7 @@ function identifier(value: string): string {
 }
 
 function canonicalRow(row: Record<string, unknown>): string {
-  return JSON.stringify(Object.fromEntries(Object.entries(row).filter(([key]) => key !== "neo_rowid").sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => [key, normalize(value)])));
+  return JSON.stringify(Object.fromEntries(Object.entries(row).sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => [key, normalize(value)])));
 }
 
 function normalize(value: unknown): unknown {

@@ -12,6 +12,7 @@ import {
   type ProductStatus,
   type ProductVariantStatus,
   type StoreStatus,
+  createSortableId,
   DEFAULT_CURRENCY,
   isCurrency,
   isInventoryLedgerType,
@@ -315,7 +316,7 @@ export async function getProductVariant(db: AppDatabase, id: string): Promise<Pr
   return mapVariant(row);
 }
 
-export function searchPublishedProducts(db: AppDatabase, query: string, limit = 3): CatalogueSearchResult[] {
+export async function searchPublishedProducts(db: AppDatabase, query: string, limit = 3): Promise<CatalogueSearchResult[]> {
   const intent = searchIntent(query);
 
   if (intent.terms.length === 0 && !intent.hasConstraints) {
@@ -323,8 +324,7 @@ export function searchPublishedProducts(db: AppDatabase, query: string, limit = 
   }
 
   // ponytail: in-memory ranking is fine until catalogue size needs SQLite FTS.
-  const rows = db
-    .prepare(
+  const rows = await db.query<ProductSearchRow>(
       `SELECT
         products.*,
         product_variants.id AS variant_id,
@@ -353,8 +353,7 @@ export function searchPublishedProducts(db: AppDatabase, query: string, limit = 
        WHERE products.status = 'published'
          AND product_variants.status = 'active'
          AND product_variants.quantity_available > product_variants.reserved_quantity`,
-    )
-    .all() as ProductSearchRow[];
+    );
 
   const ranked = rows
     .filter((row) => matchesSearchIntent(row, intent))
@@ -415,8 +414,10 @@ export async function publishedCatalogueVariant(db: AppDatabase, variantId: stri
   return row ? mapSearchResult(row) : undefined;
 }
 
-export function productTitlePriceRepairs(db: AppDatabase): ProductTitlePriceRepair[] {
-  const rows = db.prepare("SELECT id, title, base_price FROM products WHERE status = 'published' ORDER BY rowid ASC").all() as Array<{ id: string; title: string; base_price: number }>;
+export async function productTitlePriceRepairs(db: AppDatabase): Promise<ProductTitlePriceRepair[]> {
+  const rows = await db.query<{ id: string; title: string; base_price: number }>(
+    "SELECT id, title, base_price FROM products WHERE status = 'published' ORDER BY created_at ASC, id ASC",
+  );
   return rows.flatMap((row) => {
     const match = row.title.match(/\s*[-–—,:]?\s*(?:₦|#|ngn\b|\bn(?=\s*[0-9]))\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million)?\s*$/i);
     if (!match?.[1] || match.index === undefined) return [];
@@ -446,8 +447,8 @@ export async function applyProductTitlePriceRepairs(db: AppDatabase, repairs: Pr
   }
 }
 
-export function getPublicStorefront(db: AppDatabase, storeSlug: string): PublicStorefront | undefined {
-  const storefront = storefrontBySlug(db, storeSlug);
+export async function getPublicStorefront(db: AppDatabase, storeSlug: string): Promise<PublicStorefront | undefined> {
+  const storefront = await storefrontBySlug(db, storeSlug);
 
   if (!storefront) {
     return undefined;
@@ -455,20 +456,21 @@ export function getPublicStorefront(db: AppDatabase, storeSlug: string): PublicS
 
   return {
     ...storefront,
-    products: publicProductsForStore(db, storefront.store.id),
-    recentReviews: publicReviewsForMerchant(db, storefront.merchant.id),
-    reviewSummary: reviewSummaryForMerchant(db, storefront.merchant.id),
+    products: await publicProductsForStore(db, storefront.store.id),
+    recentReviews: await publicReviewsForMerchant(db, storefront.merchant.id),
+    reviewSummary: await reviewSummaryForMerchant(db, storefront.merchant.id),
   };
 }
 
-export function getPublicProductPage(db: AppDatabase, storeSlug: string, productId: string): PublicProductPage | undefined {
-  const storefront = storefrontBySlug(db, storeSlug);
+export async function getPublicProductPage(db: AppDatabase, storeSlug: string, productId: string): Promise<PublicProductPage | undefined> {
+  const storefront = await storefrontBySlug(db, storeSlug);
 
   if (!storefront) {
     return undefined;
   }
 
-  const selected = publicProductsForStore(db, storefront.store.id, productId)[0];
+  const products = await publicProductsForStore(db, storefront.store.id);
+  const selected = products.find((result) => result.product.id === productId);
 
   if (!selected) {
     return undefined;
@@ -476,11 +478,11 @@ export function getPublicProductPage(db: AppDatabase, storeSlug: string, product
 
   return {
     ...storefront,
-    products: publicProductsForStore(db, storefront.store.id),
-    productRecentReviews: publicReviewsForProduct(db, productId),
-    productReviewSummary: reviewSummaryForProduct(db, productId),
-    recentReviews: publicReviewsForMerchant(db, storefront.merchant.id),
-    reviewSummary: reviewSummaryForMerchant(db, storefront.merchant.id),
+    products,
+    productRecentReviews: await publicReviewsForProduct(db, productId),
+    productReviewSummary: await reviewSummaryForProduct(db, productId),
+    recentReviews: await publicReviewsForMerchant(db, storefront.merchant.id),
+    reviewSummary: await reviewSummaryForMerchant(db, storefront.merchant.id),
     selected,
   };
 }
@@ -488,10 +490,10 @@ export function getPublicProductPage(db: AppDatabase, storeSlug: string, product
 export async function catalogueSummaryForStore(db: AppDatabase, storeId: string): Promise<StoreCatalogueSummary> {
   const row = await db.queryOne<StoreCatalogueSummary>(
       `SELECT
-        COUNT(DISTINCT products.id) AS totalProducts,
-        COUNT(DISTINCT CASE WHEN products.status = 'published' THEN products.id END) AS publishedProducts,
-        COUNT(CASE WHEN product_variants.status = 'active' THEN product_variants.id END) AS activeVariants,
-        COALESCE(SUM(CASE WHEN product_variants.status = 'active' THEN product_variants.quantity_available - product_variants.reserved_quantity ELSE 0 END), 0) AS availableForSale
+        COUNT(DISTINCT products.id) AS "totalProducts",
+        COUNT(DISTINCT CASE WHEN products.status = 'published' THEN products.id END) AS "publishedProducts",
+        COUNT(CASE WHEN product_variants.status = 'active' THEN product_variants.id END) AS "activeVariants",
+        COALESCE(SUM(CASE WHEN product_variants.status = 'active' THEN product_variants.quantity_available - product_variants.reserved_quantity ELSE 0 END), 0) AS "availableForSale"
        FROM products
        LEFT JOIN product_variants ON product_variants.product_id = products.id
        WHERE products.store_id = $1`,
@@ -739,7 +741,7 @@ export async function inventoryLedgerForVariant(db: AppDatabase, variantId: stri
     reason: string | null;
     actor_id: string | null;
     created_at: string;
-  }>("SELECT * FROM inventory_ledger WHERE product_variant_id = $1 ORDER BY rowid ASC", [variantId]);
+  }>("SELECT * FROM inventory_ledger WHERE product_variant_id = $1 ORDER BY created_at ASC, id ASC", [variantId]);
 }
 
 async function appendInventoryLedger(db: AppDatabase, variantId: string, type: InventoryLedgerType, quantityDelta: number, reason: string, actorId?: string): Promise<void> {
@@ -750,7 +752,7 @@ async function appendInventoryLedger(db: AppDatabase, variantId: string, type: I
   await db.execute(
     `INSERT INTO inventory_ledger (id, product_variant_id, type, quantity_delta, reason, actor_id, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [randomUUID(), variantId, type, quantityDelta, reason, optional(actorId), new Date().toISOString()],
+    [createSortableId(), variantId, type, quantityDelta, reason, optional(actorId), new Date().toISOString()],
   );
 }
 
@@ -886,10 +888,9 @@ function mapSearchResult(row: ProductSearchRow): CatalogueSearchResult {
   };
 }
 
-function storefrontBySlug(db: AppDatabase, storeSlug: string): Omit<PublicStorefront, "products" | "recentReviews" | "reviewSummary"> | undefined {
-  const row = db
-    .prepare(
-      `SELECT
+async function storefrontBySlug(db: AppDatabase, storeSlug: string): Promise<Omit<PublicStorefront, "products" | "recentReviews" | "reviewSummary"> | undefined> {
+  const row = await db.queryOne<StorefrontRow>(
+    `SELECT
         stores.id AS store_id,
         stores.slug AS store_slug,
         stores.name AS store_name,
@@ -907,8 +908,8 @@ function storefrontBySlug(db: AppDatabase, storeSlug: string): Omit<PublicStoref
        FROM stores
        INNER JOIN merchants ON merchants.id = stores.merchant_id
        WHERE stores.slug = $1`,
-    )
-    .get(required(storeSlug, "Store slug")) as StorefrontRow | undefined;
+    [required(storeSlug, "Store slug")],
+  );
 
   if (!row) {
     return undefined;
@@ -936,10 +937,9 @@ function storefrontBySlug(db: AppDatabase, storeSlug: string): Omit<PublicStoref
   };
 }
 
-function publicProductsForStore(db: AppDatabase, storeId: string, productId?: string): CatalogueSearchResult[] {
-  const rows = db
-    .prepare(
-      `SELECT
+async function publicProductsForStore(db: AppDatabase, storeId: string): Promise<CatalogueSearchResult[]> {
+  const rows = await db.query<ProductSearchRow>(
+    `SELECT
         products.*,
         product_variants.id AS variant_id,
         product_variants.product_id AS variant_product_id,
@@ -965,13 +965,12 @@ function publicProductsForStore(db: AppDatabase, storeId: string, productId?: st
        INNER JOIN stores ON stores.id = products.store_id
        INNER JOIN merchants ON merchants.id = stores.merchant_id
        WHERE products.store_id = $1
-         ${productId ? "AND products.id = $2" : ""}
          AND products.status = 'published'
          AND product_variants.status = 'active'
          AND product_variants.quantity_available > product_variants.reserved_quantity
        ORDER BY products.updated_at DESC, product_variants.price ASC`,
-    )
-    .all(...(productId ? [storeId, productId] : [storeId])) as ProductSearchRow[];
+    [storeId],
+  );
   const byProduct = new Map<string, ProductSearchRow>();
 
   for (const row of rows) {

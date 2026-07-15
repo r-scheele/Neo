@@ -1,7 +1,5 @@
-import { randomUUID } from "node:crypto";
-
 import type { AppDatabase } from "./db";
-import { type AuditActorType, createAuditStamp } from "./domain";
+import { type AuditActorType, createAuditStamp, createSortableId } from "./domain";
 
 export type AuditActor = {
   actorType: AuditActorType;
@@ -18,30 +16,6 @@ type AuditLogInput = {
   after: unknown;
 };
 
-export function insertAuditLog(
-  db: AppDatabase,
-  input: AuditLogInput,
-): void {
-  const stamp = createAuditStamp(input.actor.actorType, input.actor.actorId);
-
-  db.prepare(
-    `INSERT INTO audit_logs (
-      id, actor_type, actor_id, action, entity_type, entity_id, before_snapshot, after_snapshot, ip_address, created_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-  ).run(
-    randomUUID(),
-    stamp.actorType,
-    stamp.actorId,
-    input.action,
-    input.entityType,
-    input.entityId,
-    input.before === null ? null : JSON.stringify(input.before),
-    input.after === null ? null : JSON.stringify(input.after),
-    optional(input.actor.ipAddress),
-    stamp.createdAt,
-  );
-}
-
 export async function insertAuditLogAsync(db: AppDatabase, input: AuditLogInput): Promise<void> {
   const stamp = createAuditStamp(input.actor.actorType, input.actor.actorId);
 
@@ -50,7 +24,7 @@ export async function insertAuditLogAsync(db: AppDatabase, input: AuditLogInput)
       id, actor_type, actor_id, action, entity_type, entity_id, before_snapshot, after_snapshot, ip_address, created_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
     [
-      randomUUID(),
+      createSortableId(new Date(stamp.createdAt)),
       stamp.actorType,
       stamp.actorId,
       input.action,
@@ -64,10 +38,7 @@ export async function insertAuditLogAsync(db: AppDatabase, input: AuditLogInput)
   );
 }
 
-export function auditLogsForEntity(db: AppDatabase, entityType: string, entityId: string) {
-  return db
-    .prepare("SELECT * FROM audit_logs WHERE entity_type = $1 AND entity_id = $2 ORDER BY rowid ASC")
-    .all(entityType, entityId) as Array<{
+export async function auditLogsForEntity(db: AppDatabase, entityType: string, entityId: string): Promise<Array<{
     id: string;
     actor_type: string;
     actor_id: string;
@@ -78,7 +49,11 @@ export function auditLogsForEntity(db: AppDatabase, entityType: string, entityId
     after_snapshot: string | null;
     ip_address: string | null;
     created_at: string;
-  }>;
+  }>> {
+  return await db.query(
+    "SELECT * FROM audit_logs WHERE entity_type = $1 AND entity_id = $2 ORDER BY created_at ASC, id ASC",
+    [entityType, entityId],
+  );
 }
 
 function optional(value: string | undefined): string | null {

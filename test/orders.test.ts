@@ -8,7 +8,8 @@ import { auditLogsForEntity } from "../src/audit";
 import { createProduct, createProductVariant, getProductVariant, inventoryLedgerForVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
-import { calculateOrderTotals, createCart, createOrderFromVariant, getCart, getOrder, transitionOrderStatus } from "../src/orders";
+import { buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, createCart, createOrderFromVariant, getBuyerCart, getCart, getOrder, replaceActiveBuyerCart, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/orders";
+import { payoutLedgerForMerchant } from "../src/payouts";
 
 test("calculates order totals", () => {
   assert.deepEqual(
@@ -57,7 +58,7 @@ test("creates an order from a published variant and reserves stock", async () =>
     });
     const variant = await getProductVariant(db, fixture.variantId);
     const convertedCart = await getCart(db, cart.id);
-    const auditLogs = auditLogsForEntity(db, "order", order.id);
+    const auditLogs = await auditLogsForEntity(db, "order", order.id);
 
     assert.match(order.orderNumber, /^NEO-\d{8}-[A-Z0-9]{6,8}$/);
     assert.equal(order.status, "awaiting_payment");
@@ -72,6 +73,73 @@ test("creates an order from a published variant and reserves stock", async () =>
     assert.equal(convertedCart.status, "converted");
     assert.equal(auditLogs.length, 1);
     assert.equal(auditLogs[0]?.action, "order.created");
+  });
+});
+
+test("persists every same-merchant cart item idempotently and enforces buyer ownership", async () => {
+  await withOrderFixture(async (db, fixture) => {
+    const secondProduct = await createProduct(db, {
+      storeId: fixture.storeId,
+      title: "Ankara Bag",
+      category: "fashion",
+      basePrice: 10_000_00,
+    });
+    const secondVariant = await createProductVariant(db, {
+      productId: secondProduct.id,
+      sku: `ANK-BAG-${Math.random().toString(36).slice(2)}`,
+      name: "Default",
+      price: 10_000_00,
+      initialStock: 4,
+    });
+    await publishProduct(db, secondProduct.id);
+
+    const created = await replaceActiveBuyerCart(db, {
+      buyerId: fixture.buyerId,
+      merchantId: fixture.merchantId,
+      items: [
+        { productVariantId: fixture.variantId, quantity: 2 },
+        { productVariantId: secondVariant.id, quantity: 1 },
+      ],
+    });
+    const replay = await replaceActiveBuyerCart(db, {
+      buyerId: fixture.buyerId,
+      merchantId: fixture.merchantId,
+      items: [
+        { productVariantId: secondVariant.id, quantity: 1 },
+        { productVariantId: fixture.variantId, quantity: 2 },
+      ],
+    });
+    const updated = await replaceActiveBuyerCart(db, {
+      buyerId: fixture.buyerId,
+      merchantId: fixture.merchantId,
+      items: [{ productVariantId: fixture.variantId, quantity: 1 }],
+    });
+
+    assert.equal(created.items.length, 2);
+    assert.equal(created.subtotal, 60_000_00);
+    assert.equal(created.version, 1);
+    assert.equal(replay.id, created.id);
+    assert.equal(replay.version, 1);
+    assert.equal(updated.id, created.id);
+    assert.equal(updated.version, 2);
+    assert.equal(updated.subtotal, 25_000_00);
+    assert.equal((await getBuyerCart(db, created.id, fixture.buyerId))?.items.length, 1);
+    assert.equal(await getBuyerCart(db, created.id, fixture.merchantOwnerId), undefined);
+    assert.equal((await auditLogsForEntity(db, "cart", created.id)).length, 2);
+  });
+});
+
+test("rejects cart items that do not belong to the selected merchant", async () => {
+  await withOrderFixture(async (db, fixture) => {
+    await assert.rejects(
+      replaceActiveBuyerCart(db, {
+        buyerId: fixture.buyerId,
+        merchantId: "different-merchant",
+        items: [{ productVariantId: fixture.variantId, quantity: 1 }],
+      }),
+      /selected merchant/,
+    );
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM carts"))?.count, 0);
   });
 });
 
@@ -104,7 +172,8 @@ test("blocks orders for unpublished products without leaving rows behind", async
       /published products/,
     );
 
-    const orderCount = db.prepare("SELECT COUNT(*) AS count FROM orders").get() as { count: number };
+    const orderCount = await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders");
+    assert.ok(orderCount);
     assert.equal(orderCount.count, 0);
   });
 });
@@ -125,7 +194,7 @@ test("blocks invalid order status jumps and audits valid transitions", async () 
     await transitionOrderStatus(db, order.id, "payment_pending", { actorType: "system", actorId: "mock-payment" });
     await transitionOrderStatus(db, order.id, "paid", { actorType: "system", actorId: "mock-payment" });
     const accepted = await transitionOrderStatus(db, order.id, "accepted", { actorType: "user", actorId: fixture.merchantOwnerId });
-    const auditLogs = auditLogsForEntity(db, "order", order.id);
+    const auditLogs = await auditLogsForEntity(db, "order", order.id);
 
     assert.equal(accepted.status, "accepted");
     assert.equal(auditLogs.length, 4);
@@ -167,6 +236,103 @@ test("cancelling an unpaid order releases reserved stock", async () => {
   });
 });
 
+test("buyer cancellation revalidates ownership and state under a lock and compensates inventory once", async () => {
+  await withOrderFixture(async (db, fixture) => {
+    const order = await createOrderFromVariant(db, {
+      buyerId: fixture.buyerId,
+      merchantId: fixture.merchantId,
+      storeId: fixture.storeId,
+      productVariantId: fixture.variantId,
+      quantity: 2,
+      actor: { actorType: "user", actorId: fixture.buyerId },
+    });
+    assert.equal((await buyerOrderCancellationEligibility(db, order.id, fixture.buyerId)).eligible, true);
+    await assert.rejects(() => buyerOrderCancellationEligibility(db, order.id, fixture.merchantOwnerId), /not found for this buyer/i);
+
+    const first = await cancelUnpaidOrderByBuyer(db, {
+      orderId: order.id,
+      buyerId: fixture.buyerId,
+      expectedOrderStatus: "awaiting_payment",
+      reason: "Changed my mind",
+    });
+    const replay = await cancelUnpaidOrderByBuyer(db, {
+      orderId: order.id,
+      buyerId: fixture.buyerId,
+      expectedOrderStatus: "awaiting_payment",
+      reason: "Changed my mind",
+    });
+    const ledger = await inventoryLedgerForVariant(db, fixture.variantId);
+    const audit = await auditLogsForEntity(db, "order", order.id);
+    assert.equal(first.order.status, "cancelled");
+    assert.equal(first.inventoryCompensated, true);
+    assert.equal(replay.alreadyApplied, true);
+    assert.equal(ledger.filter((entry) => entry.type === "order_cancelled").length, 1);
+    assert.equal(audit.filter((entry) => entry.action === "order.cancelled_by_buyer").length, 1);
+
+    const now = new Date().toISOString();
+    await db.execute(
+      `INSERT INTO payments (id, order_id, provider, method, status, amount, currency, provider_reference, neo_reference, confirmed_at, created_at, updated_at)
+       VALUES ('late-captured-payment', $1, 'mock', 'payment_link', 'confirmed', $2, 'NGN', 'late-provider-reference', $3, $4, $5, $6)`,
+      [order.id, order.total, order.orderNumber, now, now, now],
+    );
+    await assert.rejects(() => cancelUnpaidOrderByBuyer(db, {
+      orderId: order.id,
+      buyerId: fixture.buyerId,
+      expectedOrderStatus: "awaiting_payment",
+      reason: "Replay after late capture",
+    }), /requires reconciliation/i);
+  });
+});
+
+test("refund request records a payout-holding order state without mutating the captured payment", async () => {
+  await withOrderFixture(async (db, fixture) => {
+    const order = await createOrderFromVariant(db, {
+      buyerId: fixture.buyerId,
+      merchantId: fixture.merchantId,
+      storeId: fixture.storeId,
+      productVariantId: fixture.variantId,
+      quantity: 1,
+      actor: { actorType: "user", actorId: fixture.buyerId },
+    });
+    const paymentId = "payment-refund-foundation";
+    const now = new Date().toISOString();
+    await db.execute(
+      `INSERT INTO payments (id, order_id, provider, method, status, amount, currency, provider_reference, neo_reference, confirmed_at, created_at, updated_at)
+       VALUES ($1, $2, 'mock', 'payment_link', 'confirmed', $3, 'NGN', $4, $5, $6, $7, $8)`,
+      [paymentId, order.id, order.total, "provider-refund-foundation", order.orderNumber, now, now, now],
+    );
+    await db.execute("UPDATE orders SET status = 'paid', payment_id = $1, updated_at = $2 WHERE id = $3", [paymentId, now, order.id]);
+    assert.equal((await buyerOrderRefundEligibility(db, order.id, fixture.buyerId)).eligible, true);
+    assert.equal((await buyerOrderCancellationEligibility(db, order.id, fixture.buyerId)).eligible, false);
+
+    const result = await requestOrderRefundByBuyer(db, {
+      orderId: order.id,
+      buyerId: fixture.buyerId,
+      expectedOrderStatus: "paid",
+      expectedPaymentId: paymentId,
+      expectedPaymentStatus: "confirmed",
+      reason: "Item no longer needed",
+    });
+    const payment = await db.queryOne<{ status: string }>("SELECT status FROM payments WHERE id = $1", [paymentId]);
+    const payoutLedger = await payoutLedgerForMerchant(db, fixture.merchantId);
+    const audit = await auditLogsForEntity(db, "order", order.id);
+    assert.equal(result.order.status, "refund_requested");
+    assert.equal(result.providerRefund, "not_initiated");
+    assert.equal(payment?.status, "confirmed");
+    assert.equal(payoutLedger.items[0]?.payout.status, "held");
+    assert.match(audit.find((entry) => entry.action === "order.refund_requested_by_buyer")?.after_snapshot ?? "", /not_initiated/);
+    await db.execute("UPDATE payments SET status = 'refunded', updated_at = $1 WHERE id = $2", [new Date().toISOString(), paymentId]);
+    await assert.rejects(() => requestOrderRefundByBuyer(db, {
+      orderId: order.id,
+      buyerId: fixture.buyerId,
+      expectedOrderStatus: "paid",
+      expectedPaymentId: paymentId,
+      expectedPaymentStatus: "confirmed",
+      reason: "Replay after provider state changed",
+    }), /no longer matches the confirmed payment snapshot/i);
+  });
+});
+
 test("reads orders with item snapshots", async () => {
   await withOrderFixture(async (db, fixture) => {
     const order = await createOrderFromVariant(db, {
@@ -198,10 +364,10 @@ async function withOrderFixture(
   ) => void | Promise<void>,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-orders-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     const buyer = await createUser(db, {
       phoneNumber: "+2348011111111",
       roles: ["buyer"],
@@ -245,7 +411,7 @@ async function withOrderFixture(
       variantId: variant.id,
     });
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }

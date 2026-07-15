@@ -675,6 +675,40 @@ Payment requirements:
 - Store raw webhook payloads for audit.
 - Verify webhook signatures.
 
+### 9.1 Settlement and payout model
+
+The complete commerce loop includes money reaching an eligible seller or creator; a payout status page is not a substitute for transfer execution.
+
+Settlement and payout requirements:
+
+- Choose and version the provider-supported funds-flow model before moving money.
+- Allocate every captured minor unit exactly once across seller proceeds, delivery charges, Neo fees, creator commissions, PSP charges, discounts, refunds, reserves, and any applicable tax treatment.
+- Post captures, payables, revenue, refunds, reserves, chargebacks, transfers, and reversals to a balanced, append-only financial ledger.
+- Derive merchant and creator net payouts from ledger balances; never copy the full buyer payment into a payout without applying the settlement policy.
+- Require provider-hosted, protected, consent-based identity/business verification and an active payout recipient before eligibility. Ordinary WhatsApp chat must not collect BVN or NIN.
+- Execute transfers through the transactional outbox with a stable payout-attempt key, kill switch, bounded retry, and explicit ambiguous-outcome reconciliation.
+- Durably ingest and verify payout callbacks before processing; duplicate, late, conflicting, and out-of-order events must converge on one legal state.
+- Support full and partial refunds, provider reversals/chargebacks, payout holds, reserves, insufficient settlement balance, and recovery of already-paid losses through visible negative balances and future offsets.
+- Notify sellers, creators, buyers, and operations from backend-confirmed state only.
+- Reconcile provider balances, internal ledger balances, payables, reserves, and payout attempts continuously; unexplained divergence blocks payout release.
+
+The approved first policy is immutable version `platform-collected-ngn-v1`, effective 15 July 2026:
+
+- The PSP captures the buyer's complete order total into the Neo-controlled platform settlement flow. Split settlement and merchant subaccounts are not used by this version.
+- Merchandise proceeds belong to the merchant after seller-funded discounts and creator commission. A discount cannot consume delivery or service fees, and a creator commission cannot exceed discounted merchandise proceeds.
+- Creator commission belongs to the attributed creator. Percentage commission is calculated in integer minor units by rounding down; the residual minor units remain merchant proceeds.
+- Delivery fees belong to the courier. Service and transaction fees belong to Neo.
+- PSP charges belong to Neo and never reduce merchant, creator, or courier proceeds. If the PSP charge exceeds Neo revenue, the negative Neo result remains visible as Neo's loss.
+- Refunds and chargebacks must explicitly reverse the original merchant, creator, courier, and Neo allocation. Any non-refunded PSP charge remains Neo's loss. Partial reversals fail closed without an exact component breakdown.
+- Merchant and creator proceeds remain fully held until the order is `completed` with no open dispute, return/refund review, or risk hold. A hold changes availability, not ownership.
+- NGN is the only supported settlement currency. Every value is an integer minor-unit amount; negative inputs and non-zero tax amounts fail closed until a reviewed tax policy exists.
+- Payout execution requires the matching policy version, a reconciled allocation, recorded PSP-charge evidence, a released balance, and provider minimum/maximum bounds from the reviewed provider contract. A missing input blocks execution.
+- Policy definitions are append-only code versions. Informational payout creation, reallocation, and status audits record the policy version and complete allocation snapshot.
+
+The current seller and creator payout ledgers are backed by funded ledger balances. Confirmed captures and approved allocations post to the balanced append-only ledger; merchant and creator rows expose only released owner balances, while held ownership stays unavailable. A payout-recipient lifecycle requires owner consent, provider-hosted identity/business verification, operations review, an encrypted/masked provider recipient, one active recipient, and a cooling period after replacement. Bank-name resolution alone is not payout eligibility. Controlled payout and refund execution creates stable attempts and outbox commands, revalidates exact funded/unheld balances before delivery, preserves ambiguity for reconciliation, and posts balanced journals only from provider-confirmed evidence. Signed payout, refund, reversal, and chargeback callbacks are durably received before processing. Original-owner compensating entries, reserves, payout freezes, visible negative balances, and atomic future-settlement offsets preserve already-posted history while converging order, payment, and payout state. Both money-movement kill switches default off, and production enablement is rejected until the live providers and continuous financial reconciliation are certified in Phase 4.
+
+Neo must not claim that sellers or creators get paid through Neo until Safety Programme Phase 3B and the Phase 4 live-provider and financial reconciliation gates pass.
+
 ## 10. Logistics model
 
 Neo should not build its own fleet in MVP.
@@ -909,3 +943,14 @@ Use:
 - manual QA checklists for UX and edge cases
 
 No phase is complete until tests pass and the phase demo journey works end to end.
+
+## 18. Delivery roadmap ownership
+
+The detailed, implementation-ready slices, migrations, acceptance criteria, and test gates live in the [architecture audit](audits/neo-conversational-commerce-architecture-audit.md). Phase 2, the bounded Phase 3 conversation/tool work, and all six guarded Phase 3B finance slices are complete. The roadmap continues as follows:
+
+- **Phase 3B — Financial settlement and payouts (6 slices):** money-flow policy; immutable ledger and net payouts; merchant/creator verification and recipient management; payout execution through the outbox; callback reconciliation/admin operations; refunds, chargebacks, reserves, and negative balances.
+- **Phase 4 additions (2 slices):** the immutable environment-scoped certification model and production provider-call gates are implemented, along with a non-default evidence-only Meta, payment/refund, courier-quote, and MinIO canary runner. The runner requires explicit deployed environment and credential-version labels before provider contact, and recording binds embedded evidence to the current exact target instead of relabelling it. Courier booking remains operator-reviewed until a real cleanup/cancellation contract exists, and every enabled provider still needs a reviewed exact-environment deployed drill; payout requires a future live adapter. Financial reconciliation alerts and invariants follow. These extend the existing quality, privacy, replay, observability, and release-gate work.
+- **Phase 5 — Seller operations and monetization (5 slices):** photo/voice catalogue drafting; merchant teams and scoped permissions; seller analytics/reports/low-stock alerts; broadcasts/templates/consent/campaign measurement; subscriptions, transaction-success fees, credits, invoices, failed billing, and merchant statements.
+- **Phase 6 — Marketplace expansion backlog (5 slices):** wishlists; gifts; negotiation; supplier discovery; geospatial discovery.
+
+Phase 4 now blocks a complete-commerce/general-production claim; Phase 3B money movement stays disabled until those live-provider and continuous-reconciliation gates pass. Phase 5 completes specified seller operating-system and commercial commitments. Phase 6 is later expansion work and remains outside public claims until each slice ships and passes its own end-to-end gate.

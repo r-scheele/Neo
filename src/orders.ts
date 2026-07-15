@@ -7,6 +7,7 @@ import {
   type CartStatus,
   type Currency,
   type OrderStatus,
+  type PaymentStatus,
   type SourceChannel,
   DEFAULT_CURRENCY,
   createOrderReference,
@@ -22,6 +23,22 @@ type CartRow = {
   merchant_id: string;
   status: CartStatus;
   source_channel: SourceChannel;
+  version: number;
+  subtotal: number;
+  currency: Currency;
+  created_at: string;
+  updated_at: string;
+};
+
+type CartItemRow = {
+  id: string;
+  cart_id: string;
+  product_id: string;
+  product_variant_id: string;
+  title_snapshot: string;
+  unit_price: number;
+  quantity: number;
+  currency: Currency;
   created_at: string;
   updated_at: string;
 };
@@ -80,6 +97,23 @@ export type CartRecord = {
   merchantId: string;
   status: CartStatus;
   sourceChannel: SourceChannel;
+  version: number;
+  subtotal: number;
+  currency: Currency;
+  items: CartItemRecord[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type CartItemRecord = {
+  id: string;
+  cartId: string;
+  productId: string;
+  productVariantId: string;
+  titleSnapshot: string;
+  unitPrice: number;
+  quantity: number;
+  currency: Currency;
   createdAt: string;
   updatedAt: string;
 };
@@ -120,6 +154,19 @@ export type OrderRecord = {
   items: OrderItemRecord[];
 };
 
+export type OrderPaymentSnapshot = { id: string; status: PaymentStatus };
+
+export type BuyerOrderRemedyEligibility =
+  | { eligible: true; order: OrderRecord; payment?: OrderPaymentSnapshot }
+  | { eligible: false; order: OrderRecord; payment?: OrderPaymentSnapshot; reason: string };
+
+export class BuyerOrderRemedyError extends Error {
+  constructor(readonly code: "wrong_buyer" | "state_changed" | "not_eligible", message: string) {
+    super(message);
+    this.name = "BuyerOrderRemedyError";
+  }
+}
+
 export async function createCart(
   db: AppDatabase,
   input: {
@@ -150,7 +197,94 @@ export async function getCart(db: AppDatabase, id: string): Promise<CartRecord> 
     throw new Error(`Cart not found: ${id}`);
   }
 
-  return mapCart(row);
+  return mapCart(row, await cartItems(db, id));
+}
+
+export async function getBuyerCart(db: AppDatabase, id: string, buyerId: string): Promise<CartRecord | undefined> {
+  const row = await db.queryOne<CartRow>("SELECT * FROM carts WHERE id = $1 AND buyer_id = $2", [id, buyerId]);
+  if (!row) return undefined;
+  return mapCart(row, await cartItems(db, id));
+}
+
+export async function replaceActiveBuyerCart(
+  db: AppDatabase,
+  input: {
+    buyerId: string;
+    merchantId: string;
+    sourceChannel?: SourceChannel;
+    items: Array<{ productVariantId: string; quantity: number }>;
+  },
+): Promise<CartRecord> {
+  if (input.items.length === 0) throw new Error("Cart must include at least one item.");
+  const sourceChannel = input.sourceChannel ?? "whatsapp";
+  assertSourceChannel(sourceChannel);
+  const quantities = new Map<string, number>();
+  for (const item of input.items) {
+    assertPositiveQuantity(item.quantity, "Cart item quantity");
+    quantities.set(item.productVariantId, (quantities.get(item.productVariantId) ?? 0) + item.quantity);
+  }
+
+  const sales: Array<SaleVariantRow & { quantity: number }> = [];
+  for (const [variantId, quantity] of quantities) {
+    const sale = await saleVariant(db, variantId);
+    if (sale.merchant_id !== input.merchantId) throw new Error("Every cart item must belong to the selected merchant.");
+    if (sale.product_status !== "published" || sale.variant_status !== "active") throw new Error("Cart items must be published and active.");
+    const inventory = await getProductVariant(db, variantId);
+    if (inventory.availableForSale < quantity) throw new Error("The requested cart quantity is no longer in stock.");
+    sales.push({ ...sale, quantity });
+  }
+  if (new Set(sales.map((sale) => sale.currency)).size !== 1) throw new Error("Every cart item must use the same currency.");
+
+  const lockKey = `cart:${input.buyerId}:${input.merchantId}:${sourceChannel}`;
+  return await db.withAdvisoryLock(lockKey, async () => await db.transaction(async (transaction) => {
+    const existingRow = await transaction.queryOne<CartRow>(
+      "SELECT * FROM carts WHERE buyer_id = $1 AND merchant_id = $2 AND source_channel = $3 AND status = 'active' ORDER BY created_at DESC, id DESC LIMIT 1",
+      [input.buyerId, input.merchantId, sourceChannel],
+    );
+    const now = new Date().toISOString();
+    const cartId = existingRow?.id ?? randomUUID();
+    const existingItems = existingRow ? await cartItems(transaction, cartId) : [];
+    const nextComparable = sales
+      .map((sale) => ({ productVariantId: sale.variant_id, quantity: sale.quantity, unitPrice: sale.price }))
+      .sort((left, right) => left.productVariantId.localeCompare(right.productVariantId));
+    const currentComparable = existingItems
+      .map((item) => ({ productVariantId: item.productVariantId, quantity: item.quantity, unitPrice: item.unitPrice }))
+      .sort((left, right) => left.productVariantId.localeCompare(right.productVariantId));
+    if (existingRow && JSON.stringify(currentComparable) === JSON.stringify(nextComparable)) return mapCart(existingRow, existingItems);
+
+    const subtotal = sales.reduce((sum, sale) => sum + sale.price * sale.quantity, 0);
+    const currency = sales[0]!.currency;
+    if (!existingRow) {
+      await transaction.execute(
+        `INSERT INTO carts (id, buyer_id, merchant_id, status, source_channel, version, subtotal, currency, created_at, updated_at)
+         VALUES ($1, $2, $3, 'active', $4, 1, $5, $6, $7, $8)`,
+        [cartId, input.buyerId, input.merchantId, sourceChannel, subtotal, currency, now, now],
+      );
+    } else {
+      await transaction.execute(
+        "UPDATE carts SET version = version + 1, subtotal = $1, currency = $2, updated_at = $3 WHERE id = $4",
+        [subtotal, currency, now, cartId],
+      );
+      await transaction.execute("DELETE FROM cart_items WHERE cart_id = $1", [cartId]);
+    }
+    for (const sale of sales) {
+      await transaction.execute(
+        `INSERT INTO cart_items (id, cart_id, product_id, product_variant_id, title_snapshot, unit_price, quantity, currency, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [randomUUID(), cartId, sale.product_id, sale.variant_id, sale.product_title, sale.price, sale.quantity, sale.currency, now, now],
+      );
+    }
+    const cart = await getCart(transaction, cartId);
+    await insertAuditLogAsync(transaction, {
+      actor: { actorType: "user", actorId: input.buyerId },
+      action: existingRow ? "cart.updated" : "cart.created",
+      entityType: "cart",
+      entityId: cartId,
+      before: existingRow ? mapCart(existingRow, existingItems) : null,
+      after: cart,
+    });
+    return cart;
+  }));
 }
 
 export async function createOrderFromVariant(
@@ -306,6 +440,135 @@ export async function ordersForMerchant(
   }));
 }
 
+export async function buyerOrderCancellationEligibility(
+  db: AppDatabase,
+  orderId: string,
+  buyerId: string,
+): Promise<BuyerOrderRemedyEligibility> {
+  const order = await getOrder(db, orderId);
+  assertBuyerOwnsOrder(order, buyerId);
+  const payment = await latestOrderPaymentSnapshot(db, order.id);
+  const reason = cancellationIneligibilityReason(order, payment);
+  return reason ? { eligible: false, order, payment, reason } : { eligible: true, order, payment };
+}
+
+export async function buyerOrderRefundEligibility(
+  db: AppDatabase,
+  orderId: string,
+  buyerId: string,
+): Promise<BuyerOrderRemedyEligibility> {
+  const order = await getOrder(db, orderId);
+  assertBuyerOwnsOrder(order, buyerId);
+  const payment = await latestOrderPaymentSnapshot(db, order.id);
+  const reason = refundIneligibilityReason(order, payment);
+  return reason ? { eligible: false, order, payment, reason } : { eligible: true, order, payment };
+}
+
+export async function cancelUnpaidOrderByBuyer(
+  db: AppDatabase,
+  input: {
+    orderId: string;
+    buyerId: string;
+    expectedOrderStatus: OrderStatus;
+    expectedPaymentId?: string;
+    expectedPaymentStatus?: PaymentStatus;
+    reason: string;
+  },
+): Promise<{ order: OrderRecord; payment?: OrderPaymentSnapshot; alreadyApplied: boolean; inventoryCompensated: boolean }> {
+  const reason = requiredReason(input.reason);
+  return await db.withAdvisoryLock(`buyer-order-remedy:${input.orderId}`, async () => await db.transaction(async (transaction) => {
+    const before = await getOrder(transaction, input.orderId);
+    assertBuyerOwnsOrder(before, input.buyerId);
+    const payment = await latestOrderPaymentSnapshot(transaction, before.id);
+    if (before.status === "cancelled") {
+      if (payment && ["confirmed", "partially_refunded", "refunded"].includes(payment.status)) {
+        throw new BuyerOrderRemedyError("state_changed", "This cancelled order has captured or refunded payment state and requires reconciliation.");
+      }
+      return { order: before, payment, alreadyApplied: true, inventoryCompensated: false };
+    }
+    assertExpectedOrderRemedyState(before, payment, input);
+    const ineligible = cancellationIneligibilityReason(before, payment);
+    if (ineligible) throw new BuyerOrderRemedyError("not_eligible", ineligible);
+
+    await releaseOrderReservations(transaction, before);
+    const now = new Date().toISOString();
+    const changed = await transaction.execute(
+      "UPDATE orders SET status = 'cancelled', updated_at = $1 WHERE id = $2 AND status = $3",
+      [now, before.id, before.status],
+    );
+    if (Number(changed.changes) !== 1) throw new BuyerOrderRemedyError("state_changed", "The order changed before cancellation could complete.");
+    const after = await getOrder(transaction, before.id);
+    await insertAuditLogAsync(transaction, {
+      actor: { actorType: "user", actorId: input.buyerId },
+      action: "order.cancelled_by_buyer",
+      entityType: "order",
+      entityId: before.id,
+      before: { order: before, payment },
+      after: { order: after, payment, reason, inventoryCompensated: true },
+    });
+    return { order: after, payment, alreadyApplied: false, inventoryCompensated: true };
+  }));
+}
+
+export async function requestOrderRefundByBuyer(
+  db: AppDatabase,
+  input: {
+    orderId: string;
+    buyerId: string;
+    expectedOrderStatus: OrderStatus;
+    expectedPaymentId: string;
+    expectedPaymentStatus: "confirmed";
+    reason: string;
+  },
+): Promise<{ order: OrderRecord; payment: OrderPaymentSnapshot; alreadyApplied: boolean; providerRefund: "not_initiated" }> {
+  const reason = requiredReason(input.reason);
+  return await db.withAdvisoryLock(`payment-adjustment:${input.expectedPaymentId}`, async () => await db.withAdvisoryLock(`buyer-order-remedy:${input.orderId}`, async () => await db.transaction(async (transaction) => {
+    const before = await getOrder(transaction, input.orderId);
+    assertBuyerOwnsOrder(before, input.buyerId);
+    const payment = await latestOrderPaymentSnapshot(transaction, before.id);
+    if (!payment) throw new BuyerOrderRemedyError("not_eligible", "A captured payment is required before a refund can be requested.");
+    if (before.status === "refund_requested") {
+      if (payment.id !== input.expectedPaymentId || payment.status !== "confirmed") {
+        throw new BuyerOrderRemedyError("state_changed", "The refund-requested order no longer matches the confirmed payment snapshot.");
+      }
+      return { order: before, payment, alreadyApplied: true, providerRefund: "not_initiated" };
+    }
+    assertExpectedOrderRemedyState(before, payment, input);
+    const ineligible = refundIneligibilityReason(before, payment);
+    if (ineligible) throw new BuyerOrderRemedyError("not_eligible", ineligible);
+
+    const now = new Date().toISOString();
+    const changed = await transaction.execute(
+      "UPDATE orders SET status = 'refund_requested', updated_at = $1 WHERE id = $2 AND status = $3",
+      [now, before.id, before.status],
+    );
+    if (Number(changed.changes) !== 1) throw new BuyerOrderRemedyError("state_changed", "The order changed before the refund request could complete.");
+    await transaction.execute(
+      "UPDATE payouts SET status = 'dispute_held', amount = 0, reason = $1, updated_at = $2 WHERE order_id = $3 AND status IN ('pending', 'eligible', 'held')",
+      ["Buyer refund request is awaiting finance operations review.", now, before.id],
+    );
+    const queuedTransfers = await transaction.query<{ id: string; outbox_command_id: string | null }>(
+      `SELECT id, outbox_command_id FROM payout_transfer_attempts
+       WHERE payout_id IN (SELECT id FROM payouts WHERE order_id = $1) AND status = 'queued'`,
+      [before.id],
+    );
+    for (const attempt of queuedTransfers) {
+      await transaction.execute("UPDATE payout_transfer_attempts SET status = 'cancelled', failure_reason = $1, completed_at = $2, updated_at = $3 WHERE id = $4 AND status = 'queued'", ["Buyer requested a refund before provider delivery.", now, now, attempt.id]);
+      if (attempt.outbox_command_id) await transaction.execute("UPDATE outbox_commands SET status = 'cancelled', error_type = 'RefundRequested', error_message = $1, updated_at = $2 WHERE id = $3 AND status IN ('pending', 'retry')", ["Buyer requested a refund before provider delivery.", now, attempt.outbox_command_id]);
+    }
+    const after = await getOrder(transaction, before.id);
+    await insertAuditLogAsync(transaction, {
+      actor: { actorType: "user", actorId: input.buyerId },
+      action: "order.refund_requested_by_buyer",
+      entityType: "order",
+      entityId: before.id,
+      before: { order: before, payment },
+      after: { order: after, payment, reason, providerRefund: "not_initiated" },
+    });
+    return { order: after, payment, alreadyApplied: false, providerRefund: "not_initiated" };
+  })));
+}
+
 export async function transitionOrderStatus(db: AppDatabase, orderId: string, nextStatus: OrderStatus, actor: AuditActor): Promise<OrderRecord> {
   assertOrderStatus(nextStatus);
 
@@ -403,6 +666,53 @@ async function releaseOrderReservations(db: AppDatabase, order: OrderRecord): Pr
   }
 }
 
+async function latestOrderPaymentSnapshot(db: AppDatabase, orderId: string): Promise<OrderPaymentSnapshot | undefined> {
+  return await db.queryOne<OrderPaymentSnapshot>(
+    "SELECT id, status FROM payments WHERE order_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
+    [orderId],
+  );
+}
+
+function assertBuyerOwnsOrder(order: OrderRecord, buyerId: string): void {
+  if (order.buyerId !== buyerId) throw new BuyerOrderRemedyError("wrong_buyer", "Order not found for this buyer.");
+}
+
+function cancellationIneligibilityReason(order: OrderRecord, payment: OrderPaymentSnapshot | undefined): string | undefined {
+  if (!["draft", "awaiting_stock_confirmation", "awaiting_payment", "payment_pending"].includes(order.status)) {
+    return "Only an unpaid order that has not entered fulfilment can be cancelled here.";
+  }
+  if (payment && ["confirmed", "partially_refunded", "refunded"].includes(payment.status)) {
+    return "A captured or refunded payment cannot be handled as an unpaid cancellation.";
+  }
+  return undefined;
+}
+
+function refundIneligibilityReason(order: OrderRecord, payment: OrderPaymentSnapshot | undefined): string | undefined {
+  if (!payment || payment.status !== "confirmed") return "A captured payment is required before a refund can be requested.";
+  if (!["paid", "disputed"].includes(order.status)) {
+    return "This order cannot enter the refund queue from its current state; open a support case instead.";
+  }
+  return undefined;
+}
+
+function assertExpectedOrderRemedyState(
+  order: OrderRecord,
+  payment: OrderPaymentSnapshot | undefined,
+  expected: { expectedOrderStatus: OrderStatus; expectedPaymentId?: string; expectedPaymentStatus?: PaymentStatus },
+): void {
+  if (order.status !== expected.expectedOrderStatus
+    || payment?.id !== expected.expectedPaymentId
+    || payment?.status !== expected.expectedPaymentStatus) {
+    throw new BuyerOrderRemedyError("state_changed", "The order or payment changed after the confirmation summary was shown.");
+  }
+}
+
+function requiredReason(value: string): string {
+  const reason = value.trim();
+  if (!reason) throw new BuyerOrderRemedyError("not_eligible", "A cancellation or refund reason is required.");
+  return reason;
+}
+
 async function updateCartStatus(db: AppDatabase, cartId: string, status: CartStatus): Promise<CartRecord> {
   assertCartStatus(status);
   await db.execute("UPDATE carts SET status = $1, updated_at = $2 WHERE id = $3", [status, new Date().toISOString(), cartId]);
@@ -413,7 +723,7 @@ async function orderItems(db: AppDatabase, orderId: string): Promise<OrderItemRe
   return (await db.query<OrderItemRow>(ORDER_ITEMS_SQL, [orderId])).map(mapOrderItem);
 }
 
-const ORDER_ITEMS_SQL = "SELECT * FROM order_items WHERE order_id = $1 ORDER BY rowid ASC";
+const ORDER_ITEMS_SQL = "SELECT * FROM order_items WHERE order_id = $1 ORDER BY created_at ASC, id ASC";
 
 async function saleVariant(db: AppDatabase, variantId: string): Promise<SaleVariantRow> {
   const row = await db.queryOne<SaleVariantRow>(
@@ -443,13 +753,37 @@ async function saleVariant(db: AppDatabase, variantId: string): Promise<SaleVari
   return row;
 }
 
-function mapCart(row: CartRow): CartRecord {
+async function cartItems(db: AppDatabase, cartId: string): Promise<CartItemRecord[]> {
+  const rows = await db.query<CartItemRow>("SELECT * FROM cart_items WHERE cart_id = $1 ORDER BY created_at ASC, id ASC", [cartId]);
+  return rows.map(mapCartItem);
+}
+
+function mapCart(row: CartRow, items: CartItemRecord[]): CartRecord {
   return {
     id: row.id,
     buyerId: row.buyer_id,
     merchantId: row.merchant_id,
     status: row.status,
     sourceChannel: row.source_channel,
+    version: row.version,
+    subtotal: row.subtotal,
+    currency: row.currency,
+    items,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapCartItem(row: CartItemRow): CartItemRecord {
+  return {
+    id: row.id,
+    cartId: row.cart_id,
+    productId: row.product_id,
+    productVariantId: row.product_variant_id,
+    titleSnapshot: row.title_snapshot,
+    unitPrice: row.unit_price,
+    quantity: row.quantity,
+    currency: row.currency,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

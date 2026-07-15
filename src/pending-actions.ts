@@ -1,7 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 
 import type { AppDatabase } from "./db";
-import type { Currency, LogisticsProviderName } from "./domain";
+import type { Currency, LogisticsProviderName, OrderStatus, PaymentStatus } from "./domain";
 
 export const PENDING_ACTION_STATUSES = [
   "awaiting_confirmation",
@@ -14,7 +14,7 @@ export const PENDING_ACTION_STATUSES = [
 ] as const;
 
 export type PendingActionStatus = (typeof PENDING_ACTION_STATUSES)[number];
-export type PendingActionType = "place_order";
+export type PendingActionType = "place_order" | "cancel_order" | "request_refund";
 
 export type StagedDeliveryAddress = {
   recipientName: string;
@@ -39,6 +39,8 @@ export type PendingDeliveryQuote = {
 };
 
 export type PendingPlaceOrderPayload = {
+  cartId?: string;
+  cartVersion?: number;
   buyerId: string;
   merchantId: string;
   storeId: string;
@@ -65,6 +67,24 @@ export type PendingPlaceOrderPayload = {
   expiresAt: string;
 };
 
+export type PendingCancelOrderPayload = {
+  buyerId: string;
+  orderId: string;
+  orderNumber: string;
+  expectedOrderStatus: OrderStatus;
+  expectedPaymentId?: string;
+  expectedPaymentStatus?: PaymentStatus;
+  reason: string;
+  expiresAt: string;
+};
+
+export type PendingRefundRequestPayload = PendingCancelOrderPayload & {
+  expectedPaymentId: string;
+  expectedPaymentStatus: "confirmed";
+};
+
+export type PendingActionPayload = PendingPlaceOrderPayload | PendingCancelOrderPayload | PendingRefundRequestPayload;
+
 type PendingActionRow = {
   id: string;
   chat_session_id: string;
@@ -89,7 +109,7 @@ type PendingActionRow = {
   updated_at: string;
 };
 
-export type PendingActionRecord<TPayload = PendingPlaceOrderPayload> = {
+export type PendingActionRecord<TPayload extends PendingActionPayload = PendingActionPayload> = {
   id: string;
   chatSessionId: string;
   actorUserId: string;
@@ -130,58 +150,40 @@ export async function createPendingPlaceOrderAction(
     now?: string;
   },
 ): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
-  const now = input.now ?? new Date().toISOString();
-  const canonicalPayload = canonicalJson(input.payload);
-  const payloadDigest = digestCanonicalPayload(canonicalPayload);
-  const id = randomUUID();
-
-  return await db.transaction(async (transaction) => {
-    await transaction.execute(
-      `UPDATE pending_actions
-       SET status = 'invalidated', invalidated_at = $1, invalidation_reason = $2, updated_at = $3
-       WHERE chat_session_id = $4 AND action_type = 'place_order' AND status = 'awaiting_confirmation'`,
-      [now, "Replaced by a newer checkout summary.", now, input.chatSessionId],
-    );
-
-    await transaction.execute(
-      `INSERT INTO pending_actions (
-        id, chat_session_id, actor_user_id, action_type, status, canonical_payload_json,
-        payload_digest, displayed_summary, expires_at, created_at, updated_at
-      ) VALUES ($1, $2, $3, 'place_order', 'awaiting_confirmation', $4, $5, $6, $7, $8, $9)`,
-      [
-        id,
-        input.chatSessionId,
-        input.actorUserId,
-        canonicalPayload,
-        payloadDigest,
-        requiredText(input.displayedSummary, "Pending action summary"),
-        input.payload.expiresAt,
-        now,
-        now,
-      ],
-    );
-
-    return await getPendingAction(transaction, id);
-  });
+  return await createPendingAction(db, { ...input, actionType: "place_order", replacementReason: "Replaced by a newer checkout summary." });
 }
 
-export async function getPendingAction(db: AppDatabase, id: string): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
+export async function createPendingCancelOrderAction(
+  db: AppDatabase,
+  input: { chatSessionId: string; actorUserId: string; payload: PendingCancelOrderPayload; displayedSummary: string; now?: string },
+): Promise<PendingActionRecord<PendingCancelOrderPayload>> {
+  return await createPendingAction(db, { ...input, actionType: "cancel_order", replacementReason: "Replaced by a newer cancellation summary." });
+}
+
+export async function createPendingRefundRequestAction(
+  db: AppDatabase,
+  input: { chatSessionId: string; actorUserId: string; payload: PendingRefundRequestPayload; displayedSummary: string; now?: string },
+): Promise<PendingActionRecord<PendingRefundRequestPayload>> {
+  return await createPendingAction(db, { ...input, actionType: "request_refund", replacementReason: "Replaced by a newer refund-request summary." });
+}
+
+export async function getPendingAction<TPayload extends PendingActionPayload = PendingActionPayload>(db: AppDatabase, id: string): Promise<PendingActionRecord<TPayload>> {
   const row = await db.queryOne<PendingActionRow>("SELECT * FROM pending_actions WHERE id = $1", [id]);
   if (!row) throw new PendingActionError("not_found", "Pending action not found.");
   return mapPendingAction(row);
 }
 
-export async function latestOpenPendingAction(db: AppDatabase, chatSessionId: string, actionType: PendingActionType): Promise<PendingActionRecord<PendingPlaceOrderPayload> | undefined> {
+export async function latestOpenPendingAction<TPayload extends PendingActionPayload = PendingActionPayload>(db: AppDatabase, chatSessionId: string, actionType: PendingActionType): Promise<PendingActionRecord<TPayload> | undefined> {
   const row = await db.queryOne<PendingActionRow>(
     `SELECT * FROM pending_actions
      WHERE chat_session_id = $1 AND action_type = $2 AND status IN ('awaiting_confirmation', 'confirmed', 'executing')
-     ORDER BY rowid DESC LIMIT 1`,
+     ORDER BY created_at DESC, id DESC LIMIT 1`,
     [chatSessionId, actionType],
   );
-  return row ? mapPendingAction(row) : undefined;
+  return row ? mapPendingAction<TPayload>(row) : undefined;
 }
 
-export async function beginPendingActionExecution(
+export async function beginPendingActionExecution<TPayload extends PendingActionPayload = PendingActionPayload>(
   db: AppDatabase,
   input: {
     actionId: string;
@@ -192,9 +194,9 @@ export async function beginPendingActionExecution(
     confirmationEventId: string;
     now?: string;
   },
-): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
+): Promise<PendingActionRecord<TPayload>> {
   const now = input.now ?? new Date().toISOString();
-  const action = await validatePendingActionConfirmation(db, input);
+  const action = await validatePendingActionConfirmation<TPayload>(db, input);
 
   return await db.transaction(async (transaction) => {
     const confirmed = await transaction.execute(
@@ -211,11 +213,11 @@ export async function beginPendingActionExecution(
       [now, now, action.id],
     );
     if (Number(executing.changes) !== 1) throw new PendingActionError("not_open", "This confirmation could not be claimed for execution.");
-    return await getPendingAction(transaction, action.id);
+    return await getPendingAction<TPayload>(transaction, action.id);
   });
 }
 
-export async function validatePendingActionConfirmation(
+export async function validatePendingActionConfirmation<TPayload extends PendingActionPayload = PendingActionPayload>(
   db: AppDatabase,
   input: {
     actionId: string;
@@ -225,9 +227,9 @@ export async function validatePendingActionConfirmation(
     payloadDigest: string;
     now?: string;
   },
-): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
+): Promise<PendingActionRecord<TPayload>> {
   const now = input.now ?? new Date().toISOString();
-  const action = await getPendingAction(db, input.actionId);
+  const action = await getPendingAction<TPayload>(db, input.actionId);
   if (action.actionType !== input.actionType) throw new PendingActionError("wrong_action", "Confirmation does not match this action.");
   if (action.chatSessionId !== input.chatSessionId || action.actorUserId !== input.actorUserId) {
     throw new PendingActionError("wrong_actor", "Confirmation does not belong to this conversation.");
@@ -258,7 +260,7 @@ export async function completePendingAction(
   actionId: string,
   resultEntityIds: Record<string, string>,
   now: string = new Date().toISOString(),
-): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
+): Promise<PendingActionRecord> {
   return await db.transaction(async (transaction) => {
     const result = await transaction.execute(
       `UPDATE pending_actions
@@ -274,7 +276,7 @@ export async function completePendingAction(
 export async function cancelPendingAction(
   db: AppDatabase,
   input: { actionId: string; chatSessionId: string; actorUserId: string; now?: string },
-): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
+): Promise<PendingActionRecord> {
   const now = input.now ?? new Date().toISOString();
   return await db.transaction(async (transaction) => {
     const action = await getPendingAction(transaction, input.actionId);
@@ -296,7 +298,7 @@ export async function invalidatePendingAction(
   actionId: string,
   reason: string,
   now: string = new Date().toISOString(),
-): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
+): Promise<PendingActionRecord> {
   return await db.transaction(async (transaction) => {
     await transaction.execute(
       `UPDATE pending_actions
@@ -313,7 +315,15 @@ export function pendingActionConfirmationId(action: Pick<PendingActionRecord, "i
 }
 
 export function pendingActionCancellationId(action: Pick<PendingActionRecord, "id">): string {
-  return `cancel_order:${action.id}`;
+  return `dismiss_checkout:${action.id}`;
+}
+
+export function pendingOrderRemedyConfirmationId(
+  action: Pick<PendingActionRecord, "id" | "payloadDigest" | "actionType">,
+): string {
+  if (action.actionType === "cancel_order") return `confirm_cancel_order:${action.id}:${action.payloadDigest}`;
+  if (action.actionType === "request_refund") return `confirm_refund_request:${action.id}:${action.payloadDigest}`;
+  throw new Error("Order-remedy confirmation requires a cancellation or refund action.");
 }
 
 export function parsePendingActionConfirmation(value: string | undefined): { actionId: string; payloadDigest: string } | undefined {
@@ -322,18 +332,28 @@ export function parsePendingActionConfirmation(value: string | undefined): { act
 }
 
 export function parsePendingActionCancellation(value: string | undefined): { actionId: string } | undefined {
-  const match = value?.trim().match(/^cancel_order:([0-9a-f-]{36})$/i);
+  const match = value?.trim().match(/^dismiss_checkout:([0-9a-f-]{36})$/i);
   return match?.[1] ? { actionId: match[1] } : undefined;
 }
 
-function mapPendingAction(row: PendingActionRow): PendingActionRecord<PendingPlaceOrderPayload> {
+export function parsePendingOrderRemedyConfirmation(value: string | undefined): { actionId: string; actionType: Extract<PendingActionType, "cancel_order" | "request_refund">; payloadDigest: string } | undefined {
+  const match = value?.trim().match(/^confirm_(cancel_order|refund_request):([0-9a-f-]{36}):([0-9a-f]{64})$/i);
+  if (!match?.[1] || !match[2] || !match[3]) return undefined;
+  return {
+    actionId: match[2],
+    actionType: match[1].toLowerCase() === "cancel_order" ? "cancel_order" : "request_refund",
+    payloadDigest: match[3].toLowerCase(),
+  };
+}
+
+function mapPendingAction<TPayload extends PendingActionPayload = PendingActionPayload>(row: PendingActionRow): PendingActionRecord<TPayload> {
   return {
     id: row.id,
     chatSessionId: row.chat_session_id,
     actorUserId: row.actor_user_id,
     actionType: row.action_type,
     status: row.status,
-    payload: JSON.parse(row.canonical_payload_json) as PendingPlaceOrderPayload,
+    payload: JSON.parse(row.canonical_payload_json) as TPayload,
     payloadDigest: row.payload_digest,
     displayedSummary: row.displayed_summary,
     expiresAt: row.expires_at,
@@ -350,6 +370,42 @@ function mapPendingAction(row: PendingActionRow): PendingActionRecord<PendingPla
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+async function createPendingAction<TPayload extends PendingActionPayload>(
+  db: AppDatabase,
+  input: {
+    chatSessionId: string;
+    actorUserId: string;
+    actionType: PendingActionType;
+    payload: TPayload;
+    displayedSummary: string;
+    replacementReason: string;
+    now?: string;
+  },
+): Promise<PendingActionRecord<TPayload>> {
+  const now = input.now ?? new Date().toISOString();
+  const canonicalPayload = canonicalJson(input.payload);
+  const payloadDigest = digestCanonicalPayload(canonicalPayload);
+  const id = randomUUID();
+
+  return await db.transaction(async (transaction) => {
+    await transaction.execute(
+      `UPDATE pending_actions
+       SET status = 'invalidated', invalidated_at = $1, invalidation_reason = $2, updated_at = $3
+       WHERE chat_session_id = $4 AND action_type = $5 AND status = 'awaiting_confirmation'`,
+      [now, input.replacementReason, now, input.chatSessionId, input.actionType],
+    );
+    await transaction.execute(
+      `INSERT INTO pending_actions (
+        id, chat_session_id, actor_user_id, action_type, status, canonical_payload_json,
+        payload_digest, displayed_summary, expires_at, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, 'awaiting_confirmation', $5, $6, $7, $8, $9, $10)`,
+      [id, input.chatSessionId, input.actorUserId, input.actionType, canonicalPayload, payloadDigest,
+        requiredText(input.displayedSummary, "Pending action summary"), input.payload.expiresAt, now, now],
+    );
+    return await getPendingAction<TPayload>(transaction, id);
+  });
 }
 
 function canonicalJson(value: unknown): string {

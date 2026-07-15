@@ -1,0 +1,207 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import type { PaymentProvider } from "../src/payments";
+import {
+  assertProviderCertification,
+  assertProviderCertificationEvidenceTarget,
+  createCertifiedPaymentProvider,
+  createCertifiedUploadStorage,
+  getProviderCertificationRun,
+  providerCertificationOperationsPage,
+  recordProviderCertification,
+  requiredCertificationChecks,
+  revokeProviderCertification,
+  validProviderCertification,
+  type ProviderCertificationCheck,
+  type ProviderCertificationTarget,
+} from "../src/provider-certification";
+
+const actor = { actorType: "system" as const, actorId: "provider-certification-test" };
+const target: ProviderCertificationTarget = {
+  environment: "production-lagos-1",
+  capability: "payment",
+  provider: "paystack",
+  adapterVersion: "paystack:payments-v1",
+  credentialVersion: "paystack-2026-07-a",
+  callbackUrl: "https://api.neo.example/webhooks/paystack?ignored=secret",
+};
+
+test("records immutable exact-version certification evidence and rejects changed replay", async () => {
+  await withDatabase(async (db) => {
+    const run = await recordProviderCertification(db, passedInput(target, "cert-payment-a"));
+    const replay = await recordProviderCertification(db, passedInput(target, "cert-payment-a"));
+    assert.equal(run.id, replay.id);
+    assert.equal(run.status, "passed");
+    assert.equal(run.target.callbackUrl, "https://api.neo.example/webhooks/paystack");
+    assert.equal((await validProviderCertification(db, run.target, "2026-07-20T00:00:00.000Z"))?.id, run.id);
+    assert.equal((run.checks.find((check) => check.name === "credential_validation")?.evidence as { accessToken: string }).accessToken, "[REDACTED]");
+    assert.equal((run.checks.find((check) => check.name === "credential_rotation")?.evidence as { message: string }).message, "[REDACTED]");
+    assert.equal((await providerCertificationOperationsPage(db, "production-lagos-1")).length, 1);
+
+    await assert.rejects(
+      () => recordProviderCertification(db, passedInput({ ...target, credentialVersion: "paystack-2026-07-b" }, "cert-payment-a")),
+      /different evidence/,
+    );
+    await assert.rejects(() => db.execute("UPDATE provider_certification_runs SET status = 'failed' WHERE id = $1", [run.id]), /immutable/i);
+    await assert.rejects(() => db.execute("DELETE FROM provider_certification_checks WHERE certification_run_id = $1", [run.id]), /immutable/i);
+  });
+});
+
+test("fails closed for missing, failed, expired, rotated, callback-changed, and revoked evidence", async () => {
+  await withDatabase(async (db) => {
+    await assert.rejects(() => assertProviderCertification(db, { required: true, target }), /disabled because/);
+    const failed = await recordProviderCertification(db, {
+      ...passedInput(target, "cert-failed"),
+      checks: checksFor(target.capability, "callback_signature"),
+    });
+    assert.equal(failed.status, "failed");
+    assert.equal(await validProviderCertification(db, target), undefined);
+
+    const passed = await recordProviderCertification(db, passedInput(target, "cert-passed"));
+    await assertProviderCertification(db, { required: true, target });
+    assert.equal(await validProviderCertification(db, target, "2026-10-14T00:00:00.000Z"), undefined);
+    assert.equal(await validProviderCertification(db, { ...target, credentialVersion: "paystack-2026-07-b" }), undefined);
+    assert.equal(await validProviderCertification(db, { ...target, callbackUrl: "https://api2.neo.example/webhooks/paystack" }), undefined);
+
+    await revokeProviderCertification(db, { actor, certificationRunId: passed.id, reason: "Credential rotation started." });
+    await revokeProviderCertification(db, { actor, certificationRunId: passed.id, reason: "Repeated operational request." });
+    const revoked = await getProviderCertificationRun(db, passed.id);
+    assert.equal(revoked.revocationReason, "Credential rotation started.");
+    await assert.rejects(() => assertProviderCertification(db, { required: true, target }), /disabled because/);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_id = $1", [passed.id]))?.count, 2);
+  });
+});
+
+test("certified wrappers block new side effects while leaving callbacks, reads, and cleanup available", async () => {
+  await withDatabase(async (db) => {
+    let paymentCalls = 0;
+    let storagePuts = 0;
+    let storageGets = 0;
+    let storageRemoves = 0;
+    const provider: PaymentProvider = {
+      name: "paystack",
+      async initiatePayment() {
+        paymentCalls += 1;
+        return { providerReference: "paystack-ref", method: "payment_link", status: "pending", checkoutUrl: "https://pay.example/checkout" };
+      },
+      async getRefundStatus() { return { providerReference: "refund-ref", status: "not_found", observedAt: new Date().toISOString(), rawPayload: {} }; },
+      parseWebhook() { return { eventId: "signed-event", providerReference: "paystack-ref", status: "confirmed", rawPayload: {} }; },
+    };
+    const gate = { required: true, target };
+    const payment = createCertifiedPaymentProvider(db, provider, { payment: gate, refund: { required: true, target: { ...target, capability: "refund", adapterVersion: "paystack:refunds-v1" } } });
+    const storage = createCertifiedUploadStorage(db, {
+      async get() { storageGets += 1; return Buffer.from("safe-read"); },
+      async put() { storagePuts += 1; },
+      async remove() { storageRemoves += 1; },
+    }, { required: true, target: { ...target, capability: "object_storage", provider: "minio", adapterVersion: "minio-object-storage-v1", credentialVersion: "minio-2026-07-a", callbackUrl: undefined } });
+
+    assert.equal(payment.parseWebhook({}).eventId, "signed-event");
+    assert.equal((await payment.getRefundStatus!({ providerReference: "refund-ref", idempotencyKey: "refund-key" })).status, "not_found");
+    assert.equal((await storage.get("existing")).toString(), "safe-read");
+    await storage.remove("cleanup");
+    await assert.rejects(async () => await payment.initiatePayment({ orderId: "order", orderNumber: "NEO-1", amount: 100, currency: "NGN", method: "payment_link" }), /disabled because/);
+    await assert.rejects(() => storage.put("new", { contentType: "image/png", data: Buffer.from("x") }), /disabled because/);
+    assert.equal(paymentCalls, 0);
+    assert.equal(storagePuts, 0);
+    assert.equal(storageGets, 1);
+    assert.equal(storageRemoves, 1);
+
+    await recordProviderCertification(db, passedInput(target, "cert-wrapper"));
+    await payment.initiatePayment({ orderId: "order", orderNumber: "NEO-1", amount: 100, currency: "NGN", method: "payment_link" });
+    assert.equal(paymentCalls, 1);
+  });
+});
+
+test("rejects incomplete evidence and limits certification lifetime", async () => {
+  assert.doesNotThrow(() => assertProviderCertificationEvidenceTarget({ capability: "payment", target }, target));
+  assert.throws(
+    () => assertProviderCertificationEvidenceTarget({ capability: "refund", target }, target),
+    /capability must exactly match/,
+  );
+  assert.throws(
+    () => assertProviderCertificationEvidenceTarget({ capability: "payment" }, target),
+    /include its exact generated target/,
+  );
+  for (const changedTarget of [
+    { ...target, capability: "refund" as const },
+    { ...target, environment: "production-abuja-1" },
+    { ...target, provider: "flutterwave" },
+    { ...target, adapterVersion: "paystack:payments-v2" },
+    { ...target, credentialVersion: "paystack-2026-07-b" },
+    { ...target, callbackUrl: "https://api2.neo.example/webhooks/paystack" },
+  ]) {
+    assert.throws(
+      () => assertProviderCertificationEvidenceTarget({ capability: "payment", target: changedTarget }, target),
+      /target must exactly match/,
+    );
+  }
+  await withDatabase(async (db) => {
+    const input = passedInput(target, "cert-incomplete");
+    await assert.rejects(() => recordProviderCertification(db, { ...input, checks: input.checks.slice(1) }), /missing required checks/);
+    await assert.rejects(() => recordProviderCertification(db, { ...input, idempotencyKey: "cert-too-long", expiresAt: "2027-01-01T00:00:00.000Z" }), /no more than 90 days/);
+    await assert.rejects(() => recordProviderCertification(db, passedInput({ ...target, credentialVersion: "sk_live_not-a-version" }, "cert-secret-label")), /not a credential value/);
+  });
+});
+
+const postgresUrl = process.env.NEO_TEST_POSTGRES_URL;
+test("Postgres records one immutable certification under concurrent replay", { skip: !postgresUrl }, async () => {
+  const schema = `neo_provider_cert_${crypto.randomUUID().replaceAll("-", "")}`;
+  const first = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
+  let second: AppDatabase | undefined;
+  try {
+    await runMigrations(first);
+    second = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+    const [left, right] = await Promise.all([
+      recordProviderCertification(first, passedInput(target, "cert-postgres-race")),
+      recordProviderCertification(second, passedInput(target, "cert-postgres-race")),
+    ]);
+    assert.equal(left.id, right.id);
+    assert.equal((await first.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM provider_certification_runs WHERE idempotency_key = $1", [left.idempotencyKey]))?.count, 1);
+    assert.equal((await first.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM provider_certification_checks WHERE certification_run_id = $1", [left.id]))?.count, requiredCertificationChecks(target.capability).length);
+  } finally {
+    await first.close();
+    await second?.close();
+  }
+});
+
+function passedInput(inputTarget: ProviderCertificationTarget, idempotencyKey: string) {
+  return {
+    actor,
+    idempotencyKey,
+    target: inputTarget,
+    checks: checksFor(inputTarget.capability),
+    startedAt: "2026-07-15T10:00:00.000Z",
+    completedAt: "2026-07-15T10:15:00.000Z",
+    expiresAt: "2026-10-13T10:15:00.000Z",
+  };
+}
+
+function checksFor(capability: ProviderCertificationTarget["capability"], failed?: ProviderCertificationCheck["name"]): ProviderCertificationCheck[] {
+  return requiredCertificationChecks(capability).map((name) => ({
+    name,
+    status: name === failed ? "failed" as const : "passed" as const,
+    evidence: name === "credential_validation"
+      ? { accessToken: "must-not-persist", account: "merchant-account" }
+      : name === "credential_rotation"
+        ? { message: "Bearer must-not-persist", traceId: `trace-${name}` }
+        : { drill: name, traceId: `trace-${name}` },
+    observedAt: "2026-07-15T10:10:00.000Z",
+  }));
+}
+
+async function withDatabase(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
+  const directory = mkdtempSync(join(tmpdir(), "neo-provider-certification-"));
+  const db = openDatabase(`file:${join(directory, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  try {
+    await runMigrations(db);
+    await fn(db);
+  } finally {
+    await db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}

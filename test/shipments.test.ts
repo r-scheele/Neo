@@ -66,7 +66,7 @@ test("Kwik provider normalizes quote, booking, signed webhook, and status", asyn
   }) as typeof fetch;
 
   try {
-    const env = { ...readEnv({}), MOCK_LOGISTICS_PROVIDER: false, LOGISTICS_PROVIDER: "kwik", KWIK_API_BASE_URL: "https://staging-api-test.kwik.delivery", KWIK_CLIENT_ID: "merchant@example.com", KWIK_CLIENT_SECRET: "password", KWIK_WEBHOOK_SECRET: "webhook-secret" };
+    const env = { ...readEnv({ DATABASE_URL: "postgresql://neo:neo@localhost:5432/neo_test" }), MOCK_LOGISTICS_PROVIDER: false, LOGISTICS_PROVIDER: "kwik", KWIK_API_BASE_URL: "https://staging-api-test.kwik.delivery", KWIK_CLIENT_ID: "merchant@example.com", KWIK_CLIENT_SECRET: "password", KWIK_WEBHOOK_SECRET: "webhook-secret" };
     const provider = createKwikLogisticsProviderFromEnv(env);
     const address = { id: "address-1", recipientName: "Neo Buyer", phoneNumber: "+2348012345678", line1: "1 Test Street", city: "Lagos", state: "Lagos", country: "Nigeria" };
     const quote = await provider.quoteShipment({ orderId: "order-1", orderNumber: "NEO-20260704-ABC123", pickup: address, delivery: address, currency: "NGN", totalValue: 50_000_00, weightKg: 2 });
@@ -109,7 +109,7 @@ test("Sendbox provider quotes, books, authenticates callbacks, and normalizes tr
 
   try {
     const webhookSecret = "sendbox-webhook-secret";
-    const env = { ...readEnv({}), APP_URL: "https://app.neo.example", API_URL: "https://api.neo.example", MOCK_LOGISTICS_PROVIDER: false, LOGISTICS_PROVIDER: "sendbox", SENDBOX_API_BASE_URL: "https://sandbox.staging.sendbox.co", SENDBOX_API_KEY: "sendbox-token", SENDBOX_WEBHOOK_SECRET: webhookSecret };
+    const env = { ...readEnv({ DATABASE_URL: "postgresql://neo:neo@localhost:5432/neo_test" }), APP_URL: "https://app.neo.example", API_URL: "https://api.neo.example", MOCK_LOGISTICS_PROVIDER: false, LOGISTICS_PROVIDER: "sendbox", SENDBOX_API_BASE_URL: "https://sandbox.staging.sendbox.co", SENDBOX_API_KEY: "sendbox-token", SENDBOX_WEBHOOK_SECRET: webhookSecret };
     const provider = createSendboxLogisticsProviderFromEnv(env);
     const address = { id: "address-1", recipientName: "Neo Buyer", phoneNumber: "+2348012345678", line1: "1 Test Street", city: "Lagos", state: "Lagos", country: "Nigeria" };
     const request = { orderId: "order-1", orderNumber: "NEO-20260704-ABC123", pickup: address, delivery: address, currency: "NGN" as const, totalValue: 50_000_00, weightKg: 2 };
@@ -156,8 +156,8 @@ test("quotes and creates a shipment for a paid order", async () => {
       actor: { actorType: "user", actorId: fixture.merchantOwnerId },
     });
     const order = await getOrder(db, fixture.orderId);
-    const shipmentLogs = auditLogsForEntity(db, "shipment", shipment.id);
-    const orderLogs = auditLogsForEntity(db, "order", fixture.orderId);
+    const shipmentLogs = await auditLogsForEntity(db, "shipment", shipment.id);
+    const orderLogs = await auditLogsForEntity(db, "order", fixture.orderId);
 
     assert.equal(quote.fee, 2_500_00);
     assert.equal(shipment.provider, "mock");
@@ -199,7 +199,7 @@ test("persists a quote and books only after explicit confirmation", async () => 
     const shipment = await confirmShipmentQuote(db, { quoteId: quote.id, orderId: fixture.orderId, actor });
     assert.equal(shipment.status, "booked");
     assert.equal((await shipmentForOrder(db, fixture.orderId))?.id, shipment.id);
-    assert.equal((db.prepare("SELECT status FROM shipment_quotes WHERE id = ?").get(quote.id) as { status: string }).status, "accepted");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM shipment_quotes WHERE id = $1", [quote.id]))?.status, "accepted");
     assert.equal((await confirmShipmentQuote(db, { quoteId: quote.id, orderId: fixture.orderId, actor })).id, shipment.id);
   });
 });
@@ -208,7 +208,7 @@ test("expired shipment quote cannot book", async () => {
   await withShipmentFixture({ pay: true }, async (db, fixture) => {
     const actor = { actorType: "user" as const, actorId: fixture.merchantOwnerId };
     const quote = await requestShipmentQuote(db, { orderId: fixture.orderId, pickupAddressId: fixture.pickupAddressId, deliveryAddressId: fixture.deliveryAddressId, actor });
-    db.prepare("UPDATE shipment_quotes SET expires_at = ? WHERE id = ?").run("2020-01-01T00:00:00.000Z", quote.id);
+    await db.execute("UPDATE shipment_quotes SET expires_at = $1 WHERE id = $2", ["2020-01-01T00:00:00.000Z", quote.id]);
     await assert.rejects(async () => await confirmShipmentQuote(db, { quoteId: quote.id, orderId: fixture.orderId, actor }), /expired/);
     assert.equal(await shipmentForOrder(db, fixture.orderId), undefined);
   });
@@ -240,8 +240,8 @@ test("courier reconciliation restores a provider-success booking before completi
     const command = await queueShipmentBooking(db, { quoteId: quote.id, orderId: fixture.orderId, provider: mockLogisticsProvider, actor, traceId: "trace-courier-reconcile" });
     const response = { providerReference: "courier-reconciled-1", trackingNumber: "TRACK-RECONCILED-1", status: "booked",
       quotedFee: quote.fee, promisedDeliveryWindow: quote.promisedDeliveryWindow };
-    db.prepare("UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', provider_reference = ?, response_json = ? WHERE id = ?")
-      .run(response.providerReference, JSON.stringify(response), command.id);
+    await db.execute("UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', provider_reference = $1, response_json = $2 WHERE id = $3",
+      [response.providerReference, JSON.stringify(response), command.id]);
 
     const reconciled = await reconcileProviderCommandSucceeded(db, command.id, {
       actor: { actorType: "admin", actorId: "ops-1" }, note: "Confirmed in courier dashboard",
@@ -273,7 +273,7 @@ test("tracking webhook updates shipment and order state", async () => {
       },
     });
     const events = await trackingEventsForShipment(db, shipment.id);
-    const shipmentLogs = auditLogsForEntity(db, "shipment", shipment.id);
+    const shipmentLogs = await auditLogsForEntity(db, "shipment", shipment.id);
 
     assert.equal(result.duplicate, false);
     assert.equal(result.shipment.status, "in_transit");
@@ -304,17 +304,18 @@ test("duplicate tracking webhooks do not duplicate side effects", async () => {
     };
 
     await processTrackingWebhook(db, { payload });
-    const firstShipmentLogs = auditLogsForEntity(db, "shipment", shipment.id).length;
-    const firstOrderLogs = auditLogsForEntity(db, "order", fixture.orderId).length;
+    const firstShipmentLogs = (await auditLogsForEntity(db, "shipment", shipment.id)).length;
+    const firstOrderLogs = (await auditLogsForEntity(db, "order", fixture.orderId)).length;
     const duplicate = await processTrackingWebhook(db, { payload });
-    const webhookEvents = db.prepare("SELECT COUNT(*) AS count FROM shipment_webhook_events").get() as { count: number };
+    const webhookEvents = await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM shipment_webhook_events");
+    assert.ok(webhookEvents);
 
     assert.equal(duplicate.duplicate, true);
     assert.equal(duplicate.shipment.status, "delivered");
     assert.equal(duplicate.order.status, "delivered");
     assert.equal((await trackingEventsForShipment(db, shipment.id)).length, 1);
-    assert.equal(auditLogsForEntity(db, "shipment", shipment.id).length, firstShipmentLogs);
-    assert.equal(auditLogsForEntity(db, "order", fixture.orderId).length, firstOrderLogs);
+    assert.equal((await auditLogsForEntity(db, "shipment", shipment.id)).length, firstShipmentLogs);
+    assert.equal((await auditLogsForEntity(db, "order", fixture.orderId)).length, firstOrderLogs);
     assert.equal(webhookEvents.count, 1);
   });
 });
@@ -326,8 +327,8 @@ test("unknown provider tracking status is recorded and audited without mutating 
     const result = await processTrackingWebhook(db, { provider, payload: { status: "mystery" } });
     assert.equal(result.shipment.status, "booked");
     assert.equal(result.trackingEvent, undefined);
-    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM shipment_webhook_events WHERE provider_event_id = 'ignored-1'").get() as { count: number }).count, 1);
-    assert.equal(auditLogsForEntity(db, "shipment", shipment.id).at(-1)?.action, "shipment.webhook_ignored");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM shipment_webhook_events WHERE provider_event_id = 'ignored-1'"))?.count, 1);
+    assert.equal((await auditLogsForEntity(db, "shipment", shipment.id)).at(-1)?.action, "shipment.webhook_ignored");
   });
 });
 
@@ -381,10 +382,10 @@ async function withShipmentFixture(
   ) => Promise<void>,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-shipments-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     const buyer = await createUser(db, {
       phoneNumber: "+2348011111111",
       roles: ["buyer"],
@@ -472,7 +473,7 @@ async function withShipmentFixture(
       orderId: order.id,
     });
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }

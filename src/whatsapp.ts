@@ -1,5 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
+import { createSortableId } from "./domain";
+
 import {
   createProduct,
   createProductVariant,
@@ -33,31 +35,65 @@ import { sellerCustomerForMerchant, sellerCustomersForMerchant, sellerFollowUpBo
 import type { AppDatabase } from "./db";
 import type { DeliveryMode } from "./durable-queue";
 import type { RuntimeEnv } from "./env";
+import {
+  catalogueToolFact,
+  executeConversationReadPlan,
+  executeRegisteredConversationAction,
+  mergeRequiredConversationTools,
+  type ConversationOrderStatusContext,
+  type ConversationReadPlanResult,
+  type ConversationToolExecution,
+} from "./conversation-plan";
+import { openConversationGoals, recordConversationToolRuns, syncConversationGoals } from "./conversation-goals";
 import { searchActiveGroupDeals, type GroupDealPage } from "./group-deals";
-import { calculateOrderTotals, createOrderFromVariant, getOrder, getOrderByNumber, ordersForMerchant, type OrderRecord } from "./orders";
+import {
+  BuyerOrderRemedyError,
+  buyerOrderCancellationEligibility,
+  buyerOrderRefundEligibility,
+  calculateOrderTotals,
+  cancelUnpaidOrderByBuyer,
+  createOrderFromVariant,
+  getBuyerCart,
+  getOrder,
+  ordersForMerchant,
+  replaceActiveBuyerCart,
+  requestOrderRefundByBuyer,
+  type CartRecord,
+  type OrderRecord,
+} from "./orders";
 import { getPayment, initiatePayment, initiatePaymentAsync, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "./payments";
 import {
   PendingActionError,
   beginPendingActionExecution,
   cancelPendingAction,
   completePendingAction,
+  createPendingCancelOrderAction,
   createPendingPlaceOrderAction,
+  createPendingRefundRequestAction,
   invalidatePendingAction,
   latestOpenPendingAction,
   parsePendingActionCancellation,
   parsePendingActionConfirmation,
+  parsePendingOrderRemedyConfirmation,
   pendingActionCancellationId,
   pendingActionConfirmationId,
+  pendingOrderRemedyConfirmationId,
   validatePendingActionConfirmation,
   type PendingActionRecord,
+  type PendingCancelOrderPayload,
   type PendingPlaceOrderPayload,
+  type PendingRefundRequestPayload,
   type StagedDeliveryAddress,
 } from "./pending-actions";
-import { payoutLedgerForMerchant, type PayoutLedger } from "./payouts";
+import { payoutLedgerForMerchant } from "./payouts";
+import { payoutEligibilityForOwner } from "./payout-verification";
 import { createPrivacyDeletionRequest, type PrivacyRequestRecord } from "./privacy";
+import { normalizeNigerianWhatsAppPhone } from "./phone";
 import { createOrderReview } from "./reviews";
+import { creatorForUser, type CreatorRecord } from "./creators";
 import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy, type SellerOrderActionIntent } from "./seller-orders";
 import { latestPendingShipmentQuote, quotePendingOrderDelivery, shipmentForOrder, type LogisticsProvider, type ShipmentRecord } from "./shipments";
+import { isHumanSupportRequest, openSupportCase, openSupportCaseForSession, type SupportCaseRecord } from "./support";
 import { productVariantIdForRetailerId, syncedMetaCatalogItems } from "./meta-commerce";
 import {
   CONVERSATION_INTENT_TYPES,
@@ -167,7 +203,7 @@ type BuyerDiscoveryMetadata = {
   paymentId?: string;
   paymentReference?: string;
   paymentExpiresAt?: string;
-  pendingCatalogOrder?: { catalogId: string; retailerId: string; variantId: string; quantity: number };
+  pendingCatalogOrder?: { cartId: string; cartVersion: number; catalogId: string; retailerId: string; variantId: string; quantity: number };
   pendingActionId?: string;
 };
 
@@ -459,6 +495,26 @@ export const mockConversationPlanner: ConversationPlanner = {
   },
 };
 
+function pausedSupportPlan(session: ConversationPlannerInput["session"]): ConversationPlan {
+  return {
+    intent: "unknown",
+    roleContext: session?.roleContext ?? "unknown",
+    confidence: 1,
+    replyMode: "text",
+    action: "none",
+    selectionIndex: 0,
+    needsClarification: false,
+    clarificationQuestion: "",
+    language: "en-NG",
+    reason: "automation paused for an open human support case",
+    requiredTools: [],
+    proposedStateChanges: [],
+    requiresConfirmation: false,
+    confirmationProvided: false,
+    responsePlan: "Acknowledge the support case without executing commerce tools or actions.",
+  };
+}
+
 export const mockWhatsAppProvider: WhatsAppProvider = {
   name: "mock",
   verifyWebhookSignature(rawBody, signature) {
@@ -667,6 +723,7 @@ export async function ingestWhatsAppWebhook(
   order?: OrderRecord;
   payment?: PaymentRecord;
   privacyRequest?: PrivacyRequestRecord;
+  supportCase?: SupportCaseRecord;
 }> {
   const provider = input.provider ?? mockWhatsAppProvider;
   const aiProvider = input.aiProvider ?? mockCatalogueAiProvider;
@@ -687,16 +744,29 @@ export async function ingestWhatsAppWebhook(
   const now = new Date().toISOString();
   const existingSession = await latestWhatsAppSession(db, event.fromPhoneNumber);
   const planningSession = existingSession ? conversationSessionForPlanning(existingSession, now) : undefined;
-  const plan = await conversationPlanner.plan({
-    body: event.body,
-    messageType: event.messageType,
-    mediaUrl: event.mediaUrl,
-    session: planningSession,
-  });
+  const supportRequested = isHumanSupportRequest(event.body);
+  const existingSupportCase = existingSession ? await openSupportCaseForSession(db, existingSession.id) : undefined;
+  const plan = supportRequested || existingSupportCase
+    ? pausedSupportPlan(planningSession)
+    : await conversationPlanner.plan({
+      body: event.body,
+      messageType: event.messageType,
+      mediaUrl: event.mediaUrl,
+      session: planningSession,
+    });
   const decisionTrace = conversationDecisionTrace(plan);
   const route = routeFromConversationPlan(
     plan,
   );
+  const pendingOrderConfirmation = parsePendingActionConfirmation(event.body);
+  const pendingOrderRemedyConfirmation = parsePendingOrderRemedyConfirmation(event.body);
+  const requestedOrderRemedy = buyerOrderRemedyRequest(event.body);
+  decisionTrace.requiredTools = mergeRequiredConversationTools(decisionTrace.requiredTools, [
+    ...(pendingOrderConfirmation ? ["create_order" as const, "initiate_payment" as const] : []),
+    ...(pendingOrderRemedyConfirmation?.actionType === "cancel_order" || requestedOrderRemedy === "cancel_order" ? ["get_order_status" as const, "cancel_order" as const] : []),
+    ...(pendingOrderRemedyConfirmation?.actionType === "request_refund" || requestedOrderRemedy === "request_refund" ? ["get_order_status" as const, "request_refund" as const] : []),
+  ]);
+  decisionTrace.requiresConfirmation = decisionTrace.requiresConfirmation || Boolean(pendingOrderConfirmation) || Boolean(pendingOrderRemedyConfirmation) || Boolean(requestedOrderRemedy);
   decisionTrace.confirmationProvided = decisionTrace.confirmationProvided || isExplicitConversationConfirmation(event);
 
   try {
@@ -718,7 +788,30 @@ export async function ingestWhatsAppWebhook(
     const metadata = explicitIntentSwitch
       ? resetEphemeralConversationMetadata(activeMetadata)
       : activeMetadata;
-    const previousCommerceState = metadata.commerceState ?? emptyCommerceSessionState(now);
+    let previousCommerceState = metadata.commerceState ?? emptyCommerceSessionState(now);
+    if (session.userId && previousCommerceState.buyer.cartId) {
+      const durableCart = await getBuyerCart(transaction, previousCommerceState.buyer.cartId, session.userId);
+      if (durableCart) {
+        previousCommerceState = syncCommerceSessionState(previousCommerceState, {
+          cartId: durableCart.id,
+          cartVersion: durableCart.version,
+          cartItems: durableCart.items.map((item) => ({
+            productId: item.productId,
+            variantId: item.productVariantId,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice,
+          })),
+          now,
+        });
+      }
+    }
+    const durableGoals = await openConversationGoals(transaction, session.id);
+    if (durableGoals.length > 0) {
+      previousCommerceState = syncCommerceSessionState(previousCommerceState, {
+        activeGoals: durableGoals.map((goal) => ({ type: goal.type, status: goal.status === "cancelled" ? "pending" : goal.status, checkpoint: goal.checkpoint })),
+        now,
+      });
+    }
     const applicableDecisionTrace = plan.intents?.length && plan.confidence < 0.55
       ? { ...decisionTrace, entities: {}, proposedStateChanges: [] }
       : decisionTrace;
@@ -734,25 +827,36 @@ export async function ingestWhatsAppWebhook(
       !isGeneralHelp &&
       (isSellerVerification || route.intent === "seller_registration" || (!explicitIntentSwitch && isActiveSellerRegistration(metadata)));
     const isProductCreation = !isSellerRegistration && (route.intent === "product_creation" || (!explicitIntentSwitch && isActiveProductCreation(metadata)));
-    const isSellerPayouts = !isSellerRegistration && !isProductCreation && route.intent === "seller_payouts";
-    const isSellerOrders = !isSellerRegistration && !isProductCreation && !isSellerPayouts && (route.intent === "seller_orders" || (route.intent === "unknown" && isActiveSellerOrders(metadata)));
+    const knownPayoutUser = await findUserByPhoneNumber(transaction, event.fromPhoneNumber);
+    const knownCreator = knownPayoutUser ? await creatorForUser(transaction, knownPayoutUser.id) : undefined;
+    const isPayoutRequest = !isSellerRegistration && !isProductCreation && route.intent === "seller_payouts";
+    const isCreatorPayouts = isPayoutRequest && Boolean(knownCreator) && !knownPayoutUser?.roles.includes("merchant_owner");
+    const isSellerPayouts = isPayoutRequest && !isCreatorPayouts;
+    const isSellerOrders = !isSellerRegistration && !isProductCreation && !isSellerPayouts && !isCreatorPayouts && (route.intent === "seller_orders" || (route.intent === "unknown" && isActiveSellerOrders(metadata)));
     const isSellerCustomers =
       !isSellerRegistration && !isProductCreation && !isSellerPayouts && !isSellerOrders && (route.intent === "seller_customers" || (route.intent === "unknown" && isActiveSellerCustomers(metadata)));
     const isOrderTracking =
-      !isSellerRegistration && !isProductCreation && !isSellerPayouts && !isSellerOrders && !isSellerCustomers && route.intent === "order_tracking";
+      !isSellerRegistration && !isProductCreation && !isSellerPayouts && !isSellerOrders && !isSellerCustomers
+      && (route.intent === "order_tracking" || Boolean(requestedOrderRemedy) || Boolean(pendingOrderRemedyConfirmation)
+        || (existingSession?.state === "order_remedy_confirmation_pending" && isGenericOrWrongActionConfirmation(event.body)));
+    decisionTrace.requiredTools = mergeRequiredConversationTools(decisionTrace.requiredTools, [
+      ...(isOrderTracking ? ["get_order_status" as const] : []),
+      ...(isPrivacyRequest ? ["record_privacy_request" as const] : []),
+    ]);
     const isBuyerDiscovery =
       !isSellerRegistration &&
       !isProductCreation &&
       !isSellerPayouts &&
+      !isCreatorPayouts &&
       !isSellerOrders &&
       !isSellerCustomers &&
       !isOrderTracking &&
       (Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || route.intent === "buyer_discovery" || (route.intent === "unknown" && isActiveBuyerDiscovery(metadata)));
-    const buyerMessageHasCatalogueMatch = isBuyerDiscovery && buyerMessageMatchesCatalogue(db, event.body);
+    const buyerMessageHasCatalogueMatch = isBuyerDiscovery && await buyerMessageMatchesCatalogue(db, event.body);
     const buyerHasContextualProductMessage = isBuyerDiscovery
       && isContextualBuyerProductFollowUp(event.body)
       && (Boolean(event.referredProduct) || Boolean(metadata.buyerDiscovery?.recommendations?.length));
-    const missingRequiredConfirmation = decisionTrace.requiresConfirmation && !decisionTrace.confirmationProvided;
+    const missingRequiredConfirmation = decisionTrace.requiresConfirmation && !decisionTrace.confirmationProvided && !requestedOrderRemedy;
     const routeNeedsClarification = missingRequiredConfirmation || (route.needsClarification && !buyerMessageHasCatalogueMatch && !buyerHasContextualProductMessage);
     const parsedIntent = isGeneralHelp
       ? "unknown"
@@ -804,8 +908,20 @@ export async function ingestWhatsAppWebhook(
     let selectedRecommendation: BuyerRecommendation | undefined;
     let order: OrderRecord | undefined;
     let payment: PaymentRecord | undefined;
+    let cart: CartRecord | undefined;
     let privacyRequest: PrivacyRequestRecord | undefined;
-    const messageId = randomUUID();
+    let supportCase: SupportCaseRecord | undefined;
+    const readPlan = await executeConversationReadPlan(transaction, {
+      requiredTools: decisionTrace.requiredTools,
+      searchQuery: isBuyerDiscovery ? buyerSearchQuery(event.body, commerceState) : undefined,
+      selectedVariantId: metadata.buyerDiscovery?.selectedVariantId,
+      orderReference: isOrderTracking
+        ? orderNumberFromTrackingRequest(event.body) ?? metadata.orderTracking?.orderNumber ?? metadata.buyerDiscovery?.orderNumber
+        : undefined,
+      actorPhoneNumber: isOrderTracking ? event.fromPhoneNumber : undefined,
+    });
+    const completedToolExecutions: ConversationToolExecution[] = [];
+    const messageId = createSortableId(new Date(now));
 
     await transaction.execute(
       `INSERT INTO message_events (
@@ -850,13 +966,45 @@ export async function ingestWhatsAppWebhook(
       return { session: updatedSession, message, duplicate: false, outboundMessage };
     }
 
-    if (isPrivacyRequest) {
-      const result = createPrivacyDeletionRequest(db, { userId: user.id, phoneNumber: event.fromPhoneNumber });
-      privacyRequest = result.request;
+    const openCase = await openSupportCaseForSession(transaction, session.id);
+    if (supportRequested || openCase) {
+      const handoff = await openSupportCase(transaction, {
+        chatSessionId: session.id,
+        requesterUserId: user.id,
+        reason: supportRequested ? "User requested a human support agent" : openCase?.reason ?? "Conversation is awaiting human support",
+        severity: openCase?.severity ?? "normal",
+        source: "whatsapp",
+        messageEventId: messageId,
+        now,
+      });
+      supportCase = handoff.supportCase;
+      currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
+      roleContext = session.roleContext;
+      state = session.state;
+      nextMetadata = metadata;
+      commerceState = previousCommerceState;
+      outboundMessage = await insertOutboundWhatsAppMessage(
+        transaction,
+        session,
+        provider,
+        handoff.duplicate
+          ? `Your support case ${supportCase.reference} is still open. I have added your message for the support person. Automated commerce actions remain paused until support resumes the conversation.`
+          : `I have paused automated commerce actions and opened support case ${supportCase.reference}. A Neo support person can now review this conversation and resume it safely.`,
+        now,
+      );
+    } else if (isPrivacyRequest) {
+      const privacyAction = await executeRegisteredConversationAction({
+        tool: "record_privacy_request",
+        authorization: { kind: "verified_identity", actorUserId: user.id, idempotencyKey: normalizeNigerianWhatsAppPhone(event.fromPhoneNumber) },
+        execute: async () => await createPrivacyDeletionRequest(transaction, { userId: user.id, phoneNumber: event.fromPhoneNumber }),
+        summarize: (result) => ({ privacyRequestId: result.request.id, status: result.request.status, duplicate: result.duplicate }),
+      });
+      privacyRequest = privacyAction.value.request;
+      completedToolExecutions.push(privacyAction.execution);
       currentIntent = "privacy_request";
       roleContext = roleContextForUser(user);
       state = "privacy_request_recorded";
-      const privacyBody = `${result.duplicate ? "Your deletion request is already open" : "Your deletion request is recorded"}. Reference ${result.request.confirmationCode}. Neo support will verify the request and normally complete eligible deletion within 30 days. Some transaction, dispute, fraud-prevention, audit, or legal records may need to be retained.`;
+      const privacyBody = `${privacyAction.value.duplicate ? "Your deletion request is already open" : "Your deletion request is recorded"}. Reference ${privacyAction.value.request.confirmationCode}. Neo support will verify the request and normally complete eligible deletion within 30 days. Some transaction, dispute, fraud-prevention, audit, or legal records may need to be retained.`;
       outboundMessage = await insertOutboundWhatsAppMessage(
         db,
         session,
@@ -897,10 +1045,7 @@ export async function ingestWhatsAppWebhook(
         body: event.body,
         provider,
         verificationRequest: isSellerVerification,
-        verificationFlowId: input.verificationFlowId,
-        identityHashSecret: input.identityHashSecret,
-        flowResponse: event.flowResponse,
-        providerMessageId: event.providerMessageId,
+        appUrl: input.appUrl,
         now,
       });
       nextMetadata = { ...metadata, sellerRegistration: registration.sellerRegistration };
@@ -929,11 +1074,24 @@ export async function ingestWhatsAppWebhook(
       store = creation.store;
       product = creation.product;
       variant = creation.variant;
+    } else if (isCreatorPayouts && knownCreator && knownPayoutUser) {
+      const creatorPayouts = await advanceCreatorPayoutVerification(db, {
+        appUrl: input.appUrl,
+        creator: knownCreator,
+        now,
+        session,
+        whatsappProvider: provider,
+      });
+      currentIntent = "seller_payouts";
+      roleContext = "seller";
+      state = creatorPayouts.state;
+      outboundMessage = creatorPayouts.outboundMessage;
     } else if (isSellerPayouts) {
       const sellerPayouts = await advanceSellerPayouts(db, {
         session,
         user,
         provider,
+        appUrl: input.appUrl,
         now,
       });
       currentIntent = "seller_payouts";
@@ -982,7 +1140,9 @@ export async function ingestWhatsAppWebhook(
         user,
         body: event.body,
         provider,
+        providerMessageId: event.providerMessageId,
         appUrl: input.appUrl,
+        plannedOrderStatus: readPlan.orderStatusContext,
         now,
       });
       nextMetadata = tracking.order ? { ...metadata, orderTracking: { orderNumber: tracking.order.orderNumber } } : metadata;
@@ -992,6 +1152,7 @@ export async function ingestWhatsAppWebhook(
       outboundMessage = tracking.outboundMessage;
       order = tracking.order;
       payment = tracking.payment;
+      completedToolExecutions.push(...(tracking.toolExecutions ?? []));
     } else if (isBuyerDiscovery) {
       const discovery = await advanceBuyerDiscovery(db, {
         session,
@@ -1010,6 +1171,8 @@ export async function ingestWhatsAppWebhook(
         conversationAction: route.action,
         selectionIndex: route.selectionIndex,
         commerceState,
+        plannedRecommendations: readPlan.catalogueResults === undefined ? undefined : rankBuyerRecommendations(readPlan.catalogueResults),
+        deliveryQuoteBlocked: readPlan.results.some((result) => result.tool === "get_delivery_options" && result.status === "blocked"),
         structuredSearchRequested: conversationDecisionChangesSearch(decisionTrace),
         now,
       });
@@ -1022,29 +1185,34 @@ export async function ingestWhatsAppWebhook(
       selectedRecommendation = discovery.selectedRecommendation;
       order = discovery.order;
       payment = discovery.payment;
+      cart = discovery.cart;
+      completedToolExecutions.push(...(discovery.toolExecutions ?? []));
     }
 
-    const executedTools = executedConversationTools({
-      parsedIntent,
-      recommendations,
-      selectedRecommendation,
-      order,
-      payment,
-      privacyRequest,
-      event,
-    });
+    const toolExecutionResults = mergeConversationToolExecutions(readPlan, completedToolExecutions);
+    const executedTools = toolExecutionResults.filter((result) => result.status === "executed").map((result) => result.tool);
     const toolValidation = validateRequiredTools(decisionTrace.requiredTools, executedTools);
+    const openGoals = await syncConversationGoals(transaction, {
+      chatSessionId: session.id,
+      actorUserId: user.id,
+      messageEventId: messageId,
+      trace: decisionTrace,
+      toolExecutions: toolExecutionResults,
+      context: { cartId: cart?.id, orderId: order?.id, paymentId: payment?.id },
+      now,
+    });
     commerceState = syncCommerceSessionState(commerceState, {
       recommendations,
       selected: selectedRecommendation,
-      cartItem: event.catalogOrder?.items[0] && selectedRecommendation
-        ? {
-            productId: selectedRecommendation.productId,
-            variantId: selectedRecommendation.variantId,
-            quantity: event.catalogOrder.items[0].quantity,
-            unitPrice: selectedRecommendation.price,
-          }
-        : undefined,
+      cartItems: cart?.items.map((item) => ({
+        productId: item.productId,
+        variantId: item.productVariantId,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+      })),
+      cartId: cart?.id,
+      cartVersion: cart?.version,
+      activeGoals: openGoals.map((goal) => ({ type: goal.type, status: goal.status === "cancelled" ? "pending" : goal.status, checkpoint: goal.checkpoint })),
       confirmedAction: order && payment ? `order_created:${order.orderNumber}` : undefined,
       now,
     });
@@ -1060,6 +1228,7 @@ export async function ingestWhatsAppWebhook(
       confirmedAction: order && payment ? `order_created:${order.orderNumber}` : undefined,
       missingTools: toolValidation.missing,
     });
+    if (supportCase && !failureFlags.includes("human_escalation")) failureFlags.push("human_escalation");
     await insertConversationDecision(transaction, {
       trace: decisionTrace,
       chatSessionId: session.id,
@@ -1071,12 +1240,22 @@ export async function ingestWhatsAppWebhook(
       nextState: commerceState,
       toolResults: {
         ...toolValidation,
+        plan: readPlan.plan,
+        results: toolExecutionResults,
         recommendationCount: recommendations?.length ?? 0,
         selectedVariantId: selectedRecommendation?.variantId,
         orderId: order?.id,
         paymentId: payment?.id,
       },
       failures: failureFlags,
+      now,
+    });
+    await recordConversationToolRuns(transaction, {
+      chatSessionId: session.id,
+      decisionId: decisionTrace.id,
+      messageEventId: messageId,
+      intents: decisionTrace.intents.map((intent) => intent.type),
+      toolExecutions: toolExecutionResults,
       now,
     });
     await transaction.execute(
@@ -1103,7 +1282,7 @@ export async function ingestWhatsAppWebhook(
 
     const updatedSession = await getChatSession(transaction, session.id);
     const message = await getMessageEvent(transaction, messageId);
-    return { session: updatedSession, message, duplicate: false, outboundMessage, merchant, store, product, variant, recommendations, selectedRecommendation, order, payment, privacyRequest };
+    return { session: updatedSession, message, duplicate: false, outboundMessage, merchant, store, product, variant, recommendations, selectedRecommendation, order, payment, privacyRequest, supportCase };
     });
   } catch (error) {
     await recordConversationProcessingFailure(db, {
@@ -1267,17 +1446,61 @@ async function advanceSellerPayouts(
     session: ChatSessionRecord;
     user: UserRecord;
     provider: WhatsAppProvider;
+    appUrl?: string;
     now: string;
   },
 ): Promise<{ state: string; outboundMessage: MessageEventRecord; merchant?: MerchantRecord }> {
   const { merchant } = await ensureSellerWorkspace(db, input.user);
 
   const ledger = await payoutLedgerForMerchant(db, merchant.id);
+  const eligibility = await payoutEligibilityForOwner(db, "merchant", merchant.id);
+  const totals = ["pending", "eligible", "held", "processing", "paid", "failed"]
+    .map((status) => ({ status, amount: ledger.totals[status as keyof typeof ledger.totals] ?? 0 }))
+    .filter((item) => item.amount > 0)
+    .map((item) => `${titleCase(item.status)} ${formatNaira(item.amount)}`)
+    .join(" · ");
 
   return {
     state: ledger.items.length > 0 ? "seller_payouts_summary" : "seller_payouts_empty",
-    outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, sellerPayoutLedgerMessage(ledger), input.now),
+    outboundMessage: await insertOutboundWhatsAppMessage(
+      db,
+      input.session,
+      input.provider,
+      eligibility?.status === "eligible"
+        ? securePageMessage(
+            `Estimated net payout summary: ${totals || "No released payout balance yet"}. Open the protected seller page to see whether controlled outbox transfers are enabled. Neo confirms payment only after the payout provider succeeds.`,
+            "Open payouts",
+            "/seller/payouts",
+            input.appUrl,
+          )
+        : securePageMessage(
+            `Estimated net payout summary: ${totals || "No released payout balance yet"}. ${eligibility?.reason ?? "Payout verification has not started."} Continue in the protected provider flow; never send BVN or NIN in chat. Transfers are not enabled yet.`,
+            "Set up payouts",
+            "/seller/payout-verification",
+            input.appUrl,
+          ),
+      input.now,
+    ),
     merchant,
+  };
+}
+
+async function advanceCreatorPayoutVerification(
+  db: AppDatabase,
+  input: {
+    appUrl?: string;
+    creator: CreatorRecord;
+    now: string;
+    session: ChatSessionRecord;
+    whatsappProvider: WhatsAppProvider;
+  },
+): Promise<{ state: string; outboundMessage: MessageEventRecord }> {
+  const eligibility = await payoutEligibilityForOwner(db, "creator", input.creator.id);
+  const eligible = eligibility?.status === "eligible";
+  const body = `${eligibility?.reason ?? "Creator payout verification has not started."} Open the creator-scoped protected page from your verified WhatsApp number. Never send BVN or NIN in chat. ${eligible ? "Transfer availability and provider-confirmed status are shown there." : "Verification does not move money."}`;
+  return {
+    state: eligible ? "creator_payout_eligible" : "creator_payout_verification_required",
+    outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.whatsappProvider, securePageMessage(body, eligible ? "Open creator payouts" : "Set up creator payouts", eligible ? "/creator/payouts" : "/creator/payout-verification", input.appUrl), input.now),
   };
 }
 
@@ -1519,6 +1742,8 @@ async function advanceBuyerDiscovery(
     conversationAction?: ConversationAction;
     selectionIndex?: number;
     commerceState: CommerceSessionState;
+    plannedRecommendations?: BuyerRecommendation[];
+    deliveryQuoteBlocked: boolean;
     structuredSearchRequested: boolean;
     now: string;
   },
@@ -1530,6 +1755,8 @@ async function advanceBuyerDiscovery(
   selectedRecommendation?: BuyerRecommendation;
   order?: OrderRecord;
   payment?: PaymentRecord;
+  cart?: CartRecord;
+  toolExecutions?: ConversationToolExecution[];
 }> {
   const answer = optional(input.body);
   const structuredSearchQuery = buyerSearchQuery(answer, input.commerceState);
@@ -1556,7 +1783,7 @@ async function advanceBuyerDiscovery(
     }
   }
 
-  const openAction = await latestOpenPendingAction(db, input.session.id, "place_order");
+  const openAction = await latestOpenPendingAction<PendingPlaceOrderPayload>(db, input.session.id, "place_order");
   if (openAction && isGenericOrWrongActionConfirmation(answer)) {
     return {
       buyerDiscovery: existing ? { ...existing, step: "confirm", pendingActionId: openAction.id } : { step: "confirm", recommendations: [], pendingActionId: openAction.id },
@@ -1569,7 +1796,7 @@ async function advanceBuyerDiscovery(
   if (input.event.referredProduct) {
     const referred = input.event.referredProduct;
     const variantId = (!input.metaCatalogId || referred.catalogId === input.metaCatalogId)
-      ? productVariantIdForRetailerId(db, referred.catalogId, referred.retailerId)
+      ? await productVariantIdForRetailerId(db, referred.catalogId, referred.retailerId)
       : undefined;
     const selected = variantId ? await buyerRecommendationForVariant(db, variantId) : undefined;
 
@@ -1607,23 +1834,51 @@ async function advanceBuyerDiscovery(
         outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("That cart is not linked to Neo's active catalogue. Please search again."), input.now),
       };
     }
-    if (catalogOrder.items.length !== 1) {
-      return {
-        buyerDiscovery: existing ?? { step: "results", recommendations: [] },
-        state: "buyer_catalog_cart_split_required",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("Please order one product at a time so each seller can fulfil it correctly."), input.now),
-      };
-    }
-    const item = catalogOrder.items[0]!;
-    const variantId = productVariantIdForRetailerId(db, catalogOrder.catalogId, item.retailerId);
-    const selected = existing?.recommendations?.find((recommendation) => recommendation.variantId === variantId);
-    if (!variantId || !selected) {
+    if (catalogOrder.items.length === 0) {
       return {
         buyerDiscovery: existing ?? { step: "results", recommendations: [] },
         state: "buyer_catalog_item_expired",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("That product is no longer available from this chat. Please search again."), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("That catalogue cart is empty. Add an available product and send it again."), input.now),
       };
     }
+    const resolved: Array<{ retailerId: string; quantity: number; selected: BuyerRecommendation }> = [];
+    for (const item of catalogOrder.items) {
+      const variantId = await productVariantIdForRetailerId(db, catalogOrder.catalogId, item.retailerId);
+      const selected = existing?.recommendations?.find((recommendation) => recommendation.variantId === variantId);
+      if (!variantId || !selected) {
+        return {
+          buyerDiscovery: existing ?? { step: "results", recommendations: [] },
+          state: "buyer_catalog_item_expired",
+          outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("At least one cart item is no longer available from this chat. Please search again."), input.now),
+        };
+      }
+      resolved.push({ retailerId: item.retailerId, quantity: item.quantity, selected });
+    }
+    const merchantIds = new Set(resolved.map((item) => item.selected.merchantId));
+    if (merchantIds.size !== 1) {
+      return {
+        buyerDiscovery: existing ?? { step: "results", recommendations: [] },
+        state: "buyer_catalog_cart_split_required",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("That cart contains products from different sellers. Nothing was saved; send one seller's products at a time so ownership, stock, delivery, and payment stay exact."), input.now),
+      };
+    }
+    const cart = await replaceActiveBuyerCart(db, {
+      buyerId: input.user.id,
+      merchantId: resolved[0]!.selected.merchantId,
+      sourceChannel: "whatsapp",
+      items: resolved.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
+    });
+    if (resolved.length > 1) {
+      const itemCount = cart.items.reduce((sum, item) => sum + item.quantity, 0);
+      return {
+        buyerDiscovery: { ...(existing ?? { step: "results" as const, recommendations: resolved.map((item) => item.selected) }), step: "selected" },
+        state: "buyer_multi_item_cart_saved",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(`Saved all ${itemCount} units across ${cart.items.length} products in cart ${cart.id}. Multi-item checkout is not enabled yet, so no address, order, stock reservation, or payment was created. Edit the catalogue cart to one product to continue safely.`), input.now),
+        recommendations: existing?.recommendations ?? resolved.map((item) => item.selected),
+        cart,
+      };
+    }
+    const { retailerId, quantity, selected } = resolved[0]!;
     const resultMetadata = existing ?? { step: "results" as const, recommendations: [selected] };
     if (!input.addressFlowId) {
       return {
@@ -1631,14 +1886,15 @@ async function advanceBuyerDiscovery(
         state: "buyer_address_flow_unavailable",
         outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("Delivery address capture is temporarily unavailable. Please try again shortly."), input.now),
         recommendations: resultMetadata.recommendations,
+        cart,
       };
     }
-    const pendingCatalogOrder = { catalogId: catalogOrder.catalogId, retailerId: item.retailerId, variantId, quantity: item.quantity };
+    const pendingCatalogOrder = { cartId: cart.id, cartVersion: cart.version, catalogId: catalogOrder.catalogId, retailerId, variantId: selected.variantId, quantity };
     return {
       buyerDiscovery: { ...resultMetadata, step: "address", selectedProductId: selected.productId, selectedVariantId: selected.variantId, pendingCatalogOrder },
       state: "buyer_order_address_pending",
       outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappFlowMessage(
-        `Your cart has ${item.quantity} × ${selected.title}. Add the delivery address to continue.`,
+        `Your cart has ${quantity} × ${selected.title}. Add the delivery address to continue.`,
         "Add address",
         input.addressFlowId,
         `address:${input.session.id}:${selected.variantId}`,
@@ -1647,6 +1903,7 @@ async function advanceBuyerDiscovery(
       ), input.now),
       recommendations: resultMetadata.recommendations,
       selectedRecommendation: selected,
+      cart,
     };
   }
 
@@ -1693,6 +1950,8 @@ async function advanceBuyerDiscovery(
         user: input.user,
         selected,
         quantity: existing.pendingCatalogOrder.quantity,
+        cartId: existing.pendingCatalogOrder.cartId,
+        cartVersion: existing.pendingCatalogOrder.cartVersion,
         stagedAddress,
         logisticsProvider: input.logisticsProvider!,
         pickupAddressId: merchant.pickupAddressId!,
@@ -1771,7 +2030,7 @@ async function advanceBuyerDiscovery(
   }
 
   const pendingOrderNewSearch = existing?.step === "ordered" && answer && !isContextualBuyerProductFollowUp(answer)
-    ? rankBuyerRecommendations(searchPublishedProducts(db, structuredSearchQuery ?? answer, 3))
+    ? rankBuyerRecommendations(await searchPublishedProducts(db, structuredSearchQuery ?? answer, 3))
     : [];
 
   if (existing?.step === "ordered" && existing.orderId && existing.paymentId && pendingOrderNewSearch.length === 0) {
@@ -1875,7 +2134,9 @@ async function advanceBuyerDiscovery(
   }
 
   const searchQuery = structuredSearchQuery ?? answer;
-  const recommendations = pendingOrderNewSearch.length > 0 ? pendingOrderNewSearch : rankBuyerRecommendations(searchPublishedProducts(db, searchQuery, 3));
+  const recommendations = pendingOrderNewSearch.length > 0
+    ? pendingOrderNewSearch
+    : input.plannedRecommendations ?? rankBuyerRecommendations(await searchPublishedProducts(db, searchQuery, 3));
 
   if (recommendations.length === 0) {
     return {
@@ -1895,7 +2156,7 @@ async function advanceBuyerDiscovery(
   return {
     buyerDiscovery: { step: "results", query: searchQuery, recommendations },
     state: "buyer_discovery_results",
-    outboundMessage: await sendBuyerRecommendationMessages(db, input, recommendations),
+    outboundMessage: await sendBuyerRecommendationMessages(db, input, recommendations, input.deliveryQuoteBlocked),
     recommendations,
   };
 }
@@ -1907,6 +2168,8 @@ async function stagePendingPlaceOrderAction(
     user: UserRecord;
     selected: BuyerRecommendation;
     quantity: number;
+    cartId?: string;
+    cartVersion?: number;
     stagedAddress: StagedDeliveryAddress;
     logisticsProvider: LogisticsProvider;
     pickupAddressId: string;
@@ -1931,6 +2194,8 @@ async function stagePendingPlaceOrderAction(
   });
   const totals = calculateOrderTotals({ items: [{ price: variant.price, quantity: input.quantity }], deliveryFee: deliveryQuote.fee });
   const payload: PendingPlaceOrderPayload = {
+    cartId: input.cartId,
+    cartVersion: input.cartVersion,
     buyerId: input.user.id,
     merchantId: input.selected.merchantId,
     storeId: input.selected.storeId,
@@ -1979,7 +2244,7 @@ async function advancePendingOrderConfirmation(
 ) {
   let action: PendingActionRecord<PendingPlaceOrderPayload>;
   try {
-    action = await validatePendingActionConfirmation(db, {
+    action = await validatePendingActionConfirmation<PendingPlaceOrderPayload>(db, {
       actionId: confirmation.actionId,
       actionType: "place_order",
       chatSessionId: input.session.id,
@@ -1997,6 +2262,19 @@ async function advancePendingOrderConfirmation(
     }
 
     const payload = action.payload;
+    if (payload.cartId) {
+      const currentCart = await getBuyerCart(db, payload.cartId, input.user.id);
+      const currentCartItem = currentCart?.items[0];
+      if (!currentCart
+        || currentCart.status !== "active"
+        || currentCart.version !== payload.cartVersion
+        || currentCart.items.length !== 1
+        || currentCartItem?.productVariantId !== payload.productVariantId
+        || currentCartItem.quantity !== payload.quantity) {
+        await invalidatePendingAction(db, action.id, "The buyer-owned cart changed before confirmation.", input.now);
+        return pendingActionRecoveryReply(db, input, existing, "This checkout was invalidated because the cart changed. Nothing was created; send the current catalogue cart again.");
+      }
+    }
     const current = await publishedCatalogueVariant(db, payload.productVariantId);
     if (!current || current.availableForSale < payload.quantity) {
       await invalidatePendingAction(db, action.id, "Product or requested stock is no longer available.", input.now);
@@ -2038,6 +2316,8 @@ async function advancePendingOrderConfirmation(
         user: input.user,
         selected,
         quantity: payload.quantity,
+        cartId: payload.cartId,
+        cartVersion: payload.cartVersion,
         stagedAddress: payload.stagedAddress,
         logisticsProvider: input.logisticsProvider,
         pickupAddressId: merchant.pickupAddressId,
@@ -2056,7 +2336,7 @@ async function advancePendingOrderConfirmation(
 
     const selected = rankBuyerRecommendations([current])[0];
     if (!selected) throw new Error("Confirmed order product could not be rendered.");
-    action = await beginPendingActionExecution(db, {
+    action = await beginPendingActionExecution<PendingPlaceOrderPayload>(db, {
       actionId: action.id,
       actionType: "place_order",
       chatSessionId: input.session.id,
@@ -2065,35 +2345,75 @@ async function advancePendingOrderConfirmation(
       confirmationEventId: input.event.providerMessageId,
       now: input.now,
     });
-    const address = await createAddress(db, { userId: input.user.id, label: "WhatsApp delivery", ...action.payload.stagedAddress });
-    const order = await createOrderFromVariant(db, {
-      buyerId: input.user.id,
-      merchantId: action.payload.merchantId,
-      storeId: action.payload.storeId,
-      productVariantId: action.payload.productVariantId,
-      quantity: action.payload.quantity,
-      deliveryAddressId: address.id,
-      deliveryFee: action.payload.deliveryFee,
-      serviceFee: action.payload.serviceFee,
-      discount: action.payload.discount,
-      actor: { actorType: "user", actorId: input.user.id },
+    const authorization = {
+      kind: "pending_action" as const,
+      actorUserId: input.user.id,
+      idempotencyKey: action.id,
+      pendingAction: action,
+    };
+    const created = await executeRegisteredConversationAction({
+      tool: "create_order",
+      authorization,
+      execute: async () => {
+        const address = await createAddress(db, { userId: input.user.id, label: "WhatsApp delivery", ...action.payload.stagedAddress });
+        const order = await createOrderFromVariant(db, {
+          buyerId: input.user.id,
+          merchantId: action.payload.merchantId,
+          storeId: action.payload.storeId,
+          productVariantId: action.payload.productVariantId,
+          quantity: action.payload.quantity,
+          cartId: action.payload.cartId,
+          deliveryAddressId: address.id,
+          deliveryFee: action.payload.deliveryFee,
+          serviceFee: action.payload.serviceFee,
+          discount: action.payload.discount,
+          actor: { actorType: "user", actorId: input.user.id },
+        });
+        return { address, order };
+      },
+      summarize: ({ order }) => ({ orderId: order.id, orderNumber: order.orderNumber }),
     });
+    const { address, order } = created.value;
     const queuedPayment = Boolean(input.paymentProvider && input.paymentDeliveryMode === "outbox");
-    const payment = input.paymentProvider
-      ? queuedPayment
-        ? await queuePaymentInitialization(db, {
-            orderId: order.id,
-            method: "payment_link",
-            provider: input.paymentProvider,
-            callbackUrl: input.appUrl ? new URL(`/orders/${order.orderNumber}`, input.appUrl).toString() : undefined,
-            actor: { actorType: "user", actorId: input.user.id },
-            traceId: `whatsapp:${input.event.eventId}`,
-            notification: { chatSessionId: input.session.id, phoneNumber: input.user.phoneNumber, provider: input.provider.name },
-          })
-        : await initiatePaymentAsync(db, { orderId: order.id, method: "payment_link", provider: input.paymentProvider, callbackUrl: input.appUrl ? new URL(`/orders/${order.orderNumber}`, input.appUrl).toString() : undefined, actor: { actorType: "user", actorId: input.user.id } })
-      : await initiatePayment(db, { orderId: order.id, actor: { actorType: "user", actorId: input.user.id } });
+    const initiated = await executeRegisteredConversationAction({
+      tool: "initiate_payment",
+      authorization,
+      execute: async () => input.paymentProvider
+        ? queuedPayment
+          ? await queuePaymentInitialization(db, {
+              orderId: order.id,
+              method: "payment_link",
+              provider: input.paymentProvider,
+              callbackUrl: input.appUrl ? new URL(`/orders/${order.orderNumber}`, input.appUrl).toString() : undefined,
+              actor: { actorType: "user", actorId: input.user.id },
+              traceId: `whatsapp:${input.event.eventId}`,
+              notification: { chatSessionId: input.session.id, phoneNumber: input.user.phoneNumber, provider: input.provider.name },
+            })
+          : await initiatePaymentAsync(db, { orderId: order.id, method: "payment_link", provider: input.paymentProvider, callbackUrl: input.appUrl ? new URL(`/orders/${order.orderNumber}`, input.appUrl).toString() : undefined, actor: { actorType: "user", actorId: input.user.id } })
+        : await initiatePayment(db, { orderId: order.id, actor: { actorType: "user", actorId: input.user.id } }),
+      summarize: (payment) => ({ paymentId: payment.id, orderId: payment.orderId, paymentStatus: payment.status, provider: payment.provider }),
+    });
+    const payment = initiated.value;
     await completePendingAction(db, action.id, { addressId: address.id, orderId: order.id, paymentId: payment.id }, input.now);
     const paymentExpiresAt = paymentExpiry(input.now);
+    const toolExecutions: ConversationToolExecution[] = [
+      { tool: "get_product_details", status: "executed", result: catalogueToolFact(current) },
+      { tool: "check_inventory", status: "executed", result: { inventory: [{ productId: current.product.id, variantId: current.variant.id, availableForSale: current.availableForSale }] } },
+      {
+        tool: "get_delivery_options",
+        status: "executed",
+        result: {
+          provider: currentQuote.provider,
+          service: currentQuote.service,
+          fee: currentQuote.fee,
+          currency: currentQuote.currency,
+          promisedDeliveryWindow: currentQuote.promisedDeliveryWindow,
+          expiresAt: currentQuote.expiresAt,
+        },
+      },
+      created.execution,
+      initiated.execution,
+    ];
     return {
       buyerDiscovery: {
         ...(existing ?? { recommendations: [selected] }),
@@ -2114,6 +2434,7 @@ async function advancePendingOrderConfirmation(
       selectedRecommendation: selected,
       order,
       payment,
+      toolExecutions,
     };
   } catch (error) {
     if (!(error instanceof PendingActionError)) throw error;
@@ -2127,7 +2448,7 @@ async function pendingActionRecoveryReply(
   existing: BuyerDiscoveryMetadata | undefined,
   message: string,
 ) {
-  const open = await latestOpenPendingAction(db, input.session.id, "place_order");
+  const open = await latestOpenPendingAction<PendingPlaceOrderPayload>(db, input.session.id, "place_order");
   return {
     buyerDiscovery: open
       ? existing ? { ...existing, step: "confirm" as const, pendingActionId: open.id } : { step: "confirm" as const, recommendations: [], pendingActionId: open.id }
@@ -2189,7 +2510,9 @@ async function advanceOrderTracking(
     user: UserRecord;
     body?: string;
     provider: WhatsAppProvider;
+    providerMessageId: string;
     appUrl?: string;
+    plannedOrderStatus?: ConversationOrderStatusContext;
     now: string;
   },
 ): Promise<{
@@ -2197,37 +2520,130 @@ async function advanceOrderTracking(
   outboundMessage: MessageEventRecord;
   order?: OrderRecord;
   payment?: PaymentRecord;
+  toolExecutions?: ConversationToolExecution[];
 }> {
+  const remedyConfirmation = parsePendingOrderRemedyConfirmation(input.body);
+  if (remedyConfirmation) return await advancePendingOrderRemedyConfirmation(db, input, remedyConfirmation);
+
+  const remedyRequest = buyerOrderRemedyRequest(input.body);
+  if (remedyRequest) {
+    const orderNumber = orderNumberFromTrackingRequest(input.body);
+    if (!orderNumber) {
+      return {
+        state: "order_tracking_needs_reference",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, trackingReferencePromptMessage(), input.now),
+      };
+    }
+    if (!input.plannedOrderStatus || input.plannedOrderStatus.order.orderNumber !== orderNumber) {
+      return {
+        state: "order_tracking_needs_reference",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, trackingAccessRecoveryMessage(), input.now),
+      };
+    }
+
+    const { order, payment } = input.plannedOrderStatus;
+    const eligibility = remedyRequest === "cancel_order"
+      ? await buyerOrderCancellationEligibility(db, order.id, input.user.id)
+      : await buyerOrderRefundEligibility(db, order.id, input.user.id);
+    if (!eligibility.eligible) {
+      return {
+        state: "order_remedy_not_eligible",
+        outboundMessage: await insertOutboundWhatsAppMessage(
+          db,
+          input.session,
+          input.provider,
+          discoveryPromptMessage(`${eligibility.reason} I have not changed the order or payment.`),
+          input.now,
+        ),
+        order,
+        payment,
+      };
+    }
+
+    const expiresAt = new Date(Date.parse(input.now) + 15 * 60_000).toISOString();
+    const reason = input.body?.trim() || (remedyRequest === "cancel_order" ? "Buyer requested cancellation via WhatsApp." : "Buyer requested a refund via WhatsApp.");
+    const action = remedyRequest === "cancel_order"
+      ? await createPendingCancelOrderAction(db, {
+          chatSessionId: input.session.id,
+          actorUserId: input.user.id,
+          payload: {
+            buyerId: input.user.id,
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            expectedOrderStatus: order.status,
+            expectedPaymentId: payment?.id,
+            expectedPaymentStatus: payment?.status,
+            reason,
+            expiresAt,
+          },
+          displayedSummary: pendingOrderCancellationSummary(order, expiresAt),
+          now: input.now,
+        })
+      : await createPendingRefundRequestAction(db, {
+          chatSessionId: input.session.id,
+          actorUserId: input.user.id,
+          payload: {
+            buyerId: input.user.id,
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            expectedOrderStatus: order.status,
+            expectedPaymentId: eligibility.payment!.id,
+            expectedPaymentStatus: "confirmed",
+            reason,
+            expiresAt,
+          },
+          displayedSummary: pendingOrderRefundSummary(order, expiresAt),
+          now: input.now,
+        });
+    return {
+      state: "order_remedy_confirmation_pending",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, pendingOrderRemedyMessage(action), input.now),
+      order,
+      payment,
+    };
+  }
+
+  if (isGenericOrWrongActionConfirmation(input.body)) {
+    const openCancellation = await latestOpenPendingAction<PendingCancelOrderPayload>(db, input.session.id, "cancel_order");
+    const openRefund = openCancellation ? undefined : await latestOpenPendingAction<PendingRefundRequestPayload>(db, input.session.id, "request_refund");
+    const openRemedy = openCancellation ?? openRefund;
+    if (openRemedy) {
+      return {
+        state: "order_remedy_confirmation_pending",
+        outboundMessage: await insertOutboundWhatsAppMessage(
+          db,
+          input.session,
+          input.provider,
+          pendingOrderRemedyMessage(openRemedy, "Use the action-specific confirmation button below. A free-form reply cannot cancel an order or request a refund."),
+          input.now,
+        ),
+      };
+    }
+  }
+
   const reviewRating = ratingFromReview(input.body);
   const reviewedOrderNumber = input.metadata.orderTracking?.orderNumber;
 
-  if (reviewRating && reviewedOrderNumber) {
-    const reviewedOrder = await getOrderByNumber(db, reviewedOrderNumber);
-
-    if (reviewedOrder) {
-      const buyer = await getUser(db, reviewedOrder.buyerId);
-
-      if (digits(buyer.phoneNumber) === digits(input.session.phoneNumber)) {
-        const review = createOrderReview(db, {
-          buyerId: buyer.id,
-          orderId: reviewedOrder.id,
-          rating: reviewRating,
-          comment: reviewComment(input.body),
-        });
-        return {
-          state: "order_review_recorded",
-          outboundMessage: await insertOutboundWhatsAppMessage(
-            db,
-            input.session,
-            input.provider,
-            reviewRecordedMessage(`Thanks. Your ${review.rating}-star verified review is now helping other buyers.`),
-            input.now,
-          ),
-          order: reviewedOrder,
-          payment: await paymentForOrder(db, reviewedOrder.id),
-        };
-      }
-    }
+  if (reviewRating && reviewedOrderNumber && input.plannedOrderStatus?.order.orderNumber === reviewedOrderNumber) {
+    const reviewedOrder = input.plannedOrderStatus.order;
+    const review = await createOrderReview(db, {
+      buyerId: reviewedOrder.buyerId,
+      orderId: reviewedOrder.id,
+      rating: reviewRating,
+      comment: reviewComment(input.body),
+    });
+    return {
+      state: "order_review_recorded",
+      outboundMessage: await insertOutboundWhatsAppMessage(
+        db,
+        input.session,
+        input.provider,
+        reviewRecordedMessage(`Thanks. Your ${review.rating}-star verified review is now helping other buyers.`),
+        input.now,
+      ),
+      order: reviewedOrder,
+      payment: input.plannedOrderStatus.payment,
+    };
   }
 
   const orderNumber = orderNumberFromTrackingRequest(input.body) ?? input.metadata.buyerDiscovery?.orderNumber;
@@ -2239,27 +2655,15 @@ async function advanceOrderTracking(
     };
   }
 
-  const order = await getOrderByNumber(db, orderNumber);
-
-  if (!order) {
+  if (!input.plannedOrderStatus || input.plannedOrderStatus.order.orderNumber !== orderNumber) {
     return {
       state: "order_tracking_needs_reference",
       outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, trackingAccessRecoveryMessage(), input.now),
     };
   }
 
-  const buyer = await getUser(db, order.buyerId);
-
-  if (digits(buyer.phoneNumber) !== digits(input.session.phoneNumber)) {
-    return {
-      state: "order_tracking_needs_reference",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, trackingAccessRecoveryMessage(), input.now),
-    };
-  }
-
-  const payment = await paymentForOrder(db, order.id);
-  const shipment = await shipmentForOrder(db, order.id);
-  const challenge = await createBuyerOrderAuthChallenge(db, order.orderNumber, buyer.phoneNumber);
+  const { order, payment, shipment } = input.plannedOrderStatus;
+  const challenge = await createBuyerOrderAuthChallenge(db, order.orderNumber, input.session.phoneNumber);
 
   return {
     state: "order_tracking_shared",
@@ -2267,6 +2671,136 @@ async function advanceOrderTracking(
     order,
     payment,
   };
+}
+
+async function advancePendingOrderRemedyConfirmation(
+  db: AppDatabase,
+  input: {
+    session: ChatSessionRecord;
+    user: UserRecord;
+    provider: WhatsAppProvider;
+    providerMessageId: string;
+    now: string;
+  },
+  confirmation: { actionId: string; actionType: "cancel_order" | "request_refund"; payloadDigest: string },
+): Promise<{ state: string; outboundMessage: MessageEventRecord; order?: OrderRecord; payment?: PaymentRecord; toolExecutions?: ConversationToolExecution[] }> {
+  let claimed: PendingActionRecord<PendingCancelOrderPayload | PendingRefundRequestPayload> | undefined;
+  try {
+    await validatePendingActionConfirmation(db, {
+      actionId: confirmation.actionId,
+      actionType: confirmation.actionType,
+      chatSessionId: input.session.id,
+      actorUserId: input.user.id,
+      payloadDigest: confirmation.payloadDigest,
+      now: input.now,
+    });
+    claimed = await beginPendingActionExecution(db, {
+      actionId: confirmation.actionId,
+      actionType: confirmation.actionType,
+      chatSessionId: input.session.id,
+      actorUserId: input.user.id,
+      payloadDigest: confirmation.payloadDigest,
+      confirmationEventId: input.providerMessageId,
+      now: input.now,
+    }) as PendingActionRecord<PendingCancelOrderPayload | PendingRefundRequestPayload>;
+    const authorization = {
+      kind: "pending_action" as const,
+      actorUserId: input.user.id,
+      idempotencyKey: claimed.id,
+      pendingAction: claimed,
+    };
+    const payload = claimed.payload;
+
+    if (confirmation.actionType === "cancel_order") {
+      const cancelled = await executeRegisteredConversationAction({
+        tool: "cancel_order",
+        authorization,
+        execute: async () => await cancelUnpaidOrderByBuyer(db, {
+          orderId: payload.orderId,
+          buyerId: payload.buyerId,
+          expectedOrderStatus: payload.expectedOrderStatus,
+          expectedPaymentId: payload.expectedPaymentId,
+          expectedPaymentStatus: payload.expectedPaymentStatus,
+          reason: payload.reason,
+        }),
+        summarize: (result) => ({ orderId: result.order.id, orderNumber: result.order.orderNumber, orderStatus: result.order.status, alreadyApplied: result.alreadyApplied }),
+      });
+      await completePendingAction(db, claimed.id, { orderId: cancelled.value.order.id }, input.now);
+      const payment = await paymentForOrder(db, cancelled.value.order.id);
+      return {
+        state: "buyer_order_cancelled",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(`Order ${cancelled.value.order.orderNumber} is cancelled. Reserved stock has been released. No refund was initiated because no captured payment was cancelled.`), input.now),
+        order: cancelled.value.order,
+        payment,
+        toolExecutions: [orderStatusToolExecution(cancelled.value.order, payment), cancelled.execution],
+      };
+    }
+
+    const refundPayload = payload as PendingRefundRequestPayload;
+    const requested = await executeRegisteredConversationAction({
+      tool: "request_refund",
+      authorization,
+      execute: async () => await requestOrderRefundByBuyer(db, {
+        orderId: refundPayload.orderId,
+        buyerId: refundPayload.buyerId,
+        expectedOrderStatus: refundPayload.expectedOrderStatus,
+        expectedPaymentId: refundPayload.expectedPaymentId,
+        expectedPaymentStatus: refundPayload.expectedPaymentStatus,
+        reason: refundPayload.reason,
+      }),
+      summarize: (result) => ({ orderId: result.order.id, orderNumber: result.order.orderNumber, orderStatus: result.order.status, alreadyApplied: result.alreadyApplied, providerRefund: result.providerRefund }),
+    });
+    await completePendingAction(db, claimed.id, { orderId: requested.value.order.id, paymentId: requested.value.payment.id }, input.now);
+    const payment = await paymentForOrder(db, requested.value.order.id);
+    return {
+      state: "buyer_refund_requested",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(`Refund review requested for ${requested.value.order.orderNumber}. The payment is on hold for review; no provider refund or money movement has been initiated.`), input.now),
+      order: requested.value.order,
+      payment,
+      toolExecutions: [orderStatusToolExecution(requested.value.order, payment), requested.execution],
+    };
+  } catch (error) {
+    if (!(error instanceof PendingActionError) && !(error instanceof BuyerOrderRemedyError)) throw error;
+    if (claimed) await invalidatePendingAction(db, claimed.id, error.message, input.now);
+    return {
+      state: "order_remedy_confirmation_invalid",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(`${error.message} I have not made a refund or any further order change.`), input.now),
+    };
+  }
+}
+
+function orderStatusToolExecution(order: OrderRecord, payment: PaymentRecord | undefined): ConversationToolExecution {
+  return {
+    tool: "get_order_status",
+    status: "executed",
+    result: { orderId: order.id, orderNumber: order.orderNumber, orderStatus: order.status, paymentStatus: payment?.status },
+  };
+}
+
+function pendingOrderCancellationSummary(order: OrderRecord, expiresAt: string): string {
+  return [
+    `Cancel unpaid order ${order.orderNumber} (${formatNaira(order.total)} ${order.currency}).`,
+    "This will release its reserved stock. It cannot cancel a captured payment.",
+    `Confirmation expires ${formatPendingActionExpiry(expiresAt)}. Nothing changes until you use Confirm cancellation below.`,
+  ].join("\n");
+}
+
+function pendingOrderRefundSummary(order: OrderRecord, expiresAt: string): string {
+  return [
+    `Request refund review for ${order.orderNumber} (${formatNaira(order.total)} ${order.currency}).`,
+    "This places the order in refund review and holds payout eligibility. It does not send money or call the payment provider.",
+    `Confirmation expires ${formatPendingActionExpiry(expiresAt)}. Nothing changes until you use Confirm refund below.`,
+  ].join("\n");
+}
+
+function pendingOrderRemedyMessage(
+  action: PendingActionRecord<PendingCancelOrderPayload> | PendingActionRecord<PendingRefundRequestPayload>,
+  prefix?: string,
+): WhatsAppOutboundMessageContent {
+  return interactiveButtons(prefix ? `${prefix}\n\n${action.displayedSummary}` : action.displayedSummary, [
+    { id: pendingOrderRemedyConfirmationId(action), title: action.actionType === "cancel_order" ? "Confirm cancellation" : "Confirm refund" },
+    { id: "Track order", title: "Keep order" },
+  ]);
 }
 
 async function advanceProductCreation(
@@ -2465,7 +2999,7 @@ export async function sendWhatsAppMessage(
 
   return db.transaction(async (transaction) => {
     const session = await getOrCreateWhatsAppSession(transaction, input.toPhoneNumber, now);
-    const messageId = randomUUID();
+    const messageId = createSortableId(new Date(now));
 
     await transaction.execute(
       `INSERT INTO message_events (
@@ -2511,7 +3045,7 @@ export async function getChatSession(db: AppDatabase, id: string): Promise<ChatS
 
 export async function messageEventsForSession(db: AppDatabase, chatSessionId: string): Promise<MessageEventRecord[]> {
   return (await db.query<MessageEventRow>(
-    "SELECT * FROM message_events WHERE chat_session_id = $1 ORDER BY created_at ASC, rowid ASC",
+    "SELECT * FROM message_events WHERE chat_session_id = $1 ORDER BY created_at ASC, id ASC",
     [chatSessionId],
   )).map(mapMessageEvent);
 }
@@ -2519,7 +3053,7 @@ export async function messageEventsForSession(db: AppDatabase, chatSessionId: st
 async function latestWhatsAppSession(db: AppDatabase, phoneNumber: string): Promise<ChatSessionRecord | undefined> {
   const identity = `whatsapp:${required(phoneNumber, "Phone number")}`;
   const row = await db.queryOne<ChatSessionRow>(
-    "SELECT * FROM chat_sessions WHERE conversation_identity = $1 ORDER BY last_message_at DESC, rowid DESC LIMIT 1",
+    "SELECT * FROM chat_sessions WHERE conversation_identity = $1 ORDER BY last_message_at DESC, id DESC LIMIT 1",
     [identity],
   );
   return row ? mapChatSession(row) : undefined;
@@ -2569,10 +3103,7 @@ async function advanceSellerRegistration(
     body: string | undefined;
     provider: WhatsAppProvider;
     verificationRequest?: boolean;
-    verificationFlowId?: string;
-    identityHashSecret?: string;
-    flowResponse?: Record<string, string>;
-    providerMessageId: string;
+    appUrl?: string;
     now: string;
   },
 ): Promise<{
@@ -2611,42 +3142,6 @@ async function advanceSellerRegistration(
           "Seller requested optional shop verification from WhatsApp. Identity evidence must be completed through a protected provider flow.",
         );
 
-    if (input.flowResponse?.flow_type === "verification") {
-      const legalName = required(input.flowResponse.legal_name, "Legal name");
-      const nin = required(input.flowResponse.nin, "NIN").replace(/\D/g, "");
-      if (!/^\d{11}$/.test(nin)) throw new Error("NIN must be 11 digits.");
-      if (input.flowResponse.consent !== "yes") throw new Error("Identity-check consent is required.");
-      const secret = required(input.identityHashSecret, "AUTH_SESSION_SECRET");
-      const requestId = randomUUID();
-      await db.execute(
-        `INSERT INTO merchant_identity_verification_requests
-          (id, merchant_id, legal_name, identity_number_hash, consented_at, provider, provider_reference, status, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, 'pending_provider', NULL, 'pending_review', $6, $7)`,
-        [requestId, requestedMerchant.id, legalName, createHmac("sha256", secret).update(nin).digest("hex"), input.now, input.now, input.now],
-      );
-      await recordFlowSubmission(db, {
-        providerMessageId: required(input.providerMessageId, "Provider message id"),
-        flowId: input.verificationFlowId,
-        flowToken: input.flowResponse.flow_token,
-        flowType: "verification",
-        userId: input.user.id,
-        merchantId: requestedMerchant.id,
-        status: "pending_review",
-        payload: { flow_type: "verification", legal_name: legalName, nin: "[REDACTED ID]", consent: "yes" },
-        now: input.now,
-      });
-      return {
-        sellerRegistration: { step: "completed", merchantId: requestedMerchant.id, storeId: store.id },
-        state: "seller_verification_pending",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, interactiveButtons(
-          "Verification details received. Your shop stays live while the identity review is pending. The badge appears only after the check succeeds.",
-          [{ id: "Add product", title: "Add product" }, { id: "View orders", title: "View orders" }],
-        ), input.now),
-        merchant: requestedMerchant,
-        store,
-      };
-    }
-
     return {
       sellerRegistration: { step: "completed", merchantId: requestedMerchant.id, storeId: store.id },
       state: "seller_verification_pending",
@@ -2654,12 +3149,12 @@ async function advanceSellerRegistration(
         db,
         input.session,
         input.provider,
-        input.verificationFlowId
-          ? whatsappFlowMessage("Verification is optional. You can keep selling without a badge while we check your details.", "Verify shop", input.verificationFlowId, `verify:${requestedMerchant.id}:${input.session.id}`, "SELLER_VERIFICATION", "Your NIN is handled inside the protected form, not ordinary chat.")
-          : interactiveButtons(
-              "Verification requested. You can keep selling without a badge. The secure verification link is being set up; never send your NIN in this chat.",
-              [{ id: "Add product", title: "Add product" }, { id: "View orders", title: "View orders" }],
-            ),
+        securePageMessage(
+          "Verification requested. Continue in the protected provider flow. Never send BVN, NIN, or identity documents in this chat. A bank-name match alone does not make payouts eligible.",
+          "Verify securely",
+          "/seller/payout-verification",
+          input.appUrl,
+        ),
         input.now,
       ),
       merchant: requestedMerchant,
@@ -2726,7 +3221,7 @@ async function insertOutboundWhatsAppMessage(
 ): Promise<MessageEventRecord> {
   const outboundMessage = normalizeOutboundMessage(session, message);
   const delivery = await provider.sendMessage(outboundMessage);
-  const messageId = randomUUID();
+  const messageId = createSortableId(new Date(now));
   const body = outboundMessageBody(outboundMessage);
 
   await db.execute(
@@ -2756,7 +3251,7 @@ async function latestInboundMessageBody(db: AppDatabase, chatSessionId: string):
   const row = await db.queryOne<{ body: string | null }>(
     `SELECT body FROM message_events
      WHERE chat_session_id = $1 AND direction = 'inbound'
-     ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+     ORDER BY created_at DESC, id DESC LIMIT 1`,
     [chatSessionId],
   );
   return row?.body ?? undefined;
@@ -2997,7 +3492,7 @@ async function getMessageEvent(db: AppDatabase, id: string): Promise<MessageEven
 
 async function existingOutboundMessageByBody(db: AppDatabase, chatSessionId: string, body: string): Promise<MessageEventRecord | undefined> {
   const row = await db.queryOne<MessageEventRow>(
-    "SELECT * FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' AND body = $2 ORDER BY rowid DESC LIMIT 1",
+    "SELECT * FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' AND body = $2 ORDER BY created_at DESC, id DESC LIMIT 1",
     [chatSessionId, body],
   );
 
@@ -3096,25 +3591,16 @@ function conversationDecisionChangesSearch(trace: ConversationDecisionTrace): bo
   return trace.proposedStateChanges.some((change) => ["buyer.productQuery", "buyer.colour", "buyer.size"].includes(change.path));
 }
 
-function executedConversationTools(input: {
-  parsedIntent: ChatIntent;
-  recommendations?: BuyerRecommendation[];
-  selectedRecommendation?: BuyerRecommendation;
-  order?: OrderRecord;
-  payment?: PaymentRecord;
-  privacyRequest?: PrivacyRequestRecord;
-  event: WhatsAppInboundWebhookEvent;
-}): ConversationToolName[] {
-  const tools: ConversationToolName[] = [];
-  if (input.parsedIntent === "buyer_discovery" && input.recommendations) tools.push("search_products", "check_inventory", "get_seller_reputation");
-  if (input.selectedRecommendation) tools.push("get_product_details", "check_inventory", "get_seller_reputation");
-  if (input.event.catalogOrder) tools.push("check_inventory");
-  if (input.order && input.parsedIntent === "buyer_discovery") tools.push("create_order");
-  if (input.payment && input.parsedIntent === "buyer_discovery") tools.push("initiate_payment");
-  if (input.order && input.parsedIntent === "order_tracking") tools.push("get_order_status");
-  if (input.privacyRequest) tools.push("record_privacy_request");
-  return [...new Set(tools)];
+function mergeConversationToolExecutions(readPlan: ConversationReadPlanResult, completed: ConversationToolExecution[]): ConversationToolExecutionSnapshot[] {
+  const byTool = new Map(readPlan.results.map((result) => [result.tool, result]));
+  for (const execution of completed) {
+    const existing = byTool.get(execution.tool);
+    if (!existing || execution.status === "executed" || existing.status === "deferred_action") byTool.set(execution.tool, execution);
+  }
+  return readPlan.plan.map((step) => byTool.get(step.tool) ?? { tool: step.tool, status: "blocked", blocker: "not_executed" });
 }
+
+type ConversationToolExecutionSnapshot = ConversationReadPlanResult["results"][number];
 
 function initialStateForIntent(intent: ChatIntent): string {
   return {
@@ -3601,9 +4087,9 @@ function isSellerOwnershipRequest(body: string): boolean {
   return /\b(?:i|we)\s+(?:own|run|operate|have)\b[\s\S]{0,80}\b(?:business|shop|store)\b/i.test(body);
 }
 
-function buyerMessageMatchesCatalogue(db: AppDatabase, body: string | undefined): boolean {
+async function buyerMessageMatchesCatalogue(db: AppDatabase, body: string | undefined): Promise<boolean> {
   const query = optional(body);
-  return Boolean(query && searchPublishedProducts(db, query, 1).length > 0);
+  return Boolean(query && (await searchPublishedProducts(db, query, 1)).length > 0);
 }
 
 function isBuyerProductImageRequest(body: string | undefined): boolean {
@@ -3624,7 +4110,7 @@ function isContextualBuyerProductFollowUp(body: string | undefined): boolean {
 }
 
 function isExplicitConversationConfirmation(event: WhatsAppInboundWebhookEvent): boolean {
-  return Boolean(parsePendingActionConfirmation(event.body));
+  return Boolean(parsePendingActionConfirmation(event.body) || parsePendingOrderRemedyConfirmation(event.body));
 }
 
 function isUnsafePaymentMutationRequest(body: string): boolean {
@@ -3715,7 +4201,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
                 required: ["operation", "path", "value"],
               },
             },
-            requiredTools: { type: "array", maxItems: 9, items: { type: "string", enum: CONVERSATION_TOOL_NAMES } },
+            requiredTools: { type: "array", maxItems: CONVERSATION_TOOL_NAMES.length, items: { type: "string", enum: CONVERSATION_TOOL_NAMES } },
             missingInformation: { type: "array", maxItems: 8, items: { type: "string" } },
             requiresConfirmation: { type: "boolean" },
             confirmationProvided: { type: "boolean" },
@@ -4543,8 +5029,9 @@ function selectionRequiredMessage(nativeCatalogue: boolean): WhatsAppOutboundMes
     : selectionRetryMessage();
 }
 
-function buyerRecommendationsMessage(recommendations: BuyerRecommendation[]): WhatsAppOutboundMessageContent {
-  return interactiveList(`I found ${recommendations.length} in-stock ${recommendations.length === 1 ? "option" : "options"}. Tap below to compare and choose.`, "View options", [
+function buyerRecommendationsMessage(recommendations: BuyerRecommendation[], deliveryQuoteBlocked = false): WhatsAppOutboundMessageContent {
+  const deliveryBoundary = deliveryQuoteBlocked ? " I need the exact delivery address before a courier can confirm the fee or arrival time." : "";
+  return interactiveList(`I found ${recommendations.length} in-stock ${recommendations.length === 1 ? "option" : "options"}.${deliveryBoundary} Tap below to compare and choose.`, "View options", [
     {
       title: "Top picks",
       rows: recommendations.map((recommendation, index) => ({
@@ -4560,6 +5047,7 @@ async function sendBuyerRecommendationMessages(
   db: AppDatabase,
   input: { session: ChatSessionRecord; provider: WhatsAppProvider; appUrl?: string; metaCatalogId?: string; now: string },
   recommendations: BuyerRecommendation[],
+  deliveryQuoteBlocked = false,
 ): Promise<MessageEventRecord> {
   for (const [index, recommendation] of recommendations.entries()) {
     const mediaUrl = publicMediaUrl(recommendation.imageUrl, input.appUrl);
@@ -4583,9 +5071,10 @@ async function sendBuyerRecommendationMessages(
   }
 
   if (input.metaCatalogId) {
-    const mappings = syncedMetaCatalogItems(db, recommendations.map((recommendation) => recommendation.variantId), input.metaCatalogId);
+    const mappings = await syncedMetaCatalogItems(db, recommendations.map((recommendation) => recommendation.variantId), input.metaCatalogId);
     if (mappings.length === recommendations.length) {
-      const body = `I found ${recommendations.length} in-stock ${recommendations.length === 1 ? "option" : "options"}. Open the cards to compare, add one product to your cart and send the cart here.`;
+      const deliveryBoundary = deliveryQuoteBlocked ? " I need the exact delivery address before a courier can confirm the fee or arrival time." : "";
+      const body = `I found ${recommendations.length} in-stock ${recommendations.length === 1 ? "option" : "options"}.${deliveryBoundary} Open the cards to compare, add one product to your cart and send the cart here.`;
       return insertOutboundWhatsAppMessage(db, input.session, input.provider, {
         messageType: "interactive",
         body,
@@ -4601,7 +5090,7 @@ async function sendBuyerRecommendationMessages(
     }
   }
 
-  return insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerRecommendationsMessage(recommendations), input.now);
+  return insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerRecommendationsMessage(recommendations, deliveryQuoteBlocked), input.now);
 }
 
 async function sendSelectedProductContextMessage(
@@ -4682,36 +5171,6 @@ function sellerCustomerListMessage(customers: SellerCustomerRecord[]): WhatsAppO
       })),
     },
   ]);
-}
-
-function sellerPayoutLedgerMessage(ledger: PayoutLedger): WhatsAppOutboundMessageContent {
-  if (ledger.items.length === 0) {
-    return interactiveButtons("No confirmed payments are ready for payout tracking yet. Payouts will appear here after buyers pay.", [
-      { id: "View orders", title: "View orders" },
-      { id: "Add product", title: "Add product" },
-    ]);
-  }
-
-  const activeTotals = ["pending", "eligible", "held", "processing", "paid", "failed"]
-    .map((status) => ({ status, amount: ledger.totals[status as keyof typeof ledger.totals] ?? 0 }))
-    .filter((item) => item.amount > 0)
-    .map((item) => `${titleCase(item.status)} ${formatNaira(item.amount)}`)
-    .join(" · ");
-
-  return interactiveList(
-    `Payout summary: ${activeTotals || "No balance yet"}. Tap an order for its details.`,
-    "View payouts",
-    [
-      {
-        title: "Recent payouts",
-        rows: ledger.items.slice(0, 5).map((item) => ({
-          id: `Open seller order ${item.order.orderNumber}`,
-          title: shortText(item.order.orderNumber, 24),
-          description: shortText(`${titleCase(item.payout.status)} · ${formatNaira(item.payout.amount)} · ${item.payout.reason ?? "No payout note"}`, 72),
-        })),
-      },
-    ],
-  );
 }
 
 function orderTrackingMessage(order: OrderRecord, payment: PaymentRecord | undefined, shipment: ShipmentRecord | undefined, secureTrackingUrl: string): WhatsAppOutboundMessageContent {
@@ -5061,6 +5520,14 @@ function paymentPendingReply(action: ConversationAction | undefined): WhatsAppOu
 function orderNumberFromTrackingRequest(body: string | undefined): string | undefined {
   const match = body?.match(/\b(NEO-\d{8}-[A-Z0-9]+)\b/i);
   return match?.[1]?.toUpperCase();
+}
+
+function buyerOrderRemedyRequest(body: string | undefined): "cancel_order" | "request_refund" | undefined {
+  const value = body?.trim() ?? "";
+  if (!orderNumberFromTrackingRequest(value)) return undefined;
+  if (/\b(?:cancel|stop)\b[\s\S]{0,40}\border\b|\border\b[\s\S]{0,40}\b(?:cancel|stop)\b/i.test(value)) return "cancel_order";
+  if (/\b(?:refund|money\s+back)\b/i.test(value)) return "request_refund";
+  return undefined;
 }
 
 function ratingFromReview(body: string | undefined): number | undefined {

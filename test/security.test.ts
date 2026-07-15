@@ -111,12 +111,16 @@ test("support admins cannot access ops-only admin pages", async () => {
     const risk = await webResponseForRequest(db, testEnv, "GET", "/admin/risk", undefined, { cookie });
     const privacy = await webResponseForRequest(db, testEnv, "GET", "/admin/privacy", undefined, { cookie });
     const disputes = await webResponseForRequest(db, testEnv, "GET", "/admin/disputes", undefined, { cookie });
+    const supportQueue = await webResponseForRequest(db, testEnv, "GET", "/admin/support", undefined, { cookie });
+    const payoutExecution = await webResponseForRequest(db, testEnv, "GET", "/admin/payout-execution", undefined, { cookie });
 
     assert.equal(verification?.status, 403);
     assert.equal(reconciliation?.status, 403);
     assert.equal(risk?.status, 403);
     assert.equal(privacy?.status, 403);
     assert.equal(disputes?.status, 200);
+    assert.equal(supportQueue?.status, 200);
+    assert.equal(payoutExecution?.status, 403);
   });
 });
 
@@ -232,7 +236,7 @@ test("seller sessions cannot access another merchant's order, catalogue, or cust
     const secondCookie = sellerSessionCookie(secondSession, requiredSecret(testEnv.AUTH_SESSION_SECRET));
     const sellerPage = await webResponseForRequest(db, testEnv, "GET", "/seller/catalogue", undefined, { cookie: secondCookie });
     const csrfToken = extractCsrfToken(webBodyText(sellerPage?.body));
-    const messagesBefore = messageCount(db);
+    const messagesBefore = await messageCount(db);
 
     const orderGet = await webResponseForRequest(db, testEnv, "GET", `/seller/orders/${order.orderNumber}`, undefined, { cookie: secondCookie });
     const orderPost = await webResponseForRequest(
@@ -268,7 +272,7 @@ test("seller sessions cannot access another merchant's order, catalogue, or cust
     assert.match(webBodyText(customerPost?.body), /Customer is not linked to this seller/);
     assert.equal((await getProduct(db, product.id)).status, "published");
     assert.equal((await getOrder(db, order.id)).status, "awaiting_payment");
-    assert.equal(messageCount(db), messagesBefore);
+    assert.equal(await messageCount(db), messagesBefore);
   });
 });
 
@@ -306,7 +310,7 @@ test("buyer order pages require an order-scoped WhatsApp link", async () => {
       quantity: 1,
       storeId: seller.store.id,
     });
-    const beforeMessages = messageCount(db);
+    const beforeMessages = await messageCount(db);
 
     const locked = await webResponseForRequest(db, testEnv, "GET", `/orders/${order.orderNumber}`);
     const blockedDispute = await webResponseForRequest(db, testEnv, "POST", `/orders/${order.orderNumber}/dispute`, new URLSearchParams({}).toString());
@@ -318,7 +322,7 @@ test("buyer order pages require an order-scoped WhatsApp link", async () => {
       new URLSearchParams({ phoneNumber: "+2348000000000" }).toString(),
     );
     assert.equal(wrongPhone?.status, 202);
-    assert.equal(messageCount(db), beforeMessages);
+    assert.equal(await messageCount(db), beforeMessages);
 
     const claim = await webResponseForRequest(
       db,
@@ -327,7 +331,7 @@ test("buyer order pages require an order-scoped WhatsApp link", async () => {
       `/orders/${order.orderNumber}`,
       new URLSearchParams({ phoneNumber: buyer.phoneNumber }).toString(),
     );
-    const outbound = db.prepare("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { raw_payload: string } | undefined;
+    const outbound = await db.queryOne<{ raw_payload: string }>("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
     const token = outbound ? JSON.stringify(JSON.parse(outbound.raw_payload)).match(/token=([^"\\]+)/)?.[1] : undefined;
     assert.ok(token);
     const verified = await webResponseForRequest(db, testEnv, "GET", `/orders/${order.orderNumber}/verify?token=${token}`);
@@ -339,7 +343,7 @@ test("buyer order pages require an order-scoped WhatsApp link", async () => {
     assert.match(webBodyText(locked?.body), /Secure order access/);
     assert.doesNotMatch(webBodyText(locked?.body), /Order tracking/);
     assert.equal(blockedDispute?.status, 403);
-    assert.equal(messageCount(db), beforeMessages + 1);
+    assert.equal(await messageCount(db), beforeMessages + 1);
     assert.equal(claim?.status, 202);
     assert.equal(verified?.status, 303);
     assert.equal(verified?.headers?.Location, `/orders/${order.orderNumber}`);
@@ -376,13 +380,13 @@ const productionEnv: RuntimeEnv = {
 
 async function withSecurityDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-security-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -467,6 +471,6 @@ function webBodyText(body: string | Buffer | undefined): string {
   return Buffer.isBuffer(body) ? body.toString("utf8") : body ?? "";
 }
 
-function messageCount(db: AppDatabase): number {
-  return (db.prepare("SELECT COUNT(*) AS count FROM message_events").get() as { count: number }).count;
+async function messageCount(db: AppDatabase): Promise<number> {
+  return (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count ?? 0;
 }

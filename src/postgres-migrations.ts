@@ -2,6 +2,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Pool, type PoolClient, type PoolConfig } from "pg";
 
+import { migrationSqlForDialect } from "./migration-sql";
+
 type QueryResult = { rows: Array<Record<string, unknown>> };
 
 export type PostgresMigrationClient = {
@@ -46,7 +48,7 @@ export async function runPostgresMigrationsWithClient(client: PostgresMigrationC
     await client.query("BEGIN;");
 
     try {
-      await client.query(readFileSync(join(migrationsDir, fileName), "utf8"));
+      await client.query(migrationSqlForDialect(readFileSync(join(migrationsDir, fileName), "utf8"), "postgres"));
       await client.query("INSERT INTO schema_migrations (id, applied_at) VALUES ($1, $2)", [fileName, new Date().toISOString()]);
       await client.query("COMMIT;");
       appliedMigrations.push(fileName);

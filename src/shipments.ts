@@ -8,6 +8,7 @@ import {
   type LogisticsProviderName,
   type OrderStatus,
   type ShipmentStatus,
+  createSortableId,
   isCurrency,
   isLogisticsProviderName,
   isShipmentStatus,
@@ -434,7 +435,7 @@ export async function confirmShipmentQuote(db: AppDatabase, input: ConfirmShipme
 
 export async function latestPendingShipmentQuote(db: AppDatabase, orderId: string): Promise<ShipmentQuoteRecord | undefined> {
   const row = await db.queryOne<ShipmentQuoteRow>(
-    "SELECT * FROM shipment_quotes WHERE order_id = $1 AND status IN ('pending', 'accepted') ORDER BY rowid DESC LIMIT 1",
+    "SELECT * FROM shipment_quotes WHERE order_id = $1 AND status IN ('pending', 'accepted') ORDER BY created_at DESC, id DESC LIMIT 1",
     [orderId],
   );
   return row ? mapShipmentQuote(row) : undefined;
@@ -576,7 +577,7 @@ export async function processTrackingWebhookEvent(
       return { shipment: beforeShipment, order, duplicate: false };
     }
 
-    const trackingEventId = randomUUID();
+    const trackingEventId = createSortableId(new Date(event.occurredAt ?? now));
 
     await transaction.execute(
       `INSERT INTO tracking_events (id, shipment_id, status, description, location, occurred_at, raw_payload, created_at)
@@ -631,7 +632,7 @@ export async function shipmentForOrder(db: AppDatabase, orderId: string): Promis
 }
 
 export async function trackingEventsForShipment(db: AppDatabase, shipmentId: string): Promise<TrackingEventRecord[]> {
-  return (await db.query<TrackingEventRow>("SELECT * FROM tracking_events WHERE shipment_id = $1 ORDER BY occurred_at ASC, rowid ASC", [shipmentId]))
+  return (await db.query<TrackingEventRow>("SELECT * FROM tracking_events WHERE shipment_id = $1 ORDER BY occurred_at ASC, id ASC", [shipmentId]))
     .map(mapTrackingEvent);
 }
 

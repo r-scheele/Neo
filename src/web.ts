@@ -111,15 +111,37 @@ import {
   reviewPaymentReceipt,
   submitPaymentReceipt,
   type ManualPaymentReconciliationDecision,
+  type PaymentProvider,
   type PaymentRecord,
   type PaymentReceiptRecord,
 } from "./payments";
-import { payoutLedgerForMerchant, type PayoutLedger, type PayoutLedgerItem } from "./payouts";
+import { paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, queuePaymentRefund, type PaymentAdjustmentAttempt } from "./payment-adjustments";
+import { settlementNegativeBalance, type SettlementNegativeBalance } from "./finance/ledger";
+import { creatorPayoutsForCreator, payoutLedgerForMerchant, type PayoutLedger, type PayoutLedgerItem, type PayoutRecord } from "./payouts";
+import { payoutTransferAttemptsForOwner, queuePayoutTransfer, type PayoutTransferAttempt } from "./payout-execution";
+import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, resolvePayoutTransferManually, safelyReplayPayoutTransfer, type PayoutReconciliationEvidence, type PayoutProviderBalanceSnapshot } from "./payout-reconciliation";
+import { disabledPayoutProvider, type PayoutProvider } from "./payout-provider";
+import {
+  activePayoutRecipientForOwner,
+  latestPayoutVerificationAttemptForOwner,
+  payoutEligibilityForOwner,
+  payoutVerificationQueue,
+  refreshPayoutVerification,
+  releasePayoutRecipientCooling,
+  reviewPayoutVerification,
+  startPayoutVerification,
+  type PayoutEligibilityRecord,
+  type PayoutRecipientRecord,
+  type PayoutVerificationAttempt,
+} from "./payout-verification";
 import { riskFlagsForMerchant, type RiskFlag } from "./risk";
 import { createOrderReview, reviewForOrder, type PublicReview, type ReviewRecord, type ReviewSummary } from "./reviews";
 import { createSellerAuthChallenge, sellerSessionContext, sellerSessionCookie, sellerVerifyPath, verifySellerAuthChallenge } from "./seller-auth";
+import { createCreatorAuthChallenge, creatorSessionContext, creatorSessionCookie, creatorVerifyPath, verifyCreatorAuthChallenge } from "./creator-auth";
+import type { CreatorRecord } from "./creators";
 import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy } from "./seller-orders";
 import { createLogisticsProviderFromEnv, latestPendingShipmentQuote, shipmentForOrder, trackingEventsForShipment, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord, type TrackingEventRecord } from "./shipments";
+import { assignSupportCase, resumeSupportCase, supportQueueItems, type SupportQueueItem } from "./support";
 import { createPrivateUpload, createUploadStorageFromEnv, findPrivateUpload, privateUploadIdFromPath, privateUploadPath, removePrivateUpload, type IncomingUploadFile, type UploadStorage } from "./uploads";
 import { joinSellerWaitlist } from "./waitlist";
 import { createMetaWhatsAppProviderFromEnv, mockWhatsAppProvider, sendWhatsAppMessage, type WhatsAppProvider } from "./whatsapp";
@@ -131,6 +153,8 @@ type WebRequestContext = {
   cookie?: string;
   uploadStorage?: UploadStorage;
   identityProvider?: IdentityProvider;
+  payoutProvider?: PayoutProvider;
+  paymentProvider?: import("./payments").PaymentProvider;
   logisticsProvider?: LogisticsProvider;
   whatsappProvider?: WhatsAppProvider;
 };
@@ -259,6 +283,20 @@ export type SellerOrderDetailPage = SellerDashboardPage &
 export type SellerPayoutsPage = SellerDashboardPage & {
   ledger: PayoutLedger;
   riskFlags: RiskFlag[];
+  eligibility?: PayoutEligibilityRecord;
+  attempts: PayoutTransferAttempt[];
+  transfersEnabled: boolean;
+  negativeBalance: SettlementNegativeBalance;
+};
+
+export type CreatorPayoutsPage = {
+  creator: CreatorRecord;
+  payouts: PayoutRecord[];
+  eligibility?: PayoutEligibilityRecord;
+  recipient?: PayoutRecipientRecord;
+  attempts: PayoutTransferAttempt[];
+  transfersEnabled: boolean;
+  negativeBalance: SettlementNegativeBalance;
 };
 
 export type SellerCustomersPage = SellerDashboardPage & {
@@ -314,7 +352,11 @@ export async function webResponseForRequest(
   }
 
   if (parts[0] === "seller") {
-    return sellerWebResponse(db, env, method, parts, url, textBody, request?.cookie, request?.identityProvider, request?.logisticsProvider, request?.whatsappProvider);
+    return sellerWebResponse(db, env, method, parts, url, textBody, request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider);
+  }
+
+  if (parts[0] === "creator") {
+    return creatorWebResponse(db, env, method, parts, url, textBody, request);
   }
 
   if (parts[0] === "r" && parts.length === 2 && method === "GET") {
@@ -362,7 +404,7 @@ export async function webResponseForRequest(
     }
 
     try {
-      const result = joinSellerWaitlist(db, parseSellerWaitlistForm(textBody));
+      const result = await joinSellerWaitlist(db, parseSellerWaitlistForm(textBody));
       const notice = result.duplicate ? "You are already on the seller waitlist. We will use this WhatsApp number for updates." : "You are on the seller waitlist. We will send early access updates on WhatsApp.";
 
       return { status: result.duplicate ? 200 : 201, contentType: "text/html; charset=utf-8", body: renderSellerWaitlistPage(undefined, notice) };
@@ -377,17 +419,17 @@ export async function webResponseForRequest(
   }
 
   if (parts.length === 2) {
-    const storefront = getPublicStorefront(db, parts[1] ?? "");
+    const storefront = await getPublicStorefront(db, parts[1] ?? "");
     return storefront ? htmlResponse(renderStoreCataloguePage(storefront)) : notFoundResponse("We could not find that store yet.");
   }
 
   if (parts.length === 4 && parts[2] === "products") {
-    const productPage = getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "");
+    const productPage = await getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "");
     return productPage ? htmlResponse(renderProductDetailPage(productPage, url.searchParams.get("ref") ?? undefined)) : notFoundResponse("We could not find that product yet.");
   }
 
   if (parts.length === 5 && parts[2] === "products" && parts[4] === "checkout") {
-    const productPage = getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "");
+    const productPage = await getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "");
 
     if (!productPage) {
       return notFoundResponse("We could not find that product for checkout.");
@@ -402,7 +444,7 @@ export async function webResponseForRequest(
       const checkout = await submitCheckoutForEnv(db, env, productPage, {
         ...input,
         affiliateCode: input.affiliateCode ?? optionalText(url.searchParams.get("ref") ?? undefined),
-      });
+      }, request?.paymentProvider);
       return { status: 201, contentType: "text/html; charset=utf-8", body: renderCheckoutConfirmationPage(productPage, checkout) };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Checkout failed.";
@@ -575,7 +617,7 @@ async function buyerOrderWebResponse(
 
     try {
       const form = parseReviewForm(textBody);
-      createOrderReview(db, {
+      await createOrderReview(db, {
         buyerId: session.user.id,
         orderId: session.order.id,
         rating: form.rating,
@@ -649,6 +691,98 @@ async function adminWebResponse(
 
   if (parts.length === 1 && method === "GET") {
     return session ? htmlResponse(renderAdminDashboardPage(await adminDashboardPage(db, url.searchParams.get("q") ?? ""), session)) : htmlResponse(renderAdminClaimPage());
+  }
+
+  if (parts.length === 2 && parts[1] === "payout-verification") {
+    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to review payout recipients.");
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    const queuePage = async () => payoutVerificationQueue(db);
+    if (method === "GET") return htmlResponse(renderAdminPayoutVerificationPage(await queuePage(), session, undefined, csrfToken));
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    const form = new URLSearchParams(rawBody);
+    try {
+      const ownerType = form.get("ownerType") === "creator" ? "creator" as const : "merchant" as const;
+      const ownerId = required(form.get("ownerId") ?? undefined, "Payout owner");
+      const decision = required(form.get("decision") ?? undefined, "Decision");
+      const notes = required(form.get("notes") ?? undefined, "Review notes");
+      if (decision === "release_cooling") {
+        await releasePayoutRecipientCooling(db, { actor: { actorType: "admin", actorId: session.user.id }, notes, ownerId, ownerType });
+      } else if (decision === "approve" || decision === "reject" || decision === "revoke") {
+        await reviewPayoutVerification(db, { actor: { actorType: "admin", actorId: session.user.id }, attemptId: form.get("attemptId") ?? "", decision, notes, ownerId, ownerType });
+      } else {
+        throw new Error("Choose a supported payout verification decision.");
+      }
+      return redirectResponse("/admin/payout-verification");
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPayoutVerificationPage(await queuePage(), session, error instanceof Error ? error.message : "Payout verification review failed.", csrfToken) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "payout-execution") {
+    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to reconcile payout transfers.");
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    const page = async () => payoutReconciliationOperationsPage(db);
+    if (method === "GET") return htmlResponse(renderAdminPayoutExecutionPage(await page(), session, undefined, csrfToken));
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    const form = new URLSearchParams(rawBody);
+    const actor = { actorType: "admin" as const, actorId: session.user.id };
+    const provider = request?.payoutProvider ?? disabledPayoutProvider;
+    try {
+      const action = required(form.get("action") ?? undefined, "Payout operation");
+      const note = form.get("note") ?? "";
+      const attemptId = form.get("attemptId") ?? "";
+      if (action === "poll") await pollPayoutTransferAttempt(db, { actor, provider, attemptId, note });
+      else if (action === "replay") await safelyReplayPayoutTransfer(db, { actor, attemptId, note });
+      else if (action === "resolve_paid") await resolvePayoutTransferManually(db, { actor, attemptId, outcome: "paid", note, providerReference: form.get("providerReference") ?? undefined, manualException: form.get("manualException") === "true" });
+      else if (action === "resolve_failed") await resolvePayoutTransferManually(db, { actor, attemptId, outcome: "failed", note, providerReference: form.get("providerReference") ?? undefined });
+      else if (action === "refresh_balance") await refreshPayoutProviderBalance(db, { actor, provider });
+      else throw new Error("Choose a supported payout reconciliation action.");
+      return redirectResponse("/admin/payout-execution");
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPayoutExecutionPage(await page(), session, error instanceof Error ? error.message : "Payout reconciliation failed.", csrfToken) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "payment-adjustments") {
+    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to manage refunds and chargebacks.");
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    const page = async () => await paymentAdjustmentOperationsPage(db);
+    if (method === "GET") return htmlResponse(renderAdminPaymentAdjustmentsPage(await page(), session, undefined, csrfToken));
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    const form = new URLSearchParams(rawBody);
+    try {
+      const provider = request?.paymentProvider ?? createPaymentProviderFromEnv(env);
+      if (form.get("action") === "poll") {
+        await pollPaymentAdjustmentAttempt(db, { actor: { actorType: "admin", actorId: session.user.id }, attemptId: required(form.get("attemptId") ?? undefined, "Refund attempt"), provider, note: required(form.get("note") ?? undefined, "Polling note") });
+        return redirectResponse("/admin/payment-adjustments");
+      }
+      const ownerValues = ["merchant", "creator", "courier", "neo"].map((owner) => form.get(`${owner}Amount`)?.trim() ?? "");
+      const owners = ownerValues.some(Boolean) ? {
+        merchant: ownerValues[0] ? parseNairaInput(ownerValues[0], "Merchant reversal") : 0,
+        creator: ownerValues[1] ? parseNairaInput(ownerValues[1], "Creator reversal") : 0,
+        courier: ownerValues[2] ? parseNairaInput(ownerValues[2], "Courier reversal") : 0,
+        neo: ownerValues[3] ? parseNairaInput(ownerValues[3], "Neo reversal") : 0,
+      } : undefined;
+      const amountValue = form.get("amount")?.trim();
+      await queuePaymentRefund(db, {
+        actor: { actorType: "admin", actorId: session.user.id },
+        paymentId: required(form.get("paymentId") ?? undefined, "Payment id"),
+        provider,
+        amount: amountValue ? parseNairaInput(amountValue, "Refund amount") : undefined,
+        owners,
+        reason: required(form.get("reason") ?? undefined, "Refund reason"),
+        callbackUrl: new URL(`/webhooks/${provider.name}`, env.APP_URL).toString(),
+        notificationProvider: request?.whatsappProvider?.name ?? (env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta"),
+        traceId: `admin-refund:${session.session.id}`,
+        refundsEnabled: env.PAYMENT_REFUNDS_ENABLED ?? false,
+      });
+      return redirectResponse("/admin/payment-adjustments");
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPaymentAdjustmentsPage(await page(), session, error instanceof Error ? error.message : "Payment adjustment failed.", csrfToken) };
+    }
   }
 
   if (parts.length === 2 && parts[1] === "verification") {
@@ -729,18 +863,36 @@ async function adminWebResponse(
     }
 
     if (method === "GET") {
-      return htmlResponse(renderAdminPrivacyRequestsPage(privacyRequestsForReview(db), session, undefined, csrfToken));
+      return htmlResponse(renderAdminPrivacyRequestsPage(await privacyRequestsForReview(db), session, undefined, csrfToken));
     }
 
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
     if (csrfError) return csrfError;
 
     try {
-      submitAdminPrivacyReview(db, session, rawBody);
+      await submitAdminPrivacyReview(db, session, rawBody);
       return redirectResponse("/admin/privacy");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Privacy request review failed.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPrivacyRequestsPage(privacyRequestsForReview(db), session, message, csrfToken) };
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPrivacyRequestsPage(await privacyRequestsForReview(db), session, message, csrfToken) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "support") {
+    if (!session) {
+      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to manage support cases.");
+    }
+    if (method === "GET") {
+      return htmlResponse(renderAdminSupportQueuePage(await supportQueueItems(db), session, undefined, csrfToken));
+    }
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    try {
+      await submitAdminSupportAction(db, session, rawBody);
+      return redirectResponse("/admin/support");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Support case update failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminSupportQueuePage(await supportQueueItems(db), session, message, csrfToken) };
     }
   }
 
@@ -1096,6 +1248,7 @@ async function sellerWebResponse(
   rawBody: string,
   cookieHeader: string | undefined,
   injectedIdentityProvider?: IdentityProvider,
+  injectedPayoutProvider?: PayoutProvider,
   injectedLogisticsProvider?: LogisticsProvider,
   injectedWhatsAppProvider?: WhatsAppProvider,
 ): Promise<WebResponse> {
@@ -1166,7 +1319,7 @@ async function sellerWebResponse(
       }
 
       try {
-        await submitSellerOrderAction(db, detailPage, rawBody, injectedLogisticsProvider ?? createLogisticsProviderFromEnv(env), env.LOGISTICS_DELIVERY_MODE, `web:${session.session.id}:${detailPage.order.id}`);
+        await submitSellerOrderAction(db, detailPage, rawBody, providerForWebSideEffect(env, injectedLogisticsProvider, () => createLogisticsProviderFromEnv(env), "logistics"), env.LOGISTICS_DELIVERY_MODE, `web:${session.session.id}:${detailPage.order.id}`);
         return redirectResponse(`/seller/orders/${encodeURIComponent(orderNumber)}`);
       } catch (error) {
         const message = error instanceof Error ? error.message : "Order update failed.";
@@ -1175,8 +1328,71 @@ async function sellerWebResponse(
     }
   }
 
-  if (parts.length === 2 && parts[1] === "payouts" && method === "GET") {
-    return session ? htmlResponse(renderSellerPayoutsPage(await getSellerPayoutsPage(db, session))) : htmlResponse(renderSellerClaimPage());
+  if (parts.length === 2 && parts[1] === "payouts") {
+    if (!session) return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as a seller to manage payouts.");
+    const page = async () => getSellerPayoutsPage(db, session, { transfersEnabled: env.PAYOUT_TRANSFERS_ENABLED ?? false });
+    if (method === "GET") return htmlResponse(renderSellerPayoutsPage(await page(), undefined, csrfToken));
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    try {
+      await queuePayoutTransfer(db, {
+        actor: { actorType: "user", actorId: session.user.id },
+        payoutId: new URLSearchParams(rawBody).get("payoutId") ?? "",
+        provider: injectedPayoutProvider ?? disabledPayoutProvider,
+        transfersEnabled: env.PAYOUT_TRANSFERS_ENABLED ?? false,
+        notificationProvider: injectedWhatsAppProvider?.name ?? (env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta"),
+        traceId: `seller-web:${session.session.id}`,
+      });
+      return redirectResponse("/seller/payouts");
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerPayoutsPage(await page(), error instanceof Error ? error.message : "Payout transfer failed.", csrfToken) };
+    }
+  }
+
+  if (parts.length === 2 && parts[1] === "payout-verification") {
+    if (!session) return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as a seller to manage payout verification.");
+    if (!env.AUTH_SESSION_SECRET) return serverErrorResponse("Payout verification encryption is not configured.");
+    const provider = injectedPayoutProvider ?? disabledPayoutProvider;
+    const page = async () => ({
+      merchant: session.merchant,
+      attempt: await latestPayoutVerificationAttemptForOwner(db, "merchant", session.merchant.id),
+      eligibility: await payoutEligibilityForOwner(db, "merchant", session.merchant.id),
+      recipient: await activePayoutRecipientForOwner(db, "merchant", session.merchant.id),
+    });
+    if (method === "GET") return htmlResponse(renderSellerPayoutVerificationPage(await page(), undefined, csrfToken));
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    const form = new URLSearchParams(rawBody);
+    try {
+      const intent = required(form.get("intent") ?? undefined, "Verification action");
+      if (intent === "start") {
+        const started = await startPayoutVerification(db, {
+          actor: { actorType: "user", actorId: session.user.id },
+          callbackUrl: new URL("/seller/payout-verification", env.APP_URL).toString(),
+          consent: form.get("consent") === "yes",
+          encryptionSecret: env.AUTH_SESSION_SECRET,
+          ownerId: session.merchant.id,
+          ownerType: "merchant",
+          provider,
+          source: "web",
+        });
+        return redirectResponse(started.hostedUrl);
+      }
+      if (intent === "refresh") {
+        await refreshPayoutVerification(db, {
+          actor: { actorType: "user", actorId: session.user.id },
+          attemptId: form.get("attemptId") ?? "",
+          encryptionSecret: env.AUTH_SESSION_SECRET,
+          ownerId: session.merchant.id,
+          ownerType: "merchant",
+          provider,
+        });
+        return redirectResponse("/seller/payout-verification");
+      }
+      throw new Error("Choose a supported verification action.");
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerPayoutVerificationPage(await page(), error instanceof Error ? error.message : "Payout verification failed.", csrfToken) };
+    }
   }
 
   if (parts.length === 2 && parts[1] === "payout-account") {
@@ -1264,6 +1480,90 @@ async function sellerWebResponse(
   return notFoundResponse("That seller dashboard page does not exist yet.");
 }
 
+async function creatorWebResponse(db: AppDatabase, env: RuntimeEnv, method: string, parts: string[], url: URL, rawBody: string, request?: WebRequestContext): Promise<WebResponse> {
+  const session = await creatorSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET);
+  const csrfToken = session ? csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET) : undefined;
+  if (parts.length === 1 && method === "GET") return session ? redirectResponse("/creator/payouts") : htmlResponse(renderCreatorClaimPage());
+  if (parts.length === 2 && parts[1] === "claim") {
+    if (method === "GET") return htmlResponse(renderCreatorClaimPage());
+    try {
+      const phoneNumber = requiredPhone(new URLSearchParams(rawBody).get("phoneNumber") ?? undefined);
+      const challenge = await createCreatorAuthChallenge(db, phoneNumber);
+      await sendCreatorMagicLink(db, env, challenge.phoneNumber, creatorVerifyPath(challenge), challenge.id, request?.whatsappProvider);
+      return { status: 202, contentType: "text/html; charset=utf-8", body: pageShell("Check WhatsApp", `<main><p class="eyebrow">Creator access</p><h1>Check WhatsApp</h1><p>A secure creator payout link was sent to ${escapeHtml(challenge.phoneNumber)}.</p></main>`) };
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCreatorClaimPage(error instanceof Error ? error.message : "Creator claim failed.") };
+    }
+  }
+  if (parts.length === 2 && parts[1] === "verify" && method === "GET") {
+    if (!env.AUTH_SESSION_SECRET) return serverErrorResponse("Creator sessions are not configured.");
+    try {
+      const verified = await verifyCreatorAuthChallenge(db, url.searchParams.get("token") ?? "");
+      return redirectResponse("/creator/payouts", { "Set-Cookie": creatorSessionCookie(verified, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }) });
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCreatorClaimPage(error instanceof Error ? error.message : "Magic link failed.") };
+    }
+  }
+  if (parts.length === 2 && parts[1] === "payout-verification") {
+    if (!session) return method === "GET" ? htmlResponse(renderCreatorClaimPage()) : forbiddenResponse("Sign in as the creator to manage payout verification.");
+    if (!env.AUTH_SESSION_SECRET) return serverErrorResponse("Payout verification encryption is not configured.");
+    const provider = request?.payoutProvider ?? disabledPayoutProvider;
+    const page = async () => ({
+      creator: session.creator,
+      attempt: await latestPayoutVerificationAttemptForOwner(db, "creator", session.creator.id),
+      eligibility: await payoutEligibilityForOwner(db, "creator", session.creator.id),
+      recipient: await activePayoutRecipientForOwner(db, "creator", session.creator.id),
+    });
+    if (method === "GET") return htmlResponse(renderCreatorPayoutVerificationPage(await page(), undefined, csrfToken));
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    const form = new URLSearchParams(rawBody);
+    try {
+      const intent = required(form.get("intent") ?? undefined, "Verification action");
+      if (intent === "start") {
+        const started = await startPayoutVerification(db, { actor: { actorType: "user", actorId: session.user.id }, callbackUrl: new URL("/creator/payout-verification", env.APP_URL).toString(), consent: form.get("consent") === "yes", encryptionSecret: env.AUTH_SESSION_SECRET, ownerId: session.creator.id, ownerType: "creator", provider, source: "web" });
+        return redirectResponse(started.hostedUrl);
+      }
+      if (intent === "refresh") {
+        await refreshPayoutVerification(db, { actor: { actorType: "user", actorId: session.user.id }, attemptId: form.get("attemptId") ?? "", encryptionSecret: env.AUTH_SESSION_SECRET, ownerId: session.creator.id, ownerType: "creator", provider });
+        return redirectResponse("/creator/payout-verification");
+      }
+      throw new Error("Choose a supported verification action.");
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCreatorPayoutVerificationPage(await page(), error instanceof Error ? error.message : "Payout verification failed.", csrfToken) };
+    }
+  }
+  if (parts.length === 2 && parts[1] === "payouts") {
+    if (!session) return method === "GET" ? htmlResponse(renderCreatorClaimPage()) : forbiddenResponse("Sign in as the creator to manage payouts.");
+    const page = async (): Promise<CreatorPayoutsPage> => ({
+      creator: session.creator,
+      payouts: await creatorPayoutsForCreator(db, session.creator.id),
+      eligibility: await payoutEligibilityForOwner(db, "creator", session.creator.id),
+      recipient: await activePayoutRecipientForOwner(db, "creator", session.creator.id),
+      attempts: await payoutTransferAttemptsForOwner(db, "creator", session.creator.id),
+      transfersEnabled: env.PAYOUT_TRANSFERS_ENABLED ?? false,
+      negativeBalance: await settlementNegativeBalance(db, { ownerType: "creator", ownerId: session.creator.id, currency: "NGN" }),
+    });
+    if (method === "GET") return htmlResponse(renderCreatorPayoutsPage(await page(), undefined, csrfToken));
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    try {
+      await queuePayoutTransfer(db, {
+        actor: { actorType: "user", actorId: session.user.id },
+        payoutId: new URLSearchParams(rawBody).get("payoutId") ?? "",
+        provider: request?.payoutProvider ?? disabledPayoutProvider,
+        transfersEnabled: env.PAYOUT_TRANSFERS_ENABLED ?? false,
+        notificationProvider: request?.whatsappProvider?.name ?? (env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta"),
+        traceId: `creator-web:${session.session.id}`,
+      });
+      return redirectResponse("/creator/payouts");
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCreatorPayoutsPage(await page(), error instanceof Error ? error.message : "Creator payout transfer failed.", csrfToken) };
+    }
+  }
+  return notFoundResponse("That creator page does not exist yet.");
+}
+
 export async function getSellerDashboardPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): Promise<SellerDashboardPage> {
   const store = await storeForMerchant(db, session.merchant.id);
 
@@ -1296,6 +1596,37 @@ export function renderSellerPayoutAccountPage(page: SellerPayoutAccountPage, err
       </section>
     </main>`,
   );
+}
+
+function renderSellerPayoutVerificationPage(page: { merchant: MerchantRecord; attempt?: PayoutVerificationAttempt; eligibility?: PayoutEligibilityRecord; recipient?: PayoutRecipientRecord }, error?: string, csrfToken?: string): string {
+  const attempt = page.attempt;
+  const eligibility = page.eligibility;
+  const canRefresh = attempt?.status === "awaiting_provider";
+  return pageShell(
+    `${page.merchant.businessName} payout verification`,
+    `<main class="seller-shell">
+      ${sellerSidebar("payout-verification")}
+      <section class="seller-main">
+        <div class="seller-topline"><div><p class="eyebrow">Protected payout setup</p><h1>Verify who can receive payouts</h1><p class="lede">Identity and business details stay in the hosted provider flow. Never send BVN or NIN in WhatsApp or this dashboard.</p></div></div>
+        ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
+        <section class="seller-panel"><h2>Current eligibility</h2><p><strong>${escapeHtml(titleCase(eligibility?.status ?? "not started"))}</strong></p><p class="muted">${escapeHtml(eligibility?.reason ?? "A confirmed bank name alone does not make this account payout eligible.")}</p>${eligibility?.coolingUntil ? `<p>Cooling until ${escapeHtml(formatDateTime(eligibility.coolingUntil))}.</p>` : ""}</section>
+        ${page.recipient ? `<section class="seller-panel"><h2>Active provider recipient</h2><p><strong>${escapeHtml(page.recipient.accountName)}</strong><br>${escapeHtml(page.recipient.bankName)} · ending ${escapeHtml(page.recipient.accountNumberLast4)}</p><span class="badge">${escapeHtml(titleCase(page.recipient.status))}</span></section>` : ""}
+        ${canRefresh ? `<form class="seller-panel" method="post" action="/seller/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="refresh"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><h2>Finished at the provider?</h2><p>Return here after the hosted check and ask Neo to refresh the result.</p><button class="primary" type="submit">Refresh verification result</button></form>` : ""}
+        ${attempt?.status === "pending_review" ? `<section class="seller-panel"><h2>Operations review pending</h2><p>The provider check passed. Neo operations must review the recipient before it can become eligible.</p></section>` : ""}
+        ${!attempt || ["approved", "rejected", "provider_failed", "expired", "cancelled"].includes(attempt.status) ? `<form class="seller-panel catalogue-form" method="post" action="/seller/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="start"><h2>${page.recipient ? "Replace payout recipient" : "Start protected verification"}</h2><label class="check"><input type="checkbox" name="consent" value="yes" required> I consent to the hosted provider checking identity/business details for payout eligibility under the current policy.</label><button class="primary submit" type="submit">Continue to secure provider</button></form>` : ""}
+        <section class="seller-panel"><h2>Money movement</h2><p>Transfer execution is not enabled. Verification and recipient approval do not send money.</p></section>
+      </section>
+    </main>`,
+  );
+}
+
+function renderCreatorClaimPage(error?: string): string {
+  return pageShell("Creator payout access", `<main><p class="eyebrow">Creator access</p><h1>Open creator payout setup</h1><p class="lede">We send a one-time link to the WhatsApp number already tied to the creator profile.</p>${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}<form class="checkout-form" method="post" action="/creator/claim"><label>WhatsApp number <input name="phoneNumber" autocomplete="tel" required></label><button class="primary" type="submit">Send secure link</button></form></main>`);
+}
+
+function renderCreatorPayoutVerificationPage(page: { creator: CreatorRecord; attempt?: PayoutVerificationAttempt; eligibility?: PayoutEligibilityRecord; recipient?: PayoutRecipientRecord }, error?: string, csrfToken?: string): string {
+  const attempt = page.attempt;
+  return pageShell(`${page.creator.displayName} payout verification`, `<main><p class="eyebrow">Creator payouts</p><h1>Protected payout verification</h1><p class="lede">Identity details stay in the hosted provider flow. Never send BVN or NIN in WhatsApp or this page.</p>${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}<section><h2>Current eligibility</h2><p><strong>${escapeHtml(titleCase(page.eligibility?.status ?? "not started"))}</strong></p><p>${escapeHtml(page.eligibility?.reason ?? "Creator verification and an active provider recipient are required.")}</p></section>${page.recipient ? `<section><h2>Active recipient</h2><p>${escapeHtml(page.recipient.accountName)} · ${escapeHtml(page.recipient.bankName)} · ending ${escapeHtml(page.recipient.accountNumberLast4)}</p></section>` : ""}${attempt?.status === "awaiting_provider" ? `<form class="checkout-form" method="post" action="/creator/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="refresh"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><button class="primary" type="submit">Refresh provider result</button></form>` : ""}${!attempt || ["approved", "rejected", "provider_failed", "expired", "cancelled"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/creator/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="start"><label class="check"><input type="checkbox" name="consent" value="yes" required> I consent to hosted identity/business verification for payout eligibility.</label><button class="primary" type="submit">Continue to secure provider</button></form>` : ""}<section><h2>Money movement</h2><p>Transfers are not enabled. Verification and recipient approval do not send money.</p></section></main>`);
 }
 
 export async function getSellerCataloguePage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): Promise<SellerCataloguePage> {
@@ -1347,11 +1678,15 @@ export async function getSellerOrderDetailPage(
   };
 }
 
-export async function getSellerPayoutsPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): Promise<SellerPayoutsPage> {
+export async function getSellerPayoutsPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }, options: { transfersEnabled?: boolean } = {}): Promise<SellerPayoutsPage> {
   return {
     ...await getSellerDashboardPage(db, session),
     ledger: await payoutLedgerForMerchant(db, session.merchant.id),
     riskFlags: await riskFlagsForMerchant(db, session.merchant.id),
+    eligibility: await payoutEligibilityForOwner(db, "merchant", session.merchant.id),
+    attempts: await payoutTransferAttemptsForOwner(db, "merchant", session.merchant.id),
+    transfersEnabled: options.transfersEnabled ?? false,
+    negativeBalance: await settlementNegativeBalance(db, { ownerType: "merchant", ownerId: session.merchant.id, currency: "NGN" }),
   };
 }
 
@@ -1709,6 +2044,33 @@ export function renderAdminPrivacyRequestsPage(requests: PrivacyRequestRecord[],
   );
 }
 
+export function renderAdminSupportQueuePage(items: SupportQueueItem[], session: AdminSessionContext, error?: string, csrfToken?: string): string {
+  const open = items.filter((item) => item.supportCase.status !== "closed");
+  const overdue = open.filter((item) => Date.parse(item.supportCase.slaDueAt) <= Date.now());
+  return pageShell(
+    "Neo support queue",
+    `<main class="seller-shell">
+      ${adminSidebar("support")}
+      <section class="seller-main">
+        <div class="seller-topline">
+          <div><p class="eyebrow">Human support</p><h1>Conversation handoff queue</h1><p class="lede">Claim paused conversations, review the transcript checkpoint, and resume automation only after recording the resolution.</p></div>
+          <div class="seller-status"><span>${escapeHtml(titleCase(session.role))}</span><span>Step-up active</span></div>
+        </div>
+        ${error ? `<p class="form-error">${escapeHtml(error)}</p>` : ""}
+        <section class="seller-metrics" aria-label="Support case totals">
+          ${sellerMetric("Open", String(open.filter((item) => item.supportCase.status === "open").length))}
+          ${sellerMetric("Assigned", String(open.filter((item) => item.supportCase.status === "assigned").length))}
+          ${sellerMetric("Overdue", String(overdue.length))}
+          ${sellerMetric("Closed", String(items.length - open.length))}
+        </section>
+        <section class="seller-panel"><div class="section-head"><div><h2>Support cases</h2><p>${items.length} total cases ordered by open state, severity, and SLA.</p></div></div>
+          <div class="seller-order-list">${items.length ? items.map((item) => adminSupportCaseCard(item, session, csrfToken)).join("") : `<p class="empty">No conversations are waiting for human support.</p>`}</div>
+        </section>
+      </section>
+    </main>`,
+  );
+}
+
 export function renderSellerDashboardPage(page: SellerDashboardPage): string {
   const checklist = sellerChecklist(page);
   const doneCount = checklist.filter((item) => item.done).length;
@@ -1880,9 +2242,9 @@ export function renderSellerOrdersPage(page: SellerOrdersPage, error?: string, c
   );
 }
 
-export function renderSellerPayoutsPage(page: SellerPayoutsPage): string {
+export function renderSellerPayoutsPage(page: SellerPayoutsPage, error?: string, csrfToken?: string): string {
   const items = page.ledger.items.length
-    ? page.ledger.items.map(payoutItemCard).join("")
+    ? page.ledger.items.map((item) => payoutItemCard(item, page, csrfToken)).join("")
     : `<p class="empty">No confirmed payments are ready for payout tracking yet.</p>`;
   const holdFlags = page.riskFlags.filter((flag) => flag.holdPayouts);
 
@@ -1896,7 +2258,7 @@ export function renderSellerPayoutsPage(page: SellerPayoutsPage): string {
             <div>
               <p class="eyebrow">Payout ledger</p>
               <h1>Payouts</h1>
-              <p class="lede">Track pending, eligible, paid, and held payouts for confirmed orders.</p>
+              <p class="lede">Track policy-derived pending, eligible, processing, paid, failed, and held net amounts. Every enabled transfer uses the transactional outbox and a stable attempt key.</p>
             </div>
             <div class="seller-status">
               <span>${formatPrice(page.ledger.totals.pending ?? 0, "NGN")} pending</span>
@@ -1904,6 +2266,9 @@ export function renderSellerPayoutsPage(page: SellerPayoutsPage): string {
               <span>${formatPrice(page.ledger.totals.held ?? 0, "NGN")} held</span>
             </div>
           </div>
+          ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
+          ${page.negativeBalance.amount > 0 ? `<section class="seller-panel"><h2>Settlement recovery</h2><p><strong>${formatPrice(page.negativeBalance.amount, page.negativeBalance.currency)} remains to be recovered.</strong></p><p class="muted">A refund or chargeback was confirmed after proceeds had already been paid. Historical entries remain unchanged; future eligible proceeds automatically reduce this visible balance before another payout can be sent.</p></section>` : ""}
+          <section class="seller-panel"><h2>Transfer controls</h2><p><strong>${page.transfersEnabled ? "Controlled transfers enabled" : "Transfers paused"}</strong></p><p class="muted">${escapeHtml(page.eligibility?.reason ?? "Protected recipient verification and operations approval are required.")}</p></section>
           <section class="seller-metrics" aria-label="Payout summary">
             ${sellerMetric("Pending", formatPrice(page.ledger.totals.pending ?? 0, "NGN"))}
             ${sellerMetric("Eligible", formatPrice(page.ledger.totals.eligible ?? 0, "NGN"))}
@@ -1936,6 +2301,16 @@ export function renderSellerPayoutsPage(page: SellerPayoutsPage): string {
       </main>
     `,
   );
+}
+
+export function renderCreatorPayoutsPage(page: CreatorPayoutsPage, error?: string, csrfToken?: string): string {
+  const attemptByPayout = new Map(page.attempts.map((attempt) => [attempt.payoutId, attempt]));
+  const items = page.payouts.length ? page.payouts.map((payout) => {
+    const attempt = attemptByPayout.get(payout.id);
+    const canQueue = page.transfersEnabled && page.eligibility?.status === "eligible" && page.recipient?.status === "active" && payout.status === "eligible" && !attempt;
+    return `<article class="seller-panel"><div class="section-head"><div><h2>${formatPrice(payout.amount, payout.currency)}</h2><p>${escapeHtml(payout.reason ?? "Creator commission")}</p></div><span class="order-status">${escapeHtml(titleCase(attempt?.status ?? payout.status))}</span></div>${canQueue ? `<form method="post" action="/creator/payouts">${csrfInput(csrfToken)}<input type="hidden" name="payoutId" value="${escapeAttr(payout.id)}"><button class="primary" type="submit">Send through payout provider</button></form>` : ""}</article>`;
+  }).join("") : `<p class="empty">No creator commissions are ready for payout tracking yet.</p>`;
+  return pageShell(`${page.creator.displayName} payouts`, `<main><p class="eyebrow">Creator payouts</p><h1>Payout ledger</h1><p class="lede">Transfers use the same funded-balance, verified-recipient, kill-switch, and outbox gates as merchant payouts.</p>${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}${page.negativeBalance.amount > 0 ? `<section><h2>Settlement recovery</h2><p><strong>${formatPrice(page.negativeBalance.amount, page.negativeBalance.currency)} remains to be recovered.</strong></p><p>Future eligible commissions offset this balance before another transfer can be sent.</p></section>` : ""}<section><h2>Eligibility</h2><p><strong>${escapeHtml(titleCase(page.eligibility?.status ?? "not started"))}</strong></p><p>${escapeHtml(page.eligibility?.reason ?? "Complete protected verification before requesting a transfer.")}</p><p><a href="/creator/payout-verification">Manage protected verification</a></p></section>${items}</main>`);
 }
 
 export function renderSellerCustomersPage(page: SellerCustomersPage, error?: string, csrfToken?: string): string {
@@ -2133,7 +2508,7 @@ export async function getOrderTrackingPage(db: AppDatabase, orderNumber: string)
     store: await getStore(db, order.storeId),
     payment,
     paymentReceipt: payment ? await latestPaymentReceiptForPayment(db, payment.id) : undefined,
-    review: reviewForOrder(db, order.id),
+    review: await reviewForOrder(db, order.id),
     shipment,
     trackingEvents: shipment ? await trackingEventsForShipment(db, shipment.id) : [],
   };
@@ -2221,7 +2596,7 @@ export async function getOrderDisputePage(db: AppDatabase, orderNumber: string):
 
   return {
     ...trackingPage,
-    returnCase: latestReturnCaseForOrder(db, trackingPage.order.id),
+    returnCase: await latestReturnCaseForOrder(db, trackingPage.order.id),
   };
 }
 
@@ -2384,10 +2759,11 @@ export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, 
   });
 }
 
-export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, page: PublicProductPage, input: CheckoutInput): Promise<CheckoutResult> {
+export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, page: PublicProductPage, input: CheckoutInput, injectedPaymentProvider?: PaymentProvider): Promise<CheckoutResult> {
   if (env.MOCK_PAYMENT_PROVIDER) {
     return await submitCheckout(db, page, input);
   }
+  const provider = providerForWebSideEffect(env, injectedPaymentProvider, () => createPaymentProviderFromEnv(env), "payment");
 
   const created = await db.transaction(async () => {
     const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
@@ -2414,7 +2790,6 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
   });
 
   try {
-    const provider = createPaymentProviderFromEnv(env);
     const payment = env.PAYMENT_DELIVERY_MODE === "outbox"
       ? await queuePaymentInitialization(db, {
           orderId: created.order.id,
@@ -2475,7 +2850,7 @@ async function cancelCheckoutOrder(db: AppDatabase, orderId: string, buyerId: st
 }
 
 function whatsappProviderForEnv(env: RuntimeEnv, injected?: WhatsAppProvider): WhatsAppProvider {
-  return injected ?? (env.MOCK_WHATSAPP_PROVIDER ? mockWhatsAppProvider : createMetaWhatsAppProviderFromEnv(env));
+  return providerForWebSideEffect(env, injected, () => env.MOCK_WHATSAPP_PROVIDER ? mockWhatsAppProvider : createMetaWhatsAppProviderFromEnv(env), "WhatsApp");
 }
 
 function notificationWhatsAppProvider(
@@ -2541,6 +2916,15 @@ async function sendSellerMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber
   });
 }
 
+async function sendCreatorMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, verifyPath: string, challengeId: string, injected?: WhatsAppProvider): Promise<void> {
+  const link = new URL(verifyPath, env.APP_URL).toString();
+  await sendWhatsAppMessage(db, {
+    toPhoneNumber: phoneNumber,
+    ...whatsAppCta("Your secure Neo creator payout link is ready.", "Open payout setup", link),
+    provider: notificationWhatsAppProvider(db, env, `creator-challenge:${challengeId}`, phoneNumber, injected),
+  });
+}
+
 function parseAdminClaimForm(rawBody: string): { phoneNumber: string } {
   const form = new URLSearchParams(rawBody);
   return {
@@ -2585,12 +2969,12 @@ async function submitAdminPaymentReconciliation(db: AppDatabase, session: AdminS
   });
 }
 
-function submitAdminPrivacyReview(db: AppDatabase, session: AdminSessionContext, rawBody: string): void {
+async function submitAdminPrivacyReview(db: AppDatabase, session: AdminSessionContext, rawBody: string): Promise<void> {
   const form = new URLSearchParams(rawBody);
   const status = form.get("status");
   if (status !== "in_review" && status !== "completed" && status !== "rejected") throw new Error("Choose a valid privacy review status.");
 
-  reviewPrivacyRequest(db, {
+  await reviewPrivacyRequest(db, {
     actor: { actorType: "admin", actorId: session.user.id },
     requestId: required(form.get("requestId") ?? undefined, "Privacy request"),
     status,
@@ -2598,9 +2982,30 @@ function submitAdminPrivacyReview(db: AppDatabase, session: AdminSessionContext,
   });
 }
 
+async function submitAdminSupportAction(db: AppDatabase, session: AdminSessionContext, rawBody: string): Promise<void> {
+  const form = new URLSearchParams(rawBody);
+  const supportCaseId = required(form.get("supportCaseId") ?? undefined, "Support case");
+  const intent = form.get("intent");
+  const actor = { actorType: "admin" as const, actorId: session.user.id };
+  if (intent === "assign") {
+    await assignSupportCase(db, { supportCaseId, adminUserId: session.user.id, actor });
+    return;
+  }
+  if (intent === "resume") {
+    await resumeSupportCase(db, {
+      supportCaseId,
+      adminUserId: session.user.id,
+      actor,
+      notes: required(form.get("notes") ?? undefined, "Resolution notes"),
+    });
+    return;
+  }
+  throw new Error("Choose a supported case action.");
+}
+
 async function submitAdminDisputeDecision(db: AppDatabase, env: RuntimeEnv, session: AdminSessionContext, rawBody: string, injected?: WhatsAppProvider): Promise<void> {
   const form = parseAdminDisputeForm(rawBody);
-  const returnCase = resolveReturnCase(db, {
+  const returnCase = await resolveReturnCase(db, {
     actor: { actorType: "admin", actorId: session.user.id },
     merchantResponse: form.merchantResponse,
     nextStatus: form.status,
@@ -2771,8 +3176,8 @@ function adminSection(title: string, cards: string[], empty: string): string {
   `;
 }
 
-function adminSidebar(active: "overview" | "verification" | "reconciliation" | "disputes" | "risk" | "privacy"): string {
-  const link = (href: string, key: "overview" | "verification" | "reconciliation" | "disputes" | "risk" | "privacy", label: string) =>
+function adminSidebar(active: "overview" | "verification" | "payout-verification" | "payout-execution" | "payment-adjustments" | "reconciliation" | "disputes" | "risk" | "privacy" | "support"): string {
+  const link = (href: string, key: "overview" | "verification" | "payout-verification" | "payout-execution" | "payment-adjustments" | "reconciliation" | "disputes" | "risk" | "privacy" | "support", label: string) =>
     `<a href="${href}"${active === key ? ` aria-current="page"` : ""}>${label}</a>`;
 
   return `
@@ -2780,12 +3185,96 @@ function adminSidebar(active: "overview" | "verification" | "reconciliation" | "
       <strong>Neo Ops</strong>
       ${link("/admin", "overview", "Overview")}
       ${link("/admin/verification", "verification", "Verification queue")}
+      ${link("/admin/payout-verification", "payout-verification", "Payout recipients")}
+      ${link("/admin/payout-execution", "payout-execution", "Payout execution")}
+      ${link("/admin/payment-adjustments", "payment-adjustments", "Refunds & chargebacks")}
       ${link("/admin/reconciliation", "reconciliation", "Reconciliation")}
       ${link("/admin/disputes", "disputes", "Disputes")}
       ${link("/admin/risk", "risk", "Risk holds")}
       ${link("/admin/privacy", "privacy", "Privacy requests")}
+      ${link("/admin/support", "support", "Support queue")}
     </aside>
   `;
+}
+
+function renderAdminPayoutExecutionPage(
+  page: { attempts: PayoutTransferAttempt[]; evidence: PayoutReconciliationEvidence[]; balances: PayoutProviderBalanceSnapshot[] },
+  session: AdminSessionContext,
+  error?: string,
+  csrfToken?: string,
+): string {
+  const evidenceFor = (attemptId: string) => page.evidence.filter((item) => item.attemptId === attemptId).slice(0, 8);
+  return pageShell("Payout execution", `<main class="seller-shell">${adminSidebar("payout-execution")}<section class="seller-main">
+    <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Payout execution</h1><p class="lede">Signed callbacks, provider polling, and audited resolution converge ambiguous transfers without blind retry.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
+    ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
+    <section class="seller-panel"><div class="section-head"><div><h2>Provider balance evidence</h2><p>Latest immutable snapshots; these do not release payouts.</p></div><form method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="action" value="refresh_balance"><button class="secondary" type="submit">Refresh balance</button></form></div>${page.balances.length ? page.balances.map((balance) => `<p>${escapeHtml(balance.provider)} · ${formatPrice(balance.available, balance.currency)} available · ${formatPrice(balance.pending, balance.currency)} pending · observed ${escapeHtml(formatDateTime(balance.observedAt))}</p>`).join("") : `<p class="empty">No provider balance has been observed.</p>`}</section>
+    ${page.attempts.length ? page.attempts.map((attempt) => `<article class="seller-panel"><div class="section-head"><div><h2>${escapeHtml(titleCase(attempt.ownerType))} · ${formatPrice(attempt.amount, attempt.currency)}</h2><p>Attempt ${escapeHtml(attempt.id)} · payout ${escapeHtml(attempt.payoutId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p class="muted">Provider ${escapeHtml(attempt.provider)} · reference ${escapeHtml(attempt.providerReference ?? "not recorded")} · notification ${escapeHtml(titleCase(attempt.notificationStatus))}</p>${attempt.failureReason ? `<p>${escapeHtml(attempt.failureReason)}</p>` : ""}
+      ${evidenceFor(attempt.id).length ? `<h3>Evidence history</h3>${evidenceFor(attempt.id).map((item) => `<p><strong>${escapeHtml(titleCase(item.evidenceType))} · ${escapeHtml(titleCase(item.providerStatus))}</strong> — ${escapeHtml(item.note)} <span class="muted">${escapeHtml(formatDateTime(item.occurredAt))} · ${escapeHtml(titleCase(item.outcome))}</span></p>`).join("")}` : `<p class="muted">No reconciliation evidence recorded.</p>`}
+      ${["queued", "processing", "reconciling", "failed"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Evidence and decision notes <textarea name="note" rows="3" required placeholder="Provider status, reference, timestamps, and reason"></textarea></label><label>Provider reference <input name="providerReference" value="${escapeAttr(attempt.providerReference ?? "")}" placeholder="Required unless super-admin exception"></label><label><input type="checkbox" name="manualException" value="true"> Explicit super-admin paid exception</label><div class="actions"><button class="secondary" name="action" value="poll" type="submit">Poll provider</button>${attempt.status === "reconciling" ? `<button class="secondary" name="action" value="replay" type="submit">Replay after not-found</button>` : ""}<button class="primary" name="action" value="resolve_paid" type="submit">Resolve paid</button><button class="secondary" name="action" value="resolve_failed" type="submit">Resolve failed</button></div></form>` : ""}</article>`).join("") : `<p class="empty">No payout transfer attempts have been created.</p>`}
+    ${page.evidence.some((item) => !item.attemptId) ? `<section class="seller-panel"><h2>Unmatched provider events</h2>${page.evidence.filter((item) => !item.attemptId).map((item) => `<p>${escapeHtml(item.provider)} · ${escapeHtml(item.providerEventId ?? "unknown event")} · ${escapeHtml(item.note)}</p>`).join("")}</section>` : ""}
+  </section></main>`);
+}
+
+function renderAdminPaymentAdjustmentsPage(
+  page: Awaited<ReturnType<typeof paymentAdjustmentOperationsPage>>,
+  session: AdminSessionContext,
+  error?: string,
+  csrfToken?: string,
+): string {
+  return pageShell("Refunds and chargebacks", `<main class="seller-shell">${adminSidebar("payment-adjustments")}<section class="seller-main">
+    <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Refunds and chargebacks</h1><p class="lede">Provider commands remain separate from buyer intake. Signed provider evidence posts the compensating ledger entry and converges payment, order, reserve, and payout state.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
+    ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
+    <section class="seller-panel"><h2>Queue an approved refund</h2><form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}
+      <label>Payment id <input name="paymentId" required></label><label>Refund reason <textarea name="reason" rows="3" required></textarea></label>
+      <label>Refund amount in NGN <input name="amount" inputmode="decimal" placeholder="Leave blank for all remaining value"></label>
+      <details><summary>Partial-refund owner allocation</summary><p class="muted">Required only for a partial refund. The four values must add exactly to the refund amount and cannot exceed the original allocation.</p>
+        <label>Merchant NGN <input name="merchantAmount" inputmode="decimal"></label><label>Creator NGN <input name="creatorAmount" inputmode="decimal"></label>
+        <label>Courier NGN <input name="courierAmount" inputmode="decimal"></label><label>Neo NGN <input name="neoAmount" inputmode="decimal"></label></details>
+      <button class="primary" type="submit">Check balances and queue provider refund</button></form></section>
+    ${page.alerts.length ? `<section class="seller-panel"><h2>Open operations alerts</h2>${page.alerts.map((alert) => `<p><strong>${escapeHtml(titleCase(String(alert.severity)))} · ${escapeHtml(String(alert.alert_type))}</strong> — ${escapeHtml(String(alert.message))}</p>`).join("")}</section>` : ""}
+    ${page.negativeBalances.length ? `<section class="seller-panel"><h2>Outstanding recovery balances</h2>${page.negativeBalances.map((balance) => `<p><strong>${escapeHtml(titleCase(String(balance.owner_type)))}</strong> ${escapeHtml(String(balance.owner_id))} · ${formatPrice(Number(balance.amount), String(balance.currency))}</p>`).join("")}</section>` : ""}
+    <section class="seller-panel"><h2>Adjustment attempts</h2>${page.attempts.length ? page.attempts.map((attempt) => `<article><div class="section-head"><div><h3>${formatPrice(attempt.amount, attempt.currency)} ${escapeHtml(titleCase(attempt.adjustmentType))}</h3><p>Payment ${escapeHtml(attempt.paymentId)} · order ${escapeHtml(attempt.orderId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p>${escapeHtml(attempt.reason)} · provider reference ${escapeHtml(attempt.providerReference ?? "awaiting provider")}</p>${attempt.failureReason ? `<p class="form-error">${escapeHtml(attempt.failureReason)}</p>` : ""}${attempt.status === "reconciling" && attempt.providerReference ? `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="poll"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Provider polling note <textarea name="note" rows="2" required></textarea></label><button class="secondary" type="submit">Poll provider without replay</button></form>` : ""}</article>`).join("") : `<p class="empty">No refund commands have been queued.</p>`}</section>
+    <section class="seller-panel"><h2>Immutable provider evidence</h2>${page.evidence.length ? page.evidence.map((evidence) => `<p><strong>${escapeHtml(titleCase(String(evidence.adjustment_type)))} · ${escapeHtml(titleCase(String(evidence.provider_status)))}</strong> — ${escapeHtml(String(evidence.note))} <span class="muted">${escapeHtml(titleCase(String(evidence.outcome)))} · ${escapeHtml(String(evidence.provider_case_reference ?? "no case reference"))}</span></p>`).join("") : `<p class="empty">No signed adjustment evidence has been processed.</p>`}</section>
+    <section class="seller-panel"><h2>Reserve lots</h2>${page.reserves.length ? page.reserves.map((reserve) => `<p>${escapeHtml(String(reserve.provider_case_reference))} · ${escapeHtml(titleCase(String(reserve.owner_type)))} · ${formatPrice(Number(reserve.amount), String(reserve.currency))} · ${escapeHtml(titleCase(String(reserve.status)))}</p>`).join("") : `<p class="empty">No provider dispute or refund reserves are open.</p>`}</section>
+  </section></main>`);
+}
+
+function renderAdminPayoutVerificationPage(
+  items: Array<{ attempt: PayoutVerificationAttempt; recipient: PayoutRecipientRecord; eligibility: PayoutEligibilityRecord }>,
+  session: AdminSessionContext,
+  error?: string,
+  csrfToken?: string,
+): string {
+  return pageShell(
+    "Payout recipient review",
+    `<main class="seller-shell">${adminSidebar("payout-verification")}<section class="seller-main">
+      <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Payout recipient review</h1><p class="lede">Review provider-confirmed, masked recipient details. Approval still does not execute a transfer.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
+      ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
+      ${items.length ? items.map((item) => `<article class="seller-panel seller-order-card"><div class="section-head"><div><h2>${escapeHtml(titleCase(item.attempt.ownerType))} recipient</h2><p>${escapeHtml(item.recipient.accountName)} · ${escapeHtml(item.recipient.bankName)} · ending ${escapeHtml(item.recipient.accountNumberLast4)}</p></div><span class="order-status">${escapeHtml(titleCase(item.eligibility.status))}</span></div><p class="muted">Provider ${escapeHtml(item.attempt.provider)} · reference ending ${escapeHtml(item.recipient.providerReferenceLast4)}</p>${item.eligibility.coolingUntil ? `<p>Cooling until ${escapeHtml(formatDateTime(item.eligibility.coolingUntil))}.</p>` : ""}<form class="checkout-form" method="post" action="/admin/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(item.attempt.id)}"><input type="hidden" name="ownerType" value="${escapeAttr(item.attempt.ownerType)}"><input type="hidden" name="ownerId" value="${escapeAttr(item.attempt.ownerId)}"><label>Review notes <textarea name="notes" rows="3" required placeholder="Provider result, ownership, risk checks, and remediation"></textarea></label><div class="actions">${item.eligibility.status === "pending_review" ? `<button class="primary" type="submit" name="decision" value="approve">Approve</button><button class="secondary" type="submit" name="decision" value="reject">Reject</button>` : item.eligibility.status === "cooling" ? `<button class="primary" type="submit" name="decision" value="release_cooling">Release after cooling</button><button class="secondary" type="submit" name="decision" value="revoke">Revoke</button>` : `<button class="secondary" type="submit" name="decision" value="revoke">Revoke eligibility</button>`}</div></form></article>`).join("") : `<p class="empty">No payout recipients need review or monitoring.</p>`}
+    </section></main>`,
+  );
+}
+
+function adminSupportCaseCard(item: SupportQueueItem, session: AdminSessionContext, csrfToken?: string): string {
+  const supportCase = item.supportCase;
+  const ownedByCurrentAdmin = supportCase.assignedAdminUserId === session.user.id;
+  const transcript = item.messages.length
+    ? `<ol>${item.messages.map((message) => `<li><strong>${message.direction === "inbound" ? "Customer" : "Neo"}:</strong> ${escapeHtml(message.body ?? `[${message.id}]`)}</li>`).join("")}</ol>`
+    : `<p class="empty">No transcript messages were captured.</p>`;
+  const action = supportCase.status === "open"
+    ? `<form class="inline-actions" method="post" action="/admin/support">${csrfInput(csrfToken)}<input type="hidden" name="supportCaseId" value="${escapeAttr(supportCase.id)}"><button class="primary" type="submit" name="intent" value="assign">Claim case</button></form>`
+    : supportCase.status === "assigned" && ownedByCurrentAdmin
+      ? `<form class="checkout-form" method="post" action="/admin/support">${csrfInput(csrfToken)}<input type="hidden" name="supportCaseId" value="${escapeAttr(supportCase.id)}"><label>Resolution and resume note <textarea name="notes" rows="3" required placeholder="What was reviewed, what was resolved, and why automation can resume"></textarea></label><button class="primary" type="submit" name="intent" value="resume">Close case and resume automation</button></form>`
+      : supportCase.status === "assigned"
+        ? `<p class="muted">Owned by another support admin.</p>`
+        : `<p class="muted">${escapeHtml(supportCase.resolutionNotes ?? "Closed after human review.")}</p>`;
+  return `<article class="seller-panel seller-order-card">
+    <div class="section-head"><div><h2>${escapeHtml(supportCase.reference)}</h2><p>${escapeHtml(item.requesterPhone)} · ${escapeHtml(titleCase(supportCase.severity))} severity · SLA ${escapeHtml(formatDateTime(supportCase.slaDueAt))}</p></div><span class="order-status">${escapeHtml(titleCase(supportCase.status))}</span></div>
+    <p>${escapeHtml(supportCase.reason)}</p>
+    <p class="muted">Resume point: ${escapeHtml(titleCase(supportCase.resumeState.currentIntent ?? "unknown"))} · ${escapeHtml(titleCase(supportCase.resumeState.state))} · state version ${supportCase.resumeState.stateVersion}</p>
+    <details><summary>Transcript checkpoint (${supportCase.transcriptCheckpoint.messageCount} messages)</summary>${transcript}</details>
+    ${action}
+  </article>`;
 }
 
 function adminPrivacyRequestCard(request: PrivacyRequestRecord, csrfToken?: string): string {
@@ -3090,8 +3579,8 @@ function sellerMetric(label: string, value: string): string {
   return `<article><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></article>`;
 }
 
-function sellerSidebar(active: "overview" | "catalogue" | "orders" | "payouts" | "payout-account" | "customers"): string {
-  const link = (href: string, key: "overview" | "catalogue" | "orders" | "payouts" | "payout-account" | "customers", label: string) =>
+function sellerSidebar(active: "overview" | "catalogue" | "orders" | "payouts" | "payout-account" | "payout-verification" | "customers"): string {
+  const link = (href: string, key: "overview" | "catalogue" | "orders" | "payouts" | "payout-account" | "payout-verification" | "customers", label: string) =>
     `<a href="${href}"${active === key ? ` aria-current="page"` : ""}>${label}</a>`;
 
   return `
@@ -3102,6 +3591,7 @@ function sellerSidebar(active: "overview" | "catalogue" | "orders" | "payouts" |
       ${link("/seller/orders", "orders", "Orders")}
       ${link("/seller/payouts", "payouts", "Payouts")}
       ${link("/seller/payout-account", "payout-account", "Payout account")}
+      ${link("/seller/payout-verification", "payout-verification", "Payout verification")}
       ${link("/seller/customers", "customers", "Customers")}
       <span>Settings</span>
     </aside>
@@ -3160,7 +3650,9 @@ function followUpForm(customer: SellerCustomerRecord, template: SellerFollowUpTe
   `;
 }
 
-function payoutItemCard(item: PayoutLedgerItem): string {
+function payoutItemCard(item: PayoutLedgerItem, page: SellerPayoutsPage, csrfToken?: string): string {
+  const attempt = page.attempts.find((candidate) => candidate.payoutId === item.payout.id);
+  const canQueue = page.transfersEnabled && page.eligibility?.status === "eligible" && item.payout.status === "eligible" && !attempt;
   return `
     <article class="seller-panel seller-payout-card">
       <div class="section-head">
@@ -3168,7 +3660,7 @@ function payoutItemCard(item: PayoutLedgerItem): string {
           <h2>${escapeHtml(item.order.orderNumber)}</h2>
           <p>${formatPrice(item.payout.amount, item.payout.currency)} · ${escapeHtml(item.order.items[0]?.titleSnapshot ?? "Order payout")}</p>
         </div>
-        <span class="order-status">${escapeHtml(titleCase(item.payout.status))}</span>
+        <span class="order-status">${escapeHtml(titleCase(attempt?.status ?? item.payout.status))}</span>
       </div>
       <div class="order-status-strip">
         <span>Order: ${escapeHtml(titleCase(item.order.status))}</span>
@@ -3176,6 +3668,7 @@ function payoutItemCard(item: PayoutLedgerItem): string {
         <span>${escapeHtml(item.payout.reason ?? "No payout note yet.")}</span>
       </div>
       <a class="secondary order-detail-link" href="/seller/orders/${escapeAttr(encodeURIComponent(item.order.orderNumber))}">View linked order</a>
+      ${canQueue ? `<form method="post" action="/seller/payouts">${csrfInput(csrfToken)}<input type="hidden" name="payoutId" value="${escapeAttr(item.payout.id)}"><button class="primary" type="submit">Send through payout provider</button></form>` : ""}
     </article>
   `;
 }
@@ -3799,7 +4292,7 @@ type ParsedIncomingForm = {
 };
 
 async function privateUploadResponse(db: AppDatabase, storage: UploadStorage, uploadId: string, constraint: { orderId?: string } = {}): Promise<WebResponse> {
-  const upload = findPrivateUpload(db, uploadId);
+  const upload = await findPrivateUpload(db, uploadId);
 
   if (!upload) {
     return notFoundResponse("We could not find that uploaded file.");
@@ -3887,7 +4380,13 @@ function bodyText(rawBody: WebRequestBody | undefined): string {
 }
 
 function requestUploadStorage(env: RuntimeEnv, request: WebRequestContext | undefined): UploadStorage {
-  return request?.uploadStorage ?? createUploadStorageFromEnv(env);
+  return providerForWebSideEffect(env, request?.uploadStorage, () => createUploadStorageFromEnv(env), "upload storage");
+}
+
+function providerForWebSideEffect<T>(env: RuntimeEnv, injected: T | undefined, createLocal: () => T, label: string): T {
+  if (injected) return injected;
+  if (env.APP_ENV === "production") throw new Error(`Certified ${label} provider injection is required in production.`);
+  return createLocal();
 }
 
 function orderUploadHref(order: Pick<OrderRecord, "orderNumber">, storedPath: string): string {

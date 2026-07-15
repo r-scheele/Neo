@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 
 export const USER_ROLES = ["buyer", "merchant_owner", "merchant_staff", "creator", "support_admin", "ops_admin", "super_admin"] as const;
 export type UserRole = (typeof USER_ROLES)[number];
@@ -300,6 +300,36 @@ export function createAuditStamp(actorType: AuditActorType, actorId: string, dat
     actorId: trimmedActorId,
     createdAt: toIsoTimestamp(date),
   };
+}
+
+let lastSortableIdTimestamp = 0;
+let sortableIdSequence = 0;
+
+export function createSortableId(date: Date = new Date()): string {
+  let timestamp = Math.max(date.getTime(), lastSortableIdTimestamp);
+  if (timestamp === lastSortableIdTimestamp) {
+    sortableIdSequence += 1;
+    if (sortableIdSequence > 0xfff) {
+      timestamp += 1;
+      sortableIdSequence = 0;
+    }
+  } else {
+    sortableIdSequence = 0;
+  }
+  lastSortableIdTimestamp = timestamp;
+
+  const bytes = randomBytes(16);
+  let remainingTimestamp = timestamp;
+  for (let index = 5; index >= 0; index -= 1) {
+    bytes[index] = remainingTimestamp & 0xff;
+    remainingTimestamp = Math.floor(remainingTimestamp / 256);
+  }
+  bytes[6] = 0x70 | ((sortableIdSequence >> 8) & 0x0f);
+  bytes[7] = sortableIdSequence & 0xff;
+  bytes[8] = 0x80 | (bytes[8]! & 0x3f);
+
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function assertCurrency(currency: string): asserts currency is Currency {

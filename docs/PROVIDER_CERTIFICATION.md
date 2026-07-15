@@ -1,0 +1,231 @@
+# Live-provider certification
+
+Provider certification is a production safety gate, not a normal test command. It records immutable evidence from a deliberate deployed drill and enables only the exact environment, capability, adapter version, credential rotation, and callback URL that was tested. Deterministic CI tests prove the gate; they cannot certify a deployment.
+
+Phase 4.6 is not complete until every provider capability selected for production has passed its credentialed drill. Neo currently has no live payout adapter, so payout certification and `PAYOUT_TRANSFERS_ENABLED=true` remain unavailable.
+
+## Safety boundary
+
+- Obtain an operations owner, a provider test account or designated canary, a cleanup plan, and an incident window before making any live call.
+- Keep credentials in the deployment secret store. Put only non-secret rotation labels such as `paystack-2026-07-a` in `*_CREDENTIAL_VERSION`.
+- Never put tokens, secrets, raw authorization headers, private upload contents, buyer data, or complete callback bodies in evidence files.
+- Use a unique provider reference and the smallest safe amount/object/message/shipment possible. Do not use a real customer order.
+- A failed, missing, expired, revoked, credential-mismatched, adapter-mismatched, or callback-mismatched certification blocks new sends, payment/refund creation, courier quotes/bookings, object writes, or payout actions. Callback ingestion, status polling, reconciliation, existing-object reads, and cleanup remain available so recovery is possible.
+- Certification expires after at most 90 days. Rotate or revoke immediately after a credential, provider account, callback route, adapter contract, or material deployment change.
+
+## Configure the exact target
+
+Set the deployment-scoped labels alongside the real provider selection:
+
+```dotenv
+PROVIDER_CERTIFICATION_ENVIRONMENT=production-lagos-1
+META_CREDENTIAL_VERSION=meta-2026-07-a
+PAYMENT_CREDENTIAL_VERSION=paystack-2026-07-a
+LOGISTICS_CREDENTIAL_VERSION=kwik-2026-07-a
+UPLOAD_CREDENTIAL_VERSION=minio-2026-07-a
+PAYOUT_CREDENTIAL_VERSION=disabled
+```
+
+Preview the exact derived targets without contacting a provider or opening the database:
+
+```sh
+npm run providers:certify -- plan
+```
+
+The output must match the deployed environment, selected provider, adapter version, credential version, and HTTPS callback URL. Fix the deployment first if it does not.
+
+## Required drill evidence
+
+For Meta, payment, refund, courier, and payout capabilities, record all twelve checks: credential validation and rotation; callback routing and signature rejection; duplicate delivery; timeout and retry; ambiguous outcome and reconciliation; outage, recovery, and rollback. Object storage uses the applicable eight-check subset without callback or financial-reconciliation checks.
+
+Each check needs a safe observation timestamp and a concise result, trace ID, provider reference, HTTP class, count, or checksum. The recorder redacts common secret-bearing field names and credential-like strings, but that is a last line of defence, not permission to include secrets.
+
+```json
+{
+  "live": true,
+  "capability": "payment",
+  "target": {
+    "environment": "production-lagos-1",
+    "capability": "payment",
+    "provider": "paystack",
+    "adapterVersion": "paystack:payments-v1",
+    "credentialVersion": "paystack-2026-07-a",
+    "callbackUrl": "https://api.shopwithneo.com/webhooks/paystack"
+  },
+  "startedAt": "2026-07-15T10:00:00.000Z",
+  "completedAt": "2026-07-15T10:15:00.000Z",
+  "checks": [
+    {
+      "name": "credential_validation",
+      "status": "passed",
+      "observedAt": "2026-07-15T10:01:00.000Z",
+      "evidence": { "providerAccount": "safe-account-label", "traceId": "trace-123" }
+    }
+  ]
+}
+```
+
+The abbreviated example is not recordable: the evidence file must contain every check returned by `plan`. Its top-level `capability` and complete `target` must exactly match the recorder's currently derived environment, provider, adapter version, credential version, and callback URL. The recorder never relabels evidence for a different deployment. A failed drill should still record every check, marking the failed checks as `failed`; failed runs never receive an expiry and cannot enable a capability.
+
+## Provider drill matrix
+
+| Capability | Controlled live action | Required recovery evidence |
+| --- | --- | --- |
+| Meta WhatsApp | Read the configured account; send one explicitly approved message to `META_WHATSAPP_TEST_RECIPIENT_PHONE`; exercise the deployed verification/signature path and a duplicate event. | Expire/replace the credential, prove rejection, restore it, reconcile delivery status, and revoke the prior certification. |
+| Meta catalogue and Flows | Project/sync designated canary SKUs and validate draft Flow assets; publish only with separate approval. | Repeat the same fingerprint as a no-op, record provider failure, restore/sync, and remove test artifacts when safe. |
+| Paystack or Flutterwave payment | Create the smallest approved test-mode/canary checkout with a unique reference; deliver a valid and invalid signed webhook plus a duplicate. | Force timeout/unknown state, poll or receive webhook evidence to convergence, then test credential rollback. |
+| Paystack or Flutterwave refund | Refund only a designated canary transaction with an exact amount and stable key. | Prove pending/ambiguous handling, callback or status reconciliation, duplicate convergence, provider-balance failure, and recovery. |
+| Kwik or Sendbox | Quote and, only with operations approval, book a designated canary shipment with a stable reference. | Prove invalid signature, duplicate tracking, booking timeout without blind retry, status reconciliation, cancellation/cleanup, and restored service. |
+| MinIO-compatible storage | Put a unique synthetic object, read and checksum it, retry the same key, then remove it. | Prove old credentials fail after rotation, existing-object read/removal remains possible during write lockout, and the canary leaves no object behind. |
+| Payout | None until a live hosted-verification/transfer adapter has been selected, contracted, and implemented. | Keep the provider disabled and do not record a passed run. |
+
+The payment drill follows the providers' documented asynchronous model: verify signed webhook origin, accept duplicates safely, and use provider status queries for pending or missed events. Paystack documents signed webhooks and polling, plus asynchronous refund states; Flutterwave likewise requires signed webhooks and recommends polling as a backup. Sendbox documents authenticated shipment-list reads and a separate quote endpoint; a quote returns courier rates and does not create a shipment. The MinIO drill uses the SDK's bucket-existence, put/get/stat/remove operations. See the [Paystack webhook guide](https://paystack.com/docs/payments/webhooks/), [Paystack refund guide](https://paystack.com/docs/payments/refunds/), [Flutterwave webhook guide](https://developer.flutterwave.com/docs/webhooks), [Sendbox quote guide](https://docs.sendbox.co/shipping/request-shipping-quotes), and [MinIO JavaScript SDK reference](https://docs.min.io/aistor/developers/sdk/javascript/api/).
+
+## Evidence-only provider canary runner
+
+The non-default canary runner supports `whatsapp`, `meta_catalogue`, `payment`, `refund`, `logistics`, and `object_storage`. It writes a mode-0600 evidence file, hashes provider references and object keys, redacts secret-bearing fields, never opens the Neo database, never records certification, and never enables a capability. Before any provider call it requires an explicit non-local `PROVIDER_CERTIFICATION_ENVIRONMENT` and the capability's explicit non-secret `*_CREDENTIAL_VERSION`; implicit `local`, test/development labels, missing versions, and `unversioned` targets are rejected. Meta, payment, and courier probes use safe account/list reads, an invalid-credential probe, a bounded timeout probe, and a recovery read. MinIO validates the existing bucket with current/invalid/current credentials but leaves timeout evidence for operator review because the SDK bucket-read contract is not cancellable.
+
+Start with a read-only probe. The environment must exactly match `PROVIDER_CERTIFICATION_ENVIRONMENT`, and an existing evidence file is not overwritten unless `--overwrite` is explicit:
+
+```sh
+npm run providers:canary -- whatsapp \
+  --confirm-live=production-lagos-1 \
+  --output=/secure/path/meta-whatsapp-canary.json
+
+npm run providers:canary -- meta_catalogue \
+  --confirm-live=production-lagos-1 \
+  --output=/secure/path/meta-catalogue-canary.json
+
+npm run providers:canary -- payment \
+  --confirm-live=production-lagos-1 \
+  --output=/secure/path/paystack-payment-read-canary.json
+
+npm run providers:canary -- logistics \
+  --confirm-live=production-lagos-1 \
+  --output=/secure/path/kwik-logistics-read-canary.json
+
+npm run providers:canary -- object_storage \
+  --confirm-live=production-lagos-1 \
+  --output=/secure/path/minio-read-canary.json
+```
+
+External mutations require additional exact confirmation. Use only designated canary recipients, accounts, transactions, and the smallest approved amount:
+
+```sh
+npm run providers:canary -- whatsapp \
+  --confirm-live=production-lagos-1 \
+  --send-message \
+  --confirm-recipient=+234... \
+  --output=/secure/path/meta-whatsapp-send-canary.json
+
+npm run providers:canary -- payment \
+  --confirm-live=production-lagos-1 \
+  --initialize-payment \
+  --confirm-provider=paystack \
+  --customer-email=provider-canary@example.com \
+  --amount=10000 \
+  --output=/secure/path/paystack-payment-action-canary.json
+
+npm run providers:canary -- refund \
+  --confirm-live=production-lagos-1 \
+  --execute-refund \
+  --confirm-provider=paystack \
+  --provider-reference=<designated-payment-reference> \
+  --provider-transaction-id=<designated-provider-transaction-id> \
+  --reason="Approved Phase 4.6 canary" \
+  --amount=10000 \
+  --output=/secure/path/paystack-refund-canary.json
+
+npm run providers:canary -- logistics \
+  --confirm-live=production-lagos-1 \
+  --quote-shipment \
+  --confirm-provider=kwik \
+  --logistics-fixture=/secure/path/kwik-canary-route.json \
+  --output=/secure/path/kwik-quote-canary.json
+
+npm run providers:canary -- object_storage \
+  --confirm-live=production-lagos-1 \
+  --exercise-object-storage \
+  --confirm-provider=minio \
+  --output=/secure/path/minio-lifecycle-canary.json
+```
+
+The logistics fixture must be a protected JSON file declaring `live: true`, the exact `environment` and selected `provider`, a non-secret label, canonical Nigerian pickup/delivery contacts and addresses, `totalValue` in NGN minor units, and `weightKg`. The quote canary hashes the fixture and provider reference in evidence and never persists the addresses. It cannot book a shipment: neither current adapter exposes a cancellation contract that could prove cleanup after a booking. An approved booking, callback, cancellation, and reconciliation drill therefore remains operator-run and operator-reviewed.
+
+```json
+{
+  "live": true,
+  "environment": "production-lagos-1",
+  "provider": "kwik",
+  "label": "Approved Lagos canary route",
+  "pickup": {
+    "id": "canary-pickup",
+    "recipientName": "Approved Canary Pickup",
+    "phoneNumber": "+2348000000000",
+    "line1": "approved canary pickup address",
+    "city": "Ikeja",
+    "state": "Lagos",
+    "country": "NG"
+  },
+  "delivery": {
+    "id": "canary-delivery",
+    "recipientName": "Approved Canary Delivery",
+    "phoneNumber": "+2348111111111",
+    "line1": "approved canary delivery address",
+    "city": "Yaba",
+    "state": "Lagos",
+    "country": "NG"
+  },
+  "totalValue": 10000,
+  "weightKg": 0.5
+}
+```
+
+The MinIO action uses a unique synthetic key, refuses to create a missing bucket, writes and checksum-reads the object, repeats the same-key write/read, removes it in `finally`, and confirms absence with `statObject`. A cleanup failure remains failed evidence and must be resolved before the process exits the incident window. Successful object cleanup is recorded but does not pass the separate deployment/credential rollback check; that still needs reviewed operator evidence.
+
+Payment/refund and logistics fixture values are bounded. A provider action failure is captured as failed evidence instead of losing the run. If current credential validation or recovery fails, the requested action is skipped.
+
+Safe automated reads cannot prove deployed callback routing/signatures, duplicate delivery, command retry, ambiguous outcomes, reconciliation convergence, a controlled outage, or rollback. Those checks remain `failed` with `manualRequired=true`; a successful API response alone never changes them to passed. After the operations owner reviews provider dashboards and Neo inbox/outbox/reconciliation records, an exact-target observation file may be merged with `--observations-file=/secure/path/reviewed-observations.json`. It must declare `live: true`, repeat the canary output's complete `target`, identify `reviewedBy` and `sourceReference`, and provide unique applicable checks with timestamps. A target mismatch or duplicate check is rejected.
+
+Only an output with `summary.readyToRecord=true` is eligible to produce a passed certification that enables the exact capability. A complete failed run may be recorded for audit, but it receives no expiry and cannot enable anything. The recorder itself makes no provider calls and independently rejects missing, stale, or cross-target `capability`/`target` evidence instead of replacing those fields with current configuration. Payout remains blocked without a live adapter, and courier booking remains manual until the selected provider supplies a tested cancellation/cleanup contract.
+
+## Record, inspect, and revoke
+
+Record only after the live evidence has been reviewed:
+
+```sh
+npm run providers:certify -- record payment \
+  --evidence-file=/secure/path/paystack-payment-evidence.json \
+  --idempotency-key=production-lagos-1-paystack-payment-2026-07-a \
+  --confirm-environment=production-lagos-1 \
+  --expires-days=30 \
+  --actor=<admin-id>
+```
+
+Inspect immutable history:
+
+```sh
+npm run providers:certify -- status production-lagos-1
+curl -fsS https://api.shopwithneo.com/health/providers
+```
+
+The health route exposes only capability, provider, whether certification is required, current validity, and expiry. It does not expose credential versions or evidence.
+
+Revoke before rotation, rollback, callback migration, incident containment, or when evidence is suspect:
+
+```sh
+npm run providers:certify -- revoke <run-id> \
+  --reason="Credential rotation started" \
+  --actor=<admin-id>
+```
+
+After rotation, update the non-secret credential-version label, restart the deployment with new credentials, repeat the full drill, and record a new run. Never relabel old evidence for a new credential, environment, provider, adapter, or callback; the recorder rejects it.
+
+## Rollback and incident response
+
+1. Disable the affected product kill switch and automated commerce writes when the provider can affect money, inventory, or fulfilment.
+2. Revoke the certification; runtime gates stop new external side effects immediately.
+3. Keep callback workers and reconciliation reads operating unless the callback itself is compromised.
+4. Inspect durable inbox/outbox records, provider status, unresolved attempts, balances, and audit logs. Do not blindly replay an ambiguous command.
+5. Restore the previous known-good adapter/credential/callback only if its exact certification remains valid; otherwise run a new drill.
+6. Record the failed run and incident references without secrets, clean canary artifacts, and do not re-enable the capability until a new passed certification exists.

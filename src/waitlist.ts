@@ -27,7 +27,7 @@ export type WaitlistLeadRecord = {
   updatedAt: string;
 };
 
-export function joinSellerWaitlist(
+export async function joinSellerWaitlist(
   db: AppDatabase,
   input: {
     phoneNumber: string;
@@ -35,43 +35,50 @@ export function joinSellerWaitlist(
     source?: string;
     consentText?: string;
   },
-): { lead: WaitlistLeadRecord; duplicate: boolean } {
+): Promise<{ lead: WaitlistLeadRecord; duplicate: boolean }> {
   if (!input.consent) {
     throw new Error("Consent is required before joining the waitlist.");
   }
 
   const phoneNumber = normalizeNigerianWhatsAppPhone(input.phoneNumber);
-  const existing = findWaitlistLeadByPhone(db, phoneNumber);
-  const now = new Date().toISOString();
   const source = input.source?.trim() || "seller_waitlist";
   const consentText = input.consentText?.trim() || "Seller requested early access and consented to WhatsApp updates.";
 
-  if (existing) {
-    db.prepare(
+  return await db.withAdvisoryLock(`seller-waitlist:${phoneNumber}`, async () => await db.transaction(async (transaction) => {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    const inserted = await transaction.execute(
+      `INSERT INTO waitlist_leads (id, raw_phone_number, phone_number, source, consent_text, status, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, 'joined', $6, $7)
+       ON CONFLICT(phone_number) DO NOTHING`,
+      [id, input.phoneNumber, phoneNumber, source, consentText, now, now],
+    );
+
+    if (inserted.changes === 1) {
+      return { lead: await getWaitlistLead(transaction, id), duplicate: false };
+    }
+
+    const existing = await findWaitlistLeadByPhone(transaction, phoneNumber);
+    if (!existing) throw new Error("Waitlist signup could not be completed.");
+    await transaction.execute(
       `UPDATE waitlist_leads
        SET raw_phone_number = $1, source = $2, consent_text = $3, updated_at = $4
        WHERE id = $5`,
-    ).run(input.phoneNumber, source, consentText, now, existing.id);
+      [input.phoneNumber, source, consentText, now, existing.id],
+    );
 
-    return { lead: getWaitlistLead(db, existing.id), duplicate: true };
-  }
-
-  const id = randomUUID();
-  db.prepare(
-    `INSERT INTO waitlist_leads (id, raw_phone_number, phone_number, source, consent_text, status, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, 'joined', $6, $7)`,
-  ).run(id, input.phoneNumber, phoneNumber, source, consentText, now, now);
-
-  return { lead: getWaitlistLead(db, id), duplicate: false };
+    return { lead: await getWaitlistLead(transaction, existing.id), duplicate: true };
+  }));
 }
 
-function findWaitlistLeadByPhone(db: AppDatabase, phoneNumber: string): WaitlistLeadRecord | undefined {
-  const row = db.prepare("SELECT * FROM waitlist_leads WHERE phone_number = $1").get(phoneNumber) as WaitlistLeadRow | undefined;
+export async function findWaitlistLeadByPhone(db: AppDatabase, phoneNumber: string): Promise<WaitlistLeadRecord | undefined> {
+  const normalizedPhoneNumber = normalizeNigerianWhatsAppPhone(phoneNumber);
+  const row = await db.queryOne<WaitlistLeadRow>("SELECT * FROM waitlist_leads WHERE phone_number = $1", [normalizedPhoneNumber]);
   return row ? mapWaitlistLead(row) : undefined;
 }
 
-function getWaitlistLead(db: AppDatabase, id: string): WaitlistLeadRecord {
-  const row = db.prepare("SELECT * FROM waitlist_leads WHERE id = $1").get(id) as WaitlistLeadRow | undefined;
+export async function getWaitlistLead(db: AppDatabase, id: string): Promise<WaitlistLeadRecord> {
+  const row = await db.queryOne<WaitlistLeadRow>("SELECT * FROM waitlist_leads WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Waitlist lead not found: ${id}`);

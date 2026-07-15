@@ -10,6 +10,7 @@ import {
   createCreatorProfile,
   creatorByHandle,
   creatorForUser,
+  getCreatorProfile,
   submitCreatorPayoutAccount,
   updateCreatorPayoutAccountStatus,
   updateCreatorVerificationStatus,
@@ -29,8 +30,8 @@ test("creates a creator profile without requiring a merchant", async () => {
       handle: "@Ada_Styles",
       userId: user.id,
     });
-    const merchantCount = (db.prepare("SELECT COUNT(*) AS count FROM merchants").get() as { count: number }).count;
-    const logs = auditLogsForEntity(db, "creator", creator.id);
+    const merchantCount = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count ?? 0;
+    const logs = await auditLogsForEntity(db, "creator", creator.id);
 
     assert.equal(creator.userId, user.id);
     assert.equal(creator.handle, "ada_styles");
@@ -44,7 +45,7 @@ test("creates a creator profile without requiring a merchant", async () => {
   });
 });
 
-test("creator payout and verification review states are auditable", async () => {
+test("creator payout setup cannot bypass protected provider verification", async () => {
   await withCreatorDb(async (db) => {
     const user = await createUser(db, {
       phoneNumber: "+2348091113333",
@@ -57,30 +58,20 @@ test("creator payout and verification review states are auditable", async () => 
       userId: user.id,
     });
 
-    const submitted = await submitCreatorPayoutAccount(db, {
-      actor: { actorType: "user", actorId: user.id },
-      creatorId: creator.id,
-      payoutAccountId: "psp_acct_bola",
-    });
-    const verifiedPayout = await updateCreatorPayoutAccountStatus(db, {
-      actor: { actorType: "admin", actorId: "ops-admin-1" },
-      creatorId: creator.id,
-      status: "verified",
-    });
+    await assert.rejects(() => submitCreatorPayoutAccount(db, { actor: { actorType: "user", actorId: user.id }, creatorId: creator.id, payoutAccountId: "psp_acct_bola" }), /protected provider verification flow/);
+    await assert.rejects(() => updateCreatorPayoutAccountStatus(db, { actor: { actorType: "admin", actorId: "ops-admin-1" }, creatorId: creator.id, status: "verified" }), /payout verification review workflow/);
     const verifiedCreator = await updateCreatorVerificationStatus(db, {
       actor: { actorType: "admin", actorId: "ops-admin-1" },
       creatorId: creator.id,
       status: "verified",
     });
-    const logs = auditLogsForEntity(db, "creator", creator.id);
+    const logs = await auditLogsForEntity(db, "creator", creator.id);
 
-    assert.equal(submitted.payoutAccountId, "psp_acct_bola");
-    assert.equal(submitted.payoutAccountStatus, "pending");
-    assert.equal(verifiedPayout.payoutAccountStatus, "verified");
+    assert.equal((await getCreatorProfile(db, creator.id)).payoutAccountStatus, "unsubmitted");
     assert.equal(verifiedCreator.verificationStatus, "verified");
     assert.deepEqual(
       logs.map((log) => log.action),
-      ["creator.created", "creator.payout_account_submitted", "creator.payout_account_status_changed", "creator.verification_status_changed"],
+      ["creator.created", "creator.verification_status_changed"],
     );
   });
 });
@@ -166,13 +157,13 @@ test("creator handles are unique and validated", async () => {
 
 async function withCreatorDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-creators-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }

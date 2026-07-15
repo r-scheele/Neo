@@ -156,53 +156,69 @@ export async function syncMetaCommerceCatalog(
   db: AppDatabase,
   input: { catalogId: string; appUrl: string; provider: MetaCatalogProvider },
 ): Promise<{ attempted: number; synced: number; failed: number }> {
-  const rows = catalogRows(db);
+  return await db.withAdvisoryLock(`meta-catalog-sync:${input.catalogId}`, async () => await syncMetaCommerceCatalogLocked(db, input));
+}
+
+async function syncMetaCommerceCatalogLocked(
+  db: AppDatabase,
+  input: { catalogId: string; appUrl: string; provider: MetaCatalogProvider },
+): Promise<{ attempted: number; synced: number; failed: number }> {
+  const rows = await catalogRows(db);
   const now = new Date().toISOString();
-  const items: MetaCatalogSyncItem[] = [];
-
-  for (const row of rows) {
+  const candidates = rows.flatMap((row) => {
     const item = catalogSyncItem(row, input.appUrl);
-    if (!item) continue;
-    const fingerprint = itemFingerprint(item);
-    const existing = metaCatalogItemForVariant(db, row.product_variant_id, input.catalogId);
-    if (existing?.syncStatus === "synced" && existing.fingerprint === fingerprint) continue;
-    upsertMapping(db, { catalogId: input.catalogId, fingerprint, item, now, status: "pending" });
-    items.push(item);
-  }
+    return item ? [{ item, fingerprint: itemFingerprint(item) }] : [];
+  });
+  const existingMappings = await metaCatalogItemsForVariants(db, candidates.map(({ item }) => item.productVariantId), input.catalogId);
+  const existingByVariant = new Map(existingMappings.map((mapping) => [mapping.productVariantId, mapping]));
+  const pending = candidates.filter(({ item, fingerprint }) => {
+    const existing = existingByVariant.get(item.productVariantId);
+    return existing?.syncStatus !== "synced" || existing.fingerprint !== fingerprint;
+  });
 
-  if (items.length === 0) return { attempted: 0, synced: 0, failed: 0 };
+  if (pending.length === 0) return { attempted: 0, synced: 0, failed: 0 };
+
+  await db.transaction(async (transaction) => {
+    for (const candidate of pending) {
+      await upsertMapping(transaction, { catalogId: input.catalogId, ...candidate, now });
+    }
+  });
+  const items = pending.map(({ item }) => item);
 
   try {
     await input.provider.upsert(items);
-    for (const item of items) markMapping(db, item.productVariantId, input.catalogId, "synced", now);
+    await markMappings(db, items.map((item) => item.productVariantId), input.catalogId, "synced", now);
     return { attempted: items.length, synced: items.length, failed: 0 };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    for (const item of items) markMapping(db, item.productVariantId, input.catalogId, "failed", now, message);
+    await markMappings(db, items.map((item) => item.productVariantId), input.catalogId, "failed", now, message);
     return { attempted: items.length, synced: 0, failed: items.length };
   }
 }
 
-export function metaCatalogItemForVariant(db: AppDatabase, productVariantId: string, catalogId?: string): MetaCatalogItemMapping | undefined {
-  const row = (catalogId
-    ? db.prepare("SELECT * FROM meta_catalog_items WHERE product_variant_id = $1 AND catalog_id = $2").get(productVariantId, catalogId)
-    : db.prepare("SELECT * FROM meta_catalog_items WHERE product_variant_id = $1").get(productVariantId)) as MappingRow | undefined;
+export async function metaCatalogItemForVariant(db: AppDatabase, productVariantId: string, catalogId?: string): Promise<MetaCatalogItemMapping | undefined> {
+  const row = catalogId
+    ? await db.queryOne<MappingRow>("SELECT * FROM meta_catalog_items WHERE product_variant_id = $1 AND catalog_id = $2", [productVariantId, catalogId])
+    : await db.queryOne<MappingRow>("SELECT * FROM meta_catalog_items WHERE product_variant_id = $1", [productVariantId]);
   return row ? mapMapping(row) : undefined;
 }
 
-export function syncedMetaCatalogItems(db: AppDatabase, productVariantIds: string[], catalogId: string): MetaCatalogItemMapping[] {
-  return productVariantIds
-    .map((id) => metaCatalogItemForVariant(db, id, catalogId))
-    .filter((item): item is MetaCatalogItemMapping => item?.syncStatus === "synced");
+export async function syncedMetaCatalogItems(db: AppDatabase, productVariantIds: string[], catalogId: string): Promise<MetaCatalogItemMapping[]> {
+  const mappings = await metaCatalogItemsForVariants(db, productVariantIds, catalogId, "synced");
+  const byVariant = new Map(mappings.map((mapping) => [mapping.productVariantId, mapping]));
+  return productVariantIds.map((id) => byVariant.get(id)).filter((item): item is MetaCatalogItemMapping => Boolean(item));
 }
 
-export function productVariantIdForRetailerId(db: AppDatabase, catalogId: string, retailerId: string): string | undefined {
-  const row = db.prepare("SELECT product_variant_id FROM meta_catalog_items WHERE catalog_id = $1 AND product_retailer_id = $2 AND sync_status = 'synced'").get(catalogId, retailerId) as { product_variant_id: string } | undefined;
+export async function productVariantIdForRetailerId(db: AppDatabase, catalogId: string, retailerId: string): Promise<string | undefined> {
+  const row = await db.queryOne<{ product_variant_id: string }>(
+    "SELECT product_variant_id FROM meta_catalog_items WHERE catalog_id = $1 AND product_retailer_id = $2 AND sync_status = 'synced'",
+    [catalogId, retailerId],
+  );
   return row?.product_variant_id;
 }
 
-function catalogRows(db: AppDatabase): CatalogRow[] {
-  return db.prepare(
+async function catalogRows(db: AppDatabase): Promise<CatalogRow[]> {
+  return await db.query<CatalogRow>(
     `SELECT variants.id AS product_variant_id, variants.sku AS product_retailer_id,
             products.title AS product_title, products.description AS product_description,
             products.images_json AS product_images_json, products.currency AS product_currency,
@@ -215,8 +231,8 @@ function catalogRows(db: AppDatabase): CatalogRow[] {
        JOIN stores ON stores.id = products.store_id
       WHERE products.status IN ('published', 'out_of_stock')
         AND variants.status IN ('active', 'out_of_stock')
-      ORDER BY products.updated_at, variants.updated_at`,
-  ).all() as CatalogRow[];
+      ORDER BY products.updated_at, products.id, variants.updated_at, variants.id`,
+  );
 }
 
 function catalogSyncItem(row: CatalogRow, appUrl: string): MetaCatalogSyncItem | undefined {
@@ -244,18 +260,60 @@ function catalogSyncItem(row: CatalogRow, appUrl: string): MetaCatalogSyncItem |
   };
 }
 
-function upsertMapping(db: AppDatabase, input: { catalogId: string; fingerprint: string; item: MetaCatalogSyncItem; now: string; status: "pending" }) {
-  db.prepare(
+async function upsertMapping(db: AppDatabase, input: { catalogId: string; fingerprint: string; item: MetaCatalogSyncItem; now: string }): Promise<void> {
+  await db.execute(
     `INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, remote_item_id, fingerprint, sync_status, last_error, last_synced_at, created_at, updated_at)
-     VALUES ($1, $2, $3, NULL, $4, $5, NULL, NULL, $6, $7)
+     VALUES ($1, $2, $3, NULL, $4, 'pending', NULL, NULL, $5, $6)
      ON CONFLICT(product_variant_id) DO UPDATE SET catalog_id = excluded.catalog_id, product_retailer_id = excluded.product_retailer_id,
        fingerprint = excluded.fingerprint, sync_status = excluded.sync_status, last_error = NULL, updated_at = excluded.updated_at`,
-  ).run(input.item.productVariantId, input.catalogId, input.item.productRetailerId, input.fingerprint, input.status, input.now, input.now);
+    [input.item.productVariantId, input.catalogId, input.item.productRetailerId, input.fingerprint, input.now, input.now],
+  );
 }
 
-function markMapping(db: AppDatabase, variantId: string, catalogId: string, status: "synced" | "failed", now: string, error?: string) {
-  db.prepare("UPDATE meta_catalog_items SET sync_status = $1, last_error = $2, last_synced_at = $3, updated_at = $4 WHERE product_variant_id = $5 AND catalog_id = $6")
-    .run(status, error ?? null, status === "synced" ? now : null, now, variantId, catalogId);
+async function markMappings(
+  db: AppDatabase,
+  variantIds: string[],
+  catalogId: string,
+  status: "synced" | "failed",
+  now: string,
+  error?: string,
+): Promise<void> {
+  const uniqueVariantIds = [...new Set(variantIds)];
+  if (uniqueVariantIds.length === 0) return;
+  const placeholders = sqlPlaceholders(uniqueVariantIds.length, 6);
+  await db.transaction(async (transaction) => {
+    const result = await transaction.execute(
+      `UPDATE meta_catalog_items
+          SET sync_status = $1, last_error = $2, last_synced_at = $3, updated_at = $4
+        WHERE catalog_id = $5 AND product_variant_id IN (${placeholders})`,
+      [status, error ?? null, status === "synced" ? now : null, now, catalogId, ...uniqueVariantIds],
+    );
+    if (result.changes !== uniqueVariantIds.length) throw new Error("Meta catalogue mappings changed during synchronization.");
+  });
+}
+
+async function metaCatalogItemsForVariants(
+  db: AppDatabase,
+  productVariantIds: string[],
+  catalogId: string,
+  syncStatus?: MetaCatalogItemMapping["syncStatus"],
+): Promise<MetaCatalogItemMapping[]> {
+  const uniqueVariantIds = [...new Set(productVariantIds)];
+  if (uniqueVariantIds.length === 0) return [];
+  const placeholders = sqlPlaceholders(uniqueVariantIds.length, 2);
+  const rows = await db.query<MappingRow>(
+    `SELECT * FROM meta_catalog_items
+      WHERE catalog_id = $1
+        AND product_variant_id IN (${placeholders})
+        ${syncStatus ? `AND sync_status = $${uniqueVariantIds.length + 2}` : ""}
+      ORDER BY product_variant_id ASC`,
+    [catalogId, ...uniqueVariantIds, ...(syncStatus ? [syncStatus] : [])],
+  );
+  return rows.map(mapMapping);
+}
+
+function sqlPlaceholders(count: number, start: number): string {
+  return Array.from({ length: count }, (_, index) => `$${start + index}`).join(", ");
 }
 
 function itemFingerprint(item: MetaCatalogSyncItem): string {

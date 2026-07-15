@@ -36,7 +36,7 @@ const planner = createConversationPlannerFromEnv(env);
 if (!planner) throw new Error("Conversational seller seeding requires the live OpenAI conversation planner.");
 
 const db = openDatabase(options.databaseUrl);
-runMigrations(db);
+await runMigrations(db);
 
 try {
   let cursor = 0;
@@ -48,8 +48,8 @@ try {
     }
   }));
 
-  const report = auditSeed(db, selected, options);
-  assertSeedListings(db, selected, options.appUrl);
+  const report = await auditSeed(db, selected, options);
+  await assertSeedListings(db, selected, options.appUrl);
   mkdirSync("artifacts", { recursive: true });
   writeFileSync("artifacts/seed-seller-report.json", `${JSON.stringify(report, null, 2)}\n`);
   console.log(JSON.stringify(report, null, 2));
@@ -71,21 +71,21 @@ try {
     throw new Error("Seed audit did not match the requested seller/product totals.");
   }
 } finally {
-  db.close();
+  await db.close();
 }
 
 async function seedSeller(db: AppDatabase, planner: ConversationPlanner, seller: SeedSeller, appUrl: string): Promise<void> {
-  if (!merchantExists(db, seller.phoneNumber)) {
+  if (!(await merchantExists(db, seller.phoneNumber))) {
     const result = await ingestWithRetry(db, planner, seller, "seller-workspace", "I want to start selling", "text", undefined, appUrl);
     if (result.session.state !== "seller_workspace_ready") {
       throw new Error(`${seller.id} workspace ended in ${result.session.state}, expected seller_workspace_ready.`);
     }
   }
 
-  applySellerSeedProfile(db, seller);
+  await applySellerSeedProfile(db, seller);
 
   for (const product of seller.products) {
-    if (publishedProductExists(db, seller.phoneNumber, product.title)) continue;
+    if (await publishedProductExists(db, seller.phoneNumber, product.title)) continue;
 
     const mediaUrl = new URL(product.imageUrlPath, appUrl).toString();
     const draft = await ingestWithRetry(db, planner, seller, `${product.id}-draft`, product.caption, "image", mediaUrl, appUrl);
@@ -100,17 +100,22 @@ async function seedSeller(db: AppDatabase, planner: ConversationPlanner, seller:
   }
 }
 
-function applySellerSeedProfile(db: AppDatabase, seller: SeedSeller): void {
-  db.prepare(
-    `UPDATE merchants
-     SET business_name = ?, category = ?, description = ?, updated_at = ?
-     WHERE whatsapp_number = ?`,
-  ).run(seller.businessName, seller.category, `Pickup area: ${seller.pickupArea}. Delivery is the default fulfilment method.`, new Date().toISOString(), seller.phoneNumber);
-  db.prepare(
-    `UPDATE stores
-     SET name = ?, status = 'active', updated_at = ?
-     WHERE merchant_id = (SELECT id FROM merchants WHERE whatsapp_number = ?)`,
-  ).run(seller.businessName, new Date().toISOString(), seller.phoneNumber);
+async function applySellerSeedProfile(db: AppDatabase, seller: SeedSeller): Promise<void> {
+  await db.transaction(async (transaction) => {
+    const updatedAt = new Date().toISOString();
+    await transaction.execute(
+      `UPDATE merchants
+       SET business_name = $1, category = $2, description = $3, updated_at = $4
+       WHERE whatsapp_number = $5`,
+      [seller.businessName, seller.category, `Pickup area: ${seller.pickupArea}. Delivery is the default fulfilment method.`, updatedAt, seller.phoneNumber],
+    );
+    await transaction.execute(
+      `UPDATE stores
+       SET name = $1, status = 'active', updated_at = $2
+       WHERE merchant_id = (SELECT id FROM merchants WHERE whatsapp_number = $3)`,
+      [seller.businessName, updatedAt, seller.phoneNumber],
+    );
+  });
 }
 
 async function ingestWithRetry(
@@ -164,29 +169,27 @@ function assertManifest(sellers: SeedSeller[], requireImages: boolean): void {
   }
 }
 
-function merchantExists(db: AppDatabase, phoneNumber: string): boolean {
-  return Boolean(db.prepare("SELECT id FROM merchants WHERE whatsapp_number = ?").get(phoneNumber));
+async function merchantExists(db: AppDatabase, phoneNumber: string): Promise<boolean> {
+  return Boolean(await db.queryOne("SELECT id FROM merchants WHERE whatsapp_number = $1", [phoneNumber]));
 }
 
-function publishedProductExists(db: AppDatabase, phoneNumber: string, title: string): boolean {
+async function publishedProductExists(db: AppDatabase, phoneNumber: string, title: string): Promise<boolean> {
   return Boolean(
-    db
-      .prepare(
-        `SELECT products.id
-         FROM products
-         INNER JOIN stores ON stores.id = products.store_id
-         INNER JOIN merchants ON merchants.id = stores.merchant_id
-         WHERE merchants.whatsapp_number = ? AND products.title = ? AND products.status = 'published'`,
-      )
-      .get(phoneNumber, title),
+    await db.queryOne(
+      `SELECT products.id
+       FROM products
+       INNER JOIN stores ON stores.id = products.store_id
+       INNER JOIN merchants ON merchants.id = stores.merchant_id
+       WHERE merchants.whatsapp_number = $1 AND products.title = $2 AND products.status = 'published'`,
+      [phoneNumber, title],
+    ),
   );
 }
 
-function auditSeed(db: AppDatabase, sellers: SeedSeller[], seedOptions: SeedOptions) {
+async function auditSeed(db: AppDatabase, sellers: SeedSeller[], seedOptions: SeedOptions) {
   const phones = sellers.map((seller) => seller.phoneNumber);
-  const placeholders = phones.map(() => "?").join(",");
-  const counts = db
-    .prepare(
+  const placeholders = phones.map((_, index) => `$${index + 1}`).join(",");
+  const counts = await db.queryOne<Record<string, number>>(
       `SELECT
          COUNT(DISTINCT merchants.id) AS sellers,
          COUNT(DISTINCT stores.id) AS stores,
@@ -206,8 +209,9 @@ function auditSeed(db: AppDatabase, sellers: SeedSeller[], seedOptions: SeedOpti
        LEFT JOIN chat_sessions ON chat_sessions.phone_number = merchants.whatsapp_number
        LEFT JOIN message_events ON message_events.chat_session_id = chat_sessions.id
        WHERE merchants.whatsapp_number IN (${placeholders})`,
-    )
-    .get(...phones) as Record<string, number>;
+      phones,
+    );
+  if (!counts) throw new Error("Seed audit returned no counts.");
 
   return {
     runId: randomUUID(),
@@ -226,22 +230,19 @@ function auditSeed(db: AppDatabase, sellers: SeedSeller[], seedOptions: SeedOpti
   };
 }
 
-function assertSeedListings(db: AppDatabase, sellers: SeedSeller[], appUrl: string): void {
-  const query = db.prepare(
-    `SELECT products.title, products.base_price, products.images_json, products.status,
-            product_variants.price, product_variants.quantity_available, product_variants.reserved_quantity
-     FROM products
-     INNER JOIN product_variants ON product_variants.product_id = products.id
-     INNER JOIN stores ON stores.id = products.store_id
-     INNER JOIN merchants ON merchants.id = stores.merchant_id
-     WHERE merchants.whatsapp_number = ? AND products.title = ?`,
-  );
-
+async function assertSeedListings(db: AppDatabase, sellers: SeedSeller[], appUrl: string): Promise<void> {
   for (const seller of sellers) {
     for (const product of seller.products) {
-      const row = query.get(seller.phoneNumber, product.title) as
-        | { title: string; base_price: number; images_json: string; status: string; price: number; quantity_available: number; reserved_quantity: number }
-        | undefined;
+      const row = await db.queryOne<{ title: string; base_price: number; images_json: string; status: string; price: number; quantity_available: number; reserved_quantity: number }>(
+        `SELECT products.title, products.base_price, products.images_json, products.status,
+                product_variants.price, product_variants.quantity_available, product_variants.reserved_quantity
+         FROM products
+         INNER JOIN product_variants ON product_variants.product_id = products.id
+         INNER JOIN stores ON stores.id = products.store_id
+         INNER JOIN merchants ON merchants.id = stores.merchant_id
+         WHERE merchants.whatsapp_number = $1 AND products.title = $2`,
+        [seller.phoneNumber, product.title],
+      );
       const expectedImage = new URL(product.imageUrlPath, appUrl).toString();
       if (
         !row ||
@@ -276,8 +277,10 @@ function readOptions(args: string[]): SeedOptions {
   const start = Number(value("start") ?? 1);
   const count = Number(value("count") ?? 100);
   const concurrency = Number(value("concurrency") ?? 4);
+  const databaseUrl = value("database-url") ?? env.DATABASE_URL;
+  if (!databaseUrl) throw new Error("DATABASE_URL or --database-url is required for seller seeding.");
   return {
-    databaseUrl: value("database-url") ?? "file:./data/neo-seed-testing.sqlite",
+    databaseUrl,
     appUrl: value("app-url") ?? env.APP_URL,
     start,
     count,

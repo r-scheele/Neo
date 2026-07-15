@@ -1,5 +1,4 @@
 import { envSourceFromDotEnv } from "../src/env";
-import { createMetaWhatsAppProvider } from "../src/whatsapp";
 
 const env = envSourceFromDotEnv();
 const accessToken = required(env.META_WHATSAPP_ACCESS_TOKEN, "META_WHATSAPP_ACCESS_TOKEN");
@@ -23,14 +22,7 @@ if (!response.ok) {
 console.log(`Meta WhatsApp connected: ${payload.verified_name ?? "unnamed"} · ${payload.status ?? "unknown"} · ${payload.quality_rating ?? "unknown quality"}`);
 
 if (process.argv.includes("--send")) {
-  const recipient = required(env.META_WHATSAPP_TEST_RECIPIENT_PHONE, "META_WHATSAPP_TEST_RECIPIENT_PHONE");
-  const provider = createMetaWhatsAppProvider({ accessToken, appSecret: required(env.META_APP_SECRET, "META_APP_SECRET"), phoneNumberId, graphApiVersion });
-  const delivery = await provider.sendMessage({
-    toPhoneNumber: recipient,
-    messageType: "text",
-    body: `Neo live WhatsApp smoke test ${new Date().toISOString()}`,
-  });
-  console.log(`Meta WhatsApp test message accepted: ${delivery.providerMessageId}`);
+  throw new Error("Live sends require the evidence-producing providers:canary command with exact environment and recipient confirmation.");
 }
 
 function required(value: string | undefined, name: string): string {

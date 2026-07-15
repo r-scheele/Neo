@@ -45,6 +45,11 @@ export type UploadStorage = {
   remove(key: string): Promise<void>;
 };
 
+export type MinioCanaryStorage = UploadStorage & {
+  bucketExists(): Promise<boolean>;
+  objectExists(key: string): Promise<boolean>;
+};
+
 const MAX_UPLOAD_BYTES = 5_000_000;
 const UPLOAD_TYPES: Record<PrivateUploadPurpose, Record<string, string[]>> = {
   payment_receipt: {
@@ -66,6 +71,37 @@ const UPLOAD_TYPES: Record<PrivateUploadPurpose, Record<string, string[]>> = {
 
 export function createUploadStorageFromEnv(env: RuntimeEnv): UploadStorage {
   return env.MOCK_UPLOAD_PROVIDER ? createLocalUploadStorage(env) : createMinioUploadStorage(env);
+}
+
+export function createMinioCanaryStorageFromEnv(
+  env: RuntimeEnv,
+  credential: "current" | "invalid" = "current",
+): MinioCanaryStorage {
+  const { bucket, client } = minioClientFromEnv(env, credential);
+  return {
+    bucketExists: () => client.bucketExists(bucket),
+    async objectExists(key) {
+      try {
+        await client.statObject(bucket, key);
+        return true;
+      } catch (error) {
+        if (isMissingMinioObject(error)) return false;
+        throw error;
+      }
+    },
+    async get(key) {
+      const stream = await client.getObject(bucket, key);
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      return Buffer.concat(chunks);
+    },
+    async put(key, file) {
+      await client.putObject(bucket, key, file.data, file.data.byteLength, { "Content-Type": file.contentType });
+    },
+    async remove(key) {
+      await client.removeObject(bucket, key);
+    },
+  };
 }
 
 export async function createPrivateUpload(
@@ -102,27 +138,28 @@ export async function createPrivateUpload(
   await storage.put(storageKey, { contentType, data: input.file.data });
 
   try {
-    db.prepare(
+    await db.execute(
       `INSERT INTO private_uploads (
         id, owner_user_id, order_id, purpose, original_name, content_type, byte_size, storage_key, created_at
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    ).run(id, input.ownerUserId, input.orderId ?? null, input.purpose, originalName, contentType, byteSize, storageKey, now);
+      [id, input.ownerUserId, input.orderId ?? null, input.purpose, originalName, contentType, byteSize, storageKey, now],
+    );
   } catch (error) {
     await storage.remove(storageKey).catch(() => undefined);
     throw error;
   }
 
-  return getPrivateUpload(db, id);
+  return await getPrivateUpload(db, id);
 }
 
 export async function removePrivateUpload(db: AppDatabase, storage: UploadStorage, uploadId: string): Promise<void> {
-  const upload = findPrivateUpload(db, uploadId);
+  const upload = await findPrivateUpload(db, uploadId);
 
   if (!upload) {
     return;
   }
 
-  db.prepare("DELETE FROM private_uploads WHERE id = $1").run(upload.id);
+  await db.execute("DELETE FROM private_uploads WHERE id = $1", [upload.id]);
   await storage.remove(upload.storageKey).catch(() => undefined);
 }
 
@@ -131,7 +168,7 @@ export function privateUploadPath(upload: Pick<PrivateUploadRecord, "id"> | stri
   return `/uploads/${encodeURIComponent(id)}`;
 }
 
-export function requirePrivateUpload(
+export async function requirePrivateUpload(
   db: AppDatabase,
   path: string,
   input: {
@@ -140,9 +177,9 @@ export function requirePrivateUpload(
     ownerUserId?: string;
     purpose: PrivateUploadPurpose;
   },
-): PrivateUploadRecord {
+): Promise<PrivateUploadRecord> {
   const id = privateUploadIdFromPath(path);
-  const upload = id ? findPrivateUpload(db, id) : undefined;
+  const upload = id ? await findPrivateUpload(db, id) : undefined;
 
   if (
     !upload ||
@@ -156,13 +193,13 @@ export function requirePrivateUpload(
   return upload;
 }
 
-export function findPrivateUpload(db: AppDatabase, id: string): PrivateUploadRecord | undefined {
-  const row = db.prepare("SELECT * FROM private_uploads WHERE id = $1").get(id) as PrivateUploadRow | undefined;
+export async function findPrivateUpload(db: AppDatabase, id: string): Promise<PrivateUploadRecord | undefined> {
+  const row = await db.queryOne<PrivateUploadRow>("SELECT * FROM private_uploads WHERE id = $1", [id]);
   return row ? mapPrivateUpload(row) : undefined;
 }
 
-export function getPrivateUpload(db: AppDatabase, id: string): PrivateUploadRecord {
-  const upload = findPrivateUpload(db, id);
+export async function getPrivateUpload(db: AppDatabase, id: string): Promise<PrivateUploadRecord> {
+  const upload = await findPrivateUpload(db, id);
 
   if (!upload) {
     throw new Error(`Private upload not found: ${id}`);
@@ -195,16 +232,8 @@ function createLocalUploadStorage(env: RuntimeEnv): UploadStorage {
 }
 
 function createMinioUploadStorage(env: RuntimeEnv): UploadStorage {
-  const endpoint = new URL(required(env.MINIO_ENDPOINT, "MINIO_ENDPOINT"));
-  const bucket = required(env.MINIO_BUCKET, "MINIO_BUCKET");
+  const { bucket, client } = minioClientFromEnv(env, "current");
   const region = env.MINIO_REGION ?? "us-east-1";
-  const client = new MinioClient({
-    accessKey: required(env.MINIO_ACCESS_KEY, "MINIO_ACCESS_KEY"),
-    endPoint: endpoint.hostname,
-    port: endpoint.port ? Number(endpoint.port) : endpoint.protocol === "https:" ? 443 : 80,
-    secretKey: required(env.MINIO_SECRET_KEY, "MINIO_SECRET_KEY"),
-    useSSL: endpoint.protocol === "https:",
-  });
   let ready: Promise<void> | undefined;
 
   async function ensureBucket(): Promise<void> {
@@ -235,6 +264,26 @@ function createMinioUploadStorage(env: RuntimeEnv): UploadStorage {
       await client.removeObject(bucket, key);
     },
   };
+}
+
+function minioClientFromEnv(env: RuntimeEnv, credential: "current" | "invalid"): { bucket: string; client: MinioClient } {
+  const endpoint = new URL(required(env.MINIO_ENDPOINT, "MINIO_ENDPOINT"));
+  const bucket = required(env.MINIO_BUCKET, "MINIO_BUCKET");
+  return {
+    bucket,
+    client: new MinioClient({
+      accessKey: credential === "current" ? required(env.MINIO_ACCESS_KEY, "MINIO_ACCESS_KEY") : "invalid-provider-canary-access",
+      endPoint: endpoint.hostname,
+      port: endpoint.port ? Number(endpoint.port) : endpoint.protocol === "https:" ? 443 : 80,
+      secretKey: credential === "current" ? required(env.MINIO_SECRET_KEY, "MINIO_SECRET_KEY") : "invalid-provider-canary-secret",
+      useSSL: endpoint.protocol === "https:",
+    }),
+  };
+}
+
+function isMissingMinioObject(error: unknown): boolean {
+  const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+  return code === "NoSuchKey" || code === "NotFound";
 }
 
 function localUploadPath(root: string, key: string): string {

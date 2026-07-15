@@ -261,7 +261,7 @@ async function merchantRows(db: AppDatabase, query: string, like: string, limit 
        JOIN users u ON u.id = m.owner_user_id
        LEFT JOIN stores s ON s.merchant_id = m.id
        WHERE $1 = '' OR m.business_name LIKE $2 OR m.whatsapp_number LIKE $3 OR u.phone_number LIKE $4
-       ORDER BY m.created_at DESC, m.rowid DESC
+       ORDER BY m.created_at DESC, m.id DESC
        LIMIT $5`,
       [query, like, like, like, limit],
   );
@@ -312,7 +312,7 @@ async function verificationMerchantRows(db: AppDatabase): Promise<AdminVerificat
           ELSE 3
         END,
         m.created_at DESC,
-        m.rowid DESC
+        m.id DESC
        LIMIT 30`,
       [],
   );
@@ -340,7 +340,7 @@ async function orderRows(db: AppDatabase, query: string, like: string): Promise<
        JOIN merchants m ON m.id = o.merchant_id
        JOIN users b ON b.id = o.buyer_id
        WHERE $1 = '' OR o.order_number LIKE $2 OR m.business_name LIKE $3 OR b.phone_number LIKE $4
-       ORDER BY o.created_at DESC, o.rowid DESC
+       ORDER BY o.created_at DESC, o.id DESC
        LIMIT 20`,
       [query, like, like, like],
   );
@@ -374,7 +374,7 @@ async function paymentRows(db: AppDatabase, query: string, like: string): Promis
        JOIN orders o ON o.id = p.order_id
        JOIN merchants m ON m.id = o.merchant_id
        WHERE $1 = '' OR p.neo_reference LIKE $2 OR p.provider_reference LIKE $3 OR o.order_number LIKE $4 OR m.business_name LIKE $5
-       ORDER BY p.created_at DESC, p.rowid DESC
+       ORDER BY p.created_at DESC, p.id DESC
        LIMIT 20`,
       [query, like, like, like, like],
   );
@@ -435,7 +435,7 @@ async function paymentReconciliationRows(db: AppDatabase): Promise<AdminPaymentR
         SELECT latest.id
         FROM payment_receipts latest
         WHERE latest.payment_id = p.id
-        ORDER BY latest.submitted_at DESC, latest.rowid DESC
+        ORDER BY latest.submitted_at DESC, latest.id DESC
         LIMIT 1
        )
        WHERE p.status IN ('initiated', 'pending', 'failed', 'expired') OR pr.status = 'pending_review'
@@ -448,7 +448,7 @@ async function paymentReconciliationRows(db: AppDatabase): Promise<AdminPaymentR
           ELSE 4
         END,
         COALESCE(pr.submitted_at, p.updated_at) DESC,
-        p.rowid DESC
+        p.id DESC
        LIMIT 30`,
       [],
   );
@@ -489,7 +489,7 @@ async function shipmentRows(db: AppDatabase, query: string, like: string): Promi
        JOIN orders o ON o.id = s.order_id
        JOIN merchants m ON m.id = o.merchant_id
        WHERE $1 = '' OR s.tracking_number LIKE $2 OR o.order_number LIKE $3 OR m.business_name LIKE $4
-       ORDER BY s.created_at DESC, s.rowid DESC
+       ORDER BY s.created_at DESC, s.id DESC
        LIMIT 20`,
       [query, like, like, like],
   );
@@ -542,7 +542,7 @@ async function disputeRows(db: AppDatabase): Promise<AdminDisputeRow[]> {
           ELSE 5
         END,
         rc.updated_at DESC,
-        rc.rowid DESC
+        rc.id DESC
        LIMIT 30`,
       [],
   );
@@ -586,7 +586,7 @@ async function auditRows(db: AppDatabase, query: string, like: string): Promise<
       `SELECT actor_type, actor_id, action, entity_type, entity_id, created_at
        FROM audit_logs
        WHERE $1 = '' OR action LIKE $2 OR entity_type LIKE $3 OR entity_id LIKE $4 OR actor_id LIKE $5
-       ORDER BY created_at DESC, rowid DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT 20`,
       [query, like, like, like, like],
   );
@@ -628,7 +628,7 @@ async function paymentReconciliationCount(db: AppDatabase): Promise<number> {
         SELECT latest.id
         FROM payment_receipts latest
         WHERE latest.payment_id = p.id
-        ORDER BY latest.submitted_at DESC, latest.rowid DESC
+        ORDER BY latest.submitted_at DESC, latest.id DESC
         LIMIT 1
        )
        WHERE p.status IN ('initiated', 'pending', 'failed', 'expired') OR pr.status = 'pending_review'`,

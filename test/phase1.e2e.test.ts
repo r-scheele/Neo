@@ -14,10 +14,10 @@ import { createShipment, processTrackingWebhook, trackingEventsForShipment } fro
 
 test("Phase 1 backend flow completes buyer order through payment, shipment, tracking, and completion", async () => {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase1-e2e-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
 
     const buyer = await createUser(db, {
       phoneNumber: "+2348011111111",
@@ -150,8 +150,8 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
       actorId: "phase1-e2e",
     });
     const finalVariant = await getProductVariant(db, variant.id);
-    const orderLogs = auditLogsForEntity(db, "order", order.id);
-    const shipmentLogs = auditLogsForEntity(db, "shipment", shipment.id);
+    const orderLogs = await auditLogsForEntity(db, "order", order.id);
+    const shipmentLogs = await auditLogsForEntity(db, "shipment", shipment.id);
     const trackingEvents = await trackingEventsForShipment(db, shipment.id);
     const inventoryLedger = await inventoryLedgerForVariant(db, variant.id);
 
@@ -177,7 +177,7 @@ test("Phase 1 backend flow completes buyer order through payment, shipment, trac
       ["shipment.created", "shipment.status_changed", "shipment.status_changed", "shipment.status_changed"],
     );
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

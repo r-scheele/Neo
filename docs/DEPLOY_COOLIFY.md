@@ -12,9 +12,9 @@ Neo can run as one container on a VPS while managed services provide durable inf
 - Private uploads: MinIO-compatible object storage
 - Runtime database: managed Postgres
 
-Production validation requires a Postgres `DATABASE_URL`. Keep one `PROCESS_ROLE=all` instance until the remaining Phase 2 async service/test caller port is complete; separate `web` and `worker` roles are implemented but not yet released for scaling.
+Runtime validation requires a Postgres `DATABASE_URL`. The async-only database cutover is complete; separate `web` and `worker` roles are implemented, while broader scale-out remains subject to the later operational and production-readiness gates in the architecture audit.
 
-Meta, OpenAI, Paystack, Flutterwave, MinIO, Paystack bank resolution, Kwik, and Sendbox have real runtime adapters. Payout transfer execution and regulated identity verification remain deferred. Use `LOGISTICS_PROVIDER=manual` when live courier credentials are unavailable; it rejects automated dispatch instead of falling back to a test courier.
+Meta, OpenAI, Paystack, Flutterwave, MinIO, Paystack bank resolution, Kwik, and Sendbox have real runtime adapters. Payout verification, transfer execution, signed callback parsing, status polling, and provider-balance lookup have protected provider contracts, stable outbox/inbox records, and controlled test doubles, but no live payout provider is selected or certified in production; the independent payout kill switch therefore fails closed. Use `LOGISTICS_PROVIDER=manual` when live courier credentials are unavailable; it rejects automated dispatch instead of falling back to a test courier.
 
 ## Coolify application settings
 
@@ -40,6 +40,14 @@ WHATSAPP_DELIVERY_MODE=outbox
 PAYMENT_DELIVERY_MODE=outbox
 LOGISTICS_DELIVERY_MODE=outbox
 AUTOMATED_COMMERCE_WRITES_ENABLED=false
+PAYOUT_TRANSFERS_ENABLED=false
+PAYMENT_REFUNDS_ENABLED=false
+PROVIDER_CERTIFICATION_ENVIRONMENT=production-lagos-1
+META_CREDENTIAL_VERSION=meta-2026-07-a
+PAYMENT_CREDENTIAL_VERSION=paystack-2026-07-a
+LOGISTICS_CREDENTIAL_VERSION=kwik-2026-07-a
+UPLOAD_CREDENTIAL_VERSION=minio-2026-07-a
+PAYOUT_CREDENTIAL_VERSION=disabled
 
 MOCK_WHATSAPP_PROVIDER=false
 MOCK_PAYMENT_PROVIDER=false
@@ -49,7 +57,7 @@ MOCK_IDENTITY_PROVIDER=false
 MOCK_UPLOAD_PROVIDER=false
 ```
 
-Keep one `PROCESS_ROLE=all` instance. After the async caller port closes Phase 2 and the Postgres parity plus live callback drills pass in the deployed environment, web and worker replicas may be separated. Set the commerce-write kill switch to `true` only for a controlled rollout after live callback, provider-idempotency, and reconciliation drills pass.
+Keep one `PROCESS_ROLE=all` instance. After the Postgres parity plus live callback drills pass in the deployed environment, web and worker replicas may be separated. Set the commerce-write kill switch to `true` only for a controlled rollout after live callback, provider-idempotency, and reconciliation drills pass. Keep `PAYOUT_TRANSFERS_ENABLED=false`; production validation rejects it until a live payout provider exists. `PAYMENT_REFUNDS_ENABLED` is accepted by configuration, but the runtime still blocks every live refund command unless the exact environment/provider/adapter/credential/callback target has a current certification.
 
 ## SQLite cutover and rollback
 
@@ -73,6 +81,7 @@ When the three specialized origins are omitted they fall back to `APP_URL`, whic
 - Flutterwave callback: `https://api.shopwithneo.com/webhooks/flutterwave`
 - Kwik callback: `https://api.shopwithneo.com/webhooks/kwik`
 - Sendbox callback: generated from `API_URL` at `/webhooks/sendbox`
+- Payout callback: `https://api.shopwithneo.com/webhooks/payout` after a live payout adapter and its signature contract are certified
 - Meta privacy policy: `https://shopwithneo.com/privacy`
 - Meta terms of service: `https://shopwithneo.com/terms`
 - Meta user-data deletion instructions: `https://shopwithneo.com/data-deletion`
@@ -81,7 +90,7 @@ When the three specialized origins are omitted they fall back to `APP_URL`, whic
 
 Keep the same routes available on the root domain while provider dashboards are migrated. Change a provider callback only after the API hostname resolves, its certificate is valid, and its verification handshake passes; this avoids an event-delivery gap.
 
-Use the existing `META_WHATSAPP_WEBHOOK_VERIFY_TOKEN` when Meta verifies the callback. The app validates Meta signatures with `META_APP_SECRET` and Paystack signatures with the configured Paystack secret.
+Use the existing `META_WHATSAPP_WEBHOOK_VERIFY_TOKEN` when Meta verifies the callback. The app validates Meta signatures with `META_APP_SECRET` and Paystack signatures with the configured Paystack secret. The payout callback rejects requests unless the selected payout adapter verifies its provider-specific signature; the disabled production adapter accepts none.
 
 The deletion page instructs a user to send `Delete my Neo data` from their verified WhatsApp number. The OpenAI planner routes that phrase to a deterministic backend action which creates one audited, idempotent `privacy_requests` record and returns a confirmation reference; it does not automatically erase transaction or legally retained records.
 
@@ -93,7 +102,10 @@ npm run typecheck
 npm test
 npm run ai:smoke:openai
 npm run whatsapp:smoke:meta
+npm run providers:certify -- plan
 curl -fsS https://api.shopwithneo.com/ready
 ```
 
-`npm run whatsapp:smoke:meta -- --send` sends a real test message and should only be run intentionally.
+`npm run whatsapp:smoke:meta` performs only the legacy read-only Meta credential check. Its former `--send` path is disabled; evidence-producing live messages use `npm run providers:canary` with exact environment and recipient confirmation.
+
+The certification plan is read-only and does not certify a deployment. The canary command is intentionally absent from routine deployment checks because it contacts live providers and may create an external action. It refuses implicit local/test environments or missing/unversioned credential labels before provider contact. After deployment, follow [the live-provider certification runbook](PROVIDER_CERTIFICATION.md) for deliberately approved canary drills, reviewed observations, immutable recording, expiry, rotation, revocation, and rollback. Recording independently requires the evidence's embedded capability and complete target to match the current deployment; configuration changes require a new drill, not relabelled evidence. Do not enable a capability merely because its deterministic tests pass.

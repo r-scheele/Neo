@@ -1,0 +1,450 @@
+import { randomBytes } from "node:crypto";
+
+import { type AuditActor, insertAuditLogAsync } from "./audit";
+import type { AppDatabase } from "./db";
+import { createSortableId } from "./domain";
+
+export type SupportCaseSeverity = "low" | "normal" | "high" | "urgent";
+export type SupportCaseStatus = "open" | "assigned" | "closed";
+export type SupportCaseSource = "whatsapp" | "admin" | "system";
+
+export type SupportTranscriptCheckpoint = {
+  firstMessageId?: string;
+  lastMessageId?: string;
+  messageCount: number;
+  capturedAt: string;
+};
+
+export type SupportResumeState = {
+  roleContext: string;
+  currentIntent?: string;
+  state: string;
+  metadata?: unknown;
+  stateVersion: number;
+};
+
+export type SupportCaseRecord = {
+  id: string;
+  reference: string;
+  chatSessionId: string;
+  requesterUserId: string;
+  status: SupportCaseStatus;
+  reason: string;
+  severity: SupportCaseSeverity;
+  source: SupportCaseSource;
+  slaDueAt: string;
+  transcriptCheckpoint: SupportTranscriptCheckpoint;
+  resumeState: SupportResumeState;
+  openedMessageEventId?: string;
+  lastMessageEventId?: string;
+  assignedAdminUserId?: string;
+  resolutionNotes?: string;
+  createdAt: string;
+  updatedAt: string;
+  assignedAt?: string;
+  closedAt?: string;
+};
+
+export type SupportCaseEventRecord = {
+  id: string;
+  supportCaseId: string;
+  eventType: "opened" | "message_received" | "assigned" | "resumed";
+  actorType: "user" | "admin" | "system";
+  actorId: string;
+  messageEventId?: string;
+  idempotencyKey: string;
+  details: unknown;
+  createdAt: string;
+};
+
+export type SupportQueueMessage = {
+  id: string;
+  direction: "inbound" | "outbound";
+  body?: string;
+  createdAt: string;
+};
+
+export type SupportQueueItem = {
+  supportCase: SupportCaseRecord;
+  requesterPhone: string;
+  messages: SupportQueueMessage[];
+};
+
+type SupportCaseRow = {
+  id: string;
+  case_reference: string;
+  chat_session_id: string;
+  requester_user_id: string;
+  status: SupportCaseStatus;
+  reason: string;
+  severity: SupportCaseSeverity;
+  source: SupportCaseSource;
+  sla_due_at: string;
+  transcript_checkpoint_json: string;
+  resume_state_json: string;
+  opened_message_event_id: string | null;
+  last_message_event_id: string | null;
+  assigned_admin_user_id: string | null;
+  resolution_notes: string | null;
+  created_at: string;
+  updated_at: string;
+  assigned_at: string | null;
+  closed_at: string | null;
+};
+
+type SupportCaseEventRow = {
+  id: string;
+  support_case_id: string;
+  event_type: SupportCaseEventRecord["eventType"];
+  actor_type: SupportCaseEventRecord["actorType"];
+  actor_id: string;
+  message_event_id: string | null;
+  idempotency_key: string;
+  details_json: string;
+  created_at: string;
+};
+
+type SessionRow = {
+  id: string;
+  user_id: string | null;
+  role_context: string;
+  current_intent: string | null;
+  state: string;
+  metadata_json: string | null;
+  state_version: number;
+  automation_status: "active" | "paused";
+};
+
+const SLA_MS: Record<SupportCaseSeverity, number> = {
+  low: 24 * 60 * 60 * 1000,
+  normal: 8 * 60 * 60 * 1000,
+  high: 2 * 60 * 60 * 1000,
+  urgent: 30 * 60 * 1000,
+};
+
+export function isHumanSupportRequest(body: string | undefined): boolean {
+  return /\b(?:human|person|support agent|customer care|speak to someone|talk to someone|real agent|live agent)\b/i.test(body ?? "");
+}
+
+export function supportSlaDueAt(severity: SupportCaseSeverity, now = new Date()): string {
+  return new Date(now.getTime() + SLA_MS[severity]).toISOString();
+}
+
+export async function openSupportCase(
+  db: AppDatabase,
+  input: {
+    chatSessionId: string;
+    requesterUserId: string;
+    reason: string;
+    severity?: SupportCaseSeverity;
+    source?: SupportCaseSource;
+    messageEventId?: string;
+    now?: string;
+  },
+): Promise<{ supportCase: SupportCaseRecord; duplicate: boolean }> {
+  const reason = required(input.reason, "Support reason");
+  const severity = input.severity ?? "normal";
+  const source = input.source ?? "whatsapp";
+  const now = input.now ?? new Date().toISOString();
+
+  return await db.withAdvisoryLock(`support-session:${input.chatSessionId}`, async () => await db.transaction(async (transaction) => {
+    const session = await getSession(transaction, input.chatSessionId);
+    if (session.user_id && session.user_id !== input.requesterUserId) {
+      throw new Error("This support case must belong to the conversation user.");
+    }
+
+    const existing = await openSupportCaseForSession(transaction, session.id);
+    if (existing) {
+      if (input.messageEventId) {
+        await recordSupportCaseMessage(transaction, {
+          supportCaseId: existing.id,
+          actorUserId: input.requesterUserId,
+          messageEventId: input.messageEventId,
+          now,
+        });
+      }
+      if (session.automation_status !== "paused") {
+        await transaction.execute("UPDATE chat_sessions SET automation_status = 'paused' WHERE id = $1", [session.id]);
+      }
+      return { supportCase: await getSupportCase(transaction, existing.id), duplicate: true };
+    }
+
+    const transcriptCheckpoint = await buildTranscriptCheckpoint(transaction, session.id, now);
+    const resumeState: SupportResumeState = {
+      roleContext: session.role_context,
+      currentIntent: session.current_intent ?? undefined,
+      state: session.state,
+      metadata: parseOptionalJson(session.metadata_json),
+      stateVersion: session.state_version,
+    };
+    const id = createSortableId(new Date(now));
+    const reference = `NEO-SUP-${randomBytes(5).toString("hex").toUpperCase()}`;
+    const inserted = await transaction.execute(
+      `INSERT INTO support_cases (
+        id, case_reference, chat_session_id, requester_user_id, status, reason, severity, source,
+        sla_due_at, transcript_checkpoint_json, resume_state_json, opened_message_event_id,
+        last_message_event_id, assigned_admin_user_id, resolution_notes, created_at, updated_at,
+        assigned_at, closed_at
+      ) VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, $8, $9, $10, $11, $12, NULL, NULL, $13, $14, NULL, NULL)
+      ON CONFLICT DO NOTHING`,
+      [id, reference, session.id, input.requesterUserId, reason, severity, source,
+      supportSlaDueAt(severity, new Date(now)), JSON.stringify(transcriptCheckpoint), JSON.stringify(resumeState),
+      input.messageEventId ?? null, input.messageEventId ?? transcriptCheckpoint.lastMessageId ?? null, now, now],
+    );
+    if (inserted.changes !== 1) {
+      const duplicate = await openSupportCaseForSession(transaction, session.id);
+      if (duplicate) return { supportCase: duplicate, duplicate: true };
+      throw new Error("Support case could not be opened.");
+    }
+
+    await transaction.execute("UPDATE chat_sessions SET user_id = COALESCE(user_id, $1), automation_status = 'paused' WHERE id = $2", [input.requesterUserId, session.id]);
+    const supportCase = await getSupportCase(transaction, id);
+    await insertSupportCaseEvent(transaction, {
+      supportCaseId: id,
+      eventType: "opened",
+      actorType: "user",
+      actorId: input.requesterUserId,
+      messageEventId: input.messageEventId,
+      idempotencyKey: `support:${id}:opened`,
+      details: { reason, severity, source, transcriptCheckpoint, resumeState },
+      now,
+    });
+    await insertAuditLogAsync(transaction, {
+      actor: { actorType: "user", actorId: input.requesterUserId },
+      action: "support_case.opened",
+      entityType: "support_case",
+      entityId: id,
+      before: null,
+      after: supportCase,
+    });
+    return { supportCase, duplicate: false };
+  }));
+}
+
+export async function recordSupportCaseMessage(
+  db: AppDatabase,
+  input: { supportCaseId: string; actorUserId: string; messageEventId: string; now?: string },
+): Promise<SupportCaseRecord> {
+  const now = input.now ?? new Date().toISOString();
+  const supportCase = await getSupportCase(db, input.supportCaseId);
+  if (supportCase.requesterUserId !== input.actorUserId) throw new Error("This message does not belong to the support case requester.");
+  if (supportCase.status === "closed") throw new Error("This support case is already closed.");
+
+  const message = await db.queryOne<{ chat_session_id: string }>("SELECT chat_session_id FROM message_events WHERE id = $1", [input.messageEventId]);
+  if (!message || message.chat_session_id !== supportCase.chatSessionId) throw new Error("This message does not belong to the support conversation.");
+  const checkpoint = await buildTranscriptCheckpoint(db, supportCase.chatSessionId, now);
+  await db.execute(
+    "UPDATE support_cases SET transcript_checkpoint_json = $1, last_message_event_id = $2, updated_at = $3 WHERE id = $4 AND status IN ('open', 'assigned')",
+    [JSON.stringify(checkpoint), input.messageEventId, now, supportCase.id],
+  );
+  await insertSupportCaseEvent(db, {
+    supportCaseId: supportCase.id,
+    eventType: "message_received",
+    actorType: "user",
+    actorId: input.actorUserId,
+    messageEventId: input.messageEventId,
+    idempotencyKey: `support:${supportCase.id}:message:${input.messageEventId}`,
+    details: { transcriptCheckpoint: checkpoint },
+    now,
+  });
+  return await getSupportCase(db, supportCase.id);
+}
+
+export async function assignSupportCase(
+  db: AppDatabase,
+  input: { supportCaseId: string; adminUserId: string; actor: AuditActor; now?: string },
+): Promise<SupportCaseRecord> {
+  if (input.actor.actorType !== "admin" || input.actor.actorId !== input.adminUserId) throw new Error("Only the assigned admin can claim a support case.");
+  const now = input.now ?? new Date().toISOString();
+  return await db.withAdvisoryLock(`support-case:${input.supportCaseId}`, async () => await db.transaction(async (transaction) => {
+    const before = await getSupportCase(transaction, input.supportCaseId);
+    if (before.status === "closed") throw new Error("This support case is already closed.");
+    if (before.assignedAdminUserId && before.assignedAdminUserId !== input.adminUserId) throw new Error("This support case is already owned by another admin.");
+    if (before.status === "assigned") return before;
+    const changed = await transaction.execute(
+      "UPDATE support_cases SET status = 'assigned', assigned_admin_user_id = $1, assigned_at = $2, updated_at = $3 WHERE id = $4 AND status = 'open' AND assigned_admin_user_id IS NULL",
+      [input.adminUserId, now, now, before.id],
+    );
+    if (changed.changes !== 1) throw new Error("Support case ownership changed; reload and try again.");
+    const after = await getSupportCase(transaction, before.id);
+    await insertSupportCaseEvent(transaction, {
+      supportCaseId: after.id,
+      eventType: "assigned",
+      actorType: "admin",
+      actorId: input.adminUserId,
+      idempotencyKey: `support:${after.id}:assigned:${input.adminUserId}`,
+      details: { assignedAdminUserId: input.adminUserId },
+      now,
+    });
+    await insertAuditLogAsync(transaction, { actor: input.actor, action: "support_case.assigned", entityType: "support_case", entityId: after.id, before, after });
+    return after;
+  }));
+}
+
+export async function resumeSupportCase(
+  db: AppDatabase,
+  input: { supportCaseId: string; adminUserId: string; actor: AuditActor; notes: string; now?: string },
+): Promise<SupportCaseRecord> {
+  if (input.actor.actorType !== "admin" || input.actor.actorId !== input.adminUserId) throw new Error("Only an admin can resume automation.");
+  const notes = required(input.notes, "Resolution notes");
+  const now = input.now ?? new Date().toISOString();
+  return await db.withAdvisoryLock(`support-case:${input.supportCaseId}`, async () => await db.transaction(async (transaction) => {
+    const before = await getSupportCase(transaction, input.supportCaseId);
+    if (before.status === "closed") throw new Error("This support case is already closed.");
+    if (before.status !== "assigned" || before.assignedAdminUserId !== input.adminUserId) {
+      throw new Error("Claim this support case before resuming automation.");
+    }
+    const changed = await transaction.execute(
+      "UPDATE support_cases SET status = 'closed', resolution_notes = $1, closed_at = $2, updated_at = $3 WHERE id = $4 AND status = 'assigned' AND assigned_admin_user_id = $5",
+      [notes, now, now, before.id, input.adminUserId],
+    );
+    if (changed.changes !== 1) throw new Error("Support case changed; reload and try again.");
+    const stillOpen = await transaction.queryOne<{ id: string }>(
+      "SELECT id FROM support_cases WHERE chat_session_id = $1 AND status IN ('open', 'assigned') LIMIT 1",
+      [before.chatSessionId],
+    );
+    if (!stillOpen) await transaction.execute("UPDATE chat_sessions SET automation_status = 'active' WHERE id = $1", [before.chatSessionId]);
+    const after = await getSupportCase(transaction, before.id);
+    await insertSupportCaseEvent(transaction, {
+      supportCaseId: after.id,
+      eventType: "resumed",
+      actorType: "admin",
+      actorId: input.adminUserId,
+      idempotencyKey: `support:${after.id}:resumed`,
+      details: { notes, resumeState: after.resumeState },
+      now,
+    });
+    await insertAuditLogAsync(transaction, { actor: input.actor, action: "support_case.resumed", entityType: "support_case", entityId: after.id, before, after });
+    return after;
+  }));
+}
+
+export async function openSupportCaseForSession(db: AppDatabase, chatSessionId: string): Promise<SupportCaseRecord | undefined> {
+  const row = await db.queryOne<SupportCaseRow>(
+    "SELECT * FROM support_cases WHERE chat_session_id = $1 AND status IN ('open', 'assigned') ORDER BY created_at DESC, id DESC LIMIT 1",
+    [chatSessionId],
+  );
+  return row ? mapSupportCase(row) : undefined;
+}
+
+export async function supportCasesForQueue(db: AppDatabase): Promise<SupportCaseRecord[]> {
+  const rows = await db.query<SupportCaseRow>(
+    `SELECT * FROM support_cases
+     ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'assigned' THEN 1 ELSE 2 END,
+       CASE severity WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
+       sla_due_at ASC, created_at ASC, id ASC
+     LIMIT 100`,
+  );
+  return rows.map(mapSupportCase);
+}
+
+export async function supportQueueItems(db: AppDatabase): Promise<SupportQueueItem[]> {
+  const items: SupportQueueItem[] = [];
+  for (const supportCase of await supportCasesForQueue(db)) {
+    const requester = await db.queryOne<{ phone_number: string }>("SELECT phone_number FROM users WHERE id = $1", [supportCase.requesterUserId]);
+    if (!requester) throw new Error(`Support requester not found: ${supportCase.requesterUserId}`);
+    const rows = await db.query<{ id: string; direction: "inbound" | "outbound"; body: string | null; created_at: string }>(
+      `SELECT id, direction, body, created_at FROM message_events
+       WHERE chat_session_id = $1 AND created_at <= $2
+       ORDER BY created_at DESC, id DESC LIMIT 20`,
+      [supportCase.chatSessionId, supportCase.transcriptCheckpoint.capturedAt],
+    );
+    items.push({
+      supportCase,
+      requesterPhone: requester.phone_number,
+      messages: rows.reverse().map((row) => ({ id: row.id, direction: row.direction, body: row.body ?? undefined, createdAt: row.created_at })),
+    });
+  }
+  return items;
+}
+
+export async function getSupportCase(db: AppDatabase, id: string): Promise<SupportCaseRecord> {
+  const row = await db.queryOne<SupportCaseRow>("SELECT * FROM support_cases WHERE id = $1", [id]);
+  if (!row) throw new Error(`Support case not found: ${id}`);
+  return mapSupportCase(row);
+}
+
+export async function supportCaseEvents(db: AppDatabase, supportCaseId: string): Promise<SupportCaseEventRecord[]> {
+  const rows = await db.query<SupportCaseEventRow>("SELECT * FROM support_case_events WHERE support_case_id = $1 ORDER BY created_at ASC, id ASC", [supportCaseId]);
+  return rows.map((row) => ({
+    id: row.id,
+    supportCaseId: row.support_case_id,
+    eventType: row.event_type,
+    actorType: row.actor_type,
+    actorId: row.actor_id,
+    messageEventId: row.message_event_id ?? undefined,
+    idempotencyKey: row.idempotency_key,
+    details: JSON.parse(row.details_json) as unknown,
+    createdAt: row.created_at,
+  }));
+}
+
+async function insertSupportCaseEvent(
+  db: AppDatabase,
+  input: Omit<SupportCaseEventRecord, "id" | "createdAt"> & { now: string },
+): Promise<void> {
+  await db.execute(
+    `INSERT INTO support_case_events (id, support_case_id, event_type, actor_type, actor_id, message_event_id, idempotency_key, details_json, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     ON CONFLICT DO NOTHING`,
+    [createSortableId(new Date(input.now)), input.supportCaseId, input.eventType, input.actorType, input.actorId,
+    input.messageEventId ?? null, input.idempotencyKey, JSON.stringify(input.details), input.now],
+  );
+}
+
+async function getSession(db: AppDatabase, id: string): Promise<SessionRow> {
+  const row = await db.queryOne<SessionRow>("SELECT * FROM chat_sessions WHERE id = $1", [id]);
+  if (!row) throw new Error(`Chat session not found: ${id}`);
+  return row;
+}
+
+async function buildTranscriptCheckpoint(db: AppDatabase, chatSessionId: string, capturedAt: string): Promise<SupportTranscriptCheckpoint> {
+  const row = await db.queryOne<{ first_message_id: string | null; last_message_id: string | null; message_count: number }>(
+    `SELECT
+      (SELECT id FROM message_events WHERE chat_session_id = $1 ORDER BY created_at ASC, id ASC LIMIT 1) AS first_message_id,
+      (SELECT id FROM message_events WHERE chat_session_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1) AS last_message_id,
+      COUNT(*) AS message_count
+     FROM message_events WHERE chat_session_id = $3`,
+    [chatSessionId, chatSessionId, chatSessionId],
+  );
+  return {
+    firstMessageId: row?.first_message_id ?? undefined,
+    lastMessageId: row?.last_message_id ?? undefined,
+    messageCount: row?.message_count ?? 0,
+    capturedAt,
+  };
+}
+
+function mapSupportCase(row: SupportCaseRow): SupportCaseRecord {
+  return {
+    id: row.id,
+    reference: row.case_reference,
+    chatSessionId: row.chat_session_id,
+    requesterUserId: row.requester_user_id,
+    status: row.status,
+    reason: row.reason,
+    severity: row.severity,
+    source: row.source,
+    slaDueAt: row.sla_due_at,
+    transcriptCheckpoint: JSON.parse(row.transcript_checkpoint_json) as SupportTranscriptCheckpoint,
+    resumeState: JSON.parse(row.resume_state_json) as SupportResumeState,
+    openedMessageEventId: row.opened_message_event_id ?? undefined,
+    lastMessageEventId: row.last_message_event_id ?? undefined,
+    assignedAdminUserId: row.assigned_admin_user_id ?? undefined,
+    resolutionNotes: row.resolution_notes ?? undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    assignedAt: row.assigned_at ?? undefined,
+    closedAt: row.closed_at ?? undefined,
+  };
+}
+
+function parseOptionalJson(value: string | null): unknown {
+  return value ? JSON.parse(value) as unknown : undefined;
+}
+
+function required(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error(`${label} is required.`);
+  return trimmed;
+}

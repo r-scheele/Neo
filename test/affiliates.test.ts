@@ -43,8 +43,8 @@ test("creates merchant campaigns, links creator codes, and records clicks", asyn
     });
     const target = await affiliateLinkTargetByCode(db, "adaglow10");
     const click = await recordAffiliateClick(db, "adaglow10", { surface: "test" });
-    const campaignLogs = auditLogsForEntity(db, "campaign", campaign.id);
-    const linkLogs = auditLogsForEntity(db, "affiliate_link", link.id);
+    const campaignLogs = await auditLogsForEntity(db, "campaign", campaign.id);
+    const linkLogs = await auditLogsForEntity(db, "affiliate_link", link.id);
 
     assert.equal(campaign.productIds[0], fixture.productId);
     assert.equal(link.code, "adaglow10");
@@ -151,7 +151,7 @@ test("attributes an order only when the order contains a campaign product", asyn
       buyerId: buyer.id,
     });
     const events = await attributionEventsForOrder(db, order.id);
-    const orderLogs = auditLogsForEntity(db, "order", order.id);
+    const orderLogs = await auditLogsForEntity(db, "order", order.id);
 
     assert.equal((await getOrder(db, order.id)).attributionId, link.id);
     assert.equal(attributed.event.eventType, "order_created");
@@ -177,7 +177,7 @@ test("creates creator payout after attributed payment and marks it eligible afte
     const pending = await creatorPayoutForOrder(db, order.id);
 
     assert.equal(pending?.recipientType, "creator");
-    assert.equal(pending?.amount, 1_850_00);
+    assert.equal(pending?.amount, 0);
     assert.equal(pending?.paymentId, payment.id);
     assert.equal(pending?.status, "pending");
     assert.match(pending?.reason ?? "", /return window/);
@@ -188,10 +188,11 @@ test("creates creator payout after attributed payment and marks it eligible afte
     }
 
     const eligible = await creatorPayoutForOrder(db, order.id);
-    const logs = auditLogsForEntity(db, "payout", eligible?.id ?? "");
+    const logs = await auditLogsForEntity(db, "payout", eligible?.id ?? "");
 
     assert.equal(eligible?.id, pending?.id);
     assert.equal(eligible?.status, "eligible");
+    assert.equal(eligible?.amount, 1_850_00);
     assert.match(eligible?.reason ?? "", /creator commission/);
     assert.equal(logs.at(0)?.action, "payout.created");
     assert.equal(logs.at(-1)?.action, "payout.status_changed");
@@ -355,26 +356,26 @@ const testEnv: RuntimeEnv = {
 
 async function withAffiliateDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-affiliates-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
 async function withAffiliateDbAsync(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-affiliates-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }

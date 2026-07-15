@@ -76,7 +76,7 @@ test("Phase 3 buyer web fallback flow opens product, checks out, tracks, and rai
       assert.match(paidTrackingBody, /Payment confirmed/);
       assert.match(paidTrackingBody, /Report an issue/);
 
-      const deliveryAddressId = latestAddressIdForUser(db, order.buyerId);
+      const deliveryAddressId = await latestAddressIdForUser(db, order.buyerId);
       const shipment = await createShipment(db, {
         orderId: order.id,
         pickupAddressId: fixture.pickupAddressId,
@@ -123,7 +123,7 @@ test("Phase 3 buyer web fallback flow opens product, checks out, tracks, and rai
       });
       const disputeBody = await disputeResponse.text();
       const disputedOrder = await getOrder(db, order.id);
-      const returnCase = latestReturnCaseForOrder(db, order.id);
+      const returnCase = await latestReturnCaseForOrder(db, order.id);
 
       assert.equal(disputeResponse.status, 201);
       assert.match(disputeBody, /Case opened/);
@@ -132,7 +132,7 @@ test("Phase 3 buyer web fallback flow opens product, checks out, tracks, and rai
       assert.ok(returnCase);
       assert.equal(returnCase.status, "opened");
       assert.match(returnCase.evidenceUrls[0] ?? "", /^\/uploads\/[0-9a-f-]{36}$/);
-      assert.equal(auditLogsForEntity(db, "return_case", returnCase.id).at(-1)?.action, "return_case.opened");
+      assert.equal((await auditLogsForEntity(db, "return_case", returnCase.id)).at(-1)?.action, "return_case.opened");
     } finally {
       await close(server);
     }
@@ -223,25 +223,25 @@ async function createStoreFixture(db: AppDatabase) {
 
 async function withPhase3Db(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase3-e2e-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
 async function latestOrder(db: AppDatabase) {
-  const row = db.prepare("SELECT id FROM orders ORDER BY rowid DESC LIMIT 1").get() as { id: string } | undefined;
+  const row = await db.queryOne<{ id: string }>("SELECT id FROM orders ORDER BY created_at DESC, id DESC LIMIT 1");
   assert.ok(row);
   return await getOrder(db, row.id);
 }
 
-function latestAddressIdForUser(db: AppDatabase, userId: string): string {
-  const row = db.prepare("SELECT id FROM addresses WHERE user_id = ? ORDER BY rowid DESC LIMIT 1").get(userId) as { id: string } | undefined;
+async function latestAddressIdForUser(db: AppDatabase, userId: string): Promise<string> {
+  const row = await db.queryOne<{ id: string }>("SELECT id FROM addresses WHERE user_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1", [userId]);
   assert.ok(row);
   return row.id;
 }
@@ -254,7 +254,7 @@ async function buyerOrderCookieFor(db: AppDatabase, baseUrl: string, orderNumber
   });
   assert.equal(claimResponse.status, 202);
 
-  const outbound = db.prepare("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { raw_payload: string } | undefined;
+  const outbound = await db.queryOne<{ raw_payload: string }>("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
   const token = outbound ? JSON.stringify(JSON.parse(outbound.raw_payload)).match(/token=([^"\\]+)/)?.[1] : undefined;
   assert.ok(token);
 

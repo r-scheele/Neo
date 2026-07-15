@@ -7,7 +7,7 @@ const apiKey = env.OPENAI_API_KEY?.trim() || env.AI_DRAFT_API_KEY?.trim();
 if (!apiKey) throw new Error("OPENAI_API_KEY or AI_DRAFT_API_KEY is required for conversation review.");
 
 const db = openDatabase(env.DATABASE_URL);
-runMigrations(db);
+await runMigrations(db);
 
 try {
   const reviewer = createOpenAiConversationQualityReviewer({

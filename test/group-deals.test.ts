@@ -36,7 +36,7 @@ test("group deal thresholds and deadlines stay deterministic", async () => {
     const expiredPage = await groupDealPageByCode(db, deal.code, { now: new Date("2026-07-09T10:00:00.000Z") });
     assert.ok(expiredPage);
     assert.equal(expiredPage.deal.status, "expired");
-    assert.equal(auditLogsForEntity(db, "group_deal", deal.id).at(-1)?.action, "group_deal.expired");
+    assert.equal((await auditLogsForEntity(db, "group_deal", deal.id)).at(-1)?.action, "group_deal.expired");
   });
 });
 
@@ -84,7 +84,7 @@ test("group deal completion converts joined buyers to discounted orders", async 
     );
     assert.equal(completedPage.participants.every((participant) => participant.status === "converted"), true);
     assert.equal((await getProductVariant(db, fixture.variantId)).availableForSale, 3);
-    assert.equal(auditLogsForEntity(db, "group_deal", deal.id).at(-1)?.action, "group_deal.completed");
+    assert.equal((await auditLogsForEntity(db, "group_deal", deal.id)).at(-1)?.action, "group_deal.completed");
   });
 });
 
@@ -109,7 +109,7 @@ test("public group deal route supports share, success, and expiry states", async
       deadlineAt: "2099-07-08T10:00:00.000Z",
       code: "WEBX",
     });
-    db.prepare("UPDATE group_deals SET deadline_at = ? WHERE id = ?").run("2020-01-01T00:00:00.000Z", expiredDeal.id);
+    await db.execute("UPDATE group_deals SET deadline_at = $1 WHERE id = $2", ["2020-01-01T00:00:00.000Z", expiredDeal.id]);
 
     const server = createAppServer({ db, env: testEnv });
 
@@ -133,7 +133,7 @@ test("public group deal route supports share, success, and expiry states", async
       assert.match(secondBody, /Group unlocked/);
       assert.match(secondBody, /was created at the group price/);
 
-      const orderCount = (db.prepare("SELECT COUNT(*) AS count FROM orders WHERE merchant_id = ?").get(fixture.merchantId) as { count: number }).count;
+      const orderCount = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders WHERE merchant_id = $1", [fixture.merchantId]))?.count ?? 0;
       assert.equal(orderCount, 2);
 
       const expiredPage = await fetch(`${baseUrl}/deals/${expiredDeal.code}`);
@@ -256,13 +256,13 @@ function postJoin(baseUrl: string, code: string, buyerName: string, phoneNumber:
 
 async function withGroupDealDb(fn: (db: AppDatabase) => void | Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-group-deals-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }

@@ -292,7 +292,7 @@ export async function getMerchant(db: AppDatabase, id: string): Promise<Merchant
 }
 
 export async function merchantForOwner(db: AppDatabase, ownerUserId: string): Promise<MerchantRecord | undefined> {
-  const row = await db.queryOne<MerchantRow>("SELECT * FROM merchants WHERE owner_user_id = $1 ORDER BY rowid ASC LIMIT 1", [required(ownerUserId, "Owner user id")]);
+  const row = await db.queryOne<MerchantRow>("SELECT * FROM merchants WHERE owner_user_id = $1 ORDER BY created_at ASC, id ASC LIMIT 1", [required(ownerUserId, "Owner user id")]);
   return row ? mapMerchant(row) : undefined;
 }
 
@@ -307,7 +307,7 @@ export async function getStore(db: AppDatabase, id: string): Promise<StoreRecord
 }
 
 export async function storeForMerchant(db: AppDatabase, merchantId: string): Promise<StoreRecord | undefined> {
-  const row = await db.queryOne<StoreRow>("SELECT * FROM stores WHERE merchant_id = $1 ORDER BY rowid ASC LIMIT 1", [required(merchantId, "Merchant id")]);
+  const row = await db.queryOne<StoreRow>("SELECT * FROM stores WHERE merchant_id = $1 ORDER BY created_at ASC, id ASC LIMIT 1", [required(merchantId, "Merchant id")]);
   return row ? mapStore(row) : undefined;
 }
 

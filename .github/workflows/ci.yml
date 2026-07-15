@@ -21,7 +21,7 @@ jobs:
     env:
       APP_ENV: test
       APP_URL: http://localhost:3000
-      DATABASE_URL: file:/tmp/neo-ci.sqlite
+      DATABASE_URL: postgresql://neo:neo@127.0.0.1:5432/neo_test
       MOCK_WHATSAPP_PROVIDER: "true"
       MOCK_PAYMENT_PROVIDER: "true"
       MOCK_LOGISTICS_PROVIDER: "true"
@@ -48,10 +48,7 @@ jobs:
       - name: Check types
         run: npm run typecheck
 
-      - name: Verify clean migration
-        run: npm run db:migrate
-
-      - name: Run tests
+      - name: Run isolated tests
         run: npm test
 
       - name: Audit production dependencies

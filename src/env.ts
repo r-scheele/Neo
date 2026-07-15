@@ -15,6 +15,14 @@ export type RuntimeEnv = {
   POSTGRES_DATABASE_URL?: string;
   RUN_LIVE_INTEGRATION_TESTS: boolean;
   AUTOMATED_COMMERCE_WRITES_ENABLED?: boolean;
+  PAYOUT_TRANSFERS_ENABLED?: boolean;
+  PAYMENT_REFUNDS_ENABLED?: boolean;
+  PROVIDER_CERTIFICATION_ENVIRONMENT?: string;
+  META_CREDENTIAL_VERSION?: string;
+  PAYMENT_CREDENTIAL_VERSION?: string;
+  LOGISTICS_CREDENTIAL_VERSION?: string;
+  UPLOAD_CREDENTIAL_VERSION?: string;
+  PAYOUT_CREDENTIAL_VERSION?: string;
   PROCESS_ROLE?: ProcessRole;
   WHATSAPP_DELIVERY_MODE?: ProviderDeliveryMode;
   PAYMENT_DELIVERY_MODE?: ProviderDeliveryMode;
@@ -98,6 +106,12 @@ const OPTIONAL_STRING_FIELDS = [
   "PAYMENT_PROVIDER",
   "IDENTITY_PROVIDER",
   "LOGISTICS_PROVIDER",
+  "PROVIDER_CERTIFICATION_ENVIRONMENT",
+  "META_CREDENTIAL_VERSION",
+  "PAYMENT_CREDENTIAL_VERSION",
+  "LOGISTICS_CREDENTIAL_VERSION",
+  "UPLOAD_CREDENTIAL_VERSION",
+  "PAYOUT_CREDENTIAL_VERSION",
   "META_APP_ID",
   "META_APP_SECRET",
   "META_BUSINESS_ID",
@@ -177,12 +191,14 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "AUTOMATED_COMMERCE_WRITES_ENABLED",
     issues,
   );
+  const payoutTransfersEnabled = readBoolean(source.PAYOUT_TRANSFERS_ENABLED, false, "PAYOUT_TRANSFERS_ENABLED", issues);
+  const paymentRefundsEnabled = readBoolean(source.PAYMENT_REFUNDS_ENABLED, false, "PAYMENT_REFUNDS_ENABLED", issues);
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
   const defaultDeliveryMode: ProviderDeliveryMode = appEnv === "production" ? "outbox" : "direct";
   const whatsappDeliveryMode = readEnum(source.WHATSAPP_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "WHATSAPP_DELIVERY_MODE", issues);
   const paymentDeliveryMode = readEnum(source.PAYMENT_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "PAYMENT_DELIVERY_MODE", issues);
   const logisticsDeliveryMode = readEnum(source.LOGISTICS_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "LOGISTICS_DELIVERY_MODE", issues);
-  const databaseUrl = blankToUndefined(source.DATABASE_URL) ?? (appEnv === "production" ? undefined : "file:./data/neo-dev.sqlite");
+  const databaseUrl = blankToUndefined(source.DATABASE_URL) ?? blankToUndefined(source.POSTGRES_DATABASE_URL);
   const optionalStrings = readOptionalStrings(source);
   const optionalUrls = readOptionalUrls(source, issues);
   const env: RuntimeEnv = {
@@ -194,6 +210,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     DATABASE_URL: databaseUrl,
     RUN_LIVE_INTEGRATION_TESTS: runLiveIntegrationTests,
     AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
+    PAYOUT_TRANSFERS_ENABLED: payoutTransfersEnabled,
+    PAYMENT_REFUNDS_ENABLED: paymentRefundsEnabled,
     PROCESS_ROLE: processRole,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
@@ -203,16 +221,12 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     ...optionalUrls,
   };
 
-  if (appEnv === "production" && !databaseUrl) {
-    issues.push("DATABASE_URL is required when APP_ENV=production.");
+  if (!databaseUrl) {
+    issues.push("DATABASE_URL is required and must point to Postgres.");
   }
 
   if (databaseUrl && !isSupportedRuntimeDatabaseUrl(databaseUrl)) {
-    issues.push("DATABASE_URL must be a SQLite file: URL for local/test or a postgres:// URL.");
-  }
-
-  if (appEnv === "production" && databaseUrl && !/^postgres(?:ql)?:\/\//i.test(databaseUrl)) {
-    issues.push("Production DATABASE_URL must use Postgres; SQLite is not supported after the Phase 2 cutover.");
+    issues.push("DATABASE_URL must use postgres:// or postgresql://; SQLite is restricted to isolated tests and migration-source reads.");
   }
 
   if (appEnv === "production" && !env.AUTH_SESSION_SECRET) {
@@ -222,6 +236,16 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   if (appEnv === "production" && env.AUTOMATED_COMMERCE_WRITES_ENABLED
     && [env.WHATSAPP_DELIVERY_MODE, env.PAYMENT_DELIVERY_MODE, env.LOGISTICS_DELIVERY_MODE].some((mode) => mode !== "outbox")) {
     issues.push("AUTOMATED_COMMERCE_WRITES_ENABLED requires outbox delivery for WhatsApp, payments, and logistics in production.");
+  }
+
+  if (appEnv === "production" && env.PAYOUT_TRANSFERS_ENABLED) {
+    issues.push("PAYOUT_TRANSFERS_ENABLED cannot be enabled until a live payout transfer provider is configured and certified.");
+  }
+  if (appEnv === "production" && !env.PROVIDER_CERTIFICATION_ENVIRONMENT) {
+    issues.push("PROVIDER_CERTIFICATION_ENVIRONMENT is required in production so live evidence is scoped to the deployed environment.");
+  }
+  if (env.PROVIDER_CERTIFICATION_ENVIRONMENT && !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(env.PROVIDER_CERTIFICATION_ENVIRONMENT)) {
+    issues.push("PROVIDER_CERTIFICATION_ENVIRONMENT must be a non-secret deployment label.");
   }
 
   if (!env.MOCK_WHATSAPP_PROVIDER) {
@@ -286,6 +310,16 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
         issues.push(`MOCK_UPLOAD_PROVIDER=false requires ${field}.`);
       }
     }
+  }
+
+  if (appEnv === "production") {
+    requireCredentialVersion(env.META_CREDENTIAL_VERSION, "META_CREDENTIAL_VERSION", issues);
+    requireCredentialVersion(env.PAYMENT_CREDENTIAL_VERSION, "PAYMENT_CREDENTIAL_VERSION", issues);
+    if ((env.LOGISTICS_PROVIDER ?? "kwik") !== "manual") {
+      requireCredentialVersion(env.LOGISTICS_CREDENTIAL_VERSION, "LOGISTICS_CREDENTIAL_VERSION", issues);
+    }
+    requireCredentialVersion(env.UPLOAD_CREDENTIAL_VERSION, "UPLOAD_CREDENTIAL_VERSION", issues);
+    if (env.PAYOUT_TRANSFERS_ENABLED) requireCredentialVersion(env.PAYOUT_CREDENTIAL_VERSION, "PAYOUT_CREDENTIAL_VERSION", issues);
   }
 
   if (runLiveIntegrationTests) {
@@ -489,8 +523,18 @@ function blankToUndefined(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+function requireCredentialVersion(value: string | undefined, field: string, issues: string[]): void {
+  const version = blankToUndefined(value);
+  if (!version) {
+    issues.push(`${field} is required in production and must identify the deployed credential rotation without containing the credential.`);
+  } else if (/^Bearer\b|^sk_(?:live|test)|^FLWSECK|^EA[A-Za-z0-9]{20,}/i.test(version)
+    || !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(version) || version.length > 80) {
+    issues.push(`${field} must be a non-secret version label using letters, numbers, dots, colons, slashes, underscores, or hyphens.`);
+  }
+}
+
 function isSupportedRuntimeDatabaseUrl(databaseUrl: string): boolean {
-  return databaseUrl === ":memory:" || databaseUrl === "file::memory:" || databaseUrl.startsWith("file:") || /^postgres(?:ql)?:\/\//i.test(databaseUrl);
+  return /^postgres(?:ql)?:\/\//i.test(databaseUrl);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

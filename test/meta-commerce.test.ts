@@ -101,8 +101,8 @@ function catalogItem(): MetaCatalogSyncItem {
 }
 
 test("Meta catalog sync uses Neo SKUs and skips unchanged items", async () => {
-  const db = openDatabase(":memory:");
-  runMigrations(db);
+  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test" });
+  await runMigrations(db);
   try {
     const owner = await createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
     const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Abeni Bags", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active" });
@@ -121,6 +121,6 @@ test("Meta catalog sync uses Neo SKUs and skips unchanged items", async () => {
     assert.equal(calls[0]?.[0]?.productRetailerId, "ABENI-BROWN-001");
     assert.equal(calls[0]?.[0]?.price, "48000.00 NGN");
     assert.equal(calls[0]?.[0]?.inventory, 6);
-    assert.equal(metaCatalogItemForVariant(db, variant.id, "catalog-1")?.syncStatus, "synced");
-  } finally { db.close(); }
+    assert.equal((await metaCatalogItemForVariant(db, variant.id, "catalog-1"))?.syncStatus, "synced");
+  } finally { await db.close(); }
 });

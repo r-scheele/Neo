@@ -52,7 +52,7 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
       assert.equal(createProductResponse.status, 303);
       assert.equal(createProductResponse.headers.get("location"), "/seller/catalogue");
 
-      const product = db.prepare("SELECT id, status FROM products WHERE title = ?").get("Phase Four Dress") as { id: string; status: string } | undefined;
+      const product = await db.queryOne<{ id: string; status: string }>("SELECT id, status FROM products WHERE title = $1", ["Phase Four Dress"]);
       assert.ok(product);
       assert.equal(product.status, "published");
 
@@ -125,7 +125,7 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
       assert.equal(payoutResponse.status, 200);
       assert.match(payoutBody, /Payout ledger/);
       assert.match(payoutBody, new RegExp(order.orderNumber));
-      assert.match(payoutBody, /Payment is confirmed; waiting for delivery/);
+      assert.match(payoutBody, /Payment is confirmed; payout remains held until the order is completed/);
 
       const customersResponse = await fetch(`${baseUrl}/seller/customers`, { headers: { cookie } });
       const customersBody = await customersResponse.text();
@@ -143,7 +143,7 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
         body: new URLSearchParams({ buyerId: order.buyerId, csrfToken, template: "thank_you" }),
         redirect: "manual",
       });
-      const outbound = db.prepare("SELECT provider, body FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { provider: string; body: string } | undefined;
+      const outbound = await db.queryOne<{ provider: string; body: string }>("SELECT provider, body FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
 
       assert.equal(followUpResponse.status, 303);
       assert.equal(followUpResponse.headers.get("location"), "/seller/customers");
@@ -215,7 +215,7 @@ async function sellerCookieFor(db: AppDatabase, baseUrl: string, phoneNumber: st
   });
   assert.equal(claimResponse.status, 202);
 
-  const outbound = db.prepare("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { raw_payload: string } | undefined;
+  const outbound = await db.queryOne<{ raw_payload: string }>("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
   const token = outbound ? JSON.stringify(JSON.parse(outbound.raw_payload)).match(/token=([^"\\]+)/)?.[1] : undefined;
   assert.ok(token);
 
@@ -229,20 +229,20 @@ async function sellerCookieFor(db: AppDatabase, baseUrl: string, phoneNumber: st
 }
 
 async function latestOrder(db: AppDatabase) {
-  const row = db.prepare("SELECT id FROM orders ORDER BY rowid DESC LIMIT 1").get() as { id: string } | undefined;
+  const row = await db.queryOne<{ id: string }>("SELECT id FROM orders ORDER BY created_at DESC, id DESC LIMIT 1");
   assert.ok(row);
   return await getOrder(db, row.id);
 }
 
 async function withPhase4Db(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase4-e2e-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }

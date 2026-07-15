@@ -170,6 +170,7 @@ test("Paystack webhook verifies the raw-body signature before confirming payment
           reference: payment.providerReference,
           status: "success",
           amount: payment.amount,
+          fees: 390_00,
           currency: payment.currency,
           metadata: { orderId: order.id, orderNumber: order.orderNumber },
           paid_at: "2026-07-05T12:00:00.000Z",
@@ -193,6 +194,7 @@ test("Paystack webhook verifies the raw-body signature before confirming payment
       });
 
       assert.equal(result.payment.status, "confirmed");
+      assert.equal(result.payment.providerFee, 390_00);
       assert.equal(result.payment.payerName, "Ada Buyer");
       assert.equal(result.order.status, "paid");
     } finally {
@@ -227,6 +229,7 @@ test("Paystack rejects missing or mismatched amount, currency, reference, status
         { name: "wrong currency", payload: { ...base, data: { ...base.data, currency: "USD" } }, error: /currency/i },
         { name: "missing status", payload: { ...base, data: { ...base.data, status: undefined } }, error: /status/i },
         { name: "wrong status", payload: { ...base, data: { ...base.data, status: "processing" } }, error: /status/i },
+        { name: "invalid provider fee", payload: { ...base, data: { ...base.data, fees: -1 } }, error: /provider fee/i },
         { name: "missing metadata", payload: { ...base, data: { ...base.data, metadata: undefined } }, error: /metadata/i },
         { name: "wrong order id", payload: { ...base, data: { ...base.data, metadata: { ...base.data.metadata, orderId: "wrong-order" } } }, error: /order id mismatch/i },
         { name: "wrong order number", payload: { ...base, data: { ...base.data, metadata: { ...base.data.metadata, orderNumber: "NEO-WRONG" } } }, error: /order number mismatch/i },
@@ -240,11 +243,28 @@ test("Paystack rejects missing or mismatched amount, currency, reference, status
       }
       assert.equal((await paymentForOrder(db, order.id))?.status, "pending");
       assert.equal((await getOrder(db, order.id)).status, "payment_pending");
-      assert.equal((db.prepare("SELECT COUNT(*) AS count FROM payment_webhook_events").get() as { count: number }).count, 0);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payment_webhook_events"))?.count, 0);
     } finally {
       globalThis.fetch = originalFetch;
     }
   });
+});
+
+test("Paystack parses signed refund and chargeback evidence without treating it as a payment capture", () => {
+  const provider = createPaystackPaymentProvider({ secretKey: "sk_test_adjustments", baseUrl: "https://paystack.test" });
+  const parse = (payload: unknown) => {
+    const rawBody = JSON.stringify(payload);
+    return provider.parseWebhook({ rawBody, signature: createHmac("sha512", "sk_test_adjustments").update(rawBody).digest("hex") });
+  };
+  const refund = parse({ event: "refund.processed", data: { id: 71, transaction_reference: "payment-ref-1", refund_reference: "refund-ref-1", amount: 500_00, currency: "NGN" } });
+  assert.equal(refund.kind, "adjustment");
+  if (refund.kind !== "adjustment") assert.fail("Expected payment adjustment event");
+  assert.deepEqual({ type: refund.adjustmentType, status: refund.status, amount: refund.amount }, { type: "refund", status: "succeeded", amount: 500_00 });
+
+  const opened = parse({ event: "charge.dispute.create", data: { id: 72, refund_amount: 400_00, currency: "NGN", transaction: { reference: "payment-ref-1" } } });
+  assert.equal(opened.kind, "adjustment");
+  if (opened.kind !== "adjustment") assert.fail("Expected payment adjustment event");
+  assert.equal(opened.status, "opened");
 });
 
 test("Flutterwave provider initializes hosted checkout with integrity fields", async () => {
@@ -303,7 +323,8 @@ test("queued payment initialization uses one stable provider key and persists su
       actor: { actorType: "user", actorId: fixture.buyerId },
       traceId: "trace-payment-1",
     });
-    const commandRow = db.prepare("SELECT id FROM outbox_commands WHERE action_id = ?").get(payment.id) as { id: string };
+    const commandRow = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE action_id = $1", [payment.id]);
+    assert.ok(commandRow);
     const command = await getOutboxCommand<PaymentInitializeCommandPayload>(db, commandRow.id);
     assert.equal(payment.providerReference, `outbox:${command.id}`);
     const delivered = await deliverPaymentInitializationCommand(db, command, provider);
@@ -321,10 +342,11 @@ test("payment reconciliation restores a provider-success result before completin
       orderId: fixture.orderId, method: "payment_link", provider: { ...mockPaymentProvider, name: "paystack" },
       actor: { actorType: "user", actorId: fixture.buyerId }, traceId: "trace-payment-reconcile",
     });
-    const commandRow = db.prepare("SELECT id FROM outbox_commands WHERE action_id = ?").get(payment.id) as { id: string };
+    const commandRow = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE action_id = $1", [payment.id]);
+    assert.ok(commandRow);
     const response = { providerReference: "paystack-reconciled-1", method: "payment_link", status: "pending", checkoutUrl: "https://pay.test/reconciled" };
-    db.prepare("UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', provider_reference = ?, response_json = ? WHERE id = ?")
-      .run(response.providerReference, JSON.stringify(response), commandRow.id);
+    await db.execute("UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', provider_reference = $1, response_json = $2 WHERE id = $3",
+      [response.providerReference, JSON.stringify(response), commandRow.id]);
 
     const reconciled = await reconcileProviderCommandSucceeded(db, commandRow.id, {
       actor: { actorType: "admin", actorId: "ops-1" }, note: "Confirmed in Paystack dashboard",
@@ -353,7 +375,7 @@ test("Flutterwave webhook verifies HMAC, amount, currency, and duplicate event i
       const event = (amount: number) => JSON.stringify({
         id: "wbk_flutterwave_1",
         type: "charge.completed",
-        data: { id: 321, tx_ref: payment.providerReference, status: "succeeded", amount, currency: "NGN", created_at: "2026-07-12T10:00:00.000Z", customer: { name: "Ada Buyer" } },
+        data: { id: 321, tx_ref: payment.providerReference, status: "succeeded", amount, app_fee: 390, currency: "NGN", created_at: "2026-07-12T10:00:00.000Z", customer: { name: "Ada Buyer" } },
       });
       const signed = (rawBody: string) => createHmac("sha256", "flutterwave-webhook").update(rawBody).digest("base64");
 
@@ -365,6 +387,7 @@ test("Flutterwave webhook verifies HMAC, amount, currency, and duplicate event i
       const duplicate = await processPaymentWebhook(db, { provider, payload: { rawBody, signature: signed(rawBody) } });
 
       assert.equal(result.payment.status, "confirmed");
+      assert.equal(result.payment.providerFee, 390_00);
       assert.equal(result.payment.payerName, "Ada Buyer");
       assert.equal(result.order.status, "paid");
       assert.equal(duplicate.duplicate, true);
@@ -374,6 +397,24 @@ test("Flutterwave webhook verifies HMAC, amount, currency, and duplicate event i
   });
 });
 
+test("Flutterwave parses signed refund completion and chargeback lifecycle events", () => {
+  const provider = createFlutterwavePaymentProvider({ secretKey: "FLWSECK_TEST-neo", webhookSecret: "flutterwave-adjustments", baseUrl: "https://flutterwave.test/v3" });
+  const parse = (payload: unknown) => {
+    const rawBody = JSON.stringify(payload);
+    return provider.parseWebhook({ rawBody, signature: createHmac("sha256", "flutterwave-adjustments").update(rawBody).digest("base64") });
+  };
+  const refund = parse({ id: "fw-refund-event", type: "refund.completed", data: { id: 81, refund_id: "fw-refund-1", tx_ref: "fw-payment-1", status: "succeeded", amount: 25, currency: "NGN", created_at: "2026-07-15T12:00:00.000Z" } });
+  assert.equal(refund.kind, "adjustment");
+  if (refund.kind !== "adjustment") assert.fail("Expected payment adjustment event");
+  assert.equal(refund.amount, 2_500);
+  assert.equal(refund.status, "succeeded");
+
+  const chargeback = parse({ id: "fw-chargeback-event", event: "chargeback.initiated", data: { id: 82, tx_ref: "fw-payment-1", status: "initiated", amount: 25, currency: "NGN", created_at: "2026-07-15T12:01:00.000Z" } });
+  assert.equal(chargeback.kind, "adjustment");
+  if (chargeback.kind !== "adjustment") assert.fail("Expected payment adjustment event");
+  assert.equal(chargeback.status, "opened");
+});
+
 test("initiates a mock payment and links it to the order", async () => {
   await withPaymentFixture(async (db, fixture) => {
     const payment = await initiatePayment(db, {
@@ -381,8 +422,8 @@ test("initiates a mock payment and links it to the order", async () => {
       actor: { actorType: "user", actorId: fixture.buyerId },
     });
     const order = await getOrder(db, fixture.orderId);
-    const orderLogs = auditLogsForEntity(db, "order", fixture.orderId);
-    const paymentLogs = auditLogsForEntity(db, "payment", payment.id);
+    const orderLogs = await auditLogsForEntity(db, "order", fixture.orderId);
+    const paymentLogs = await auditLogsForEntity(db, "payment", payment.id);
 
     assert.equal(payment.provider, "mock");
     assert.equal(payment.method, "bank_transfer");
@@ -413,8 +454,8 @@ test("confirmed mock webhook moves payment and order to confirmed/paid", async (
         confirmedAt: "2026-07-04T12:00:00.000Z",
       },
     });
-    const paymentLogs = auditLogsForEntity(db, "payment", payment.id);
-    const orderLogs = auditLogsForEntity(db, "order", fixture.orderId);
+    const paymentLogs = await auditLogsForEntity(db, "payment", payment.id);
+    const orderLogs = await auditLogsForEntity(db, "order", fixture.orderId);
 
     assert.equal(result.duplicate, false);
     assert.equal(result.payment.status, "confirmed");
@@ -445,12 +486,13 @@ test("duplicate mock webhooks do not duplicate side effects", async () => {
     };
 
     await processPaymentWebhook(db, { payload });
-    const firstPaymentLogs = auditLogsForEntity(db, "payment", payment.id).length;
-    const firstOrderLogs = auditLogsForEntity(db, "order", fixture.orderId).length;
+    const firstPaymentLogs = (await auditLogsForEntity(db, "payment", payment.id)).length;
+    const firstOrderLogs = (await auditLogsForEntity(db, "order", fixture.orderId)).length;
     const duplicate = await processPaymentWebhook(db, { payload });
-    const secondPaymentLogs = auditLogsForEntity(db, "payment", payment.id).length;
-    const secondOrderLogs = auditLogsForEntity(db, "order", fixture.orderId).length;
-    const webhookEvents = db.prepare("SELECT COUNT(*) AS count FROM payment_webhook_events").get() as { count: number };
+    const secondPaymentLogs = (await auditLogsForEntity(db, "payment", payment.id)).length;
+    const secondOrderLogs = (await auditLogsForEntity(db, "order", fixture.orderId)).length;
+    const webhookEvents = await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payment_webhook_events");
+    assert.ok(webhookEvents);
 
     assert.equal(duplicate.duplicate, true);
     assert.equal(duplicate.payment.status, "confirmed");
@@ -501,8 +543,8 @@ test("manual reconciliation can confirm a failed payment with an admin audit rea
       paymentId: payment.id,
       reason: "Provider dashboard shows late successful settlement.",
     });
-    const paymentLogs = auditLogsForEntity(db, "payment", payment.id);
-    const orderLogs = auditLogsForEntity(db, "order", fixture.orderId);
+    const paymentLogs = await auditLogsForEntity(db, "payment", payment.id);
+    const orderLogs = await auditLogsForEntity(db, "order", fixture.orderId);
 
     assert.equal(result.payment.status, "confirmed");
     assert.equal(result.order.status, "paid");
@@ -597,7 +639,7 @@ test("buyers submit payment receipts and admins review them", async () => {
       receiptId: replacement.id,
       reason: "Bank statement matches order reference.",
     });
-    const receiptLogs = auditLogsForEntity(db, "payment_receipt", replacement.id);
+    const receiptLogs = await auditLogsForEntity(db, "payment_receipt", replacement.id);
 
     assert.equal(confirmed.receipt.status, "confirmed");
     assert.equal(confirmed.payment.status, "confirmed");
@@ -658,10 +700,10 @@ async function withPaymentFixtureAsync(
   ) => Promise<void>,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-payments-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     const buyer = await createUser(db, {
       phoneNumber: "+2348011111111",
       roles: ["buyer"],
@@ -714,7 +756,7 @@ async function withPaymentFixtureAsync(
       orderId: order.id,
     });
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -731,10 +773,10 @@ async function withPaymentFixture(
   ) => Promise<void>,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-payments-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     const buyer = await createUser(db, {
       phoneNumber: "+2348011111111",
       roles: ["buyer"],
@@ -787,7 +829,7 @@ async function withPaymentFixture(
       orderId: order.id,
     });
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }

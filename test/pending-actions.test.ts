@@ -10,8 +10,13 @@ import {
   PendingActionError,
   beginPendingActionExecution,
   completePendingAction,
+  createPendingCancelOrderAction,
   createPendingPlaceOrderAction,
   getPendingAction,
+  parsePendingActionCancellation,
+  parsePendingOrderRemedyConfirmation,
+  pendingActionCancellationId,
+  pendingOrderRemedyConfirmationId,
   type PendingPlaceOrderPayload,
 } from "../src/pending-actions";
 
@@ -86,6 +91,36 @@ test("a newly staged address invalidates the previous address-bound action", asy
   });
 });
 
+test("checkout dismissal and existing-order cancellation use distinct bound command ids", async () => {
+  await withPendingActionDb(async (db) => {
+    const fixture = await pendingActionFixture(db);
+    const checkout = await createPendingPlaceOrderAction(db, { chatSessionId: fixture.sessionId, actorUserId: fixture.buyerId, payload: fixture.payload, displayedSummary: "Checkout" });
+    assert.deepEqual(parsePendingActionCancellation(pendingActionCancellationId(checkout)), { actionId: checkout.id });
+    assert.equal(parsePendingActionCancellation(`cancel_order:${checkout.id}`), undefined);
+
+    const cancellation = await createPendingCancelOrderAction(db, {
+      chatSessionId: fixture.sessionId,
+      actorUserId: fixture.buyerId,
+      payload: {
+        buyerId: fixture.buyerId,
+        orderId: "order-1",
+        orderNumber: "NEO-20260715-ABC123",
+        expectedOrderStatus: "awaiting_payment",
+        reason: "Buyer changed their mind.",
+        expiresAt: "2099-07-14T09:00:00.000Z",
+      },
+      displayedSummary: "Cancel existing order",
+    });
+    const confirmationId = pendingOrderRemedyConfirmationId(cancellation);
+    assert.deepEqual(parsePendingOrderRemedyConfirmation(confirmationId), {
+      actionId: cancellation.id,
+      actionType: "cancel_order",
+      payloadDigest: cancellation.payloadDigest,
+    });
+    assert.equal(parsePendingActionCancellation(confirmationId), undefined);
+  });
+});
+
 async function pendingActionFixture(db: AppDatabase) {
   const buyer = await createUser(db, { phoneNumber: "+2348000000001", roles: ["buyer"] });
   const other = await createUser(db, { phoneNumber: "+2348000000002", roles: ["buyer"] });
@@ -117,9 +152,9 @@ async function pendingActionFixture(db: AppDatabase) {
 
 async function withPendingActionDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-pending-actions-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
     await db.close();

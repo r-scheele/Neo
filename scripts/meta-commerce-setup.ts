@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { openDatabase, runMigrations } from "../src/db";
 import { readEnv } from "../src/env";
 import { createMetaCatalogProviderFromEnv, syncMetaCommerceCatalog } from "../src/meta-commerce";
+import { assertProviderCertification, providerCertificationGate, providerCertificationTargetsFromEnv } from "../src/provider-certification";
 
 const env = readEnv();
 const args = new Set(process.argv.slice(2));
@@ -11,8 +12,18 @@ const catalogOnly = args.has("--catalog-only");
 const publish = args.has("--publish");
 const version = env.META_GRAPH_API_VERSION ?? "v25.0";
 const token = required(env.META_WHATSAPP_ACCESS_TOKEN, "META_WHATSAPP_ACCESS_TOKEN");
+const db = openDatabase(env.DATABASE_URL);
+await runMigrations(db);
+const certificationTargets = providerCertificationTargetsFromEnv(env, {
+  whatsapp: env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta",
+  payment: env.MOCK_PAYMENT_PROVIDER ? "mock" : env.PAYMENT_PROVIDER ?? "paystack",
+  logistics: env.MOCK_LOGISTICS_PROVIDER ? "mock" : env.LOGISTICS_PROVIDER ?? "kwik",
+  payout: "disabled",
+});
 
+try {
 if (!catalogOnly) {
+  await assertProviderCertification(db, providerCertificationGate(env, certificationTargets.whatsapp));
   const wabaId = required(env.META_WHATSAPP_BUSINESS_ACCOUNT_ID, "META_WHATSAPP_BUSINESS_ACCOUNT_ID");
   const flows = [
     { envKey: "META_WHATSAPP_ADDRESS_FLOW_ID", name: "Neo delivery address", category: "OTHER", path: "assets/whatsapp-flows/address-capture.json" },
@@ -40,18 +51,18 @@ if (!catalogOnly) {
 }
 
 if (env.META_COMMERCE_CATALOG_ID) {
-  const db = openDatabase(env.DATABASE_URL);
-  try {
-    runMigrations(db);
+    await assertProviderCertification(db, providerCertificationGate(env, certificationTargets.meta_catalogue));
     const result = await syncMetaCommerceCatalog(db, {
       appUrl: env.APP_URL,
       catalogId: env.META_COMMERCE_CATALOG_ID,
       provider: createMetaCatalogProviderFromEnv(env),
     });
     console.log(JSON.stringify({ catalogId: env.META_COMMERCE_CATALOG_ID, ...result }));
-  } finally { db.close(); }
 } else if (catalogOnly) {
   throw new Error("META_COMMERCE_CATALOG_ID is required for catalog sync.");
+}
+} finally {
+  await db.close();
 }
 
 async function findFlow(wabaId: string, name: string): Promise<{ id: string } | undefined> {

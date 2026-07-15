@@ -46,9 +46,10 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     assert.equal(published.variant?.availableForSale, 5);
 
     const pickup = await createAddress(db, { userId: sellerUser.id, recipientName: "Lagos Glow Wigs", phoneNumber: sellerPhone, line1: "2 Seller Lane", city: "Ikeja", state: "Lagos" });
-    db.prepare("UPDATE merchants SET pickup_address_id = ? WHERE id = ?").run(pickup.id, merchant.id);
+    await db.execute("UPDATE merchants SET pickup_address_id = $1 WHERE id = $2", [pickup.id, merchant.id]);
     const now = new Date().toISOString();
-    db.prepare(`INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at) VALUES (?, 'phase2-catalog', ?, 'phase2-fingerprint', 'synced', ?, ?, ?)`).run(published.variant!.id, published.variant!.sku, now, now, now);
+    await db.execute(`INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at) VALUES ($1, 'phase2-catalog', $2, 'phase2-fingerprint', 'synced', $3, $4, $5)`,
+      [published.variant!.id, published.variant!.sku, now, now, now]);
 
     const ingestBuyer = (event: Record<string, unknown>) => {
       const rawBody = JSON.stringify(event);
@@ -66,7 +67,8 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     await ingestBuyer({ eventId: "phase2-buyer-cart", providerMessageId: "phase2-buyer-cart", fromPhoneNumber: buyerPhone, messageType: "order", body: "catalog order", catalogOrder: { catalogId: "phase2-catalog", items: [{ retailerId: published.variant!.sku, quantity: 1 }] } });
     const staged = await ingestBuyer({ eventId: "phase2-buyer-address", providerMessageId: "phase2-buyer-address", fromPhoneNumber: buyerPhone, messageType: "interactive", body: "flow completed", flowResponse: { flow_type: "address", recipient_name: "Ada Buyer", line1: "4 Buyer Street", city: "Yaba", state: "Lagos" } });
     assert.equal(staged.order, undefined);
-    const action = db.prepare("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'").get() as { id: string; payload_digest: string };
+    const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'");
+    assert.ok(action);
     const ordered = await ingestBuyer({ eventId: "phase2-buyer-confirm", providerMessageId: "phase2-buyer-confirm", fromPhoneNumber: buyerPhone, messageType: "interactive", body: `confirm_order:${action.id}:${action.payload_digest}` });
     const order = await getOrder(db, ordered.order?.id ?? "");
     const payment = await paymentForOrder(db, order.id);
@@ -153,13 +155,13 @@ function testConversationPlanner(plan: { intent?: ChatIntent; roleContext?: Chat
 
 async function withPhase2Db(fn: (db: AppDatabase) => void | Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase2-e2e-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }

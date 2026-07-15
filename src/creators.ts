@@ -102,11 +102,7 @@ export async function submitCreatorPayoutAccount(
 ): Promise<CreatorRecord> {
   const before = await getCreatorProfile(db, input.creatorId);
   assertCanManageCreatorUser(input.actor, before.userId);
-
-  return await updateCreator(db, before, input.actor, "creator.payout_account_submitted", {
-    payoutAccountId: required(input.payoutAccountId, "Payout account"),
-    payoutAccountStatus: "pending",
-  });
+  throw new Error("Creator payout accounts must be created through the protected provider verification flow.");
 }
 
 export async function updateCreatorVerificationStatus(
@@ -142,9 +138,8 @@ export async function updateCreatorPayoutAccountStatus(
     throw new Error(`Invalid creator payout account status: ${input.status}`);
   }
 
-  return await updateCreator(db, await getCreatorProfile(db, input.creatorId), input.actor, "creator.payout_account_status_changed", {
-    payoutAccountStatus: input.status,
-  });
+  await getCreatorProfile(db, input.creatorId);
+  throw new Error("Creator payout review must use the payout verification review workflow.");
 }
 
 async function updateCreator(

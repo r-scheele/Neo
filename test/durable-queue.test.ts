@@ -19,7 +19,7 @@ import {
 import { openDatabase, runMigrations } from "../src/db";
 
 test("durable inbox deduplicates receipt, leases once, and recovers an expired claim", async () => {
-  const db = queueDb();
+  const db = await queueDb();
   try {
     const first = await receiveInboxEvent(db, {
       provider: "meta",
@@ -54,7 +54,7 @@ test("durable inbox deduplicates receipt, leases once, and recovers an expired c
 });
 
 test("worker restart reuses the stable outbox key so the provider can deduplicate the command", async () => {
-  const db = queueDb();
+  const db = await queueDb();
   try {
     const queued = await enqueueOutboxCommand(db, {
       commandType: "whatsapp_send",
@@ -126,7 +126,7 @@ test("worker restart reuses the stable outbox key so the provider can deduplicat
 });
 
 test("transient failures back off while ambiguous provider outcomes require reconciliation", async () => {
-  const db = queueDb();
+  const db = await queueDb();
   try {
     const inbox = (await receiveInboxEvent(db, {
       provider: "meta", eventType: "whatsapp_message", providerEventId: "retry-1", conversationKey: "phone-1",
@@ -137,7 +137,7 @@ test("transient failures back off while ambiguous provider outcomes require reco
       outbox: () => undefined,
     }, { now: "2026-07-14T10:00:00.000Z" });
     assert.equal((await getInboxEvent(db, inbox.id)).status, "retry");
-    db.prepare("UPDATE inbox_events SET next_attempt_at = ? WHERE id = ?").run("2026-07-14T10:00:01.000Z", inbox.id);
+    await db.execute("UPDATE inbox_events SET next_attempt_at = $1 WHERE id = $2", ["2026-07-14T10:00:01.000Z", inbox.id]);
     await runDurableWorkerOnce(db, {
       inbox: () => { throw new TransientProviderError("temporary planner timeout"); },
       outbox: () => undefined,
@@ -174,8 +174,8 @@ test("transient failures back off while ambiguous provider outcomes require reco
   }
 });
 
-function queueDb() {
-  const db = openDatabase("file::memory:");
-  runMigrations(db);
+async function queueDb() {
+  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  await runMigrations(db);
   return db;
 }

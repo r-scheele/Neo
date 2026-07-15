@@ -16,6 +16,7 @@ import {
   isPaymentStatus,
 } from "./domain";
 import type { RuntimeEnv } from "./env";
+import { postPaymentCaptureAllocation } from "./finance/ledger";
 import { type OrderRecord, getOrder } from "./orders";
 import { privateUploadPath, requirePrivateUpload } from "./uploads";
 
@@ -26,8 +27,10 @@ type PaymentRow = {
   method: PaymentMethod;
   status: PaymentStatus;
   amount: number;
+  provider_fee: number | null;
   currency: Currency;
   provider_reference: string;
+  provider_transaction_id: string | null;
   neo_reference: string;
   virtual_account_number: string | null;
   bank_name: string | null;
@@ -65,8 +68,10 @@ export type PaymentRecord = {
   method: PaymentMethod;
   status: PaymentStatus;
   amount: number;
+  providerFee?: number;
   currency: Currency;
   providerReference: string;
+  providerTransactionId?: string;
   neoReference: string;
   virtualAccountNumber?: string;
   bankName?: string;
@@ -106,15 +111,55 @@ export type PaymentProviderInitiation = {
 };
 
 export type PaymentWebhookEvent = {
+  kind?: "payment";
   eventId: string;
   providerReference: string;
+  providerTransactionId?: string;
   orderId?: string;
   orderNumber?: string;
   status: Extract<PaymentStatus, "confirmed" | "failed" | "expired">;
   payerName?: string;
   confirmedAt?: string;
   amount?: number;
+  providerFee?: number;
   currency?: Currency;
+  rawPayload: unknown;
+};
+
+export type PaymentAdjustmentWebhookEvent = {
+  kind: "adjustment";
+  eventId: string;
+  providerReference: string;
+  providerCaseReference: string;
+  adjustmentType: "refund" | "reversal" | "chargeback";
+  status: "pending" | "succeeded" | "failed" | "not_found" | "opened" | "won" | "lost";
+  amount: number;
+  currency: Currency;
+  occurredAt: string;
+  rawPayload: unknown;
+};
+
+export type PaymentProviderEvent = PaymentWebhookEvent | PaymentAdjustmentWebhookEvent;
+
+export type PaymentRefundResult = {
+  providerReference: string;
+  status: "pending" | "succeeded";
+  rawPayload: unknown;
+};
+
+export type PaymentProviderBalance = {
+  currency: Currency;
+  available: number;
+  observedAt: string;
+  providerReference?: string;
+};
+
+export type PaymentRefundStatusResult = {
+  providerReference: string;
+  status: "pending" | "succeeded" | "failed" | "not_found";
+  amount?: number;
+  currency?: Currency;
+  observedAt: string;
   rawPayload: unknown;
 };
 
@@ -135,7 +180,20 @@ export type PaymentProvider = {
     timeoutMs?: number;
     traceId?: string;
   }): PaymentProviderInitiation | Promise<PaymentProviderInitiation>;
-  parseWebhook(payload: unknown): PaymentWebhookEvent;
+  createRefund?(request: {
+    providerTransactionId: string;
+    providerReference: string;
+    amount: number;
+    currency: Currency;
+    reason: string;
+    idempotencyKey: string;
+    callbackUrl?: string;
+    timeoutMs?: number;
+    traceId?: string;
+  }): PaymentRefundResult | Promise<PaymentRefundResult>;
+  getRefundBalance?(currency: Currency): PaymentProviderBalance | Promise<PaymentProviderBalance>;
+  getRefundStatus?(request: { providerReference: string; idempotencyKey: string; timeoutMs?: number }): PaymentRefundStatusResult | Promise<PaymentRefundStatusResult>;
+  parseWebhook(payload: unknown): PaymentProviderEvent;
 };
 
 export type PaymentInitializeCommandPayload = {
@@ -172,6 +230,15 @@ export const mockPaymentProvider: PaymentProvider = {
       accountName: "Neo Mock Collections",
     };
   },
+  createRefund(request) {
+    return { providerReference: `mock_refund_${request.idempotencyKey}`, status: "pending", rawPayload: { accepted: true } };
+  },
+  getRefundBalance(currency) {
+    return { currency, available: Number.MAX_SAFE_INTEGER, observedAt: new Date().toISOString(), providerReference: "mock-balance" };
+  },
+  getRefundStatus(request) {
+    return { providerReference: request.providerReference, status: "pending", observedAt: new Date().toISOString(), rawPayload: { mock: true } };
+  },
   parseWebhook(payload) {
     const event = payload as Partial<PaymentWebhookEvent>;
 
@@ -189,6 +256,7 @@ export const mockPaymentProvider: PaymentProvider = {
       status: event.status,
       payerName: event.payerName,
       confirmedAt: event.confirmedAt,
+      providerFee: event.providerFee ?? (event.status === "confirmed" ? 0 : undefined),
       rawPayload: payload,
     };
   },
@@ -253,6 +321,35 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
         checkoutUrl: body.data.authorization_url,
       };
     },
+    async createRefund(request) {
+      const response = await fetch(`${baseUrl}/refund`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}`, "content-type": "application/json" },
+        body: JSON.stringify({ transaction: request.providerReference, amount: request.amount, currency: request.currency, customer_note: request.reason, merchant_note: request.idempotencyKey }),
+        signal: AbortSignal.timeout(request.timeoutMs ?? 10_000),
+      });
+      const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: { id?: number | string; refund_reference?: string; status?: string } } | undefined;
+      if (!response.ok || !body?.status || !body.data) throw new Error(`Paystack refund failed: ${body?.message ?? response.statusText}`);
+      const status = body.data.status === "processed" ? "succeeded" : "pending";
+      return { providerReference: String(body.data.refund_reference ?? body.data.id ?? request.idempotencyKey), status, rawPayload: body };
+    },
+    async getRefundBalance(currency) {
+      const response = await fetch(`${baseUrl}/balance`, { headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}` }, signal: AbortSignal.timeout(10_000) });
+      const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: Array<{ currency?: string; balance?: number }> } | undefined;
+      const item = body?.data?.find((candidate) => candidate.currency?.toUpperCase() === currency);
+      if (!response.ok || !body?.status || !item || !Number.isSafeInteger(item.balance) || item.balance! < 0) throw new Error(`Paystack balance lookup failed: ${body?.message ?? response.statusText}`);
+      return { currency, available: item.balance!, observedAt: new Date().toISOString() };
+    },
+    async getRefundStatus(request) {
+      const response = await fetch(`${baseUrl}/refund/${encodeURIComponent(request.providerReference)}`, { headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}` }, signal: AbortSignal.timeout(request.timeoutMs ?? 10_000) });
+      if (response.status === 404) return { providerReference: request.providerReference, status: "not_found", observedAt: new Date().toISOString(), rawPayload: { status: 404 } };
+      const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: { refund_reference?: string; status?: string; amount?: number; currency?: string } } | undefined;
+      if (!response.ok || !body?.status || !body.data) throw new Error(`Paystack refund status failed: ${body?.message ?? response.statusText}`);
+      const status = body.data.status === "processed" ? "succeeded" : body.data.status === "failed" || body.data.status === "needs-attention" ? "failed" : "pending";
+      const currency = body.data.currency?.toUpperCase();
+      return { providerReference: String(body.data.refund_reference ?? request.providerReference), status, amount: body.data.amount,
+        currency: currency && isCurrency(currency) ? currency : undefined, observedAt: new Date().toISOString(), rawPayload: body };
+    },
     parseWebhook(payload) {
       const { rawBody, signature } = paystackWebhookPayload(payload);
 
@@ -267,13 +364,41 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
           reference?: string;
           status?: string;
           amount?: number;
+          fees?: number;
           currency?: string;
           metadata?: { orderId?: string; orderNumber?: string };
           paid_at?: string;
           customer?: { first_name?: string; last_name?: string; email?: string };
+          transaction_reference?: string;
+          refund_reference?: string;
+          refund_amount?: number;
+          resolution?: string;
+          transaction?: { reference?: string; currency?: string; amount?: number };
         };
       };
       const eventType = required(event.event, "Paystack event type");
+      if (["refund.pending", "refund.processing", "refund.needs-attention", "refund.failed", "refund.processed"].includes(eventType)) {
+        const providerReference = required(event.data?.transaction_reference ?? event.data?.transaction?.reference, "Paystack refunded transaction reference");
+        const providerCaseReference = String(event.data?.refund_reference ?? event.data?.id ?? eventType);
+        const amount = Number(event.data?.amount ?? event.data?.refund_amount);
+        const currencyValue = required(event.data?.currency ?? event.data?.transaction?.currency, "Paystack refund currency").toUpperCase();
+        if (!Number.isSafeInteger(amount) || amount <= 0 || !isCurrency(currencyValue)) throw new Error("Paystack refund amount or currency is invalid.");
+        return { kind: "adjustment", eventId: `${eventType}:${providerCaseReference}`, providerReference, providerCaseReference,
+          adjustmentType: "refund", status: eventType === "refund.processed" ? "succeeded" : eventType === "refund.failed" || eventType === "refund.needs-attention" ? "failed" : "pending",
+          amount, currency: currencyValue, occurredAt: new Date().toISOString(), rawPayload: event };
+      }
+      if (["charge.dispute.create", "charge.dispute.resolve"].includes(eventType)) {
+        const providerReference = required(event.data?.transaction?.reference ?? event.data?.reference, "Paystack disputed transaction reference");
+        const providerCaseReference = String(event.data?.id ?? `${eventType}:${providerReference}`);
+        const amount = Number(event.data?.refund_amount ?? event.data?.amount ?? event.data?.transaction?.amount);
+        const currencyValue = required(event.data?.currency ?? event.data?.transaction?.currency, "Paystack dispute currency").toUpperCase();
+        if (!Number.isSafeInteger(amount) || amount <= 0 || !isCurrency(currencyValue)) throw new Error("Paystack dispute amount or currency is invalid.");
+        const resolution = event.data?.resolution?.toLowerCase();
+        const status = eventType === "charge.dispute.create" ? "opened" : resolution === "merchant-accepted" || resolution === "lost" ? "lost" : resolution === "won" || resolution === "declined" ? "won" : undefined;
+        if (!status) throw new Error("Unsupported Paystack dispute resolution.");
+        return { kind: "adjustment", eventId: `${eventType}:${providerCaseReference}`, providerReference, providerCaseReference,
+          adjustmentType: "chargeback", status, amount, currency: currencyValue, occurredAt: new Date().toISOString(), rawPayload: event };
+      }
       if (!["charge.success", "charge.failed"].includes(eventType)) throw new Error(`Unsupported Paystack webhook event: ${eventType}.`);
       const reference = required(event.data?.reference, "Paystack reference");
       const paystackStatus = required(event.data?.status, "Paystack transaction status");
@@ -293,12 +418,14 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
       return {
         eventId: `${eventType}:${event.data?.id ?? reference}`,
         providerReference: reference,
+        providerTransactionId: String(event.data?.id ?? reference),
         orderId,
         orderNumber,
         status,
         payerName: customerName || event.data?.customer?.email,
         confirmedAt: status === "confirmed" ? event.data?.paid_at : undefined,
         amount,
+        providerFee: event.data?.fees,
         currency: currencyValue,
         rawPayload: event,
       };
@@ -341,6 +468,36 @@ export function createFlutterwavePaymentProvider(input: { secretKey: string; web
 
       return { providerReference: txRef, method: "payment_link", status: "pending", checkoutUrl: body.data.link };
     },
+    async createRefund(request) {
+      if (!request.providerTransactionId) throw new Error("Flutterwave refund requires the provider transaction id captured from the signed payment event.");
+      const response = await fetch(`${baseUrl}/transactions/${encodeURIComponent(request.providerTransactionId)}/refund`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${secretKey}`, "content-type": "application/json", "x-idempotency-key": request.idempotencyKey, "x-trace-id": request.traceId ?? request.idempotencyKey },
+        body: JSON.stringify({ amount: request.amount / 100, comments: request.reason, callbackurl: request.callbackUrl }),
+        signal: AbortSignal.timeout(request.timeoutMs ?? 10_000),
+      });
+      const body = await response.json().catch(() => undefined) as { status?: string; message?: string; data?: { id?: number | string; refund_id?: number | string; status?: string } } | undefined;
+      if (!response.ok || body?.status !== "success" || !body.data) throw new Error(`Flutterwave refund failed: ${body?.message ?? response.statusText}`);
+      return { providerReference: String(body.data.refund_id ?? body.data.id ?? request.idempotencyKey), status: body.data.status === "succeeded" ? "succeeded" : "pending", rawPayload: body };
+    },
+    async getRefundBalance(currency) {
+      const response = await fetch(`${baseUrl}/balances/${currency}`, { headers: { authorization: `Bearer ${secretKey}` }, signal: AbortSignal.timeout(10_000) });
+      const body = await response.json().catch(() => undefined) as { status?: string; message?: string; data?: { available_balance?: number; currency?: string } } | undefined;
+      const amount = Number(body?.data?.available_balance);
+      if (!response.ok || body?.status !== "success" || !Number.isFinite(amount) || amount < 0) throw new Error(`Flutterwave balance lookup failed: ${body?.message ?? response.statusText}`);
+      return { currency, available: Math.round(amount * 100), observedAt: new Date().toISOString() };
+    },
+    async getRefundStatus(request) {
+      const response = await fetch(`${baseUrl}/refunds/${encodeURIComponent(request.providerReference)}`, { headers: { authorization: `Bearer ${secretKey}` }, signal: AbortSignal.timeout(request.timeoutMs ?? 10_000) });
+      if (response.status === 404) return { providerReference: request.providerReference, status: "not_found", observedAt: new Date().toISOString(), rawPayload: { status: 404 } };
+      const body = await response.json().catch(() => undefined) as { status?: string; message?: string; data?: { id?: string | number; status?: string; amount?: number; currency?: string } } | undefined;
+      if (!response.ok || body?.status !== "success" || !body.data) throw new Error(`Flutterwave refund status failed: ${body?.message ?? response.statusText}`);
+      const status = body.data.status === "succeeded" ? "succeeded" : body.data.status === "failed" ? "failed" : "pending";
+      const currency = body.data.currency?.toUpperCase();
+      return { providerReference: String(body.data.id ?? request.providerReference), status,
+        amount: Number.isFinite(body.data.amount) ? Math.round(body.data.amount! * 100) : undefined,
+        currency: currency && isCurrency(currency) ? currency : undefined, observedAt: new Date().toISOString(), rawPayload: body };
+    },
     parseWebhook(payload) {
       const { legacySignature, rawBody, signature } = flutterwaveWebhookPayload(payload);
 
@@ -358,26 +515,58 @@ export function createFlutterwavePaymentProvider(input: { secretKey: string; web
           reference?: string;
           status?: string;
           amount?: number | string;
+          app_fee?: number | string;
+          merchant_fee?: number | string;
           currency?: string;
           created_at?: string;
           customer?: { name?: string; email?: string };
+          flw_ref?: string;
+          refund_id?: string | number;
+          transaction_id?: string | number;
+          reason?: string;
         };
       };
       const eventType = event.type ?? event.event;
+      if (eventType === "refund.completed") {
+        const providerReference = required(event.data?.tx_ref ?? event.data?.reference, "Flutterwave refunded transaction reference");
+        const providerCaseReference = String(event.data?.refund_id ?? event.data?.id ?? event.id ?? providerReference);
+        const amount = Number(event.data?.amount);
+        const currency = required(event.data?.currency, "Flutterwave refund currency").toUpperCase();
+        if (!Number.isFinite(amount) || amount <= 0 || !isCurrency(currency)) throw new Error("Flutterwave refund amount or currency is invalid.");
+        return { kind: "adjustment", eventId: event.id ?? `${eventType}:${providerCaseReference}`, providerReference, providerCaseReference,
+          adjustmentType: "refund", status: event.data?.status === "failed" ? "failed" : "succeeded", amount: Math.round(amount * 100),
+          currency, occurredAt: event.data?.created_at ?? new Date().toISOString(), rawPayload: event };
+      }
+      if (eventType?.startsWith("chargeback.")) {
+        const providerReference = required(event.data?.tx_ref ?? event.data?.reference ?? event.data?.flw_ref, "Flutterwave disputed transaction reference");
+        const providerCaseReference = String(event.data?.id ?? event.id ?? providerReference);
+        const amount = Number(event.data?.amount);
+        const currency = required(event.data?.currency, "Flutterwave chargeback currency").toUpperCase();
+        if (!Number.isFinite(amount) || amount <= 0 || !isCurrency(currency)) throw new Error("Flutterwave chargeback amount or currency is invalid.");
+        const providerStatus = event.data?.status?.toLowerCase();
+        const status = eventType === "chargeback.initiated" ? "opened" : providerStatus === "won" || providerStatus === "declined" ? "won" : providerStatus === "lost" || providerStatus === "accepted" ? "lost" : undefined;
+        if (!status) throw new Error("Unsupported Flutterwave chargeback status.");
+        return { kind: "adjustment", eventId: event.id ?? `${eventType}:${providerCaseReference}`, providerReference, providerCaseReference,
+          adjustmentType: "chargeback", status, amount: Math.round(amount * 100), currency,
+          occurredAt: event.data?.created_at ?? new Date().toISOString(), rawPayload: event };
+      }
       if (eventType !== "charge.completed") throw new Error(`Unsupported Flutterwave webhook event: ${eventType ?? "unknown"}.`);
       const providerReference = required(event.data?.tx_ref ?? event.data?.reference, "Flutterwave transaction reference");
       const status = flutterwavePaymentStatus(event.data?.status);
       const amount = Number(event.data?.amount);
+      const providerFee = Number(event.data?.app_fee ?? event.data?.merchant_fee);
       const currency = event.data?.currency?.toUpperCase();
       if (currency && !isCurrency(currency)) throw new Error(`Unsupported Flutterwave currency: ${currency}.`);
 
       return {
         eventId: event.id ?? `${eventType}:${event.data?.id ?? providerReference}`,
         providerReference,
+        providerTransactionId: event.data?.id === undefined ? undefined : String(event.data.id),
         status,
         payerName: event.data?.customer?.name ?? event.data?.customer?.email,
         confirmedAt: status === "confirmed" ? event.data?.created_at : undefined,
         amount: Number.isFinite(amount) ? Math.round(amount * 100) : undefined,
+        providerFee: Number.isFinite(providerFee) ? Math.round(providerFee * 100) : undefined,
         currency: currency as Currency | undefined,
         rawPayload: event,
       };
@@ -497,6 +686,11 @@ export async function reconcilePaymentManually(
         before: beforeOrder,
         after: afterOrder,
       });
+      await postPaymentCaptureAllocation(transaction, {
+        order: afterOrder,
+        payment: afterPayment,
+        sourceEventId: `manual-payment-reconciliation:${afterPayment.id}`,
+      });
     }
 
     return {
@@ -523,7 +717,7 @@ export async function submitPaymentReceipt(
     }
 
     const receiptUrl = privateUploadPath(
-      requirePrivateUpload(transaction, input.receiptUrl, {
+      await requirePrivateUpload(transaction, input.receiptUrl, {
         label: "Receipt proof",
         orderId: order.id,
         ownerUserId: input.buyerId,
@@ -900,6 +1094,7 @@ export async function processPaymentWebhook(
 ): Promise<{ payment: PaymentRecord; order: OrderRecord; duplicate: boolean }> {
   const provider = input.provider ?? mockPaymentProvider;
   const event = provider.parseWebhook(input.payload);
+  if (event.kind === "adjustment") throw new Error("Payment adjustment events must use the durable adjustment processor.");
   return await processPaymentWebhookEvent(db, { provider: provider.name, event, actor: input.actor });
 }
 
@@ -910,6 +1105,9 @@ export async function processPaymentWebhookEvent(
   const providerName = input.provider;
   const event = input.event;
   const actor = input.actor ?? { actorType: "provider", actorId: providerName };
+  if (event.providerFee !== undefined && (!Number.isSafeInteger(event.providerFee) || event.providerFee < 0)) {
+    throw new Error("Payment provider fee must be a non-negative integer in minor units.");
+  }
 
   return await db.transaction(async (transaction) => {
     const duplicate = await transaction.queryOne<WebhookEventRow>(
@@ -958,11 +1156,13 @@ export async function processPaymentWebhookEvent(
 
       await transaction.execute(
         `UPDATE payments
-         SET status = $1, payer_name = $2, webhook_payload = $3, confirmed_at = $4, updated_at = $5
-         WHERE id = $6`,
+         SET status = $1, payer_name = $2, webhook_payload = $3, confirmed_at = $4, provider_fee = $5,
+             provider_transaction_id = COALESCE($6, provider_transaction_id), updated_at = $7
+         WHERE id = $8`,
         [event.status, event.payerName ?? beforePayment.payerName ?? null, JSON.stringify(event.rawPayload),
           event.status === "confirmed" ? event.confirmedAt ?? new Date().toISOString() : beforePayment.confirmedAt ?? null,
-          new Date().toISOString(), beforePayment.id],
+          event.status === "confirmed" ? event.providerFee ?? beforePayment.providerFee ?? null : beforePayment.providerFee ?? null,
+          event.providerTransactionId ?? null, new Date().toISOString(), beforePayment.id],
       );
       afterPayment = await getPayment(transaction, beforePayment.id);
       await insertAuditLogAsync(transaction, {
@@ -992,6 +1192,14 @@ export async function processPaymentWebhookEvent(
       });
     }
 
+    if (event.status === "confirmed") {
+      await postPaymentCaptureAllocation(transaction, {
+        order: afterOrder,
+        payment: afterPayment,
+        sourceEventId: `${providerName}:${event.eventId}`,
+      });
+    }
+
     return { payment: afterPayment, order: afterOrder, duplicate: false };
   });
 }
@@ -1018,19 +1226,19 @@ export async function getPaymentReceipt(db: AppDatabase, id: string): Promise<Pa
 
 export async function latestPaymentReceiptForPayment(db: AppDatabase, paymentId: string): Promise<PaymentReceiptRecord | undefined> {
   const row = await db.queryOne<PaymentReceiptRow>(
-    "SELECT * FROM payment_receipts WHERE payment_id = $1 ORDER BY submitted_at DESC, rowid DESC LIMIT 1",
+    "SELECT * FROM payment_receipts WHERE payment_id = $1 ORDER BY submitted_at DESC, id DESC LIMIT 1",
     [paymentId],
   );
   return row ? mapPaymentReceipt(row) : undefined;
 }
 
 export async function paymentReceiptsForPayment(db: AppDatabase, paymentId: string): Promise<PaymentReceiptRecord[]> {
-  return (await db.query<PaymentReceiptRow>("SELECT * FROM payment_receipts WHERE payment_id = $1 ORDER BY submitted_at DESC, rowid DESC", [paymentId]))
+  return (await db.query<PaymentReceiptRow>("SELECT * FROM payment_receipts WHERE payment_id = $1 ORDER BY submitted_at DESC, id DESC", [paymentId]))
     .map(mapPaymentReceipt);
 }
 
 export async function paymentForOrder(db: AppDatabase, orderId: string): Promise<PaymentRecord | undefined> {
-  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE order_id = $1 ORDER BY rowid DESC LIMIT 1", [orderId]);
+  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE order_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1", [orderId]);
   return row ? mapPayment(row) : undefined;
 }
 
@@ -1062,8 +1270,10 @@ function mapPayment(row: PaymentRow): PaymentRecord {
     method: row.method,
     status: row.status,
     amount: row.amount,
+    providerFee: row.provider_fee ?? undefined,
     currency: row.currency,
     providerReference: row.provider_reference,
+    providerTransactionId: row.provider_transaction_id ?? undefined,
     neoReference: row.neo_reference,
     virtualAccountNumber: row.virtual_account_number ?? undefined,
     bankName: row.bank_name ?? undefined,

@@ -215,7 +215,7 @@ test("searches only published in-stock products", async () => {
     });
     await createAndPublish(db, storeId, "Ankara Dress", "fashion", 25_000_00, 3);
 
-    const results = searchPublishedProducts(db, "Show me affordable wigs", 3);
+    const results = await searchPublishedProducts(db, "Show me affordable wigs", 3);
 
     assert.equal(results.length, 1);
     assert.equal(results[0]?.product.title, "Lagos Glow Wig");
@@ -230,15 +230,15 @@ test("catalogue title repair only removes a trailing price that matches the prod
     await createAndPublish(db, storeId, "Golden 5L Vegetable Oil", "groceries", 18_500_00, 3);
     await createAndPublish(db, storeId, "Collector Plate #12", "home", 9_000_00, 2);
 
-    const repairs = productTitlePriceRepairs(db);
+    const repairs = await productTitlePriceRepairs(db);
     assert.deepEqual(repairs.map((repair) => ({ current: repair.currentTitle, next: repair.repairedTitle })), [
       { current: "Round Pillow Case #25,000", next: "Round Pillow Case" },
     ]);
 
     await applyProductTitlePriceRepairs(db, repairs, { actorType: "system", actorId: "test-repair" });
     assert.equal((await getProduct(db, malformed.id)).title, "Round Pillow Case");
-    assert.equal(auditLogsForEntity(db, "product", malformed.id).at(-1)?.action, "product.title_price_suffix_repaired");
-    assert.equal(productTitlePriceRepairs(db).length, 0);
+    assert.equal((await auditLogsForEntity(db, "product", malformed.id)).at(-1)?.action, "product.title_price_suffix_repaired");
+    assert.equal((await productTitlePriceRepairs(db)).length, 0);
   });
 });
 
@@ -290,8 +290,8 @@ test("search filters by buyer attributes and ranks delivery/location terms", asy
       variantName: "Black size 42",
     });
 
-    const strict = searchPublishedProducts(db, "I need black sneakers size 42 budget around ₦80,000 from a verified seller", 5);
-    const delivery = searchPublishedProducts(db, "I need black sneakers size 42 under ₦80,000 from a verified seller with delivery tomorrow in Lagos", 5);
+    const strict = await searchPublishedProducts(db, "I need black sneakers size 42 budget around ₦80,000 from a verified seller", 5);
+    const delivery = await searchPublishedProducts(db, "I need black sneakers size 42 under ₦80,000 from a verified seller with delivery tomorrow in Lagos", 5);
 
     assert.deepEqual(
       strict.map((result) => result.product.title),
@@ -305,7 +305,7 @@ test("search accepts a colour stated in a conversational product title", async (
   await withCatalogue(async (db, storeId) => {
     await createAndPublish(db, storeId, "Black Leather Penny Loafers", "fashion", 42_500_00, 5);
 
-    const results = searchPublishedProducts(db, "black loafers under ₦50,000", 3);
+    const results = await searchPublishedProducts(db, "black loafers under ₦50,000", 3);
 
     assert.deepEqual(results.map((result) => result.product.title), ["Black Leather Penny Loafers"]);
   });
@@ -374,7 +374,7 @@ test("search keeps conversational catalogue results relevant across products and
 
     for (const { query, expectedTitles } of cases) {
       assert.deepEqual(
-        searchPublishedProducts(db, query, 5).map((result) => result.product.title),
+        (await searchPublishedProducts(db, query, 5)).map((result) => result.product.title),
         expectedTitles,
         query,
       );
@@ -399,7 +399,7 @@ test("seller catalogue lists all store products and updates details through owne
       actorId: "seller-1",
     });
 
-    publishProductForStore(db, storeId, product.id);
+    await publishProductForStore(db, storeId, product.id);
     await updateProductForStore(db, storeId, product.id, {
       title: "Lagos Glow Wig 12 inches",
       category: "beauty",
@@ -512,8 +512,8 @@ async function withCatalogueAsync(fn: (db: AppDatabase, storeId: string) => Prom
 
 async function openCatalogueFixture(): Promise<{ db: AppDatabase; dir: string; storeId: string }> {
   const dir = mkdtempSync(join(tmpdir(), "neo-catalogue-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
-  runMigrations(db);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  await runMigrations(db);
   const owner = await createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
   const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Ada Store", category: "general", whatsappNumber: owner.phoneNumber });
   const store = await createStore(db, { merchantId: merchant.id, name: "Ada Store", slug: `ada-store-${Math.random().toString(36).slice(2)}` });

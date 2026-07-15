@@ -1,7 +1,7 @@
 import { openDatabase, runMigrations } from "./db";
 
 const db = openDatabase();
-runMigrations(db);
-db.close();
+try { await runMigrations(db); }
+finally { await db.close(); }
 
 console.log("Database migrations applied.");

@@ -1,14 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { parentPort, type MessagePort } from "node:worker_threads";
+import { parentPort } from "node:worker_threads";
 import { Pool, types, type PoolClient } from "pg";
 
 types.setTypeParser(20, (value) => Number(value));
 
 type Request = {
   operation: "init" | "query" | "begin" | "commit" | "rollback" | "lock" | "unlock" | "close";
-  databaseUrl?: string; schema?: string; sql?: string; params?: unknown[]; transactionId?: string; key?: string; lockId?: string;
+  databaseUrl?: string;
+  schema?: string;
+  sql?: string;
+  params?: unknown[];
+  transactionId?: string;
+  key?: string;
+  lockId?: string;
   dropSchemaOnClose?: boolean;
-  requestId?: string; signal?: SharedArrayBuffer; port?: MessagePort;
+  requestId: string;
 };
 
 let pool: Pool | undefined;
@@ -23,10 +29,10 @@ parentPort?.on("message", (request: Request) => { void handle(request); });
 async function handle(request: Request): Promise<void> {
   try {
     const result = await execute(request);
-    reply(request, { ok: true, ...result });
+    parentPort?.postMessage({ ok: true, ...result, requestId: request.requestId });
   } catch (error) {
     const typed = error as Error & { code?: string };
-    reply(request, { ok: false, error: { name: typed.name, message: typed.message, code: typed.code } });
+    parentPort?.postMessage({ ok: false, error: { name: typed.name, message: typed.message, code: typed.code }, requestId: request.requestId });
   }
 }
 
@@ -73,7 +79,7 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     catch (error) { client.release(); throw error; }
   }
   if (request.operation === "unlock") {
-    const lockId = required(request.lockId ?? request.transactionId, "Lock id");
+    const lockId = required(request.lockId, "Lock id");
     const client = locks.get(lockId);
     if (!client) throw new Error("Postgres advisory lock is not active.");
     try { await client.query("SELECT pg_advisory_unlock_all()"); }
@@ -97,18 +103,16 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
   throw new Error(`Unsupported Postgres worker operation: ${request.operation}.`);
 }
 
-function reply(request: Request, response: Record<string, unknown>): void {
-  if (request.port && request.signal) {
-    request.port.postMessage(response);
-    request.port.close();
-    const state = new Int32Array(request.signal);
-    Atomics.store(state, 0, 1);
-    Atomics.notify(state, 0);
-    return;
-  }
-  parentPort?.postMessage({ ...response, requestId: request.requestId });
+function requiredPool(): Pool {
+  if (!pool) throw new Error("Postgres worker is not initialized.");
+  return pool;
 }
 
-function requiredPool(): Pool { if (!pool) throw new Error("Postgres worker is not initialized."); return pool; }
-function required(value: string | undefined, label: string): string { if (!value) throw new Error(`${label} is required.`); return value; }
-function assertIdentifier(value: string): void { if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) throw new Error("Unsafe Postgres schema name."); }
+function required(value: string | undefined, label: string): string {
+  if (!value) throw new Error(`${label} is required.`);
+  return value;
+}
+
+function assertIdentifier(value: string): void {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) throw new Error("Unsafe Postgres schema name.");
+}

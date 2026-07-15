@@ -104,7 +104,7 @@ test("audits merchant status changes", async () => {
       actorId: "ops-admin-1",
       ipAddress: "127.0.0.1",
     });
-    const logs = auditLogsForEntity(db, "merchant", merchant.id);
+    const logs = await auditLogsForEntity(db, "merchant", merchant.id);
 
     assert.equal(pending.verificationStatus, "pending");
     assert.equal(active.status, "active");
@@ -118,34 +118,21 @@ test("audits merchant status changes", async () => {
   });
 });
 
-test("applies migrations idempotently", () => {
-  withDatabase((db) => {
-    runMigrations(db);
-    const migration = db.prepare("SELECT id FROM schema_migrations WHERE id = ?").get("001_identity_core.sql") as { id: string } | undefined;
+test("applies migrations idempotently", async () => {
+  await withDatabaseAsync(async (db) => {
+    await runMigrations(db);
+    const migration = await db.queryOne<{ id: string }>("SELECT id FROM schema_migrations WHERE id = $1", ["001_identity_core.sql"]);
 
     assert.equal(migration?.id, "001_identity_core.sql");
   });
 });
 
-function withDatabase(fn: (db: AppDatabase) => void): void {
-  const dir = mkdtempSync(join(tmpdir(), "neo-sqlite-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
-
-  try {
-    runMigrations(db);
-    fn(db);
-  } finally {
-    db.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
 async function withDatabaseAsync(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-sqlite-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
     await db.close();

@@ -3,9 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
 
-export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "logistics_callback";
+export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
 export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "dead_letter";
-export type OutboxCommandType = "whatsapp_send" | "payment_initialize" | "logistics_book";
+export type OutboxCommandType = "whatsapp_send" | "payment_initialize" | "payment_refund" | "logistics_book" | "payout_transfer";
 export type OutboxStatus = "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled";
 export type DeliveryMode = "direct" | "outbox";
 
@@ -320,6 +320,8 @@ export async function replayInboxEvent(db: AppDatabase, id: string, actor: Audit
 
 export async function replayOutboxCommand(db: AppDatabase, id: string, actor: AuditActor, now: string = new Date().toISOString()): Promise<OutboxCommand> {
   const before = await getOutboxCommand(db, id);
+  if (before.commandType === "payout_transfer") throw new Error("Payout transfers require a fresh provider not-found check before replay.");
+  if (before.commandType === "payment_refund") throw new Error("Payment refunds require signed provider evidence before replay.");
   if (!['dead_letter', 'reconciling'].includes(before.status)) throw new Error("Only dead-letter or reconciling outbox commands can be replayed.");
   await db.execute(
     `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',
@@ -337,6 +339,8 @@ export async function resolveOutboxReconciliation(
   input: { outcome: "succeeded" | "failed"; providerReference?: string; actor: AuditActor; note: string; now?: string },
 ): Promise<OutboxCommand> {
   const before = await getOutboxCommand(db, id);
+  if (before.commandType === "payout_transfer") throw new Error("Payout transfers require the evidence-backed payout reconciliation flow.");
+  if (before.commandType === "payment_refund") throw new Error("Payment refunds require the evidence-backed adjustment flow.");
   if (before.status !== "reconciling") throw new Error("Only reconciling outbox commands can be resolved.");
   const note = required(input.note, "Reconciliation note");
   const now = input.now ?? new Date().toISOString();

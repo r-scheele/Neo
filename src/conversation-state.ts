@@ -29,6 +29,8 @@ export const CONVERSATION_TOOL_NAMES = [
   "create_order",
   "get_order_status",
   "initiate_payment",
+  "cancel_order",
+  "request_refund",
   "record_privacy_request",
 ] as const;
 
@@ -91,12 +93,15 @@ export type CommerceSessionState = {
     deliveryTiming?: string;
     activeProductIds: string[];
     selectedVariantId?: string;
+    cartId?: string;
+    cartVersion?: number;
     cart: ConversationCartItem[];
     requestedVariants: Array<{ size?: string; colour?: string; quantity: number }>;
   };
   activeGoals: Array<{
     type: ConversationIntentType;
-    status: "pending" | "completed";
+    status: "pending" | "suspended" | "completed";
+    checkpoint?: string;
   }>;
   unresolvedQuestions: string[];
   lastConfirmedAction?: string;
@@ -217,10 +222,11 @@ export function applyConversationDecision(
     }
   }
 
-  next.activeGoals = unique(trace.intents.map((intent) => intent.type)).map((type) => ({
+  const interpretedGoals = unique(trace.intents.map((intent) => intent.type)).map((type) => ({
     type,
-    status: completedByInterpretation(type) ? "completed" : "pending",
+    status: completedByInterpretation(type) ? "completed" as const : "pending" as const,
   }));
+  next.activeGoals = mergeGoals(next.activeGoals, interpretedGoals);
   next.unresolvedQuestions = unique([
     ...next.unresolvedQuestions,
     ...trace.missingInformation.map((item) => item.trim()).filter(Boolean),
@@ -235,6 +241,10 @@ export function syncCommerceSessionState(
     recommendations?: Array<{ productId: string }>;
     selected?: { variantId: string };
     cartItem?: ConversationCartItem;
+    cartItems?: ConversationCartItem[];
+    cartId?: string;
+    cartVersion?: number;
+    activeGoals?: CommerceSessionState["activeGoals"];
     confirmedAction?: string;
     resolvedQuestions?: string[];
     now: string;
@@ -243,10 +253,16 @@ export function syncCommerceSessionState(
   const next = structuredClone(state);
   if (input.recommendations) next.buyer.activeProductIds = unique(input.recommendations.map((item) => item.productId));
   if (input.selected) next.buyer.selectedVariantId = input.selected.variantId;
-  if (input.cartItem) {
+  if (input.cartItems) {
+    next.buyer.cart = input.cartItems;
+    if (input.cartItems.length === 1) next.buyer.quantity = input.cartItems[0]!.quantity;
+  } else if (input.cartItem) {
     next.buyer.cart = [input.cartItem];
     next.buyer.quantity = input.cartItem.quantity;
   }
+  if (input.cartId) next.buyer.cartId = input.cartId;
+  if (input.cartVersion !== undefined) next.buyer.cartVersion = input.cartVersion;
+  if (input.activeGoals) next.activeGoals = input.activeGoals;
   if (input.confirmedAction) next.lastConfirmedAction = input.confirmedAction;
   if (input.resolvedQuestions?.length) {
     const resolved = new Set(input.resolvedQuestions.map(normalizeText));
@@ -525,6 +541,15 @@ function entityChange(path: ConversationStatePath, value: string | number | unde
 
 function completedByInterpretation(type: ConversationIntentType): boolean {
   return type === "general_conversation" || type === "unknown";
+}
+
+function mergeGoals(
+  current: CommerceSessionState["activeGoals"],
+  incoming: CommerceSessionState["activeGoals"],
+): CommerceSessionState["activeGoals"] {
+  const goals = new Map(current.map((goal) => [goal.type, goal]));
+  for (const goal of incoming) goals.set(goal.type, goal);
+  return [...goals.values()];
 }
 
 function lostEstablishedBuyerState(previous: CommerceSessionState | undefined, next: CommerceSessionState): boolean {

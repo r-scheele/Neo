@@ -1,8 +1,9 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import { getMerchant } from "./commerce";
 import type { AppDatabase } from "./db";
+import { createSortableId } from "./domain";
 import type { RuntimeEnv } from "./env";
 
 export type BankOption = { code: string; name: string };
@@ -95,7 +96,7 @@ export async function submitMerchantPayoutAccount(db: AppDatabase, input: { merc
   if (resolved.accountNumber !== accountNumber || resolved.bankCode !== bankCode) throw new Error("Resolved account details did not match the request.");
 
   const now = new Date().toISOString();
-  const id = randomUUID();
+  const id = createSortableId();
   return await db.transaction(async (transaction) => {
     await transaction.execute(
       `INSERT INTO merchant_payout_accounts (id, merchant_id, provider, bank_code, bank_name, account_number_encrypted, account_number_last4, resolved_account_name, provider_reference, status, confirmed_at, created_at, updated_at)
@@ -157,11 +158,11 @@ export async function confirmMerchantPayoutAccount(db: AppDatabase, input: { mer
 }
 
 export async function payoutAccountsForMerchant(db: AppDatabase, merchantId: string): Promise<MerchantPayoutAccount[]> {
-  return (await db.query<PayoutAccountRow>("SELECT * FROM merchant_payout_accounts WHERE merchant_id = $1 ORDER BY rowid DESC", [merchantId])).map(mapAccount);
+  return (await db.query<PayoutAccountRow>("SELECT * FROM merchant_payout_accounts WHERE merchant_id = $1 ORDER BY created_at DESC, id DESC", [merchantId])).map(mapAccount);
 }
 
 export async function activePayoutAccountForMerchant(db: AppDatabase, merchantId: string): Promise<MerchantPayoutAccount | undefined> {
-  const row = await db.queryOne<PayoutAccountRow>("SELECT * FROM merchant_payout_accounts WHERE merchant_id = $1 AND status = 'confirmed' ORDER BY rowid DESC LIMIT 1", [merchantId]);
+  const row = await db.queryOne<PayoutAccountRow>("SELECT * FROM merchant_payout_accounts WHERE merchant_id = $1 AND status = 'confirmed' ORDER BY created_at DESC, id DESC LIMIT 1", [merchantId]);
   return row ? mapAccount(row) : undefined;
 }
 

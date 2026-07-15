@@ -382,7 +382,7 @@ export async function recordAttributionEvent(
 
 export async function attributionEventsForOrder(db: AppDatabase, orderId: string): Promise<AttributionEventRecord[]> {
   const rows = await db.query<AttributionEventRow>(
-    "SELECT * FROM attribution_events WHERE order_id = $1 ORDER BY rowid ASC",
+    "SELECT * FROM attribution_events WHERE order_id = $1 ORDER BY created_at ASC, id ASC",
     [required(orderId, "Order id")],
   );
   return rows.map(mapAttributionEvent);

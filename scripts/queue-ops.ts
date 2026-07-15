@@ -8,7 +8,7 @@ const actorId = process.argv.find((value) => value.startsWith("--actor="))?.slic
 const providerReference = process.argv.find((value) => value.startsWith("--provider-reference="))?.slice("--provider-reference=".length);
 const note = process.argv.find((value) => value.startsWith("--note="))?.slice("--note=".length) || "Operator reconciliation";
 const db = openDatabase(readEnv().DATABASE_URL);
-runMigrations(db);
+await runMigrations(db);
 
 try {
   if (command === "inspect") {

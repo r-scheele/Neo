@@ -12,7 +12,7 @@ import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createAppServer } from "../src/dev-server";
 import { latestReturnCaseForOrder } from "../src/disputes";
 import type { RuntimeEnv } from "../src/env";
-import { getOrder } from "../src/orders";
+import { getOrder, transitionOrderStatus } from "../src/orders";
 import { paymentForOrder, processPaymentWebhook } from "../src/payments";
 import { payoutLedgerForMerchant } from "../src/payouts";
 import { createShipment, processTrackingWebhook } from "../src/shipments";
@@ -109,7 +109,7 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
       });
       assert.equal(disputeResponse.status, 201);
 
-      const returnCase = latestReturnCaseForOrder(db, disputedCheckout.order.id);
+      const returnCase = await latestReturnCaseForOrder(db, disputedCheckout.order.id);
       assert.ok(returnCase);
 
       const disputePage = await fetch(`${baseUrl}/admin/disputes`, { headers: { cookie } });
@@ -132,7 +132,7 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
         redirect: "manual",
       });
       assert.equal(disputeDecisionResponse.status, 303);
-      assert.equal(latestReturnCaseForOrder(db, disputedCheckout.order.id)?.status, "approved");
+      assert.equal((await latestReturnCaseForOrder(db, disputedCheckout.order.id))?.status, "approved");
 
       const normalCheckout = await createConfirmedCheckout(db, merchant, "+2348095550003", "normal");
       await deliverOrder(db, normalCheckout.order.id, merchant.pickupAddressId, normalCheckout.deliveryAddressId);
@@ -157,9 +157,9 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
       assert.match(riskBody, /Risk Review Gadgets/);
       assert.match(riskBody, /Payouts held/);
 
-      assert.equal(auditLogsForEntity(db, "merchant", merchant.merchantId).at(-1)?.action, "merchant.verification_status_changed");
-      assert.equal(auditLogsForEntity(db, "payment", disputedCheckout.payment.id).at(-1)?.action, "payment.reconciled_by_admin");
-      assert.equal(auditLogsForEntity(db, "return_case", returnCase.id).at(-1)?.action, "return_case.status_changed");
+      assert.equal((await auditLogsForEntity(db, "merchant", merchant.merchantId)).at(-1)?.action, "merchant.verification_status_changed");
+      assert.equal((await auditLogsForEntity(db, "payment", disputedCheckout.payment.id)).at(-1)?.action, "payment.reconciled_by_admin");
+      assert.equal((await auditLogsForEntity(db, "return_case", returnCase.id)).at(-1)?.action, "return_case.status_changed");
     } finally {
       await close(server);
     }
@@ -256,7 +256,7 @@ async function createMerchantFixture(
 }
 
 async function createCheckout(db: AppDatabase, fixture: Awaited<ReturnType<typeof createMerchantFixture>>, phoneNumber: string, suffix: string) {
-  const productPage = getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+  const productPage = await getPublicProductPage(db, fixture.storeSlug, fixture.productId);
   assert.ok(productPage);
   return await submitCheckout(db, productPage, {
     buyerName: `Phase Buyer ${suffix}`,
@@ -297,6 +297,7 @@ async function deliverOrder(db: AppDatabase, orderId: string, pickupAddressId: s
       description: "Delivered to buyer",
     },
   });
+  await transitionOrderStatus(db, orderId, "completed", { actorType: "system", actorId: "phase5-e2e" });
 }
 
 async function adminCookieFor(db: AppDatabase, baseUrl: string, phoneNumber: string): Promise<string> {
@@ -307,7 +308,7 @@ async function adminCookieFor(db: AppDatabase, baseUrl: string, phoneNumber: str
   });
   assert.equal(claimResponse.status, 202);
 
-  const outbound = db.prepare("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { raw_payload: string } | undefined;
+  const outbound = await db.queryOne<{ raw_payload: string }>("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
   const token = outbound ? JSON.stringify(JSON.parse(outbound.raw_payload)).match(/token=([^"\\]+)/)?.[1] : undefined;
   assert.ok(token);
 
@@ -328,7 +329,7 @@ async function buyerOrderCookieFor(db: AppDatabase, baseUrl: string, orderNumber
   });
   assert.equal(claimResponse.status, 202);
 
-  const outbound = db.prepare("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY rowid DESC LIMIT 1").get() as { raw_payload: string } | undefined;
+  const outbound = await db.queryOne<{ raw_payload: string }>("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
   const token = outbound ? JSON.stringify(JSON.parse(outbound.raw_payload)).match(/token=([^"\\]+)/)?.[1] : undefined;
   assert.ok(token);
 
@@ -343,13 +344,13 @@ async function buyerOrderCookieFor(db: AppDatabase, baseUrl: string, orderNumber
 
 async function withPhase5Db(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase5-e2e-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }

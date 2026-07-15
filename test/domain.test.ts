@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   createAuditStamp,
   createOrderReference,
+  createSortableId,
   formatMoney,
   isCreatorPayoutAccountStatus,
   isCreatorVerificationStatus,
@@ -119,4 +120,13 @@ test("creates audit stamps with ISO timestamps", () => {
     actorId: "phase-runner",
     createdAt: "2026-07-04T10:20:30.000Z",
   });
+});
+
+test("creates sortable UUIDs for records that share a timestamp", () => {
+  const timestamp = new Date("2026-07-15T10:20:30.000Z");
+  const first = createSortableId(timestamp);
+  const second = createSortableId(timestamp);
+
+  assert.match(first, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(first < second, true);
 });

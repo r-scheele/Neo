@@ -6,8 +6,19 @@ import { apiUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv
 import { createIdentityProviderFromEnv, type IdentityProvider } from "./identity";
 import { createObservability, type Observability } from "./observability";
 import { createPaymentProviderFromEnv, type PaymentProvider } from "./payments";
+import { createPayoutProviderFromEnv, type PayoutProvider } from "./payout-provider";
+import {
+  createCertifiedLogisticsProvider,
+  createCertifiedPaymentProvider,
+  createCertifiedPayoutProvider,
+  createCertifiedUploadStorage,
+  createCertifiedWhatsAppProvider,
+  providerCertificationGate,
+  providerCertificationHealth,
+  providerCertificationTargetsFromEnv,
+} from "./provider-certification";
 import { createLogisticsProviderFromEnv, type LogisticsProvider } from "./shipments";
-import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCallback, receiveWhatsAppCallback, WebhookReceiptError } from "./provider-runtime";
+import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCallback, receivePayoutCallback, receiveWhatsAppCallback, WebhookReceiptError } from "./provider-runtime";
 import { consumeRateLimit, type RateLimitRule } from "./rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "./uploads";
 import { renderDocumentationHomePage, webResponseForRequest } from "./web";
@@ -23,17 +34,30 @@ const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider } = {}) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider }) {
   const env = input.env ?? readEnv();
-  const db = input.db ?? openDatabase(env.DATABASE_URL);
-  const ownsDb = !input.db;
+  const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
-  const uploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
+  const rawUploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
   const identityProvider = input.identityProvider ?? createIdentityProviderFromEnv(env);
-  const logisticsProvider = input.logisticsProvider ?? createLogisticsProviderFromEnv(env);
-  const whatsappProvider = input.whatsappProvider ?? whatsappProviderForEnv(env) ?? mockWhatsAppProvider;
-  const paymentProvider = input.paymentProvider ?? createPaymentProviderFromEnv(env);
-  runMigrations(db);
+  const rawPayoutProvider = input.payoutProvider ?? createPayoutProviderFromEnv(env);
+  const rawLogisticsProvider = input.logisticsProvider ?? createLogisticsProviderFromEnv(env);
+  const rawWhatsAppProvider = input.whatsappProvider ?? whatsappProviderForEnv(env) ?? mockWhatsAppProvider;
+  const rawPaymentProvider = input.paymentProvider ?? createPaymentProviderFromEnv(env);
+  const certificationTargets = providerCertificationTargetsFromEnv(env, {
+    whatsapp: rawWhatsAppProvider.name,
+    payment: rawPaymentProvider.name,
+    logistics: rawLogisticsProvider.name,
+    payout: rawPayoutProvider.name,
+  });
+  const uploadStorage = createCertifiedUploadStorage(db, rawUploadStorage, providerCertificationGate(env, certificationTargets.object_storage));
+  const payoutProvider = createCertifiedPayoutProvider(db, rawPayoutProvider, providerCertificationGate(env, certificationTargets.payout));
+  const logisticsProvider = createCertifiedLogisticsProvider(db, rawLogisticsProvider, providerCertificationGate(env, certificationTargets.logistics));
+  const whatsappProvider = createCertifiedWhatsAppProvider(db, rawWhatsAppProvider, providerCertificationGate(env, certificationTargets.whatsapp));
+  const paymentProvider = createCertifiedPaymentProvider(db, rawPaymentProvider, {
+    payment: providerCertificationGate(env, certificationTargets.payment),
+    refund: providerCertificationGate(env, certificationTargets.refund),
+  });
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     whatsappProvider,
     paymentProvider,
@@ -47,6 +71,10 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
     addressFlowId: env.META_WHATSAPP_ADDRESS_FLOW_ID,
     verificationFlowId: env.META_WHATSAPP_VERIFICATION_FLOW_ID,
     identityHashSecret: env.AUTH_SESSION_SECRET,
+    payoutProvider,
+    payoutTransfersEnabled: env.PAYOUT_TRANSFERS_ENABLED,
+    paymentRefundsEnabled: env.PAYMENT_REFUNDS_ENABLED,
+    payoutEncryptionSecret: env.AUTH_SESSION_SECRET,
     automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? env.APP_ENV !== "production",
   });
   let workerRunning = false;
@@ -144,6 +172,7 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
           JSON.stringify({
             ok: true,
             configured: providerConfiguration(env),
+            certification: await providerCertificationHealth(db, env, certificationTargets),
             observed: observability.providerHealth(),
           }),
         );
@@ -185,6 +214,22 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
           const status = error instanceof WebhookReceiptError ? error.status : 400;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status, error });
           send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed WhatsApp event." }));
+        }
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/webhooks/payout") {
+        const rawBody = await readBody(request);
+        const signature = headerValue(request.headers["x-neo-payout-signature"]);
+        try {
+          const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "payout", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
+        } catch (error) {
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "payout", status, error });
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed payout event." }));
         }
         return;
       }
@@ -275,6 +320,8 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
         contentType,
         uploadStorage,
         identityProvider,
+        payoutProvider,
+        paymentProvider,
         logisticsProvider,
         whatsappProvider,
       });
@@ -292,9 +339,6 @@ export function createAppServer(input: { db?: AppDatabase; env?: RuntimeEnv; obs
     }
   });
 
-  if (ownsDb) {
-    server.on("close", () => { void db.close(); });
-  }
   const originalClose = server.close.bind(server);
   server.close = ((callback?: (error?: Error) => void) => {
     shuttingDown = true;
@@ -331,7 +375,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const env = readEnv();
   const port = Number.parseInt(process.env.PORT ?? "3000", 10);
   const host = process.env.HOST?.trim() || "0.0.0.0";
-  const server = createAppServer({ env });
+  const db = openDatabase(env.DATABASE_URL);
+  try { await runMigrations(db); }
+  catch (error) { await db.close(); throw error; }
+  const server = createAppServer({ db, env });
+  server.once("close", () => { void db.close(); });
 
   if (env.PROCESS_ROLE === "worker") {
     console.log("Neo durable worker running without an HTTP listener.");
@@ -433,6 +481,8 @@ function rateLimitRule(method: string | undefined, pathname: string): RateLimitR
   if (method === "POST" && pathname === "/webhooks/paystack") {
     return WEBHOOK_RATE_LIMIT;
   }
+
+  if (method === "POST" && pathname === "/webhooks/payout") return WEBHOOK_RATE_LIMIT;
 
   if (method === "POST" && pathname === "/webhooks/flutterwave") return WEBHOOK_RATE_LIMIT;
 

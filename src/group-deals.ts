@@ -520,7 +520,7 @@ async function participantForBuyer(db: AppDatabase, groupDealId: string, buyerId
 
 async function participantsForDeal(db: AppDatabase, groupDealId: string): Promise<GroupDealParticipantRecord[]> {
   const rows = await db.query<GroupDealParticipantRow>(
-    "SELECT * FROM group_deal_participants WHERE group_deal_id = $1 ORDER BY joined_at ASC, rowid ASC",
+    "SELECT * FROM group_deal_participants WHERE group_deal_id = $1 ORDER BY joined_at ASC, id ASC",
     [groupDealId],
   );
   return rows.map(mapParticipant);

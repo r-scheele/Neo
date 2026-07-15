@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 
-import { insertAuditLog } from "./audit";
-import { getAffiliateCampaign, getAffiliateLink, type CampaignRecord } from "./affiliates";
-import { runInTransaction, type AppDatabase } from "./db";
+import { insertAuditLogAsync } from "./audit";
+import { getAffiliateCampaign, getAffiliateLink } from "./affiliates";
+import type { AppDatabase } from "./db";
 import { latestReturnCaseForOrder } from "./disputes";
 import {
   type Currency,
@@ -12,7 +12,17 @@ import {
   isPayoutRecipientType,
   isPayoutStatus,
 } from "./domain";
-import { getOrder, type OrderItemRecord, type OrderRecord, ordersForMerchant } from "./orders";
+import {
+  settlementAllocationAuditSnapshot,
+  type SettlementAllocation,
+} from "./finance/settlement-policy";
+import {
+  calculateCreatorCommission,
+  ensurePaymentSettlement,
+  recipientSettlementBalance,
+  settlementRecoveryAllocatedForPayment,
+} from "./finance/ledger";
+import { getOrder, type OrderRecord, ordersForMerchant } from "./orders";
 import { type PaymentRecord, paymentForOrder } from "./payments";
 import { payoutHoldReasonForMerchant } from "./risk";
 
@@ -61,25 +71,26 @@ export type PayoutLedger = {
   totals: Partial<Record<PayoutStatus, number>>;
 };
 
+export { calculateCreatorCommission } from "./finance/ledger";
+
 export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: string): Promise<PayoutLedger> {
   // ponytail: sync-on-read is enough for MVP; move to payment/dispute jobs when payout volume matters.
   const riskHoldReason = await payoutHoldReasonForMerchant(db, merchantId);
-  const items = (await Promise.all((await ordersForMerchant(db, merchantId))
-    .map(async (order) => {
-      const payment = await paymentForOrder(db, order.id);
+  const items: PayoutLedgerItem[] = [];
 
-      if (payment?.status !== "confirmed") {
-        return undefined;
-      }
+  for (const order of await ordersForMerchant(db, merchantId)) {
+    const payment = await paymentForOrder(db, order.id);
 
-      return {
+    if (payment?.status === "confirmed") {
+      items.push({
         order,
         payment,
-        payout: ensureMerchantPayout(db, order, payment, riskHoldReason),
-      };
-    })))
-    .filter((item): item is PayoutLedgerItem => Boolean(item))
-    .sort((left, right) => payoutRank(left.payout.status) - payoutRank(right.payout.status) || right.order.updatedAt.localeCompare(left.order.updatedAt));
+        payout: await ensureMerchantPayout(db, order, payment, riskHoldReason),
+      });
+    }
+  }
+
+  items.sort((left, right) => payoutRank(left.payout.status) - payoutRank(right.payout.status) || right.order.updatedAt.localeCompare(left.order.updatedAt));
 
   return {
     items,
@@ -102,17 +113,33 @@ export async function creatorPayoutForOrder(db: AppDatabase, orderId: string): P
 
   const link = await getAffiliateLink(db, order.attributionId);
   const campaign = await getAffiliateCampaign(db, link.campaignId);
-  const inferred = inferCreatorPayout(order, latestReturnCaseForOrder(db, order.id) !== undefined);
+  const hasReturnCase = await latestReturnCaseForOrder(db, order.id) !== undefined;
+  const inferred = inferCreatorPayout(order, hasReturnCase);
+  const settlementResult = await ensurePaymentSettlement(db, {
+    order,
+    payment,
+    releaseState: inferred.status === "eligible" ? "releasable" : "held",
+  });
+  const balance = await recipientSettlementBalance(db, {
+    paymentId: payment.id,
+    recipientType: "creator",
+    recipientId: link.creatorId,
+    currency: payment.currency,
+  });
+  const expectedCommission = calculateCreatorCommission(campaign, order);
+  const recoveryOffset = await settlementRecoveryAllocatedForPayment(db, { paymentId: payment.id, ownerType: "creator", ownerId: link.creatorId });
+  assertRecipientLedgerBalance(balance.total, expectedCommission - recoveryOffset, "Creator");
 
-  return ensureOrderPayout(db, {
+  return await ensureOrderPayout(db, {
     actorId: "creator-payout-ledger",
-    amount: calculateCreatorCommission(campaign, order),
+    amount: inferred.status === "eligible" ? balance.available : 0,
     order,
     payment,
     reason: inferred.reason,
     recipientId: link.creatorId,
     recipientType: "creator",
     scheduledFor: inferred.scheduledFor,
+    settlement: settlementResult.allocation,
     status: inferred.status,
   });
 }
@@ -127,51 +154,46 @@ export async function creatorPayoutsForCreator(db: AppDatabase, creatorId: strin
       [creatorId],
     );
 
-  return (await Promise.all(rows.map(async (row) => await creatorPayoutForOrder(db, row.id))))
-    .filter((payout): payout is PayoutRecord => Boolean(payout));
+  const payouts: PayoutRecord[] = [];
+  for (const row of rows) {
+    const payout = await creatorPayoutForOrder(db, row.id);
+    if (payout) payouts.push(payout);
+  }
+  return payouts;
 }
 
-export function calculateCreatorCommission(
-  campaign: Pick<CampaignRecord, "commissionType" | "commissionValue" | "productIds">,
-  order: { items: Array<Pick<OrderItemRecord, "productId" | "priceSnapshot" | "quantity">> },
-): number {
-  const productIds = new Set(campaign.productIds);
-  const commissionableSubtotal = order.items.reduce((sum, item) => {
-    if (!productIds.has(item.productId)) {
-      return sum;
-    }
+async function ensureMerchantPayout(db: AppDatabase, order: OrderRecord, payment: PaymentRecord, riskHoldReason: string | undefined): Promise<PayoutRecord> {
+  const hasReturnCase = await latestReturnCaseForOrder(db, order.id) !== undefined;
+  const inferred = inferPayout(order, hasReturnCase, riskHoldReason);
+  const settlementResult = await ensurePaymentSettlement(db, {
+    order,
+    payment,
+    releaseState: inferred.status === "eligible" ? "releasable" : "held",
+  });
+  const balance = await recipientSettlementBalance(db, {
+    paymentId: payment.id,
+    recipientType: "merchant",
+    recipientId: order.merchantId,
+    currency: payment.currency,
+  });
+  const recoveryOffset = await settlementRecoveryAllocatedForPayment(db, { paymentId: payment.id, ownerType: "merchant", ownerId: order.merchantId });
+  assertRecipientLedgerBalance(balance.total, settlementResult.allocation.netOwners.merchant - recoveryOffset, "Merchant");
 
-    return sum + item.priceSnapshot * item.quantity;
-  }, 0);
-
-  if (commissionableSubtotal <= 0) {
-    throw new Error("Order does not contain a commissionable campaign product.");
-  }
-
-  if (campaign.commissionType === "fixed") {
-    return campaign.commissionValue;
-  }
-
-  return Math.floor((commissionableSubtotal * campaign.commissionValue) / 10_000);
-}
-
-function ensureMerchantPayout(db: AppDatabase, order: OrderRecord, payment: PaymentRecord, riskHoldReason: string | undefined): PayoutRecord {
-  const inferred = inferPayout(order, latestReturnCaseForOrder(db, order.id) !== undefined, riskHoldReason);
-
-  return ensureOrderPayout(db, {
+  return await ensureOrderPayout(db, {
     actorId: "payout-ledger",
-    amount: payment.amount,
+    amount: inferred.status === "eligible" ? balance.available : 0,
     order,
     payment,
     reason: inferred.reason,
     recipientId: order.merchantId,
     recipientType: "merchant",
     scheduledFor: inferred.scheduledFor,
+    settlement: settlementResult.allocation,
     status: inferred.status,
   });
 }
 
-function ensureOrderPayout(
+async function ensureOrderPayout(
   db: AppDatabase,
   input: {
     actorId: string;
@@ -182,85 +204,104 @@ function ensureOrderPayout(
     recipientId: string;
     recipientType: PayoutRecipientType;
     scheduledFor?: string;
+    settlement: SettlementAllocation;
     status: Extract<PayoutStatus, "pending" | "eligible" | "held">;
   },
-): PayoutRecord {
-  const existing = payoutForOrder(db, input.recipientType, input.recipientId, input.order.id);
+): Promise<PayoutRecord> {
+  const lockKey = `payout:${input.recipientType}:${input.recipientId}:${input.order.id}`;
+  const settlementPolicy = settlementAllocationAuditSnapshot(input.settlement);
 
-  if (!existing) {
-    const now = new Date().toISOString();
-    const id = randomUUID();
+  return await db.withAdvisoryLock(lockKey, async () => await db.transaction(async (transaction) => {
+    let existing = await payoutForOrder(transaction, input.recipientType, input.recipientId, input.order.id);
 
-    return runInTransaction(db, () => {
-      db.prepare(
+    if (!existing) {
+      const now = new Date().toISOString();
+      const result = await transaction.execute(
         `INSERT INTO payouts (
           id, recipient_type, recipient_id, payment_id, order_id, amount, currency,
           status, reason, scheduled_for, paid_at, provider_reference, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, NULL, $11, $12)`,
-      ).run(
-        id,
-        input.recipientType,
-        input.recipientId,
-        input.payment.id,
-        input.order.id,
-        input.amount,
-        input.payment.currency,
-        input.status,
-        input.reason,
-        input.scheduledFor ?? null,
-        now,
-        now,
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, NULL, $11, $12)
+        ON CONFLICT (recipient_type, recipient_id, order_id) DO NOTHING`,
+        [
+          randomUUID(),
+          input.recipientType,
+          input.recipientId,
+          input.payment.id,
+          input.order.id,
+          input.amount,
+          input.payment.currency,
+          input.status,
+          input.reason,
+          input.scheduledFor ?? null,
+          now,
+          now,
+        ],
       );
 
-      const payout = getPayout(db, id);
-      insertAuditLog(db, {
+      existing = await payoutForOrder(transaction, input.recipientType, input.recipientId, input.order.id);
+      if (!existing) throw new Error("Payout was not persisted.");
+
+      if (result.changes === 1) {
+        await insertAuditLogAsync(transaction, {
+          actor: { actorType: "system", actorId: input.actorId },
+          action: "payout.created",
+          entityType: "payout",
+          entityId: existing.id,
+          before: null,
+          after: { ...existing, settlementPolicy },
+        });
+        return existing;
+      }
+    }
+
+    if (["processing", "paid", "failed"].includes(existing.status)) {
+      return existing;
+    }
+
+    const priorSettlementPolicy = await latestPayoutSettlementPolicy(transaction, existing.id);
+    const payoutIsCurrent =
+      existing.status === input.status &&
+      existing.reason === input.reason &&
+      existing.amount === input.amount &&
+      existing.paymentId === input.payment.id &&
+      existing.currency === input.payment.currency;
+    if (payoutIsCurrent && priorSettlementPolicy?.policyVersion === settlementPolicy.policyVersion) {
+      return existing;
+    }
+    if (payoutIsCurrent) {
+      await insertAuditLogAsync(transaction, {
         actor: { actorType: "system", actorId: input.actorId },
-        action: "payout.created",
+        action: "payout.policy_reallocated",
         entityType: "payout",
-        entityId: payout.id,
-        before: null,
-        after: payout,
+        entityId: existing.id,
+        before: { ...existing, settlementPolicy: priorSettlementPolicy ?? null },
+        after: { ...existing, settlementPolicy },
       });
-      return payout;
-    });
-  }
+      return existing;
+    }
 
-  if (["processing", "paid", "failed"].includes(existing.status)) {
-    return existing;
-  }
-
-  if (
-    existing.status === input.status &&
-    existing.reason === input.reason &&
-    existing.amount === input.amount &&
-    existing.paymentId === input.payment.id &&
-    existing.currency === input.payment.currency
-  ) {
-    return existing;
-  }
-
-  return runInTransaction(db, () => {
-    db.prepare(
+    await transaction.execute(
       `UPDATE payouts
        SET payment_id = $1, amount = $2, currency = $3, status = $4, reason = $5, scheduled_for = $6, updated_at = $7
        WHERE id = $8`,
-    ).run(input.payment.id, input.amount, input.payment.currency, input.status, input.reason, input.scheduledFor ?? null, new Date().toISOString(), existing.id);
+      [input.payment.id, input.amount, input.payment.currency, input.status, input.reason, input.scheduledFor ?? null, new Date().toISOString(), existing.id],
+    );
 
-    const updated = getPayout(db, existing.id);
-    insertAuditLog(db, {
+    const updated = await getPayout(transaction, existing.id);
+    await insertAuditLogAsync(transaction, {
       actor: { actorType: "system", actorId: input.actorId },
       action: "payout.status_changed",
       entityType: "payout",
       entityId: updated.id,
-      before: existing,
-      after: updated,
+      before: { ...existing, settlementPolicy: priorSettlementPolicy ?? null },
+      after: { ...updated, settlementPolicy },
     });
     return updated;
-  });
+  }));
 }
 
-export function getPayout(db: AppDatabase, id: string): PayoutRecord {
-  const row = db.prepare("SELECT * FROM payouts WHERE id = $1").get(id) as PayoutRow | undefined;
+export async function getPayout(db: AppDatabase, id: string): Promise<PayoutRecord> {
+  const row = await db.queryOne<PayoutRow>("SELECT * FROM payouts WHERE id = $1", [id]);
 
   if (!row) {
     throw new Error(`Payout not found: ${id}`);
@@ -269,11 +310,33 @@ export function getPayout(db: AppDatabase, id: string): PayoutRecord {
   return mapPayout(row);
 }
 
-function payoutForOrder(db: AppDatabase, recipientType: PayoutRecipientType, recipientId: string, orderId: string): PayoutRecord | undefined {
-  const row = db
-    .prepare("SELECT * FROM payouts WHERE recipient_type = $1 AND recipient_id = $2 AND order_id = $3")
-    .get(recipientType, recipientId, orderId) as PayoutRow | undefined;
+async function payoutForOrder(db: AppDatabase, recipientType: PayoutRecipientType, recipientId: string, orderId: string): Promise<PayoutRecord | undefined> {
+  const row = await db.queryOne<PayoutRow>(
+    "SELECT * FROM payouts WHERE recipient_type = $1 AND recipient_id = $2 AND order_id = $3",
+    [recipientType, recipientId, orderId],
+  );
   return row ? mapPayout(row) : undefined;
+}
+
+async function latestPayoutSettlementPolicy(
+  db: AppDatabase,
+  payoutId: string,
+): Promise<ReturnType<typeof settlementAllocationAuditSnapshot> | undefined> {
+  const row = await db.queryOne<{ after_snapshot: string }>(
+    `SELECT after_snapshot
+     FROM audit_logs
+     WHERE entity_type = 'payout' AND entity_id = $1
+     ORDER BY created_at DESC, id DESC
+     LIMIT 1`,
+    [payoutId],
+  );
+  if (!row) return undefined;
+  try {
+    const parsed = JSON.parse(row.after_snapshot) as { settlementPolicy?: ReturnType<typeof settlementAllocationAuditSnapshot> };
+    return parsed.settlementPolicy;
+  } catch {
+    return undefined;
+  }
 }
 
 function inferPayout(
@@ -289,11 +352,11 @@ function inferPayout(
     return { status: "held", reason: riskHoldReason };
   }
 
-  if (["delivered", "completed"].includes(order.status)) {
-    return { status: "eligible", reason: "Delivery is complete; payout is ready for review.", scheduledFor: new Date().toISOString() };
+  if (order.status === "completed") {
+    return { status: "eligible", reason: "The return window is closed; payout is ready for review.", scheduledFor: new Date().toISOString() };
   }
 
-  return { status: "pending", reason: "Payment is confirmed; waiting for delivery or return review." };
+  return { status: "pending", reason: "Payment is confirmed; payout remains held until the order is completed." };
 }
 
 function inferCreatorPayout(
@@ -309,6 +372,10 @@ function inferCreatorPayout(
   }
 
   return { status: "pending", reason: "Payment is confirmed; creator commission waits until the return window closes." };
+}
+
+function assertRecipientLedgerBalance(actual: number, expected: number, label: string): void {
+  if (actual !== expected) throw new Error(`${label} settlement ledger does not reconcile to the policy allocation.`);
 }
 
 function payoutTotals(items: PayoutLedgerItem[]): Partial<Record<PayoutStatus, number>> {

@@ -4,6 +4,11 @@ import type { AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
 import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
+import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "./payment-adjustments";
+import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
+import { deliverPayoutTransferCommand, type PayoutTransferCommandPayload } from "./payout-execution";
+import { processPayoutCallbackEvent } from "./payout-reconciliation";
+import { disabledPayoutProvider, type PayoutProvider, type PayoutTransferProviderEvent } from "./payout-provider";
 import { deliverShipmentBookingCommand, processTrackingWebhookEvent, recoverShipmentBookingCommand, type LogisticsBookCommandPayload, type LogisticsProvider, type LogisticsShipmentBooking, type LogisticsTrackingWebhookEvent } from "./shipments";
 import {
   ingestWhatsAppWebhook,
@@ -41,6 +46,10 @@ export type RuntimeWorkerDependencies = {
   addressFlowId?: string;
   verificationFlowId?: string;
   identityHashSecret?: string;
+  payoutProvider?: PayoutProvider;
+  payoutTransfersEnabled?: boolean;
+  paymentRefundsEnabled?: boolean;
+  payoutEncryptionSecret?: string;
   automatedCommerceWritesEnabled: boolean;
 };
 
@@ -144,6 +153,12 @@ export async function reconcileProviderCommandSucceeded(
 ) {
   const command = await getOutboxCommand(db, id);
   if (command.status !== "reconciling") throw new Error("Only reconciling outbox commands can be recovered.");
+  if (command.commandType === "payout_transfer") {
+    throw new Error("Payout transfer reconciliation requires the signed callback and evidence flow in Phase 3B.5.");
+  }
+  if (command.commandType === "payment_refund") {
+    throw new Error("Payment refund reconciliation requires signed adjustment evidence; generic command resolution is disabled.");
+  }
   const providerReference = input.providerReference ?? command.providerReference;
   if (!providerReference) throw new Error("Provider reference is required to reconcile a successful command.");
   if (command.commandType === "payment_initialize") {
@@ -199,7 +214,7 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: { provider
 }
 
 export async function receivePaymentCallback(db: AppDatabase, input: { provider: PaymentProvider; payload: unknown; rawBody: string; now?: string }) {
-  let event: PaymentWebhookEvent;
+  let event: PaymentProviderEvent;
   try {
     event = input.provider.parseWebhook(input.payload);
   } catch (error) {
@@ -209,10 +224,10 @@ export async function receivePaymentCallback(db: AppDatabase, input: { provider:
   const redacted = { ...event, rawPayload: redactProviderPayload(event.rawPayload) };
   return await receiveInboxEvent(db, {
     provider: input.provider.name,
-    eventType: "payment_callback",
+    eventType: event.kind === "adjustment" ? "payment_adjustment_callback" : "payment_callback",
     providerEventId: event.eventId,
-    conversationKey: event.orderId ?? event.orderNumber ?? event.providerReference,
-    occurredAt: event.confirmedAt,
+    conversationKey: event.providerReference,
+    occurredAt: event.kind === "adjustment" ? event.occurredAt : event.confirmedAt,
     payload: redacted,
     payloadHashSource: input.rawBody,
     now: input.now,
@@ -233,6 +248,27 @@ export async function receiveLogisticsCallback(db: AppDatabase, input: { provide
     eventType: "logistics_callback",
     providerEventId: event.eventId,
     conversationKey: event.trackingNumber,
+    occurredAt: event.occurredAt,
+    payload: redacted,
+    payloadHashSource: input.rawBody,
+    now: input.now,
+  });
+}
+
+export async function receivePayoutCallback(db: AppDatabase, input: { provider: PayoutProvider; rawBody: string; signature?: string; now?: string }) {
+  if (!input.provider.verifyTransferCallback(input.rawBody, input.signature)) throw new WebhookReceiptError(401, "Invalid payout webhook signature.");
+  let event: PayoutTransferProviderEvent;
+  try {
+    event = input.provider.parseTransferCallback(input.rawBody);
+  } catch {
+    throw new WebhookReceiptError(400, "Malformed signed payout event.");
+  }
+  const redacted = { ...event, rawPayload: redactProviderPayload(event.rawPayload) };
+  return await receiveInboxEvent(db, {
+    provider: input.provider.name,
+    eventType: "payout_callback",
+    providerEventId: event.eventId,
+    conversationKey: event.providerReference ?? event.idempotencyKey ?? event.eventId,
     occurredAt: event.occurredAt,
     payload: redacted,
     payloadHashSource: input.rawBody,
@@ -281,6 +317,9 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         });
         return { duplicate: result.duplicate, orderNumber: result.order.orderNumber, paymentId: result.payment.id };
       }
+      if (event.eventType === "payment_adjustment_callback") {
+        return await processPaymentAdjustmentInboxEvent(db, event as InboxEvent<PaymentAdjustmentWebhookEvent>, dependencies.whatsappProvider.name);
+      }
       if (event.eventType === "logistics_callback") {
         const result = await processTrackingWebhookEvent(db, {
           provider: dependencies.logisticsProvider.name,
@@ -288,12 +327,24 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         });
         return { duplicate: result.duplicate, orderNumber: result.order.orderNumber, shipmentId: result.shipment.id };
       }
+      if (event.eventType === "payout_callback") {
+        return await processPayoutCallbackEvent(db, event as InboxEvent<PayoutTransferProviderEvent>);
+      }
       throw new Error(`Unsupported inbox event type: ${event.eventType}.`);
     },
     async outbox(command: OutboxCommand) {
       if (command.commandType === "whatsapp_send") return deliverWhatsAppOutboxCommand(db, command as OutboxCommand<WhatsAppSendCommandPayload>, dependencies.whatsappProvider);
       if (command.commandType === "payment_initialize") return deliverPaymentInitializationCommand(db, command as OutboxCommand<PaymentInitializeCommandPayload>, dependencies.paymentProvider);
+      if (command.commandType === "payment_refund") return deliverPaymentRefundCommand(db, command as OutboxCommand<PaymentRefundCommandPayload>, dependencies.paymentProvider, dependencies.paymentRefundsEnabled ?? false);
       if (command.commandType === "logistics_book") return deliverShipmentBookingCommand(db, command as OutboxCommand<LogisticsBookCommandPayload>, dependencies.logisticsProvider);
+      if (command.commandType === "payout_transfer") {
+        if (!dependencies.payoutEncryptionSecret) throw new Error("Payout recipient encryption is not configured.");
+        return deliverPayoutTransferCommand(db, command as OutboxCommand<PayoutTransferCommandPayload>, {
+          provider: dependencies.payoutProvider ?? disabledPayoutProvider,
+          transfersEnabled: dependencies.payoutTransfersEnabled ?? false,
+          encryptionSecret: dependencies.payoutEncryptionSecret,
+        });
+      }
       throw new Error(`Unsupported outbox command type: ${command.commandType}.`);
     },
   };

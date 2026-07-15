@@ -62,7 +62,7 @@ test("Phase 6 growth loop attributes creator orders, creates commission, and res
 
       const pendingPayout = await creatorPayoutForOrder(db, attributedOrder.id);
       assert.equal(pendingPayout?.recipientId, fixture.creatorId);
-      assert.equal(pendingPayout?.amount, 2_400_00);
+      assert.equal(pendingPayout?.amount, 0);
       assert.equal(pendingPayout?.status, "pending");
 
       for (const status of ["accepted", "preparing", "ready_for_dispatch", "dispatched", "in_transit", "delivered", "completed"] as const) {
@@ -72,6 +72,7 @@ test("Phase 6 growth loop attributes creator orders, creates commission, and res
       const eligiblePayout = await creatorPayoutForOrder(db, attributedOrder.id);
       assert.equal(eligiblePayout?.id, pendingPayout?.id);
       assert.equal(eligiblePayout?.status, "eligible");
+      assert.equal(eligiblePayout?.amount, 2_400_00);
 
       const groupDeal = await createGroupDeal(db, {
         actor: { actorType: "user", actorId: fixture.ownerId },
@@ -111,7 +112,7 @@ test("Phase 6 growth loop attributes creator orders, creates commission, and res
         deadlineAt: "2099-07-08T10:00:00.000Z",
         code: "phase6expired",
       });
-      db.prepare("UPDATE group_deals SET deadline_at = ? WHERE id = ?").run("2020-01-01T00:00:00.000Z", expiredDeal.id);
+      await db.execute("UPDATE group_deals SET deadline_at = $1 WHERE id = $2", ["2020-01-01T00:00:00.000Z", expiredDeal.id]);
 
       const expiredPage = await fetch(`${baseUrl}/deals/${expiredDeal.code}`);
       assert.equal(expiredPage.status, 200);
@@ -218,7 +219,7 @@ async function createGrowthFixture(db: AppDatabase) {
 }
 
 async function latestOrder(db: AppDatabase) {
-  const row = db.prepare("SELECT id FROM orders ORDER BY rowid DESC LIMIT 1").get() as { id: string } | undefined;
+  const row = await db.queryOne<{ id: string }>("SELECT id FROM orders ORDER BY created_at DESC, id DESC LIMIT 1");
   assert.ok(row);
   return await getOrder(db, row.id);
 }
@@ -239,13 +240,13 @@ function postGroupJoin(baseUrl: string, code: string, buyerName: string, phoneNu
 
 async function withPhase6Db(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase6-e2e-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`);
+  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
 
   try {
-    runMigrations(db);
+    await runMigrations(db);
     await fn(db);
   } finally {
-    db.close();
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }

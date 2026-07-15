@@ -15,8 +15,8 @@ import {
 } from "../src/whatsapp";
 
 test("verified WhatsApp receipt survives a worker crash and outbox delivery remains duplicate-safe", async () => {
-  const db = openDatabase("file::memory:");
-  runMigrations(db);
+  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  await runMigrations(db);
   let sends = 0;
   let deliveredContext: WhatsAppOutboundMessage["commandContext"];
   const provider: WhatsAppProvider = {
@@ -38,7 +38,7 @@ test("verified WhatsApp receipt survives a worker crash and outbox delivery rema
   try {
     const receipt = await receiveWhatsAppCallback(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody), now: "2026-07-14T10:00:00.000Z" });
     assert.equal(receipt.event.status, "pending");
-    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM message_events").get() as { count: number }).count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count, 0);
     assert.equal((await receiveWhatsAppCallback(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody) })).duplicate, true);
 
     const handlers = createRuntimeWorkerHandlers(db, {
@@ -55,7 +55,8 @@ test("verified WhatsApp receipt survives a worker crash and outbox delivery rema
     assert.equal(claimed?.id, receipt.event.id);
     await handlers.inbox(claimed!);
     assert.equal((await getInboxEvent(db, receipt.event.id)).status, "processing");
-    const queued = db.prepare("SELECT id FROM outbox_commands WHERE command_type = 'whatsapp_send'").get() as { id: string };
+    const queued = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE command_type = 'whatsapp_send'");
+    assert.ok(queued);
     assert.equal((await getOutboxCommand(db, queued.id)).status, "pending");
     assert.equal(sends, 0);
 
@@ -68,7 +69,7 @@ test("verified WhatsApp receipt survives a worker crash and outbox delivery rema
     assert.equal((await getOutboxCommand(db, queued.id)).status, "dead_letter");
     assert.equal(sends, 1);
     assert.equal(deliveredContext?.idempotencyKey, `${receipt.event.id}:whatsapp_response:0`);
-    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM message_events WHERE direction = 'outbound'").get() as { count: number }).count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events WHERE direction = 'outbound'"))?.count, 1);
     await replayOutboxCommand(db, queued.id, { actorType: "admin", actorId: "ops-1" }, "2099-07-14T10:00:00.003Z");
     await runDurableWorkerOnce(db, handlers, { workerId: "reconciliation-worker", now: "2099-07-14T10:00:00.003Z" });
     assert.equal((await getOutboxCommand(db, queued.id)).status, "completed");
@@ -79,8 +80,8 @@ test("verified WhatsApp receipt survives a worker crash and outbox delivery rema
 });
 
 test("invalid and malformed signed WhatsApp callbacks fail before durable receipt", async () => {
-  const db = openDatabase("file::memory:");
-  runMigrations(db);
+  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  await runMigrations(db);
   try {
     await assert.rejects(
       receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody: "{}", signature: "invalid" }),
@@ -91,15 +92,15 @@ test("invalid and malformed signed WhatsApp callbacks fail before durable receip
       receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody: malformed, signature: createMockWhatsAppSignature(malformed) }),
       (error) => error instanceof WebhookReceiptError && error.status === 400 && error.message === "Malformed signed WhatsApp event.",
     );
-    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM inbox_events").get() as { count: number }).count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inbox_events"))?.count, 0);
   } finally {
     await db.close();
   }
 });
 
 test("an ambiguous WhatsApp timeout enters reconciliation instead of blind retry", async () => {
-  const db = openDatabase("file::memory:");
-  runMigrations(db);
+  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  await runMigrations(db);
   const provider: WhatsAppProvider = {
     ...mockWhatsAppProvider,
     sendMessage() { throw new Error("Meta request timed out after the socket closed"); },
@@ -135,8 +136,8 @@ test("an ambiguous WhatsApp timeout enters reconciliation instead of blind retry
 });
 
 test("a late WhatsApp event is interpreted read-only and requests fresh confirmation", async () => {
-  const db = openDatabase("file::memory:");
-  runMigrations(db);
+  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  await runMigrations(db);
   const handlers = createRuntimeWorkerHandlers(db, {
     whatsappProvider: mockWhatsAppProvider,
     paymentProvider: mockPaymentProvider,
@@ -159,9 +160,10 @@ test("a late WhatsApp event is interpreted read-only and requests fresh confirma
     const result = await runDurableWorkerOnce(db, handlers, { now: "2026-07-14T10:00:03.000Z" });
     assert.equal(result.inbox?.outcome, "late_read_only");
     assert.equal(result.inbox?.writeEligible, false);
-    const outbound = db.prepare("SELECT body FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, rowid DESC LIMIT 1").get() as { body: string };
+    const outbound = await db.queryOne<{ body: string }>("SELECT body FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
+    assert.ok(outbound);
     assert.match(outbound.body, /arrived after a newer one/i);
-    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM orders").get() as { count: number }).count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
   } finally {
     await db.close();
   }

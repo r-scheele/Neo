@@ -1,8 +1,6 @@
-import { randomUUID } from "node:crypto";
-
-import { insertAuditLog } from "./audit";
+import { insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { isOrderStatus, isReviewStatus, type OrderStatus, type ReviewStatus } from "./domain";
+import { createSortableId, isOrderStatus, isReviewStatus, type OrderStatus, type ReviewStatus } from "./domain";
 
 type ReviewRow = {
   id: string;
@@ -50,7 +48,7 @@ export type ReviewSummary = {
 
 export type PublicReview = Pick<ReviewRecord, "comment" | "createdAt" | "rating">;
 
-export function createOrderReview(
+export async function createOrderReview(
   db: AppDatabase,
   input: {
     buyerId: string;
@@ -58,50 +56,57 @@ export function createOrderReview(
     orderId: string;
     rating: number;
   },
-): ReviewRecord {
+): Promise<ReviewRecord> {
   assertRating(input.rating);
   const comment = optionalComment(input.comment);
-  const order = orderReviewContext(db, input.orderId);
+  return await db.transaction(async (transaction) => {
+    const order = await orderReviewContext(transaction, input.orderId);
 
-  if (order.buyer_id !== input.buyerId) {
-    throw new Error("Only the buyer can review this order.");
-  }
+    if (order.buyer_id !== input.buyerId) {
+      throw new Error("Only the buyer can review this order.");
+    }
 
-  if (!["delivered", "completed"].includes(order.status)) {
-    throw new Error("Only delivered orders can be reviewed.");
-  }
+    if (!["delivered", "completed"].includes(order.status)) {
+      throw new Error("Only delivered orders can be reviewed.");
+    }
 
-  if (!order.product_id) {
-    throw new Error("Order has no item to review.");
-  }
+    if (!order.product_id) {
+      throw new Error("Order has no item to review.");
+    }
 
-  if (reviewForOrder(db, input.orderId)) {
-    throw new Error("This order already has a review.");
-  }
+    if (await reviewForOrder(transaction, input.orderId)) {
+      throw new Error("This order already has a review.");
+    }
 
-  const now = new Date().toISOString();
-  const id = randomUUID();
+    const now = new Date().toISOString();
+    const id = createSortableId(new Date(now));
+    const inserted = await transaction.execute(
+      `INSERT INTO reviews (
+        id, order_id, product_id, merchant_id, buyer_id, rating, comment, status, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'published', $8, $9)
+      ON CONFLICT (order_id) DO NOTHING`,
+      [id, order.id, order.product_id, order.merchant_id, order.buyer_id, input.rating, comment, now, now],
+    );
 
-  db.prepare(
-    `INSERT INTO reviews (
-      id, order_id, product_id, merchant_id, buyer_id, rating, comment, status, created_at, updated_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'published', $8, $9)`,
-  ).run(id, order.id, order.product_id, order.merchant_id, order.buyer_id, input.rating, comment, now, now);
+    if (inserted.changes !== 1) {
+      throw new Error("This order already has a review.");
+    }
 
-  const review = getReview(db, id);
-  insertAuditLog(db, {
-    actor: { actorType: "user", actorId: input.buyerId },
-    action: "review.created",
-    entityType: "review",
-    entityId: review.id,
-    before: null,
-    after: review,
+    const review = await getReview(transaction, id);
+    await insertAuditLogAsync(transaction, {
+      actor: { actorType: "user", actorId: input.buyerId },
+      action: "review.created",
+      entityType: "review",
+      entityId: review.id,
+      before: null,
+      after: review,
+    });
+    return review;
   });
-  return review;
 }
 
-export function getReview(db: AppDatabase, id: string): ReviewRecord {
-  const row = db.prepare("SELECT * FROM reviews WHERE id = $1").get(required(id, "Review id")) as ReviewRow | undefined;
+export async function getReview(db: AppDatabase, id: string): Promise<ReviewRecord> {
+  const row = await db.queryOne<ReviewRow>("SELECT * FROM reviews WHERE id = $1", [required(id, "Review id")]);
 
   if (!row) {
     throw new Error(`Review not found: ${id}`);
@@ -110,44 +115,43 @@ export function getReview(db: AppDatabase, id: string): ReviewRecord {
   return mapReview(row);
 }
 
-export function reviewForOrder(db: AppDatabase, orderId: string): ReviewRecord | undefined {
-  const row = db.prepare("SELECT * FROM reviews WHERE order_id = $1").get(required(orderId, "Order id")) as ReviewRow | undefined;
+export async function reviewForOrder(db: AppDatabase, orderId: string): Promise<ReviewRecord | undefined> {
+  const row = await db.queryOne<ReviewRow>("SELECT * FROM reviews WHERE order_id = $1", [required(orderId, "Order id")]);
   return row ? mapReview(row) : undefined;
 }
 
-export function reviewSummaryForMerchant(db: AppDatabase, merchantId: string): ReviewSummary {
+export async function reviewSummaryForMerchant(db: AppDatabase, merchantId: string): Promise<ReviewSummary> {
   return reviewSummary(
-    db.prepare("SELECT COUNT(*) AS count, AVG(rating) AS average_rating FROM reviews WHERE merchant_id = $1 AND status = 'published'").get(required(merchantId, "Merchant id")) as
-      | ReviewSummaryRow
-      | undefined,
+    await db.queryOne<ReviewSummaryRow>("SELECT COUNT(*) AS count, AVG(rating) AS average_rating FROM reviews WHERE merchant_id = $1 AND status = 'published'", [
+      required(merchantId, "Merchant id"),
+    ]),
   );
 }
 
-export function reviewSummaryForProduct(db: AppDatabase, productId: string): ReviewSummary {
+export async function reviewSummaryForProduct(db: AppDatabase, productId: string): Promise<ReviewSummary> {
   return reviewSummary(
-    db.prepare("SELECT COUNT(*) AS count, AVG(rating) AS average_rating FROM reviews WHERE product_id = $1 AND status = 'published'").get(required(productId, "Product id")) as
-      | ReviewSummaryRow
-      | undefined,
+    await db.queryOne<ReviewSummaryRow>("SELECT COUNT(*) AS count, AVG(rating) AS average_rating FROM reviews WHERE product_id = $1 AND status = 'published'", [
+      required(productId, "Product id"),
+    ]),
   );
 }
 
-export function publicReviewsForMerchant(db: AppDatabase, merchantId: string, limit = 3): PublicReview[] {
-  return publicReviews("merchant_id", db, merchantId, limit);
+export async function publicReviewsForMerchant(db: AppDatabase, merchantId: string, limit = 3): Promise<PublicReview[]> {
+  return await publicReviews("merchant_id", db, merchantId, limit);
 }
 
-export function publicReviewsForProduct(db: AppDatabase, productId: string, limit = 3): PublicReview[] {
-  return publicReviews("product_id", db, productId, limit);
+export async function publicReviewsForProduct(db: AppDatabase, productId: string, limit = 3): Promise<PublicReview[]> {
+  return await publicReviews("product_id", db, productId, limit);
 }
 
-function publicReviews(column: "merchant_id" | "product_id", db: AppDatabase, id: string, limit: number): PublicReview[] {
-  const rows = db
-    .prepare(
-      `SELECT * FROM reviews
-       WHERE ${column} = $1 AND status = 'published' AND comment IS NOT NULL
-       ORDER BY created_at DESC, rowid DESC
-       LIMIT $2`,
-    )
-    .all(required(id, "Review target id"), Math.max(0, limit)) as ReviewRow[];
+async function publicReviews(column: "merchant_id" | "product_id", db: AppDatabase, id: string, limit: number): Promise<PublicReview[]> {
+  const rows = await db.query<ReviewRow>(
+    `SELECT * FROM reviews
+     WHERE ${column} = $1 AND status = 'published' AND comment IS NOT NULL
+     ORDER BY created_at DESC, id DESC
+     LIMIT $2`,
+    [required(id, "Review target id"), Math.max(0, limit)],
+  );
 
   return rows.map((row) => {
     const review = mapReview(row);
@@ -155,22 +159,21 @@ function publicReviews(column: "merchant_id" | "product_id", db: AppDatabase, id
   });
 }
 
-function orderReviewContext(db: AppDatabase, orderId: string): OrderReviewContextRow {
-  const row = db
-    .prepare(
-      `SELECT
-        orders.id,
-        orders.buyer_id,
-        orders.merchant_id,
-        orders.status,
-        order_items.product_id
-       FROM orders
-       LEFT JOIN order_items ON order_items.order_id = orders.id
-       WHERE orders.id = $1
-       ORDER BY order_items.rowid ASC
-       LIMIT 1`,
-    )
-    .get(required(orderId, "Order id")) as OrderReviewContextRow | undefined;
+async function orderReviewContext(db: AppDatabase, orderId: string): Promise<OrderReviewContextRow> {
+  const row = await db.queryOne<OrderReviewContextRow>(
+    `SELECT
+      orders.id,
+      orders.buyer_id,
+      orders.merchant_id,
+      orders.status,
+      order_items.product_id
+     FROM orders
+     LEFT JOIN order_items ON order_items.order_id = orders.id
+     WHERE orders.id = $1
+     ORDER BY order_items.created_at ASC, order_items.id ASC
+     LIMIT 1`,
+    [required(orderId, "Order id")],
+  );
 
   if (!row) {
     throw new Error(`Order not found: ${orderId}`);
