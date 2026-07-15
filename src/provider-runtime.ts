@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AuditActor } from "./audit";
-import { isClosedBetaPhoneAllowed, type ClosedBetaPolicy } from "./closed-beta";
+import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
 import type { AppDatabase } from "./db";
 import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
@@ -182,7 +182,7 @@ export function inboxTraceId(event: InboxEvent): string {
   return `inbox:${event.id}`;
 }
 
-export async function receiveWhatsAppCallback(db: AppDatabase, input: { provider: WhatsAppProvider; rawBody: string; signature?: string; now?: string }) {
+export async function receiveWhatsAppCallback(db: AppDatabase, input: { provider: WhatsAppProvider; rawBody: string; signature?: string; now?: string; closedBeta?: ClosedBetaPolicy }) {
   if (!input.provider.verifyWebhookSignature(input.rawBody, input.signature)) throw new WebhookReceiptError(401, "Invalid WhatsApp webhook signature.");
   if (input.provider.name === "meta" && isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
     const eventId = `status:${sha256(input.rawBody)}`;
@@ -202,6 +202,7 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: { provider
   } catch (error) {
     throw new WebhookReceiptError(400, safeMalformedMessage(error, "Malformed signed WhatsApp event."));
   }
+  event = prepareClosedBetaInbound(input.closedBeta, event);
   return await receiveInboxEvent(db, {
     provider: input.provider.name,
     eventType: "whatsapp_message",
@@ -284,7 +285,8 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       if (event.eventType === "whatsapp_status") return { ignored: true };
       if (event.eventType === "whatsapp_message") {
         const inbound = event.payload as WhatsAppInboundWebhookEvent;
-        if (dependencies.closedBeta?.enabled && !isClosedBetaPhoneAllowed(dependencies.closedBeta, inbound.fromPhoneNumber)) {
+        const betaAuthorization = await authorizeClosedBetaInbound(db, dependencies.closedBeta, inbound, event.id, event.createdAt);
+        if (!betaAuthorization.authorized) {
           return { outcome: "closed_beta_not_invited", ignored: true };
         }
         const provider = dependencies.whatsappDeliveryMode === "outbox"
@@ -310,7 +312,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
           inboxEvent: { id: event.id, occurredAt: event.occurredAt, providerSequence: event.providerSequence, receiptOrder: event.receiptOrder },
           lateEvent,
         });
-        return { outcome: lateEvent ? "late_read_only" : "processed", duplicate: result.duplicate, chatSessionId: result.session.id, messageEventId: result.message.id };
+        return { outcome: betaAuthorization.enrolled ? "closed_beta_enrolled" : lateEvent ? "late_read_only" : "processed", duplicate: result.duplicate, chatSessionId: result.session.id, messageEventId: result.message.id };
       }
       if (event.eventType === "payment_callback") {
         const provider = dependencies.whatsappDeliveryMode === "outbox"

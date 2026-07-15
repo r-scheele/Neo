@@ -8,7 +8,7 @@ import { auditLogsForEntity } from "../src/audit";
 import { createProduct, createProductVariant, getProductVariant, inventoryLedgerForVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
-import { buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, createCart, createOrderFromVariant, getBuyerCart, getCart, getOrder, replaceActiveBuyerCart, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/orders";
+import { buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, createCart, createOrderFromCart, createOrderFromVariant, getBuyerCart, getCart, getOrder, replaceActiveBuyerCart, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/orders";
 import { payoutLedgerForMerchant } from "../src/payouts";
 
 test("calculates order totals", () => {
@@ -126,6 +126,38 @@ test("persists every same-merchant cart item idempotently and enforces buyer own
     assert.equal((await getBuyerCart(db, created.id, fixture.buyerId))?.items.length, 1);
     assert.equal(await getBuyerCart(db, created.id, fixture.merchantOwnerId), undefined);
     assert.equal((await auditLogsForEntity(db, "cart", created.id)).length, 2);
+  });
+});
+
+test("multi-item order creation rolls back every reservation when one cart item is unavailable", async () => {
+  await withOrderFixture(async (db, fixture) => {
+    const secondProduct = await createProduct(db, { storeId: fixture.storeId, title: "Ankara Bag", category: "fashion", basePrice: 10_000_00 });
+    const secondVariant = await createProductVariant(db, { productId: secondProduct.id, sku: `ROLLBACK-${Math.random().toString(36).slice(2)}`, name: "Default", price: 10_000_00, initialStock: 1 });
+    await publishProduct(db, secondProduct.id);
+    const cart = await replaceActiveBuyerCart(db, {
+      buyerId: fixture.buyerId,
+      merchantId: fixture.merchantId,
+      items: [
+        { productVariantId: fixture.variantId, quantity: 2 },
+        { productVariantId: secondVariant.id, quantity: 1 },
+      ],
+    });
+    await db.execute("UPDATE product_variants SET quantity_available = 0 WHERE id = $1", [secondVariant.id]);
+
+    await assert.rejects(
+      createOrderFromCart(db, {
+        buyerId: fixture.buyerId,
+        cartId: cart.id,
+        expectedCartVersion: cart.version,
+        actor: { actorType: "user", actorId: fixture.buyerId },
+      }),
+      /Insufficient stock/,
+    );
+
+    assert.equal((await getProductVariant(db, fixture.variantId)).reservedQuantity, 0);
+    assert.equal((await getCart(db, cart.id)).status, "active");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM order_items"))?.count, 0);
   });
 });
 

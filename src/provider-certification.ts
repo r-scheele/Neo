@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
 import { apiUrl, type RuntimeEnv } from "./env";
-import { isClosedBetaPhoneAllowed, type ClosedBetaPolicy } from "./closed-beta";
+import { isClosedBetaPhoneAuthorized, type ClosedBetaPolicy } from "./closed-beta";
 import type { PaymentProvider } from "./payments";
 import type { PayoutProvider } from "./payout-provider";
 import type { LogisticsProvider } from "./shipments";
@@ -323,7 +323,7 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
     verifyWebhookSignature: (rawBody, signature) => provider.verifyWebhookSignature(rawBody, signature),
     parseInboundWebhook: (rawBody) => provider.parseInboundWebhook(rawBody),
     async sendMessage(message) {
-      if (!isClosedBetaPhoneAllowed(closedBeta, message.toPhoneNumber)) await assertProviderCertification(db, gate);
+      if (!await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber)) await assertProviderCertification(db, gate);
       return await provider.sendMessage(message);
     },
   };
@@ -333,7 +333,7 @@ export function createCertifiedPaymentProvider(db: AppDatabase, provider: Paymen
   return {
     name: provider.name,
     async initiatePayment(request) {
-      if (!isClosedBetaPhoneAllowed(closedBeta, request.customerPhone)) await assertProviderCertification(db, gates.payment);
+      if (!await isClosedBetaPhoneAuthorized(db, closedBeta, request.customerPhone)) await assertProviderCertification(db, gates.payment);
       return await provider.initiatePayment(request);
     },
     createRefund: provider.createRefund ? async (request) => {
@@ -350,11 +350,11 @@ export function createCertifiedLogisticsProvider(db: AppDatabase, provider: Logi
   return {
     name: provider.name,
     async quoteShipment(request) {
-      if (!isClosedBetaPhoneAllowed(closedBeta, request.delivery.phoneNumber)) await assertProviderCertification(db, gate);
+      if (!await isClosedBetaPhoneAuthorized(db, closedBeta, request.delivery.phoneNumber)) await assertProviderCertification(db, gate);
       return await provider.quoteShipment(request);
     },
     async createShipment(request) {
-      if (!isClosedBetaPhoneAllowed(closedBeta, request.delivery.phoneNumber)) await assertProviderCertification(db, gate);
+      if (!await isClosedBetaPhoneAuthorized(db, closedBeta, request.delivery.phoneNumber)) await assertProviderCertification(db, gate);
       return await provider.createShipment(request);
     },
     parseTrackingWebhook: (payload) => provider.parseTrackingWebhook(payload),

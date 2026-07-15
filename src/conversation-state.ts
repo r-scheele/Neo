@@ -273,6 +273,8 @@ export function syncCommerceSessionState(
 }
 
 export function buyerSearchQuery(body: string | undefined, state: CommerceSessionState): string | undefined {
+  const correction = correctedBuyerProduct(body);
+  if (correction) return correction;
   const explicitProduct = state.buyer.productQuery?.trim();
   const parts = [
     explicitProduct,
@@ -284,6 +286,12 @@ export function buyerSearchQuery(body: string | undefined, state: CommerceSessio
 
   if (parts.length > 0) return unique(parts.map((part) => part.trim())).join(" ");
   return body?.trim() || undefined;
+}
+
+function correctedBuyerProduct(body: string | undefined): string | undefined {
+  if (!body) return undefined;
+  const askedFor = body.match(/\b(?:i\s+)?asked\s+for\s+(?:an?\s+)?(.+?)(?:[,.;]|\s+(?:but|and)\s+you(?:'re|\s+are)\s+showing\b)/i)?.[1];
+  return askedFor?.trim() || undefined;
 }
 
 export function validateRequiredTools(

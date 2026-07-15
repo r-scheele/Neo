@@ -124,6 +124,49 @@ test("closed beta durably ignores inbound messages from phones outside the invit
   }
 });
 
+test("closed beta share link durably enrolls a new tester and redacts the invite token", async () => {
+  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  await runMigrations(db);
+  const token = "invite_token_12345678901234567890";
+  const phone = "+2348000000098";
+  const beta = {
+    enabled: true,
+    phoneNumbers: new Set<string>(),
+    inviteToken: token,
+    whatsappPhoneNumber: "+2347041074812",
+    sandboxLogisticsEnabled: true,
+    sandboxPayoutsEnabled: true,
+  };
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: mockWhatsAppProvider,
+    paymentProvider: mockPaymentProvider,
+    logisticsProvider: mockLogisticsProvider,
+    conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: "outbox",
+    paymentDeliveryMode: "outbox",
+    logisticsDeliveryMode: "outbox",
+    automatedCommerceWritesEnabled: true,
+    closedBeta: beta,
+  });
+  const rawBody = JSON.stringify({ eventId: "closed-beta-link", providerMessageId: "wamid-link", fromPhoneNumber: phone, messageType: "text", body: `Hi Neo. Beta access: ${token}` });
+  try {
+    const receipt = await receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody, signature: createMockWhatsAppSignature(rawBody), closedBeta: beta });
+    assert.doesNotMatch(JSON.stringify((await getInboxEvent(db, receipt.event.id)).payload), new RegExp(token));
+    const first = await runDurableWorkerOnce(db, handlers);
+    assert.equal(first.inbox?.outcome, "closed_beta_enrolled");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM closed_beta_enrollments WHERE phone_number = $1 AND status = 'active'", [phone]))?.count, 1);
+    assert.equal((await db.queryOne<{ body: string }>("SELECT body FROM message_events WHERE direction = 'inbound' AND provider_message_id = $1", ["wamid-link"]))?.body, "Hi Neo");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'closed_beta.enrolled'"))?.count, 1);
+
+    const followupBody = JSON.stringify({ eventId: "closed-beta-followup", providerMessageId: "wamid-followup", fromPhoneNumber: phone, messageType: "text", body: "I want to buy" });
+    await receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody: followupBody, signature: createMockWhatsAppSignature(followupBody), closedBeta: beta });
+    const followup = await runDurableWorkerOnce(db, handlers);
+    assert.equal(followup.inbox?.outcome, "processed");
+  } finally {
+    await db.close();
+  }
+});
+
 test("an ambiguous WhatsApp timeout enters reconciliation instead of blind retry", async () => {
   const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
   await runMigrations(db);

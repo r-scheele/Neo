@@ -153,6 +153,7 @@ export type PendingOrderDeliveryQuoteInput = {
   delivery: StagedDeliveryAddress;
   productVariantId: string;
   quantity: number;
+  items?: Array<{ productVariantId: string; quantity: number }>;
   subtotal: number;
   currency: Currency;
   ttlMinutes?: number;
@@ -227,7 +228,10 @@ export async function quotePendingOrderDelivery(db: AppDatabase, input: PendingO
   if (input.provider.name === "manual") {
     throw new Error("Automated delivery is unavailable because no live courier is configured.");
   }
-  if (!Number.isSafeInteger(input.quantity) || input.quantity <= 0) throw new Error("Delivery quote quantity must be a positive integer.");
+  const items = input.items ?? [{ productVariantId: input.productVariantId, quantity: input.quantity }];
+  if (items.length === 0 || items.some((item) => !Number.isSafeInteger(item.quantity) || item.quantity <= 0)) {
+    throw new Error("Every delivery quote quantity must be a positive integer.");
+  }
   assertMinorUnits(input.subtotal, "Pending order subtotal");
   assertCurrency(input.currency);
 
@@ -244,7 +248,7 @@ export async function quotePendingOrderDelivery(db: AppDatabase, input: PendingO
     delivery,
     currency: input.currency,
     totalValue: input.subtotal,
-    weightKg: await pendingVariantWeightKg(db, input.productVariantId, input.quantity, input.provider.name === "sendbox"),
+    weightKg: await pendingItemsWeightKg(db, items, input.provider.name === "sendbox"),
   }));
   const now = input.now ?? new Date().toISOString();
 
@@ -1007,11 +1011,19 @@ async function shipmentWeightKg(db: AppDatabase, order: OrderRecord, requireCata
   return Math.max(0.1, Math.round(weight * 1000) / 1000);
 }
 
-async function pendingVariantWeightKg(db: AppDatabase, variantId: string, quantity: number, requireCatalogueWeight: boolean): Promise<number> {
-  const row = await db.queryOne<{ weight_kg: number | null }>("SELECT weight_kg FROM product_variants WHERE id = $1", [variantId]);
-  if (!row) throw new Error("Product variant is no longer available for a delivery quote.");
-  if (requireCatalogueWeight && row.weight_kg === null) throw new Error("Delivery quoting requires the seller to add this product's weight.");
-  return Math.max(0.1, Math.round(quantity * (row.weight_kg ?? 1) * 1000) / 1000);
+async function pendingItemsWeightKg(
+  db: AppDatabase,
+  items: Array<{ productVariantId: string; quantity: number }>,
+  requireCatalogueWeight: boolean,
+): Promise<number> {
+  let total = 0;
+  for (const item of items) {
+    const row = await db.queryOne<{ weight_kg: number | null }>("SELECT weight_kg FROM product_variants WHERE id = $1", [item.productVariantId]);
+    if (!row) throw new Error("A product variant is no longer available for a delivery quote.");
+    if (requireCatalogueWeight && row.weight_kg === null) throw new Error("Delivery quoting requires the seller to add every product's weight.");
+    total += item.quantity * (row.weight_kg ?? 1);
+  }
+  return Math.max(0.1, Math.round(total * 1000) / 1000);
 }
 
 function deliveryServiceName(provider: LogisticsProviderName, quote: LogisticsQuote): string {

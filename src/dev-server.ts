@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
-import { closedBetaPolicy } from "./closed-beta";
+import { closedBetaPolicy, closedBetaTesterCount } from "./closed-beta";
 import { queueSnapshot, runDurableWorkerOnce } from "./durable-queue";
 import { apiUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "./env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "./identity";
@@ -164,7 +164,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           mockProvidersEnabled: isFullyMocked(env),
           closedBeta: {
             enabled: betaPolicy.enabled,
-            testerCount: betaPolicy.phoneNumbers.size,
+            testerCount: await closedBetaTesterCount(db, betaPolicy),
+            linkEnrollment: Boolean(betaPolicy.inviteToken && betaPolicy.whatsappPhoneNumber),
             sandboxLogistics: betaPolicy.sandboxLogisticsEnabled,
             sandboxPayouts: betaPolicy.sandboxPayoutsEnabled,
           },
@@ -217,7 +218,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         const signature = headerValue(request.headers["x-hub-signature-256"]) ?? headerValue(request.headers["x-neo-whatsapp-signature"]);
 
         try {
-          const result = await receiveWhatsAppCallback(db, { provider: whatsappProvider, rawBody, signature });
+          const result = await receiveWhatsAppCallback(db, { provider: whatsappProvider, rawBody, signature, closedBeta: betaPolicy });
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200 });
           send(200, "application/json", JSON.stringify(result.event.eventType === "whatsapp_status"
             ? { ok: true, ignored: true }

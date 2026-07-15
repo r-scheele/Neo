@@ -370,6 +370,7 @@ test("search keeps conversational catalogue results relevant across products and
       { query: "Tablet under 40k", expectedTitles: [] },
       { query: "Clothes under 20k", expectedTitles: [] },
       { query: "Earbuds less than 20k", expectedTitles: [] },
+      { query: "Fitbit air", expectedTitles: [] },
     ];
 
     for (const { query, expectedTitles } of cases) {

@@ -358,7 +358,7 @@ export async function searchPublishedProducts(db: AppDatabase, query: string, li
   const ranked = rows
     .filter((row) => matchesSearchIntent(row, intent))
     .map((row) => ({ row, relevance: searchRelevance(row, intent) }))
-    .filter((entry) => intent.terms.length === 0 || entry.relevance.productMatches > 0)
+    .filter((entry) => intent.terms.length === 0 || entry.relevance.productMatches === intent.terms.length)
     .sort(
       (a, b) =>
         b.relevance.productMatches - a.relevance.productMatches ||
@@ -1114,9 +1114,9 @@ function searchStem(value: string): string {
 }
 
 const PRICE_CEILING_PATTERN = /\b(?:under|below|budget|around|max(?:imum)?|up to|less than|at most|not more than|no more than)\b\s*(?:of|is|around)?\s*(?:₦|ngn)?\s*([\d,.]+)\s*([km])?/i;
-const SEARCH_RANKING_TERMS = new Set(["deliver", "delivered", "delivery", "dispatch", "fast", "faster", "fastest", "nearby", "quick", "quickly", "today", "tomorrow"]);
+const SEARCH_RANKING_TERMS = new Set(["affordable", "cheap", "deliver", "delivered", "delivery", "dispatch", "fast", "faster", "fastest", "inexpensive", "nearby", "quick", "quickly", "today", "tomorrow"]);
 const SEARCH_STOP_WORDS = new Set([
-  "a", "an", "and", "any", "are", "around", "at", "available", "below", "budget", "buy", "can", "could", "do", "does", "find", "for", "from", "get", "have", "i", "in", "is", "item", "items", "less", "look", "looking", "max", "maximum", "me", "more", "my", "need", "neo", "of", "on", "option", "options", "or", "please", "product", "products", "seller", "sellers", "show", "size", "some", "something", "stock", "than", "that", "the", "there", "this", "to", "under", "up", "verified", "want", "wanted", "what", "which", "with", "would",
+  "a", "an", "and", "any", "are", "around", "asked", "asking", "at", "available", "below", "budget", "buy", "can", "could", "do", "does", "find", "for", "from", "get", "have", "i", "in", "is", "item", "items", "less", "look", "looking", "max", "maximum", "me", "more", "my", "need", "neo", "of", "on", "option", "options", "or", "please", "product", "products", "recommend", "recommendation", "recommendations", "seller", "sellers", "show", "showing", "size", "some", "something", "stock", "suggest", "suggested", "suggestion", "than", "that", "the", "there", "this", "to", "under", "up", "verified", "want", "wanted", "what", "which", "with", "would", "you", "your",
 ]);
 const COLOR_TERMS = new Set(["black", "white", "red", "blue", "green", "yellow", "brown", "grey", "gray", "pink", "purple", "orange", "gold", "silver", "beige", "navy"]);
 

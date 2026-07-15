@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { closedBetaInviteUrl } from "../src/closed-beta";
 import { EnvError, envSourceFromDotEnv, isFullyMocked, parseDotEnv, readEnv as readRuntimeEnv } from "../src/env";
 
 const TEST_DATABASE_URL = "postgresql://neo:neo@localhost:5432/neo_test";
@@ -123,6 +124,32 @@ test("production closed beta permits test refunds and explicit sandbox payout an
   assert.throws(
     () => readEnv({ ...productionEnv(), AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: "+2348000000001", PAYSTACK_SECRET_KEY: "sk_live_not-allowed" }),
     (error) => error instanceof EnvError && error.message.includes("requires Paystack test mode"),
+  );
+});
+
+test("production closed beta accepts a private share-link instead of a phone allowlist", () => {
+  const env = readEnv({
+    ...productionEnv(),
+    AUTOMATED_COMMERCE_WRITES_ENABLED: "true",
+    CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true",
+    CLOSED_BETA_INVITE_TOKEN: "invite_token_12345678901234567890",
+    PUBLIC_WHATSAPP_PHONE_NUMBER: "+2347041074812",
+  });
+  assert.deepEqual(env.CLOSED_BETA_PHONE_NUMBERS, []);
+  assert.equal(env.CLOSED_BETA_INVITE_TOKEN, "invite_token_12345678901234567890");
+  assert.equal(env.PUBLIC_WHATSAPP_PHONE_NUMBER, "+2347041074812");
+  const inviteUrl = new URL(closedBetaInviteUrl(env)!);
+  assert.equal(inviteUrl.hostname, "wa.me");
+  assert.equal(inviteUrl.pathname, "/2347041074812");
+  assert.equal(inviteUrl.searchParams.get("text"), "Hi Neo. Beta access: invite_token_12345678901234567890");
+
+  assert.throws(
+    () => readEnv({ ...productionEnv(), AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true", CLOSED_BETA_INVITE_TOKEN: "short", PUBLIC_WHATSAPP_PHONE_NUMBER: "+2347041074812" }),
+    (error) => error instanceof EnvError && error.message.includes("24-128 character URL-safe secret"),
+  );
+  assert.throws(
+    () => readEnv({ ...productionEnv(), AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true", CLOSED_BETA_INVITE_TOKEN: "invite_token_12345678901234567890" }),
+    (error) => error instanceof EnvError && error.message.includes("configured together"),
   );
 });
 

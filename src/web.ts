@@ -394,7 +394,7 @@ export async function webResponseForRequest(
 
     try {
       const groupDealInput = parseGroupDealJoinForm(textBody);
-      assertClosedBetaPhoneAllowed(env, groupDealInput.phoneNumber);
+      await assertClosedBetaPhoneAllowed(db, env, groupDealInput.phoneNumber);
       const result = await submitGroupDealJoin(db, page, groupDealInput);
       return {
         status: 201,
@@ -454,7 +454,7 @@ export async function webResponseForRequest(
 
     try {
       const input = parseCheckoutForm(textBody);
-      assertClosedBetaPhoneAllowed(env, input.phoneNumber);
+      await assertClosedBetaPhoneAllowed(db, env, input.phoneNumber);
       const checkout = await submitCheckoutForEnv(db, env, productPage, {
         ...input,
         affiliateCode: input.affiliateCode ?? optionalText(url.searchParams.get("ref") ?? undefined),

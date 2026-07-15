@@ -660,7 +660,10 @@ test("Paystack webhook confirms payment and sends Meta WhatsApp updates when moc
         },
         body: rawBody,
       });
-      await waitUntil(async () => (await paymentForOrder(db, order.id))?.status === "confirmed" && metaMessages.length === 2);
+      await waitUntil(async () => {
+        const outboundCount = await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events WHERE direction = 'outbound'");
+        return (await paymentForOrder(db, order.id))?.status === "confirmed" && metaMessages.length === 2 && Number(outboundCount?.count ?? 0) === 2;
+      });
       const confirmedOrder = await getOrder(db, order.id);
       const confirmedPayment = await paymentForOrder(db, order.id);
       const outbound = await db.query<{ provider: string; body: string }>("SELECT provider, body FROM message_events WHERE direction = 'outbound' ORDER BY created_at ASC, id ASC");

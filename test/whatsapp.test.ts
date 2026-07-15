@@ -1577,12 +1577,20 @@ test("native catalog cart stages address and quote until its one-time action is 
     await db.execute(`INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at) VALUES ($1, 'catalog-1', $2, 'fingerprint', 'synced', $3, $4, $5)`,
       [variant.id, variant.sku, now, now, now]);
 
+    const planner: ConversationPlanner = {
+      name: "native-cart-regression",
+      plan(input) {
+        return input.messageType === "order" || /sent the cart/i.test(input.body ?? "")
+          ? testPlan({ intent: "unknown", roleContext: "buyer", needsClarification: true, clarificationQuestion: "Please clarify what you mean by catalog order." })
+          : testPlan({ intent: "buyer_discovery", roleContext: "buyer" });
+      },
+    };
     const ingest = (event: Record<string, unknown>) => {
       const rawBody = JSON.stringify(event);
       return ingestWhatsAppWebhook(db, {
         rawBody,
         signature: createMockWhatsAppSignature(rawBody),
-        conversationPlanner: testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer" }),
+        conversationPlanner: planner,
         metaCatalogId: "catalog-1",
         addressFlowId: "flow-address",
         logisticsProvider: mockLogisticsProvider,
@@ -1728,10 +1736,11 @@ test("buyer refund confirmation holds the order without changing payment or call
   });
 });
 
-test("native catalogue carts persist every same-seller item without pretending multi-item checkout is live", async () => {
+test("native catalogue carts create one confirmed same-shop multi-item order and payment", async () => {
   await withWhatsAppDb(async (db) => {
     const owner = await createUser(db, { phoneNumber: "+2348044444410", roles: ["merchant_owner"] });
-    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Neo Travel Store", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active" });
+    const pickup = await createAddress(db, { userId: owner.id, recipientName: "Neo Travel Store", phoneNumber: owner.phoneNumber, line1: "20 Warehouse Road", city: "Ikeja", state: "Lagos" });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Neo Travel Store", category: "fashion", whatsappNumber: owner.phoneNumber, pickupAddressId: pickup.id, status: "active" });
     const store = await createStore(db, { merchantId: merchant.id, name: "Neo Travel Store", slug: "neo-travel-store", status: "active" });
     const products = [];
     for (const [title, sku, price] of [["Travel Bag Large", "TRAVEL-BAG-L", 5_000_000], ["Travel Bag Small", "TRAVEL-BAG-S", 3_000_000]] as const) {
@@ -1780,9 +1789,10 @@ test("native catalogue carts persist every same-seller item without pretending m
     assert.ok(cart);
     const items = await db.query<{ product_variant_id: string; quantity: number }>("SELECT product_variant_id, quantity FROM cart_items WHERE cart_id = $1 ORDER BY product_variant_id", [cart.id]);
     const commerceState = (response.session.metadata as { commerceState?: { buyer: { cart: Array<{ variantId?: string; quantity: number }> } } }).commerceState;
-    assert.equal(response.session.state, "buyer_multi_item_cart_saved");
-    assert.match(response.outboundMessage?.body ?? "", /saved all 3 units across 2 products/i);
-    assert.match(response.outboundMessage?.body ?? "", /multi-item checkout is not enabled/i);
+    assert.equal(response.session.state, "buyer_order_address_pending");
+    assert.doesNotMatch(response.outboundMessage?.body ?? "", /clarify what you mean by/i);
+    assert.match(response.outboundMessage?.body ?? "", /3 units across 2 products/i);
+    assert.match(response.outboundMessage?.body ?? "", /add the delivery address/i);
     assert.equal(cart.version, 1);
     assert.equal(cart.subtotal, 13_000_000);
     assert.equal(cart.status, "active");
@@ -1791,6 +1801,46 @@ test("native catalogue carts persist every same-seller item without pretending m
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM pending_actions"))?.count, 0);
+
+    const followup = await ingest({ eventId: "multi-cart-followup", providerMessageId: "multi-cart-followup", fromPhoneNumber: phone, messageType: "text", body: "I just sent the cart" });
+    assert.equal(followup.session.state, "buyer_order_address_pending");
+    assert.match(followup.outboundMessage?.body ?? "", /received your cart: 3 units across 2 products/i);
+    assert.doesNotMatch(followup.outboundMessage?.body ?? "", /what product should I look for|clarify what you mean/i);
+
+    const staged = await ingest({
+      eventId: "multi-address",
+      providerMessageId: "multi-address",
+      fromPhoneNumber: phone,
+      messageType: "interactive",
+      body: "flow completed",
+      flowResponse: { flow_type: "address", recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos" },
+    });
+    const action = await db.queryOne<{ id: string; payload_digest: string; canonical_payload_json: string }>("SELECT id, payload_digest, canonical_payload_json FROM pending_actions WHERE status = 'awaiting_confirmation'");
+    assert.ok(action);
+    const payload = JSON.parse(action.canonical_payload_json) as { items: Array<{ productVariantId: string; quantity: number }>; subtotal: number; total: number };
+    assert.equal(staged.session.state, "buyer_order_confirmation_pending");
+    assert.equal(payload.items.length, 2);
+    assert.deepEqual(payload.items.map((item) => item.quantity).sort(), [1, 2]);
+    assert.equal(payload.subtotal, 13_000_000);
+    assert.equal(payload.total, 13_250_000);
+    assert.match(staged.outboundMessage?.body ?? "", /2 × Travel Bag Large/);
+    assert.match(staged.outboundMessage?.body ?? "", /1 × Travel Bag Small/);
+
+    const completed = await ingest({
+      eventId: "multi-confirm",
+      providerMessageId: "multi-confirm",
+      fromPhoneNumber: phone,
+      messageType: "interactive",
+      body: `confirm_order:${action.id}:${action.payload_digest}`,
+    });
+    assert.equal(completed.session.state, "buyer_order_payment_pending");
+    assert.equal(completed.order?.items.length, 2);
+    assert.deepEqual(completed.order?.items.map((item) => item.quantity).sort(), [1, 2]);
+    assert.equal(completed.order?.subtotal, 13_000_000);
+    assert.equal(completed.order?.total, 13_250_000);
+    assert.equal(completed.payment?.amount, 13_250_000);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM carts WHERE id = $1", [cart.id]))?.status, "converted");
+    for (const { variant } of products) assert.ok((await getProductVariant(db, variant.id)).reservedQuantity > 0);
   });
 });
 
@@ -2003,6 +2053,44 @@ test("native Meta catalogue recommendations exclude cross-category substring mat
     assert.equal(payload.interactive?.type, "product_list");
     assert.deepEqual(payload.interactive?.sections?.[0]?.productRetailerIds, [nurture.sku, babyHaven.sku]);
     assert.doesNotMatch(JSON.stringify(payload), new RegExp(earbuds.sku));
+  });
+});
+
+test("an unavailable branded request never presents a partial-word product as in stock", async () => {
+  await withWhatsAppDb(async (db) => {
+    const owner = await createUser(db, { phoneNumber: "+2348044444499", roles: ["merchant_owner"] });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Home Store", category: "home", whatsappNumber: owner.phoneNumber, status: "active" });
+    const store = await createStore(db, { merchantId: merchant.id, name: "Home Store", slug: "home-store-fitbit-regression", status: "active" });
+    for (const [index, title] of ["Compact Air Fryer", "Digital Air Fryer", "Large Air Fryer"].entries()) {
+      const price = 35_000_00 + index * 100_00;
+      const product = await createProduct(db, { storeId: store.id, title, category: "home", basePrice: price });
+      const variant = await createProductVariant(db, { productId: product.id, sku: `AIR-FRYER-${index}`, name: "Default", price, initialStock: 5 });
+      await publishProduct(db, product.id);
+      const now = new Date().toISOString();
+      await db.execute(`INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at) VALUES ($1, 'fitbit-regression', $2, $3, 'synced', $4, $5, $6)`,
+        [variant.id, variant.sku, `fingerprint-${index}`, now, now, now]);
+    }
+    const phone = "+2348022222399";
+    const ingest = (id: string, body: string) => {
+      const rawBody = JSON.stringify({ eventId: id, providerMessageId: id, fromPhoneNumber: phone, messageType: "text", body });
+      return ingestWhatsAppWebhook(db, {
+        rawBody,
+        signature: createMockWhatsAppSignature(rawBody),
+        conversationPlanner: testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer" }),
+        metaCatalogId: "fitbit-regression",
+      });
+    };
+
+    const first = await ingest("fitbit-missing", "Fitbit air");
+    assert.equal(first.session.state, "buyer_discovery_no_results");
+    assert.equal(first.recommendations?.length, 0);
+    assert.match(first.outboundMessage?.body ?? "", /couldn't find an in-stock match for “Fitbit air” from any Neo seller/i);
+    assert.doesNotMatch(first.outboundMessage?.body ?? "", /I found 3 in-stock options/i);
+
+    const correction = await ingest("fitbit-correction", "I asked for a Fitbit air, you're showing me air fryers");
+    assert.equal(correction.session.state, "buyer_discovery_no_results");
+    assert.equal(correction.recommendations?.length, 0);
+    assert.match(correction.outboundMessage?.body ?? "", /couldn't find an in-stock match for “Fitbit air” from any Neo seller/i);
   });
 });
 

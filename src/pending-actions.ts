@@ -38,6 +38,16 @@ export type PendingDeliveryQuote = {
   expiresAt: string;
 };
 
+export type PendingPlaceOrderItem = {
+  productId: string;
+  productVariantId: string;
+  productTitle: string;
+  quantity: number;
+  unitPrice: number;
+  variantUpdatedAt: string;
+  availableForSale: number;
+};
+
 export type PendingPlaceOrderPayload = {
   cartId?: string;
   cartVersion?: number;
@@ -64,6 +74,7 @@ export type PendingPlaceOrderPayload = {
     availableForSale: number;
     variantUpdatedAt: string;
   };
+  items?: PendingPlaceOrderItem[];
   expiresAt: string;
 };
 

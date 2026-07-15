@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { authorizeClosedBetaInbound, prepareClosedBetaInbound } from "../src/closed-beta";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { receiveInboxEvent } from "../src/durable-queue";
 import type { PaymentProvider } from "../src/payments";
 import { mockWhatsAppProvider } from "../src/whatsapp";
 import {
@@ -151,7 +153,32 @@ test("closed beta bypasses missing certification only for invited test writes", 
     await whatsapp.sendMessage({ toPhoneNumber: "+2348000000001", messageType: "text", body: "Beta" });
     await assert.rejects(async () => await payment.initiatePayment({ orderId: "other", orderNumber: "NEO-OTHER", amount: 100, currency: "NGN", method: "payment_link", customerPhone: "+2348000000002" }), /disabled because/);
     await assert.rejects(async () => await whatsapp.sendMessage({ toPhoneNumber: "+2348000000002", messageType: "text", body: "Blocked" }), /disabled because/);
-    assert.deepEqual({ paymentCalls, refundCalls, whatsappCalls }, { paymentCalls: 1, refundCalls: 1, whatsappCalls: 1 });
+    const token = "invite_token_12345678901234567890";
+    const linkedBeta = { ...beta, phoneNumbers: new Set<string>(), inviteToken: token, whatsappPhoneNumber: "+2347041074812" };
+    const inbound = prepareClosedBetaInbound(linkedBeta, {
+      fromPhoneNumber: "+2348000000002",
+      body: `Hi Neo. Beta access: ${token}`,
+      rawPayload: { body: `Hi Neo. Beta access: ${token}` },
+    });
+    const receipt = await receiveInboxEvent(db, {
+      provider: "meta",
+      eventType: "whatsapp_message",
+      providerEventId: "linked-beta-provider-certification",
+      conversationKey: inbound.fromPhoneNumber,
+      payload: inbound,
+    });
+    assert.equal((await authorizeClosedBetaInbound(db, linkedBeta, inbound, receipt.event.id)).authorized, true);
+    const linkedPayment = createCertifiedPaymentProvider(db, provider, {
+      payment: { required: true, target },
+      refund: { required: true, target: { ...target, capability: "refund", adapterVersion: "paystack:refunds-v1" } },
+    }, linkedBeta);
+    const linkedWhatsApp = createCertifiedWhatsAppProvider(db, {
+      ...mockWhatsAppProvider,
+      async sendMessage(message) { whatsappCalls += 1; return { providerMessageId: `linked-${message.toPhoneNumber}` }; },
+    }, { required: true, target: { ...target, capability: "whatsapp", provider: "meta", adapterVersion: "meta-v1" } }, linkedBeta);
+    await linkedPayment.initiatePayment({ orderId: "linked", orderNumber: "NEO-LINKED", amount: 100, currency: "NGN", method: "payment_link", customerPhone: "+2348000000002" });
+    await linkedWhatsApp.sendMessage({ toPhoneNumber: "+2348000000002", messageType: "text", body: "Linked" });
+    assert.deepEqual({ paymentCalls, refundCalls, whatsappCalls }, { paymentCalls: 2, refundCalls: 1, whatsappCalls: 2 });
   });
 });
 

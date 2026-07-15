@@ -377,6 +377,92 @@ export async function createOrderFromVariant(
   });
 }
 
+export async function createOrderFromCart(
+  db: AppDatabase,
+  input: {
+    buyerId: string;
+    cartId: string;
+    expectedCartVersion: number;
+    deliveryAddressId?: string;
+    deliveryFee?: number;
+    serviceFee?: number;
+    discount?: number;
+    actor: AuditActor;
+  },
+): Promise<OrderRecord> {
+  const initial = await getBuyerCart(db, input.cartId, input.buyerId);
+  if (!initial || initial.status !== "active") throw new Error("The buyer-owned cart is no longer active.");
+  const lockKey = `cart:${initial.buyerId}:${initial.merchantId}:${initial.sourceChannel}`;
+
+  return await db.withAdvisoryLock(lockKey, async () => await db.transaction(async (transaction) => {
+    const cart = await getBuyerCart(transaction, input.cartId, input.buyerId);
+    if (!cart || cart.status !== "active" || cart.version !== input.expectedCartVersion) {
+      throw new Error("The buyer-owned cart changed before order creation.");
+    }
+    if (cart.items.length === 0) throw new Error("The cart is empty.");
+
+    const sales: Array<SaleVariantRow & { quantity: number }> = [];
+    for (const item of cart.items) {
+      const sale = await saleVariant(transaction, item.productVariantId);
+      if (sale.merchant_id !== cart.merchantId) throw new Error("Every cart item must belong to the selected merchant.");
+      if (sale.product_status !== "published" || sale.variant_status !== "active") throw new Error("Every cart item must still be published and active.");
+      if (sale.price !== item.unitPrice || sale.currency !== item.currency) throw new Error("A cart item's price or currency changed before order creation.");
+      sales.push({ ...sale, quantity: item.quantity });
+    }
+    if (new Set(sales.map((sale) => sale.store_id)).size !== 1) throw new Error("Every order item must belong to one store.");
+    if (new Set(sales.map((sale) => sale.currency)).size !== 1) throw new Error("Every order item must use the same currency.");
+
+    const totals = calculateOrderTotals({
+      items: sales.map((sale) => ({ price: sale.price, quantity: sale.quantity })),
+      deliveryFee: input.deliveryFee ?? 0,
+      serviceFee: input.serviceFee ?? 0,
+      discount: input.discount ?? 0,
+    });
+    const now = new Date().toISOString();
+    const orderId = randomUUID();
+    const orderNumber = createOrderReference();
+    const storeId = sales[0]!.store_id;
+    const currency = sales[0]!.currency;
+
+    await transaction.execute(
+      `INSERT INTO orders (
+        id, order_number, buyer_id, merchant_id, store_id, cart_id, status,
+        subtotal, delivery_fee, service_fee, discount, total, currency,
+        payment_id, shipment_id, attribution_id, delivery_address_id, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'awaiting_payment', $7, $8, $9, $10, $11, $12, NULL, NULL, NULL, $13, $14, $15)`,
+      [orderId, orderNumber, input.buyerId, cart.merchantId, storeId, cart.id, totals.subtotal, totals.deliveryFee,
+        totals.serviceFee, totals.discount, totals.total, currency, input.deliveryAddressId ?? null, now, now],
+    );
+
+    for (const sale of sales) {
+      await transaction.execute(
+        `INSERT INTO order_items (
+          id, order_id, product_id, product_variant_id, title_snapshot, price_snapshot, quantity, image_snapshot, return_eligible, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9)`,
+        [randomUUID(), orderId, sale.product_id, sale.variant_id, sale.product_title, sale.price, sale.quantity, firstImage(sale.images_json), now],
+      );
+      await reserveInventory(transaction, sale.variant_id, sale.quantity, orderId);
+    }
+
+    const converted = await transaction.execute(
+      "UPDATE carts SET status = 'converted', updated_at = $1 WHERE id = $2 AND buyer_id = $3 AND status = 'active' AND version = $4",
+      [now, cart.id, input.buyerId, input.expectedCartVersion],
+    );
+    if (converted.changes !== 1) throw new Error("The buyer-owned cart changed before conversion.");
+
+    const order = await getOrder(transaction, orderId);
+    await insertAuditLogAsync(transaction, {
+      actor: input.actor,
+      action: "order.created",
+      entityType: "order",
+      entityId: orderId,
+      before: null,
+      after: order,
+    });
+    return order;
+  }));
+}
+
 export async function getOrder(db: AppDatabase, id: string): Promise<OrderRecord> {
   const row = await db.queryOne<OrderRow>("SELECT * FROM orders WHERE id = $1", [id]);
 

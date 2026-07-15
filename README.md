@@ -4,6 +4,8 @@
 
 Neo is WhatsApp-first conversational commerce for Nigerian buyers and sellers. Buyers discover products, check out, pay, and track orders through WhatsApp-backed flows. Sellers can create a shop, publish products, manage orders, and review payouts without installing another app.
 
+Private production-beta testers can join from a shareable `wa.me` link. The secret-bearing first message creates an audited phone enrollment, after which the existing Paystack-test and sandbox provider boundaries apply; the link does not enable live money movement or courier booking.
+
 ## Current status
 
 Neo is a TypeScript/Node.js service with a server-rendered web fallback and admin surfaces. The commerce services, Meta WhatsApp integration, hosted payment adapters, delivery adapters, authentication, reviews, disputes, and privacy-request intake are implemented and covered by automated tests.

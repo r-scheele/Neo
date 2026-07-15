@@ -16,6 +16,7 @@
     "ai:eval:openai": "node --import tsx scripts/openai-planner-eval.ts",
     "ai:review:conversations": "node --import tsx scripts/review-conversations.ts",
     "queue:ops": "node --import tsx scripts/queue-ops.ts",
+    "beta:invite-link": "node --import tsx scripts/closed-beta-invite-link.ts",
     "providers:certify": "node --import tsx scripts/provider-certification.ts",
     "providers:canary": "node --import tsx scripts/provider-canary.ts",
     "finance:backfill-ledger": "node --import tsx scripts/backfill-financial-ledger.ts",

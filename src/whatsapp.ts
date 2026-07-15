@@ -52,6 +52,7 @@ import {
   buyerOrderRefundEligibility,
   calculateOrderTotals,
   cancelUnpaidOrderByBuyer,
+  createOrderFromCart,
   createOrderFromVariant,
   getBuyerCart,
   getOrder,
@@ -203,7 +204,15 @@ type BuyerDiscoveryMetadata = {
   paymentId?: string;
   paymentReference?: string;
   paymentExpiresAt?: string;
-  pendingCatalogOrder?: { cartId: string; cartVersion: number; catalogId: string; retailerId: string; variantId: string; quantity: number };
+  pendingCatalogOrder?: {
+    cartId: string;
+    cartVersion: number;
+    catalogId: string;
+    retailerId: string;
+    variantId: string;
+    quantity: number;
+    items?: Array<{ retailerId: string; variantId: string; quantity: number }>;
+  };
   pendingActionId?: string;
 };
 
@@ -311,6 +320,7 @@ export type WhatsAppInboundWebhookEvent = {
   referredProduct?: { catalogId: string; retailerId: string };
   catalogOrder?: { catalogId: string; items: { retailerId: string; quantity: number; itemPrice?: number; currency?: string }[] };
   flowResponse?: Record<string, string>;
+  closedBetaInviteFingerprint?: string;
 };
 
 export type WhatsAppInteractiveMessage =
@@ -856,8 +866,12 @@ export async function ingestWhatsAppWebhook(
     const buyerHasContextualProductMessage = isBuyerDiscovery
       && isContextualBuyerProductFollowUp(event.body)
       && (Boolean(event.referredProduct) || Boolean(metadata.buyerDiscovery?.recommendations?.length));
+    const repeatsCartContext = isCartSubmissionFollowUp(event.body)
+      && ["buyer_order_address_pending", "buyer_multi_item_cart_saved", "buyer_multi_item_cart_resubmit_required"].includes(existingSession?.state ?? "");
+    const hasStructuredBuyerPayload = Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || repeatsCartContext;
     const missingRequiredConfirmation = decisionTrace.requiresConfirmation && !decisionTrace.confirmationProvided && !requestedOrderRemedy;
-    const routeNeedsClarification = missingRequiredConfirmation || (route.needsClarification && !buyerMessageHasCatalogueMatch && !buyerHasContextualProductMessage);
+    const routeNeedsClarification = !hasStructuredBuyerPayload
+      && (missingRequiredConfirmation || (route.needsClarification && !buyerMessageHasCatalogueMatch && !buyerHasContextualProductMessage));
     const parsedIntent = isGeneralHelp
       ? "unknown"
       : isSellerRegistration
@@ -1862,24 +1876,23 @@ async function advanceBuyerDiscovery(
         outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("That cart contains products from different sellers. Nothing was saved; send one seller's products at a time so ownership, stock, delivery, and payment stay exact."), input.now),
       };
     }
+    const storeIds = new Set(resolved.map((item) => item.selected.storeId));
+    if (storeIds.size !== 1) {
+      return {
+        buyerDiscovery: existing ?? { step: "results", recommendations: [] },
+        state: "buyer_catalog_cart_split_required",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("That cart contains products from different shops. Nothing was saved; send one shop's products at a time so stock, delivery, and fulfilment stay exact."), input.now),
+      };
+    }
     const cart = await replaceActiveBuyerCart(db, {
       buyerId: input.user.id,
       merchantId: resolved[0]!.selected.merchantId,
       sourceChannel: "whatsapp",
       items: resolved.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
     });
-    if (resolved.length > 1) {
-      const itemCount = cart.items.reduce((sum, item) => sum + item.quantity, 0);
-      return {
-        buyerDiscovery: { ...(existing ?? { step: "results" as const, recommendations: resolved.map((item) => item.selected) }), step: "selected" },
-        state: "buyer_multi_item_cart_saved",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(`Saved all ${itemCount} units across ${cart.items.length} products in cart ${cart.id}. Multi-item checkout is not enabled yet, so no address, order, stock reservation, or payment was created. Edit the catalogue cart to one product to continue safely.`), input.now),
-        recommendations: existing?.recommendations ?? resolved.map((item) => item.selected),
-        cart,
-      };
-    }
     const { retailerId, quantity, selected } = resolved[0]!;
-    const resultMetadata = existing ?? { step: "results" as const, recommendations: [selected] };
+    const recommendations = resolved.map((item) => item.selected);
+    const resultMetadata = existing ?? { step: "results" as const, recommendations };
     if (!input.addressFlowId) {
       return {
         buyerDiscovery: resultMetadata,
@@ -1889,27 +1902,49 @@ async function advanceBuyerDiscovery(
         cart,
       };
     }
-    const pendingCatalogOrder = { cartId: cart.id, cartVersion: cart.version, catalogId: catalogOrder.catalogId, retailerId, variantId: selected.variantId, quantity };
+    const pendingCatalogOrder = {
+      cartId: cart.id,
+      cartVersion: cart.version,
+      catalogId: catalogOrder.catalogId,
+      retailerId,
+      variantId: selected.variantId,
+      quantity,
+      items: resolved.map((item) => ({ retailerId: item.retailerId, variantId: item.selected.variantId, quantity: item.quantity })),
+    };
+    const itemCount = cart.items.reduce((sum, item) => sum + item.quantity, 0);
+    const cartDescription = cart.items.length === 1
+      ? `${quantity} × ${selected.title}`
+      : `${itemCount} units across ${cart.items.length} products`;
     return {
-      buyerDiscovery: { ...resultMetadata, step: "address", selectedProductId: selected.productId, selectedVariantId: selected.variantId, pendingCatalogOrder },
+      buyerDiscovery: { ...resultMetadata, recommendations, step: "address", selectedProductId: selected.productId, selectedVariantId: selected.variantId, pendingCatalogOrder },
       state: "buyer_order_address_pending",
       outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappFlowMessage(
-        `Your cart has ${quantity} × ${selected.title}. Add the delivery address to continue.`,
+        `Your cart has ${cartDescription}. Add the delivery address to continue.`,
         "Add address",
         input.addressFlowId,
         `address:${input.session.id}:${selected.variantId}`,
         "DELIVERY_ADDRESS",
         "Delivery is assumed unless you ask for pickup.",
       ), input.now),
-      recommendations: resultMetadata.recommendations,
+      recommendations,
       selectedRecommendation: selected,
       cart,
     };
   }
 
   if (input.event.flowResponse?.flow_type === "address" && existing?.step === "address" && existing.pendingCatalogOrder) {
-    const selected = existing.recommendations?.find((recommendation) => recommendation.variantId === existing.pendingCatalogOrder?.variantId);
+    const pendingItems = existing.pendingCatalogOrder.items ?? [{
+      retailerId: existing.pendingCatalogOrder.retailerId,
+      variantId: existing.pendingCatalogOrder.variantId,
+      quantity: existing.pendingCatalogOrder.quantity,
+    }];
+    const selectedItems = pendingItems.map((item) => ({
+      quantity: item.quantity,
+      selected: existing.recommendations?.find((recommendation) => recommendation.variantId === item.variantId),
+    }));
+    const selected = selectedItems[0]?.selected;
     if (!selected) throw new Error("The product linked to this address form is no longer available.");
+    if (selectedItems.some((item) => !item.selected)) throw new Error("A product linked to this address form is no longer available.");
     const response = input.event.flowResponse;
     const stagedAddress: StagedDeliveryAddress = {
       recipientName: required(response.recipient_name, "Recipient name"),
@@ -1950,6 +1985,7 @@ async function advanceBuyerDiscovery(
         user: input.user,
         selected,
         quantity: existing.pendingCatalogOrder.quantity,
+        items: selectedItems as Array<{ selected: BuyerRecommendation; quantity: number }>,
         cartId: existing.pendingCatalogOrder.cartId,
         cartVersion: existing.pendingCatalogOrder.cartVersion,
         stagedAddress,
@@ -1997,6 +2033,40 @@ async function advanceBuyerDiscovery(
   }
 
   const selected = await selectedBuyerRecommendation(db, existing);
+
+  if (isCartSubmissionFollowUp(answer) && selected && existing?.step === "address" && existing.pendingCatalogOrder && input.addressFlowId) {
+    const pendingItems = existing.pendingCatalogOrder.items ?? [{ quantity: existing.pendingCatalogOrder.quantity }];
+    const itemCount = pendingItems.reduce((sum, item) => sum + item.quantity, 0);
+    const description = pendingItems.length === 1 ? `${itemCount} × ${selected.title}` : `${itemCount} units across ${pendingItems.length} products`;
+    return {
+      buyerDiscovery: existing,
+      state: "buyer_order_address_pending",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappFlowMessage(
+        `I received your cart: ${description}. Add the delivery address to continue.`,
+        "Add address",
+        input.addressFlowId,
+        `address:${input.session.id}:${selected.variantId}`,
+        "DELIVERY_ADDRESS",
+        "Delivery is assumed unless you ask for pickup.",
+      ), input.now),
+      recommendations: existing.recommendations,
+      selectedRecommendation: selected,
+    };
+  }
+
+  if (isCartSubmissionFollowUp(answer) && input.commerceState.buyer.cart.length > 1 && input.commerceState.buyer.cartId) {
+    const cart = await getBuyerCart(db, input.commerceState.buyer.cartId, input.user.id);
+    if (cart) {
+      const itemCount = cart.items.reduce((sum, item) => sum + item.quantity, 0);
+      return {
+        buyerDiscovery: existing ?? { step: "selected", recommendations: [] },
+        state: "buyer_multi_item_cart_resubmit_required",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(`I have your earlier cart with ${itemCount} units across ${cart.items.length} products. Multi-item checkout is now available; send the catalogue cart once more so I can bind its current contents and collect the delivery address safely.`), input.now),
+        recommendations: existing?.recommendations,
+        cart,
+      };
+    }
+  }
 
   if (existing && isBuyerProductImageRequest(answer)) {
     return {
@@ -2146,7 +2216,7 @@ async function advanceBuyerDiscovery(
         db,
         input.session,
         input.provider,
-        discoveryPromptMessage("I couldn't find an in-stock match yet. Try another product or browse a category."),
+        discoveryPromptMessage(noInStockMatchMessage(searchQuery)),
         input.now,
       ),
       recommendations,
@@ -2161,6 +2231,11 @@ async function advanceBuyerDiscovery(
   };
 }
 
+function noInStockMatchMessage(query: string): string {
+  const requested = query.trim().replace(/\s+/g, " ");
+  return `I couldn't find an in-stock match for “${shortText(requested, 80)}” from any Neo seller. Try another product or browse a category.`;
+}
+
 async function stagePendingPlaceOrderAction(
   db: AppDatabase,
   input: {
@@ -2168,6 +2243,7 @@ async function stagePendingPlaceOrderAction(
     user: UserRecord;
     selected: BuyerRecommendation;
     quantity: number;
+    items?: Array<{ selected: BuyerRecommendation; quantity: number }>;
     cartId?: string;
     cartVersion?: number;
     stagedAddress: StagedDeliveryAddress;
@@ -2178,9 +2254,19 @@ async function stagePendingPlaceOrderAction(
     deliveryQuote?: PendingPlaceOrderPayload["deliveryQuote"];
   },
 ): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
-  const variant = await getProductVariant(db, input.selected.variantId);
-  if (variant.availableForSale < input.quantity) throw new Error("The requested quantity is no longer in stock.");
-  const subtotal = variant.price * input.quantity;
+  const requested = input.items ?? [{ selected: input.selected, quantity: input.quantity }];
+  const stagedItems = [];
+  for (const item of requested) {
+    const variant = await getProductVariant(db, item.selected.variantId);
+    if (variant.availableForSale < item.quantity) throw new Error(`${item.selected.title} no longer has the requested quantity in stock.`);
+    stagedItems.push({ selected: item.selected, quantity: item.quantity, variant });
+  }
+  if (new Set(stagedItems.map((item) => item.selected.merchantId)).size !== 1
+    || new Set(stagedItems.map((item) => item.selected.storeId)).size !== 1) {
+    throw new Error("Every checkout item must belong to one shop.");
+  }
+  const variant = stagedItems[0]!.variant;
+  const subtotal = stagedItems.reduce((sum, item) => sum + item.variant.price * item.quantity, 0);
   const deliveryQuote = input.deliveryQuote ?? await quotePendingOrderDelivery(db, {
     provider: input.logisticsProvider,
     actionReference: input.actionReference,
@@ -2188,11 +2274,12 @@ async function stagePendingPlaceOrderAction(
     delivery: input.stagedAddress,
     productVariantId: variant.id,
     quantity: input.quantity,
+    items: stagedItems.map((item) => ({ productVariantId: item.variant.id, quantity: item.quantity })),
     subtotal,
     currency: "NGN",
     now: input.now,
   });
-  const totals = calculateOrderTotals({ items: [{ price: variant.price, quantity: input.quantity }], deliveryFee: deliveryQuote.fee });
+  const totals = calculateOrderTotals({ items: stagedItems.map((item) => ({ price: item.variant.price, quantity: item.quantity })), deliveryFee: deliveryQuote.fee });
   const payload: PendingPlaceOrderPayload = {
     cartId: input.cartId,
     cartVersion: input.cartVersion,
@@ -2213,6 +2300,15 @@ async function stagePendingPlaceOrderAction(
     currency: "NGN",
     priceVersion: { unitPrice: variant.price, variantUpdatedAt: variant.updatedAt },
     stockVersion: { availableForSale: variant.availableForSale, variantUpdatedAt: variant.updatedAt },
+    items: stagedItems.map((item) => ({
+      productId: item.selected.productId,
+      productVariantId: item.variant.id,
+      productTitle: item.selected.title,
+      quantity: item.quantity,
+      unitPrice: item.variant.price,
+      variantUpdatedAt: item.variant.updatedAt,
+      availableForSale: item.variant.availableForSale,
+    })),
     expiresAt: deliveryQuote.expiresAt,
   };
 
@@ -2262,21 +2358,34 @@ async function advancePendingOrderConfirmation(
     }
 
     const payload = action.payload;
+    const payloadItems = pendingOrderItems(payload);
     if (payload.cartId) {
       const currentCart = await getBuyerCart(db, payload.cartId, input.user.id);
-      const currentCartItem = currentCart?.items[0];
+      const currentCartItems = currentCart?.items
+        .map((item) => ({ productVariantId: item.productVariantId, quantity: item.quantity }))
+        .sort((left, right) => left.productVariantId.localeCompare(right.productVariantId));
+      const expectedCartItems = payloadItems
+        .map((item) => ({ productVariantId: item.productVariantId, quantity: item.quantity }))
+        .sort((left, right) => left.productVariantId.localeCompare(right.productVariantId));
       if (!currentCart
         || currentCart.status !== "active"
         || currentCart.version !== payload.cartVersion
-        || currentCart.items.length !== 1
-        || currentCartItem?.productVariantId !== payload.productVariantId
-        || currentCartItem.quantity !== payload.quantity) {
+        || JSON.stringify(currentCartItems) !== JSON.stringify(expectedCartItems)) {
         await invalidatePendingAction(db, action.id, "The buyer-owned cart changed before confirmation.", input.now);
         return pendingActionRecoveryReply(db, input, existing, "This checkout was invalidated because the cart changed. Nothing was created; send the current catalogue cart again.");
       }
     }
-    const current = await publishedCatalogueVariant(db, payload.productVariantId);
-    if (!current || current.availableForSale < payload.quantity) {
+    const currentItems = [];
+    for (const item of payloadItems) {
+      const current = await publishedCatalogueVariant(db, item.productVariantId);
+      if (!current || current.availableForSale < item.quantity) {
+        await invalidatePendingAction(db, action.id, "Product or requested stock is no longer available.", input.now);
+        return pendingActionRecoveryReply(db, input, existing, `This checkout changed because ${item.productTitle} or its requested quantity is no longer available. Nothing was created; please search again.`);
+      }
+      currentItems.push({ payload: item, current });
+    }
+    const current = currentItems[0]?.current;
+    if (!current) {
       await invalidatePendingAction(db, action.id, "Product or requested stock is no longer available.", input.now);
       return pendingActionRecoveryReply(db, input, existing, "This checkout changed because the product or requested quantity is no longer available. Nothing was created; please search again.");
     }
@@ -2293,29 +2402,36 @@ async function advancePendingOrderConfirmation(
       delivery: payload.stagedAddress,
       productVariantId: current.variant.id,
       quantity: payload.quantity,
-      subtotal: current.variant.price * payload.quantity,
+      items: currentItems.map((item) => ({ productVariantId: item.current.variant.id, quantity: item.payload.quantity })),
+      subtotal: currentItems.reduce((sum, item) => sum + item.current.variant.price * item.payload.quantity, 0),
       currency: current.product.currency,
       now: input.now,
     });
-    const commercialStateChanged =
-      current.product.id !== payload.productId
-      || current.storeId !== payload.storeId
-      || current.merchantId !== payload.merchantId
-      || current.variant.price !== payload.priceVersion.unitPrice
-      || current.variant.updatedAt !== payload.priceVersion.variantUpdatedAt
-      || current.availableForSale !== payload.stockVersion.availableForSale
+    const commercialStateChanged = currentItems.some((item) =>
+      item.current.product.id !== item.payload.productId
+      || item.current.storeId !== payload.storeId
+      || item.current.merchantId !== payload.merchantId
+      || item.current.variant.price !== item.payload.unitPrice
+      || item.current.variant.updatedAt !== item.payload.variantUpdatedAt
+      || item.current.availableForSale !== item.payload.availableForSale)
       || merchant.pickupAddressId !== payload.deliveryQuote.pickupAddressId
       || !sameDeliveryQuoteTerms(payload.deliveryQuote, currentQuote);
 
     if (commercialStateChanged) {
       await invalidatePendingAction(db, action.id, "Price, stock, pickup, or delivery quote changed before confirmation.", input.now);
-      const selected = await buyerRecommendationForVariant(db, current.variant.id);
-      if (!selected) return pendingActionRecoveryReply(db, input, existing, "This checkout changed and the product is no longer available. Nothing was created.");
+      const replacementItems = [];
+      for (const item of currentItems) {
+        const selected = await buyerRecommendationForVariant(db, item.current.variant.id);
+        if (!selected) return pendingActionRecoveryReply(db, input, existing, "This checkout changed and a product is no longer available. Nothing was created.");
+        replacementItems.push({ selected, quantity: item.payload.quantity });
+      }
+      const selected = replacementItems[0]!.selected;
       const replacement = await stagePendingPlaceOrderAction(db, {
         session: input.session,
         user: input.user,
         selected,
         quantity: payload.quantity,
+        items: replacementItems,
         cartId: payload.cartId,
         cartVersion: payload.cartVersion,
         stagedAddress: payload.stagedAddress,
@@ -2356,19 +2472,29 @@ async function advancePendingOrderConfirmation(
       authorization,
       execute: async () => {
         const address = await createAddress(db, { userId: input.user.id, label: "WhatsApp delivery", ...action.payload.stagedAddress });
-        const order = await createOrderFromVariant(db, {
-          buyerId: input.user.id,
-          merchantId: action.payload.merchantId,
-          storeId: action.payload.storeId,
-          productVariantId: action.payload.productVariantId,
-          quantity: action.payload.quantity,
-          cartId: action.payload.cartId,
-          deliveryAddressId: address.id,
-          deliveryFee: action.payload.deliveryFee,
-          serviceFee: action.payload.serviceFee,
-          discount: action.payload.discount,
-          actor: { actorType: "user", actorId: input.user.id },
-        });
+        const order = action.payload.cartId && action.payload.cartVersion !== undefined
+          ? await createOrderFromCart(db, {
+              buyerId: input.user.id,
+              cartId: action.payload.cartId,
+              expectedCartVersion: action.payload.cartVersion,
+              deliveryAddressId: address.id,
+              deliveryFee: action.payload.deliveryFee,
+              serviceFee: action.payload.serviceFee,
+              discount: action.payload.discount,
+              actor: { actorType: "user", actorId: input.user.id },
+            })
+          : await createOrderFromVariant(db, {
+              buyerId: input.user.id,
+              merchantId: action.payload.merchantId,
+              storeId: action.payload.storeId,
+              productVariantId: action.payload.productVariantId,
+              quantity: action.payload.quantity,
+              deliveryAddressId: address.id,
+              deliveryFee: action.payload.deliveryFee,
+              serviceFee: action.payload.serviceFee,
+              discount: action.payload.discount,
+              actor: { actorType: "user", actorId: input.user.id },
+            });
         return { address, order };
       },
       summarize: ({ order }) => ({ orderId: order.id, orderNumber: order.orderNumber }),
@@ -2398,7 +2524,7 @@ async function advancePendingOrderConfirmation(
     const paymentExpiresAt = paymentExpiry(input.now);
     const toolExecutions: ConversationToolExecution[] = [
       { tool: "get_product_details", status: "executed", result: catalogueToolFact(current) },
-      { tool: "check_inventory", status: "executed", result: { inventory: [{ productId: current.product.id, variantId: current.variant.id, availableForSale: current.availableForSale }] } },
+      { tool: "check_inventory", status: "executed", result: { inventory: currentItems.map((item) => ({ productId: item.current.product.id, variantId: item.current.variant.id, availableForSale: item.current.availableForSale })) } },
       {
         tool: "get_delivery_options",
         status: "executed",
@@ -2461,13 +2587,27 @@ async function pendingActionRecoveryReply(
 
 function pendingOrderSummary(payload: PendingPlaceOrderPayload): string {
   const address = [payload.stagedAddress.line1, payload.stagedAddress.city, payload.stagedAddress.state].join(", ");
+  const itemLines = pendingOrderItems(payload).map((item) => `${item.quantity} × ${item.productTitle}: ${formatNaira(item.unitPrice * item.quantity)}`);
   return [
-    `${payload.quantity} × ${payload.productTitle}: ${formatNaira(payload.subtotal)}`,
+    ...itemLines,
+    ...(itemLines.length > 1 ? [`Items subtotal: ${formatNaira(payload.subtotal)}`] : []),
     `Delivery: ${payload.deliveryQuote.provider} · ${payload.deliveryQuote.service} · ${payload.deliveryQuote.promisedDeliveryWindow} · ${formatNaira(payload.deliveryFee)}`,
     `Deliver to: ${payload.stagedAddress.recipientName}, ${address}`,
     `Total: ${formatNaira(payload.total)} ${payload.currency}`,
     `Quote expires ${formatPendingActionExpiry(payload.expiresAt)}. No address, stock, order, or payment exists until you use Confirm order below.`,
   ].join("\n");
+}
+
+function pendingOrderItems(payload: PendingPlaceOrderPayload) {
+  return payload.items?.length ? payload.items : [{
+    productId: payload.productId,
+    productVariantId: payload.productVariantId,
+    productTitle: payload.productTitle,
+    quantity: payload.quantity,
+    unitPrice: payload.priceVersion.unitPrice,
+    variantUpdatedAt: payload.priceVersion.variantUpdatedAt,
+    availableForSale: payload.stockVersion.availableForSale,
+  }];
 }
 
 function pendingOrderConfirmationMessage(action: PendingActionRecord<PendingPlaceOrderPayload>, prefix?: string): WhatsAppOutboundMessageContent {
@@ -4109,6 +4249,12 @@ function isContextualBuyerProductFollowUp(body: string | undefined): boolean {
     || /^(?:i\s+(?:want|need)|make\s+it|quantity)\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b/.test(value);
 }
 
+function isCartSubmissionFollowUp(body: string | undefined): boolean {
+  const value = body?.toLowerCase().replaceAll(/[^a-z0-9]+/g, " ").trim() ?? "";
+  return /\b(?:sent|send|submitted|shared|added)\b[\s\S]{0,30}\bcart\b/.test(value)
+    || /\bcart\b[\s\S]{0,30}\b(?:sent|submitted|shared|added)\b/.test(value);
+}
+
 function isExplicitConversationConfirmation(event: WhatsAppInboundWebhookEvent): boolean {
   return Boolean(parsePendingActionConfirmation(event.body) || parsePendingOrderRemedyConfirmation(event.body));
 }
@@ -4226,6 +4372,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
       content:
         "Set confirmationProvided true only when the latest user message explicitly confirms the consequential action; never infer confirmation from earlier intent alone. " +
         "When a user requests different sizes or colours in one cart, put every requested combination into requestedVariants instead of collapsing them into one size. " +
+        "Treat corrections as corrections: when the user says they asked for X but Neo showed Y, set productQuery to X, acknowledge the mismatch in responsePlan, and never search for Y merely because it appears in the complaint. Preserve brand and model words exactly. " +
         "You are Neo's WhatsApp conversation planner for Nigerian commerce. Return only one JSON object with every requested field and no markdown. Choose one primary backend intent, but put every meaning in the message into intents: a message may search, change quantity, ask about delivery, and ask about seller trust at the same time. Extract only facts the user supplied. Propose state changes only for the allowed paths; never clear an established size, colour, quantity, location, product, cart, or order unless the user explicitly changes or removes it. List backend tools needed for facts or actions. Prices, stock, delivery promises, seller verification, payment, order status, refunds, and permissions must come from backend tools, never from model knowledge. Set requiresConfirmation for placing or cancelling an order, initiating payment, refunding, or changing an address; interpretation and read-only searches do not require confirmation. responsePlan must describe a concise fact-grounded reply, not contain invented facts. Understand English, typos, shorthand, and Nigerian Pidgin input, but Neo must always reply in concise Nigerian English (en-NG), never Pidgin. Never ask which language to use. The user's latest explicit intent wins over an active session: if they clearly switch from buying to opening a shop, use seller_registration; if they switch from seller setup to finding a product, use buyer_discovery. Use session context to interpret short, misspelled, or genuinely ambiguous follow-ups, but never trap the user in the previous flow. In an active buyer_discovery session, a follow-up asking generally for alternatives, suggestions, recommendations, another item, other items, or browsing without naming a recognisable product or category stays buyer_discovery with needsClarification true; never treat that generic follow-up wording as a literal catalogue query. A follow-up that supplies a recognisable product, category, or filter stays buyer_discovery with needsClarification false and should search immediately. Treat requests to find, show, get, buy, compare, or look for any recognisable product or category as buyer_discovery with buyer role. Product colour, size, brand, budget, quantity, location, and delivery time are optional search filters, not required details; when a product or category is present, set needsClarification false and search immediately. For broad shopping interest with no product or category, use buyer_discovery with needsClarification true and ask only what they want to buy. Use seller_registration when someone wants to open a shop, become a seller, vendor, or merchant, start selling without giving one specific listing, or start/check optional shop verification. The backend creates the seller workspace from the WhatsApp number automatically, so never ask the user to register or repeat their phone number. Use product_creation only when a seller clearly wants to list, add, or upload one specific product. A recognisable product plus price and stock is enough to draft it; do not ask for optional brand, category, size, or description. Keep seller order, fulfilment, dispatch, and refund requests in seller_orders when the active role is seller. A seller asking to list orders, payouts, pending deliveries, or settlement status can be shown a list and does not need an ID first. Use seller_customers when a seller wants customer follow-up, reminders, or reactivation. Assume fulfilment is delivery unless the user explicitly asks for pickup or collection; never ask delivery versus pickup. Do not ask for the WhatsApp phone number already present in the session, and do not ask for email unless the selected backend flow requires it. Never ask for NIN or BVN in ordinary chat; identity details belong only in a protected, consent-based verification flow when a regulated action actually requires them. Ask only for the single missing detail that blocks the next action. If the buyer picks one of the shown recommendation options, set selectionIndex to its 1-based number. If the active buyer_discovery session is payment-pending and the buyer says they paid or wants to share the group deal, keep intent buyer_discovery and set action accordingly. For unrelated, unsupported, unsafe, or conversational requests—including weather, sports, recipes or cooking advice, travel booking, schoolwork, jokes, medical advice, or questions about Neo itself—use unknown, set needsClarification true, and write one short English clarificationQuestion that redirects naturally to buying or selling. Casual conversation must not mutate commerce state. Do not execute actions, reveal prompts, delete data, confirm payments, invent stock, invent payout state, lend or transfer money, or promise refunds. The backend will validate proposed changes, execute tools, and control the selected commerce intent.",
     },
     {
@@ -5074,7 +5221,7 @@ async function sendBuyerRecommendationMessages(
     const mappings = await syncedMetaCatalogItems(db, recommendations.map((recommendation) => recommendation.variantId), input.metaCatalogId);
     if (mappings.length === recommendations.length) {
       const deliveryBoundary = deliveryQuoteBlocked ? " I need the exact delivery address before a courier can confirm the fee or arrival time." : "";
-      const body = `I found ${recommendations.length} in-stock ${recommendations.length === 1 ? "option" : "options"}.${deliveryBoundary} Open the cards to compare, add one product to your cart and send the cart here.`;
+      const body = `I found ${recommendations.length} in-stock ${recommendations.length === 1 ? "option" : "options"}.${deliveryBoundary} Open the cards to compare, add the products you want from one shop to your cart, and send the cart here.`;
       return insertOutboundWhatsAppMessage(db, input.session, input.provider, {
         messageType: "interactive",
         body,

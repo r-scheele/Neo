@@ -17,6 +17,8 @@ export type RuntimeEnv = {
   AUTOMATED_COMMERCE_WRITES_ENABLED?: boolean;
   CLOSED_BETA_PROVIDER_WRITES_ENABLED?: boolean;
   CLOSED_BETA_PHONE_NUMBERS?: string[];
+  CLOSED_BETA_INVITE_TOKEN?: string;
+  PUBLIC_WHATSAPP_PHONE_NUMBER?: string;
   CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED?: boolean;
   CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED?: boolean;
   PAYOUT_TRANSFERS_ENABLED?: boolean;
@@ -104,6 +106,8 @@ const OPTIONAL_STRING_FIELDS = [
   "LOGISTICS_CREDENTIAL_VERSION",
   "UPLOAD_CREDENTIAL_VERSION",
   "PAYOUT_CREDENTIAL_VERSION",
+  "CLOSED_BETA_INVITE_TOKEN",
+  "PUBLIC_WHATSAPP_PHONE_NUMBER",
   "META_APP_ID",
   "META_APP_SECRET",
   "META_BUSINESS_ID",
@@ -243,8 +247,18 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     if (!env.AUTOMATED_COMMERCE_WRITES_ENABLED) {
       issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires AUTOMATED_COMMERCE_WRITES_ENABLED=true.");
     }
-    if ((env.CLOSED_BETA_PHONE_NUMBERS ?? []).length === 0) {
-      issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires at least one canonical CLOSED_BETA_PHONE_NUMBERS entry.");
+    const linkEnrollmentConfigured = Boolean(env.CLOSED_BETA_INVITE_TOKEN && env.PUBLIC_WHATSAPP_PHONE_NUMBER);
+    if ((env.CLOSED_BETA_PHONE_NUMBERS ?? []).length === 0 && !linkEnrollmentConfigured) {
+      issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires a canonical CLOSED_BETA_PHONE_NUMBERS entry or both CLOSED_BETA_INVITE_TOKEN and PUBLIC_WHATSAPP_PHONE_NUMBER.");
+    }
+    if (env.CLOSED_BETA_INVITE_TOKEN && !/^[A-Za-z0-9_-]{24,128}$/.test(env.CLOSED_BETA_INVITE_TOKEN)) {
+      issues.push("CLOSED_BETA_INVITE_TOKEN must be a 24-128 character URL-safe secret.");
+    }
+    if (env.PUBLIC_WHATSAPP_PHONE_NUMBER && !/^\+234[789]\d{9}$/.test(env.PUBLIC_WHATSAPP_PHONE_NUMBER)) {
+      issues.push("PUBLIC_WHATSAPP_PHONE_NUMBER must be Neo's canonical Nigerian WhatsApp number, such as +2348012345678.");
+    }
+    if (Boolean(env.CLOSED_BETA_INVITE_TOKEN) !== Boolean(env.PUBLIC_WHATSAPP_PHONE_NUMBER)) {
+      issues.push("CLOSED_BETA_INVITE_TOKEN and PUBLIC_WHATSAPP_PHONE_NUMBER must be configured together.");
     }
     if ((env.PAYMENT_PROVIDER ?? "paystack") !== "paystack" || !env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")) {
       issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires Paystack test mode (PAYMENT_PROVIDER=paystack and a sk_test_ key).");
