@@ -108,6 +108,40 @@ test("routes public, app, API, and docs home pages by configured host", async ()
   });
 });
 
+test("routes canonical production subdomains when deployment origins still equal the public root", async () => {
+  await withWebDbAsync(async (db) => {
+    const env: RuntimeEnv = {
+      ...testEnv,
+      APP_ENV: "production",
+      PUBLIC_SITE_URL: "https://shopwithneo.com",
+      APP_URL: "https://shopwithneo.com",
+      API_URL: "https://shopwithneo.com",
+      DOCS_URL: "https://shopwithneo.com",
+    };
+    const server = createAppServer({ db, env });
+
+    try {
+      const baseUrl = await listen(server);
+      const appResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "app.shopwithneo.com" }, redirect: "manual" });
+      const apiResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "api.shopwithneo.com" } });
+      const docsResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
+
+      assert.equal(appResponse.status, 302);
+      assert.equal(appResponse.headers.get("location"), "https://shopwithneo.com");
+      assert.deepEqual(await apiResponse.json(), {
+        name: "Neo API",
+        status: "ok",
+        health: "https://api.shopwithneo.com/health",
+        ready: "https://api.shopwithneo.com/ready",
+        docs: "https://docs.shopwithneo.com",
+      });
+      assert.match(await docsResponse.text(), /Build and operate commerce with Neo/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
 test("public legal pages describe privacy, terms, and deletion without exposing card data", async () => {
   await withWebDbAsync(async (db) => {
     const privacy = await webResponseForRequest(db, testEnv, "GET", "/privacy");

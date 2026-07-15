@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
 import { closedBetaPolicy, closedBetaTesterCount } from "./closed-beta";
 import { queueSnapshot, runDurableWorkerOnce } from "./durable-queue";
-import { apiUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "./env";
+import { apiUrl, applicationUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "./env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "./identity";
 import { createObservability, type Observability } from "./observability";
 import { createPaymentProviderFromEnv, type PaymentProvider } from "./payments";
@@ -68,7 +68,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappDeliveryMode: env.WHATSAPP_DELIVERY_MODE ?? "direct",
     paymentDeliveryMode: env.PAYMENT_DELIVERY_MODE ?? "direct",
     logisticsDeliveryMode: env.LOGISTICS_DELIVERY_MODE ?? "direct",
-    appUrl: env.APP_URL,
+    appUrl: applicationUrl(env),
     metaCatalogId: env.META_COMMERCE_CATALOG_ID,
     addressFlowId: env.META_WHATSAPP_ADDRESS_FLOW_ID,
     verificationFlowId: env.META_WHATSAPP_VERIFICATION_FLOW_ID,
@@ -99,7 +99,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
 
   const server = createServer(async (request, response) => {
     const startedAt = Date.now();
-    const url = new URL(request.url ?? "/", env.APP_URL);
+    const url = new URL(request.url ?? "/", applicationUrl(env));
     const send = (status: number, contentType: string, body: string | Buffer, headers: Record<string, string> = {}) => {
       observability.recordHttpRequest({
         durationMs: Date.now() - startedAt,
@@ -151,7 +151,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           return;
         }
 
-        if (matchesDistinctOrigin(hostname, env.APP_URL, publicUrl)) {
+        if (matchesDistinctOrigin(hostname, applicationUrl(env), publicUrl)) {
           send(302, "text/plain; charset=utf-8", "Open Neo at its public site.\n", { Location: publicUrl });
           return;
         }

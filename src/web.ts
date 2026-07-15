@@ -76,7 +76,7 @@ import {
 import type { AppDatabase } from "./db";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "./domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "./disputes";
-import { apiUrl, docsUrl, publicSiteUrl, type RuntimeEnv } from "./env";
+import { apiUrl, applicationUrl, docsUrl, publicSiteUrl, type RuntimeEnv } from "./env";
 import { assertClosedBetaPhoneAllowed } from "./closed-beta";
 import { groupDealPageByCode, joinGroupDeal, type GroupDealJoinResult, type GroupDealPage } from "./group-deals";
 import {
@@ -328,7 +328,7 @@ export async function webResponseForRequest(
     return undefined;
   }
 
-  const url = new URL(requestUrl ?? "/", env.APP_URL);
+  const url = new URL(requestUrl ?? "/", applicationUrl(env));
   const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
   const textBody = bodyText(rawBody);
 
@@ -819,7 +819,7 @@ async function adminWebResponse(
         amount: amountValue ? parseNairaInput(amountValue, "Refund amount") : undefined,
         owners,
         reason: required(form.get("reason") ?? undefined, "Refund reason"),
-        callbackUrl: new URL(`/webhooks/${provider.name}`, env.APP_URL).toString(),
+        callbackUrl: new URL(`/webhooks/${provider.name}`, applicationUrl(env)).toString(),
         notificationProvider: request?.whatsappProvider?.name ?? (env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta"),
         traceId: `admin-refund:${session.session.id}`,
         refundsEnabled: env.PAYMENT_REFUNDS_ENABLED ?? false,
@@ -1414,7 +1414,7 @@ async function sellerWebResponse(
       if (intent === "start") {
         const started = await startPayoutVerification(db, {
           actor: { actorType: "user", actorId: session.user.id },
-          callbackUrl: new URL("/seller/payout-verification", env.APP_URL).toString(),
+          callbackUrl: new URL("/seller/payout-verification", applicationUrl(env)).toString(),
           consent: form.get("consent") === "yes",
           encryptionSecret: env.AUTH_SESSION_SECRET,
           ownerId: session.merchant.id,
@@ -1568,7 +1568,7 @@ async function creatorWebResponse(db: AppDatabase, env: RuntimeEnv, method: stri
     try {
       const intent = required(form.get("intent") ?? undefined, "Verification action");
       if (intent === "start") {
-        const started = await startPayoutVerification(db, { actor: { actorType: "user", actorId: session.user.id }, callbackUrl: new URL("/creator/payout-verification", env.APP_URL).toString(), consent: form.get("consent") === "yes", encryptionSecret: env.AUTH_SESSION_SECRET, ownerId: session.creator.id, ownerType: "creator", provider, source: "web" });
+        const started = await startPayoutVerification(db, { actor: { actorType: "user", actorId: session.user.id }, callbackUrl: new URL("/creator/payout-verification", applicationUrl(env)).toString(), consent: form.get("consent") === "yes", encryptionSecret: env.AUTH_SESSION_SECRET, ownerId: session.creator.id, ownerType: "creator", provider, source: "web" });
         return redirectResponse(started.hostedUrl);
       }
       if (intent === "refresh") {
@@ -2846,7 +2846,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
           orderId: created.order.id,
           method: "payment_link",
           provider,
-          callbackUrl: new URL(orderTrackingPath(created.order), env.APP_URL).toString(),
+          callbackUrl: new URL(orderTrackingPath(created.order), applicationUrl(env)).toString(),
           actor: { actorType: "user", actorId: created.buyer.id },
           traceId: `web-checkout:${created.order.id}`,
         })
@@ -2854,7 +2854,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
           orderId: created.order.id,
           method: "payment_link",
           provider,
-          callbackUrl: new URL(orderTrackingPath(created.order), env.APP_URL).toString(),
+          callbackUrl: new URL(orderTrackingPath(created.order), applicationUrl(env)).toString(),
           actor: { actorType: "user", actorId: created.buyer.id },
         });
 
@@ -2949,7 +2949,7 @@ function parseReviewForm(rawBody: string): ReviewInput {
 }
 
 async function sendBuyerOrderMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, orderNumber: string, verifyPath: string, challengeId: string, injected?: WhatsAppProvider): Promise<void> {
-  const link = new URL(verifyPath, env.APP_URL).toString();
+  const link = new URL(verifyPath, applicationUrl(env)).toString();
 
   await sendWhatsAppMessage(db, {
     toPhoneNumber: phoneNumber,
@@ -2959,7 +2959,7 @@ async function sendBuyerOrderMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNu
 }
 
 async function sendSellerMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, verifyPath: string, challengeId: string, injected?: WhatsAppProvider): Promise<void> {
-  const link = new URL(verifyPath, env.APP_URL).toString();
+  const link = new URL(verifyPath, applicationUrl(env)).toString();
   await sendWhatsAppMessage(db, {
     toPhoneNumber: phoneNumber,
     ...whatsAppCta("Your secure Neo seller dashboard link is ready.", "Open dashboard", link),
@@ -2968,7 +2968,7 @@ async function sendSellerMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber
 }
 
 async function sendCreatorMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, verifyPath: string, challengeId: string, injected?: WhatsAppProvider): Promise<void> {
-  const link = new URL(verifyPath, env.APP_URL).toString();
+  const link = new URL(verifyPath, applicationUrl(env)).toString();
   await sendWhatsAppMessage(db, {
     toPhoneNumber: phoneNumber,
     ...whatsAppCta("Your secure Neo creator payout link is ready.", "Open payout setup", link),
@@ -3142,7 +3142,7 @@ function parseAdminDisputeForm(rawBody: string): { merchantResponse?: string; re
 }
 
 async function sendAdminStepUpLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, verifyPath: string, challengeId: string, injected?: WhatsAppProvider): Promise<void> {
-  const link = new URL(verifyPath, env.APP_URL).toString();
+  const link = new URL(verifyPath, applicationUrl(env)).toString();
   await sendWhatsAppMessage(db, {
     toPhoneNumber: phoneNumber,
     ...whatsAppCta("Your secure Neo admin step-up link is ready.", "Continue securely", link),
@@ -4231,7 +4231,7 @@ ${body}
 
 export function renderDocumentationHomePage(env: RuntimeEnv): string {
   const publicUrl = publicSiteUrl(env);
-  const applicationUrl = env.APP_URL;
+  const applicationOrigin = applicationUrl(env);
   const serviceUrl = apiUrl(env);
   const documentationUrl = docsUrl(env);
 
@@ -4243,7 +4243,7 @@ export function renderDocumentationHomePage(env: RuntimeEnv): string {
       <p class="lede">Neo is a WhatsApp-first commerce service for product discovery, seller catalogues, secure checkout, delivery coordination, and order support.</p>
       <section><h2>Service surfaces</h2><ul>
         <li><a href="${escapeAttr(publicUrl)}">shopwithneo.com</a> — product information, policies, and early access.</li>
-        <li><a href="${escapeAttr(applicationUrl)}">app.shopwithneo.com</a> — secure buyer, seller, and operations pages opened from Neo links.</li>
+        <li><a href="${escapeAttr(applicationOrigin)}">app.shopwithneo.com</a> — secure buyer, seller, and operations pages opened from Neo links.</li>
         <li><a href="${escapeAttr(serviceUrl)}">api.shopwithneo.com</a> — provider callbacks and future partner APIs.</li>
         <li><a href="${escapeAttr(documentationUrl)}">docs.shopwithneo.com</a> — this public service guide.</li>
       </ul></section>

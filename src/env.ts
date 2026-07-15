@@ -394,12 +394,27 @@ export function publicSiteUrl(env: RuntimeEnv): string {
   return env.PUBLIC_SITE_URL ?? env.APP_URL;
 }
 
+export function applicationUrl(env: RuntimeEnv): string {
+  return specializedProductionUrl(env, env.APP_URL, "app");
+}
+
 export function apiUrl(env: RuntimeEnv): string {
-  return env.API_URL ?? env.APP_URL;
+  return specializedProductionUrl(env, env.API_URL ?? env.APP_URL, "api");
 }
 
 export function docsUrl(env: RuntimeEnv): string {
-  return env.DOCS_URL ?? env.APP_URL;
+  return specializedProductionUrl(env, env.DOCS_URL ?? env.APP_URL, "docs");
+}
+
+function specializedProductionUrl(env: RuntimeEnv, configuredUrl: string, subdomain: "app" | "api" | "docs"): string {
+  const publicUrl = publicSiteUrl(env);
+  if (env.APP_ENV !== "production" || configuredUrl !== publicUrl) return configuredUrl;
+
+  const derived = new URL(publicUrl);
+  const rootHostname = derived.hostname.replace(/^www\./i, "");
+  if (rootHostname === "localhost" || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(rootHostname) || rootHostname.includes(":")) return configuredUrl;
+  derived.hostname = `${subdomain}.${rootHostname}`;
+  return derived.toString().replace(/\/$/, "");
 }
 
 export function missingLiveIntegrationSecretNames(env: Partial<Record<LiveIntegrationSecretField, string | undefined>>): LiveIntegrationSecretField[] {

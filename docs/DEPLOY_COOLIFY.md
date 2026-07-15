@@ -86,7 +86,7 @@ Add the selected Meta, payment, logistics, OpenAI, identity-resolution, and MinI
 
 Store a Meta system-user token as a Coolify secret for production. The temporary token created by Meta's dashboard is only for development checks; Meta does not rotate it or write a replacement into this application's environment.
 
-When the three specialized origins are omitted they fall back to `APP_URL`, which keeps one-origin local and older deployments working. In production, `shopwithneo.com` serves marketing and legal pages, `app.shopwithneo.com` is used for protected buyer/seller/admin links, `api.shopwithneo.com` is used for provider callbacks and service health, and `docs.shopwithneo.com` serves public integration guidance. The application root redirects to the public site; deep application routes remain directly accessible.
+One-origin local environments keep using `APP_URL`. In production, if Coolify leaves any specialized origin equal to the public root, Neo derives the canonical `app.`, `api.`, or `docs.` subdomain from `PUBLIC_SITE_URL`; an explicitly distinct origin still wins. `shopwithneo.com` serves marketing and legal pages, `app.shopwithneo.com` is used for protected buyer/seller/admin links, `api.shopwithneo.com` is used for provider callbacks and service health, and `docs.shopwithneo.com` serves public integration guidance. The application root redirects to the public site; deep application routes remain directly accessible.
 
 ## External callbacks
 

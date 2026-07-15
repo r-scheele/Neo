@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { closedBetaInviteUrl } from "../src/closed-beta";
-import { EnvError, envSourceFromDotEnv, isFullyMocked, parseDotEnv, readEnv as readRuntimeEnv } from "../src/env";
+import { apiUrl, applicationUrl, docsUrl, EnvError, envSourceFromDotEnv, isFullyMocked, parseDotEnv, readEnv as readRuntimeEnv } from "../src/env";
 
 const TEST_DATABASE_URL = "postgresql://neo:neo@localhost:5432/neo_test";
 
@@ -212,6 +212,22 @@ test("normalizes separate public, app, API, and docs origins", () => {
   assert.equal(env.APP_URL, "https://app.shopwithneo.com");
   assert.equal(env.API_URL, "https://api.shopwithneo.com");
   assert.equal(env.DOCS_URL, "https://docs.shopwithneo.com");
+});
+
+test("derives production service subdomains when a deployment keeps every origin on the public root", () => {
+  const env = readEnv({
+    ...productionEnv(),
+    PUBLIC_SITE_URL: "https://shopwithneo.com",
+    APP_URL: "https://shopwithneo.com",
+    API_URL: "https://shopwithneo.com",
+    DOCS_URL: "https://shopwithneo.com",
+  });
+
+  assert.equal(env.PUBLIC_SITE_URL, "https://shopwithneo.com");
+  assert.equal(env.APP_URL, "https://shopwithneo.com");
+  assert.equal(applicationUrl(env), "https://app.shopwithneo.com");
+  assert.equal(apiUrl(env), "https://api.shopwithneo.com");
+  assert.equal(docsUrl(env), "https://docs.shopwithneo.com");
 });
 
 test("rejects invalid specialized origins", () => {
