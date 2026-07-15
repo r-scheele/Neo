@@ -95,12 +95,16 @@ try {
   assert.equal(unavailable.session.state, "buyer_discovery_no_results");
   assert.match(unavailable.outboundMessage?.body ?? "", /couldn't find.*in-stock match.*from any Neo seller/i);
   assert.doesNotMatch(unavailable.outboundMessage?.body ?? "", /what product should i look for|what would you like to buy/i);
+  assert.equal(unavailable.outboundMessage?.messageType, "text");
+  assert.equal((unavailable.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
   console.log("PASS a complete unavailable-product request receives a truthful no-stock result");
 
   const literalFollowUp = await ingest("+2348025555504", "Okay, how about Fitbit air?");
   assert.equal(literalFollowUp.session.state, "buyer_discovery_no_results");
   assert.match(literalFollowUp.outboundMessage?.body ?? "", /couldn't find.*in-stock match.*Fitbit Air.*from any Neo seller/i);
   assert.doesNotMatch(literalFollowUp.outboundMessage?.body ?? "", /air fryer|did you mean/i);
+  assert.equal(literalFollowUp.outboundMessage?.messageType, "text");
+  assert.equal((literalFollowUp.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
   console.log("PASS a concrete no-results follow-up is searched literally without a cross-category clarification");
 
   console.log("Live OpenAI full-conversation smoke test passed 5/5 scenarios.");

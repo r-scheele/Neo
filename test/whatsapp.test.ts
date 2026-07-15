@@ -2151,6 +2151,8 @@ test("an unavailable branded request never presents a partial-word product as in
     assert.equal(first.recommendations?.length, 0);
     assert.match(first.outboundMessage?.body ?? "", /couldn't find an in-stock match for “Fitbit air” from any Neo seller/i);
     assert.doesNotMatch(first.outboundMessage?.body ?? "", /I found 3 in-stock options/i);
+    assert.equal(first.outboundMessage?.messageType, "text");
+    assert.equal((first.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
 
     const correction = await ingest("fitbit-correction", "I asked for a Fitbit air, you're showing me air fryers");
     assert.equal(correction.session.state, "buyer_discovery_no_results");
@@ -2215,8 +2217,8 @@ test("planner can ask for more information before buyer search", async () => {
     assert.equal(result.order, undefined);
     assert.equal(result.payment, undefined);
     assert.equal(result.outboundMessage?.body, "What product should I look for?");
-    assert.equal(result.outboundMessage?.messageType, "interactive");
-    assert.equal((result.outboundMessage?.rawPayload as { interactive?: { type?: string } } | undefined)?.interactive?.type, "list");
+    assert.equal(result.outboundMessage?.messageType, "text");
+    assert.equal((result.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /budget|pickup|delivery|wetin/i);
   });
 });
@@ -3288,20 +3290,20 @@ test("seller can follow up with customers through WhatsApp", async () => {
   });
 });
 
-test("bounded Neo response surfaces stay visual and tappable while typed-input prompts stay text", async () => {
+test("bounded-choice surfaces stay tappable while informational and typed replies stay text", async () => {
   await withWhatsAppDb(async (db) => {
     const productInput = await ingestMockWhatsApp(db, "wa-event-visual-product", "Add product", "+2348030000004", {
       intent: "product_creation",
       roleContext: "seller",
       appUrl: "https://neo.example",
     });
+    const noStock = await ingestMockWhatsApp(db, "wa-event-visual-search", "Show me a submarine for sale", "+2348030000002", {
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+      appUrl: "https://neo.example",
+    });
     const responses = [
       await ingestMockWhatsApp(db, "wa-event-visual-menu", "Hello", "+2348030000001", { appUrl: "https://neo.example" }),
-      await ingestMockWhatsApp(db, "wa-event-visual-search", "Show me a submarine for sale", "+2348030000002", {
-        intent: "buyer_discovery",
-        roleContext: "buyer",
-        appUrl: "https://neo.example",
-      }),
       await ingestMockWhatsApp(db, "wa-event-visual-track", "Track order", "+2348030000003", {
         intent: "order_tracking",
         roleContext: "buyer",
@@ -3334,8 +3336,11 @@ test("bounded Neo response surfaces stay visual and tappable while typed-input p
       assert.match(JSON.stringify(response.outboundMessage?.rawPayload), /"interactive":\{"type":"(?:button|list|cta_url)"/);
     }
 
-    assert.equal(productInput.outboundMessage?.messageType, "text");
-    assert.equal((productInput.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    for (const response of [productInput, noStock]) {
+      assert.equal(response.outboundMessage?.messageType, "text");
+      assert.equal((response.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    }
+    assert.match(noStock.outboundMessage?.body ?? "", /couldn't find an in-stock match/i);
   });
 });
 

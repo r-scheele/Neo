@@ -1048,7 +1048,10 @@ export async function ingestWhatsAppWebhook(
         session,
         provider,
         parsedIntent === "buyer_discovery"
-          ? discoveryPromptMessage(missingRequiredConfirmation ? "Please confirm the action you want me to take." : safeClarificationQuestion(route.clarificationQuestion, parsedIntent))
+          ? buyerDiscoveryClarificationMessage(
+              missingRequiredConfirmation ? "Please confirm the action you want me to take." : safeClarificationQuestion(route.clarificationQuestion, parsedIntent),
+              isCategoryBrowseRequest(event.body ?? ""),
+            )
           : clarificationMenuMessage(missingRequiredConfirmation ? "Please confirm the action you want me to take." : safeClarificationQuestion(route.clarificationQuestion, parsedIntent)),
         now,
       );
@@ -1789,7 +1792,7 @@ async function advanceBuyerDiscovery(
       return {
         buyerDiscovery: existing ? { ...existing, step: "selected", pendingActionId: undefined, pendingCatalogOrder: undefined } : { step: "results", recommendations: [] },
         state: "buyer_order_cancelled",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("Checkout cancelled. No address, stock reservation, order, or payment was created."), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("Checkout cancelled. No address, stock reservation, order, or payment was created."), input.now),
         recommendations: existing?.recommendations,
       };
     } catch (error) {
@@ -1819,7 +1822,7 @@ async function advanceBuyerDiscovery(
       return {
         buyerDiscovery: existing ?? { step: "results", recommendations: [] },
         state: "buyer_catalog_item_expired",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("That product is no longer available from this chat. Please choose another listed option."), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("That product is no longer available from this chat. Please choose another listed option."), input.now),
       };
     }
 
@@ -1846,14 +1849,14 @@ async function advanceBuyerDiscovery(
       return {
         buyerDiscovery: existing ?? { step: "results", recommendations: [] },
         state: "buyer_catalog_unavailable",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("That cart is not linked to Neo's active catalogue. Please search again."), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("That cart is not linked to Neo's active catalogue. Please search again."), input.now),
       };
     }
     if (catalogOrder.items.length === 0) {
       return {
         buyerDiscovery: existing ?? { step: "results", recommendations: [] },
         state: "buyer_catalog_item_expired",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("That catalogue cart is empty. Add an available product and send it again."), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("That catalogue cart is empty. Add an available product and send it again."), input.now),
       };
     }
     const resolved: Array<{ retailerId: string; quantity: number; selected: BuyerRecommendation }> = [];
@@ -1864,7 +1867,7 @@ async function advanceBuyerDiscovery(
         return {
           buyerDiscovery: existing ?? { step: "results", recommendations: [] },
           state: "buyer_catalog_item_expired",
-          outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("At least one cart item is no longer available from this chat. Please search again."), input.now),
+          outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("At least one cart item is no longer available from this chat. Please search again."), input.now),
         };
       }
       resolved.push({ retailerId: item.retailerId, quantity: item.quantity, selected });
@@ -1874,7 +1877,7 @@ async function advanceBuyerDiscovery(
       return {
         buyerDiscovery: existing ?? { step: "results", recommendations: [] },
         state: "buyer_catalog_cart_split_required",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("That cart contains products from different sellers. Nothing was saved; send one seller's products at a time so ownership, stock, delivery, and payment stay exact."), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("That cart contains products from different sellers. Nothing was saved; send one seller's products at a time so ownership, stock, delivery, and payment stay exact."), input.now),
       };
     }
     const storeIds = new Set(resolved.map((item) => item.selected.storeId));
@@ -1882,7 +1885,7 @@ async function advanceBuyerDiscovery(
       return {
         buyerDiscovery: existing ?? { step: "results", recommendations: [] },
         state: "buyer_catalog_cart_split_required",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("That cart contains products from different shops. Nothing was saved; send one shop's products at a time so stock, delivery, and fulfilment stay exact."), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("That cart contains products from different shops. Nothing was saved; send one shop's products at a time so stock, delivery, and fulfilment stay exact."), input.now),
       };
     }
     const cart = await replaceActiveBuyerCart(db, {
@@ -1898,7 +1901,7 @@ async function advanceBuyerDiscovery(
       return {
         buyerDiscovery: resultMetadata,
         state: "buyer_address_flow_unavailable",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("Delivery address capture is temporarily unavailable. Please try again shortly."), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("Delivery address capture is temporarily unavailable. Please try again shortly."), input.now),
         recommendations: resultMetadata.recommendations,
         cart,
       };
@@ -1974,7 +1977,7 @@ async function advanceBuyerDiscovery(
       return {
         buyerDiscovery: existing,
         state: "buyer_delivery_quote_unavailable",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("I saved no address or order. A current courier quote is unavailable because the seller's pickup details or live delivery service is not ready. Please try another product or try again later."), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("I saved no address or order. A current courier quote is unavailable because the seller's pickup details or live delivery service is not ready. Please try another product or try again later."), input.now),
         recommendations: existing.recommendations,
         selectedRecommendation: selected,
       };
@@ -2026,7 +2029,7 @@ async function advanceBuyerDiscovery(
       return {
         buyerDiscovery: existing,
         state: "buyer_delivery_quote_unavailable",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(`I saved no address or order. I could not get a current courier quote: ${safeDeliveryQuoteError(error)}`), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`I saved no address or order. I could not get a current courier quote: ${safeDeliveryQuoteError(error)}`), input.now),
         recommendations: existing.recommendations,
         selectedRecommendation: selected,
       };
@@ -2062,7 +2065,7 @@ async function advanceBuyerDiscovery(
       return {
         buyerDiscovery: existing ?? { step: "selected", recommendations: [] },
         state: "buyer_multi_item_cart_resubmit_required",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(`I have your earlier cart with ${itemCount} units across ${cart.items.length} products. Multi-item checkout is now available; send the catalogue cart once more so I can bind its current contents and collect the delivery address safely.`), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`I have your earlier cart with ${itemCount} units across ${cart.items.length} products. Multi-item checkout is now available; send the catalogue cart once more so I can bind its current contents and collect the delivery address safely.`), input.now),
         recommendations: existing?.recommendations,
         cart,
       };
@@ -2164,7 +2167,7 @@ async function advanceBuyerDiscovery(
         selectedVariantId: selected.variantId,
       },
       state: "buyer_checkout_details_pending",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage("Selection saved. Add this item through the catalogue cart so Neo can collect the address, obtain a current courier quote, and show the exact total before any order is created."), input.now),
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("Selection saved. Add this item through the catalogue cart so Neo can collect the address, obtain a current courier quote, and show the exact total before any order is created."), input.now),
       selectedRecommendation: selected,
     };
   }
@@ -2173,7 +2176,7 @@ async function advanceBuyerDiscovery(
     return {
       buyerDiscovery: { step: "results", recommendations: [] },
       state: "buyer_discovery_search",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(), input.now),
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, categoryBrowseMessage(), input.now),
     };
   }
 
@@ -2197,7 +2200,7 @@ async function advanceBuyerDiscovery(
             db,
             input.session,
             input.provider,
-            discoveryPromptMessage("I couldn't find an active group deal for that yet. Try another product or browse a category."),
+            textInputPrompt("I couldn't find an active group deal for that yet. Try another product or type “browse categories”."),
             input.now,
           ),
           recommendations: [],
@@ -2217,7 +2220,7 @@ async function advanceBuyerDiscovery(
         db,
         input.session,
         input.provider,
-        discoveryPromptMessage(noInStockMatchMessage(searchQuery)),
+        textInputPrompt(noInStockMatchMessage(searchQuery)),
         input.now,
       ),
       recommendations,
@@ -2234,7 +2237,7 @@ async function advanceBuyerDiscovery(
 
 function noInStockMatchMessage(query: string): string {
   const requested = query.trim().replace(/\s+/g, " ");
-  return `I couldn't find an in-stock match for “${shortText(requested, 80)}” from any Neo seller. Try another product or browse a category.`;
+  return `I couldn't find an in-stock match for “${shortText(requested, 80)}” from any Neo seller. Try another product or type “browse categories”.`;
 }
 
 async function stagePendingPlaceOrderAction(
@@ -2581,7 +2584,7 @@ async function pendingActionRecoveryReply(
       ? existing ? { ...existing, step: "confirm" as const, pendingActionId: open.id } : { step: "confirm" as const, recommendations: [], pendingActionId: open.id }
       : existing ? { ...existing, step: "selected" as const, pendingActionId: undefined } : { step: "results" as const, recommendations: [] },
     state: open ? "buyer_order_confirmation_pending" : "buyer_order_confirmation_invalid",
-    outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, open ? pendingOrderConfirmationMessage(open, message) : discoveryPromptMessage(message), input.now),
+    outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, open ? pendingOrderConfirmationMessage(open, message) : textInputPrompt(message), input.now),
     recommendations: existing?.recommendations,
   };
 }
@@ -2693,7 +2696,7 @@ async function advanceOrderTracking(
           db,
           input.session,
           input.provider,
-          discoveryPromptMessage(`${eligibility.reason} I have not changed the order or payment.`),
+          textInputPrompt(`${eligibility.reason} I have not changed the order or payment.`),
           input.now,
         ),
         order,
@@ -2870,7 +2873,7 @@ async function advancePendingOrderRemedyConfirmation(
       const payment = await paymentForOrder(db, cancelled.value.order.id);
       return {
         state: "buyer_order_cancelled",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(`Order ${cancelled.value.order.orderNumber} is cancelled. Reserved stock has been released. No refund was initiated because no captured payment was cancelled.`), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`Order ${cancelled.value.order.orderNumber} is cancelled. Reserved stock has been released. No refund was initiated because no captured payment was cancelled.`), input.now),
         order: cancelled.value.order,
         payment,
         toolExecutions: [orderStatusToolExecution(cancelled.value.order, payment), cancelled.execution],
@@ -2895,7 +2898,7 @@ async function advancePendingOrderRemedyConfirmation(
     const payment = await paymentForOrder(db, requested.value.order.id);
     return {
       state: "buyer_refund_requested",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(`Refund review requested for ${requested.value.order.orderNumber}. The payment is on hold for review; no provider refund or money movement has been initiated.`), input.now),
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`Refund review requested for ${requested.value.order.orderNumber}. The payment is on hold for review; no provider refund or money movement has been initiated.`), input.now),
       order: requested.value.order,
       payment,
       toolExecutions: [orderStatusToolExecution(requested.value.order, payment), requested.execution],
@@ -2905,7 +2908,7 @@ async function advancePendingOrderRemedyConfirmation(
     if (claimed) await invalidatePendingAction(db, claimed.id, error.message, input.now);
     return {
       state: "order_remedy_confirmation_invalid",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, discoveryPromptMessage(`${error.message} I have not made a refund or any further order change.`), input.now),
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`${error.message} I have not made a refund or any further order change.`), input.now),
     };
   }
 }
@@ -4305,6 +4308,13 @@ function isBroadBuyerRequest(body: string): boolean {
   return /^(?:i m buying(?:\s+is anything for sale yet)?|i am buying|i want to buy something|i want to buy|i want to shop(?: now)?|i want to see products|i (?:need|want) something nice|i need a gift|help me buy something|can i browse|let me browse products|switch me to shopping|can i buy instead|actually i want to buy|i changed my mind i am buying|show me what is available|what can i (?:buy|shop for)|what are people selling|what do sellers have|do you have products|anything affordable|are there any deals|find verified sellers near me|find something for delivery today|am buyin wat una get|need somtin for monday)$/.test(value);
 }
 
+function isCategoryBrowseRequest(body: string): boolean {
+  if (isBroadBuyerRequest(body)) return true;
+
+  const value = body.toLowerCase().replaceAll(/[’']/g, "'").replaceAll(/[^a-z0-9₦]+/g, " ").trim();
+  return /^(?:browse categories|suggest(?: me)?(?: something)?|show me (?:something|someting) else|any recommendations?|what (?:else|(?:other|pther) (?:thing|things|item|items|product|products)) can i buy)$/.test(value);
+}
+
 function isSellerOwnershipRequest(body: string): boolean {
   return /\b(?:i|we)\s+(?:own|run|operate|have)\b[\s\S]{0,80}\b(?:business|shop|store)\b/i.test(body);
 }
@@ -5193,7 +5203,7 @@ function formatNaira(amountMinor: number): string {
   return `NGN ${(amountMinor / 100).toLocaleString("en-NG", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-function discoveryPromptMessage(body = "What would you like to buy? Choose a category or type a product."): WhatsAppOutboundMessageContent {
+function categoryBrowseMessage(body = "What would you like to buy? Choose a category or type a product."): WhatsAppOutboundMessageContent {
   return interactiveList(body, "Browse categories", [
     {
       title: "Shop by category",
@@ -5204,6 +5214,10 @@ function discoveryPromptMessage(body = "What would you like to buy? Choose a cat
       })),
     },
   ]);
+}
+
+function buyerDiscoveryClarificationMessage(body: string, offersCategoryChoices: boolean): WhatsAppOutboundMessageContent {
+  return offersCategoryChoices ? categoryBrowseMessage(body) : textInputPrompt(body);
 }
 
 function sellerSetupCompleteMessage(): WhatsAppOutboundMessageContent {
@@ -5254,7 +5268,7 @@ function selectionRetryMessage(): WhatsAppOutboundMessageContent {
 
 function selectionRequiredMessage(nativeCatalogue: boolean): WhatsAppOutboundMessageContent {
   return nativeCatalogue
-    ? discoveryPromptMessage("Please open View items and select the exact product you mean. To order, add it to your cart and send the cart here.")
+    ? textInputPrompt("Please open View items and select the exact product you mean. To order, add it to your cart and send the cart here.")
     : selectionRetryMessage();
 }
 
