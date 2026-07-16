@@ -204,6 +204,7 @@ test("root explains Neo with only the essential native WhatsApp proofs and legal
     const landingHtml = String(landing?.body);
     assert.match(landingHtml, /Neo \| Buy and sell on WhatsApp/);
     assert.match(landingHtml, /<meta name="facebook-domain-verification" content="mi9is5bze0zgayciwp798bgx633nmb">/);
+    assert.match(landingHtml, /© 2026 NEO COMMERCE LABS LIMITED/);
     assert.match(landingHtml, /Just message Neo\./);
     assert.match(landingHtml, /Buy what you need\. Sell what you have\. All inside WhatsApp\./);
     assert.doesNotMatch(landingHtml, /[—–]/);
