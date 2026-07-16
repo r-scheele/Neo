@@ -74,9 +74,10 @@ import {
   type SellerFollowUpTemplate,
 } from "./customers";
 import type { AppDatabase } from "./db";
+import { documentationResponseForPath } from "./documentation";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "./domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "./disputes";
-import { apiUrl, applicationUrl, docsUrl, publicSiteUrl, type RuntimeEnv } from "./env";
+import { apiUrl, applicationUrl, publicSiteUrl, type RuntimeEnv } from "./env";
 import { assertClosedBetaPhoneAllowed } from "./closed-beta";
 import { groupDealPageByCode, joinGroupDeal, type GroupDealJoinResult, type GroupDealPage } from "./group-deals";
 import {
@@ -351,8 +352,12 @@ export async function webResponseForRequest(
     return htmlResponse(NEO_LANDING_PAGE);
   }
 
+  if (method === "GET" && parts[0] === "docs") {
+    const response = documentationResponseForPath(env, url.pathname, { localPrefix: true });
+    return { status: response.status, contentType: "text/html; charset=utf-8", body: response.body };
+  }
+
   if (method === "GET" && parts.length === 1) {
-    if (parts[0] === "docs") return htmlResponse(renderDocumentationHomePage(env));
     if (parts[0] === "privacy") return htmlResponse(renderPrivacyPolicyPage());
     if (parts[0] === "terms") return htmlResponse(renderTermsPage());
     if (parts[0] === "data-deletion") return htmlResponse(renderDataDeletionPage());
@@ -4229,29 +4234,7 @@ ${body}
 </html>`;
 }
 
-export function renderDocumentationHomePage(env: RuntimeEnv): string {
-  const publicUrl = publicSiteUrl(env);
-  const applicationOrigin = applicationUrl(env);
-  const serviceUrl = apiUrl(env);
-  const documentationUrl = docsUrl(env);
-
-  return pageShell(
-    "Neo documentation",
-    `<main class="legal">
-      <p class="eyebrow">Neo documentation</p>
-      <h1>Build and operate commerce with Neo.</h1>
-      <p class="lede">Neo is a WhatsApp-first commerce service for product discovery, seller catalogues, secure checkout, delivery coordination, and order support.</p>
-      <section><h2>Service surfaces</h2><ul>
-        <li><a href="${escapeAttr(publicUrl)}">shopwithneo.com</a> — product information, policies, and early access.</li>
-        <li><a href="${escapeAttr(applicationOrigin)}">app.shopwithneo.com</a> — secure buyer, seller, and operations pages opened from Neo links.</li>
-        <li><a href="${escapeAttr(serviceUrl)}">api.shopwithneo.com</a> — provider callbacks and future partner APIs.</li>
-        <li><a href="${escapeAttr(documentationUrl)}">docs.shopwithneo.com</a> — this public service guide.</li>
-      </ul></section>
-      <section><h2>Current access model</h2><p>Buyer order pages use order-scoped WhatsApp magic links. Seller and operations pages use first-party WhatsApp authentication. Provider webhook endpoints require their configured signature or verification token. Neo does not publish private repository documentation, credentials, or unauthenticated administrative APIs here.</p></section>
-      <section><h2>Service status</h2><p>Automated systems can check <a href="${escapeAttr(new URL("/health", serviceUrl).toString())}">API health</a> and <a href="${escapeAttr(new URL("/ready", serviceUrl).toString())}">API readiness</a>. Provider-specific integration documentation will be added when a public partner API is available.</p></section>
-    </main>`,
-  );
-}
+export { renderDocumentationHomePage } from "./documentation";
 
 export function renderPrivacyPolicyPage(): string {
   return pageShell(

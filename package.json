@@ -12,6 +12,7 @@
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "test": "node --test --import tsx --test-reporter=spec \"test/**/*.test.ts\"",
+    "docs:check": "node --import tsx scripts/check-documentation.ts",
     "ai:smoke:openai": "node --import tsx scripts/openai-planner-smoke.ts",
     "ai:smoke:conversation": "node --import tsx scripts/openai-conversation-smoke.ts",
     "ai:eval:openai": "node --import tsx scripts/openai-planner-eval.ts",

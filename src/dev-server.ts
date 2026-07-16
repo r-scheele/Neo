@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
 import { closedBetaPolicy, closedBetaTesterCount } from "./closed-beta";
+import { documentationResponseForPath } from "./documentation";
 import { queueSnapshot, runDurableWorkerOnce } from "./durable-queue";
 import { apiUrl, applicationUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "./env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "./identity";
@@ -22,7 +23,7 @@ import { createLogisticsProviderFromEnv, type LogisticsProvider } from "./shipme
 import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCallback, receivePayoutCallback, receiveWhatsAppCallback, WebhookReceiptError } from "./provider-runtime";
 import { consumeRateLimit, type RateLimitRule } from "./rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "./uploads";
-import { renderDocumentationHomePage, webResponseForRequest } from "./web";
+import { webResponseForRequest } from "./web";
 import {
   createConversationPlannerFromEnv,
   createMetaWhatsAppProviderFromEnv,
@@ -130,6 +131,16 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       const hostname = requestHostname(request);
       const publicUrl = publicSiteUrl(env);
 
+      if (
+        request.method === "GET"
+        && !url.pathname.startsWith("/assets/")
+        && matchesDistinctOrigin(hostname, docsUrl(env), publicUrl)
+      ) {
+        const docsResponse = documentationResponseForPath(env, url.pathname);
+        send(docsResponse.status, "text/html; charset=utf-8", docsResponse.body);
+        return;
+      }
+
       if (request.method === "GET" && url.pathname === "/") {
         if (matchesDistinctOrigin(hostname, apiUrl(env), publicUrl)) {
           send(
@@ -143,11 +154,6 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
               docs: docsUrl(env),
             }),
           );
-          return;
-        }
-
-        if (matchesDistinctOrigin(hostname, docsUrl(env), publicUrl)) {
-          send(200, "text/html; charset=utf-8", renderDocumentationHomePage(env));
           return;
         }
 

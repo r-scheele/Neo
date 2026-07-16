@@ -78,12 +78,16 @@ Use `npm run db:copy:postgres` for a no-write SQLite cutover report, then repeat
 
 ## Documentation
 
+- [Public engineering documentation](https://docs.shopwithneo.com)
 - [Product specification](docs/NEO_SPEC.md)
 - [Current architecture](docs/ARCHITECTURE.md)
 - [Architecture audit and implementation priorities](docs/audits/neo-conversational-commerce-architecture-audit.md)
 - [Outcome and claim guidance](docs/NEO_OUTCOME_MESSAGING.md)
 - [Coolify deployment guide](docs/DEPLOY_COOLIFY.md)
 - [Live-provider certification runbook](docs/PROVIDER_CERTIFICATION.md)
+- [Public documentation traceability](docs/audits/documentation-traceability.md)
+
+The public portal is rendered by `src/documentation.ts` through the existing Node service. Production serves stable deep links from `docs.shopwithneo.com`; one-origin local development uses `/docs`. Validate its page inventory, links, anchors, diagrams, and disclosure rules with `npm run docs:check`.
 
 ## Repository layout
 

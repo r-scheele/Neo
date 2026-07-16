@@ -87,6 +87,8 @@ test("routes public, app, API, and docs home pages by configured host", async ()
       const appResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "app.shopwithneo.com" }, redirect: "manual" });
       const apiResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "api.shopwithneo.com" } });
       const docsResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
+      const docsArchitectureResponse = await fetch(`${baseUrl}/system-architecture`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
+      const docsLogoResponse = await fetch(`${baseUrl}/assets/neo-logo.svg`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
 
       assert.equal(publicResponse.status, 200);
       assert.match(await publicResponse.text(), /Send Neo one message/);
@@ -101,7 +103,11 @@ test("routes public, app, API, and docs home pages by configured host", async ()
         docs: "https://docs.shopwithneo.com",
       });
       assert.equal(docsResponse.status, 200);
-      assert.match(await docsResponse.text(), /Build and operate commerce with Neo/);
+      assert.match(await docsResponse.text(), /Understand the system/);
+      assert.equal(docsArchitectureResponse.status, 200);
+      assert.match(await docsArchitectureResponse.text(), /System architecture/);
+      assert.equal(docsLogoResponse.status, 200);
+      assert.match(docsLogoResponse.headers.get("content-type") ?? "", /image\/svg\+xml/);
     } finally {
       await close(server);
     }
@@ -135,7 +141,7 @@ test("routes canonical production subdomains when deployment origins still equal
         ready: "https://api.shopwithneo.com/ready",
         docs: "https://docs.shopwithneo.com",
       });
-      assert.match(await docsResponse.text(), /Build and operate commerce with Neo/);
+      assert.match(await docsResponse.text(), /Understand the system/);
     } finally {
       await close(server);
     }

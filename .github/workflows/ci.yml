@@ -48,6 +48,9 @@ jobs:
       - name: Check types
         run: npm run typecheck
 
+      - name: Check documentation
+        run: npm run docs:check
+
       - name: Run isolated tests
         run: npm test
 

@@ -50,12 +50,15 @@ flowchart LR
 
 All public, app, API, and documentation hostnames may route to the same process. URL configuration keeps their link and callback responsibilities separate without introducing additional services.
 
+The public documentation portal is a dedicated presentation module in `src/documentation.ts`. It owns the page inventory, stable slugs, navigation groups, search index, page tables of contents, previous/next links, Mermaid sources, release metadata, and capability-status copy. `src/dev-server.ts` serves every path on the distinct docs host before application routing; `src/web.ts` serves the same pages beneath `/docs` for one-origin local development. `src/documentation-validation.ts` and `npm run docs:check` verify the 37-area coverage map, internal links and anchors, diagram inventory, metadata, and high-risk public disclosure patterns. The repository-only traceability ledger is `docs/audits/documentation-traceability.md`.
+
 ## Application layers
 
 ### HTTP and web
 
 - `src/dev-server.ts` owns HTTP parsing, body limits, routing, rate-limit entry points, health/readiness, and graceful shutdown.
 - `src/web.ts` renders the public page, protected buyer pages, seller dashboard, and admin surfaces.
+- `src/documentation.ts` renders the public engineering portal on the docs host and local `/docs` paths.
 - `landing.html` is the public acquisition page.
 - `src/buyer-auth.ts`, `src/seller-auth.ts`, and `src/admin-auth.ts` own scoped sessions and magic links.
 
@@ -187,6 +190,7 @@ The baseline repository gate is:
 ```sh
 npm run env:check
 npm run typecheck
+npm run docs:check
 npm test
 npm run test:postgres
 npm audit --omit=dev

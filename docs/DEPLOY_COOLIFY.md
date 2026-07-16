@@ -88,6 +88,8 @@ Store a Meta system-user token as a Coolify secret for production. The temporary
 
 One-origin local environments keep using `APP_URL`. In production, if Coolify leaves any specialized origin equal to the public root, Neo derives the canonical `app.`, `api.`, or `docs.` subdomain from `PUBLIC_SITE_URL`; an explicitly distinct origin still wins. `shopwithneo.com` serves marketing and legal pages, `app.shopwithneo.com` is used for protected buyer/seller/admin links, `api.shopwithneo.com` is used for provider callbacks and service health, and `docs.shopwithneo.com` serves public integration guidance. The application root redirects to the public site; deep application routes remain directly accessible.
 
+The docs host serves a complete public engineering portal from the same container. Its deep routes (for example `/system-architecture`, `/whatsapp`, `/financial-ledger`, and `/deployment-operations`) must be forwarded to the application rather than rewritten to `/`. Local one-origin development exposes equivalent paths beneath `/docs`. Deployment verification must check the docs homepage, a direct deep link, a documentation 404, Mermaid rendering, and mobile navigation.
+
 ## External callbacks
 
 - Meta callback: `https://api.shopwithneo.com/webhooks/whatsapp`
@@ -113,6 +115,7 @@ The deletion page instructs a user to send `Delete my Neo data` from their verif
 ```sh
 npm run env:check
 npm run typecheck
+npm run docs:check
 npm test
 npm run ai:smoke:openai
 npm run whatsapp:smoke:meta
