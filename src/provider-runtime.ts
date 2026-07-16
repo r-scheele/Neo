@@ -26,6 +26,7 @@ import {
 
 export type WhatsAppSendCommandPayload = {
   chatSessionId?: string;
+  sourceEventId?: string;
   message: WhatsAppOutboundMessage;
 };
 
@@ -71,7 +72,7 @@ export function createOutboxWhatsAppProvider(
         commandType: "whatsapp_send",
         aggregateType: "conversation",
         aggregateId: context.aggregateId,
-        payload: { message },
+        payload: { message, sourceEventId: context.sourceEventId },
         idempotencyKey: `${context.sourceEventId}:whatsapp_response:${orderingSequence}`,
         orderingSequence,
         provider: provider.name,
@@ -98,6 +99,17 @@ export async function deliverWhatsAppOutboxCommand(
   );
   if (alreadyDelivered) return { providerReference: alreadyDelivered.provider_message_id, response: alreadyDelivered.raw_payload ? JSON.parse(alreadyDelivered.raw_payload) : undefined };
 
+  if (await isSupersededConversationReply(db, command, queuedReference)) {
+    const providerReference = `superseded:${command.id}`;
+    const response = { superseded: true, sourceEventId: command.payload.sourceEventId };
+    await db.execute(
+      `UPDATE message_events SET provider_message_id = $1, raw_payload = $2
+       WHERE direction = 'outbound' AND provider_message_id = $3`,
+      [providerReference, JSON.stringify({ ...response, commandId: command.id, idempotencyKey: command.idempotencyKey }), queuedReference],
+    );
+    return { providerReference, response };
+  }
+
   let delivery;
   try {
     delivery = await provider.sendMessage({
@@ -116,6 +128,23 @@ export async function deliverWhatsAppOutboxCommand(
     throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp send succeeded but local persistence failed.", delivery.providerMessageId, delivery.rawPayload ?? delivery);
   }
   return { providerReference: delivery.providerMessageId, response: delivery.rawPayload ?? delivery };
+}
+
+async function isSupersededConversationReply(
+  db: AppDatabase,
+  command: OutboxCommand<WhatsAppSendCommandPayload>,
+  queuedReference: string,
+): Promise<boolean> {
+  const sourceEventId = command.payload.sourceEventId;
+  if (!sourceEventId || command.aggregateType !== "conversation") return false;
+  const row = await db.queryOne<{ latest_processed_event_id: string | null }>(
+    `SELECT session.latest_processed_event_id
+     FROM message_events message
+     JOIN chat_sessions session ON session.id = message.chat_session_id
+     WHERE message.direction = 'outbound' AND message.provider_message_id = $1`,
+    [queuedReference],
+  );
+  return Boolean(row?.latest_processed_event_id && row.latest_processed_event_id !== sourceEventId);
 }
 
 async function persistWhatsAppOutboxDelivery(

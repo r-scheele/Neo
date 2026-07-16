@@ -887,10 +887,45 @@ test("inbound WhatsApp webhook is persisted", async () => {
     assert.equal(result.message.providerMessageId, "wa-message-1");
     assert.equal(result.message.body, "Hello");
     assert.equal(result.message.parsedIntent, "unknown");
-    assert.equal(result.outboundMessage?.body, "Neo helps you buy products or run your shop. Are you buying or selling?");
+    assert.equal(result.outboundMessage?.body, "Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?");
     assert.equal(events.length, 2);
     assert.equal(await webhookEventCount(db), 1);
   });
+});
+
+test("natural greeting variants receive the friendly commerce introduction", async () => {
+  const greetings = [
+    "Hi",
+    "Hi, Neo.",
+    "Hello there",
+    "Hey Neo!",
+    "Good morning",
+    "Good afternoon, Neo",
+    "Good evening",
+    "How are you?",
+    "How are u doing, Neo?",
+    "How far?",
+    "How you dey, Neo?",
+    "What's up?",
+  ];
+
+  for (const [index, greeting] of greetings.entries()) {
+    await withWhatsAppDb(async (db) => {
+      const result = await ingestMockWhatsApp(db, `wa-event-greeting-${index}`, greeting, "+2348011111111", {
+        intent: "buyer_discovery",
+        roleContext: "buyer",
+        needsClarification: true,
+        clarificationQuestion: "What product should I look for?",
+      });
+      const interactive = result.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined;
+
+      assert.equal(result.session.currentIntent, "unknown");
+      assert.equal(result.session.state, "identified");
+      assert.equal(result.outboundMessage?.body, "Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?");
+      assert.equal(result.outboundMessage?.messageType, "interactive");
+      assert.deepEqual(interactive?.interactive?.buttons?.map((button) => button.id), ["Shop products", "Sell a product", "Track order"]);
+    });
+  }
 });
 
 test("WhatsApp data deletion requests are durable, audited, and idempotent", async () => {
@@ -1122,7 +1157,7 @@ test("a greeting resets the conversation without deleting the silently created s
     assert.equal(result.session.currentIntent, "unknown");
     assert.equal(result.session.state, "identified");
     assert.deepEqual((metadata.sellerRegistration as { step?: string } | undefined)?.step, "completed");
-    assert.equal(result.outboundMessage?.body, "Neo helps you buy products or run your shop. Are you buying or selling?");
+    assert.equal(result.outboundMessage?.body, "Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?");
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /payout|bank/i);
   });
 });
@@ -2740,7 +2775,7 @@ test("capability questions return a concise overview and reset clarification sta
 
     assert.equal(result.session.currentIntent, "unknown");
     assert.equal(result.session.state, "identified");
-    assert.equal(result.outboundMessage?.body, "Neo helps you buy products or run your shop. Are you buying or selling?");
+    assert.equal(result.outboundMessage?.body, "Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?");
   });
 });
 
@@ -2807,7 +2842,7 @@ test("varied capability questions never join the overview to a repetitive planne
         clarificationQuestion: "Sure—what do you want to buy or are you trying to start selling?",
       });
 
-      assert.equal(result.outboundMessage?.body, "Neo helps you buy products or run your shop. Are you buying or selling?");
+      assert.equal(result.outboundMessage?.body, "Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?");
       assert.equal((result.outboundMessage?.body?.match(/\?/g) ?? []).length, 1);
     });
   }
@@ -2828,6 +2863,7 @@ test("specific commerce requests are not mistaken for general capability questio
     "What does this bot do with my shoe request?",
     "What do you handle for grocery delivery?",
     "Hello Neo, find me a phone charger",
+    "Hi Neo\nI need to purchase female heels",
     "Before we continue, find me baby clothes",
     "Explain what I can buy on this number",
   ];
@@ -2842,7 +2878,7 @@ test("specific commerce requests are not mistaken for general capability questio
 
       assert.equal(result.session.currentIntent, "buyer_discovery");
       assert.equal(result.session.state, "buyer_discovery_no_results");
-      assert.notEqual(result.outboundMessage?.body, "Neo helps you buy products or run your shop. Are you buying or selling?");
+      assert.notEqual(result.outboundMessage?.body, "Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?");
     });
   }
 });
@@ -2875,7 +2911,7 @@ test("the reported shoe conversation does not repeat clarification after a concr
       roleContext: "buyer",
     });
 
-    assert.match(greeting.outboundMessage?.body ?? "", /buy products or run your shop/i);
+    assert.equal(greeting.outboundMessage?.body, "Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?");
     for (const result of [shoes, brand, concrete]) {
       assert.equal(result.session.state, "buyer_discovery_no_results");
       assert.match(result.outboundMessage?.body ?? "", /couldn't find an in-stock match/i);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { claimNextInboxEvent, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
+import { TransientProviderError, claimNextInboxEvent, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
 import { openDatabase, runMigrations } from "../src/db";
 import { createRuntimeWorkerHandlers, receiveWhatsAppCallback, WebhookReceiptError } from "../src/provider-runtime";
 import { mockLogisticsProvider } from "../src/shipments";
@@ -233,6 +233,65 @@ test("a late WhatsApp event is interpreted read-only and requests fresh confirma
     assert.ok(outbound);
     assert.match(outbound.body, /arrived after a newer one/i);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a delayed WhatsApp reply is superseded after a newer buyer turn", async () => {
+  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  await runMigrations(db);
+  const attemptedBodies: string[] = [];
+  const provider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    sendMessage(message) {
+      attemptedBodies.push(message.body ?? message.interactive?.body ?? "");
+      if (attemptedBodies.length === 1) throw new TransientProviderError("temporary Meta outage");
+      return { providerMessageId: `provider-supersession-${attemptedBodies.length}`, rawPayload: { accepted: true } };
+    },
+  };
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: provider,
+    paymentProvider: mockPaymentProvider,
+    logisticsProvider: mockLogisticsProvider,
+    conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: "outbox",
+    paymentDeliveryMode: "outbox",
+    logisticsDeliveryMode: "outbox",
+    automatedCommerceWritesEnabled: true,
+  });
+  const phone = "+2348000000043";
+  const callback = async (eventId: string, body: string, occurredAt: string, providerSequence: string, fromPhoneNumber = phone) => {
+    const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber, messageType: "text", body, occurredAt, providerSequence });
+    await receiveWhatsAppCallback(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody) });
+  };
+  try {
+    await callback("reply-source-old", "Hello Neo", "2026-07-16T10:00:00.000Z", "100");
+    await runDurableWorkerOnce(db, handlers);
+    const firstCommand = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands ORDER BY ordering_sequence LIMIT 1");
+    assert.ok(firstCommand);
+    assert.equal((await getOutboxCommand(db, firstCommand.id)).status, "retry");
+
+    await callback("reply-source-new", "Good morning Neo", "2026-07-16T10:00:01.000Z", "101");
+    await db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE id = $2", ["2000-01-01T00:00:00.000Z", firstCommand.id]);
+    await runDurableWorkerOnce(db, handlers);
+    const superseded = await getOutboxCommand(db, firstCommand.id);
+    assert.equal(superseded.status, "completed");
+    assert.equal(superseded.providerReference, `superseded:${firstCommand.id}`);
+    assert.deepEqual(attemptedBodies, ["Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?"]);
+
+    const secondCommand = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE id <> $1", [firstCommand.id]);
+    assert.ok(secondCommand);
+    assert.equal((await getOutboxCommand(db, secondCommand.id)).status, "pending");
+    await callback("other-phone-source", "Hello Neo", "2026-07-16T10:00:02.000Z", "102", "+2348000000044");
+    const latestDelivery = await runDurableWorkerOnce(db, handlers);
+    assert.equal(latestDelivery.outbox?.id, secondCommand.id);
+    assert.equal(attemptedBodies.length, 2);
+    assert.equal(attemptedBodies[1], "Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?");
+    await runDurableWorkerOnce(db, handlers);
+    assert.equal(attemptedBodies.length, 3);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE status = 'completed'"))?.count, 3);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions"))?.count, 2);
   } finally {
     await db.close();
   }

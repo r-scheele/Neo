@@ -190,6 +190,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
              WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
                AND earlier.ordering_sequence < command.ordering_sequence
                AND earlier.status NOT IN ('completed', 'cancelled')
+               AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
            )
            ORDER BY command.created_at, command.ordering_sequence
            FOR UPDATE SKIP LOCKED LIMIT 1
@@ -210,6 +211,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
          WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
            AND earlier.ordering_sequence < command.ordering_sequence
            AND earlier.status NOT IN ('completed', 'cancelled')
+           AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
        )
        ORDER BY command.created_at ASC, command.ordering_sequence ASC LIMIT 1`,
       [now, now],

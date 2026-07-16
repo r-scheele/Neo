@@ -6,7 +6,9 @@ import {
   TransientProviderError,
   claimNextInboxEvent,
   claimNextOutboxCommand,
+  completeOutboxCommand,
   enqueueOutboxCommand,
+  failOutboxCommand,
   getInboxEvent,
   getOutboxCommand,
   queueSnapshot,
@@ -169,6 +171,42 @@ test("transient failures back off while ambiguous provider outcomes require reco
     assert.equal(failed.status, "dead_letter");
     assert.equal(failed.reconciliationStatus, "failed");
     assert.equal((await replayOutboxCommand(db, command.id, { actorType: "admin", actorId: "ops-1" })).status, "pending");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a dead-lettered WhatsApp send does not freeze later replies while consequential commands stay ordered", async () => {
+  const db = await queueDb();
+  try {
+    const firstReply = (await enqueueOutboxCommand(db, {
+      commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: "chat-dead-letter",
+      payload: { body: "First reply" }, idempotencyKey: "chat-dead-letter:first", orderingSequence: 0, provider: "meta",
+    })).command;
+    const nextReply = (await enqueueOutboxCommand(db, {
+      commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: "chat-dead-letter",
+      payload: { body: "Next reply" }, idempotencyKey: "chat-dead-letter:next", orderingSequence: 0, provider: "meta",
+    })).command;
+    const claimedFirstReply = await claimNextOutboxCommand(db, "whatsapp-worker");
+    assert.equal(claimedFirstReply?.id, firstReply.id);
+    await failOutboxCommand(db, claimedFirstReply!, new Error("Meta rejected the earlier reply"));
+    assert.equal((await getOutboxCommand(db, firstReply.id)).status, "dead_letter");
+    const claimedNextReply = await claimNextOutboxCommand(db, "whatsapp-worker");
+    assert.equal(claimedNextReply?.id, nextReply.id);
+    await completeOutboxCommand(db, nextReply.id);
+
+    const firstPayment = (await enqueueOutboxCommand(db, {
+      commandType: "payment_initialize", aggregateType: "order", aggregateId: "order-dead-letter",
+      payload: { orderId: "order-dead-letter" }, idempotencyKey: "order-dead-letter:first", orderingSequence: 0, provider: "paystack",
+    })).command;
+    await enqueueOutboxCommand(db, {
+      commandType: "payment_initialize", aggregateType: "order", aggregateId: "order-dead-letter",
+      payload: { orderId: "order-dead-letter" }, idempotencyKey: "order-dead-letter:next", orderingSequence: 0, provider: "paystack",
+    });
+    const claimedFirstPayment = await claimNextOutboxCommand(db, "payment-worker");
+    assert.equal(claimedFirstPayment?.id, firstPayment.id);
+    await failOutboxCommand(db, claimedFirstPayment!, new Error("Payment initialization was rejected"));
+    assert.equal(await claimNextOutboxCommand(db, "payment-worker"), undefined);
   } finally {
     await db.close();
   }

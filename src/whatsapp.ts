@@ -1037,7 +1037,7 @@ export async function ingestWhatsAppWebhook(
         db,
         session,
         provider,
-        mainCommerceMenuMessage("Neo helps you buy products or run your shop. Are you buying or selling?"),
+        mainCommerceMenuMessage("Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?"),
         now,
       );
     } else if ((routeNeedsClarification || isBroadBuyerRequestWithoutProduct) && !isSellerRegistration) {
@@ -3446,8 +3446,7 @@ function resetEphemeralConversationMetadata(metadata: ChatMetadata): ChatMetadat
 
 function isGeneralHelpRequest(body: string | undefined): boolean {
   const value = body?.trim().replaceAll(/[’']/g, "'").replaceAll(/\s+/g, " ") ?? "";
-  return [
-    /^(?:hi|hello|helo|hey)(?:\s+neo)?[!.?]*$/i,
+  return isGreetingRequest(value) || [
     /^(?:help|menu|start(?:\s+over)?)[!.?]*$/i,
     /^what(?:'s|\s+is)\s+going\s+on[!.?]*$/i,
     /^(?:(?:hi|hello|helo|hey)\s+neo\s+)?(?:what|wat)\s+(?:exactly\s+)?can\s+(?:you|u|neo)\s+do[!.?]*$/i,
@@ -3481,6 +3480,14 @@ function isGeneralHelpRequest(body: string | undefined): boolean {
     /^(?:tell\s+me\s+about\s+neo|what\s+is\s+this\s+service|what\s+are\s+neo's\s+main\s+functions)[!.?]*$/i,
     /^can\s+you\s+introduce\s+yourself[!.?]*$/i,
     /^what\s+kind\s+of\s+assistant\s+are\s+you[!.?]*$/i,
+  ].some((pattern) => pattern.test(value));
+}
+
+function isGreetingRequest(value: string): boolean {
+  return [
+    /^(?:hi+|hello+|helo+|hey+|yo+|greetings)(?:\s+o)?(?:[\s,]+(?:there|neo))?[!.?]*$/i,
+    /^(?:(?:good\s+)?(?:morning|afternoon|evening)|good\s+day)(?:[\s,]+neo)?[!.?]*$/i,
+    /^(?:how\s+(?:are\s+(?:you|u)(?:\s+doing)?|you\s+dey|far)|how's\s+it\s+going|what's\s+up|wass?up|sup)(?:[\s,]+neo)?[!.?]*$/i,
   ].some((pattern) => pattern.test(value));
 }
 
