@@ -11,7 +11,15 @@ export type ConversationEvalCase = {
     action?: ConversationAction;
     needsClarification?: boolean;
     decisionIntents?: Array<ConversationIntentType | ConversationIntentType[]>;
-    entities?: Partial<Record<"productQuery" | "colour" | "size" | "location" | "deliveryTiming", string>>;
+    entities?: Partial<{
+      productQuery: string;
+      colour: string;
+      size: string;
+      location: string;
+      deliveryTiming: string;
+      minimumPriceNaira: number;
+      maximumPriceNaira: number;
+    }>;
     requestedVariantSizes?: string[];
   };
 };
@@ -48,6 +56,33 @@ const buyerFrames = [
 ];
 add("buyer-discovery", products.flatMap((product) => buyerFrames.map((frame) => frame(product))), {
   intent: "buyer_discovery", roleContext: "buyer",
+});
+
+add("buyer-price-ranges", [
+  "Is there an air fryer between 30k to 40k?",
+  "Show me air fryers from 30k to 40k",
+  "I need an air fryer between 30k and 40k",
+  "Air fryer 30k - 40k",
+  "Air fryer between 30 and 40k",
+  "Abeg show me air fryer 30k reach 40k",
+], {
+  intent: "buyer_discovery",
+  roleContext: "buyer",
+  needsClarification: false,
+  decisionIntents: ["search_products"],
+  entities: { minimumPriceNaira: 30_000, maximumPriceNaira: 40_000 },
+});
+
+add("buyer-price-ceilings", [
+  "Air fryer no pass 40k",
+  "My budget na 40k for an air fryer",
+  "I get 40k for air fryer",
+], {
+  intent: "buyer_discovery",
+  roleContext: "buyer",
+  needsClarification: false,
+  decisionIntents: ["search_products"],
+  entities: { maximumPriceNaira: 40_000 },
 });
 
 add("buyer-typo-recovery", [

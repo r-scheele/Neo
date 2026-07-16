@@ -38,7 +38,10 @@ async function worker() {
       }) ?? [];
       const entityErrors = Object.entries(testCase.expected.entities ?? {}).flatMap(([key, expected]) => {
         const actualValue = actual.extractedEntities?.[key as keyof NonNullable<typeof actual.extractedEntities>];
-        return typeof actualValue === "string" && actualValue.toLowerCase() === expected.toLowerCase() ? [] : [`entity ${key}=${String(actualValue ?? "missing")}`];
+        const matches = typeof expected === "string"
+          ? typeof actualValue === "string" && actualValue.toLowerCase() === expected.toLowerCase()
+          : typeof expected === "number" && actualValue === expected;
+        return matches ? [] : [`entity ${key}=${String(actualValue ?? "missing")}`];
       });
       const actualVariantSizes = actual.extractedEntities?.requestedVariants?.map((variant) => variant.size).filter((size): size is string => Boolean(size)) ?? [];
       const missingVariantSizes = testCase.expected.requestedVariantSizes?.filter((size) => !actualVariantSizes.includes(size)) ?? [];

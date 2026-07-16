@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
+import { parseNigerianPriceConstraint, stripNigerianPriceConstraint } from "./commerce-language";
 import type { AppDatabase } from "./db";
 import { publicReviewsForMerchant, publicReviewsForProduct, reviewSummaryForMerchant, reviewSummaryForProduct, type PublicReview, type ReviewSummary } from "./reviews";
 import {
@@ -76,6 +77,7 @@ type ProductSearchRow = ProductRow & {
 type SearchIntent = {
   colors: string[];
   hasConstraints: boolean;
+  minPrice?: number;
   maxPrice?: number;
   rankingTerms: string[];
   sizes: string[];
@@ -990,6 +992,10 @@ function matchesSearchIntent(row: ProductSearchRow, intent: SearchIntent): boole
     return false;
   }
 
+  if (intent.minPrice !== undefined && row.variant_price < intent.minPrice) {
+    return false;
+  }
+
   if (intent.verifiedOnly && row.merchant_verification_status !== "verified") {
     return false;
   }
@@ -1047,8 +1053,7 @@ function termMatches(haystack: string, term: string): boolean {
 }
 
 function searchTerms(query: string): string[] {
-  return query
-    .replace(PRICE_CEILING_PATTERN, " ")
+  return stripNigerianPriceConstraint(query)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
     .split(/\s+/)
@@ -1060,7 +1065,9 @@ function searchIntent(query: string): SearchIntent {
   const parsedTerms = searchTerms(query);
   const colors = parsedTerms.filter((term) => COLOR_TERMS.has(term));
   const sizes = [...query.toLowerCase().matchAll(/\bsizes?\s+([a-z0-9.-]+)/g)].map((match) => match[1] ?? "").filter(Boolean);
-  const maxPrice = priceCeiling(query);
+  const priceConstraint = parseNigerianPriceConstraint(query);
+  const minPrice = priceConstraint?.minimumPriceNaira === undefined ? undefined : priceConstraint.minimumPriceNaira * 100;
+  const maxPrice = priceConstraint?.maximumPriceNaira === undefined ? undefined : priceConstraint.maximumPriceNaira * 100;
   const locationTerms = locationSearchTerms(query);
   const rankingTerms = parsedTerms.filter((term) => SEARCH_RANKING_TERMS.has(term) || locationTerms.includes(term));
   const terms = parsedTerms.filter((term) => !colors.includes(term) && !sizes.includes(term) && !rankingTerms.includes(term));
@@ -1068,31 +1075,14 @@ function searchIntent(query: string): SearchIntent {
 
   return {
     colors,
-    hasConstraints: colors.length > 0 || sizes.length > 0 || maxPrice !== undefined || verifiedOnly,
+    hasConstraints: colors.length > 0 || sizes.length > 0 || minPrice !== undefined || maxPrice !== undefined || verifiedOnly,
+    minPrice,
     maxPrice,
     rankingTerms,
     sizes,
     terms,
     verifiedOnly,
   };
-}
-
-function priceCeiling(query: string): number | undefined {
-  const match = query.match(PRICE_CEILING_PATTERN);
-
-  if (!match) {
-    return undefined;
-  }
-
-  const amount = Number((match[1] ?? "").replace(/,/g, ""));
-
-  if (!Number.isFinite(amount) || amount <= 0) {
-    return undefined;
-  }
-
-  const suffix = match[2]?.toLowerCase();
-  const naira = suffix === "m" ? amount * 1_000_000 : suffix === "k" ? amount * 1_000 : amount;
-  return Math.round(naira * 100);
 }
 
 function locationSearchTerms(query: string): string[] {
@@ -1113,7 +1103,6 @@ function searchStem(value: string): string {
   return value;
 }
 
-const PRICE_CEILING_PATTERN = /\b(?:under|below|budget|around|max(?:imum)?|up to|less than|at most|not more than|no more than)\b\s*(?:of|is|around)?\s*(?:₦|ngn)?\s*([\d,.]+)\s*([km])?/i;
 const SEARCH_RANKING_TERMS = new Set(["affordable", "cheap", "deliver", "delivered", "delivery", "dispatch", "fast", "faster", "fastest", "inexpensive", "nearby", "quick", "quickly", "today", "tomorrow"]);
 const SEARCH_STOP_WORDS = new Set([
   "a", "an", "and", "any", "are", "around", "asked", "asking", "at", "available", "below", "budget", "buy", "can", "could", "do", "does", "find", "for", "from", "get", "have", "i", "in", "is", "item", "items", "less", "look", "looking", "max", "maximum", "me", "more", "my", "need", "neo", "of", "on", "option", "options", "or", "please", "product", "products", "recommend", "recommendation", "recommendations", "seller", "sellers", "show", "showing", "size", "some", "something", "stock", "suggest", "suggested", "suggestion", "than", "that", "the", "there", "this", "to", "under", "up", "verified", "want", "wanted", "what", "which", "with", "would", "you", "your",

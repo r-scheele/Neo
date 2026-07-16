@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import { formatNigerianPriceConstraint, stripNigerianPriceConstraint } from "./commerce-language";
 import type { AppDatabase } from "./db";
 
 export const CONVERSATION_INTENT_TYPES = [
@@ -43,6 +44,8 @@ export const CONVERSATION_STATE_PATHS = [
   "buyer.quantity",
   "buyer.location",
   "buyer.deliveryTiming",
+  "buyer.minimumPriceNaira",
+  "buyer.maximumPriceNaira",
   "unresolvedQuestions",
 ] as const;
 
@@ -62,6 +65,8 @@ export type ConversationEntities = {
   quantity?: number;
   location?: string;
   deliveryTiming?: string;
+  minimumPriceNaira?: number;
+  maximumPriceNaira?: number;
   orderReference?: string;
   requestedVariants?: Array<{
     size?: string;
@@ -91,6 +96,8 @@ export type CommerceSessionState = {
     quantity?: number;
     location?: string;
     deliveryTiming?: string;
+    minimumPriceNaira?: number;
+    maximumPriceNaira?: number;
     activeProductIds: string[];
     selectedVariantId?: string;
     cartId?: string;
@@ -201,6 +208,11 @@ export function applyConversationDecision(
 
   for (const change of trace.proposedStateChanges) applyValidatedStateChange(next, change);
 
+  if (trace.entities.minimumPriceNaira !== undefined || trace.entities.maximumPriceNaira !== undefined) {
+    delete next.buyer.minimumPriceNaira;
+    delete next.buyer.maximumPriceNaira;
+  }
+
   const entityChanges: ConversationStateChange[] = [
     entityChange("buyer.productQuery", trace.entities.productQuery),
     entityChange("buyer.colour", trace.entities.colour),
@@ -208,6 +220,8 @@ export function applyConversationDecision(
     entityChange("buyer.quantity", trace.entities.quantity),
     entityChange("buyer.location", trace.entities.location),
     entityChange("buyer.deliveryTiming", trace.entities.deliveryTiming),
+    entityChange("buyer.minimumPriceNaira", trace.entities.minimumPriceNaira),
+    entityChange("buyer.maximumPriceNaira", trace.entities.maximumPriceNaira),
   ].filter((change): change is ConversationStateChange => Boolean(change));
   for (const change of entityChanges) applyValidatedStateChange(next, change);
   if (trace.entities.requestedVariants?.length) {
@@ -274,12 +288,14 @@ export function syncCommerceSessionState(
 
 export function buyerSearchQuery(body: string | undefined, state: CommerceSessionState): string | undefined {
   const correction = correctedBuyerProduct(body);
-  if (correction) return correction;
-  const explicitProduct = state.buyer.productQuery?.trim();
+  const bodyProduct = stripNigerianPriceConstraint(body ?? "").trim();
+  const explicitProduct = correction ?? state.buyer.productQuery?.trim() ?? (bodyProduct || undefined);
+  const priceConstraint = formatNigerianPriceConstraint(state.buyer);
   const parts = [
     explicitProduct,
     state.buyer.colour,
     state.buyer.size ? `size ${state.buyer.size}` : undefined,
+    priceConstraint,
     state.buyer.location,
     state.buyer.deliveryTiming,
   ].filter((value): value is string => Boolean(value?.trim()));
@@ -527,16 +543,17 @@ function applyValidatedStateChange(state: CommerceSessionState, change: Conversa
     return;
   }
 
-  const key = change.path.slice("buyer.".length) as keyof Pick<CommerceSessionState["buyer"], "productQuery" | "colour" | "size" | "quantity" | "location" | "deliveryTiming">;
+  const key = change.path.slice("buyer.".length) as keyof Pick<CommerceSessionState["buyer"], "productQuery" | "colour" | "size" | "quantity" | "location" | "deliveryTiming" | "minimumPriceNaira" | "maximumPriceNaira">;
   if (change.operation === "clear" || !value) {
     delete state.buyer[key];
     return;
   }
   if (change.operation !== "set") return;
-  if (key === "quantity") {
-    const quantity = Number.parseInt(value, 10);
-    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) return;
-    state.buyer.quantity = quantity;
+  if (key === "quantity" || key === "minimumPriceNaira" || key === "maximumPriceNaira") {
+    const numericValue = Number.parseInt(value, 10);
+    const maximum = key === "quantity" ? 100 : 10_000_000_000;
+    if (!Number.isSafeInteger(numericValue) || numericValue < 1 || numericValue > maximum) return;
+    state.buyer[key] = numericValue;
     return;
   }
   (state.buyer as Record<string, unknown>)[key] = value.slice(0, 160);
@@ -562,7 +579,7 @@ function mergeGoals(
 
 function lostEstablishedBuyerState(previous: CommerceSessionState | undefined, next: CommerceSessionState): boolean {
   if (!previous) return false;
-  for (const key of ["productQuery", "colour", "size", "quantity", "location"] as const) {
+  for (const key of ["productQuery", "colour", "size", "quantity", "location", "minimumPriceNaira", "maximumPriceNaira"] as const) {
     if (previous.buyer[key] !== undefined && next.buyer[key] === undefined) return true;
   }
   return previous.buyer.cart.length > 0 && next.buyer.cart.length === 0;

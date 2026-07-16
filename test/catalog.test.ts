@@ -311,6 +311,38 @@ test("search accepts a colour stated in a conversational product title", async (
   });
 });
 
+test("search enforces Nigerian minimum and maximum price language", async () => {
+  await withCatalogue(async (db, storeId) => {
+    await createAndPublish(db, storeId, "Budget Air Fryer", "home", 28_000_00, 5);
+    await createAndPublish(db, storeId, "Compact Air Fryer", "home", 35_000_00, 5);
+    await createAndPublish(db, storeId, "Digital Air Fryer", "home", 40_000_00, 5);
+    await createAndPublish(db, storeId, "Premium Air Fryer", "home", 45_000_00, 5);
+
+    for (const query of [
+      "Is there an air fryer between 30k to 40k?",
+      "air fryer 30k - 40k",
+      "air fryer between 30 and 40k",
+      "air fryer 30k reach 40k",
+    ]) {
+      assert.deepEqual(
+        (await searchPublishedProducts(db, query, 5)).map((result) => result.product.title),
+        ["Compact Air Fryer", "Digital Air Fryer"],
+        query,
+      );
+    }
+
+    assert.deepEqual(
+      (await searchPublishedProducts(db, "air fryer no pass 40k", 5)).map((result) => result.product.title),
+      ["Budget Air Fryer", "Compact Air Fryer", "Digital Air Fryer"],
+    );
+    assert.deepEqual(
+      (await searchPublishedProducts(db, "air fryer from 40k", 5)).map((result) => result.product.title),
+      ["Digital Air Fryer", "Premium Air Fryer"],
+    );
+    assert.deepEqual(await searchPublishedProducts(db, "air fryer between 50k and 60k", 5), []);
+  });
+});
+
 test("search keeps conversational catalogue results relevant across products and budget phrasings", async () => {
   await withCatalogue(async (db, storeId) => {
     await createAndPublish(db, storeId, "Nurture White Newborn Clothing Set", "fashion", 22_000_00, 5);

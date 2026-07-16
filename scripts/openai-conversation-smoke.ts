@@ -64,6 +64,15 @@ try {
   });
   await createProductVariant(db, { productId: product.id, sku: "ONYX-SMOKE-8", name: "Black", price: 185_000_00, initialStock: 3 });
   await publishProduct(db, product.id);
+  for (const [title, price, sku] of [
+    ["Budget Air Fryer", 28_000_00, "AIR-SMOKE-28000"],
+    ["Compact Air Fryer", 35_000_00, "AIR-SMOKE-35000"],
+    ["Premium Air Fryer", 45_000_00, "AIR-SMOKE-45000"],
+  ] as const) {
+    const airFryer = await createProduct(db, { storeId: store.id, title, category: "home", basePrice: price });
+    await createProductVariant(db, { productId: airFryer.id, sku, name: "Default", price, initialStock: 3 });
+    await publishProduct(db, airFryer.id);
+  }
 
   await startShopping("+2348025555501");
   const exact = await ingest("+2348025555501", "Onyx speaker");
@@ -71,6 +80,12 @@ try {
   assert.deepEqual(exact.recommendations?.map((item) => item.title), ["Harman Kardon Onyx Studio 8 Speaker"]);
   assert.doesNotMatch(exact.outboundMessage?.body ?? "", /what product should i look for|what would you like to buy/i);
   console.log("PASS exact product request searches after the shopping prompt");
+
+  await startShopping("+2348025555505");
+  const priceRange = await ingest("+2348025555505", "Is there an air fryer between 30k to 40k?");
+  assert.equal(priceRange.session.state, "buyer_discovery_results");
+  assert.deepEqual(priceRange.recommendations?.map((item) => item.title), ["Compact Air Fryer"]);
+  console.log("PASS Nigerian price shorthand reaches catalogue search as an exact naira range");
 
   await startShopping("+2348025555502");
   const typo = await ingest("+2348025555502", "Oynx speker");
@@ -107,7 +122,7 @@ try {
   assert.equal((literalFollowUp.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
   console.log("PASS a concrete no-results follow-up is searched literally without a cross-category clarification");
 
-  console.log("Live OpenAI full-conversation smoke test passed 5/5 scenarios.");
+  console.log("Live OpenAI full-conversation smoke test passed 6/6 scenarios.");
 } finally {
   await db.close();
 }

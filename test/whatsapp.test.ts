@@ -289,7 +289,7 @@ test("OpenAI conversation planner requests structured intent output", async () =
           language: "pcm",
           reason: "seller asks what Neo owes them",
           intents: [{ type: "seller_action", confidence: 0.92 }],
-          extractedEntities: { productQuery: "", productId: "", colour: "", size: "", quantity: 0, location: "", deliveryTiming: "", orderReference: "" },
+          extractedEntities: { productQuery: "", productId: "", colour: "", size: "", quantity: 0, location: "", deliveryTiming: "", minimumPriceNaira: 0, maximumPriceNaira: 0, orderReference: "" },
           proposedStateChanges: [],
           requiredTools: [],
           missingInformation: [],
@@ -319,7 +319,7 @@ test("OpenAI conversation planner requests structured intent output", async () =
     const body = JSON.parse(String(requestInit?.body)) as {
       model: string;
       input: { role: string; content: string }[];
-      text: { format: { type: string; name: string; strict: boolean; schema: { required: string[] } } };
+      text: { format: { type: string; name: string; strict: boolean; schema: { required: string[]; properties: { extractedEntities: { required: string[] } } } } };
     };
 
     assert.equal(requestUrl, "https://api.openai.test/v1/responses");
@@ -334,6 +334,8 @@ test("OpenAI conversation planner requests structured intent output", async () =
     assert.ok(body.text.format.schema.required.includes("intents"));
     assert.ok(body.text.format.schema.required.includes("extractedEntities"));
     assert.ok(body.text.format.schema.required.includes("requiredTools"));
+    assert.ok(body.text.format.schema.properties.extractedEntities.required.includes("minimumPriceNaira"));
+    assert.ok(body.text.format.schema.properties.extractedEntities.required.includes("maximumPriceNaira"));
     assert.match(body.input[0]?.content ?? "", /always reply in concise Nigerian English/);
     assert.match(body.input[0]?.content ?? "", /every meaning in the message/);
     assert.match(body.input[0]?.content ?? "", /must come from backend tools/);
@@ -341,6 +343,8 @@ test("OpenAI conversation planner requests structured intent output", async () =
     assert.match(body.input[0]?.content ?? "", /single missing detail/);
     assert.match(body.input[0]?.content ?? "", /Correct obvious spelling mistakes/);
     assert.match(body.input[0]?.content ?? "", /Never repeat a generic product prompt/);
+    assert.match(body.input[0]?.content ?? "", /30k means 30000/);
+    assert.match(body.input[0]?.content ?? "", /no pass 40k/);
     assert.equal(plan.intent, "seller_payouts");
     assert.equal(plan.roleContext, "seller");
     assert.equal(plan.action, "none");
@@ -349,6 +353,54 @@ test("OpenAI conversation planner requests structured intent output", async () =
     assert.equal(plan.language, "en-NG");
     assert.deepEqual(plan.intents, [{ type: "seller_action", confidence: 0.92 }]);
     assert.equal(plan.responsePlan, "Read the seller payout ledger and summarise it.");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("OpenAI conversation planner normalizes naira price bounds", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({
+    output_text: JSON.stringify({
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+      confidence: 0.98,
+      replyMode: "text",
+      action: "none",
+      selectionIndex: 0,
+      needsClarification: false,
+      clarificationQuestion: "",
+      language: "en-NG",
+      reason: "The buyer requested an air fryer within a naira price range.",
+      intents: [{ type: "search_products", confidence: 0.98 }],
+      extractedEntities: {
+        productQuery: "air fryer",
+        productId: "",
+        colour: "",
+        size: "",
+        quantity: 0,
+        location: "",
+        deliveryTiming: "",
+        minimumPriceNaira: 40_000,
+        maximumPriceNaira: 30_000,
+        orderReference: "",
+        requestedVariants: [],
+      },
+      proposedStateChanges: [],
+      requiredTools: ["search_products"],
+      missingInformation: [],
+      requiresConfirmation: false,
+      confirmationProvided: false,
+      responsePlan: "Search the catalogue using the validated price range.",
+    }),
+  }), { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch;
+
+  try {
+    const planner = createOpenAiConversationPlanner({ apiKey: "openai-test-key", model: "gpt-test" });
+    const plan = await planner.plan({ body: "Air fryer 30k to 40k", messageType: "text" });
+
+    assert.equal(plan.extractedEntities?.minimumPriceNaira, 30_000);
+    assert.equal(plan.extractedEntities?.maximumPriceNaira, 40_000);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -2118,6 +2170,105 @@ test("native Meta catalogue recommendations exclude cross-category substring mat
     assert.equal(payload.interactive?.type, "product_list");
     assert.deepEqual(payload.interactive?.sections?.[0]?.productRetailerIds, [nurture.sku, babyHaven.sku]);
     assert.doesNotMatch(JSON.stringify(payload), new RegExp(earbuds.sku));
+  });
+});
+
+test("Nigerian price shorthand survives planning and constrains native catalogue results", async () => {
+  await withWhatsAppDb(async (db) => {
+    const owner = await createUser(db, { phoneNumber: "+2348044444411", roles: ["merchant_owner"] });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Kitchen Market", category: "home", whatsappNumber: owner.phoneNumber, status: "active" });
+    const store = await createStore(db, { merchantId: merchant.id, name: "Kitchen Market", slug: "kitchen-market-price-range", status: "active" });
+    const now = new Date().toISOString();
+
+    const addCatalogProduct = async (title: string, sku: string, price: number) => {
+      const product = await createProduct(db, { storeId: store.id, title, category: "home", basePrice: price });
+      const variant = await createProductVariant(db, { productId: product.id, sku, name: "Default", price, initialStock: 5 });
+      await publishProduct(db, product.id);
+      await db.execute(`INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at) VALUES ($1, 'catalog-price-range', $2, $3, 'synced', $4, $5, $6)`,
+        [variant.id, variant.sku, `fingerprint-${sku}`, now, now, now]);
+      return variant;
+    };
+
+    await addCatalogProduct("Budget Air Fryer", "AIR-28000", 28_000_00);
+    const inRange = await addCatalogProduct("Compact Air Fryer", "AIR-35000", 35_000_00);
+    await addCatalogProduct("Premium Air Fryer", "AIR-45000", 45_000_00);
+    const planner: ConversationPlanner = {
+      name: "price-range-regression-planner",
+      plan() {
+        return {
+          intent: "buyer_discovery",
+          roleContext: "buyer",
+          confidence: 0.98,
+          replyMode: "text",
+          action: "none",
+          selectionIndex: 0,
+          needsClarification: false,
+          clarificationQuestion: "",
+          language: "en-NG",
+          reason: "The buyer requested an air fryer.",
+          intents: [{ type: "search_products", confidence: 0.98 }],
+          extractedEntities: { productQuery: "air fryer" },
+          proposedStateChanges: [],
+          requiredTools: ["search_products"],
+          missingInformation: [],
+          requiresConfirmation: false,
+          confirmationProvided: false,
+          responsePlan: "Show only matching in-stock air fryers within the buyer's budget.",
+        };
+      },
+    };
+    const rawBody = JSON.stringify({
+      eventId: "native-price-range-search",
+      providerMessageId: "native-price-range-search",
+      fromPhoneNumber: "+2348022222289",
+      messageType: "text",
+      body: "Is there an air fryer between 30k to 40k?",
+    });
+    const search = await ingestWhatsAppWebhook(db, {
+      rawBody,
+      signature: createMockWhatsAppSignature(rawBody),
+      conversationPlanner: planner,
+      metaCatalogId: "catalog-price-range",
+      appUrl: "https://shopwithneo.com",
+    });
+    const payload = search.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: { productRetailerIds?: string[] }[] } };
+    const commerceState = (search.session.metadata as { commerceState?: { buyer: { minimumPriceNaira?: number; maximumPriceNaira?: number } } }).commerceState;
+    const decision = await db.queryOne<{ entities_json: string; tool_results_json: string }>(
+      "SELECT entities_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
+      [search.message.id],
+    );
+    const entities = JSON.parse(decision?.entities_json ?? "{}") as { minimumPriceNaira?: number; maximumPriceNaira?: number };
+    const toolResults = JSON.parse(decision?.tool_results_json ?? "{}") as { results?: Array<{ tool: string; result?: { query?: string } }> };
+
+    assert.deepEqual(search.recommendations?.map((recommendation) => recommendation.title), ["Compact Air Fryer"]);
+    assert.equal(payload.interactive?.type, "product_list");
+    assert.deepEqual(payload.interactive?.sections?.[0]?.productRetailerIds, [inRange.sku]);
+    assert.equal(commerceState?.buyer.minimumPriceNaira, 30_000);
+    assert.equal(commerceState?.buyer.maximumPriceNaira, 40_000);
+    assert.equal(entities.minimumPriceNaira, 30_000);
+    assert.equal(entities.maximumPriceNaira, 40_000);
+    assert.match(toolResults.results?.find((result) => result.tool === "search_products")?.result?.query ?? "", /air fryer between ₦30,000 and ₦40,000/i);
+
+    const unavailableBody = JSON.stringify({
+      eventId: "native-price-range-unavailable",
+      providerMessageId: "native-price-range-unavailable",
+      fromPhoneNumber: "+2348022222289",
+      messageType: "text",
+      body: "How about an air fryer between 50k and 60k?",
+    });
+    const unavailable = await ingestWhatsAppWebhook(db, {
+      rawBody: unavailableBody,
+      signature: createMockWhatsAppSignature(unavailableBody),
+      conversationPlanner: planner,
+      metaCatalogId: "catalog-price-range",
+      appUrl: "https://shopwithneo.com",
+    });
+
+    assert.equal(unavailable.session.state, "buyer_discovery_no_results");
+    assert.equal(unavailable.recommendations?.length, 0);
+    assert.match(unavailable.outboundMessage?.body ?? "", /couldn't find an in-stock match.*between ₦50,000 and ₦60,000.*from any Neo seller/i);
+    assert.equal(unavailable.outboundMessage?.messageType, "text");
+    assert.equal((unavailable.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
   });
 });
 
