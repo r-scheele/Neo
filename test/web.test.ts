@@ -88,6 +88,9 @@ test("routes public, app, API, and docs home pages by configured host", async ()
       const apiResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "api.shopwithneo.com" } });
       const docsResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
       const docsArchitectureResponse = await fetch(`${baseUrl}/system-architecture`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
+      const docsApiReferenceResponse = await fetch(`${baseUrl}/api-reference`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
+      const docsOpenApiResponse = await fetch(`${baseUrl}/openapi.json`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
+      const docsSwaggerAssetResponse = await fetch(`${baseUrl}/assets/swagger-ui/swagger-ui.css`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
       const docsLogoResponse = await fetch(`${baseUrl}/assets/neo-logo.svg`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
 
       assert.equal(publicResponse.status, 200);
@@ -106,6 +109,13 @@ test("routes public, app, API, and docs home pages by configured host", async ()
       assert.match(await docsResponse.text(), /Understand the system/);
       assert.equal(docsArchitectureResponse.status, 200);
       assert.match(await docsArchitectureResponse.text(), /System architecture/);
+      assert.equal(docsApiReferenceResponse.status, 200);
+      assert.match(await docsApiReferenceResponse.text(), /id="swagger-ui"/);
+      assert.match(docsOpenApiResponse.headers.get("content-type") ?? "", /application\/json/);
+      const openApi = await docsOpenApiResponse.json() as { openapi: string; servers: Array<{ url: string }> };
+      assert.equal(openApi.openapi, "3.1.0");
+      assert.equal(openApi.servers[0]?.url, "https://api.shopwithneo.com");
+      assert.match(docsSwaggerAssetResponse.headers.get("content-type") ?? "", /text\/css/);
       assert.equal(docsLogoResponse.status, 200);
       assert.match(docsLogoResponse.headers.get("content-type") ?? "", /image\/svg\+xml/);
     } finally {

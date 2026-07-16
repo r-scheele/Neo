@@ -79,6 +79,8 @@ Use `npm run db:copy:postgres` for a no-write SQLite cutover report, then repeat
 ## Documentation
 
 - [Public engineering documentation](https://docs.shopwithneo.com)
+- [Swagger API reference](https://docs.shopwithneo.com/api-reference)
+- [OpenAPI 3.1 contract](https://docs.shopwithneo.com/openapi.json)
 - [Product specification](docs/NEO_SPEC.md)
 - [Current architecture](docs/ARCHITECTURE.md)
 - [Architecture audit and implementation priorities](docs/audits/neo-conversational-commerce-architecture-audit.md)
@@ -87,7 +89,7 @@ Use `npm run db:copy:postgres` for a no-write SQLite cutover report, then repeat
 - [Live-provider certification runbook](docs/PROVIDER_CERTIFICATION.md)
 - [Public documentation traceability](docs/audits/documentation-traceability.md)
 
-The public portal is rendered by `src/documentation.ts` through the existing Node service. Production serves stable deep links from `docs.shopwithneo.com`; one-origin local development uses `/docs`. Validate its page inventory, links, anchors, diagrams, and disclosure rules with `npm run docs:check`.
+The public portal is rendered by `src/documentation.ts` through the existing Node service. Production serves stable deep links from `docs.shopwithneo.com`; one-origin local development uses `/docs`. `src/openapi.ts` generates the machine-readable OpenAPI 3.1 contract, and the branded `/api-reference` page renders it with a locally served, read-only Swagger UI. Validate the page inventory, links, anchors, diagrams, API operations, callback security, schemas, and disclosure rules with `npm run docs:check`.
 
 ## Repository layout
 

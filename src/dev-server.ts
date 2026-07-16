@@ -137,7 +137,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         && matchesDistinctOrigin(hostname, docsUrl(env), publicUrl)
       ) {
         const docsResponse = documentationResponseForPath(env, url.pathname);
-        send(docsResponse.status, "text/html; charset=utf-8", docsResponse.body);
+        send(docsResponse.status, docsResponse.contentType, docsResponse.body);
         return;
       }
 

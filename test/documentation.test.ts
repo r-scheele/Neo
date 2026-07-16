@@ -16,10 +16,12 @@ const env = readEnv({
 
 test("documentation inventory, links, anchors, diagrams, and disclosure checks pass", () => {
   const result = validateDocumentation();
-  assert.equal(result.pages, 24);
-  assert.equal(result.topics, 37);
+  assert.equal(result.pages, 25);
+  assert.equal(result.topics, 38);
   assert.ok(result.diagrams >= 13);
   assert.ok(result.internalLinks > 100);
+  assert.equal(result.openApiOperations, 12);
+  assert.equal(result.openApiPaths, 11);
 });
 
 test("documentation renders home, every deep page, and a branded 404", () => {
@@ -28,6 +30,7 @@ test("documentation renders home, every deep page, and a branded 404", () => {
   assert.match(home.body, /Understand the system/);
   assert.match(home.body, /src="\/assets\/neo-logo\.svg"/);
   assert.match(home.body, /window\.__NEO_DOCS_INDEX__/);
+  assert.match(home.contentType, /^text\/html/);
 
   for (const page of DOCUMENTATION_PAGES) {
     const response = documentationResponseForPath(env, `/docs/${page.slug}`, { localPrefix: true });
@@ -36,6 +39,16 @@ test("documentation renders home, every deep page, and a branded 404", () => {
     assert.match(response.body, /class="docs-toc"/);
     assert.match(response.body, /Documentation release 2026-07-16/);
   }
+
+  const apiReference = documentationResponseForPath(env, "/docs/api-reference", { localPrefix: true });
+  assert.match(apiReference.body, /id="swagger-ui"/);
+  assert.match(apiReference.body, /swagger-ui-bundle\.js/);
+  assert.match(apiReference.body, /\/docs\/openapi\.json/);
+
+  const openApi = documentationResponseForPath(env, "/docs/openapi.json", { localPrefix: true });
+  assert.equal(openApi.status, 200);
+  assert.match(openApi.contentType, /^application\/json/);
+  assert.equal(JSON.parse(openApi.body).openapi, "3.1.0");
 
   const missing = documentationResponseForPath(env, "/docs/not-real", { localPrefix: true });
   assert.equal(missing.status, 404);

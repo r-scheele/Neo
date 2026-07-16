@@ -50,7 +50,7 @@ flowchart LR
 
 All public, app, API, and documentation hostnames may route to the same process. URL configuration keeps their link and callback responsibilities separate without introducing additional services.
 
-The public documentation portal is a dedicated presentation module in `src/documentation.ts`. It owns the page inventory, stable slugs, navigation groups, search index, page tables of contents, previous/next links, Mermaid sources, release metadata, and capability-status copy. `src/dev-server.ts` serves every path on the distinct docs host before application routing; `src/web.ts` serves the same pages beneath `/docs` for one-origin local development. `src/documentation-validation.ts` and `npm run docs:check` verify the 37-area coverage map, internal links and anchors, diagram inventory, metadata, and high-risk public disclosure patterns. The repository-only traceability ledger is `docs/audits/documentation-traceability.md`.
+The public documentation portal is a dedicated presentation module in `src/documentation.ts`. It owns the page inventory, stable slugs, navigation groups, search index, page tables of contents, previous/next links, Mermaid sources, release metadata, and capability-status copy. `src/openapi.ts` generates the OpenAPI 3.1 contract for the machine-facing HTTP boundary and validates its 12 operations across 11 paths, unique operation IDs, callback authentication, schemas, Neo logo metadata, and public disclosure safety. The `/api-reference` page renders that contract with a locally served, read-only `swagger-ui-dist` bundle; request execution and credential entry remain disabled. `src/dev-server.ts` serves every documentation path and `/openapi.json` on the distinct docs host before application routing; `src/web.ts` serves the same surfaces beneath `/docs` for one-origin local development and owns the packaged Swagger assets. `src/documentation-validation.ts` and `npm run docs:check` verify the 38-area coverage map, internal links and anchors, diagram inventory, metadata, API contract, and high-risk public disclosure patterns. The repository-only traceability ledger is `docs/audits/documentation-traceability.md`.
 
 ## Application layers
 
@@ -59,6 +59,7 @@ The public documentation portal is a dedicated presentation module in `src/docum
 - `src/dev-server.ts` owns HTTP parsing, body limits, routing, rate-limit entry points, health/readiness, and graceful shutdown.
 - `src/web.ts` renders the public page, protected buyer pages, seller dashboard, and admin surfaces.
 - `src/documentation.ts` renders the public engineering portal on the docs host and local `/docs` paths.
+- `src/openapi.ts` generates and validates the public-safe monitoring and provider-callback contract consumed by Swagger UI.
 - `landing.html` is the public acquisition page.
 - `src/buyer-auth.ts`, `src/seller-auth.ts`, and `src/admin-auth.ts` own scoped sessions and magic links.
 

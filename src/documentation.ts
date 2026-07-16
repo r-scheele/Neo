@@ -1,4 +1,5 @@
 import { apiUrl, applicationUrl, docsUrl, publicSiteUrl, type RuntimeEnv } from "./env";
+import { serializeOpenApiDocument } from "./openapi";
 
 export const DOCUMENTATION_RELEASE = "2026-07-16";
 
@@ -30,6 +31,7 @@ export const DOCUMENTATION_COVERAGE: Record<string, string> = {
   "Provider certification and feature gating": "providers-certification",
   "Closed-beta architecture and limitations": "capability-status",
   "Public, app, API, and docs routing": "runtime-topology",
+  "OpenAPI contract and Swagger API reference": "api-reference",
   "Local-development guide": "development",
   "Environment-variable reference": "development",
   "Testing strategy and commands": "testing-evaluation",
@@ -54,6 +56,12 @@ export type DocumentationPage = {
   description: string;
   group: string;
   sections: DocumentationSection[];
+};
+
+export type DocumentationResponse = {
+  status: number;
+  contentType: string;
+  body: string;
 };
 
 const code = (value: string, language = "text") => `<pre class="code-block"><code data-language="${escapeAttr(language)}">${escapeHtml(value)}</code></pre>`;
@@ -719,6 +727,34 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
     ],
   },
   {
+    slug: "api-reference",
+    title: "API reference",
+    description: "OpenAPI 3.1 contract and read-only Swagger UI for Neo's monitoring and signed provider callbacks.",
+    group: "Reference",
+    sections: [
+      {
+        id: "scope",
+        title: "Contract scope",
+        body: `<p>The machine-readable contract covers the configured API host: discovery, liveness, database-backed readiness, public-safe provider and queue health, Meta verification, and signed WhatsApp, payment, logistics, and payout callbacks.</p><p>Neo does not expose buyer, seller, creator, or operator data as a public CRUD API. Those journeys run through WhatsApp or protected server-rendered pages. Callback presence also does not mean that a provider capability is enabled or certified.</p><p><a class="primary-action" href="openapi.json">Open the OpenAPI JSON</a></p>`,
+      },
+      {
+        id: "swagger",
+        title: "Interactive schema explorer",
+        body: `<p>Expand an operation to inspect its parameters, authentication boundary, request schema, response schema, and failure modes. Request execution and credential entry are disabled in this public explorer.</p><div class="swagger-shell"><div id="swagger-ui" aria-label="Neo API operations"><p class="swagger-loading">Loading the API reference…</p></div></div><noscript><p>JavaScript is required for the interactive explorer. The <a href="openapi.json">OpenAPI JSON</a> remains available without it.</p></noscript>`,
+      },
+      {
+        id: "authentication",
+        title: "Authentication and delivery safety",
+        body: `<p>Provider callbacks authenticate the exact raw request with adapter-specific HMAC headers or callback tokens. Neo validates the selected adapter, durably stores a normalized inbox event, reports duplicates explicitly, and processes work asynchronously. Never paste a real verification token, signature, credential, or raw customer payload into this public page.</p><p>Read-only health endpoints require no credential. Their responses intentionally exclude secrets, private certification evidence, queue payloads, and customer data.</p>`,
+      },
+      {
+        id: "maintenance",
+        title: "Source of truth and maintenance",
+        body: `<p><code>src/openapi.ts</code> owns the generated contract. <code>src/dev-server.ts</code> remains the runtime source of truth for route behavior, while provider adapters own signature and payload parsing. Contract validation checks path and operation inventory, stable operation IDs, callback security, schemas, branding, and public disclosure safety.</p><p>When an HTTP route, header, callback payload, response, rate limit, provider boundary, or capability status changes, update the runtime, OpenAPI contract, focused tests, this page, and the traceability ledger together.</p>${sourceList(["src/openapi.ts", "src/dev-server.ts", "src/provider-runtime.ts", "test/openapi.test.ts", "test/web.test.ts"])}`,
+      },
+    ],
+  },
+  {
     slug: "capability-status",
     title: "Capability status and roadmap boundaries",
     description: "A public matrix separating working paths from beta, disabled, partial, and planned work.",
@@ -789,14 +825,17 @@ export function documentationPath(env: RuntimeEnv, slug?: string): string {
   return slug ? `/docs/${slug}` : "/docs";
 }
 
-export function documentationResponseForPath(env: RuntimeEnv, pathname: string, options: { localPrefix?: boolean } = {}): { status: number; body: string } {
+export function documentationResponseForPath(env: RuntimeEnv, pathname: string, options: { localPrefix?: boolean } = {}): DocumentationResponse {
   const normalized = pathname.replace(/\/+$/, "") || "/";
   const localPath = options.localPrefix || normalized === "/docs" || normalized.startsWith("/docs/");
   const path = localPath ? normalized.replace(/^\/docs\/?/, "/") : normalized;
   const slug = path === "/" ? undefined : decodeURIComponent(path.slice(1));
+  if (slug === "openapi.json") {
+    return { status: 200, contentType: "application/json; charset=utf-8", body: serializeOpenApiDocument(env) };
+  }
   const page = documentationPageBySlug(slug);
-  if (slug && !page) return { status: 404, body: renderDocumentationNotFoundPage(env, slug) };
-  return { status: 200, body: renderDocumentationPage(env, page) };
+  if (slug && !page) return { status: 404, contentType: "text/html; charset=utf-8", body: renderDocumentationNotFoundPage(env, slug) };
+  return { status: 200, contentType: "text/html; charset=utf-8", body: renderDocumentationPage(env, page) };
 }
 
 export function renderDocumentationHomePage(env: RuntimeEnv): string {
@@ -815,6 +854,10 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
   const navigation = [...grouped.entries()].map(([group, pages]) => `<section class="nav-group"><h2>${escapeHtml(group)}</h2>${pages.map((item) => `<a href="${escapeAttr(documentationPath(env, item.slug))}"${item.slug === page?.slug ? ' aria-current="page"' : ""}>${escapeHtml(item.title)}</a>`).join("")}</section>`).join("");
   const toc = page ? `<aside class="docs-toc" aria-label="On this page"><strong>On this page</strong>${page.sections.map((section) => `<a href="#${escapeAttr(section.id)}">${escapeHtml(section.title)}</a>`).join("")}</aside>` : "";
   const searchIndex = JSON.stringify(DOCUMENTATION_PAGES.map((item) => ({ title: item.title, description: item.description, group: item.group, url: documentationPath(env, item.slug), terms: item.sections.map((section) => `${section.title} ${stripHtml(section.body)}`).join(" ") }))).replace(/</g, "\\u003c");
+  const rendersSwagger = page?.slug === "api-reference";
+  const swaggerSpecUrl = JSON.stringify(documentationPath(env, "openapi.json")).replace(/</g, "\\u003c");
+  const swaggerHead = rendersSwagger ? '<link rel="stylesheet" href="/assets/swagger-ui/swagger-ui.css">' : "";
+  const swaggerScripts = rendersSwagger ? `<script src="/assets/swagger-ui/swagger-ui-bundle.js"></script><script>window.addEventListener("DOMContentLoaded",function(){var target=document.querySelector(".swagger-loading");if(typeof SwaggerUIBundle!=="function"){if(target)target.textContent="The interactive explorer could not load. Open the OpenAPI JSON link above.";return;}SwaggerUIBundle({url:${swaggerSpecUrl},dom_id:"#swagger-ui",deepLinking:true,displayOperationId:true,displayRequestDuration:true,docExpansion:"list",filter:true,defaultModelsExpandDepth:1,persistAuthorization:false,tryItOutEnabled:false,supportedSubmitMethods:[],layout:"BaseLayout",presets:[SwaggerUIBundle.presets.apis]});});</script>` : "";
   return `<!doctype html>
 <html lang="en-NG">
 <head>
@@ -824,8 +867,9 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
   <meta name="theme-color" content="#0f6b4f">
   <link rel="canonical" href="${escapeAttr(canonical)}">
   <link rel="icon" type="image/svg+xml" href="/assets/neo-logo.svg">
+  ${swaggerHead}
   <title>${escapeHtml(title)}</title>
-  <style>${documentationStyles()}.brand-mark{width:40px;height:40px;border-radius:0;background:transparent}.brand-mark img{display:block;width:40px;height:40px;filter:none}</style>
+  <style>${documentationStyles()}.brand-mark{width:40px;height:40px;border-radius:0;background:transparent}.brand-mark img{display:block;width:40px;height:40px;filter:none}.swagger-shell{margin-top:18px;overflow:hidden;border:1px solid #d8e3dd;border-radius:18px;background:#fff}.swagger-loading{padding:22px}.swagger-ui{font-family:Inter,ui-sans-serif,system-ui;color:#10251d}.swagger-ui .info{margin:24px 0}.swagger-ui .info .title,.swagger-ui .opblock-tag{font-family:Inter,ui-sans-serif,system-ui;color:#10251d}.swagger-ui .scheme-container{display:none}.swagger-ui .auth-wrapper,.swagger-ui .authorization__btn,.swagger-ui .try-out{display:none!important}.swagger-ui .opblock.opblock-get{border-color:#0f6b4f;background:rgba(15,107,79,.06)}.swagger-ui .opblock.opblock-post{border-color:#d39d23;background:rgba(211,157,35,.07)}.swagger-ui .btn{border-radius:8px}.swagger-ui .model-box{background:#f6f8f7}</style>
 </head>
 <body>
   <a class="skip-link" href="#docs-content">Skip to content</a>
@@ -841,6 +885,7 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
   <dialog class="search-dialog" id="docs-search"><form method="dialog"><div class="search-head"><label for="docs-search-input">Search documentation</label><button value="close" aria-label="Close search">Close</button></div><input id="docs-search-input" type="search" autocomplete="off" placeholder="Search architecture, payouts, queues…"><div id="docs-search-results" class="search-results" aria-live="polite"></div></form></dialog>
   <script>window.__NEO_DOCS_INDEX__=${searchIndex};${documentationScript()}</script>
   <script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs"; mermaid.initialize({startOnLoad:true,securityLevel:"strict",theme:"base",themeVariables:{primaryColor:"#edf8f2",primaryTextColor:"#10251d",primaryBorderColor:"#0f6b4f",lineColor:"#587066",secondaryColor:"#fff7dc",tertiaryColor:"#f6f8f7",fontFamily:"Inter, ui-sans-serif, system-ui"}});</script>
+  ${swaggerScripts}
 </body>
 </html>`;
 }

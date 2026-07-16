@@ -43,6 +43,7 @@ Status values:
 | Provider certification and gating | `/providers-certification` | `src/provider-certification.ts`, migration `037` | Certification and canary tests | Intentionally limited; drill evidence stays private |
 | Closed-beta architecture and limitations | `/capability-status` | `src/closed-beta.ts`, migration `049`, `AGENTS.md` | Closed-beta coverage in environment/WhatsApp tests | Verified; private enrollment details omitted |
 | Public, app, API, and docs routing | `/runtime-topology` | `src/env.ts`, `src/dev-server.ts`, `src/documentation.ts` | Host-routing tests in `test/web.test.ts` | Verified |
+| OpenAPI contract and Swagger API reference | `/api-reference`, `/openapi.json` | `src/openapi.ts`, `src/dev-server.ts`, provider adapter contracts | `test/openapi.test.ts`, `test/documentation.test.ts`, host-routing tests | Verified; public explorer is intentionally read-only |
 | Local development | `/development` | `README.md`, `.env.example`, `src/env.ts` | `npm run env:check` | Verified |
 | Environment-variable reference | `/development` | `.env.example`, `src/env.ts` | `test/env.test.ts` | Verified; secret values omitted |
 | Testing strategy and commands | `/testing-evaluation` | `package.json`, `.github/workflows/ci.yml`, `test/` | Baseline gate | Verified |
@@ -66,7 +67,7 @@ Status values:
 
 When a provider, schema, host, process role, financial policy, feature flag, or capability status changes:
 
-1. Update the relevant public page definition in `src/documentation.ts`.
+1. Update the relevant public page definition in `src/documentation.ts` and `src/openapi.ts` when the HTTP contract changes.
 2. Update this traceability row and the repository architecture/handoff if the boundary changed.
 3. Run `npm run docs:check`, typecheck, applicable focused tests, the complete test suites, and local browser QA.
 4. Preserve page slugs and section IDs when possible. Add redirects before removing a published deep link.

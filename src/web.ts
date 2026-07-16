@@ -232,6 +232,8 @@ const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
   ["/assets/neo-logo.png", { body: readFileSync(new URL("../assets/brand/neo-logo.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/neo-logo-mark.png", { body: readFileSync(new URL("../assets/brand/neo-logo-mark.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/neo-logo.svg", { body: readFileSync(new URL("../assets/brand/neo-logo.svg", import.meta.url)), contentType: "image/svg+xml" }],
+  ["/assets/swagger-ui/swagger-ui.css", { body: readFileSync(new URL("../node_modules/swagger-ui-dist/swagger-ui.css", import.meta.url)), contentType: "text/css; charset=utf-8" }],
+  ["/assets/swagger-ui/swagger-ui-bundle.js", { body: readFileSync(new URL("../node_modules/swagger-ui-dist/swagger-ui-bundle.js", import.meta.url)), contentType: "text/javascript; charset=utf-8" }],
   ["/assets/landing/buyer-entry.jpg", { body: readFileSync(new URL("../assets/landing/buyer-entry.jpg", import.meta.url)), contentType: "image/jpeg" }],
   ["/assets/landing/buyer-entry.png", { body: readFileSync(new URL("../assets/landing/buyer-entry.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/landing/seller-entry.jpg", { body: readFileSync(new URL("../assets/landing/seller-entry.jpg", import.meta.url)), contentType: "image/jpeg" }],
@@ -354,7 +356,7 @@ export async function webResponseForRequest(
 
   if (method === "GET" && parts[0] === "docs") {
     const response = documentationResponseForPath(env, url.pathname, { localPrefix: true });
-    return { status: response.status, contentType: "text/html; charset=utf-8", body: response.body };
+    return { status: response.status, contentType: response.contentType, body: response.body };
   }
 
   if (method === "GET" && parts.length === 1) {

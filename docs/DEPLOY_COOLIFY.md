@@ -103,6 +103,8 @@ The docs host serves a complete public engineering portal from the same containe
 - Meta user-data deletion instructions: `https://shopwithneo.com/data-deletion`
 - Liveness: `https://api.shopwithneo.com/health`
 - Readiness: `https://api.shopwithneo.com/ready`
+- Swagger API reference: `https://docs.shopwithneo.com/api-reference`
+- OpenAPI contract: `https://docs.shopwithneo.com/openapi.json`
 
 Keep the same routes available on the root domain while provider dashboards are migrated. Change a provider callback only after the API hostname resolves, its certificate is valid, and its verification handshake passes; this avoids an event-delivery gap.
 
@@ -121,6 +123,8 @@ npm run ai:smoke:openai
 npm run whatsapp:smoke:meta
 npm run providers:certify -- plan
 curl -fsS https://api.shopwithneo.com/ready
+curl -fsS https://docs.shopwithneo.com/openapi.json | jq -e '.openapi == "3.1.0" and (.paths | length == 11)'
+curl -fsS https://docs.shopwithneo.com/api-reference | grep -q 'id="swagger-ui"'
 ```
 
 `npm run whatsapp:smoke:meta` performs only the legacy read-only Meta credential check. Its former `--send` path is disabled; evidence-producing live messages use `npm run providers:canary` with exact environment and recipient confirmation.

@@ -5,12 +5,15 @@ import {
   type DocumentationPage,
 } from "./documentation";
 import { readEnv } from "./env";
+import { createOpenApiDocument, validateOpenApiDocument } from "./openapi";
 
 export type DocumentationValidationResult = {
   pages: number;
   topics: number;
   diagrams: number;
   internalLinks: number;
+  openApiOperations: number;
+  openApiPaths: number;
 };
 
 export function validateDocumentation(): DocumentationValidationResult {
@@ -57,6 +60,7 @@ export function validateDocumentation(): DocumentationValidationResult {
     const pathname = page ? `/docs/${page.slug}` : "/docs";
     const response = documentationResponseForPath(env, pathname, { localPrefix: true });
     if (response.status !== 200) issues.push(`Render failed for ${pathname}`);
+    if (!response.contentType.startsWith("text/html")) issues.push(`Unexpected documentation content type for ${pathname}`);
     if (!response.body.includes("<title>") || !response.body.includes("rel=\"canonical\"")) issues.push(`Missing metadata for ${pathname}`);
     if (!response.body.includes('src="/assets/neo-logo.svg"')) issues.push(`Missing Neo company logo for ${pathname}`);
     if (page && !response.body.includes('class="docs-toc"')) issues.push(`Missing table of contents for ${pathname}`);
@@ -71,8 +75,16 @@ export function validateDocumentation(): DocumentationValidationResult {
     }
   }
 
+  const openApiResponse = documentationResponseForPath(env, "/docs/openapi.json", { localPrefix: true });
+  if (openApiResponse.status !== 200 || !openApiResponse.contentType.startsWith("application/json")) issues.push("OpenAPI JSON route did not render correctly.");
+  const openApiDocument = createOpenApiDocument(env);
+  const openApi = validateOpenApiDocument(openApiDocument);
+  if (JSON.stringify(openApiDocument) !== JSON.stringify(JSON.parse(openApiResponse.body))) issues.push("Rendered OpenAPI JSON differs from the validated contract.");
+  const swaggerPage = documentationResponseForPath(env, "/docs/api-reference", { localPrefix: true });
+  if (!swaggerPage.body.includes('id="swagger-ui"') || !swaggerPage.body.includes("swagger-ui-bundle.js")) issues.push("Swagger UI page is missing its explorer assets.");
+
   if (DOCUMENTATION_PAGES.length < 20) issues.push("Documentation portal must contain at least 20 deep pages.");
-  if (Object.keys(DOCUMENTATION_COVERAGE).length !== 37) issues.push("Documentation coverage must map all 37 requested areas.");
+  if (Object.keys(DOCUMENTATION_COVERAGE).length !== 38) issues.push("Documentation coverage must map all 38 requested areas.");
   if (diagrams < 13) issues.push("Documentation portal must contain at least 13 evidence-backed Mermaid diagrams.");
 
   const publicText = DOCUMENTATION_PAGES.map((page) => page.sections.map((section) => section.body).join(" ")).join(" ");
@@ -81,7 +93,7 @@ export function validateDocumentation(): DocumentationValidationResult {
   }
 
   if (issues.length) throw new Error(`Documentation validation failed:\n- ${issues.join("\n- ")}`);
-  return { pages: DOCUMENTATION_PAGES.length, topics: Object.keys(DOCUMENTATION_COVERAGE).length, diagrams, internalLinks };
+  return { pages: DOCUMENTATION_PAGES.length, topics: Object.keys(DOCUMENTATION_COVERAGE).length, diagrams, internalLinks, openApiOperations: openApi.operations, openApiPaths: openApi.paths };
 }
 
 function decodeEntities(value: string): string {
