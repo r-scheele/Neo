@@ -106,7 +106,8 @@ import {
   type GroundedResponseFact,
   type GroundedWorkflowResponseInput,
 } from "./conversation-response";
-import { type GroupDealPage } from "./group-deals";
+import { groupDealPageByCode, type GroupDealPage } from "./group-deals";
+import { confirmGroupDealParticipation, stageGroupDealParticipation } from "./buyer-conversation-actions";
 import {
   BuyerOrderRemedyError,
   buyerOrderCancellationEligibility,
@@ -136,14 +137,17 @@ import {
   latestOpenPendingAction,
   parsePendingActionCancellation,
   parsePendingActionConfirmation,
+  parsePendingGroupDealParticipationConfirmation,
   parsePendingOrderRemedyConfirmation,
   pendingActionCancellationId,
   pendingActionConfirmationId,
+  pendingGroupDealParticipationConfirmationId,
   pendingOrderRemedyConfirmationId,
   validatePendingActionConfirmation,
   type PendingActionRecord,
   type PendingCancelOrderPayload,
   type PendingPlaceOrderPayload,
+  type PendingGroupDealParticipationPayload,
   type PendingRefundRequestPayload,
   type StagedDeliveryAddress,
 } from "./pending-actions";
@@ -275,6 +279,7 @@ type BuyerDiscoveryMetadata = {
     items?: Array<{ retailerId: string; variantId: string; quantity: number }>;
   };
   pendingActionId?: string;
+  pendingGroupDealCode?: string;
 };
 
 type OrderTrackingMetadata = {
@@ -913,7 +918,10 @@ export async function ingestWhatsAppWebhook(
   }
   const plannerLatencyMs = elapsedMilliseconds(plannerStartedAt);
   const pendingOrderConfirmation = parsePendingActionConfirmation(event.body);
-  let plan = groundConcreteBuyerDiscoveryPlan(planned, event.body);
+  const pendingGroupDealConfirmation = parsePendingGroupDealParticipationConfirmation(event.body);
+  let plan = pendingGroupDealConfirmation
+    ? groundGroupDealParticipationActionPlan(planned)
+    : groundConcreteBuyerDiscoveryPlan(planned, event.body);
   if (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) {
     plan = groundBuyerPreActionReadPlan(plan, { includeSavedCart: false });
   }
@@ -926,10 +934,11 @@ export async function ingestWhatsAppWebhook(
   const requestedOrderRemedy = buyerOrderRemedyRequest(event.body);
   decisionTrace.requiredTools = mergeRequiredConversationTools(decisionTrace.requiredTools, [
     ...(pendingOrderConfirmation ? ["create_order" as const, "initiate_payment" as const] : []),
+    ...(pendingGroupDealConfirmation ? ["join_group_deal" as const] : []),
     ...(pendingOrderRemedyConfirmation?.actionType === "cancel_order" || requestedOrderRemedy === "cancel_order" ? ["get_order_status" as const, "cancel_order" as const] : []),
     ...(pendingOrderRemedyConfirmation?.actionType === "request_refund" || requestedOrderRemedy === "request_refund" ? ["get_order_status" as const, "request_refund" as const] : []),
   ]);
-  decisionTrace.requiresConfirmation = decisionTrace.requiresConfirmation || Boolean(pendingOrderConfirmation) || Boolean(pendingOrderRemedyConfirmation) || Boolean(requestedOrderRemedy);
+  decisionTrace.requiresConfirmation = decisionTrace.requiresConfirmation || Boolean(pendingOrderConfirmation) || Boolean(pendingGroupDealConfirmation) || Boolean(pendingOrderRemedyConfirmation) || Boolean(requestedOrderRemedy);
   decisionTrace.confirmationProvided = decisionTrace.confirmationProvided || isExplicitConversationConfirmation(event);
 
   try {
@@ -3044,6 +3053,50 @@ async function advanceBuyerDiscovery(
   const structuredSearchQuery = buyerSearchQuery(answer, input.commerceState);
   const existing = input.metadata.buyerDiscovery;
 
+  const groupDealConfirmation = parsePendingGroupDealParticipationConfirmation(answer);
+  if (groupDealConfirmation) {
+    try {
+      const confirmed = await confirmGroupDealParticipation(db, {
+        actionId: groupDealConfirmation.actionId,
+        chatSessionId: input.session.id,
+        actorUserId: input.user.id,
+        payloadDigest: groupDealConfirmation.payloadDigest,
+        confirmationEventId: input.event.providerMessageId,
+        now: new Date(input.now),
+      });
+      return {
+        buyerDiscovery: existing
+          ? { ...existing, step: confirmed.result.order ? "ordered" : "results", pendingActionId: undefined, pendingGroupDealCode: undefined, orderId: confirmed.result.order?.id, orderNumber: confirmed.result.order?.orderNumber }
+          : { step: confirmed.result.order ? "ordered" : "results", recommendations: [], orderId: confirmed.result.order?.id, orderNumber: confirmed.result.order?.orderNumber },
+        state: confirmed.result.order ? "buyer_group_deal_order_created" : "buyer_group_deal_joined",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(confirmed.response.body), input.now),
+        recommendations: existing?.recommendations,
+        order: confirmed.result.order,
+        toolExecutions: [confirmed.execution],
+        responseComposition: confirmed.response,
+      };
+    } catch (error) {
+      const body = error instanceof PendingActionError
+        ? "That group-deal confirmation is no longer available. Open the current group deal and start again."
+        : "The group deal changed before confirmation, so I did not join it or create an order. Open the current deal and try again.";
+      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+        purpose: "group_deal_participation_recovery",
+        groundedFacts: [{ source: "session", sourceId: groupDealConfirmation.actionId, kind: "group_deal_confirmation_rejected", value: { actionId: groupDealConfirmation.actionId, participantCreated: false, orderCreated: false } }],
+        recovery: "restart_group_deal_participation",
+        nextStep: "search_again",
+        surface: "text",
+        body,
+      });
+      return {
+        buyerDiscovery: existing ? { ...existing, step: "results", pendingActionId: undefined, pendingGroupDealCode: undefined } : { step: "results", recommendations: [] },
+        state: "buyer_group_deal_revalidation_required",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
+        recommendations: existing?.recommendations,
+        responseComposition,
+      };
+    }
+  }
+
   const confirmation = parsePendingActionConfirmation(answer);
   if (confirmation) {
     return advancePendingOrderConfirmation(db, input, existing, confirmation);
@@ -3073,6 +3126,111 @@ async function advanceBuyerDiscovery(
       if (!(error instanceof PendingActionError)) throw error;
       return pendingActionRecoveryReply(db, input, existing, "That checkout action is no longer available. Please start a fresh checkout.");
     }
+  }
+
+  if (input.event.flowResponse?.flow_type === "address" && existing?.pendingGroupDealCode) {
+    const response = input.event.flowResponse;
+    const stagedAddress: StagedDeliveryAddress = {
+      recipientName: required(response.recipient_name, "Recipient name"),
+      phoneNumber: input.user.phoneNumber,
+      line1: required(response.line1, "Street address"),
+      line2: optional(response.line2),
+      city: required(response.city, "City"),
+      state: required(response.state, "State"),
+      country: optional(response.country) ?? "Nigeria",
+      landmark: optional(response.landmark),
+    };
+    try {
+      const staged = await stageGroupDealParticipation(db, {
+        chatSessionId: input.session.id,
+        actorUserId: input.user.id,
+        buyerId: input.user.id,
+        code: existing.pendingGroupDealCode,
+        stagedAddress,
+        now: new Date(input.now),
+      });
+      await recordFlowSubmission(db, {
+        providerMessageId: input.event.providerMessageId,
+        flowId: input.addressFlowId,
+        flowToken: response.flow_token,
+        flowType: "address",
+        userId: input.user.id,
+        status: "staged_pending_confirmation",
+        payload: { ...response, phone_number: "[WHATSAPP SESSION]" },
+        now: input.now,
+      });
+      return {
+        buyerDiscovery: { ...existing, step: "confirm", pendingActionId: staged.action.id },
+        state: "buyer_group_deal_confirmation_pending",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, groupDealConfirmationMessage(staged.action, staged.response.body), input.now),
+        recommendations: existing.recommendations,
+        responseComposition: staged.response,
+      };
+    } catch {
+      await recordFlowSubmission(db, {
+        providerMessageId: input.event.providerMessageId,
+        flowId: input.addressFlowId,
+        flowToken: response.flow_token,
+        flowType: "address",
+        userId: input.user.id,
+        status: "staged_revalidation_failed",
+        payload: { ...response, phone_number: "[WHATSAPP SESSION]" },
+        now: input.now,
+      });
+      const body = "That group deal is no longer available on the terms you reviewed. I saved no address, participation, or order.";
+      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+        purpose: "group_deal_participation_recovery",
+        groundedFacts: [{ source: "runtime", sourceId: existing.pendingGroupDealCode, kind: "group_deal_revalidation_failed", value: { participantCreated: false, orderCreated: false } }],
+        recovery: "restart_group_deal_participation",
+        nextStep: "search_again",
+        surface: "text",
+        body,
+      });
+      return {
+        buyerDiscovery: { ...existing, step: "results", pendingActionId: undefined, pendingGroupDealCode: undefined },
+        state: "buyer_group_deal_revalidation_required",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
+        recommendations: existing.recommendations,
+        responseComposition,
+      };
+    }
+  }
+
+  const requestedGroupDealCode = groupDealJoinRequest(answer);
+  if (requestedGroupDealCode) {
+    const page = await groupDealPageByCode(db, requestedGroupDealCode, { now: new Date(input.now) });
+    if (!page || page.deal.status !== "active" || page.product.availableForSale <= 0) {
+      const body = "That group deal is no longer available to join. Search group deals again for the current options.";
+      return {
+        buyerDiscovery: existing ?? { step: "results", recommendations: [] },
+        state: "buyer_group_deal_unavailable",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(body), input.now),
+        recommendations: existing?.recommendations,
+      };
+    }
+    if (!input.addressFlowId) {
+      const body = "Address capture is temporarily unavailable, so I cannot stage this group-deal participation. Nothing was created.";
+      return {
+        buyerDiscovery: existing ?? { step: "results", recommendations: [] },
+        state: "buyer_address_flow_unavailable",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(body), input.now),
+        recommendations: existing?.recommendations,
+      };
+    }
+    const body = `Add the delivery address for ${page.deal.title}. I will show the exact group price and confirmation before anything changes.`;
+    return {
+      buyerDiscovery: { ...(existing ?? { recommendations: [] }), step: "address", pendingGroupDealCode: page.deal.code, pendingActionId: undefined },
+      state: "buyer_group_deal_address_pending",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappFlowMessage(
+        body,
+        "Add address",
+        input.addressFlowId,
+        `group-deal-address:${input.session.id}:${page.deal.id}`,
+        "DELIVERY_ADDRESS",
+        "No participation or order is created until the exact confirmation.",
+      ), input.now),
+      recommendations: existing?.recommendations,
+    };
   }
 
   const openAction = input.buyerPendingCheckoutChecked
@@ -3843,7 +4001,7 @@ async function advanceBuyerDiscovery(
             groundedFacts: [groupDealResponseFact(deal, structuredSearchQuery ?? answer)],
             recovery: "none",
             nextStep: "continue_checkout",
-            surface: input.appUrl ? "cta_url" : "buttons",
+            surface: "buttons",
             body,
           })
         : undefined;
@@ -5991,7 +6149,7 @@ function normalizeSemanticTurnDelta(value: Record<string, unknown> | undefined):
   const goalOperation = stringValue(goalValue?.operation);
   const goalType = stringValue(goalValue?.type);
   if (!goalOperation || !ASSISTANT_GOAL_OPERATIONS.includes(goalOperation as SemanticTurnDelta["goal"]["operation"])) throw new Error(`Conversation planner returned invalid goal operation: ${goalOperation ?? "missing"}.`);
-  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads") {
+  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads") {
     throw new Error(`Conversation planner returned invalid goal type: ${goalType ?? "missing"}.`);
   }
   const constraints = arrayValue(value.constraints).map((constraintValue) => {
@@ -6490,6 +6648,32 @@ export function groundConcreteBuyerDiscoveryPlan(plan: ConversationPlan, body: s
   };
 }
 
+export function groundGroupDealParticipationActionPlan(plan: ConversationPlan): ConversationPlan {
+  return {
+    ...plan,
+    intent: "buyer_discovery",
+    roleContext: "buyer",
+    action: "none",
+    selectionIndex: 0,
+    needsClarification: false,
+    clarificationQuestion: "",
+    intents: [{ type: "join_group_deal", confidence: Math.max(plan.confidence, 0.95) }],
+    requiredTools: ["join_group_deal"],
+    missingInformation: [],
+    requiresConfirmation: true,
+    confirmationProvided: true,
+    responsePlan: "Execute only the exact buyer-bound pending group-deal participation action and report committed evidence.",
+    semanticDelta: {
+      schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+      dialogueActs: ["confirm"],
+      goal: { operation: "continue", type: "buyer_group_deal_participation" },
+      constraints: [],
+      reference: { type: "active_goal" },
+      clarification: "proceed",
+    },
+  };
+}
+
 export function groundSellerOrderReadPlan(
   plan: ConversationPlan,
   input: { mode: "list" | "detail"; resume?: boolean },
@@ -6857,7 +7041,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
                   additionalProperties: false,
                   properties: {
                     operation: { type: "string", enum: ASSISTANT_GOAL_OPERATIONS },
-                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_order_tracking", "buyer_pre_action_reads", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads"] },
+                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_order_tracking", "buyer_pre_action_reads", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads"] },
                   },
                   required: ["operation", "type"],
                 },
@@ -8460,22 +8644,32 @@ function isGroupDealSearch(body: string): boolean {
   return /\b(?:group\s+(?:buy|deal)|buy\b.*\btogether|famil(?:y|ies)\b.*\btogether)\b/i.test(body);
 }
 
+function groupDealJoinRequest(body: string | undefined): string | undefined {
+  const match = body?.trim().match(/^join_group_deal:([A-Z0-9-]{2,80})$/i);
+  return match?.[1]?.toUpperCase();
+}
+
 function groupDealBody(page: GroupDealPage): string {
   const storeName = buyerFacingStoreName(page.store.name);
   const shop = page.merchant.verificationStatus === "verified" ? `✓ ${storeName}` : storeName;
   return `${page.deal.title} from ${shop}: group price ${formatNaira(page.deal.discountedPrice)} (regular ${formatNaira(page.deal.regularPrice)}). ${page.remainingToSuccess} more ${page.remainingToSuccess === 1 ? "buyer is" : "buyers are"} needed. Ends ${new Date(page.deal.deadlineAt).toLocaleString("en-NG", { dateStyle: "medium", timeStyle: "short", timeZone: "Africa/Lagos" })}.`;
 }
 
-function groupDealMessage(page: GroupDealPage, appUrl: string | undefined, body = groupDealBody(page)): WhatsAppOutboundMessageContent {
-  const path = `/deals/${encodeURIComponent(page.deal.code)}`;
-  const url = optional(appUrl) ? new URL(path, appUrl).toString() : undefined;
+function groupDealMessage(page: GroupDealPage, _appUrl: string | undefined, body = groupDealBody(page)): WhatsAppOutboundMessageContent {
+  return interactiveButtons(body, [
+    { id: `join_group_deal:${page.deal.code}`, title: "Join group deal" },
+    { id: "Group deals", title: "Other deals" },
+  ]);
+}
 
-  return url
-    ? ctaUrlMessage(body, "View group deal", url)
-    : interactiveButtons(body, [
-        { id: "Group deals", title: "Group deals" },
-        { id: "Shop products", title: "Shop products" },
-      ]);
+function groupDealConfirmationMessage(
+  action: PendingActionRecord<PendingGroupDealParticipationPayload>,
+  body: string,
+): WhatsAppOutboundMessageContent {
+  return interactiveButtons(body, [
+    { id: pendingGroupDealParticipationConfirmationId(action), title: "Confirm join" },
+    { id: "Group deals", title: "Not now" },
+  ]);
 }
 
 function selectedProductResponseFact(selected: BuyerRecommendation, sourceId: string): GroundedResponseFact {

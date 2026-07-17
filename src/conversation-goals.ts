@@ -43,6 +43,7 @@ export type ConversationGoalRecord = {
 const GOAL_TOOL_REQUIREMENTS: Partial<Record<ConversationIntentType, ConversationToolName[]>> = {
   search_products: ["search_products", "check_inventory"],
   search_group_deals: ["search_active_group_deals"],
+  join_group_deal: ["join_group_deal"],
   select_product: ["get_product_details", "check_inventory"],
   modify_cart: ["get_product_details", "check_inventory"],
   ask_product_question: ["get_product_details"],
@@ -61,6 +62,7 @@ const GOAL_TOOL_REQUIREMENTS: Partial<Record<ConversationIntentType, Conversatio
 const BUYER_COMMERCE_GOAL_TYPES: ConversationIntentType[] = [
   "search_products",
   "search_group_deals",
+  "join_group_deal",
   "select_product",
   "modify_cart",
   "ask_product_question",

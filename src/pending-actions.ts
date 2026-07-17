@@ -14,7 +14,7 @@ export const PENDING_ACTION_STATUSES = [
 ] as const;
 
 export type PendingActionStatus = (typeof PENDING_ACTION_STATUSES)[number];
-export type PendingActionType = "place_order" | "cancel_order" | "request_refund";
+export type PendingActionType = "place_order" | "join_group_deal" | "cancel_order" | "request_refund";
 
 export type StagedDeliveryAddress = {
   recipientName: string;
@@ -78,6 +78,27 @@ export type PendingPlaceOrderPayload = {
   expiresAt: string;
 };
 
+export type PendingGroupDealParticipationPayload = {
+  buyerId: string;
+  dealId: string;
+  code: string;
+  merchantId: string;
+  storeId: string;
+  productId: string;
+  productVariantId: string;
+  title: string;
+  regularPrice: number;
+  discountedPrice: number;
+  currency: Currency;
+  deadlineAt: string;
+  threshold: number;
+  joinedCount: number;
+  availableForSale: number;
+  dealUpdatedAt: string;
+  stagedAddress: StagedDeliveryAddress;
+  expiresAt: string;
+};
+
 export type PendingCancelOrderPayload = {
   buyerId: string;
   orderId: string;
@@ -94,7 +115,7 @@ export type PendingRefundRequestPayload = PendingCancelOrderPayload & {
   expectedPaymentStatus: "confirmed";
 };
 
-export type PendingActionPayload = PendingPlaceOrderPayload | PendingCancelOrderPayload | PendingRefundRequestPayload;
+export type PendingActionPayload = PendingPlaceOrderPayload | PendingGroupDealParticipationPayload | PendingCancelOrderPayload | PendingRefundRequestPayload;
 
 type PendingActionRow = {
   id: string;
@@ -169,6 +190,13 @@ export async function createPendingCancelOrderAction(
   input: { chatSessionId: string; actorUserId: string; payload: PendingCancelOrderPayload; displayedSummary: string; now?: string },
 ): Promise<PendingActionRecord<PendingCancelOrderPayload>> {
   return await createPendingAction(db, { ...input, actionType: "cancel_order", replacementReason: "Replaced by a newer cancellation summary." });
+}
+
+export async function createPendingGroupDealParticipationAction(
+  db: AppDatabase,
+  input: { chatSessionId: string; actorUserId: string; payload: PendingGroupDealParticipationPayload; displayedSummary: string; now?: string },
+): Promise<PendingActionRecord<PendingGroupDealParticipationPayload>> {
+  return await createPendingAction(db, { ...input, actionType: "join_group_deal", replacementReason: "Replaced by a newer group-deal participation summary." });
 }
 
 export async function createPendingRefundRequestAction(
@@ -337,6 +365,13 @@ export function pendingOrderRemedyConfirmationId(
   throw new Error("Order-remedy confirmation requires a cancellation or refund action.");
 }
 
+export function pendingGroupDealParticipationConfirmationId(
+  action: Pick<PendingActionRecord, "id" | "payloadDigest" | "actionType">,
+): string {
+  if (action.actionType !== "join_group_deal") throw new Error("Group-deal confirmation requires a participation action.");
+  return `confirm_group_deal:${action.id}:${action.payloadDigest}`;
+}
+
 export function parsePendingActionConfirmation(value: string | undefined): { actionId: string; payloadDigest: string } | undefined {
   const match = value?.trim().match(/^confirm_order:([0-9a-f-]{36}):([0-9a-f]{64})$/i);
   return match?.[1] && match[2] ? { actionId: match[1], payloadDigest: match[2].toLowerCase() } : undefined;
@@ -355,6 +390,11 @@ export function parsePendingOrderRemedyConfirmation(value: string | undefined): 
     actionType: match[1].toLowerCase() === "cancel_order" ? "cancel_order" : "request_refund",
     payloadDigest: match[3].toLowerCase(),
   };
+}
+
+export function parsePendingGroupDealParticipationConfirmation(value: string | undefined): { actionId: string; payloadDigest: string } | undefined {
+  const match = value?.trim().match(/^confirm_group_deal:([0-9a-f-]{36}):([0-9a-f]{64})$/i);
+  return match?.[1] && match[2] ? { actionId: match[1], payloadDigest: match[2].toLowerCase() } : undefined;
 }
 
 function mapPendingAction<TPayload extends PendingActionPayload = PendingActionPayload>(row: PendingActionRow): PendingActionRecord<TPayload> {

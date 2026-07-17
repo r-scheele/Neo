@@ -7,6 +7,7 @@ import type { GroundedBuyerDiscoveryResponse } from "./conversation-response";
 export const CONVERSATION_INTENT_TYPES = [
   "search_products",
   "search_group_deals",
+  "join_group_deal",
   "select_product",
   "modify_cart",
   "ask_product_question",
@@ -32,6 +33,7 @@ export type ConversationIntentType = (typeof CONVERSATION_INTENT_TYPES)[number];
 export const CONVERSATION_TOOL_NAMES = [
   "search_products",
   "search_active_group_deals",
+  "join_group_deal",
   "get_product_details",
   "check_inventory",
   "get_delivery_options",

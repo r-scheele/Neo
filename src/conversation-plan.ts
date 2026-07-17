@@ -3,7 +3,7 @@ import { getUser, merchantForOwner, storeForMerchant, type MerchantRecord, type 
 import type { MerchantStatus, MerchantVerificationStatus, ProductStatus, ProductVariantStatus, StoreStatus } from "./domain";
 import type { AppDatabase } from "./db";
 import { getBuyerCart, getMerchantOrderByNumber, getOrder, getOrderByNumber, ordersForMerchant, type CartRecord, type OrderRecord } from "./orders";
-import { searchActiveGroupDeals, type GroupDealPage } from "./group-deals";
+import { searchActiveGroupDeals, type GroupDealJoinResult, type GroupDealPage } from "./group-deals";
 import { paymentForOrder, type PaymentRecord } from "./payments";
 import { latestOpenPendingAction, type PendingActionRecord, type PendingPlaceOrderPayload } from "./pending-actions";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
@@ -15,7 +15,7 @@ export type ConversationToolKind = "read" | "action";
 export type ConversationToolAuthorization = "public" | "verified_buyer" | "verified_seller" | "pending_action" | "verified_identity";
 export type ConversationToolIdempotency = "read_only" | "pending_action" | "unique_subject";
 
-export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v10" as const;
+export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v11" as const;
 
 export type ConversationToolDefinition = {
   kind: ConversationToolKind;
@@ -27,6 +27,7 @@ export type ConversationToolDefinition = {
 export const CONVERSATION_TOOL_REGISTRY: Record<ConversationToolName, ConversationToolDefinition> = {
   search_products: { kind: "read", dependencies: [], authorization: "public", idempotency: "read_only" },
   search_active_group_deals: { kind: "read", dependencies: [], authorization: "public", idempotency: "read_only" },
+  join_group_deal: { kind: "action", dependencies: [], authorization: "pending_action", idempotency: "pending_action" },
   get_product_details: { kind: "read", dependencies: [], authorization: "public", idempotency: "read_only" },
   check_inventory: { kind: "read", dependencies: [], authorization: "public", idempotency: "read_only" },
   get_delivery_options: { kind: "read", dependencies: ["get_product_details", "check_inventory"], authorization: "public", idempotency: "read_only" },
@@ -89,6 +90,31 @@ export type GroupDealToolFact = {
   merchantId: string;
   merchantName: string;
   merchantVerificationStatus: string;
+};
+
+export type GroupDealParticipationToolFact = {
+  authorization: {
+    kind: "pending_action";
+    chatSessionId: string;
+    actorUserId: string;
+    subjectBuyerId: string;
+    actionId: string;
+    confirmationEventId: string;
+  };
+  deal: GroupDealToolFact & { threshold: number; joinedCount: number };
+  participant: {
+    id: string;
+    buyerId: string;
+    status: string;
+  };
+  conversion: {
+    state: "threshold_not_met" | "order_committed";
+    orderId?: string;
+    orderNumber?: string;
+    orderStatus?: string;
+    total?: number;
+    currency?: string;
+  };
 };
 
 export type OrderStatusToolFact = {
@@ -338,6 +364,7 @@ export type SellerOrderDetailToolFact = SellerOrderSummaryToolFact & {
 export type ConversationToolResult =
   | { query: string; matches: CatalogueToolFact[] }
   | { query: string; deals: GroupDealToolFact[] }
+  | GroupDealParticipationToolFact
   | CatalogueToolFact
   | { inventory: Array<Pick<CatalogueToolFact, "productId" | "variantId" | "availableForSale">> }
   | { merchants: Array<{ merchantId: string; merchantName: string; verificationStatus: string; reviews: ReviewSummary }> }
@@ -1044,7 +1071,7 @@ export async function executeConversationReadPlan(
 }
 
 export async function executeRegisteredConversationAction<T>(input: {
-  tool: Extract<ConversationToolName, "create_order" | "initiate_payment" | "cancel_order" | "request_refund" | "record_privacy_request">;
+  tool: Extract<ConversationToolName, "join_group_deal" | "create_order" | "initiate_payment" | "cancel_order" | "request_refund" | "record_privacy_request">;
   authorization: RegisteredConversationActionAuthorization;
   execute: () => Promise<T>;
   summarize: (value: T) => ConversationToolResult;
@@ -1068,6 +1095,31 @@ export async function executeRegisteredConversationAction<T>(input: {
   }
   const value = await input.execute();
   return { value, execution: { tool: input.tool, status: "executed", result: input.summarize(value) } };
+}
+
+export function groupDealParticipationToolFact(input: {
+  chatSessionId: string;
+  actorUserId: string;
+  actionId: string;
+  confirmationEventId: string;
+  result: GroupDealJoinResult;
+}): GroupDealParticipationToolFact {
+  const { page, participant, order } = input.result;
+  return {
+    authorization: {
+      kind: "pending_action",
+      chatSessionId: input.chatSessionId,
+      actorUserId: input.actorUserId,
+      subjectBuyerId: participant.buyerId,
+      actionId: input.actionId,
+      confirmationEventId: input.confirmationEventId,
+    },
+    deal: { ...groupDealToolFact(page), threshold: page.deal.threshold, joinedCount: page.joinedCount },
+    participant: { id: participant.id, buyerId: participant.buyerId, status: participant.status },
+    conversion: order
+      ? { state: "order_committed", orderId: order.id, orderNumber: order.orderNumber, orderStatus: order.status, total: order.total, currency: order.currency }
+      : { state: "threshold_not_met" },
+  };
 }
 
 export function catalogueToolFact(item: CatalogueSearchResult): CatalogueToolFact {

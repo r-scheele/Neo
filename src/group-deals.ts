@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
+import { createAddress } from "./commerce";
 import type { AppDatabase } from "./db";
 import {
   type Currency,
@@ -11,6 +12,7 @@ import {
   isGroupDealStatus,
 } from "./domain";
 import { createOrderFromVariant, getOrder, type OrderRecord } from "./orders";
+import type { StagedDeliveryAddress } from "./pending-actions";
 
 type GroupDealRow = {
   id: string;
@@ -160,6 +162,22 @@ export type GroupDealJoinResult = {
   order?: OrderRecord;
 };
 
+export type GroupDealJoinExpectedState = {
+  dealId: string;
+  merchantId: string;
+  storeId: string;
+  productId: string;
+  productVariantId: string;
+  regularPrice: number;
+  discountedPrice: number;
+  currency: Currency;
+  deadlineAt: string;
+  threshold: number;
+  joinedCount: number;
+  availableForSale: number;
+  dealUpdatedAt: string;
+};
+
 export async function createGroupDeal(
   db: AppDatabase,
   input: {
@@ -289,13 +307,15 @@ export async function joinGroupDeal(
     actor: AuditActor;
     code: string;
     buyerId: string;
-    deliveryAddressId: string;
+    deliveryAddressId?: string;
+    stagedAddress?: StagedDeliveryAddress;
+    expected?: GroupDealJoinExpectedState;
     now?: Date;
   },
 ): Promise<GroupDealJoinResult> {
   const now = validDate(input.now ?? new Date(), "Current time");
 
-  return await db.transaction(async (transaction) => {
+  return await db.withAdvisoryLock(`group-deal:${normalizeDealCode(input.code)}`, async () => await db.transaction(async (transaction) => {
     const found = await groupDealByCode(transaction, input.code);
 
     if (!found) {
@@ -303,6 +323,9 @@ export async function joinGroupDeal(
     }
 
     const deal = await syncGroupDealDeadline(transaction, found, now);
+    if (input.actor.actorType === "user" && input.actor.actorId !== input.buyerId) {
+      throw new Error("Group deal participation must be confirmed by the buyer.");
+    }
     const existing = await participantForBuyer(transaction, deal.id, input.buyerId);
 
     if (existing) {
@@ -313,6 +336,21 @@ export async function joinGroupDeal(
       throw new Error("This group deal is no longer accepting buyers.");
     }
 
+    const target = await productContextForVariant(transaction, deal.productVariantId);
+    assertSellableTarget(target);
+    const joinedBefore = await participantCount(transaction, deal.id);
+    assertJoinState(deal, target, joinedBefore, input.expected);
+    if (target.availableForSale < joinedBefore + 1) {
+      throw new Error("This group deal no longer has enough available stock for another buyer.");
+    }
+
+    const deliveryAddressId = input.deliveryAddressId
+      ? await requireBuyerAddress(transaction, input.deliveryAddressId, input.buyerId)
+      : input.stagedAddress
+        ? (await createAddress(transaction, { userId: input.buyerId, label: "WhatsApp group deal", ...input.stagedAddress })).id
+        : undefined;
+    if (!deliveryAddressId) throw new Error("A buyer-owned delivery address is required to join this group deal.");
+
     const participantId = randomUUID();
     const joinedAt = now.toISOString();
 
@@ -320,7 +358,7 @@ export async function joinGroupDeal(
       `INSERT INTO group_deal_participants (
         id, group_deal_id, buyer_id, delivery_address_id, order_id, status, joined_at, updated_at
       ) VALUES ($1, $2, $3, $4, NULL, 'joined', $5, $6)`,
-      [participantId, deal.id, input.buyerId, input.deliveryAddressId, joinedAt, joinedAt],
+      [participantId, deal.id, input.buyerId, deliveryAddressId, joinedAt, joinedAt],
     );
 
     const participant = await getGroupDealParticipant(transaction, participantId);
@@ -343,7 +381,43 @@ export async function joinGroupDeal(
 
     const updatedParticipant = await getGroupDealParticipant(transaction, participant.id);
     return await joinResult(transaction, deal.id, updatedParticipant);
-  });
+  }));
+}
+
+function assertJoinState(deal: GroupDealRecord, target: ProductContext, joinedCount: number, expected?: GroupDealJoinExpectedState): void {
+  if (deal.merchantId !== target.merchantId
+    || deal.storeId !== target.storeId
+    || deal.productId !== target.productId
+    || deal.productVariantId !== target.variantId
+    || deal.currency !== target.productCurrency
+    || deal.regularPrice !== target.variantPrice) {
+    throw new Error("This group deal's product, seller, price, or availability changed.");
+  }
+  if (!expected) return;
+  const current = {
+    dealId: deal.id,
+    merchantId: deal.merchantId,
+    storeId: deal.storeId,
+    productId: deal.productId,
+    productVariantId: deal.productVariantId,
+    regularPrice: deal.regularPrice,
+    discountedPrice: deal.discountedPrice,
+    currency: deal.currency,
+    deadlineAt: deal.deadlineAt,
+    threshold: deal.threshold,
+    joinedCount,
+    availableForSale: target.availableForSale,
+    dealUpdatedAt: deal.updatedAt,
+  };
+  if (JSON.stringify(current) !== JSON.stringify(expected)) {
+    throw new Error("This group deal changed after the confirmation summary was created.");
+  }
+}
+
+async function requireBuyerAddress(db: AppDatabase, addressId: string, buyerId: string): Promise<string> {
+  const address = await db.queryOne<{ id: string }>("SELECT id FROM addresses WHERE id = $1 AND user_id = $2", [addressId, buyerId]);
+  if (!address) throw new Error("The delivery address does not belong to this buyer.");
+  return address.id;
 }
 
 async function completeGroupDeal(db: AppDatabase, deal: GroupDealRecord, now: Date): Promise<GroupDealRecord> {

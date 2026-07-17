@@ -3332,7 +3332,47 @@ test("buyer can discover an active group deal through WhatsApp", async () => {
     assert.match(JSON.stringify(result.outboundMessage?.rawPayload), /AIRFRY10/);
     const composition = JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [result.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
     assert.equal(composition.purpose, "group_deal_result");
-    assert.equal(composition.surface, "cta_url");
+    assert.equal(composition.surface, "buttons");
+
+    const buyerPhone = "+2348022222222";
+    const ingestGroupAction = (event: { eventId: string; body: string; messageType?: "text" | "interactive"; flowResponse?: Record<string, string> }) => ingestWhatsAppWebhook(db, {
+      verifiedEvent: {
+        eventId: event.eventId,
+        providerMessageId: event.eventId,
+        fromPhoneNumber: buyerPhone,
+        messageType: event.messageType ?? "interactive",
+        body: event.body,
+        rawPayload: event,
+        flowResponse: event.flowResponse,
+      },
+      conversationPlanner: testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer" }),
+      addressFlowId: "group-address-flow",
+      appUrl: "https://shopwithneo.com",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const addressPrompt = await ingestGroupAction({ eventId: "wa-event-group-join", body: "join_group_deal:AIRFRY10" });
+    assert.equal(addressPrompt.session.state, "buyer_group_deal_address_pending");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM group_deal_participants"))?.count, 0);
+
+    const staged = await ingestGroupAction({
+      eventId: "wa-event-group-address",
+      body: "flow completed",
+      flowResponse: { flow_type: "address", recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos" },
+    });
+    assert.equal(staged.session.state, "buyer_group_deal_confirmation_pending");
+    const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE chat_session_id = $1 AND action_type = 'join_group_deal'", [staged.session.id]);
+    assert.ok(action);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM group_deal_participants"))?.count, 0);
+
+    const confirmed = await ingestGroupAction({ eventId: "wa-event-group-confirm", body: `confirm_group_deal:${action.id}:${action.payload_digest}` });
+    assert.equal(confirmed.session.state, "buyer_group_deal_joined");
+    assert.match(confirmed.outboundMessage?.body ?? "", /before any order exists/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM group_deal_participants"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    const confirmedDecision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>("SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [confirmed.message.id]);
+    assert.match(confirmedDecision?.tool_results_json ?? "", /\"tool\":\"join_group_deal\"/);
+    assert.equal((JSON.parse(confirmedDecision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "group_deal_participation_result");
   });
 });
 
