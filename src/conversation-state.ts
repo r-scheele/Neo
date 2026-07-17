@@ -40,6 +40,8 @@ export const CONVERSATION_TOOL_NAMES = [
   "get_seller_reputation",
   "get_buyer_saved_cart",
   "get_buyer_pending_checkout",
+  "update_buyer_cart",
+  "accept_checkout_quote",
   "create_order",
   "get_order_status",
   "list_seller_orders",

@@ -919,9 +919,15 @@ export async function ingestWhatsAppWebhook(
   const plannerLatencyMs = elapsedMilliseconds(plannerStartedAt);
   const pendingOrderConfirmation = parsePendingActionConfirmation(event.body);
   const pendingGroupDealConfirmation = parsePendingGroupDealParticipationConfirmation(event.body);
-  let plan = pendingGroupDealConfirmation
-    ? groundGroupDealParticipationActionPlan(planned)
-    : groundConcreteBuyerDiscoveryPlan(planned, event.body);
+  let plan = pendingOrderConfirmation
+    ? groundBuyerCheckoutActionPlan(planned, "confirm")
+    : pendingGroupDealConfirmation
+      ? groundGroupDealParticipationActionPlan(planned)
+      : event.catalogOrder
+        ? groundBuyerCheckoutActionPlan(planned, "cart")
+        : event.flowResponse?.flow_type === "address" && existingSession?.state === "buyer_order_address_pending"
+          ? groundBuyerCheckoutActionPlan(planned, "quote")
+          : groundConcreteBuyerDiscoveryPlan(planned, event.body);
   if (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) {
     plan = groundBuyerPreActionReadPlan(plan, { includeSavedCart: false });
   }
@@ -3555,12 +3561,29 @@ async function advanceBuyerDiscovery(
         responseComposition,
       };
     }
-    const cart = await replaceActiveBuyerCart(db, {
-      buyerId: input.user.id,
-      merchantId: resolved[0]!.selected.merchantId,
-      sourceChannel: "whatsapp",
-      items: resolved.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
+    const mutated = await executeRegisteredConversationAction({
+      tool: "update_buyer_cart",
+      authorization: { kind: "verified_buyer", actorUserId: input.user.id, idempotencyKey: input.event.providerMessageId },
+      execute: async () => await replaceActiveBuyerCart(db, {
+        buyerId: input.user.id,
+        merchantId: resolved[0]!.selected.merchantId,
+        sourceChannel: "whatsapp",
+        items: resolved.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
+      }),
+      summarize: (cart) => ({
+        authorization: { kind: "verified_buyer", chatSessionId: input.session.id, actorUserId: input.user.id, subjectBuyerId: input.user.id, idempotencyKey: input.event.providerMessageId },
+        cartId: cart.id,
+        cartVersion: cart.version,
+        merchantId: cart.merchantId,
+        status: cart.status,
+        itemCount: cart.items.reduce((sum, item) => sum + item.quantity, 0),
+        productCount: cart.items.length,
+        subtotal: cart.subtotal,
+        currency: cart.currency,
+        items: cart.items.map((item) => ({ productId: item.productId, variantId: item.productVariantId, quantity: item.quantity, unitPrice: item.unitPrice })),
+      }),
     });
+    const cart = mutated.value;
     const { retailerId, quantity, selected } = resolved[0]!;
     const recommendations = resolved.map((item) => item.selected);
     const resultMetadata = existing ?? { step: "results" as const, recommendations };
@@ -3580,6 +3603,7 @@ async function advanceBuyerDiscovery(
         outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
         recommendations: resultMetadata.recommendations,
         cart,
+        toolExecutions: [mutated.execution],
         responseComposition,
       };
     }
@@ -3599,7 +3623,7 @@ async function advanceBuyerDiscovery(
     const body = `Your cart has ${cartDescription}. Add the delivery address to continue.`;
     const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
       purpose: "checkout_address_required",
-      groundedFacts: [{ source: "session", sourceId: cart.id, kind: "buyer_cart", value: { cartId: cart.id, cartVersion: cart.version, itemCount, productCount: cart.items.length, subtotal: cart.subtotal, currency: cart.currency } }],
+      groundedFacts: [{ source: "tool", sourceId: "update_buyer_cart", kind: "buyer_cart", value: mutated.execution.result }],
       recovery: "resume_checkout",
       nextStep: "add_delivery_address",
       surface: "flow",
@@ -3619,15 +3643,17 @@ async function advanceBuyerDiscovery(
       recommendations,
       selectedRecommendation: selected,
       cart,
+      toolExecutions: [mutated.execution],
       responseComposition,
     };
   }
 
   if (input.event.flowResponse?.flow_type === "address" && existing?.step === "address" && existing.pendingCatalogOrder) {
-    const pendingItems = existing.pendingCatalogOrder.items ?? [{
-      retailerId: existing.pendingCatalogOrder.retailerId,
-      variantId: existing.pendingCatalogOrder.variantId,
-      quantity: existing.pendingCatalogOrder.quantity,
+    const pendingCatalogOrder = existing.pendingCatalogOrder;
+    const pendingItems = pendingCatalogOrder.items ?? [{
+      retailerId: pendingCatalogOrder.retailerId,
+      variantId: pendingCatalogOrder.variantId,
+      quantity: pendingCatalogOrder.quantity,
     }];
     const selectedItems = pendingItems.map((item) => ({
       quantity: item.quantity,
@@ -3681,20 +3707,45 @@ async function advanceBuyerDiscovery(
     }
 
     try {
-      const action = await stagePendingPlaceOrderAction(db, {
-        session: input.session,
-        user: input.user,
-        selected,
-        quantity: existing.pendingCatalogOrder.quantity,
-        items: selectedItems as Array<{ selected: BuyerRecommendation; quantity: number }>,
-        cartId: existing.pendingCatalogOrder.cartId,
-        cartVersion: existing.pendingCatalogOrder.cartVersion,
-        stagedAddress,
-        logisticsProvider: input.logisticsProvider!,
-        pickupAddressId: merchant.pickupAddressId!,
-        actionReference: input.event.providerMessageId,
-        now: input.now,
+      const accepted = await executeRegisteredConversationAction({
+        tool: "accept_checkout_quote",
+        authorization: { kind: "verified_buyer", actorUserId: input.user.id, idempotencyKey: input.event.providerMessageId },
+        execute: async () => await stagePendingPlaceOrderAction(db, {
+          session: input.session,
+          user: input.user,
+          selected,
+          quantity: pendingCatalogOrder.quantity,
+          items: selectedItems as Array<{ selected: BuyerRecommendation; quantity: number }>,
+          cartId: pendingCatalogOrder.cartId,
+          cartVersion: pendingCatalogOrder.cartVersion,
+          stagedAddress,
+          logisticsProvider: input.logisticsProvider!,
+          pickupAddressId: merchant.pickupAddressId!,
+          actionReference: input.event.providerMessageId,
+          now: input.now,
+        }),
+        summarize: (action) => ({
+          authorization: { kind: "verified_buyer", chatSessionId: input.session.id, actorUserId: input.user.id, subjectBuyerId: input.user.id, idempotencyKey: input.event.providerMessageId },
+          actionId: action.id,
+          payloadDigest: action.payloadDigest,
+          ...(action.payload.cartId ? { cartId: action.payload.cartId } : {}),
+          ...(action.payload.cartVersion === undefined ? {} : { cartVersion: action.payload.cartVersion }),
+          addressPresent: true as const,
+          deliveryArea: { city: action.payload.stagedAddress.city, state: action.payload.stagedAddress.state, country: action.payload.stagedAddress.country },
+          quote: {
+            provider: action.payload.deliveryQuote.provider,
+            service: action.payload.deliveryQuote.service,
+            fee: action.payload.deliveryQuote.fee,
+            currency: action.payload.deliveryQuote.currency,
+            promisedDeliveryWindow: action.payload.deliveryQuote.promisedDeliveryWindow,
+            expiresAt: action.payload.deliveryQuote.expiresAt,
+          },
+          total: action.payload.total,
+          currency: action.payload.currency,
+          readyForConfirmation: true as const,
+        }),
       });
+      const action = accepted.value;
       await recordFlowSubmission(db, {
         providerMessageId: input.event.providerMessageId,
         flowId: input.addressFlowId,
@@ -3707,7 +3758,7 @@ async function advanceBuyerDiscovery(
       });
       const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
         purpose: "checkout_confirmation",
-        groundedFacts: [pendingCheckoutResponseFact(action, "checkout_staged")],
+        groundedFacts: [{ source: "tool", sourceId: "accept_checkout_quote", kind: "checkout_staged", value: accepted.execution.result }],
         recovery: "review_confirmation",
         nextStep: "confirm_or_cancel",
         surface: "buttons",
@@ -3719,6 +3770,7 @@ async function advanceBuyerDiscovery(
         outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, pendingOrderConfirmationMessage(action, undefined, responseComposition?.body), input.now),
         recommendations: existing.recommendations,
         selectedRecommendation: selected,
+        toolExecutions: [accepted.execution],
         responseComposition,
       };
     } catch (error) {
@@ -4455,7 +4507,25 @@ async function advancePendingOrderConfirmation(
             });
         return { address, order };
       },
-      summarize: ({ order }) => ({ orderId: order.id, orderNumber: order.orderNumber }),
+      summarize: ({ address, order }) => ({
+        authorization: {
+          kind: "pending_action",
+          chatSessionId: input.session.id,
+          actorUserId: input.user.id,
+          subjectBuyerId: order.buyerId,
+          actionId: action.id,
+          confirmationEventId: input.event.providerMessageId,
+        },
+        ...(action.payload.cartId ? { cartId: action.payload.cartId } : {}),
+        ...(action.payload.cartVersion === undefined ? {} : { cartVersion: action.payload.cartVersion }),
+        addressId: address.id,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        orderStatus: order.status,
+        itemCount: order.items.reduce((sum, item) => sum + item.quantity, 0),
+        total: order.total,
+        currency: order.currency,
+      }),
     });
     const { address, order } = created.value;
     const queuedPayment = Boolean(input.paymentProvider && input.paymentDeliveryMode === "outbox");
@@ -4475,7 +4545,21 @@ async function advancePendingOrderConfirmation(
             })
           : await initiatePaymentAsync(db, { orderId: order.id, method: "payment_link", provider: input.paymentProvider, callbackUrl: input.appUrl ? new URL(`/orders/${order.orderNumber}`, input.appUrl).toString() : undefined, actor: { actorType: "user", actorId: input.user.id } })
         : await initiatePayment(db, { orderId: order.id, actor: { actorType: "user", actorId: input.user.id } }),
-      summarize: (payment) => ({ paymentId: payment.id, orderId: payment.orderId, paymentStatus: payment.status, provider: payment.provider }),
+      summarize: (payment) => ({
+        authorization: {
+          kind: "pending_action",
+          chatSessionId: input.session.id,
+          actorUserId: input.user.id,
+          subjectBuyerId: order.buyerId,
+          actionId: action.id,
+          confirmationEventId: input.event.providerMessageId,
+        },
+        paymentId: payment.id,
+        orderId: payment.orderId,
+        paymentStatus: payment.status,
+        provider: payment.provider,
+        providerDelivery: !input.paymentProvider ? "mock" as const : queuedPayment ? "outbox" as const : "inline" as const,
+      }),
     });
     const payment = initiated.value;
     await completePendingAction(db, action.id, { addressId: address.id, orderId: order.id, paymentId: payment.id }, input.now);
@@ -4501,7 +4585,10 @@ async function advancePendingOrderConfirmation(
     const paymentContent = queuedPayment ? paymentInitializationQueuedMessage(order) : paymentInstructionMessage(selected, order, payment, paymentExpiresAt);
     const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
       purpose: "checkout_payment_pending",
-      groundedFacts: orderPaymentResponseFacts(order, payment),
+      groundedFacts: [
+        { source: "tool", sourceId: "create_order", kind: "confirmed_order", value: created.execution.result },
+        { source: "tool", sourceId: "initiate_payment", kind: "payment_initialization", value: initiated.execution.result },
+      ],
       recovery: "complete_payment",
       nextStep: "pay_or_wait_for_link",
       surface: responseSurfaceForContent(paymentContent),
@@ -6168,7 +6255,7 @@ function normalizeSemanticTurnDelta(value: Record<string, unknown> | undefined):
   const goalOperation = stringValue(goalValue?.operation);
   const goalType = stringValue(goalValue?.type);
   if (!goalOperation || !ASSISTANT_GOAL_OPERATIONS.includes(goalOperation as SemanticTurnDelta["goal"]["operation"])) throw new Error(`Conversation planner returned invalid goal operation: ${goalOperation ?? "missing"}.`);
-  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads") {
+  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_cart_mutation" && goalType !== "buyer_checkout_staging" && goalType !== "buyer_confirmed_checkout" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads") {
     throw new Error(`Conversation planner returned invalid goal type: ${goalType ?? "missing"}.`);
   }
   const constraints = arrayValue(value.constraints).map((constraintValue) => {
@@ -6693,6 +6780,37 @@ export function groundGroupDealParticipationActionPlan(plan: ConversationPlan): 
   };
 }
 
+export function groundBuyerCheckoutActionPlan(plan: ConversationPlan, phase: "cart" | "quote" | "confirm"): ConversationPlan {
+  const confirmed = phase === "confirm";
+  return {
+    ...plan,
+    intent: "buyer_discovery",
+    roleContext: "buyer",
+    action: "none",
+    selectionIndex: 0,
+    needsClarification: false,
+    clarificationQuestion: "",
+    intents: [{ type: phase === "cart" ? "modify_cart" : "start_checkout", confidence: Math.max(plan.confidence, 0.95) }],
+    requiredTools: phase === "cart" ? ["update_buyer_cart"] : phase === "quote" ? ["accept_checkout_quote"] : ["create_order", "initiate_payment"],
+    missingInformation: [],
+    requiresConfirmation: confirmed,
+    confirmationProvided: confirmed,
+    responsePlan: phase === "cart"
+      ? "Persist only the exact verified buyer catalogue cart and report its canonical version."
+      : phase === "quote"
+        ? "Stage only the exact buyer address and current quote for later digest-bound confirmation."
+        : "Execute only the exact buyer-bound pending checkout and report committed order and payment evidence.",
+    semanticDelta: {
+      schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+      dialogueActs: [phase === "cart" ? "select" : "confirm"],
+      goal: { operation: "continue", type: phase === "cart" ? "buyer_cart_mutation" : phase === "quote" ? "buyer_checkout_staging" : "buyer_confirmed_checkout" },
+      constraints: [],
+      reference: { type: "active_goal" },
+      clarification: "proceed",
+    },
+  };
+}
+
 export function groundSellerOrderReadPlan(
   plan: ConversationPlan,
   input: { mode: "list" | "detail"; resume?: boolean },
@@ -7060,7 +7178,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
                   additionalProperties: false,
                   properties: {
                     operation: { type: "string", enum: ASSISTANT_GOAL_OPERATIONS },
-                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_order_tracking", "buyer_pre_action_reads", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads"] },
+                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_cart_mutation", "buyer_checkout_staging", "buyer_confirmed_checkout", "buyer_order_tracking", "buyer_pre_action_reads", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads"] },
                   },
                   required: ["operation", "type"],
                 },

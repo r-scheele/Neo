@@ -519,6 +519,37 @@ test("dialogue policy accepts exactly one seller product read and rejects action
   assert.ok(rejected.rejections.includes("exactly_one_seller_product_read_required"));
 });
 
+test("dialogue policy keeps cart, quote staging, and confirmed checkout as distinct buyer actions", () => {
+  const cases = [
+    { intent: "modify_cart" as const, tool: ["update_buyer_cart"] as const, goal: "buyer_cart_mutation" as const, confirmation: false, act: "select" as const },
+    { intent: "start_checkout" as const, tool: ["accept_checkout_quote"] as const, goal: "buyer_checkout_staging" as const, confirmation: false, act: "confirm" as const },
+    { intent: "start_checkout" as const, tool: ["create_order", "initiate_payment"] as const, goal: "buyer_confirmed_checkout" as const, confirmation: true, act: "confirm" as const },
+  ];
+  for (const item of cases) {
+    const result = applyBuyerDiscoveryDialoguePolicy({
+      enabled: true,
+      message: "structured buyer checkout action",
+      currentState: buyerState({}),
+      trace: { ...trace(), intents: [{ type: item.intent, confidence: 1 }], requiredTools: [...item.tool], requiresConfirmation: item.confirmation, confirmationProvided: item.confirmation },
+      semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: [item.act], goal: { operation: "continue", type: item.goal }, constraints: [], reference: { type: "active_goal" }, clarification: "proceed" },
+      action: "none",
+    });
+    assert.equal(result.applied, true, item.goal);
+    assert.deepEqual(result.trace.requiredTools, [...item.tool]);
+  }
+
+  const crossed = applyBuyerDiscoveryDialoguePolicy({
+    enabled: true,
+    message: "try to place it while staging",
+    currentState: buyerState({}),
+    trace: { ...trace(), intents: [{ type: "start_checkout", confidence: 1 }], requiredTools: ["accept_checkout_quote", "create_order"], requiresConfirmation: false },
+    semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["confirm"], goal: { operation: "continue", type: "buyer_checkout_staging" }, constraints: [], reference: { type: "active_goal" }, clarification: "proceed" },
+    action: "none",
+  });
+  assert.equal(crossed.applied, false);
+  assert.ok(crossed.rejections.includes("exactly_one_checkout_staging_action_required"));
+});
+
 function semanticDelta(input: {
   dialogueActs: SemanticTurnDelta["dialogueActs"];
   constraints: SemanticTurnDelta["constraints"];

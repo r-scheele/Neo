@@ -31,7 +31,7 @@ import {
   type WhatsAppProvider,
 } from "../src/whatsapp";
 import { createOrderFromVariant, getOrder, replaceActiveBuyerCart, transitionOrderStatus } from "../src/orders";
-import { initiatePayment, paymentForOrder } from "../src/payments";
+import { initiatePayment, mockPaymentProvider, paymentForOrder, type PaymentProvider } from "../src/payments";
 import { privacyDeletionRequestForPhone } from "../src/privacy";
 import { reviewForOrder } from "../src/reviews";
 import { latestPendingShipmentQuote, mockLogisticsProvider, shipmentForOrder, type LogisticsProvider } from "../src/shipments";
@@ -49,6 +49,8 @@ import {
   resolveBoundedSellerWorkflowReference,
 } from "../src/conversation-reference";
 import { reviewPendingConversations } from "../src/conversation-review";
+import { createConversationReplayEnvelope, loadConversationReplayTrace } from "../src/conversation-replay";
+import { reexecuteConversationReplayTrace } from "../src/conversation-replay-runtime";
 
 test("mock WhatsApp provider satisfies provider contract", async () => {
   await assertWhatsAppProviderContract(mockWhatsAppProvider);
@@ -2027,6 +2029,14 @@ test("native catalog cart stages address and quote until its one-time action is 
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
 
     const confirmationId = `confirm_order:${action.id}:${action.payload_digest}`;
+    const wrongDigest = await ingest({ eventId: "native-wrong-digest", providerMessageId: "native-wrong-digest", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: `confirm_order:${action.id}:${"f".repeat(64)}` });
+    assert.equal(wrongDigest.order, undefined);
+    assert.match(wrongDigest.outboundMessage?.body ?? "", /token does not match|confirmation/i);
+    const wrongBuyer = await ingest({ eventId: "native-wrong-buyer", providerMessageId: "native-wrong-buyer", fromPhoneNumber: "+2348022222200", messageType: "interactive", body: confirmationId });
+    assert.equal(wrongBuyer.order, undefined);
+    assert.doesNotMatch(wrongBuyer.outboundMessage?.body ?? "", /Black Leather Loafer|NGN 92,500/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+
     const completed = await ingest({ eventId: "native-confirm", providerMessageId: "native-confirm", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: confirmationId });
     assert.equal(completed.session.state, "buyer_order_payment_pending");
     assert.equal(completed.order?.items[0]?.quantity, 2);
@@ -2074,6 +2084,7 @@ test("grounded checkout composes cart, confirmation, and payment stages without 
     ))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
     assert.equal(cartComposition.purpose, "checkout_address_required");
     assert.equal(cartComposition.surface, "flow");
+    assert.deepEqual(cartComposition.groundedFacts.map((fact) => fact.sourceId), ["update_buyer_cart"]);
 
     const confirmationComposition = JSON.parse((await db.queryOne<{ response_composition_json: string }>(
       "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
@@ -2082,6 +2093,7 @@ test("grounded checkout composes cart, confirmation, and payment stages without 
     assert.equal(confirmationComposition.purpose, "checkout_confirmation");
     assert.equal(confirmationComposition.nextStep, "confirm_or_cancel");
     assert.equal(confirmationComposition.surface, "buttons");
+    assert.deepEqual(confirmationComposition.groundedFacts.map((fact) => fact.sourceId), ["accept_checkout_quote"]);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
 
@@ -2095,6 +2107,41 @@ test("grounded checkout composes cart, confirmation, and payment stages without 
     assert.deepEqual(paymentComposition.groundedFacts.map((fact) => fact.sourceId), ["create_order", "initiate_payment"]);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 1);
+
+    const beforeReplay = {
+      carts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM carts"))?.count,
+      addresses: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses"))?.count,
+      orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+      payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+      quotes: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM shipment_quotes"))?.count,
+      outbox: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands"))?.count,
+    };
+    const production = await loadConversationReplayTrace(db, completed.session.id);
+    const actionTurns = production.turns.filter((turn) => JSON.stringify(turn.tools.trace).match(/update_buyer_cart|accept_checkout_quote|create_order|initiate_payment/));
+    const candidate = reexecuteConversationReplayTrace({ ...production, turns: actionTurns }, { applicationRelease: "checkout-candidate-v1" });
+    assert.equal(candidate.trace.turns.every((turn) => turn.versions.candidateAdapter === "neo-conversation-candidate-adapter-v12"), true);
+    assert.equal(candidate.coverage.frozenToolFactsReused, 4);
+    assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
+    assert.deepEqual({
+      carts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM carts"))?.count,
+      addresses: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses"))?.count,
+      orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+      payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+      quotes: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM shipment_quotes"))?.count,
+      outbox: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands"))?.count,
+    }, beforeReplay);
+
+    const tamperedInput = structuredClone(actionTurns[0]!);
+    const tamperedResults = (tamperedInput.tools.trace as { results: Array<{ tool: string; result?: { authorization?: { subjectBuyerId?: string } } }> }).results;
+    const cartFact = tamperedResults.find((result) => result.tool === "update_buyer_cart")?.result;
+    assert.ok(cartFact?.authorization);
+    cartFact.authorization.subjectBuyerId = "other-buyer";
+    const { schemaVersion: _schemaVersion, integritySha256: _integritySha256, ...unsignedTampered } = tamperedInput;
+    const tampered = createConversationReplayEnvelope(unsignedTampered);
+    assert.throws(
+      () => reexecuteConversationReplayTrace({ ...production, turns: [tampered] }, { applicationRelease: "checkout-candidate-tampered" }),
+      /unbound buyer authority/i,
+    );
   });
 });
 
@@ -2367,6 +2414,33 @@ test("commerce write kill switch blocks a valid action without consuming it", as
     const composition = JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [blocked.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
     assert.equal(composition.purpose, "checkout_recovery");
     assert.equal(composition.nextStep, "confirm_or_cancel");
+  });
+});
+
+test("checkout rolls back address, reservation, order, payment, and action claim when payment initiation fails", async () => {
+  await withWhatsAppDb(async (db) => {
+    let providerCalls = 0;
+    const failingPaymentProvider: PaymentProvider = {
+      ...mockPaymentProvider,
+      name: "paystack",
+      initiatePayment() {
+        providerCalls += 1;
+        throw new Error("simulated checkout provider failure");
+      },
+    };
+    const fixture = await stageNativeCheckout(db, { paymentProvider: failingPaymentProvider });
+    const addressesBefore = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses"))?.count;
+    const stockBefore = (await getProductVariant(db, fixture.variant.id)).availableForSale;
+    await assert.rejects(
+      () => fixture.ingest({ eventId: "checkout-payment-failure", providerMessageId: "checkout-payment-failure", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId }),
+      /simulated checkout provider failure/i,
+    );
+    assert.equal(providerCalls, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses"))?.count, addressesBefore);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+    assert.equal((await getProductVariant(db, fixture.variant.id)).availableForSale, stockBefore);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [fixture.action!.id]))?.status, "awaiting_confirmation");
   });
 });
 
@@ -5449,7 +5523,7 @@ async function registerSeller(db: AppDatabase): Promise<void> {
 
 async function stageNativeCheckout(
   db: AppDatabase,
-  options: { withPickup?: boolean; logisticsProvider?: LogisticsProvider; automatedCommerceWritesEnabled?: boolean; assistantGroundedResponseEnabled?: boolean } = {},
+  options: { withPickup?: boolean; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; automatedCommerceWritesEnabled?: boolean; assistantGroundedResponseEnabled?: boolean } = {},
 ) {
   const withPickup = options.withPickup ?? true;
   const logisticsProvider = Object.hasOwn(options, "logisticsProvider") ? options.logisticsProvider : mockLogisticsProvider;
@@ -5474,6 +5548,8 @@ async function stageNativeCheckout(
       metaCatalogId: "safety-catalog",
       addressFlowId: "safety-address-flow",
       logisticsProvider,
+      paymentProvider: options.paymentProvider,
+      assistantDialoguePolicyEnabled: true,
       automatedCommerceWritesEnabled: options.automatedCommerceWritesEnabled,
       assistantGroundedResponseEnabled: groundedResponseEnabled,
     });

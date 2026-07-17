@@ -1,4 +1,4 @@
-import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY, CONVERSATION_TOOL_REGISTRY_VERSION, type BuyerPendingCheckoutToolFact, type BuyerSavedCartToolFact, type CatalogueToolFact, type ConversationToolExecution, type GroupDealParticipationToolFact, type GroupDealToolFact, type OrderStatusToolFact, type SellerCatalogueItemToolFact, type SellerCatalogueListToolFact, type SellerCustomerDetailToolFact, type SellerCustomerListToolFact, type SellerCustomerSummaryToolFact, type SellerOrderDetailToolFact, type SellerOrderListToolFact, type SellerPayoutSummaryToolFact, type SellerProductDraftToolFact, type SellerWorkspaceStatusToolFact } from "./conversation-plan";
+import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY, CONVERSATION_TOOL_REGISTRY_VERSION, type BuyerCartMutationToolFact, type BuyerCheckoutOrderToolFact, type BuyerCheckoutPaymentToolFact, type BuyerCheckoutQuoteAcceptanceToolFact, type BuyerPendingCheckoutToolFact, type BuyerSavedCartToolFact, type CatalogueToolFact, type ConversationToolExecution, type GroupDealParticipationToolFact, type GroupDealToolFact, type OrderStatusToolFact, type SellerCatalogueItemToolFact, type SellerCatalogueListToolFact, type SellerCustomerDetailToolFact, type SellerCustomerListToolFact, type SellerCustomerSummaryToolFact, type SellerOrderDetailToolFact, type SellerOrderListToolFact, type SellerPayoutSummaryToolFact, type SellerProductDraftToolFact, type SellerWorkspaceStatusToolFact } from "./conversation-plan";
 import { applyBuyerDiscoveryDialoguePolicy, DIALOGUE_POLICY_VERSION, type BuyerDiscoveryOutcomeContext } from "./conversation-policy";
 import {
   createConversationReplayEnvelope,
@@ -30,6 +30,7 @@ import {
   syncCommerceSessionState,
   validateRequiredTools,
   type CommerceSessionState,
+  type ConversationToolName,
 } from "./conversation-state";
 import {
   conversationPlanNeedsClarification,
@@ -45,7 +46,7 @@ import {
   type ConversationPlan,
 } from "./whatsapp";
 
-export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v11" as const;
+export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v12" as const;
 export const CONVERSATION_CANDIDATE_PLAN_BUNDLE_VERSION = "neo-conversation-candidate-plans-v1" as const;
 
 export type ConversationCandidatePlanBundle = {
@@ -97,7 +98,15 @@ export function reexecuteConversationReplayTrace(
     const previousTurn = production.turns[index - 1];
     const previousCandidateTurn = candidateTurns[index - 1];
     const purpose = replayPurpose(productionTurn);
-    const result = purpose === "group_deal_participation_result"
+    const checkoutAction = toolExecutions(productionTurn).some((execution) => execution.status === "executed" && ["update_buyer_cart", "accept_checkout_quote", "create_order", "initiate_payment"].includes(execution.tool));
+    const result = checkoutAction
+      ? reexecuteBuyerCheckoutActionTurn(
+          productionTurn,
+          applicationRelease,
+          candidatePlans?.outputs.get(productionTurn.decisionId),
+          candidatePlans?.planner,
+        )
+      : purpose === "group_deal_participation_result"
       ? reexecuteGroupDealParticipationTurn(
           productionTurn,
           applicationRelease,
@@ -293,6 +302,123 @@ function reexecuteGroupDealParticipationTurn(
       metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },
     }),
     frozenToolFactsReused: 1,
+  };
+}
+
+function reexecuteBuyerCheckoutActionTurn(
+  production: ConversationReplayEnvelope,
+  applicationRelease: string,
+  candidateOutput?: CandidatePlanOutput,
+  candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
+  const proposedOutput = structuredClone(record(
+    candidateOutput?.plan ?? production.planner.effectiveOutput,
+    candidateOutput ? "candidate planner output" : "effective checkout action output",
+  ));
+  const plan = normalizeConversationPlan(proposedOutput);
+  const executions = toolExecutions(production);
+  const actionExecutions = executions.filter((execution) => execution.status === "executed" && ["update_buyer_cart", "accept_checkout_quote", "create_order", "initiate_payment"].includes(execution.tool));
+  const actionTools = actionExecutions.map((execution) => execution.tool);
+  const phase = sameStrings(actionTools, ["update_buyer_cart"])
+    ? "cart"
+    : sameStrings(actionTools, ["accept_checkout_quote"])
+      ? "quote"
+      : sameStrings(actionTools, ["create_order", "initiate_payment"])
+        ? "confirm"
+        : undefined;
+  if (!phase) throw new Error(`Candidate replay checkout rejects unsupported action evidence for decision ${production.decisionId}.`);
+  const expectedTools: ConversationToolName[] = phase === "cart" ? ["update_buyer_cart"] : phase === "quote" ? ["accept_checkout_quote"] : ["create_order", "initiate_payment"];
+  const expectedGoal = phase === "cart" ? "buyer_cart_mutation" : phase === "quote" ? "buyer_checkout_staging" : "buyer_confirmed_checkout";
+  const expectedIntent = phase === "cart" ? "modify_cart" : "start_checkout";
+  if (plan.action !== "none"
+    || plan.requiresConfirmation !== (phase === "confirm")
+    || !sameStrings(plan.requiredTools ?? [], expectedTools)
+    || plan.semanticDelta?.goal.type !== expectedGoal
+    || !plan.intents?.some((intent) => intent.type === expectedIntent)) {
+    throw new Error(`Candidate replay checkout requires the exact ${phase} semantic action contract for decision ${production.decisionId}.`);
+  }
+  const compiled = array(production.tools.compiledPlan).map((value) => record(value, "compiled checkout step"));
+  for (const tool of expectedTools) {
+    const step = compiled.find((candidate) => candidate.tool === tool);
+    const definition = CONVERSATION_TOOL_REGISTRY[tool];
+    if (!step || step.kind !== "action" || step.authorization !== definition.authorization || step.idempotency !== definition.idempotency) {
+      throw new Error(`Candidate replay checkout rejects the frozen ${tool} contract for decision ${production.decisionId}.`);
+    }
+  }
+  const facts = new Map(actionExecutions.map((execution) => [execution.tool, structuredClone(record(execution.result, `${execution.tool} result`))]));
+  const actorIds = new Set<string>();
+  for (const [tool, fact] of facts) {
+    const authorization = record(fact.authorization, `${tool} authorization`);
+    const actorUserId = string(authorization.actorUserId);
+    if (!actorUserId
+      || actorUserId !== authorization.subjectBuyerId
+      || authorization.chatSessionId !== production.chatSessionId) {
+      throw new Error(`Candidate replay checkout rejects unbound buyer authority for decision ${production.decisionId}.`);
+    }
+    actorIds.add(actorUserId);
+    if ((tool === "update_buyer_cart" || tool === "accept_checkout_quote")
+      && (authorization.kind !== "verified_buyer" || !string(authorization.idempotencyKey))) {
+      throw new Error(`Candidate replay checkout rejects missing verified-buyer idempotency for decision ${production.decisionId}.`);
+    }
+    if ((tool === "create_order" || tool === "initiate_payment")
+      && (authorization.kind !== "pending_action" || !string(authorization.actionId) || !string(authorization.confirmationEventId))) {
+      throw new Error(`Candidate replay checkout rejects missing pending-action authority for decision ${production.decisionId}.`);
+    }
+  }
+  if (actorIds.size !== 1) throw new Error(`Candidate replay checkout rejects buyer authority drift for decision ${production.decisionId}.`);
+  if (phase === "cart") {
+    const fact = facts.get("update_buyer_cart") as unknown as BuyerCartMutationToolFact;
+    if (!fact.cartId || fact.cartVersion < 1 || fact.status !== "active" || fact.items.length < 1 || fact.itemCount < fact.productCount) {
+      throw new Error(`Candidate replay checkout rejects incomplete cart mutation evidence for decision ${production.decisionId}.`);
+    }
+  } else if (phase === "quote") {
+    const fact = facts.get("accept_checkout_quote") as unknown as BuyerCheckoutQuoteAcceptanceToolFact;
+    if (!fact.actionId || !/^[0-9a-f]{64}$/i.test(fact.payloadDigest) || !fact.addressPresent || !fact.quote?.provider || !fact.readyForConfirmation) {
+      throw new Error(`Candidate replay checkout rejects incomplete quote-acceptance evidence for decision ${production.decisionId}.`);
+    }
+  } else {
+    const order = facts.get("create_order") as unknown as BuyerCheckoutOrderToolFact;
+    const payment = facts.get("initiate_payment") as unknown as BuyerCheckoutPaymentToolFact;
+    if (!order.orderId || !order.orderNumber || !order.addressId || order.itemCount < 1 || payment.orderId !== order.orderId || !payment.paymentId) {
+      throw new Error(`Candidate replay checkout rejects incomplete order/payment evidence for decision ${production.decisionId}.`);
+    }
+    if (order.authorization.actionId !== payment.authorization.actionId
+      || order.authorization.confirmationEventId !== payment.authorization.confirmationEventId) {
+      throw new Error(`Candidate replay checkout rejects pending-action drift between order and payment evidence for decision ${production.decisionId}.`);
+    }
+  }
+  const composition = structuredClone(record(production.response.composition, "checkout action composition")) as GroundedBuyerDiscoveryResponse;
+  const groundedFacts = array(composition.groundedFacts).map((value) => record(value, "checkout grounded fact"));
+  for (const [tool, fact] of facts) {
+    const bound = groundedFacts.some((grounded) => grounded.source === "tool" && grounded.sourceId === tool && JSON.stringify(grounded.value) === JSON.stringify(fact));
+    if (!bound) throw new Error(`Candidate replay checkout requires the response to bind exact frozen ${tool} evidence for decision ${production.decisionId}.`);
+  }
+  return {
+    turn: createConversationReplayEnvelope({
+      decisionId: production.decisionId,
+      chatSessionId: production.chatSessionId,
+      messageEventId: production.messageEventId,
+      createdAt: production.createdAt,
+      versions: {
+        ...production.versions,
+        applicationRelease,
+        runtime: CONVERSATION_RUNTIME_VERSION,
+        plannerProvider: candidatePlanner?.provider ?? production.versions.plannerProvider,
+        plannerModel: candidatePlanner?.model ?? production.versions.plannerModel,
+        plannerPrompt: candidatePlanner?.promptVersion ?? production.versions.plannerPrompt,
+        plannerSchema: candidatePlanner?.schemaVersion ?? production.versions.plannerSchema,
+        toolRegistry: CONVERSATION_TOOL_REGISTRY_VERSION,
+        responseComposer: GROUNDED_RESPONSE_COMPOSER_VERSION,
+        candidateAdapter: CONVERSATION_CANDIDATE_ADAPTER_VERSION,
+      },
+      context: production.context,
+      planner: { proposedOutput, effectiveOutput: plan },
+      decision: production.decision,
+      tools: { compiledPlan: structuredClone(production.tools.compiledPlan), trace: structuredClone(production.tools.trace) },
+      response: { state: production.response.state, composition, message: structuredClone(production.response.message) },
+      metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },
+    }),
+    frozenToolFactsReused: facts.size,
   };
 }
 

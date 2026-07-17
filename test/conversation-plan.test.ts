@@ -28,6 +28,14 @@ test("conversation tool compiler labels consequential tools for confirmed action
   assert.ok(plan.find((step) => step.tool === "get_delivery_options"));
 });
 
+test("buyer cart and quote staging are verified idempotent actions distinct from confirmed order and payment", () => {
+  const staged = compileConversationToolPlan(["update_buyer_cart", "accept_checkout_quote"]);
+  assert.deepEqual(staged.map((step) => step.tool), ["update_buyer_cart", "accept_checkout_quote"]);
+  assert.ok(staged.every((step) => step.kind === "action"));
+  assert.ok(staged.every((step) => step.authorization === "verified_buyer"));
+  assert.ok(staged.every((step) => step.idempotency === "unique_subject"));
+});
+
 test("order remedies require verified order state and a claimed pending action", () => {
   const cancellation = compileConversationToolPlan(["cancel_order"]);
   const refund = compileConversationToolPlan(["request_refund"]);

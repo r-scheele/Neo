@@ -15,7 +15,7 @@ export type ConversationToolKind = "read" | "action";
 export type ConversationToolAuthorization = "public" | "verified_buyer" | "verified_seller" | "pending_action" | "verified_identity";
 export type ConversationToolIdempotency = "read_only" | "pending_action" | "unique_subject";
 
-export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v11" as const;
+export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v12" as const;
 
 export type ConversationToolDefinition = {
   kind: ConversationToolKind;
@@ -34,6 +34,8 @@ export const CONVERSATION_TOOL_REGISTRY: Record<ConversationToolName, Conversati
   get_seller_reputation: { kind: "read", dependencies: [], authorization: "public", idempotency: "read_only" },
   get_buyer_saved_cart: { kind: "read", dependencies: [], authorization: "verified_buyer", idempotency: "read_only" },
   get_buyer_pending_checkout: { kind: "read", dependencies: [], authorization: "verified_buyer", idempotency: "read_only" },
+  update_buyer_cart: { kind: "action", dependencies: [], authorization: "verified_buyer", idempotency: "unique_subject" },
+  accept_checkout_quote: { kind: "action", dependencies: [], authorization: "verified_buyer", idempotency: "unique_subject" },
   get_order_status: { kind: "read", dependencies: [], authorization: "verified_buyer", idempotency: "read_only" },
   list_seller_orders: { kind: "read", dependencies: [], authorization: "verified_seller", idempotency: "read_only" },
   get_seller_order: { kind: "read", dependencies: [], authorization: "verified_seller", idempotency: "read_only" },
@@ -194,6 +196,62 @@ export type BuyerPendingCheckoutToolFact = {
   total: number;
   currency: string;
   readyForConfirmation: boolean;
+};
+
+export type BuyerCartMutationToolFact = {
+  authorization: BuyerReadAuthorization & { idempotencyKey: string };
+  cartId: string;
+  cartVersion: number;
+  merchantId: string;
+  status: CartRecord["status"];
+  itemCount: number;
+  productCount: number;
+  subtotal: number;
+  currency: string;
+  items: Array<{ productId: string; variantId: string; quantity: number; unitPrice: number }>;
+};
+
+export type BuyerCheckoutQuoteAcceptanceToolFact = {
+  authorization: BuyerReadAuthorization & { idempotencyKey: string };
+  actionId: string;
+  payloadDigest: string;
+  cartId?: string;
+  cartVersion?: number;
+  addressPresent: true;
+  deliveryArea: { city: string; state: string; country: string };
+  quote: { provider: string; service: string; fee: number; currency: string; promisedDeliveryWindow: string; expiresAt: string };
+  total: number;
+  currency: string;
+  readyForConfirmation: true;
+};
+
+export type BuyerCheckoutOrderToolFact = {
+  authorization: {
+    kind: "pending_action";
+    chatSessionId: string;
+    actorUserId: string;
+    subjectBuyerId: string;
+    actionId: string;
+    confirmationEventId: string;
+  };
+  cartId?: string;
+  cartVersion?: number;
+  addressId: string;
+  orderId: string;
+  orderNumber: string;
+  orderStatus: string;
+  itemCount: number;
+  total: number;
+  currency: string;
+};
+
+export type BuyerCheckoutPaymentToolFact = {
+  authorization: BuyerCheckoutOrderToolFact["authorization"];
+  orderId: string;
+  paymentId: string;
+  paymentStatus: string;
+  provider: string;
+  providerDelivery: "inline" | "outbox" | "mock";
 };
 
 export type SellerOrderAuthorization = {
@@ -371,6 +429,10 @@ export type ConversationToolResult =
   | OrderStatusToolFact
   | BuyerSavedCartToolFact
   | BuyerPendingCheckoutToolFact
+  | BuyerCartMutationToolFact
+  | BuyerCheckoutQuoteAcceptanceToolFact
+  | BuyerCheckoutOrderToolFact
+  | BuyerCheckoutPaymentToolFact
   | SellerOrderListToolFact
   | SellerOrderDetailToolFact
   | SellerPayoutSummaryToolFact
@@ -444,6 +506,11 @@ export type RegisteredConversationActionAuthorization =
     }
   | {
       kind: "verified_identity";
+      actorUserId: string;
+      idempotencyKey: string;
+    }
+  | {
+      kind: "verified_buyer";
       actorUserId: string;
       idempotencyKey: string;
     };
@@ -1071,7 +1138,7 @@ export async function executeConversationReadPlan(
 }
 
 export async function executeRegisteredConversationAction<T>(input: {
-  tool: Extract<ConversationToolName, "join_group_deal" | "create_order" | "initiate_payment" | "cancel_order" | "request_refund" | "record_privacy_request">;
+  tool: Extract<ConversationToolName, "join_group_deal" | "update_buyer_cart" | "accept_checkout_quote" | "create_order" | "initiate_payment" | "cancel_order" | "request_refund" | "record_privacy_request">;
   authorization: RegisteredConversationActionAuthorization;
   execute: () => Promise<T>;
   summarize: (value: T) => ConversationToolResult;

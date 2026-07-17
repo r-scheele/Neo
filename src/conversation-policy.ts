@@ -50,7 +50,7 @@ export type SemanticTurnDelta = {
   dialogueActs: AssistantDialogueAct[];
   goal: {
     operation: AssistantGoalOperation;
-    type: "buyer_product_discovery" | "buyer_group_deal_discovery" | "buyer_group_deal_participation" | "buyer_order_tracking" | "buyer_pre_action_reads" | "seller_order_reads" | "seller_payout_reads" | "seller_customer_reads" | "seller_workspace_status_reads" | "seller_product_reads";
+    type: "buyer_product_discovery" | "buyer_group_deal_discovery" | "buyer_group_deal_participation" | "buyer_cart_mutation" | "buyer_checkout_staging" | "buyer_confirmed_checkout" | "buyer_order_tracking" | "buyer_pre_action_reads" | "seller_order_reads" | "seller_payout_reads" | "seller_customer_reads" | "seller_workspace_status_reads" | "seller_product_reads";
   };
   constraints: Array<{
     kind: AssistantConstraintKind;
@@ -105,8 +105,13 @@ export function applyBuyerDiscoveryDialoguePolicy(input: {
   const rejections: string[] = [];
   if (delta.schemaVersion !== SEMANTIC_TURN_DELTA_VERSION) rejections.push("unsupported_schema_version");
   const groupDealParticipationGoal = delta.goal.type === "buyer_group_deal_participation";
-  if (input.action !== "none" || (groupDealParticipationGoal ? !input.trace.requiresConfirmation : input.trace.requiresConfirmation)) {
-    rejections.push(groupDealParticipationGoal ? "confirmed_action_boundary_required" : "read_only_boundary_required");
+  const buyerCartMutationGoal = delta.goal.type === "buyer_cart_mutation";
+  const buyerCheckoutStagingGoal = delta.goal.type === "buyer_checkout_staging";
+  const buyerConfirmedCheckoutGoal = delta.goal.type === "buyer_confirmed_checkout";
+  const buyerActionGoal = groupDealParticipationGoal || buyerCartMutationGoal || buyerCheckoutStagingGoal || buyerConfirmedCheckoutGoal;
+  const confirmationRequired = groupDealParticipationGoal || buyerConfirmedCheckoutGoal;
+  if (input.action !== "none" || (buyerActionGoal ? input.trace.requiresConfirmation !== confirmationRequired : input.trace.requiresConfirmation)) {
+    rejections.push(buyerActionGoal ? "buyer_action_boundary_required" : "read_only_boundary_required");
   }
   const groupDealGoal = delta.goal.type === "buyer_group_deal_discovery";
   const orderTrackingGoal = delta.goal.type === "buyer_order_tracking";
@@ -116,14 +121,19 @@ export function applyBuyerDiscoveryDialoguePolicy(input: {
   const sellerCustomerGoal = delta.goal.type === "seller_customer_reads";
   const sellerWorkspaceStatusGoal = delta.goal.type === "seller_workspace_status_reads";
   const sellerProductGoal = delta.goal.type === "seller_product_reads";
-  const expectedIntent: ConversationIntentType = sellerProductGoal ? "read_seller_products" : sellerWorkspaceStatusGoal ? "read_seller_workspace_status" : sellerCustomerGoal ? "read_seller_customers" : sellerPayoutGoal ? "read_seller_payouts" : sellerOrderGoal ? "read_seller_orders" : buyerPreActionGoal ? "read_buyer_pre_action" : orderTrackingGoal ? "track_order" : groupDealParticipationGoal ? "join_group_deal" : groupDealGoal ? "search_group_deals" : "search_products";
+  const expectedIntent: ConversationIntentType = sellerProductGoal ? "read_seller_products" : sellerWorkspaceStatusGoal ? "read_seller_workspace_status" : sellerCustomerGoal ? "read_seller_customers" : sellerPayoutGoal ? "read_seller_payouts" : sellerOrderGoal ? "read_seller_orders" : buyerPreActionGoal ? "read_buyer_pre_action" : orderTrackingGoal ? "track_order" : buyerCartMutationGoal ? "modify_cart" : buyerCheckoutStagingGoal || buyerConfirmedCheckoutGoal ? "start_checkout" : groupDealParticipationGoal ? "join_group_deal" : groupDealGoal ? "search_group_deals" : "search_products";
   const sellerOrderTool = input.trace.requiredTools.includes("get_seller_order") ? "get_seller_order" : "list_seller_orders";
   const sellerCustomerTool = input.trace.requiredTools.includes("get_seller_customer") ? "get_seller_customer" : "list_seller_customers";
   const sellerProductTool = input.trace.requiredTools.includes("get_seller_product_draft") ? "get_seller_product_draft" : "list_seller_catalogue";
-  const expectedTool: ConversationToolName = sellerProductGoal ? sellerProductTool : sellerWorkspaceStatusGoal ? "get_seller_workspace_status" : sellerCustomerGoal ? sellerCustomerTool : sellerPayoutGoal ? "get_seller_payout_summary" : sellerOrderGoal ? sellerOrderTool : buyerPreActionGoal ? "get_buyer_pending_checkout" : orderTrackingGoal ? "get_order_status" : groupDealParticipationGoal ? "join_group_deal" : groupDealGoal ? "search_active_group_deals" : "search_products";
+  const expectedTool: ConversationToolName = sellerProductGoal ? sellerProductTool : sellerWorkspaceStatusGoal ? "get_seller_workspace_status" : sellerCustomerGoal ? sellerCustomerTool : sellerPayoutGoal ? "get_seller_payout_summary" : sellerOrderGoal ? sellerOrderTool : buyerPreActionGoal ? "get_buyer_pending_checkout" : orderTrackingGoal ? "get_order_status" : buyerCartMutationGoal ? "update_buyer_cart" : buyerCheckoutStagingGoal ? "accept_checkout_quote" : buyerConfirmedCheckoutGoal ? "create_order" : groupDealParticipationGoal ? "join_group_deal" : groupDealGoal ? "search_active_group_deals" : "search_products";
   if (!input.trace.intents.some((intent) => intent.type === expectedIntent)) rejections.push(sellerProductGoal ? "seller_product_read_intent_required" : sellerWorkspaceStatusGoal ? "seller_workspace_status_read_intent_required" : sellerCustomerGoal ? "seller_customer_read_intent_required" : sellerPayoutGoal ? "seller_payout_read_intent_required" : sellerOrderGoal ? "seller_order_read_intent_required" : buyerPreActionGoal ? "buyer_pre_action_read_intent_required" : orderTrackingGoal ? "tracking_intent_required" : "search_intent_required");
-  if (delta.goal.type !== "buyer_product_discovery" && !groupDealGoal && !groupDealParticipationGoal && !orderTrackingGoal && !buyerPreActionGoal && !sellerOrderGoal && !sellerPayoutGoal && !sellerCustomerGoal && !sellerWorkspaceStatusGoal && !sellerProductGoal) rejections.push("unsupported_goal_type");
-  if ((groupDealParticipationGoal || orderTrackingGoal || buyerPreActionGoal || sellerOrderGoal || sellerPayoutGoal || sellerCustomerGoal || sellerWorkspaceStatusGoal || sellerProductGoal) && delta.constraints.length > 0) rejections.push(groupDealParticipationGoal ? "group_deal_participation_constraints_not_allowed" : buyerPreActionGoal ? "buyer_pre_action_constraints_not_allowed" : sellerProductGoal ? "seller_product_constraints_not_allowed" : sellerWorkspaceStatusGoal ? "seller_workspace_status_constraints_not_allowed" : sellerCustomerGoal ? "seller_customer_constraints_not_allowed" : sellerPayoutGoal ? "seller_payout_constraints_not_allowed" : sellerOrderGoal ? "seller_order_constraints_not_allowed" : "tracking_constraints_not_allowed");
+  if (delta.goal.type !== "buyer_product_discovery" && !groupDealGoal && !buyerActionGoal && !orderTrackingGoal && !buyerPreActionGoal && !sellerOrderGoal && !sellerPayoutGoal && !sellerCustomerGoal && !sellerWorkspaceStatusGoal && !sellerProductGoal) rejections.push("unsupported_goal_type");
+  if ((buyerActionGoal || orderTrackingGoal || buyerPreActionGoal || sellerOrderGoal || sellerPayoutGoal || sellerCustomerGoal || sellerWorkspaceStatusGoal || sellerProductGoal) && delta.constraints.length > 0) rejections.push(buyerActionGoal ? "buyer_action_constraints_not_allowed" : buyerPreActionGoal ? "buyer_pre_action_constraints_not_allowed" : sellerProductGoal ? "seller_product_constraints_not_allowed" : sellerWorkspaceStatusGoal ? "seller_workspace_status_constraints_not_allowed" : sellerCustomerGoal ? "seller_customer_constraints_not_allowed" : sellerPayoutGoal ? "seller_payout_constraints_not_allowed" : sellerOrderGoal ? "seller_order_constraints_not_allowed" : "tracking_constraints_not_allowed");
+  if (buyerCartMutationGoal && (input.trace.requiredTools.length !== 1 || input.trace.requiredTools[0] !== "update_buyer_cart")) rejections.push("exactly_one_cart_mutation_action_required");
+  if (buyerCheckoutStagingGoal && (input.trace.requiredTools.length !== 1 || input.trace.requiredTools[0] !== "accept_checkout_quote")) rejections.push("exactly_one_checkout_staging_action_required");
+  if (buyerConfirmedCheckoutGoal && (input.trace.requiredTools.length !== 2 || !input.trace.requiredTools.includes("create_order") || !input.trace.requiredTools.includes("initiate_payment"))) rejections.push("confirmed_checkout_actions_required");
+  if ((buyerCartMutationGoal || buyerCheckoutStagingGoal || buyerConfirmedCheckoutGoal) && (delta.dialogueActs.length !== 1 || (delta.dialogueActs[0] !== "select" && delta.dialogueActs[0] !== "confirm" && delta.dialogueActs[0] !== "resume_goal"))) rejections.push("buyer_checkout_dialogue_act_required");
+  if ((buyerCartMutationGoal || buyerCheckoutStagingGoal || buyerConfirmedCheckoutGoal) && delta.reference?.type !== "active_goal") rejections.push("buyer_checkout_active_goal_reference_required");
   if (groupDealParticipationGoal) {
     if (input.trace.requiredTools.length !== 1 || input.trace.requiredTools[0] !== "join_group_deal") rejections.push("exactly_one_group_deal_action_required");
     if (delta.dialogueActs.length !== 1 || (delta.dialogueActs[0] !== "select" && delta.dialogueActs[0] !== "confirm" && delta.dialogueActs[0] !== "resume_goal")) rejections.push("group_deal_participation_dialogue_act_required");
@@ -174,7 +184,7 @@ export function applyBuyerDiscoveryDialoguePolicy(input: {
 
   const stateChanges: ConversationStateChange[] = [];
   const entities: ConversationEntities = { ...input.trace.entities };
-  if (!groupDealParticipationGoal && !orderTrackingGoal && !buyerPreActionGoal && !sellerOrderGoal && !sellerPayoutGoal && !sellerCustomerGoal && !sellerWorkspaceStatusGoal && !sellerProductGoal && delta.goal.operation === "switch") {
+  if (!buyerActionGoal && !orderTrackingGoal && !buyerPreActionGoal && !sellerOrderGoal && !sellerPayoutGoal && !sellerCustomerGoal && !sellerWorkspaceStatusGoal && !sellerProductGoal && delta.goal.operation === "switch") {
     for (const kind of POLICY_CONSTRAINT_KINDS) {
       const current = constraintValue(input.currentState, kind);
       if (current === undefined) continue;
@@ -185,7 +195,7 @@ export function applyBuyerDiscoveryDialoguePolicy(input: {
   }
 
   const seenKinds = new Set<AssistantConstraintKind>();
-  for (const constraint of groupDealParticipationGoal || orderTrackingGoal || buyerPreActionGoal || sellerOrderGoal || sellerPayoutGoal || sellerCustomerGoal || sellerWorkspaceStatusGoal || sellerProductGoal ? [] : delta.constraints) {
+  for (const constraint of buyerActionGoal || orderTrackingGoal || buyerPreActionGoal || sellerOrderGoal || sellerPayoutGoal || sellerCustomerGoal || sellerWorkspaceStatusGoal || sellerProductGoal ? [] : delta.constraints) {
     if (seenKinds.has(constraint.kind)) {
       rejections.push(`duplicate_constraint:${constraint.kind}`);
       continue;
@@ -235,12 +245,12 @@ export function applyBuyerDiscoveryDialoguePolicy(input: {
     setConstraintEntity(entities, kind, constraint.value);
   }
 
-  const hasReadAct = groupDealParticipationGoal
+  const hasReadAct = buyerActionGoal
     ? delta.dialogueActs.some((act) => act === "select" || act === "confirm" || act === "resume_goal")
     : orderTrackingGoal || buyerPreActionGoal || sellerOrderGoal || sellerPayoutGoal || sellerCustomerGoal || sellerWorkspaceStatusGoal || sellerProductGoal
     ? delta.dialogueActs.includes("ask") || ((!sellerPayoutGoal) && delta.dialogueActs.includes("select")) || delta.dialogueActs.includes("resume_goal")
     : delta.dialogueActs.includes("search");
-  if (delta.clarification === "proceed" && !hasReadAct) rejections.push(groupDealParticipationGoal ? "proceed_requires_group_deal_participation_act" : buyerPreActionGoal ? "proceed_requires_buyer_pre_action_read_act" : sellerProductGoal ? "proceed_requires_seller_product_read_act" : sellerWorkspaceStatusGoal ? "proceed_requires_seller_workspace_status_read_act" : sellerCustomerGoal ? "proceed_requires_seller_customer_read_act" : sellerPayoutGoal ? "proceed_requires_seller_payout_read_act" : sellerOrderGoal ? "proceed_requires_seller_order_read_act" : orderTrackingGoal ? "proceed_requires_tracking_read_act" : "proceed_requires_search_act");
+  if (delta.clarification === "proceed" && !hasReadAct) rejections.push(buyerActionGoal ? "proceed_requires_buyer_action_act" : buyerPreActionGoal ? "proceed_requires_buyer_pre_action_read_act" : sellerProductGoal ? "proceed_requires_seller_product_read_act" : sellerWorkspaceStatusGoal ? "proceed_requires_seller_workspace_status_read_act" : sellerCustomerGoal ? "proceed_requires_seller_customer_read_act" : sellerPayoutGoal ? "proceed_requires_seller_payout_read_act" : sellerOrderGoal ? "proceed_requires_seller_order_read_act" : orderTrackingGoal ? "proceed_requires_tracking_read_act" : "proceed_requires_search_act");
   if (rejections.length > 0) {
     const uniqueRejections = [...new Set(rejections)];
     return {
