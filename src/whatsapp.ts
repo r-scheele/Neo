@@ -109,6 +109,7 @@ import {
   composeGroundedSellerProductResponse,
   composeGroundedPrivacyDeletionResponse,
   composeGroundedHumanSupportResponse,
+  composeGroundedSellerActionResponse,
   composeGroundedWorkflowResponse,
   type GroundedBuyerDiscoveryResponse,
   type GroundedResponseFact,
@@ -116,6 +117,7 @@ import {
 } from "./conversation-response";
 import { groupDealPageByCode, type GroupDealPage } from "./group-deals";
 import { BuyerGroupDealActionError, confirmGroupDealParticipation, stageGroupDealParticipation } from "./buyer-conversation-actions";
+import { registerSellerWorkspaceAction } from "./seller-conversation-actions";
 import {
   BuyerOrderRemedyError,
   buyerOrderCancellationEligibility,
@@ -1143,6 +1145,16 @@ export async function ingestWhatsAppWebhook(
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
       route = routeFromConversationPlan(plan);
     }
+    const sellerRegistrationAction = plan.intent === "seller_registration"
+      && !sellerWorkspaceStatusRead
+      && event.flowResponse?.flow_type !== "verification"
+      && !isSellerVerificationRequest(event.body)
+      && !isSensitiveIdentityMessage(event.body);
+    if (sellerRegistrationAction) {
+      plan = groundSellerRegistrationActionPlan(plan);
+      decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
+      route = routeFromConversationPlan(plan);
+    }
     const sellerProductReadMode = sellerProductReadModeForTurn({
       body: event.body,
       workflowReference: sellerWorkflowReference,
@@ -1308,7 +1320,8 @@ export async function ingestWhatsAppWebhook(
         || sellerPayoutRead
         || Boolean(sellerCustomerReadMode)
         || sellerWorkspaceStatusRead
-        || Boolean(sellerProductReadMode))
+        || Boolean(sellerProductReadMode)
+        || sellerRegistrationAction)
       && plan.action === "none"
       && !event.referredProduct
       && !event.catalogOrder
@@ -2049,6 +2062,8 @@ export async function ingestWhatsAppWebhook(
       merchant = registration.merchant;
       store = registration.store;
       responseComposition = "responseComposition" in registration ? registration.responseComposition : undefined;
+      const registrationExecution = (registration as { toolExecution?: ConversationToolExecution }).toolExecution;
+      if (registrationExecution) completedToolExecutions.push(registrationExecution);
     } else if (isProductCreation) {
       handledSellerWorkflow = "product_creation";
       const creation = sellerProductReadMode
@@ -5751,10 +5766,11 @@ async function advanceSellerRegistration(
   outboundMessage: MessageEventRecord;
   merchant?: MerchantRecord;
   store?: StoreRecord;
+  responseComposition?: GroundedBuyerDiscoveryResponse;
+  toolExecution?: ConversationToolExecution;
 }> {
-  const { merchant, store } = await ensureSellerWorkspace(db, input.user);
-
   if (input.verificationRequest) {
+    const { merchant, store } = await ensureSellerWorkspace(db, input.user);
     if (merchant.verificationStatus === "verified") {
       return {
         sellerRegistration: { step: "completed", merchantId: merchant.id, storeId: store.id },
@@ -5780,7 +5796,6 @@ async function advanceSellerRegistration(
           { actorType: "user", actorId: input.user.id },
           "Seller requested optional shop verification from WhatsApp. Identity evidence must be completed through a protected provider flow.",
         );
-
     return {
       sellerRegistration: { step: "completed", merchantId: requestedMerchant.id, storeId: store.id },
       state: "seller_verification_pending",
@@ -5801,12 +5816,21 @@ async function advanceSellerRegistration(
     };
   }
 
+  const action = await registerSellerWorkspaceAction(db, {
+    actorUserId: input.user.id,
+    actorPhoneNumber: input.user.phoneNumber,
+    idempotencyKey: `seller-workspace:${input.user.id}`,
+    now: new Date(input.now),
+  });
+  const body = "Send your first product with its price and stock. You can also attach a photo.";
   return {
-    sellerRegistration: { step: "completed", merchantId: merchant.id, storeId: store.id },
+    sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
     state: "seller_workspace_ready",
     outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, sellerSetupCompleteMessage(), input.now),
-    merchant,
-    store,
+    merchant: action.merchant,
+    store: action.store,
+    responseComposition: composeGroundedSellerActionResponse({ purpose: "seller_registration_completed", tool: "create_seller_workspace", fact: action.fact, body }),
+    toolExecution: { tool: "create_seller_workspace", status: "executed", result: action.fact },
   };
 }
 
@@ -6506,6 +6530,7 @@ function decisionIntentForPlan(plan: ConversationPlan): ConversationIntentType {
   if (plan.intent === "seller_payouts" && plan.semanticDelta?.goal.type === "seller_payout_reads") return "read_seller_payouts";
   if (plan.intent === "seller_customers" && plan.semanticDelta?.goal.type === "seller_customer_reads") return "read_seller_customers";
   if (plan.intent === "seller_registration" && plan.semanticDelta?.goal.type === "seller_workspace_status_reads") return "read_seller_workspace_status";
+  if (plan.intent === "seller_registration" && plan.semanticDelta?.goal.type === "seller_registration_action") return "seller_registration_action";
   if (plan.intent === "product_creation" && plan.semanticDelta?.goal.type === "seller_product_reads") return "read_seller_products";
   if (plan.intent === "privacy_request") return "privacy_request";
   if (["seller_registration", "product_creation", "seller_payouts", "seller_orders", "seller_customers"].includes(plan.intent)) return "seller_action";
@@ -6688,7 +6713,7 @@ function normalizeSemanticTurnDelta(value: Record<string, unknown> | undefined):
   const goalOperation = stringValue(goalValue?.operation);
   const goalType = stringValue(goalValue?.type);
   if (!goalOperation || !ASSISTANT_GOAL_OPERATIONS.includes(goalOperation as SemanticTurnDelta["goal"]["operation"])) throw new Error(`Conversation planner returned invalid goal operation: ${goalOperation ?? "missing"}.`);
-  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_cart_mutation" && goalType !== "buyer_checkout_staging" && goalType !== "buyer_confirmed_checkout" && goalType !== "buyer_order_cancellation" && goalType !== "buyer_refund_request" && goalType !== "buyer_order_review" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "privacy_deletion_intake" && goalType !== "human_support_escalation" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads") {
+  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_cart_mutation" && goalType !== "buyer_checkout_staging" && goalType !== "buyer_confirmed_checkout" && goalType !== "buyer_order_cancellation" && goalType !== "buyer_refund_request" && goalType !== "buyer_order_review" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "privacy_deletion_intake" && goalType !== "human_support_escalation" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads" && goalType !== "seller_registration_action") {
     throw new Error(`Conversation planner returned invalid goal type: ${goalType ?? "missing"}.`);
   }
   const constraints = arrayValue(value.constraints).map((constraintValue) => {
@@ -7402,6 +7427,31 @@ export function groundSellerWorkspaceStatusReadPlan(
   };
 }
 
+export function groundSellerRegistrationActionPlan(plan: ConversationPlan): ConversationPlan {
+  return {
+    ...plan,
+    intent: "seller_registration",
+    roleContext: "seller",
+    action: "none",
+    intents: [{ type: "seller_registration_action", confidence: Math.max(plan.confidence, plan.intents?.[0]?.confidence ?? 0) }],
+    requiredTools: ["create_seller_workspace"],
+    missingInformation: [],
+    requiresConfirmation: false,
+    confirmationProvided: true,
+    needsClarification: false,
+    clarificationQuestion: "",
+    responsePlan: "Create or resume exactly one identity-bound seller workspace without starting verification.",
+    semanticDelta: {
+      schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+      dialogueActs: ["confirm"],
+      goal: { operation: "start", type: "seller_registration_action" },
+      constraints: [],
+      reference: { type: "active_goal" },
+      clarification: "proceed",
+    },
+  };
+}
+
 export function groundBuyerPreActionReadPlan(
   plan: ConversationPlan,
   input: { includeSavedCart: boolean },
@@ -7651,7 +7701,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
                   additionalProperties: false,
                   properties: {
                     operation: { type: "string", enum: ASSISTANT_GOAL_OPERATIONS },
-                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_cart_mutation", "buyer_checkout_staging", "buyer_confirmed_checkout", "buyer_order_cancellation", "buyer_refund_request", "buyer_order_review", "buyer_order_tracking", "buyer_pre_action_reads", "privacy_deletion_intake", "human_support_escalation", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads"] },
+                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_cart_mutation", "buyer_checkout_staging", "buyer_confirmed_checkout", "buyer_order_cancellation", "buyer_refund_request", "buyer_order_review", "buyer_order_tracking", "buyer_pre_action_reads", "privacy_deletion_intake", "human_support_escalation", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads", "seller_registration_action"] },
                   },
                   required: ["operation", "type"],
                 },

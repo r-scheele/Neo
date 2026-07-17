@@ -20,6 +20,7 @@ import {
   composeGroundedSellerProductResponse,
   composeGroundedPrivacyDeletionResponse,
   composeGroundedHumanSupportResponse,
+  composeGroundedSellerActionResponse,
   composeGroundedWorkflowResponse,
   GROUNDED_RESPONSE_COMPOSER_VERSION,
   type GroundedBuyerDiscoveryResponse,
@@ -47,11 +48,13 @@ import {
   groundSellerProductReadPlan,
   groundPrivacyDeletionIntakePlan,
   groundHumanSupportEscalationPlan,
+  groundSellerRegistrationActionPlan,
   normalizeConversationPlan,
   type ConversationPlan,
 } from "./whatsapp";
+import { replayFrozenSellerAction, sellerActionResultDigest, SELLER_ACTION_REPLAY_VERSION, type SellerRegistrationActionFact } from "./seller-conversation-actions";
 
-export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v15" as const;
+export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v16" as const;
 export const CONVERSATION_CANDIDATE_PLAN_BUNDLE_VERSION = "neo-conversation-candidate-plans-v1" as const;
 
 export type ConversationCandidatePlanBundle = {
@@ -142,6 +145,13 @@ export function reexecuteConversationReplayTrace(
           candidatePlans?.outputs.get(productionTurn.decisionId),
           candidatePlans?.planner,
           input.actionBindingVerificationKey,
+        )
+      : purpose === "seller_registration_completed"
+      ? reexecuteSellerRegistrationActionTurn(
+          productionTurn,
+          applicationRelease,
+          candidatePlans?.outputs.get(productionTurn.decisionId),
+          candidatePlans?.planner,
         )
       : purpose === "checkout_address_required" || purpose === "checkout_confirmation" || purpose === "checkout_recovery"
       ? reexecuteBuyerPreActionReadTurn(
@@ -1007,6 +1017,107 @@ function reexecuteSellerCustomerReadTurn(
       metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },
     }),
     frozenToolFactsReused: frozen.reused,
+  };
+}
+
+function reexecuteSellerRegistrationActionTurn(
+  production: ConversationReplayEnvelope,
+  applicationRelease: string,
+  candidateOutput?: CandidatePlanOutput,
+  candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
+  if (production.context.message.messageType !== "text"
+    || production.context.message.hasMedia
+    || replayPurpose(production) !== "seller_registration_completed"
+    || production.decision.primaryIntent !== "seller_registration") {
+    throw new Error(`Candidate replay does not support seller registration decision ${production.decisionId}.`);
+  }
+  const steps = array(production.tools.compiledPlan).map((value) => record(value, "compiled tool step"));
+  if (steps.length !== 1 || string(steps[0]?.tool) !== "create_seller_workspace"
+    || steps[0]?.kind !== "action" || steps[0]?.authorization !== "verified_identity" || steps[0]?.idempotency !== "unique_subject") {
+    throw new Error(`Candidate replay seller registration requires one identity-bound unique-subject action for decision ${production.decisionId}.`);
+  }
+  const body = production.context.message.body ?? "";
+  const proposedOutput = structuredClone(record(candidateOutput?.plan ?? production.planner.proposedOutput, candidateOutput ? "candidate planner output" : "planner proposed output"));
+  const normalized = normalizeConversationPlan(proposedOutput);
+  const recordedPlan = candidateOutput ? normalized : proposedOutput as unknown as ConversationPlan;
+  if (recordedPlan.action !== "none" || (recordedPlan.requiredTools ?? []).some((tool) => tool !== "create_seller_workspace")) {
+    throw new Error(`Candidate replay seller registration rejects unrelated candidate authority for decision ${production.decisionId}.`);
+  }
+  let plan = groundSellerRegistrationActionPlan(recordedPlan);
+  const previousState = commerceState(production.decision.previousState, "previous state");
+  let decisionTrace = createConversationDecisionTrace(plan, body, production.decisionId);
+  const policy = applyBuyerDiscoveryDialoguePolicy({ enabled: true, message: body, currentState: previousState, trace: decisionTrace, semanticDelta: plan.semanticDelta, action: plan.action });
+  decisionTrace = policy.trace;
+  if (!policy.applied || policy.acceptedDelta?.goal.type !== "seller_registration_action") {
+    throw new Error(`Candidate replay seller registration requires an accepted semantic action policy for decision ${production.decisionId}.`);
+  }
+  plan = { ...plan, requiredTools: decisionTrace.requiredTools, missingInformation: decisionTrace.missingInformation };
+  const productionResult = array(record(production.tools.trace, "tool trace").results)
+    .map((value) => record(value, "tool execution") as unknown as ConversationToolExecution)
+    .find((execution) => execution.tool === "create_seller_workspace" && execution.status === "executed");
+  if (!productionResult?.result) throw new Error(`Candidate replay seller registration requires one completed frozen action result for decision ${production.decisionId}.`);
+  const fact = structuredClone(productionResult.result) as SellerRegistrationActionFact;
+  const authorization = fact.authorization;
+  const replayed = replayFrozenSellerAction({
+    production: {
+      version: SELLER_ACTION_REPLAY_VERSION,
+      tool: "create_seller_workspace",
+      idempotencyKey: `seller-workspace:${authorization?.actorUserId ?? ""}`,
+      authorization,
+      result: fact,
+      resultDigest: sellerActionResultDigest(fact),
+    },
+    candidate: {
+      tool: "create_seller_workspace",
+      idempotencyKey: `seller-workspace:${authorization?.actorUserId ?? ""}`,
+      actorUserId: authorization?.actorUserId ?? "",
+      subjectId: authorization?.subjectUserId ?? "",
+    },
+  });
+  const composition = record(production.response.composition, "grounded response composition");
+  const response = composeGroundedSellerActionResponse({
+    purpose: "seller_registration_completed",
+    tool: "create_seller_workspace",
+    fact: replayed.result as SellerRegistrationActionFact,
+    body: string(composition.body) ?? "Your shop workspace is ready.",
+  });
+  const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), {
+    activeGoals: commerceState(production.decision.nextState, "next state").activeGoals,
+    now: production.createdAt,
+  });
+  const results: ConversationToolExecution[] = [{ tool: "create_seller_workspace", status: "executed", result: replayed.result }];
+  const compiledPlan = compileConversationToolPlan(["create_seller_workspace"]);
+  const validation = validateRequiredTools(["create_seller_workspace"], ["create_seller_workspace"]);
+  const failures = detectConversationFailures({ body, confidence: plan.confidence, previousState, nextState, requiresConfirmation: false, confirmationProvided: true, missingTools: [] });
+  return {
+    turn: createConversationReplayEnvelope({
+      decisionId: production.decisionId,
+      chatSessionId: production.chatSessionId,
+      messageEventId: production.messageEventId,
+      createdAt: production.createdAt,
+      versions: {
+        ...production.versions,
+        applicationRelease,
+        runtime: CONVERSATION_RUNTIME_VERSION,
+        plannerProvider: candidatePlanner?.provider ?? production.versions.plannerProvider,
+        plannerModel: candidatePlanner?.model ?? production.versions.plannerModel,
+        plannerPrompt: candidatePlanner?.promptVersion ?? production.versions.plannerPrompt,
+        plannerSchema: candidatePlanner?.schemaVersion ?? production.versions.plannerSchema,
+        semanticSchema: decisionTrace.semanticDelta?.schemaVersion,
+        dialoguePolicy: decisionTrace.dialoguePolicyVersion,
+        toolRegistry: CONVERSATION_TOOL_REGISTRY_VERSION,
+        responseComposer: GROUNDED_RESPONSE_COMPOSER_VERSION,
+        candidateAdapter: CONVERSATION_CANDIDATE_ADAPTER_VERSION,
+      },
+      context: production.context,
+      planner: { proposedOutput, effectiveOutput: plan },
+      decision: { primaryIntent: "seller_registration", confidence: plan.confidence, trace: decisionTrace, previousState, nextState, failures },
+      tools: { compiledPlan, trace: { ...validation, plan: compiledPlan, results, recommendationCount: 0 } },
+      response: { state: "seller_workspace_ready", composition: response, message: deliveryMessage(response) },
+      metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },
+    }),
+    frozenToolFactsReused: 1,
   };
 }
 

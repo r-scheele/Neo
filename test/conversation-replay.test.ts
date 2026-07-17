@@ -115,7 +115,7 @@ test("persists an immutable redacted replay envelope and validates it offline wi
     const candidate = reexecuteConversationReplayTrace(trace, { applicationRelease: "release-candidate-1" });
     assert.equal(candidate.trace.turns.length, 1);
     assert.equal(candidate.trace.turns[0]?.versions.applicationRelease, "release-candidate-1");
-    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v15");
+    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v16");
     assert.equal(candidate.coverage.turnsReexecuted, 1);
     assert.equal(candidate.coverage.providerCalls, 0);
     assert.equal(candidate.coverage.databaseReads, 0);
@@ -315,7 +315,7 @@ test("replays verified-buyer saved-cart recovery from exact frozen facts without
     assert.ok(productionTurn);
     const boundedTrace = { ...trace, turns: [productionTurn] };
     const candidate = reexecuteConversationReplayTrace(boundedTrace, { applicationRelease: "buyer-pre-action-candidate-v1" });
-    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v15");
+    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v16");
     assert.equal(candidate.coverage.frozenToolFactsReused, 2);
     assert.equal(candidate.coverage.databaseReads, 0);
     assert.equal(candidate.coverage.databaseWrites, 0);
@@ -777,6 +777,49 @@ test("candidate runtime replays merchant-scoped seller customer reads without se
     tamperedTools.trace.results[0]!.result!.authorization!.actorUserId = "different-seller-id";
     const tamperedTurn = createConversationReplayEnvelope({ ...unsigned, tools: tamperedTools });
     assert.throws(() => reexecuteConversationReplayTrace({ ...production, turns: [tamperedTurn] }, { applicationRelease: "seller-customer-candidate-v2" }), /invalid or unbound authorization evidence/i);
+  } finally {
+    await db.close();
+  }
+});
+
+test("candidate runtime replays identity-bound seller registration from the frozen action result with zero effects", async () => {
+  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  try {
+    await runMigrations(db);
+    const plan: ConversationPlan = {
+      intent: "seller_registration", roleContext: "seller", confidence: 0.99, replyMode: "text", action: "none", selectionIndex: 0,
+      needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "Create one seller workspace.",
+      intents: [{ type: "seller_action", confidence: 0.99 }], extractedEntities: {}, proposedStateChanges: [], requiredTools: [], missingInformation: [],
+      requiresConfirmation: false, confirmationProvided: false, responsePlan: "Create the workspace without verification.",
+    };
+    const rawBody = JSON.stringify({ eventId: "seller-registration-replay", providerMessageId: "seller-registration-replay", fromPhoneNumber: "+2348047002599", messageType: "text", body: "Register my shop" });
+    const ingested = await ingestWhatsAppWebhook(db, {
+      rawBody,
+      signature: createMockWhatsAppSignature(rawBody),
+      conversationPlanner: { name: "seller-registration-replay", plan: () => structuredClone(plan) },
+      applicationRelease: "seller-registration-production-v1",
+      assistantGroundedResponseEnabled: true,
+      assistantDialoguePolicyEnabled: true,
+      automatedCommerceWritesEnabled: false,
+    });
+    const production = await loadConversationReplayTrace(db, ingested.session.id);
+    assert.equal((production.turns[0]?.response.composition as { purpose?: string }).purpose, "seller_registration_completed");
+    const before = {
+      merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,
+      stores: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count,
+      receipts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_action_receipts"))?.count,
+      messages: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count,
+    };
+    const candidate = reexecuteConversationReplayTrace(production, { applicationRelease: "seller-registration-candidate-v1" });
+    assert.equal((candidate.trace.turns[0]?.response.composition as { purpose?: string }).purpose, "seller_registration_completed");
+    assert.equal(candidate.coverage.frozenToolFactsReused, 1);
+    assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
+    assert.deepEqual({
+      merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,
+      stores: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count,
+      receipts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_action_receipts"))?.count,
+      messages: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count,
+    }, before);
   } finally {
     await db.close();
   }

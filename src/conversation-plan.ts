@@ -10,12 +10,13 @@ import { normalizeNigerianWhatsAppPhone } from "./phone";
 import { reviewSummaryForMerchant, type ReviewSummary } from "./reviews";
 import { shipmentForOrder, type ShipmentRecord } from "./shipments";
 import type { ConversationToolName } from "./conversation-state";
+import type { SellerActionFact } from "./seller-conversation-actions";
 
 export type ConversationToolKind = "read" | "action";
 export type ConversationToolAuthorization = "public" | "verified_buyer" | "verified_seller" | "pending_action" | "verified_identity" | "verified_requester";
 export type ConversationToolIdempotency = "read_only" | "pending_action" | "unique_subject" | "unique_session_requester";
 
-export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v15" as const;
+export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v16" as const;
 
 export type ConversationToolDefinition = {
   kind: ConversationToolKind;
@@ -45,6 +46,7 @@ export const CONVERSATION_TOOL_REGISTRY: Record<ConversationToolName, Conversati
   get_seller_workspace_status: { kind: "read", dependencies: [], authorization: "verified_seller", idempotency: "read_only" },
   list_seller_catalogue: { kind: "read", dependencies: [], authorization: "verified_seller", idempotency: "read_only" },
   get_seller_product_draft: { kind: "read", dependencies: [], authorization: "verified_seller", idempotency: "read_only" },
+  create_seller_workspace: { kind: "action", dependencies: [], authorization: "verified_identity", idempotency: "unique_subject" },
   create_order: { kind: "action", dependencies: ["get_product_details", "check_inventory", "get_delivery_options"], authorization: "pending_action", idempotency: "pending_action" },
   initiate_payment: { kind: "action", dependencies: ["create_order"], authorization: "pending_action", idempotency: "pending_action" },
   cancel_order: { kind: "action", dependencies: ["get_order_status"], authorization: "pending_action", idempotency: "pending_action" },
@@ -526,6 +528,7 @@ export type ConversationToolResult =
   | SellerWorkspaceStatusToolFact
   | SellerCatalogueListToolFact
   | SellerProductDraftToolFact
+  | SellerActionFact
   | { provider: string; service: string; fee: number; currency: string; promisedDeliveryWindow: string; expiresAt: string }
   | { orderId: string; orderNumber: string }
   | { paymentId: string; orderId: string; paymentStatus: string; provider: string }

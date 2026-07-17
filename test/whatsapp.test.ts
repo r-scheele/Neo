@@ -1445,11 +1445,21 @@ test("seller workspace creation is idempotent for the same WhatsApp number", asy
     const again = await ingestMockWhatsApp(db, "wa-event-idempotent-6", "Register my shop", "+2348011111111", { intent: "seller_registration", roleContext: "seller" });
     const merchantCount = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count ?? 0;
     const storeCount = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count ?? 0;
+    const receiptCount = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_action_receipts WHERE action_type = 'create_seller_workspace'"))?.count ?? 0;
+    const decision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; response_composition_json: string }>(
+      "SELECT required_tools_json, tool_results_json, semantic_delta_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [again.message.id],
+    );
 
     assert.equal(again.merchant?.id, completed.merchant?.id);
     assert.equal(again.store?.id, completed.store?.id);
     assert.equal(merchantCount, 1);
     assert.equal(storeCount, 1);
+    assert.equal(receiptCount, 1);
+    assert.deepEqual(JSON.parse(decision!.required_tools_json), ["create_seller_workspace"]);
+    assert.equal((JSON.parse(decision!.semantic_delta_json) as { goal: { type: string } }).goal.type, "seller_registration_action");
+    assert.deepEqual((JSON.parse(decision!.tool_results_json) as { executed: string[]; missing: string[] }).executed, ["create_seller_workspace"]);
+    assert.equal((JSON.parse(decision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_registration_completed");
   });
 });
 
