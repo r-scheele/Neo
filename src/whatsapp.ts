@@ -4,11 +4,8 @@ import { createSortableId } from "./domain";
 import { parseNigerianPriceConstraint } from "./commerce-language";
 
 import {
-  createProduct,
-  createProductVariant,
   getProductVariant,
   publishedCatalogueVariant,
-  publishProduct,
   searchPublishedProducts,
   type CatalogueSearchResult,
   type ProductRecord,
@@ -117,7 +114,7 @@ import {
 } from "./conversation-response";
 import { groupDealPageByCode, type GroupDealPage } from "./group-deals";
 import { BuyerGroupDealActionError, confirmGroupDealParticipation, stageGroupDealParticipation } from "./buyer-conversation-actions";
-import { registerSellerWorkspaceAction } from "./seller-conversation-actions";
+import { publishSellerProductAction, registerSellerWorkspaceAction } from "./seller-conversation-actions";
 import {
   BuyerOrderRemedyError,
   buyerOrderCancellationEligibility,
@@ -258,6 +255,7 @@ type SellerRegistrationMetadata = {
 
 type ProductCreationMetadata = {
   step: "details" | "confirm" | "completed";
+  checkpointId?: string;
   title?: string;
   category?: string;
   description?: string;
@@ -1167,6 +1165,12 @@ export async function ingestWhatsAppWebhook(
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
       route = routeFromConversationPlan(plan);
     }
+    const sellerProductPublicationAction = activeMetadata.productCreation?.step === "confirm" && isPublishConfirmation(event.body);
+    if (sellerProductPublicationAction) {
+      plan = groundSellerProductPublicationActionPlan(plan);
+      decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
+      route = routeFromConversationPlan(plan);
+    }
     const sellerOrderReadMode = sellerOrderReadModeForTurn({
       plan,
       metadata: activeMetadata,
@@ -1321,7 +1325,8 @@ export async function ingestWhatsAppWebhook(
         || Boolean(sellerCustomerReadMode)
         || sellerWorkspaceStatusRead
         || Boolean(sellerProductReadMode)
-        || sellerRegistrationAction)
+        || sellerRegistrationAction
+        || sellerProductPublicationAction)
       && plan.action === "none"
       && !event.referredProduct
       && !event.catalogOrder
@@ -2093,6 +2098,8 @@ export async function ingestWhatsAppWebhook(
       product = creation.product;
       variant = creation.variant;
       responseComposition = "responseComposition" in creation ? creation.responseComposition : undefined;
+      const productExecution = (creation as { toolExecution?: ConversationToolExecution }).toolExecution;
+      if (productExecution) completedToolExecutions.push(productExecution);
     } else if (isCreatorPayouts && knownCreator && knownPayoutUser) {
       const creatorPayouts = await advanceCreatorPayoutVerification(db, {
         appUrl: input.appUrl,
@@ -2734,6 +2741,7 @@ async function sellerProductReadReply(
     const fact = context.draft;
     const productCreation: ProductCreationMetadata = {
       step: fact.draft.step,
+      checkpointId: fact.draft.checkpointId,
       title: fact.draft.title,
       category: fact.draft.category,
       description: fact.draft.description,
@@ -5476,6 +5484,8 @@ async function advanceProductCreation(
   store?: StoreRecord;
   product?: ProductRecord;
   variant?: ProductVariantRecord;
+  responseComposition?: GroundedBuyerDiscoveryResponse;
+  toolExecution?: ConversationToolExecution;
 }> {
   const { merchant, store } = await ensureSellerWorkspace(db, input.user);
 
@@ -5500,7 +5510,16 @@ async function advanceProductCreation(
   }
 
   if (existing.step === "confirm" && isPublishConfirmation(answer)) {
-    const created = await publishProductCreation(db, input.user, store, requireProductCreationDraft(existing));
+    const draft = requireProductCreationDraft(existing);
+    const created = await publishSellerProductAction(db, {
+      actorUserId: input.user.id,
+      merchantId: merchant.id,
+      storeId: store.id,
+      idempotencyKey: `seller-product:${draft.checkpointId}`,
+      draftCheckpointId: draft.checkpointId,
+      draft,
+      now: new Date(input.now),
+    });
     const outboundMessage = await insertOutboundWhatsAppMessage(
       db,
       input.session,
@@ -5517,6 +5536,13 @@ async function advanceProductCreation(
       store,
       product: created.product,
       variant: created.variant,
+      responseComposition: composeGroundedSellerActionResponse({
+        purpose: "seller_product_published",
+        tool: "publish_seller_product",
+        fact: created.fact,
+        body: `Published: ${created.product.title} — ${created.variant.name}.`,
+      }),
+      toolExecution: { tool: "publish_seller_product", status: "executed", result: created.fact },
     };
   }
 
@@ -5549,6 +5575,7 @@ async function draftProductCreation(
     });
     const productCreation: ProductCreationMetadata = {
       step: "confirm",
+      checkpointId: `whatsapp-product-draft:${input.session.id}:${input.event.eventId}`,
       title: draft.title,
       category: draft.category,
       description: draft.description,
@@ -5595,39 +5622,6 @@ async function promptProductCreation(
     state: "product_creation_collect_details",
     outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, body, input.now),
   };
-}
-
-async function publishProductCreation(
-  db: AppDatabase,
-  user: UserRecord,
-  store: StoreRecord,
-  draft: ProductCreationMetadata & {
-    title: string;
-    category: string;
-    description: string;
-    price: number;
-    stock: number;
-  },
-): Promise<{ product: ProductRecord; variant: ProductVariantRecord }> {
-  const product = await createProduct(db, {
-    storeId: store.id,
-    title: draft.title,
-    description: draft.description,
-    category: draft.category,
-    images: draft.imageUrl ? [draft.imageUrl] : [],
-    basePrice: draft.price,
-    aiGeneratedFields: { provider: mockCatalogueAiProvider.name, source: "whatsapp" },
-  });
-  const variant = await createProductVariant(db, {
-    productId: product.id,
-    sku: `WA-${randomUUID().replaceAll("-", "").slice(0, 10).toUpperCase()}`,
-    name: "Default",
-    price: draft.price,
-    initialStock: draft.stock,
-    actorId: user.id,
-  });
-
-  return { product: await publishProduct(db, product.id), variant };
 }
 
 export async function sendWhatsAppMessage(
@@ -6021,6 +6015,7 @@ function productCreationCheckpoint(data: Record<string, unknown> | undefined): P
     || (draft.imageUrl !== undefined && typeof draft.imageUrl !== "string")) return undefined;
   return {
     step: "confirm",
+    checkpointId: typeof draft.checkpointId === "string" ? draft.checkpointId : `resumed-product-draft:${draft.title}:${draft.price}:${draft.stock}`,
     title: draft.title,
     category: draft.category,
     description: draft.description,
@@ -6532,6 +6527,7 @@ function decisionIntentForPlan(plan: ConversationPlan): ConversationIntentType {
   if (plan.intent === "seller_registration" && plan.semanticDelta?.goal.type === "seller_workspace_status_reads") return "read_seller_workspace_status";
   if (plan.intent === "seller_registration" && plan.semanticDelta?.goal.type === "seller_registration_action") return "seller_registration_action";
   if (plan.intent === "product_creation" && plan.semanticDelta?.goal.type === "seller_product_reads") return "read_seller_products";
+  if (plan.intent === "product_creation" && plan.semanticDelta?.goal.type === "seller_product_publication_action") return "seller_product_publication_action";
   if (plan.intent === "privacy_request") return "privacy_request";
   if (["seller_registration", "product_creation", "seller_payouts", "seller_orders", "seller_customers"].includes(plan.intent)) return "seller_action";
   return plan.intent === "unknown" ? "unknown" : "general_conversation";
@@ -6713,7 +6709,7 @@ function normalizeSemanticTurnDelta(value: Record<string, unknown> | undefined):
   const goalOperation = stringValue(goalValue?.operation);
   const goalType = stringValue(goalValue?.type);
   if (!goalOperation || !ASSISTANT_GOAL_OPERATIONS.includes(goalOperation as SemanticTurnDelta["goal"]["operation"])) throw new Error(`Conversation planner returned invalid goal operation: ${goalOperation ?? "missing"}.`);
-  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_cart_mutation" && goalType !== "buyer_checkout_staging" && goalType !== "buyer_confirmed_checkout" && goalType !== "buyer_order_cancellation" && goalType !== "buyer_refund_request" && goalType !== "buyer_order_review" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "privacy_deletion_intake" && goalType !== "human_support_escalation" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads" && goalType !== "seller_registration_action") {
+  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_cart_mutation" && goalType !== "buyer_checkout_staging" && goalType !== "buyer_confirmed_checkout" && goalType !== "buyer_order_cancellation" && goalType !== "buyer_refund_request" && goalType !== "buyer_order_review" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "privacy_deletion_intake" && goalType !== "human_support_escalation" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads" && goalType !== "seller_registration_action" && goalType !== "seller_product_publication_action") {
     throw new Error(`Conversation planner returned invalid goal type: ${goalType ?? "missing"}.`);
   }
   const constraints = arrayValue(value.constraints).map((constraintValue) => {
@@ -7514,6 +7510,31 @@ export function groundSellerProductReadPlan(
   };
 }
 
+export function groundSellerProductPublicationActionPlan(plan: ConversationPlan): ConversationPlan {
+  return {
+    ...plan,
+    intent: "product_creation",
+    roleContext: "seller",
+    action: "none",
+    intents: [{ type: "seller_product_publication_action", confidence: Math.max(plan.confidence, plan.intents?.[0]?.confidence ?? 0) }],
+    requiredTools: ["publish_seller_product"],
+    missingInformation: [],
+    requiresConfirmation: false,
+    confirmationProvided: true,
+    needsClarification: false,
+    clarificationQuestion: "",
+    responsePlan: "Publish only the exact current owner-bound confirmed product draft and initial inventory.",
+    semanticDelta: {
+      schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+      dialogueActs: ["confirm"],
+      goal: { operation: "continue", type: "seller_product_publication_action" },
+      constraints: [],
+      reference: { type: "active_goal" },
+      clarification: "proceed",
+    },
+  };
+}
+
 function isPlainOrderTrackingRead(body: string | undefined): boolean {
   return !buyerOrderRemedyRequest(body)
     && !parsePendingOrderRemedyConfirmation(body)
@@ -7701,7 +7722,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
                   additionalProperties: false,
                   properties: {
                     operation: { type: "string", enum: ASSISTANT_GOAL_OPERATIONS },
-                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_cart_mutation", "buyer_checkout_staging", "buyer_confirmed_checkout", "buyer_order_cancellation", "buyer_refund_request", "buyer_order_review", "buyer_order_tracking", "buyer_pre_action_reads", "privacy_deletion_intake", "human_support_escalation", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads", "seller_registration_action"] },
+                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_cart_mutation", "buyer_checkout_staging", "buyer_confirmed_checkout", "buyer_order_cancellation", "buyer_refund_request", "buyer_order_review", "buyer_order_tracking", "buyer_pre_action_reads", "privacy_deletion_intake", "human_support_escalation", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads", "seller_registration_action", "seller_product_publication_action"] },
                   },
                   required: ["operation", "type"],
                 },
@@ -8490,6 +8511,7 @@ function requireProductCreationDraft(draft: ProductCreationMetadata): ProductCre
   description: string;
   price: number;
   stock: number;
+  checkpointId: string;
 } {
   return {
     ...draft,
@@ -8498,6 +8520,7 @@ function requireProductCreationDraft(draft: ProductCreationMetadata): ProductCre
     description: required(draft.description, "Product description"),
     price: requiredNumber(draft.price, "Product price"),
     stock: requiredNumber(draft.stock, "Product stock"),
+    checkpointId: required(draft.checkpointId, "Product draft checkpoint"),
   };
 }
 

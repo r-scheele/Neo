@@ -1487,6 +1487,10 @@ test("seller can publish a product through mock WhatsApp", async () => {
     const product = await getProduct(db, published.product?.id ?? "");
     const variant = await getProductVariant(db, published.variant?.id ?? "");
     const ledger = await inventoryLedgerForVariant(db, variant.id);
+    const decision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; response_composition_json: string }>(
+      "SELECT required_tools_json, tool_results_json, semantic_delta_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [published.message.id],
+    );
 
     assert.equal(drafted.session.state, "product_creation_confirm");
     assert.match(drafted.outboundMessage?.body ?? "", /Linen Co-ord Set — Black/i);
@@ -1503,6 +1507,10 @@ test("seller can publish a product through mock WhatsApp", async () => {
     assert.match(published.outboundMessage?.body ?? "", /Published: Linen Co-ord Set — Black/i);
     assert.match(published.outboundMessage?.body ?? "", /without a verification badge/i);
     assert.equal((published.outboundMessage?.rawPayload as { interactive?: { buttons?: { id: string }[] } } | undefined)?.interactive?.buttons?.[0]?.id, "Verify shop");
+    assert.deepEqual(JSON.parse(decision!.required_tools_json), ["publish_seller_product"]);
+    assert.equal((JSON.parse(decision!.semantic_delta_json) as { goal: { type: string } }).goal.type, "seller_product_publication_action");
+    assert.deepEqual((JSON.parse(decision!.tool_results_json) as { executed: string[]; missing: string[] }).executed, ["publish_seller_product"]);
+    assert.equal((JSON.parse(decision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_product_published");
   });
 });
 

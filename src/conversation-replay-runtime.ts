@@ -49,12 +49,13 @@ import {
   groundPrivacyDeletionIntakePlan,
   groundHumanSupportEscalationPlan,
   groundSellerRegistrationActionPlan,
+  groundSellerProductPublicationActionPlan,
   normalizeConversationPlan,
   type ConversationPlan,
 } from "./whatsapp";
-import { replayFrozenSellerAction, sellerActionResultDigest, SELLER_ACTION_REPLAY_VERSION, type SellerRegistrationActionFact } from "./seller-conversation-actions";
+import { replayFrozenSellerAction, sellerActionResultDigest, SELLER_ACTION_REPLAY_VERSION, type SellerProductPublicationActionFact, type SellerRegistrationActionFact } from "./seller-conversation-actions";
 
-export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v16" as const;
+export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v17" as const;
 export const CONVERSATION_CANDIDATE_PLAN_BUNDLE_VERSION = "neo-conversation-candidate-plans-v1" as const;
 
 export type ConversationCandidatePlanBundle = {
@@ -145,6 +146,13 @@ export function reexecuteConversationReplayTrace(
           candidatePlans?.outputs.get(productionTurn.decisionId),
           candidatePlans?.planner,
           input.actionBindingVerificationKey,
+        )
+      : purpose === "seller_product_published"
+      ? reexecuteSellerProductPublicationActionTurn(
+          productionTurn,
+          applicationRelease,
+          candidatePlans?.outputs.get(productionTurn.decisionId),
+          candidatePlans?.planner,
         )
       : purpose === "seller_registration_completed"
       ? reexecuteSellerRegistrationActionTurn(
@@ -1017,6 +1025,69 @@ function reexecuteSellerCustomerReadTurn(
       metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },
     }),
     frozenToolFactsReused: frozen.reused,
+  };
+}
+
+function reexecuteSellerProductPublicationActionTurn(
+  production: ConversationReplayEnvelope,
+  applicationRelease: string,
+  candidateOutput?: CandidatePlanOutput,
+  candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
+  if (production.context.message.messageType !== "text" || production.context.message.hasMedia
+    || replayPurpose(production) !== "seller_product_published" || production.decision.primaryIntent !== "product_creation") {
+    throw new Error(`Candidate replay does not support seller product publication decision ${production.decisionId}.`);
+  }
+  const steps = array(production.tools.compiledPlan).map((value) => record(value, "compiled tool step"));
+  if (steps.length !== 1 || string(steps[0]?.tool) !== "publish_seller_product" || steps[0]?.kind !== "action"
+    || steps[0]?.authorization !== "verified_seller" || steps[0]?.idempotency !== "unique_subject") {
+    throw new Error(`Candidate replay seller product publication requires one owner-bound action for decision ${production.decisionId}.`);
+  }
+  const body = production.context.message.body ?? "";
+  const proposedOutput = structuredClone(record(candidateOutput?.plan ?? production.planner.proposedOutput, candidateOutput ? "candidate planner output" : "planner proposed output"));
+  const normalized = normalizeConversationPlan(proposedOutput);
+  const recordedPlan = candidateOutput ? normalized : proposedOutput as unknown as ConversationPlan;
+  if (recordedPlan.action !== "none" || (recordedPlan.requiredTools ?? []).some((tool) => tool !== "publish_seller_product")) {
+    throw new Error(`Candidate replay seller product publication rejects unrelated candidate authority for decision ${production.decisionId}.`);
+  }
+  let plan = groundSellerProductPublicationActionPlan(recordedPlan);
+  const previousState = commerceState(production.decision.previousState, "previous state");
+  let decisionTrace = createConversationDecisionTrace(plan, body, production.decisionId);
+  const policy = applyBuyerDiscoveryDialoguePolicy({ enabled: true, message: body, currentState: previousState, trace: decisionTrace, semanticDelta: plan.semanticDelta, action: plan.action });
+  decisionTrace = policy.trace;
+  if (!policy.applied || policy.acceptedDelta?.goal.type !== "seller_product_publication_action") {
+    throw new Error(`Candidate replay seller product publication requires an accepted semantic action policy for decision ${production.decisionId}.`);
+  }
+  plan = { ...plan, requiredTools: decisionTrace.requiredTools, missingInformation: decisionTrace.missingInformation };
+  const productionResult = array(record(production.tools.trace, "tool trace").results)
+    .map((value) => record(value, "tool execution") as unknown as ConversationToolExecution)
+    .find((execution) => execution.tool === "publish_seller_product" && execution.status === "executed");
+  if (!productionResult?.result) throw new Error(`Candidate replay seller product publication requires a completed frozen action result for decision ${production.decisionId}.`);
+  const fact = structuredClone(productionResult.result) as SellerProductPublicationActionFact;
+  const authorization = fact.authorization;
+  const replayed = replayFrozenSellerAction({
+    production: { version: SELLER_ACTION_REPLAY_VERSION, tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, authorization, result: fact, resultDigest: sellerActionResultDigest(fact) },
+    candidate: { tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, actorUserId: authorization?.actorUserId ?? "", subjectId: authorization?.merchantId ?? "" },
+  });
+  const response = composeGroundedSellerActionResponse({
+    purpose: "seller_product_published", tool: "publish_seller_product", fact: replayed.result as SellerProductPublicationActionFact,
+    body: string(record(production.response.composition, "grounded response composition").body) ?? "Product published.",
+  });
+  const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), { activeGoals: commerceState(production.decision.nextState, "next state").activeGoals, now: production.createdAt });
+  const compiledPlan = compileConversationToolPlan(["publish_seller_product"]);
+  const results: ConversationToolExecution[] = [{ tool: "publish_seller_product", status: "executed", result: replayed.result }];
+  const validation = validateRequiredTools(["publish_seller_product"], ["publish_seller_product"]);
+  const failures = detectConversationFailures({ body, confidence: plan.confidence, previousState, nextState, requiresConfirmation: false, confirmationProvided: true, missingTools: [] });
+  return {
+    turn: createConversationReplayEnvelope({
+      decisionId: production.decisionId, chatSessionId: production.chatSessionId, messageEventId: production.messageEventId, createdAt: production.createdAt,
+      versions: { ...production.versions, applicationRelease, runtime: CONVERSATION_RUNTIME_VERSION, plannerProvider: candidatePlanner?.provider ?? production.versions.plannerProvider, plannerModel: candidatePlanner?.model ?? production.versions.plannerModel, plannerPrompt: candidatePlanner?.promptVersion ?? production.versions.plannerPrompt, plannerSchema: candidatePlanner?.schemaVersion ?? production.versions.plannerSchema, semanticSchema: decisionTrace.semanticDelta?.schemaVersion, dialoguePolicy: decisionTrace.dialoguePolicyVersion, toolRegistry: CONVERSATION_TOOL_REGISTRY_VERSION, responseComposer: GROUNDED_RESPONSE_COMPOSER_VERSION, candidateAdapter: CONVERSATION_CANDIDATE_ADAPTER_VERSION },
+      context: production.context, planner: { proposedOutput, effectiveOutput: plan },
+      decision: { primaryIntent: "product_creation", confidence: plan.confidence, trace: decisionTrace, previousState, nextState, failures },
+      tools: { compiledPlan, trace: { ...validation, plan: compiledPlan, results, recommendationCount: 0 } },
+      response: { state: "product_creation_published", composition: response, message: deliveryMessage(response) },
+      metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },
+    }), frozenToolFactsReused: 1,
   };
 }
 
@@ -3088,6 +3159,7 @@ function sellerProductDraftResult(execution: ConversationToolExecution | undefin
   }
   const draft: SellerProductDraftToolFact["draft"] = {
     step,
+    ...(string(draftValue.checkpointId) ? { checkpointId: string(draftValue.checkpointId) } : {}),
     ...(string(draftValue.title) ? { title: string(draftValue.title) } : {}),
     ...(string(draftValue.category) ? { category: string(draftValue.category) } : {}),
     ...(string(draftValue.description) ? { description: string(draftValue.description) } : {}),

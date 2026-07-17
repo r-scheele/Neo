@@ -16,7 +16,7 @@ export type ConversationToolKind = "read" | "action";
 export type ConversationToolAuthorization = "public" | "verified_buyer" | "verified_seller" | "pending_action" | "verified_identity" | "verified_requester";
 export type ConversationToolIdempotency = "read_only" | "pending_action" | "unique_subject" | "unique_session_requester";
 
-export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v16" as const;
+export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v17" as const;
 
 export type ConversationToolDefinition = {
   kind: ConversationToolKind;
@@ -47,6 +47,7 @@ export const CONVERSATION_TOOL_REGISTRY: Record<ConversationToolName, Conversati
   list_seller_catalogue: { kind: "read", dependencies: [], authorization: "verified_seller", idempotency: "read_only" },
   get_seller_product_draft: { kind: "read", dependencies: [], authorization: "verified_seller", idempotency: "read_only" },
   create_seller_workspace: { kind: "action", dependencies: [], authorization: "verified_identity", idempotency: "unique_subject" },
+  publish_seller_product: { kind: "action", dependencies: [], authorization: "verified_seller", idempotency: "unique_subject" },
   create_order: { kind: "action", dependencies: ["get_product_details", "check_inventory", "get_delivery_options"], authorization: "pending_action", idempotency: "pending_action" },
   initiate_payment: { kind: "action", dependencies: ["create_order"], authorization: "pending_action", idempotency: "pending_action" },
   cancel_order: { kind: "action", dependencies: ["get_order_status"], authorization: "pending_action", idempotency: "pending_action" },
@@ -388,6 +389,7 @@ export type SellerProductDraftCheckpointInput = {
   storeId?: string;
   productCreation?: {
     step: "details" | "confirm" | "completed";
+    checkpointId?: string;
     title?: string;
     category?: string;
     description?: string;
@@ -408,6 +410,7 @@ export type SellerProductDraftToolFact = {
   persistedVariantId?: string;
   draft: {
     step: "details" | "confirm";
+    checkpointId?: string;
     title?: string;
     category?: string;
     description?: string;
@@ -982,6 +985,7 @@ export async function executeConversationReadPlan(
         ...(draft.variantId ? { persistedVariantId: draft.variantId } : {}),
         draft: {
           step: draft.step,
+          ...(draft.checkpointId ? { checkpointId: draft.checkpointId } : {}),
           ...(draft.title ? { title: draft.title } : {}),
           ...(draft.category ? { category: draft.category } : {}),
           ...(draft.description ? { description: draft.description } : {}),

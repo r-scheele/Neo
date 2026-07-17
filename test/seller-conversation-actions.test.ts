@@ -5,10 +5,12 @@ import { createMerchant, createStore, createUser, merchantForOwner, storeForMerc
 import { applyBuyerDiscoveryDialoguePolicy, SEMANTIC_TURN_DELTA_VERSION } from "../src/conversation-policy";
 import { compileConversationToolPlan } from "../src/conversation-plan";
 import { composeGroundedSellerActionResponse } from "../src/conversation-response";
+import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant } from "../src/catalog";
 import { emptyCommerceSessionState, type ConversationDecisionTrace } from "../src/conversation-state";
 import { openDatabase, runMigrations } from "../src/db";
 import {
   registerSellerWorkspaceAction,
+  publishSellerProductAction,
   replayFrozenSellerAction,
   sellerActionResultDigest,
   type SellerRegistrationActionFact,
@@ -276,4 +278,82 @@ test("seller registration composition and frozen replay disclose only exact crea
     },
     candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", actorUserId: "owner-1", subjectId: "owner-1" },
   }), /result binding/i);
+});
+
+test("seller product publication is a distinct verified-seller action policy", () => {
+  assert.deepEqual(compileConversationToolPlan(["publish_seller_product"]), [{
+    tool: "publish_seller_product", kind: "action", dependencies: [], authorization: "verified_seller", idempotency: "unique_subject", requested: true,
+  }]);
+  const trace = {
+    id: "publish-policy", intents: [{ type: "seller_product_publication_action" as const, confidence: 1 }], entities: {}, proposedStateChanges: [],
+    requiredTools: ["publish_seller_product" as const], missingInformation: [], requiresConfirmation: false, confirmationProvided: true, responsePlan: "Publish the exact confirmed draft.",
+  };
+  const result = applyBuyerDiscoveryDialoguePolicy({
+    enabled: true, message: "Publish", currentState: emptyCommerceSessionState(new Date().toISOString()), trace,
+    semanticDelta: { schemaVersion: "neo-semantic-turn-delta-v2", dialogueActs: ["confirm"], goal: { operation: "continue", type: "seller_product_publication_action" }, constraints: [], reference: { type: "active_goal" }, clarification: "proceed" },
+    action: "none",
+  });
+  assert.equal(result.applied, true);
+});
+
+test("seller product publication commits product, variant, inventory, publication, and receipt once", async () => {
+  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348050000015", roles: ["merchant_owner"] });
+    const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
+    const input = { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, idempotencyKey: "seller-product:checkpoint-15", draftCheckpointId: "checkpoint-15", draft: { title: "Linen shirt", category: "fashion", description: "Breathable linen shirt", price: 2500000, stock: 4 } };
+    const first = await publishSellerProductAction(db, input);
+    const replay = await publishSellerProductAction(db, input);
+    assert.equal(first.fact.productStatus, "published");
+    assert.equal(first.fact.initialStock, 4);
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.product.id, first.product.id);
+    assert.equal((await inventoryLedgerForVariant(db, first.variant.id)).filter((entry) => entry.type === "initial_stock").length, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM product_variants"))?.count, 1);
+  } finally { await db.close(); }
+});
+
+test("seller product publication rejects wrong ownership, stale checkpoints, invalid media, and rolls back partial creation", async () => {
+  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348050000025", roles: ["merchant_owner"] });
+    const other = await createUser(db, { phoneNumber: "+2348050000035", roles: ["merchant_owner"] });
+    const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
+    const otherRegistration = await registerSellerWorkspaceAction(db, { actorUserId: other.id, actorPhoneNumber: other.phoneNumber, idempotencyKey: `seller-workspace:${other.id}` });
+    const base = { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, idempotencyKey: "seller-product:checkpoint-25", draftCheckpointId: "checkpoint-25", draft: { title: "Canvas bag", category: "fashion", description: "Strong canvas bag", price: 1800000, stock: 2 } };
+    await assert.rejects(publishSellerProductAction(db, { ...base, actorUserId: other.id }), /owner/i);
+    await assert.rejects(publishSellerProductAction(db, { ...base, storeId: otherRegistration.store.id }), /owned store/i);
+    await assert.rejects(publishSellerProductAction(db, { ...base, idempotencyKey: "seller-product:wrong-checkpoint" }), /checkpoint idempotency/i);
+    await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, title: "" } }), /title/i);
+    await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, price: 0 } }), /price/i);
+    await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, stock: 0 } }), /stock/i);
+    await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, imageUrl: "http://unsafe.test/bag.jpg" } }), /https/i);
+    const created = await publishSellerProductAction(db, base);
+    await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, stock: 3 } }), /stale|tampered/i);
+    assert.equal((await getProduct(db, created.product.id)).status, "published");
+    await db.execute("CREATE TRIGGER fail_product_variant BEFORE INSERT ON product_variants BEGIN SELECT RAISE(FAIL, 'variant failure'); END");
+    await assert.rejects(publishSellerProductAction(db, { ...base, idempotencyKey: "seller-product:rollback", draftCheckpointId: "rollback", draft: { ...base.draft, title: "Rollback item" } }), /variant failure/);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 1);
+  } finally { await db.close(); }
+});
+
+test("concurrent seller product confirmation converges on one published SKU and frozen replay has zero effects", async () => {
+  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348050000045", roles: ["merchant_owner"] });
+    const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
+    const input = { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, idempotencyKey: "seller-product:concurrent", draftCheckpointId: "concurrent", draft: { title: "Leather sandals", category: "fashion", description: "Handmade leather sandals", price: 3200000, stock: 5 } };
+    const results = await Promise.all(Array.from({ length: 6 }, () => publishSellerProductAction(db, input)));
+    assert.equal(new Set(results.map((result) => result.product.id)).size, 1);
+    assert.equal(new Set(results.map((result) => result.variant.sku)).size, 1);
+    const fact = results[0]!.fact;
+    const composition = composeGroundedSellerActionResponse({ purpose: "seller_product_published", tool: "publish_seller_product", fact, body: "Published Leather sandals with 5 in stock." });
+    assert.equal(composition.purpose, "seller_product_published");
+    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, actorUserId: owner.id, subjectId: registration.merchant.id } });
+    assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
+  } finally { await db.close(); }
 });
