@@ -56,7 +56,7 @@ import {
   normalizeConversationPlan,
   type ConversationPlan,
 } from "./whatsapp";
-import { replayFrozenSellerAction, sellerActionResultDigest, sellerReplayAuthorityDigest, SELLER_ACTION_REPLAY_VERSION, type SellerActionAuthorization, type SellerCustomerFollowUpActionFact, type SellerOrderFulfilmentActionFact, type SellerProductPublicationActionFact, type SellerProtectedHandoffActionFact, type SellerRegistrationActionFact, type SellerReplayAuthorityBinding } from "./seller-conversation-actions";
+import { replayFrozenSellerAction, sellerActionResultDigest, sellerFulfilmentReplayDigest, sellerReplayAuthorityDigest, SELLER_ACTION_REPLAY_VERSION, type SellerActionAuthorization, type SellerCustomerFollowUpActionFact, type SellerFulfilmentReplayBinding, type SellerOrderFulfilmentActionFact, type SellerProductPublicationActionFact, type SellerProtectedHandoffActionFact, type SellerRegistrationActionFact, type SellerReplayAuthorityBinding } from "./seller-conversation-actions";
 import type { SellerOrderActionIntent } from "./seller-orders";
 
 export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v20" as const;
@@ -1197,7 +1197,8 @@ function reexecuteSellerOrderFulfilmentActionTurn(
   const authorization = fact.authorization;
   const idempotencyKey = `${fact.orderId}:${fact.action}:${fact.beforeStatus}:${fact.quoteId ?? "none"}`;
   const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "order", fact.orderId);
-  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool, idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
+  const fulfilmentBinding: SellerFulfilmentReplayBinding = { orderId: fact.orderId, action: fact.action, ...(fact.quoteId ? { quoteId: fact.quoteId } : {}), ...(fact.shipmentId ? { shipmentId: fact.shipmentId } : {}), providerOutcome: fact.providerOutcome };
+  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding, fulfilmentDigest: sellerFulfilmentReplayDigest(fulfilmentBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool, idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding: structuredClone(fulfilmentBinding), fulfilmentDigest: sellerFulfilmentReplayDigest(fulfilmentBinding) } });
   const response = composeGroundedSellerActionResponse({ purpose: "seller_order_action_completed", tool: tool as `seller_order_${SellerOrderActionIntent}`, fact: replayed.result as SellerOrderFulfilmentActionFact, body: string(record(production.response.composition, "grounded response composition").body) ?? "Seller order action completed." });
   const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), { activeGoals: commerceState(production.decision.nextState, "next state").activeGoals, now: production.createdAt });
   const compiledPlan = compileConversationToolPlan([tool as NonNullable<ConversationPlan["requiredTools"]>[number]]);

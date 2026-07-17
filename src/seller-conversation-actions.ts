@@ -87,6 +87,12 @@ export type SellerOrderFulfilmentActionFact = {
   shipmentId?: string;
   shipmentStatus?: string;
   providerOutcome: "not_contacted" | "quote_recorded" | "queued" | "confirmed";
+  completionEvidence?: {
+    kind: "shipment_delivered";
+    shipmentId: string;
+    shipmentStatus: "delivered";
+    providerReferenceDigest: string;
+  };
 };
 
 export type SellerCustomerFollowUpActionFact = {
@@ -125,6 +131,14 @@ export type SellerReplayAuthorityBinding = {
   actorUserId: string;
   subjectType: "user" | "merchant" | "order" | "buyer";
   subjectId: string;
+};
+
+export type SellerFulfilmentReplayBinding = {
+  orderId: string;
+  action: SellerOrderFulfilmentAction;
+  quoteId?: string;
+  shipmentId?: string;
+  providerOutcome: SellerOrderFulfilmentActionFact["providerOutcome"];
 };
 
 type ActionReceiptRow = {
@@ -387,6 +401,13 @@ export async function executeSellerOrderFulfilmentAction(
     if (payment?.status !== "confirmed" || !["paid", "accepted", "preparing", "ready_for_dispatch", "delivered"].includes(before.status)) {
       throw new Error("Seller fulfilment requires a confirmed buyer payment and current paid order state.");
     }
+    const shipmentBefore = await shipmentForOrder(db, orderId);
+    if (input.action === "complete_order" && (!shipmentBefore
+      || shipmentBefore.orderId !== before.id
+      || before.shipmentId !== shipmentBefore.id
+      || shipmentBefore.status !== "delivered")) {
+      throw new Error("Seller completion requires synchronized provider-evidenced delivered shipment state. Pickup completion needs a separate authorized pickup policy.");
+    }
     const quote = await latestPendingShipmentQuote(db, orderId);
     if (input.expectedQuoteId !== undefined && quote?.id !== input.expectedQuoteId) throw new Error("Seller dispatch quote is stale or changed.");
     const now = (input.now ?? new Date()).toISOString();
@@ -411,6 +432,12 @@ export async function executeSellerOrderFulfilmentAction(
         beforeStatus: before.status, afterStatus: after.status, ...(payment ? { paymentStatus: payment.status } : {}),
         ...(currentQuote ? { quoteId: currentQuote.id, quoteStatus: currentQuote.status } : {}),
         ...(shipment ? { shipmentId: shipment.id, shipmentStatus: shipment.status } : {}), providerOutcome,
+        ...(input.action === "complete_order" && shipmentBefore ? { completionEvidence: {
+          kind: "shipment_delivered" as const,
+          shipmentId: shipmentBefore.id,
+          shipmentStatus: "delivered" as const,
+          providerReferenceDigest: sha256(shipmentBefore.providerReference),
+        } } : {}),
       };
       await db.transaction(async (transaction) => {
         await transaction.execute("UPDATE conversation_action_receipts SET result_json = $1, status = 'completed', updated_at = $2 WHERE id = $3 AND status = 'processing'", [canonicalJson(fact), now, receiptId]);
@@ -522,6 +549,10 @@ export function sellerReplayAuthorityDigest(binding: SellerReplayAuthorityBindin
   return sha256(canonicalJson(binding));
 }
 
+export function sellerFulfilmentReplayDigest(binding: SellerFulfilmentReplayBinding): string {
+  return sha256(canonicalJson(binding));
+}
+
 export function replayFrozenSellerAction(input: {
   production: {
     version: typeof SELLER_ACTION_REPLAY_VERSION;
@@ -531,6 +562,8 @@ export function replayFrozenSellerAction(input: {
     authorityBinding: SellerReplayAuthorityBinding;
     authorityDigest: string;
     checkpointBinding?: { id: string; version: string; digest: string };
+    fulfilmentBinding?: SellerFulfilmentReplayBinding;
+    fulfilmentDigest?: string;
     result: SellerActionFact;
     resultDigest: string;
   };
@@ -540,6 +573,8 @@ export function replayFrozenSellerAction(input: {
     authorityBinding: SellerReplayAuthorityBinding;
     authorityDigest: string;
     checkpointBinding?: { id: string; version: string; digest: string };
+    fulfilmentBinding?: SellerFulfilmentReplayBinding;
+    fulfilmentDigest?: string;
   };
   effects?: { database?: () => void; provider?: () => void };
 }): {
@@ -610,12 +645,30 @@ export function replayFrozenSellerAction(input: {
     }
   } else if (production.tool.startsWith("seller_order_")) {
     const fact = production.result as SellerOrderFulfilmentActionFact;
+    if (!production.fulfilmentBinding || !candidate.fulfilmentBinding
+      || sellerFulfilmentReplayDigest(production.fulfilmentBinding) !== production.fulfilmentDigest
+      || sellerFulfilmentReplayDigest(candidate.fulfilmentBinding) !== candidate.fulfilmentDigest
+      || canonicalJson(production.fulfilmentBinding) !== canonicalJson(candidate.fulfilmentBinding)
+      || production.fulfilmentBinding.orderId !== fact.orderId
+      || production.fulfilmentBinding.action !== fact.action
+      || production.fulfilmentBinding.quoteId !== fact.quoteId
+      || production.fulfilmentBinding.shipmentId !== fact.shipmentId
+      || production.fulfilmentBinding.providerOutcome !== fact.providerOutcome) {
+      throw new Error("Seller fulfilment replay evidence binding is invalid.");
+    }
     if (production.authorization.kind !== "verified_seller" || fact.authorization.kind !== "verified_seller"
       || fact.authorization.actorUserId !== actorUserId || fact.authorization.merchantOwnerUserId !== actorUserId
       || fact.authorization.merchantId !== subjectId || fact.merchantId !== subjectId
       || production.authorityBinding.subjectType !== "order" || production.authorityBinding.subjectId !== fact.orderId
       || !fact.orderId?.trim() || !fact.orderNumber?.trim() || production.tool !== `seller_order_${fact.action}`) {
       throw new Error("Seller order fulfilment replay result binding is invalid.");
+    }
+    if (fact.action === "complete_order" && (!fact.completionEvidence
+      || fact.completionEvidence.kind !== "shipment_delivered"
+      || fact.completionEvidence.shipmentId !== fact.shipmentId
+      || fact.completionEvidence.shipmentStatus !== "delivered"
+      || !/^[0-9a-f]{64}$/i.test(fact.completionEvidence.providerReferenceDigest))) {
+      throw new Error("Seller order completion replay evidence is invalid.");
     }
   } else if (production.tool === "queue_seller_customer_follow_up") {
     const fact = production.result as SellerCustomerFollowUpActionFact;
@@ -665,7 +718,10 @@ function parseSellerProtectedHandoffFact(value: string): SellerProtectedHandoffA
 function parseSellerOrderFulfilmentFact(value: string): SellerOrderFulfilmentActionFact {
   const fact = JSON.parse(value) as SellerOrderFulfilmentActionFact;
   if (fact.authorization?.kind !== "verified_seller" || !fact.orderId?.trim() || !fact.merchantId?.trim()
-    || !fact.beforeStatus?.trim() || !fact.afterStatus?.trim()) throw new Error("Seller fulfilment receipt result is invalid.");
+    || !fact.beforeStatus?.trim() || !fact.afterStatus?.trim()
+    || fact.action === "complete_order" && (!fact.completionEvidence || fact.completionEvidence.shipmentId !== fact.shipmentId || fact.completionEvidence.shipmentStatus !== "delivered")) {
+    throw new Error("Seller fulfilment receipt result is invalid.");
+  }
   return fact;
 }
 

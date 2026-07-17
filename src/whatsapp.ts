@@ -113,7 +113,7 @@ import {
 } from "./conversation-response";
 import { groupDealPageByCode, type GroupDealPage } from "./group-deals";
 import { BuyerGroupDealActionError, confirmGroupDealParticipation, stageGroupDealParticipation } from "./buyer-conversation-actions";
-import { executeSellerOrderFulfilmentAction, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction } from "./seller-conversation-actions";
+import { executeSellerOrderFulfilmentAction, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction, type SellerOrderFulfilmentActionFact } from "./seller-conversation-actions";
 import {
   BuyerOrderRemedyError,
   buyerOrderCancellationEligibility,
@@ -3043,8 +3043,8 @@ async function advanceSellerOrders(
       logisticsDeliveryMode: input.logisticsDeliveryMode,
       traceId: input.traceId,
     });
-    const reply = await sellerOrderActionReply(db, input, merchant, result.order, action);
-    const body = await sellerOrderActionBody(db, result.order, action);
+    const reply = await sellerOrderActionReply(db, input, merchant, result.order, action, result.fact);
+    const body = await sellerOrderActionBody(db, result.order, action, result.fact);
     return {
       ...reply,
       responseComposition: composeGroundedSellerActionResponse({ purpose: "seller_order_action_completed", tool: `seller_order_${action}`, fact: result.fact, body }),
@@ -3184,9 +3184,10 @@ async function sellerOrderActionReply(
   merchant: MerchantRecord,
   order: OrderRecord,
   action: SellerOrderActionIntent,
+  fact: SellerOrderFulfilmentActionFact,
 ): Promise<{ sellerOrders: SellerOrdersMetadata; state: string; outboundMessage: MessageEventRecord; merchant: MerchantRecord; order: OrderRecord }> {
   const nextAction = nextSellerOrderAction(order, await latestPendingShipmentQuote(db, order.id));
-  const body = await sellerOrderActionBody(db, order, action);
+  const body = await sellerOrderActionBody(db, order, action, fact);
 
   return {
     sellerOrders: {
@@ -9127,8 +9128,16 @@ function sellerFollowUpTemplateLabel(template: SellerFollowUpTemplate): string {
   }[template];
 }
 
-async function sellerOrderActionBody(db: AppDatabase, order: OrderRecord, action: SellerOrderActionIntent): Promise<string> {
+async function sellerOrderActionBody(db: AppDatabase, order: OrderRecord, action: SellerOrderActionIntent, fact: SellerOrderFulfilmentActionFact): Promise<string> {
   const shipment = await shipmentForOrder(db, order.id);
+
+  if (action === "confirm_dispatch" && fact.providerOutcome === "queued") {
+    return `Dispatch booking for ${order.orderNumber} is queued. Courier confirmation and tracking are not available yet.`;
+  }
+
+  if (action === "confirm_dispatch" && fact.providerOutcome === "confirmed" && shipment) {
+    return `Courier dispatch is confirmed for ${order.orderNumber}. Tracking: ${shipment.trackingNumber}.`;
+  }
 
   if (action === "request_dispatch" && shipment) {
     return `Dispatch requested for ${order.orderNumber}. Tracking: ${shipment.trackingNumber}.`;

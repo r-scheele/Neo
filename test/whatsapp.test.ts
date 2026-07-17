@@ -4271,9 +4271,11 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.match(quoted.outboundMessage?.body ?? "", /Delivery quote:/);
     assert.match(quoted.outboundMessage?.body ?? "", /Next action: Confirm dispatch/);
 
-    const dispatched = await ingestMockWhatsApp(db, "wa-event-seller-orders-7", "Confirm dispatch");
-    assert.ok(await shipmentForOrder(db, confirmed.order.id));
-    assert.match(dispatched.outboundMessage?.body ?? "", /Dispatch confirmed done/);
+    const dispatched = await ingestMockWhatsApp(db, "wa-event-seller-orders-7", "Confirm dispatch", "+2348011111111", { logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    assert.equal(await shipmentForOrder(db, confirmed.order.id), undefined);
+    assert.match(dispatched.outboundMessage?.body ?? "", /booking.*queued/i);
+    assert.match(dispatched.outboundMessage?.body ?? "", /not available yet/i);
+    assert.doesNotMatch(dispatched.outboundMessage?.body ?? "", /dispatch is confirmed|tracking:/i);
   });
 });
 
@@ -5952,6 +5954,8 @@ async function ingestMockWhatsApp(
     assistantDialoguePolicyEnabled?: boolean;
     assistantGroundedResponseEnabled?: boolean;
     messageType?: "text" | "image" | "audio" | "interactive" | "template" | "flow";
+    logisticsProvider?: LogisticsProvider;
+    logisticsDeliveryMode?: "direct" | "outbox";
   } = {},
 ) {
   const rawBody = mockInboundBody({
@@ -5970,6 +5974,8 @@ async function ingestMockWhatsApp(
     assistantDialoguePolicyEnabled: options.assistantDialoguePolicyEnabled,
     assistantGroundedResponseEnabled: options.assistantGroundedResponseEnabled,
     identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
+    logisticsProvider: options.logisticsProvider,
+    logisticsDeliveryMode: options.logisticsDeliveryMode,
     rawBody,
     signature: createMockWhatsAppSignature(rawBody),
   });

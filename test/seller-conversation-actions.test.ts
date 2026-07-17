@@ -18,13 +18,14 @@ import {
   openSellerProtectedHandoffAction,
   replayFrozenSellerAction,
   sellerActionResultDigest,
+  sellerFulfilmentReplayDigest,
   sellerReplayAuthorityDigest,
   type SellerRegistrationActionFact,
   type SellerReplayAuthorityBinding,
 } from "../src/seller-conversation-actions";
 import { createOrderFromVariant } from "../src/orders";
 import { initiatePayment, processPaymentWebhook } from "../src/payments";
-import { mockLogisticsProvider } from "../src/shipments";
+import { deliverShipmentBookingCommand, mockLogisticsProvider, processTrackingWebhook } from "../src/shipments";
 import { mockWhatsAppProvider } from "../src/whatsapp";
 
 function registrationTrace(): ConversationDecisionTrace {
@@ -496,13 +497,25 @@ test("seller fulfilment actions advance one paid merchant-owned state at a time 
     assert.equal(queuedReplay.replayed, true);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_id = $1", [quoted.fact.quoteId]))?.count, 1);
     await db.execute("UPDATE orders SET status = 'delivered' WHERE id = $1", [order.id]);
+    await assert.rejects(executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "complete_order", expectedOrderStatus: "delivered", idempotencyKey: `seller-order:${order.id}:complete-without-shipment` }), /provider-evidenced delivered shipment/i);
+    await db.execute("UPDATE orders SET status = 'ready_for_dispatch' WHERE id = $1", [order.id]);
+    const bookingCommand = await claimNextOutboxCommand(db, "seller-logistics-worker", { now: new Date().toISOString() });
+    assert.equal(bookingCommand?.commandType, "logistics_book");
+    const booking = await deliverShipmentBookingCommand(db, bookingCommand as Parameters<typeof deliverShipmentBookingCommand>[1], mockLogisticsProvider);
+    await completeOutboxCommand(db, bookingCommand!.id, booking);
+    await processTrackingWebhook(db, { payload: { eventId: "seller-fulfilment-delivered", trackingNumber: booking.response.trackingNumber, status: "delivered", description: "Delivered to buyer" } });
     const completed = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "complete_order", expectedOrderStatus: "delivered", idempotencyKey: `seller-order:${order.id}:complete` });
     assert.equal(completed.order.status, "completed");
+    assert.equal(completed.fact.completionEvidence?.shipmentStatus, "delivered");
     const composition = composeGroundedSellerActionResponse({ purpose: "seller_order_action_completed", tool: "seller_order_complete_order", fact: completed.fact, body: `Order ${completed.order.orderNumber} completed.` });
     assert.equal(composition.purpose, "seller_order_action_completed");
     const authorityBinding = replayAuthority("fulfilment-session", owner.id, "order", order.id);
-    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorization: completed.fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: completed.fact, resultDigest: sellerActionResultDigest(completed.fact) }, candidate: { tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
+    const fulfilmentBinding = { orderId: completed.fact.orderId, action: completed.fact.action, ...(completed.fact.quoteId ? { quoteId: completed.fact.quoteId } : {}), ...(completed.fact.shipmentId ? { shipmentId: completed.fact.shipmentId } : {}), providerOutcome: completed.fact.providerOutcome };
+    const production = { version: "neo-seller-action-replay-v1" as const, tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorization: completed.fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding, fulfilmentDigest: sellerFulfilmentReplayDigest(fulfilmentBinding), result: completed.fact, resultDigest: sellerActionResultDigest(completed.fact) };
+    const replay = replayFrozenSellerAction({ production, candidate: { tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding: structuredClone(fulfilmentBinding), fulfilmentDigest: sellerFulfilmentReplayDigest(fulfilmentBinding) } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
+    const tamperedFulfilment = { ...fulfilmentBinding, shipmentId: "other-shipment" };
+    assert.throws(() => replayFrozenSellerAction({ production, candidate: { tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding: tamperedFulfilment, fulfilmentDigest: sellerFulfilmentReplayDigest(tamperedFulfilment) } }), /evidence binding/i);
   } finally { await db.close(); }
 });
 
