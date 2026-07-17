@@ -9,8 +9,52 @@ import {
   composeGroundedSellerCustomerResponse,
   composeGroundedSellerWorkspaceStatusResponse,
   composeGroundedSellerProductResponse,
+  composeGroundedPrivacyDeletionResponse,
   composeGroundedWorkflowResponse,
 } from "../src/conversation-response";
+
+test("privacy intake composer distinguishes intake from deletion completion and keeps retention copy", () => {
+  const fact = {
+    authorization: {
+      kind: "verified_identity" as const,
+      chatSessionId: "session-1",
+      sessionUserId: "buyer-1",
+      actorUserId: "buyer-1",
+      subjectUserId: "buyer-1",
+    },
+    privacyRequestId: "privacy-1",
+    confirmationReference: "NEO-PRIV-0123456789ABCDEF",
+    status: "pending" as const,
+    duplicate: false,
+    expectedHandling: "admin_review_required" as const,
+    retentionDisclosure: "Some transaction, dispute, fraud-prevention, audit, or legal records may need to be retained.",
+  };
+  const response = composeGroundedPrivacyDeletionResponse({
+    fact,
+  });
+  assert.equal(response.purpose, "privacy_deletion_intake_recorded");
+  assert.equal(response.surface, "cta_url");
+  assert.equal(response.nextStep, "review_privacy_deletion_policy");
+  assert.match(response.body, /request is recorded/i);
+  assert.match(response.body, /does not mean your data has already been deleted/i);
+  assert.match(response.body, /may need to be retained/i);
+
+  assert.throws(
+    () => composeGroundedPrivacyDeletionResponse({
+      fact: {
+        ...fact,
+        authorization: {
+          kind: "verified_identity",
+          chatSessionId: "session-1",
+          sessionUserId: "buyer-1",
+          actorUserId: "buyer-1",
+          subjectUserId: "buyer-2",
+        },
+      },
+    }),
+    /verified subject/i,
+  );
+});
 
 test("grounded composer builds result copy only from registered search facts", () => {
   const response = composeGroundedBuyerDiscoveryResponse({

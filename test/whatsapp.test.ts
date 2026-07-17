@@ -1009,6 +1009,8 @@ test("WhatsApp data deletion requests are durable, audited, and idempotent", asy
     const first = await ingestMockWhatsApp(db, "wa-event-privacy-1", "Delete my Neo data", phoneNumber, {
       intent: "privacy_request",
       roleContext: "buyer",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
     });
     const stored = await privacyDeletionRequestForPhone(db, phoneNumber);
 
@@ -1017,25 +1019,62 @@ test("WhatsApp data deletion requests are durable, audited, and idempotent", asy
     assert.equal(first.session.state, "privacy_request_recorded");
     assert.equal(first.privacyRequest?.id, stored.id);
     assert.match(first.outboundMessage?.body ?? "", new RegExp(stored.confirmationCode));
-    const firstDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string }>(
-      "SELECT required_tools_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
+    const firstDecision = await db.queryOne<{ id: string; semantic_delta_json: string | null; dialogue_policy_applied: number; required_tools_json: string; tool_results_json: string; response_composition_json: string | null }>(
+      "SELECT id, semantic_delta_json, dialogue_policy_applied, required_tools_json, tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
       [first.message.id],
     );
     assert.ok(firstDecision);
     assert.deepEqual(JSON.parse(firstDecision.required_tools_json), ["record_privacy_request"]);
     assert.deepEqual((JSON.parse(firstDecision.tool_results_json) as { executed: string[]; missing: string[] }).executed, ["record_privacy_request"]);
     assert.deepEqual((JSON.parse(firstDecision.tool_results_json) as { missing: string[] }).missing, []);
+    assert.equal(JSON.parse(firstDecision.semantic_delta_json ?? "{}").goal.type, "privacy_deletion_intake");
+    assert.equal(firstDecision.dialogue_policy_applied, 1);
+    const privacyFact = (JSON.parse(firstDecision.tool_results_json) as { results: Array<{ result?: { authorization?: { chatSessionId?: string; actorUserId?: string; subjectUserId?: string }; confirmationReference?: string; expectedHandling?: string } }> }).results[0]?.result;
+    assert.deepEqual(privacyFact?.authorization, {
+      kind: "verified_identity",
+      chatSessionId: first.session.id,
+      sessionUserId: first.session.userId,
+      actorUserId: first.session.userId,
+      subjectUserId: first.session.userId,
+    });
+    assert.equal(privacyFact?.confirmationReference, stored.confirmationCode);
+    assert.equal(privacyFact?.expectedHandling, "admin_review_required");
+    const composition = JSON.parse(firstDecision.response_composition_json ?? "{}") as { purpose?: string; surface?: string; body?: string };
+    assert.equal(composition.purpose, "privacy_deletion_intake_recorded");
+    assert.equal(composition.surface, "cta_url");
+    assert.match(composition.body ?? "", /does not mean your data has already been deleted/i);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_type = 'privacy_request' AND action = 'privacy_request.opened'"))?.count, 1);
 
     const repeated = await ingestMockWhatsApp(db, "wa-event-privacy-2", "Delete my Neo data", phoneNumber, {
       intent: "privacy_request",
       roleContext: "buyer",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
     });
 
     assert.equal(repeated.privacyRequest?.id, stored.id);
     assert.match(repeated.outboundMessage?.body ?? "", /already open/);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 1);
+
+    const trace = await loadConversationReplayTrace(db, first.session.id);
+    const bounded = { ...trace, turns: trace.turns.filter((turn) => turn.decisionId === firstDecision.id) };
+    const replayed = reexecuteConversationReplayTrace(bounded, { applicationRelease: "privacy-intake-candidate-v1" });
+    assert.equal(replayed.coverage.databaseReads, 0);
+    assert.equal(replayed.coverage.databaseWrites, 0);
+    assert.equal(replayed.coverage.providerCalls, 0);
+    assert.equal(replayed.trace.turns[0]?.response.composition && (replayed.trace.turns[0]!.response.composition as { purpose?: string }).purpose, "privacy_deletion_intake_recorded");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 1);
+
+    const tampered = structuredClone(bounded);
+    const tamperedTrace = tampered.turns[0]!.tools.trace as { results: Array<{ result?: { authorization?: { subjectUserId?: string } } }> };
+    tamperedTrace.results[0]!.result!.authorization!.subjectUserId = "another-user";
+    const { integritySha256: _integritySha256, schemaVersion: _schemaVersion, ...tamperedUnsigned } = tampered.turns[0]!;
+    tampered.turns[0] = createConversationReplayEnvelope(tamperedUnsigned);
+    assert.throws(
+      () => reexecuteConversationReplayTrace(tampered, { applicationRelease: "privacy-intake-candidate-v2" }),
+      /invalid or unbound privacy authorization evidence/i,
+    );
   });
 });
 

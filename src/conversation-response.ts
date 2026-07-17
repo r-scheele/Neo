@@ -1,5 +1,5 @@
 import type { SemanticTurnDelta } from "./conversation-policy";
-import type { OrderStatusToolFact, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerPayoutSummaryToolFact, SellerProductDraftToolFact, SellerWorkspaceStatusToolFact } from "./conversation-plan";
+import type { OrderStatusToolFact, PrivacyDeletionActionFact, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerPayoutSummaryToolFact, SellerProductDraftToolFact, SellerWorkspaceStatusToolFact } from "./conversation-plan";
 
 export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v3" as const;
 
@@ -55,6 +55,8 @@ export type GroundedResponsePurpose =
   | "seller_product_draft"
   | "seller_product_stale"
   | "seller_product_access_denied"
+  | "privacy_deletion_intake_recorded"
+  | "privacy_deletion_intake_duplicate"
   | "goal_completed"
   | "goal_abandoned"
   | "goal_terminal_unavailable"
@@ -91,7 +93,8 @@ export type GroundedResponseRecovery =
   | "choose_seller_customer"
   | "restart_seller_customer_read"
   | "restart_seller_workspace_status_read"
-  | "restart_seller_product_read";
+  | "restart_seller_product_read"
+  | "review_privacy_deletion_policy";
 
 export type GroundedResponseNextStep =
   | "none"
@@ -123,7 +126,8 @@ export type GroundedResponseNextStep =
   | "review_seller_customer"
   | "review_seller_workspace"
   | "review_seller_catalogue"
-  | "resume_seller_product_draft";
+  | "resume_seller_product_draft"
+  | "review_privacy_deletion_policy";
 
 export type GroundedResponseSurface = "text" | "category_list" | "option_list" | "product_list" | "image" | "cta_url" | "flow" | "buttons";
 
@@ -204,6 +208,34 @@ export function composeGroundedWorkflowResponse(input: GroundedWorkflowResponseI
     nextStep: input.nextStep,
     surface: input.surface,
     body,
+  };
+}
+
+export function composeGroundedPrivacyDeletionResponse(input: { fact: PrivacyDeletionActionFact }): GroundedBuyerDiscoveryResponse {
+  const { fact } = input;
+  const authorization = fact.authorization;
+  if (authorization.kind !== "verified_identity"
+    || !authorization.chatSessionId
+    || authorization.actorUserId !== authorization.sessionUserId
+    || authorization.actorUserId !== authorization.subjectUserId) {
+    throw new Error("Grounded privacy deletion intake requires an exact verified subject.");
+  }
+  if (!/^NEO-PRIV-[A-F0-9]{16}$/.test(fact.confirmationReference)
+    || (fact.status !== "pending" && fact.status !== "in_review")
+    || fact.expectedHandling !== "admin_review_required"
+    || !/retain/i.test(fact.retentionDisclosure)) {
+    throw new Error("Grounded privacy deletion intake requires current request and retention evidence.");
+  }
+  const purpose = fact.duplicate ? "privacy_deletion_intake_duplicate" : "privacy_deletion_intake_recorded";
+  const prefix = fact.duplicate ? "Your deletion request is already open" : "Your deletion request is recorded";
+  return {
+    version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+    purpose,
+    groundedFacts: [{ source: "tool", sourceId: "record_privacy_request", kind: "authorized_privacy_deletion_intake", value: fact }],
+    recovery: "review_privacy_deletion_policy",
+    nextStep: "review_privacy_deletion_policy",
+    surface: "cta_url",
+    body: `${prefix}. Reference ${fact.confirmationReference}. This records an intake request for admin review; it does not mean your data has already been deleted. Neo normally reviews eligible requests within 30 days. ${fact.retentionDisclosure}`,
   };
 }
 

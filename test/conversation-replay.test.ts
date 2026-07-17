@@ -115,7 +115,7 @@ test("persists an immutable redacted replay envelope and validates it offline wi
     const candidate = reexecuteConversationReplayTrace(trace, { applicationRelease: "release-candidate-1" });
     assert.equal(candidate.trace.turns.length, 1);
     assert.equal(candidate.trace.turns[0]?.versions.applicationRelease, "release-candidate-1");
-    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v13");
+    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v14");
     assert.equal(candidate.coverage.turnsReexecuted, 1);
     assert.equal(candidate.coverage.providerCalls, 0);
     assert.equal(candidate.coverage.databaseReads, 0);
@@ -315,7 +315,7 @@ test("replays verified-buyer saved-cart recovery from exact frozen facts without
     assert.ok(productionTurn);
     const boundedTrace = { ...trace, turns: [productionTurn] };
     const candidate = reexecuteConversationReplayTrace(boundedTrace, { applicationRelease: "buyer-pre-action-candidate-v1" });
-    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v13");
+    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v14");
     assert.equal(candidate.coverage.frozenToolFactsReused, 2);
     assert.equal(candidate.coverage.databaseReads, 0);
     assert.equal(candidate.coverage.databaseWrites, 0);
@@ -446,7 +446,7 @@ test("candidate runtime replays verified-buyer order tracking without database a
     assert.equal((candidate.trace.turns[0]?.response.composition as { purpose?: string }).purpose, "order_tracking_result");
     assert.equal(candidate.trace.turns[0]?.response.message?.body, production.turns[0]?.response.message?.body);
     assert.deepEqual(candidate.diff.differences, [{ turn: 1, layer: "versions" }]);
-    assert.equal(candidate.coverage.scope, "grounded_authorization_aware_read_replay");
+    assert.equal(candidate.coverage.scope, "grounded_authorization_aware_replay");
     assert.equal(candidate.coverage.frozenToolFactsReused, 1);
     assert.equal(candidate.coverage.databaseReads, 0);
     assert.equal(candidate.coverage.databaseWrites, 0);
@@ -1042,7 +1042,7 @@ test("candidate runtime reexecutes a direct result selection from the immediatel
     assert.equal((production.turns[1]?.response.composition as { purpose?: string }).purpose, "product_selected");
 
     const candidate = reexecuteConversationReplayTrace(production, { applicationRelease: "selection-candidate-v1" });
-    assert.equal(candidate.coverage.scope, "grounded_authorization_aware_read_replay");
+    assert.equal(candidate.coverage.scope, "grounded_authorization_aware_replay");
     assert.equal(candidate.coverage.turnsReexecuted, 2);
     assert.equal(candidate.coverage.frozenToolFactsReused, 2);
     assert.deepEqual(candidate.diff.differences, [
@@ -1117,7 +1117,7 @@ test("candidate runtime reexecutes a direct result selection from the immediatel
     assert.equal(contextResult.session.state, "buyer_product_selected");
     const contextProduction = await loadConversationReplayTrace(db, search.session.id);
     const contextCandidate = reexecuteConversationReplayTrace(contextProduction, { applicationRelease: "selection-context-candidate-v1" });
-    assert.equal(contextCandidate.coverage.scope, "grounded_authorization_aware_read_replay");
+    assert.equal(contextCandidate.coverage.scope, "grounded_authorization_aware_replay");
     assert.equal((contextCandidate.trace.turns[2]?.response.composition as { purpose?: string }).purpose, "product_context");
     assert.equal(contextCandidate.trace.turns[2]?.response.message?.messageType, "text");
     assert.equal(contextCandidate.trace.turns[2]?.response.message?.body, contextProduction.turns[2]?.response.message?.body);

@@ -15,7 +15,7 @@ export type ConversationToolKind = "read" | "action";
 export type ConversationToolAuthorization = "public" | "verified_buyer" | "verified_seller" | "pending_action" | "verified_identity";
 export type ConversationToolIdempotency = "read_only" | "pending_action" | "unique_subject";
 
-export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v13" as const;
+export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v14" as const;
 
 export type ConversationToolDefinition = {
   kind: ConversationToolKind;
@@ -144,6 +144,24 @@ export type BuyerReadAuthorization = {
   chatSessionId: string;
   actorUserId: string;
   subjectBuyerId: string;
+};
+
+export type VerifiedIdentityActionAuthorization = {
+  kind: "verified_identity";
+  chatSessionId: string;
+  sessionUserId: string;
+  actorUserId: string;
+  subjectUserId: string;
+};
+
+export type PrivacyDeletionActionFact = {
+  authorization: VerifiedIdentityActionAuthorization;
+  privacyRequestId: string;
+  confirmationReference: string;
+  status: "pending" | "in_review";
+  duplicate: boolean;
+  expectedHandling: "admin_review_required";
+  retentionDisclosure: string;
 };
 
 export type BuyerSavedCartToolFact = {
@@ -478,7 +496,7 @@ export type ConversationToolResult =
   | { orderId: string; orderNumber: string }
   | { paymentId: string; orderId: string; paymentStatus: string; provider: string }
   | { orderId: string; orderNumber: string; orderStatus: string; alreadyApplied: boolean; providerRefund?: "not_initiated" }
-  | { privacyRequestId: string; status: string; duplicate: boolean };
+  | PrivacyDeletionActionFact;
 
 export type ConversationToolExecution = {
   tool: ConversationToolName;
@@ -539,7 +557,10 @@ export type RegisteredConversationActionAuthorization =
     }
   | {
       kind: "verified_identity";
+      chatSessionId: string;
+      sessionUserId: string;
       actorUserId: string;
+      subjectUserId: string;
       idempotencyKey: string;
     }
   | {
@@ -1183,6 +1204,17 @@ export async function executeRegisteredConversationAction<T>(input: {
   }
   if (!input.authorization.actorUserId.trim() || !input.authorization.idempotencyKey.trim()) {
     throw new Error(`${input.tool} requires an actor and idempotency key.`);
+  }
+  if (definition.authorization === "verified_identity") {
+    if (input.authorization.kind !== "verified_identity"
+      || !input.authorization.chatSessionId.trim()
+      || input.authorization.actorUserId !== input.authorization.sessionUserId
+      || input.authorization.actorUserId !== input.authorization.subjectUserId) {
+      throw new Error(`${input.tool} requires the exact verified session subject.`);
+    }
+    if (input.authorization.idempotencyKey !== `privacy-deletion:${input.authorization.subjectUserId}`) {
+      throw new Error(`${input.tool} requires a stable subject idempotency key.`);
+    }
   }
   if (definition.idempotency === "pending_action") {
     if (input.authorization.kind !== "pending_action"

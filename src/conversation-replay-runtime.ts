@@ -1,4 +1,4 @@
-import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY, CONVERSATION_TOOL_REGISTRY_VERSION, type BuyerCartMutationToolFact, type BuyerCheckoutOrderToolFact, type BuyerCheckoutPaymentToolFact, type BuyerCheckoutQuoteAcceptanceToolFact, type BuyerOrderRemedyActionToolFact, type BuyerOrderReviewActionToolFact, type BuyerPendingCheckoutToolFact, type BuyerSavedCartToolFact, type CatalogueToolFact, type ConversationToolExecution, type GroupDealParticipationToolFact, type GroupDealToolFact, type OrderStatusToolFact, type SellerCatalogueItemToolFact, type SellerCatalogueListToolFact, type SellerCustomerDetailToolFact, type SellerCustomerListToolFact, type SellerCustomerSummaryToolFact, type SellerOrderDetailToolFact, type SellerOrderListToolFact, type SellerPayoutSummaryToolFact, type SellerProductDraftToolFact, type SellerWorkspaceStatusToolFact } from "./conversation-plan";
+import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY, CONVERSATION_TOOL_REGISTRY_VERSION, type BuyerCartMutationToolFact, type BuyerCheckoutOrderToolFact, type BuyerCheckoutPaymentToolFact, type BuyerCheckoutQuoteAcceptanceToolFact, type BuyerOrderRemedyActionToolFact, type BuyerOrderReviewActionToolFact, type BuyerPendingCheckoutToolFact, type BuyerSavedCartToolFact, type CatalogueToolFact, type ConversationToolExecution, type GroupDealParticipationToolFact, type GroupDealToolFact, type OrderStatusToolFact, type PrivacyDeletionActionFact, type SellerCatalogueItemToolFact, type SellerCatalogueListToolFact, type SellerCustomerDetailToolFact, type SellerCustomerListToolFact, type SellerCustomerSummaryToolFact, type SellerOrderDetailToolFact, type SellerOrderListToolFact, type SellerPayoutSummaryToolFact, type SellerProductDraftToolFact, type SellerWorkspaceStatusToolFact } from "./conversation-plan";
 import { applyBuyerDiscoveryDialoguePolicy, DIALOGUE_POLICY_VERSION, type BuyerDiscoveryOutcomeContext } from "./conversation-policy";
 import {
   createConversationReplayEnvelope,
@@ -17,6 +17,7 @@ import {
   composeGroundedSellerCustomerResponse,
   composeGroundedSellerWorkspaceStatusResponse,
   composeGroundedSellerProductResponse,
+  composeGroundedPrivacyDeletionResponse,
   composeGroundedWorkflowResponse,
   GROUNDED_RESPONSE_COMPOSER_VERSION,
   type GroundedBuyerDiscoveryResponse,
@@ -42,11 +43,12 @@ import {
   groundBuyerPreActionReadPlan,
   groundSellerWorkspaceStatusReadPlan,
   groundSellerProductReadPlan,
+  groundPrivacyDeletionIntakePlan,
   normalizeConversationPlan,
   type ConversationPlan,
 } from "./whatsapp";
 
-export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v13" as const;
+export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v14" as const;
 export const CONVERSATION_CANDIDATE_PLAN_BUNDLE_VERSION = "neo-conversation-candidate-plans-v1" as const;
 
 export type ConversationCandidatePlanBundle = {
@@ -70,7 +72,7 @@ export type ConversationCandidateReplayResult = {
   diff: ConversationReplayDiff;
   coverage: {
     adapterVersion: typeof CONVERSATION_CANDIDATE_ADAPTER_VERSION;
-    scope: "grounded_authorization_aware_read_replay";
+    scope: "grounded_authorization_aware_replay";
     turnsReexecuted: number;
     frozenToolFactsReused: number;
     providerCalls: 0;
@@ -117,6 +119,13 @@ export function reexecuteConversationReplayTrace(
         )
       : purpose === "group_deal_participation_result"
       ? reexecuteGroupDealParticipationTurn(
+          productionTurn,
+          applicationRelease,
+          candidatePlans?.outputs.get(productionTurn.decisionId),
+          candidatePlans?.planner,
+        )
+      : purpose === "privacy_deletion_intake_recorded" || purpose === "privacy_deletion_intake_duplicate"
+      ? reexecutePrivacyDeletionIntakeTurn(
           productionTurn,
           applicationRelease,
           candidatePlans?.outputs.get(productionTurn.decisionId),
@@ -215,7 +224,7 @@ export function reexecuteConversationReplayTrace(
     diff: diffConversationReplayTraces(production, trace),
     coverage: {
       adapterVersion: CONVERSATION_CANDIDATE_ADAPTER_VERSION,
-      scope: "grounded_authorization_aware_read_replay",
+      scope: "grounded_authorization_aware_replay",
       turnsReexecuted: candidateTurns.length,
       frozenToolFactsReused,
       providerCalls: 0,
@@ -579,6 +588,120 @@ function reexecuteBuyerPostPurchaseActionTurn(
     }),
     frozenToolFactsReused: executedFacts.size,
   };
+}
+
+function reexecutePrivacyDeletionIntakeTurn(
+  production: ConversationReplayEnvelope,
+  applicationRelease: string,
+  candidateOutput?: CandidatePlanOutput,
+  candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
+  const purpose = replayPurpose(production);
+  if (production.context.message.messageType !== "text"
+    || production.context.message.hasMedia
+    || production.context.message.referredProduct
+    || production.context.message.catalogueCart
+    || production.context.message.flowType
+    || production.decision.primaryIntent !== "privacy_request"
+    || (purpose !== "privacy_deletion_intake_recorded" && purpose !== "privacy_deletion_intake_duplicate")) {
+    throw new Error(`Candidate replay privacy intake requires a grounded text-only deletion request for decision ${production.decisionId}.`);
+  }
+  const proposedOutput = structuredClone(record(candidateOutput?.plan ?? production.planner.proposedOutput, candidateOutput ? "candidate planner output" : "planner proposed output"));
+  const normalizedPlan = normalizeConversationPlan(proposedOutput);
+  const recordedPlan = candidateOutput ? normalizedPlan : proposedOutput as unknown as ConversationPlan;
+  if (recordedPlan.action !== "none" || recordedPlan.requiresConfirmation
+    || (recordedPlan.requiredTools ?? []).some((tool) => tool !== "record_privacy_request")) {
+    throw new Error(`Candidate replay privacy intake rejects action-bearing authority beyond the frozen intake result for decision ${production.decisionId}.`);
+  }
+  const plan = groundPrivacyDeletionIntakePlan(recordedPlan);
+  const previousState = commerceState(production.decision.previousState, "previous state");
+  let decisionTrace = createConversationDecisionTrace(plan, production.context.message.body ?? "", production.decisionId);
+  const policy = applyBuyerDiscoveryDialoguePolicy({
+    enabled: true,
+    message: production.context.message.body ?? "",
+    currentState: previousState,
+    trace: decisionTrace,
+    semanticDelta: plan.semanticDelta,
+    action: plan.action,
+  });
+  decisionTrace = policy.trace;
+  if (!policy.applied || policy.acceptedDelta?.goal.type !== "privacy_deletion_intake") {
+    throw new Error(`Candidate replay privacy intake requires an accepted semantic policy for decision ${production.decisionId}.`);
+  }
+  const steps = array(production.tools.compiledPlan).map((value) => record(value, "compiled tool step"));
+  if (steps.length !== 1 || steps[0]?.tool !== "record_privacy_request" || steps[0]?.kind !== "action"
+    || steps[0]?.authorization !== "verified_identity" || steps[0]?.idempotency !== "unique_subject") {
+    throw new Error(`Candidate replay privacy intake requires the frozen verified-subject action contract for decision ${production.decisionId}.`);
+  }
+  const productionTrace = record(production.tools.trace, "tool trace");
+  const execution = array(productionTrace.results)
+    .map((value) => record(value, "tool execution") as unknown as ConversationToolExecution)
+    .find((result) => result.tool === "record_privacy_request");
+  const fact = privacyDeletionActionResult(execution);
+  if (!fact
+    || fact.authorization.chatSessionId !== production.chatSessionId
+    || fact.authorization.actorUserId !== fact.authorization.sessionUserId
+    || fact.authorization.actorUserId !== fact.authorization.subjectUserId) {
+    throw new Error(`Candidate replay found invalid or unbound privacy authorization evidence for decision ${production.decisionId}.`);
+  }
+  if ((purpose === "privacy_deletion_intake_duplicate") !== fact.duplicate) {
+    throw new Error(`Candidate replay privacy intake found stale or mismatched frozen request state for decision ${production.decisionId}.`);
+  }
+  const response = composeGroundedPrivacyDeletionResponse({ fact });
+  const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), {
+    activeGoals: commerceState(production.decision.nextState, "next state").activeGoals,
+    now: production.createdAt,
+  });
+  return {
+    turn: createConversationReplayEnvelope({
+      decisionId: production.decisionId,
+      chatSessionId: production.chatSessionId,
+      messageEventId: production.messageEventId,
+      createdAt: production.createdAt,
+      versions: {
+        ...production.versions,
+        applicationRelease,
+        runtime: CONVERSATION_RUNTIME_VERSION,
+        plannerProvider: candidatePlanner?.provider ?? production.versions.plannerProvider,
+        plannerModel: candidatePlanner?.model ?? production.versions.plannerModel,
+        plannerPrompt: candidatePlanner?.promptVersion ?? production.versions.plannerPrompt,
+        plannerSchema: candidatePlanner?.schemaVersion ?? production.versions.plannerSchema,
+        semanticSchema: decisionTrace.semanticDelta?.schemaVersion,
+        dialoguePolicy: decisionTrace.dialoguePolicyVersion,
+        toolRegistry: CONVERSATION_TOOL_REGISTRY_VERSION,
+        responseComposer: GROUNDED_RESPONSE_COMPOSER_VERSION,
+        candidateAdapter: CONVERSATION_CANDIDATE_ADAPTER_VERSION,
+      },
+      context: production.context,
+      planner: { proposedOutput, effectiveOutput: plan },
+      decision: { primaryIntent: "privacy_request", confidence: plan.confidence, trace: decisionTrace, previousState, nextState, failures: production.decision.failures },
+      tools: {
+        compiledPlan: compileConversationToolPlan(["record_privacy_request"]),
+        trace: { required: ["record_privacy_request"], executed: ["record_privacy_request"], missing: [], plan: compileConversationToolPlan(["record_privacy_request"]), results: [structuredClone(execution)], recommendationCount: 0 },
+      },
+      response: { state: "privacy_request_recorded", composition: response, message: deliveryMessage(response) },
+      metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },
+    }),
+    frozenToolFactsReused: 1,
+  };
+}
+
+function privacyDeletionActionResult(execution: ConversationToolExecution | undefined): PrivacyDeletionActionFact | undefined {
+  if (execution?.status !== "executed" || execution.tool !== "record_privacy_request" || !execution.result || typeof execution.result !== "object") return undefined;
+  const fact = execution.result as Partial<PrivacyDeletionActionFact>;
+  const authorization = fact.authorization;
+  if (!authorization || authorization.kind !== "verified_identity"
+    || typeof authorization.chatSessionId !== "string"
+    || typeof authorization.sessionUserId !== "string"
+    || typeof authorization.actorUserId !== "string"
+    || typeof authorization.subjectUserId !== "string"
+    || typeof fact.privacyRequestId !== "string"
+    || typeof fact.confirmationReference !== "string"
+    || (fact.status !== "pending" && fact.status !== "in_review")
+    || typeof fact.duplicate !== "boolean"
+    || fact.expectedHandling !== "admin_review_required"
+    || typeof fact.retentionDisclosure !== "string") return undefined;
+  return fact as PrivacyDeletionActionFact;
 }
 
 function reexecuteSellerCustomerReadTurn(

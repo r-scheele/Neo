@@ -265,6 +265,48 @@ test("dialogue policy keeps buyer order tracking on its verified read goal and t
   assert.deepEqual(result.trace.proposedStateChanges, []);
 });
 
+test("dialogue policy accepts only the privacy deletion intake action contract", () => {
+  const accepted = applyBuyerDiscoveryDialoguePolicy({
+    enabled: true,
+    message: "Delete my Neo data",
+    currentState: buyerState({}),
+    trace: { ...trace(), intents: [{ type: "privacy_request", confidence: 1 }], requiredTools: ["record_privacy_request"] },
+    semanticDelta: {
+      schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+      dialogueActs: ["confirm"],
+      goal: { operation: "start", type: "privacy_deletion_intake" },
+      constraints: [],
+      reference: { type: "active_goal" },
+      clarification: "proceed",
+    },
+    action: "none",
+  });
+  assert.equal(accepted.applied, true);
+  assert.deepEqual(accepted.rejections, []);
+  assert.deepEqual(accepted.trace.requiredTools, ["record_privacy_request"]);
+
+  const denied = applyBuyerDiscoveryDialoguePolicy({
+    enabled: true,
+    message: "Delete another person's data",
+    currentState: buyerState({}),
+    trace: { ...trace(), intents: [{ type: "privacy_request", confidence: 1 }], requiredTools: ["record_privacy_request", "request_refund"] },
+    semanticDelta: {
+      schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+      dialogueActs: ["confirm", "ask"],
+      goal: { operation: "continue", type: "privacy_deletion_intake" },
+      constraints: [{ kind: "product", operation: "add", value: "another subject" }],
+      reference: { type: "last_result_set" },
+      clarification: "proceed",
+    },
+    action: "none",
+  });
+  assert.equal(denied.applied, false);
+  assert.ok(denied.rejections.includes("privacy_deletion_intake_tool_required"));
+  assert.ok(denied.rejections.includes("privacy_deletion_intake_constraints_not_allowed"));
+  assert.ok(denied.rejections.includes("privacy_deletion_intake_dialogue_act_required"));
+  assert.ok(denied.rejections.includes("privacy_deletion_intake_active_goal_reference_required"));
+});
+
 test("dialogue policy rejects tracking deltas that carry shopping constraints or cross an action boundary", () => {
   const result = applyBuyerDiscoveryDialoguePolicy({
     enabled: true,

@@ -114,7 +114,7 @@ test("registered actions reject the wrong authorization and require pending-acti
   await assert.rejects(
     executeRegisteredConversationAction({
       tool: "create_order",
-      authorization: { kind: "verified_identity", actorUserId: "buyer-1", idempotencyKey: "subject-1" },
+      authorization: { kind: "verified_identity", chatSessionId: "session-1", sessionUserId: "buyer-1", actorUserId: "buyer-1", subjectUserId: "buyer-1", idempotencyKey: "privacy-deletion:buyer-1" },
       execute: async () => ({ id: "order-1" }),
       summarize: () => ({ orderId: "order-1", orderNumber: "NEO-ORDER-1" }),
     }),
@@ -134,5 +134,66 @@ test("registered actions reject the wrong authorization and require pending-acti
       summarize: () => ({ orderId: "order-1", orderNumber: "NEO-ORDER-1" }),
     }),
     /requires a claimed pending action and confirmation event/,
+  );
+});
+
+test("privacy intake requires an exact verified session subject and stable subject key", async () => {
+  const authorization = {
+    kind: "verified_identity" as const,
+    chatSessionId: "session-1",
+    sessionUserId: "buyer-1",
+    actorUserId: "buyer-1",
+    subjectUserId: "buyer-1",
+    idempotencyKey: "privacy-deletion:buyer-1",
+  };
+  const execution = await executeRegisteredConversationAction({
+    tool: "record_privacy_request",
+    authorization,
+    execute: async () => ({ requestId: "privacy-1" }),
+    summarize: () => ({
+      authorization,
+      privacyRequestId: "privacy-1",
+      confirmationReference: "NEO-PRIV-0123456789ABCDEF",
+      status: "pending",
+      duplicate: false,
+      expectedHandling: "admin_review_required",
+      retentionDisclosure: "Some transaction, dispute, fraud-prevention, audit, or legal records may need to be retained.",
+    }),
+  });
+
+  assert.equal(execution.execution.status, "executed");
+  await assert.rejects(
+    executeRegisteredConversationAction({
+      tool: "record_privacy_request",
+      authorization: { ...authorization, subjectUserId: "buyer-2" },
+      execute: async () => ({ requestId: "privacy-2" }),
+      summarize: () => ({
+        authorization: { ...authorization, subjectUserId: "buyer-2" },
+        privacyRequestId: "privacy-2",
+        confirmationReference: "NEO-PRIV-0123456789ABCDEF",
+        status: "pending",
+        duplicate: false,
+        expectedHandling: "admin_review_required",
+        retentionDisclosure: "Some legal records may need to be retained.",
+      }),
+    }),
+    /exact verified session subject/i,
+  );
+  await assert.rejects(
+    executeRegisteredConversationAction({
+      tool: "record_privacy_request",
+      authorization: { ...authorization, idempotencyKey: "privacy-deletion:buyer-2" },
+      execute: async () => ({ requestId: "privacy-2" }),
+      summarize: () => ({
+        authorization,
+        privacyRequestId: "privacy-2",
+        confirmationReference: "NEO-PRIV-0123456789ABCDEF",
+        status: "pending",
+        duplicate: false,
+        expectedHandling: "admin_review_required",
+        retentionDisclosure: "Some legal records may need to be retained.",
+      }),
+    }),
+    /stable subject idempotency key/i,
   );
 });
