@@ -122,7 +122,7 @@ export function applyBuyerDiscoveryDialoguePolicy(input: {
   const buyerPostPurchaseActionGoal = buyerOrderCancellationGoal || buyerRefundRequestGoal || buyerOrderReviewGoal;
   const buyerActionGoal = groupDealParticipationGoal || buyerCartMutationGoal || buyerCheckoutStagingGoal || buyerConfirmedCheckoutGoal || buyerPostPurchaseActionGoal;
   const governedActionGoal = buyerActionGoal || privacyDeletionGoal || humanSupportGoal || sellerActionGoal;
-  const confirmationRequired = groupDealParticipationGoal || buyerConfirmedCheckoutGoal || buyerOrderCancellationGoal || buyerRefundRequestGoal || sellerActionGoal;
+  const confirmationRequired = groupDealParticipationGoal || buyerConfirmedCheckoutGoal || buyerOrderCancellationGoal || buyerRefundRequestGoal;
   if (input.action !== "none" || (governedActionGoal ? input.trace.requiresConfirmation !== confirmationRequired : input.trace.requiresConfirmation)) {
     rejections.push(sellerActionGoal ? "seller_action_boundary_required" : humanSupportGoal ? "human_support_boundary_required" : privacyDeletionGoal ? "privacy_deletion_intake_boundary_required" : buyerActionGoal ? "buyer_action_boundary_required" : "read_only_boundary_required");
   }

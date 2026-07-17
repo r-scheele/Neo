@@ -2431,7 +2431,7 @@ test("grounded checkout composes cart, confirmation, and payment stages without 
     const production = await loadConversationReplayTrace(db, completed.session.id);
     const actionTurns = production.turns.filter((turn) => JSON.stringify(turn.tools.trace).match(/update_buyer_cart|accept_checkout_quote|create_order|initiate_payment/));
     const candidate = reexecuteConversationReplayTrace({ ...production, turns: actionTurns }, { applicationRelease: "checkout-candidate-v1" });
-    assert.equal(candidate.trace.turns.every((turn) => turn.versions.candidateAdapter === "neo-conversation-candidate-adapter-v15"), true);
+    assert.equal(candidate.trace.turns.every((turn) => turn.versions.candidateAdapter === "neo-conversation-candidate-adapter-v20"), true);
     assert.equal(candidate.coverage.frozenToolFactsReused, 4);
     assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
     assert.deepEqual({
@@ -2521,7 +2521,7 @@ test("buyer cancellation requires the bound command and releases unpaid stock ex
     const recoveryTurns = production.turns.filter((turn) => turn.messageEventId === missingReference.message.id || turn.messageEventId === deniedReference.message.id);
     assert.equal(recoveryTurns.length, 2);
     const candidate = reexecuteConversationReplayTrace({ ...production, turns: [...recoveryTurns, actionTurn] }, { applicationRelease: "cancel-candidate-v1" });
-    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v15");
+    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v20");
     assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
     assert.deepEqual({
       orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,

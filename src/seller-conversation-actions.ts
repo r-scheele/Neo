@@ -718,15 +718,18 @@ export function replayFrozenSellerAction(input: {
   const receiptActionType = production.tool === "queue_seller_customer_follow_up"
     ? "seller_customer_follow_up"
     : production.tool === "open_seller_protected_handoff" ? "seller_protected_handoff" : production.tool;
-  if (receipt.status !== "completed"
-    || receipt.actionType !== receiptActionType
-    || receipt.idempotencyKey !== production.idempotencyKey
-    || receipt.actorUserId !== production.authorityBinding.actorUserId
-    || receipt.subjectType !== production.authorityBinding.subjectType
-    || receipt.subjectId !== production.authorityBinding.subjectId
-    || canonicalJson(receipt.authorization) !== canonicalJson(production.authorization)
-    || canonicalJson(receipt.result) !== canonicalJson(production.result)) {
-    throw new Error("Seller action replay trusted receipt binding is invalid.");
+  const receiptBindingMismatches = [
+    receipt.status !== "completed" ? "status" : undefined,
+    receipt.actionType !== receiptActionType ? "action_type" : undefined,
+    receipt.idempotencyKey !== production.idempotencyKey ? "idempotency_key" : undefined,
+    receipt.actorUserId !== production.authorityBinding.actorUserId ? "actor" : undefined,
+    receipt.subjectType !== production.authorityBinding.subjectType ? "subject_type" : undefined,
+    receipt.subjectId !== production.authorityBinding.subjectId ? "subject" : undefined,
+    canonicalJson(receipt.authorization) !== canonicalJson(production.authorization) ? "authorization" : undefined,
+    canonicalJson(receipt.result) !== canonicalJson(production.result) ? "result" : undefined,
+  ].filter(Boolean);
+  if (receiptBindingMismatches.length > 0) {
+    throw new Error(`Seller action replay trusted receipt binding is invalid (${receiptBindingMismatches.join(", ")}).`);
   }
   if (sellerReplayAuthorityDigest(production.authorityBinding) !== production.authorityDigest
     || sellerReplayAuthorityDigest(candidate.authorityBinding) !== candidate.authorityDigest) {
