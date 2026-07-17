@@ -36,7 +36,7 @@ import { initiatePayment, mockPaymentProvider, paymentForOrder, type PaymentProv
 import { privacyDeletionRequestForPhone } from "../src/privacy";
 import { reviewForOrder } from "../src/reviews";
 import { latestPendingShipmentQuote, mockLogisticsProvider, shipmentForOrder, type LogisticsProvider } from "../src/shipments";
-import { assignSupportCase, openSupportCaseForSession, resumeSupportCase, supportCaseEvents } from "../src/support";
+import { assignSupportCase, isHumanSupportRequest, openSupportCaseForSession, resumeSupportCase, supportCaseEvents } from "../src/support";
 import { conversationFailureClusters, pendingConversationReviewCases } from "../src/conversation-state";
 import type { ConversationReadPlanResult, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerProductDraftToolFact } from "../src/conversation-plan";
 import { GROUNDED_RESPONSE_COMPOSER_VERSION, type GroundedBuyerDiscoveryResponse } from "../src/conversation-response";
@@ -1229,13 +1229,24 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     assert.equal((await supportCaseEvents(db, openCase!.id)).length, 2);
 
     const tampered = structuredClone(bounded);
-    const tamperedTrace = tampered.turns[0]!.tools.trace as { results: Array<{ result?: { authorization?: { chatSessionId?: string } } }> };
-    tamperedTrace.results[0]!.result!.authorization!.chatSessionId = "another-session";
+    const tamperedTrace = tampered.turns[0]!.tools.trace as { results: Array<{ result?: {
+      authorization?: { sessionUserId?: string; actorUserId?: string; requesterUserId?: string };
+      supportCaseId?: string;
+      supportReference?: string;
+      slaDueAt?: string;
+    } }> };
+    const tamperedResult = tamperedTrace.results[0]!.result!;
+    tamperedResult.authorization!.sessionUserId = "another-user";
+    tamperedResult.authorization!.actorUserId = "another-user";
+    tamperedResult.authorization!.requesterUserId = "another-user";
+    tamperedResult.supportCaseId = "another-case";
+    tamperedResult.supportReference = "SUP-ANOTHER";
+    tamperedResult.slaDueAt = "2099-01-01T00:00:00.000Z";
     const { integritySha256: _integritySha256, schemaVersion: _schemaVersion, ...tamperedUnsigned } = tampered.turns[0]!;
     tampered.turns[0] = createConversationReplayEnvelope(tamperedUnsigned);
     assert.throws(
       () => reexecuteConversationReplayTrace(tampered, { applicationRelease: "human-support-candidate-v2" }),
-      /invalid or unbound support authorization evidence/i,
+      /response evidence bound to the exact frozen action result/i,
     );
 
     const admin = await createUser(db, { phoneNumber: "+2348011111122", roles: ["support_admin"] });
@@ -1272,6 +1283,64 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     assert.equal(third.session.automationStatus, "active");
     assert.equal(third.session.currentIntent, "order_tracking");
     assert.equal(third.supportCase, undefined);
+  });
+});
+
+test("semantic human-support intent opens a case for a non-regex paraphrase", async () => {
+  await withWhatsAppDb(async (db) => {
+    const body = "Could this be taken over from here?";
+    assert.equal(isHumanSupportRequest(body), false);
+    let plannerCalls = 0;
+    const semanticSupportPlanner: ConversationPlanner = {
+      name: "semantic-support",
+      plan() {
+        plannerCalls += 1;
+        return {
+          intent: "unknown",
+          roleContext: "buyer",
+          confidence: 0.96,
+          replyMode: "text",
+          action: "none",
+          selectionIndex: 0,
+          needsClarification: false,
+          clarificationQuestion: "",
+          language: "en-NG",
+          reason: "request needs a person to take over",
+          intents: [{ type: "human_support_request", confidence: 0.96 }],
+          requiredTools: ["request_human_support"],
+          missingInformation: [],
+          requiresConfirmation: false,
+          confirmationProvided: false,
+          responsePlan: "Open a requester-bound support case and pause automation.",
+          semanticDelta: {
+            schemaVersion: "neo-semantic-turn-delta-v2",
+            dialogueActs: ["request_support"],
+            goal: { operation: "start", type: "human_support_escalation" },
+            constraints: [],
+            reference: { type: "active_goal" },
+            clarification: "proceed",
+          },
+        };
+      },
+    };
+    const rawBody = mockInboundBody({ eventId: "wa-event-semantic-support", providerMessageId: "wa-message-semantic-support", body });
+    const result = await ingestWhatsAppWebhook(db, {
+      rawBody,
+      signature: createMockWhatsAppSignature(rawBody),
+      conversationPlanner: semanticSupportPlanner,
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+
+    assert.equal(plannerCalls, 1);
+    assert.ok(result.supportCase);
+    assert.equal(result.session.automationStatus, "paused");
+    const decision = await db.queryOne<{ semantic_delta_json: string; required_tools_json: string }>(
+      "SELECT semantic_delta_json, required_tools_json FROM conversation_decisions WHERE message_event_id = $1",
+      [result.message.id],
+    );
+    assert.equal(JSON.parse(decision?.semantic_delta_json ?? "{}").goal.type, "human_support_escalation");
+    assert.deepEqual(JSON.parse(decision?.required_tools_json ?? "[]"), ["request_human_support"]);
   });
 });
 

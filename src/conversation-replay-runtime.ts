@@ -652,6 +652,9 @@ function reexecuteHumanSupportEscalationTurn(
     || fact.authorization.actorUserId !== fact.authorization.requesterUserId) {
     throw new Error(`Candidate replay found invalid or unbound support authorization evidence for decision ${production.decisionId}.`);
   }
+  if (!groundedActionResultMatches(production, "request_human_support", "authorized_human_support_case", fact)) {
+    throw new Error(`Candidate replay human support requires response evidence bound to the exact frozen action result for decision ${production.decisionId}.`);
+  }
   if ((purpose === "human_support_already_open") !== fact.duplicate) {
     throw new Error(`Candidate replay human support found stale or mismatched frozen case state for decision ${production.decisionId}.`);
   }

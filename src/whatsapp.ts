@@ -646,6 +646,23 @@ export function groundHumanSupportEscalationPlan(plan: ConversationPlan, existin
   };
 }
 
+function isValidatedHumanSupportEscalationPlan(plan: ConversationPlan): boolean {
+  const delta = plan.semanticDelta;
+  return plan.action === "none"
+    && !plan.requiresConfirmation
+    && plan.intents?.length === 1
+    && plan.intents[0]?.type === "human_support_request"
+    && plan.requiredTools?.length === 1
+    && plan.requiredTools[0] === "request_human_support"
+    && delta?.goal.type === "human_support_escalation"
+    && (delta.goal.operation === "start" || delta.goal.operation === "continue")
+    && delta.dialogueActs.length === 1
+    && delta.dialogueActs[0] === "request_support"
+    && delta.constraints.length === 0
+    && delta.reference?.type === "active_goal"
+    && delta.clarification === "proceed";
+}
+
 function plannerFailureRecoveryPlan(session: ConversationPlannerInput["session"]): ConversationPlan {
   return {
     intent: chatIntentValue(session?.currentIntent) ?? "unknown",
@@ -931,12 +948,12 @@ export async function ingestWhatsAppWebhook(
     mediaUrl: event.mediaUrl,
     session: planningSession,
   };
-  const supportRequested = isHumanSupportRequest(event.body);
+  const lexicalSupportRequested = isHumanSupportRequest(event.body);
   const existingSupportCase = existingSession ? await openSupportCaseForSession(db, existingSession.id) : undefined;
   let plannerRecovery: { planner: string } | undefined;
   let planned: ConversationPlan;
   const plannerStartedAt = performance.now();
-  if (supportRequested || existingSupportCase) {
+  if (lexicalSupportRequested || existingSupportCase) {
     planned = groundHumanSupportEscalationPlan(pausedSupportPlan(planningSession), Boolean(existingSupportCase));
   } else {
     try {
@@ -948,6 +965,8 @@ export async function ingestWhatsAppWebhook(
     }
   }
   const plannerLatencyMs = elapsedMilliseconds(plannerStartedAt);
+  const semanticSupportRequested = !existingSupportCase && isValidatedHumanSupportEscalationPlan(planned);
+  const supportRequested = lexicalSupportRequested || semanticSupportRequested;
   const pendingOrderConfirmation = parsePendingActionConfirmation(event.body);
   const pendingGroupDealConfirmation = parsePendingGroupDealParticipationConfirmation(event.body);
   const pendingOrderRemedyConfirmation = parsePendingOrderRemedyConfirmation(event.body);
@@ -970,6 +989,7 @@ export async function ingestWhatsAppWebhook(
         : event.flowResponse?.flow_type === "address" && existingSession?.state === "buyer_order_address_pending"
           ? groundBuyerCheckoutActionPlan(planned, "quote")
           : groundConcreteBuyerDiscoveryPlan(planned, event.body);
+  if (supportRequested || existingSupportCase) plan = groundHumanSupportEscalationPlan(plan, Boolean(existingSupportCase));
   if (plan.intent === "privacy_request") plan = groundPrivacyDeletionIntakePlan(plan);
   if (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) {
     plan = groundBuyerPreActionReadPlan(plan, { includeSavedCart: false });
