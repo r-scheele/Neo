@@ -10,7 +10,7 @@ import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./paym
 import { deliverPayoutTransferCommand, type PayoutTransferCommandPayload } from "./payout-execution";
 import { processPayoutCallbackEvent } from "./payout-reconciliation";
 import { disabledPayoutProvider, type PayoutProvider, type PayoutTransferProviderEvent } from "./payout-provider";
-import { deliverShipmentBookingCommand, processTrackingWebhookEvent, recoverShipmentBookingCommand, type LogisticsBookCommandPayload, type LogisticsProvider, type LogisticsShipmentBooking, type LogisticsTrackingWebhookEvent } from "./shipments";
+import { deliverShipmentBookingCommand, deliverShipmentQuoteCommand, processTrackingWebhookEvent, recoverShipmentBookingCommand, type LogisticsBookCommandPayload, type LogisticsProvider, type LogisticsQuoteCommandPayload, type LogisticsShipmentBooking, type LogisticsTrackingWebhookEvent } from "./shipments";
 import {
   ingestWhatsAppWebhook,
   isMetaWhatsAppNonMessageWebhook,
@@ -379,6 +379,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       if (command.commandType === "whatsapp_send") return deliverWhatsAppOutboxCommand(db, command as OutboxCommand<WhatsAppSendCommandPayload>, dependencies.whatsappProvider);
       if (command.commandType === "payment_initialize") return deliverPaymentInitializationCommand(db, command as OutboxCommand<PaymentInitializeCommandPayload>, dependencies.paymentProvider);
       if (command.commandType === "payment_refund") return deliverPaymentRefundCommand(db, command as OutboxCommand<PaymentRefundCommandPayload>, dependencies.paymentProvider, dependencies.paymentRefundsEnabled ?? false);
+      if (command.commandType === "logistics_quote") return deliverShipmentQuoteCommand(db, command as OutboxCommand<LogisticsQuoteCommandPayload>, dependencies.logisticsProvider);
       if (command.commandType === "logistics_book") return deliverShipmentBookingCommand(db, command as OutboxCommand<LogisticsBookCommandPayload>, dependencies.logisticsProvider);
       if (command.commandType === "payout_transfer") {
         if (!dependencies.payoutEncryptionSecret) throw new Error("Payout recipient encryption is not configured.");

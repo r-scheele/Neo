@@ -1450,6 +1450,14 @@ test("seller workspace creation is idempotent for the same WhatsApp number", asy
       "SELECT required_tools_json, tool_results_json, semantic_delta_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
       [again.message.id],
     );
+    const goal = await db.queryOne<{ id: string; status: string; checkpoint: string; required_tools_json: string; completed_tools_json: string }>(
+      "SELECT id, status, checkpoint, required_tools_json, completed_tools_json FROM conversation_goals WHERE last_message_event_id = $1",
+      [again.message.id],
+    );
+    const toolRun = await db.queryOne<{ conversation_goal_id: string | null; status: string }>(
+      "SELECT conversation_goal_id, status FROM conversation_tool_runs WHERE message_event_id = $1 AND tool_name = 'create_seller_workspace'",
+      [again.message.id],
+    );
 
     assert.equal(again.merchant?.id, completed.merchant?.id);
     assert.equal(again.store?.id, completed.store?.id);
@@ -1460,6 +1468,9 @@ test("seller workspace creation is idempotent for the same WhatsApp number", asy
     assert.equal((JSON.parse(decision!.semantic_delta_json) as { goal: { type: string } }).goal.type, "seller_registration_action");
     assert.deepEqual((JSON.parse(decision!.tool_results_json) as { executed: string[]; missing: string[] }).executed, ["create_seller_workspace"]);
     assert.equal((JSON.parse(decision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_registration_completed");
+    assert.deepEqual(goal && { status: goal.status, checkpoint: goal.checkpoint, required: JSON.parse(goal.required_tools_json), completed: JSON.parse(goal.completed_tools_json) }, { status: "completed", checkpoint: "completed", required: ["create_seller_workspace"], completed: ["create_seller_workspace"] });
+    assert.equal(toolRun?.conversation_goal_id, goal?.id);
+    assert.equal(toolRun?.status, "executed");
   });
 });
 
@@ -1475,6 +1486,7 @@ test("a first product action creates the seller workspace and drafts immediately
     assert.equal(result.outboundMessage?.messageType, "interactive");
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /register|nin|bvn/i);
     assert.equal(await productCount(db), 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_action_receipts WHERE action_type = 'create_seller_workspace'"))?.count, 1);
   });
 });
 
@@ -1489,6 +1501,14 @@ test("seller can publish a product through mock WhatsApp", async () => {
     const ledger = await inventoryLedgerForVariant(db, variant.id);
     const decision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; response_composition_json: string }>(
       "SELECT required_tools_json, tool_results_json, semantic_delta_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [published.message.id],
+    );
+    const goal = await db.queryOne<{ id: string; status: string; checkpoint: string; required_tools_json: string; completed_tools_json: string }>(
+      "SELECT id, status, checkpoint, required_tools_json, completed_tools_json FROM conversation_goals WHERE last_message_event_id = $1",
+      [published.message.id],
+    );
+    const toolRun = await db.queryOne<{ conversation_goal_id: string | null; status: string }>(
+      "SELECT conversation_goal_id, status FROM conversation_tool_runs WHERE message_event_id = $1 AND tool_name = 'publish_seller_product'",
       [published.message.id],
     );
 
@@ -1511,6 +1531,9 @@ test("seller can publish a product through mock WhatsApp", async () => {
     assert.equal((JSON.parse(decision!.semantic_delta_json) as { goal: { type: string } }).goal.type, "seller_product_publication_action");
     assert.deepEqual((JSON.parse(decision!.tool_results_json) as { executed: string[]; missing: string[] }).executed, ["publish_seller_product"]);
     assert.equal((JSON.parse(decision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_product_published");
+    assert.deepEqual(goal && { status: goal.status, checkpoint: goal.checkpoint, required: JSON.parse(goal.required_tools_json), completed: JSON.parse(goal.completed_tools_json) }, { status: "completed", checkpoint: "completed", required: ["publish_seller_product"], completed: ["publish_seller_product"] });
+    assert.equal(toolRun?.conversation_goal_id, goal?.id);
+    assert.equal(toolRun?.status, "executed");
   });
 });
 

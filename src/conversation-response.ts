@@ -103,7 +103,9 @@ export type GroundedResponseRecovery =
   | "restart_seller_workspace_status_read"
   | "restart_seller_product_read"
   | "review_privacy_deletion_policy"
-  | "wait_for_human_support";
+  | "wait_for_human_support"
+  | "wait_for_provider_confirmation"
+  | "refresh_seller_order";
 
 export type GroundedResponseNextStep =
   | "none"
@@ -137,7 +139,14 @@ export type GroundedResponseNextStep =
   | "review_seller_catalogue"
   | "resume_seller_product_draft"
   | "review_privacy_deletion_policy"
-  | "wait_for_human_support";
+  | "wait_for_human_support"
+  | "confirm_stock"
+  | "mark_preparing"
+  | "mark_ready"
+  | "request_dispatch"
+  | "confirm_dispatch"
+  | "wait_for_delivery"
+  | "refresh_seller_order";
 
 export type GroundedResponseSurface = "text" | "category_list" | "option_list" | "product_list" | "image" | "cta_url" | "flow" | "buttons";
 
@@ -323,15 +332,38 @@ export function composeGroundedSellerActionResponse(input:
     || input.fact.sandboxSuccessTreatedAsLive !== false)) {
     throw new Error("Grounded protected handoff requires exact owner-bound redacted no-provider evidence.");
   }
+  const orderMetadata = input.purpose === "seller_order_action_completed"
+    ? sellerOrderActionResponseMetadata(input.fact)
+    : undefined;
   return {
     version: GROUNDED_RESPONSE_COMPOSER_VERSION,
     purpose: input.purpose,
     groundedFacts: [{ source: "tool", sourceId: input.tool, kind: "authorized_seller_action_result", value: input.fact }],
-    recovery: "none",
-    nextStep: "review_seller_workspace",
-    surface: "text",
+    recovery: orderMetadata?.recovery ?? "none",
+    nextStep: orderMetadata?.nextStep ?? "review_seller_workspace",
+    surface: orderMetadata?.surface ?? "text",
     body: normalizedBody(input.body),
   };
+}
+
+function sellerOrderActionResponseMetadata(fact: SellerOrderFulfilmentActionFact): {
+  recovery: GroundedResponseRecovery;
+  nextStep: GroundedResponseNextStep;
+  surface: GroundedResponseSurface;
+} {
+  if (fact.providerOutcome === "queued") {
+    return { recovery: "wait_for_provider_confirmation", nextStep: "refresh_seller_order", surface: "text" };
+  }
+  const nextSteps: Record<SellerOrderFulfilmentActionFact["action"], GroundedResponseNextStep> = {
+    confirm_stock: "mark_preparing",
+    mark_preparing: "mark_ready",
+    mark_ready: "request_dispatch",
+    request_dispatch: "confirm_dispatch",
+    confirm_dispatch: "wait_for_delivery",
+    complete_order: "none",
+  };
+  const nextStep = nextSteps[fact.action];
+  return { recovery: "none", nextStep, surface: nextStep === "none" || nextStep === "wait_for_delivery" ? "text" : "buttons" };
 }
 
 export function composeGroundedOrderTrackingResponse(input:

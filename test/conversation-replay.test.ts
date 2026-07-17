@@ -820,6 +820,19 @@ test("candidate runtime replays identity-bound seller registration from the froz
       receipts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_action_receipts"))?.count,
       messages: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count,
     }, before);
+    const turn = production.turns[0]!;
+    const { schemaVersion: _schemaVersion, integritySha256: _integrity, ...unsigned } = turn;
+    const tamperedTools = structuredClone(turn.tools) as { compiledPlan: unknown; trace: { results: Array<{ result?: { authorization?: { actorUserId?: string; subjectUserId?: string } } }> } };
+    const tamperedComposition = structuredClone(turn.response.composition) as { groundedFacts: Array<{ value?: { authorization?: { actorUserId?: string; subjectUserId?: string } } }> };
+    tamperedTools.trace.results[0]!.result!.authorization!.actorUserId = "coherent-tampered-owner";
+    tamperedTools.trace.results[0]!.result!.authorization!.subjectUserId = "coherent-tampered-owner";
+    tamperedComposition.groundedFacts[0]!.value!.authorization!.actorUserId = "coherent-tampered-owner";
+    tamperedComposition.groundedFacts[0]!.value!.authorization!.subjectUserId = "coherent-tampered-owner";
+    const coherentlyTamperedTurn = createConversationReplayEnvelope({ ...unsigned, tools: tamperedTools, response: { ...turn.response, composition: tamperedComposition } });
+    assert.throws(
+      () => reexecuteConversationReplayTrace({ ...production, turns: [coherentlyTamperedTurn] }, { applicationRelease: "seller-registration-candidate-tampered" }),
+      /trusted receipt binding/i,
+    );
   } finally {
     await db.close();
   }

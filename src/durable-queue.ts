@@ -5,7 +5,7 @@ import type { AppDatabase } from "./db";
 
 export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
 export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "dead_letter";
-export type OutboxCommandType = "whatsapp_send" | "payment_initialize" | "payment_refund" | "logistics_book" | "payout_transfer";
+export type OutboxCommandType = "whatsapp_send" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
 export type OutboxStatus = "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled";
 export type DeliveryMode = "direct" | "outbox";
 
@@ -190,6 +190,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
              WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
                AND earlier.ordering_sequence < command.ordering_sequence
                AND earlier.status NOT IN ('completed', 'cancelled')
+               AND NOT (earlier.status = 'dead_letter' AND earlier.reconciliation_status = 'failed')
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
            )
            ORDER BY command.created_at, command.ordering_sequence
@@ -214,6 +215,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
          WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
            AND earlier.ordering_sequence < command.ordering_sequence
            AND earlier.status NOT IN ('completed', 'cancelled')
+           AND NOT (earlier.status = 'dead_letter' AND earlier.reconciliation_status = 'failed')
            AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
        )
        ORDER BY command.created_at ASC, command.ordering_sequence ASC LIMIT 1`,
@@ -451,6 +453,10 @@ async function hasLocalProviderEvidence(db: AppDatabase, command: OutboxCommand,
   if (command.commandType === "logistics_book") {
     const orderId = (command.payload as { orderId?: string }).orderId;
     return Boolean(orderId && await db.queryOne("SELECT id FROM shipments WHERE order_id = $1 AND provider_reference = $2", [orderId, providerReference]));
+  }
+  if (command.commandType === "logistics_quote") {
+    const orderId = (command.payload as { orderId?: string }).orderId;
+    return Boolean(orderId && await db.queryOne("SELECT id FROM shipment_quotes WHERE order_id = $1 AND provider_reference = $2", [orderId, providerReference]));
   }
   if (command.commandType === "whatsapp_send") {
     return Boolean(await db.queryOne("SELECT id FROM message_events WHERE provider_message_id = $1 AND raw_payload LIKE $2", [providerReference, `%\"commandId\":\"${command.id}\"%`]));

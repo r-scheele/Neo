@@ -279,6 +279,40 @@ class ShipmentProviderPersistenceError extends Error {
 }
 
 export type LogisticsBookCommandPayload = { quoteId: string; orderId: string; actor: AuditActor };
+export type LogisticsQuoteCommandPayload = {
+  orderId: string;
+  pickupAddressId: string;
+  deliveryAddressId: string;
+  actor: AuditActor;
+};
+
+export async function queueShipmentQuote(
+  db: AppDatabase,
+  input: LogisticsQuoteCommandPayload & { provider: LogisticsProvider; idempotencyKey: string; traceId: string },
+): Promise<OutboxCommand<LogisticsQuoteCommandPayload>> {
+  const { command } = await enqueueOutboxCommand<LogisticsQuoteCommandPayload>(db, {
+    commandType: "logistics_quote",
+    aggregateType: "order",
+    aggregateId: input.orderId,
+    actionId: input.orderId,
+    payload: { orderId: input.orderId, pickupAddressId: input.pickupAddressId, deliveryAddressId: input.deliveryAddressId, actor: input.actor },
+    idempotencyKey: `logistics_quote:${input.idempotencyKey}`,
+    orderingSequence: 0,
+    provider: input.provider.name,
+    traceId: input.traceId,
+  });
+  return command;
+}
+
+export async function deliverShipmentQuoteCommand(
+  db: AppDatabase,
+  command: OutboxCommand<LogisticsQuoteCommandPayload>,
+  provider: LogisticsProvider,
+): Promise<{ providerReference: string; response: ShipmentQuoteRecord }> {
+  if (command.provider !== provider.name) throw new Error(`Logistics command provider ${command.provider} is not configured.`);
+  const quote = await requestShipmentQuote(db, { ...command.payload, provider });
+  return { providerReference: quote.providerReference, response: quote };
+}
 
 export function quoteShipment(db: AppDatabase, input: ShipmentQuoteInput & { provider: LogisticsProvider }): Promise<LogisticsQuote>;
 export function quoteShipment(db: AppDatabase, input: Omit<ShipmentQuoteInput, "provider">): Promise<LogisticsQuote>;

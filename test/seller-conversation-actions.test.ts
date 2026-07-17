@@ -8,7 +8,7 @@ import { composeGroundedSellerActionResponse } from "../src/conversation-respons
 import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant } from "../src/catalog";
 import { emptyCommerceSessionState, type ConversationDecisionTrace } from "../src/conversation-state";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
-import { AmbiguousProviderError, claimNextOutboxCommand, completeOutboxCommand, failOutboxCommand, getOutboxCommand } from "../src/durable-queue";
+import { AmbiguousProviderError, claimNextOutboxCommand, completeOutboxCommand, failOutboxCommand, getOutboxCommand, resolveOutboxReconciliation } from "../src/durable-queue";
 import { deliverWhatsAppOutboxCommand, type WhatsAppSendCommandPayload } from "../src/provider-runtime";
 import {
   registerSellerWorkspaceAction,
@@ -16,16 +16,18 @@ import {
   executeSellerOrderFulfilmentAction,
   queueSellerCustomerFollowUpAction,
   openSellerProtectedHandoffAction,
-  replayFrozenSellerAction,
+  replayFrozenSellerAction as replayFrozenSellerActionWithReceipt,
   sellerActionResultDigest,
   sellerFulfilmentReplayDigest,
   sellerReplayAuthorityDigest,
+  type SellerOrderFulfilmentActionFact,
+  type SellerProductPublicationActionFact,
   type SellerRegistrationActionFact,
   type SellerReplayAuthorityBinding,
 } from "../src/seller-conversation-actions";
 import { createOrderFromVariant } from "../src/orders";
 import { initiatePayment, processPaymentWebhook } from "../src/payments";
-import { deliverShipmentBookingCommand, mockLogisticsProvider, processTrackingWebhook } from "../src/shipments";
+import { deliverShipmentBookingCommand, deliverShipmentQuoteCommand, mockLogisticsProvider, processTrackingWebhook } from "../src/shipments";
 import { mockWhatsAppProvider } from "../src/whatsapp";
 
 function registrationTrace(): ConversationDecisionTrace {
@@ -49,6 +51,39 @@ function replayAuthority(
   subjectId: string,
 ): SellerReplayAuthorityBinding {
   return { chatSessionId, sessionUserId: actorUserId, actorUserId, subjectType, subjectId };
+}
+
+function trustedReceipt(
+  actionType: string,
+  idempotencyKey: string,
+  authority: SellerReplayAuthorityBinding,
+  authorization: unknown,
+  result: unknown,
+) {
+  return { actionType, idempotencyKey, actorUserId: authority.actorUserId, subjectType: authority.subjectType, subjectId: authority.subjectId, authorization, result, status: "completed" };
+}
+
+function replayFrozenSellerAction(
+  input: Omit<Parameters<typeof replayFrozenSellerActionWithReceipt>[0], "production"> & {
+    production: Omit<Parameters<typeof replayFrozenSellerActionWithReceipt>[0]["production"], "trustedReceipt"> & {
+      trustedReceipt?: Parameters<typeof replayFrozenSellerActionWithReceipt>[0]["production"]["trustedReceipt"];
+    };
+  },
+) {
+  const production = input.production;
+  return replayFrozenSellerActionWithReceipt({
+    ...input,
+    production: {
+      ...production,
+      trustedReceipt: production.trustedReceipt ?? trustedReceipt(
+        production.tool,
+        production.idempotencyKey,
+        production.authorityBinding,
+        production.authorization,
+        production.groundedResult,
+      ),
+    },
+  });
 }
 
 async function durableProductInput(
@@ -131,6 +166,11 @@ test("seller registration creates one owner-bound workspace, resumes idempotentl
   try {
     await runMigrations(db);
     const user = await createUser(db, { phoneNumber: "+2348012345678", roles: ["buyer"] });
+    await assert.rejects(registerSellerWorkspaceAction(db, {
+      actorUserId: user.id,
+      actorPhoneNumber: user.phoneNumber,
+      idempotencyKey: "arbitrary-registration-key",
+    }), /unique-subject idempotency/i);
     const first = await registerSellerWorkspaceAction(db, {
       actorUserId: user.id,
       actorPhoneNumber: "+2348012345678",
@@ -203,7 +243,7 @@ test("seller registration resumes an existing complete workspace and rejects ano
     const resumed = await registerSellerWorkspaceAction(db, {
       actorUserId: owner.id,
       actorPhoneNumber: owner.phoneNumber,
-      idempotencyKey: "shared-workspace-command",
+      idempotencyKey: `seller-workspace:${owner.id}`,
     });
     assert.equal(resumed.fact.outcome, "resumed");
     assert.equal(resumed.merchant.id, merchant.id);
@@ -212,9 +252,9 @@ test("seller registration resumes an existing complete workspace and rejects ano
       registerSellerWorkspaceAction(db, {
         actorUserId: other.id,
         actorPhoneNumber: other.phoneNumber,
-        idempotencyKey: "shared-workspace-command",
+        idempotencyKey: `seller-workspace:${owner.id}`,
       }),
-      /stale or tampered/i,
+      /unique-subject idempotency/i,
     );
     assert.equal(await merchantForOwner(db, other.id), undefined);
   } finally {
@@ -309,6 +349,8 @@ test("seller registration composition and frozen replay disclose only exact crea
       authorityDigest: sellerReplayAuthorityDigest(authorityBinding),
       result: fact,
       resultDigest: sellerActionResultDigest(fact),
+      groundedResult: structuredClone(fact),
+      groundedResultDigest: sellerActionResultDigest(fact),
     },
     candidate: {
       tool: "create_seller_workspace",
@@ -336,6 +378,8 @@ test("seller registration composition and frozen replay disclose only exact crea
       authorityDigest: sellerReplayAuthorityDigest(authorityBinding),
       result: fact,
       resultDigest: sellerActionResultDigest(fact),
+      groundedResult: structuredClone(fact),
+      groundedResultDigest: sellerActionResultDigest(fact),
     },
     candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorityBinding: { ...authorityBinding, actorUserId: "owner-2" }, authorityDigest: sellerReplayAuthorityDigest({ ...authorityBinding, actorUserId: "owner-2" }) },
   }), /authority drift/i);
@@ -349,21 +393,36 @@ test("seller registration composition and frozen replay disclose only exact crea
       authorityDigest: sellerReplayAuthorityDigest(authorityBinding),
       result: { ...fact, storeId: "tampered-store" },
       resultDigest: sellerActionResultDigest(fact),
+      groundedResult: structuredClone(fact),
+      groundedResultDigest: sellerActionResultDigest(fact),
     },
     candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) },
-  }), /result binding/i);
+  }), /receipt binding|result binding/i);
 
   for (const [field, value] of [["chatSessionId", "session-2"], ["sessionUserId", "owner-2"], ["actorUserId", "owner-2"], ["subjectId", "owner-2"]] as const) {
     const tampered = { ...authorityBinding, [field]: value };
     assert.throws(() => replayFrozenSellerAction({
-      production: { version: "neo-seller-action-replay-v1", tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) },
+      production: { version: "neo-seller-action-replay-v1", tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact), groundedResult: structuredClone(fact), groundedResultDigest: sellerActionResultDigest(fact) },
       candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorityBinding: tampered, authorityDigest: sellerReplayAuthorityDigest(tampered) },
     }), /authority drift/i, field);
   }
   assert.throws(() => replayFrozenSellerAction({
-    production: { version: "neo-seller-action-replay-v1", tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorization: fact.authorization, authorityBinding, authorityDigest: "0".repeat(64), result: fact, resultDigest: sellerActionResultDigest(fact) },
+    production: { version: "neo-seller-action-replay-v1", tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorization: fact.authorization, authorityBinding, authorityDigest: "0".repeat(64), result: fact, resultDigest: sellerActionResultDigest(fact), groundedResult: structuredClone(fact), groundedResultDigest: sellerActionResultDigest(fact) },
     candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding) },
   }), /authority digest/i);
+  const coherentFact: SellerRegistrationActionFact = {
+    ...fact,
+    authorization: { kind: "verified_identity", actorUserId: "owner-2", subjectUserId: "owner-2" },
+  };
+  const coherentAuthority = replayAuthority("session-1", "owner-2", "user", "owner-2");
+  assert.throws(() => replayFrozenSellerAction({
+    production: {
+      version: "neo-seller-action-replay-v1", tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-2",
+      authorization: coherentFact.authorization, authorityBinding: coherentAuthority, authorityDigest: sellerReplayAuthorityDigest(coherentAuthority),
+      result: coherentFact, resultDigest: sellerActionResultDigest(coherentFact), groundedResult: fact, groundedResultDigest: sellerActionResultDigest(fact),
+    },
+    candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-2", authorityBinding: structuredClone(coherentAuthority), authorityDigest: sellerReplayAuthorityDigest(coherentAuthority) },
+  }), /trusted receipt binding/i);
 });
 
 test("seller product publication is a distinct verified-seller action policy", () => {
@@ -417,6 +476,11 @@ test("seller product publication rejects wrong ownership, stale checkpoints, inv
     await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, price: 0 } }), /price/i);
     await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, stock: 0 } }), /stock/i);
     await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, imageUrl: "http://unsafe.test/bag.jpg" } }), /https/i);
+    const unavailableMedia = await durableProductInput(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, merchantId: registration.merchant.id, storeId: registration.store.id, checkpointId: "unavailable-media", draft: { ...base.draft, title: "Unavailable image item", imageUrl: "https://media.test/missing.jpg" } });
+    await assert.rejects(publishSellerProductAction(db, { ...unavailableMedia, mediaAvailable: async () => false }), /media is unavailable/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM product_variants"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger"))?.count, 0);
     await assert.rejects(publishSellerProductAction(db, { ...base, chatSessionId: "another-session" }), /checkpoint/i);
     const durable = await db.queryOne<{ checkpoint_data_json: string }>("SELECT checkpoint_data_json FROM conversation_shadow_goals WHERE chat_session_id = $1", [base.chatSessionId]);
     assert.ok(durable);
@@ -452,11 +516,17 @@ test("concurrent seller product confirmation converges on one published SKU and 
     assert.equal(composition.purpose, "seller_product_published");
     const authorityBinding = replayAuthority("product-session", owner.id, "merchant", registration.merchant.id);
     const checkpointBinding = { id: fact.draftCheckpointId, version: fact.draftCheckpointVersion, digest: fact.draftCheckpointDigest };
-    const production = { version: "neo-seller-action-replay-v1" as const, tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding, result: fact, resultDigest: sellerActionResultDigest(fact) };
+    const production = { version: "neo-seller-action-replay-v1" as const, tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding, result: fact, resultDigest: sellerActionResultDigest(fact), groundedResult: structuredClone(fact), groundedResultDigest: sellerActionResultDigest(fact) };
     const replay = replayFrozenSellerAction({ production, candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding: structuredClone(checkpointBinding) } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
     assert.throws(() => replayFrozenSellerAction({ production, candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding: { ...checkpointBinding, version: `${checkpointBinding.version}:tampered` } } }), /checkpoint binding/i);
     assert.throws(() => replayFrozenSellerAction({ production, candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding: { ...checkpointBinding, digest: "0".repeat(64) } } }), /checkpoint binding/i);
+    const coherentFact: SellerProductPublicationActionFact = { ...fact, merchantId: "merchant-tampered", authorization: { ...fact.authorization, merchantId: "merchant-tampered" } };
+    const coherentAuthority = replayAuthority("product-session", owner.id, "merchant", "merchant-tampered");
+    assert.throws(() => replayFrozenSellerAction({
+      production: { ...production, authorization: coherentFact.authorization, authorityBinding: coherentAuthority, authorityDigest: sellerReplayAuthorityDigest(coherentAuthority), result: coherentFact, resultDigest: sellerActionResultDigest(coherentFact) },
+      candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(coherentAuthority), authorityDigest: sellerReplayAuthorityDigest(coherentAuthority), checkpointBinding: structuredClone(checkpointBinding) },
+    }), /trusted receipt binding/i);
   } finally { await db.close(); }
 });
 
@@ -478,6 +548,10 @@ test("seller fulfilment actions advance one paid merchant-owned state at a time 
     await assert.rejects(executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "confirm_stock", expectedOrderStatus: "awaiting_payment", idempotencyKey: `seller-order:${order.id}:unpaid` }), /confirmed buyer payment/i);
     const payment = await initiatePayment(db, { orderId: order.id, actor: { actorType: "user", actorId: buyer.id } });
     await processPaymentWebhook(db, { payload: { eventId: "fulfilment-payment", providerReference: payment.providerReference, status: "confirmed", confirmedAt: new Date().toISOString() } });
+    const paymentCommand = await claimNextOutboxCommand(db, "seller-payment-worker", { now: new Date().toISOString() });
+    if (paymentCommand?.commandType === "payment_initialize") {
+      await completeOutboxCommand(db, paymentCommand.id, { providerReference: payment.providerReference });
+    }
     const act = async (action: "confirm_stock" | "mark_preparing" | "mark_ready", expectedOrderStatus: string) => await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action, expectedOrderStatus, idempotencyKey: `seller-order:${order.id}:${action}` });
     const accepted = await act("confirm_stock", "paid");
     assert.equal(accepted.order.status, "accepted");
@@ -489,13 +563,45 @@ test("seller fulfilment actions advance one paid merchant-owned state at a time 
     assert.equal(ready.order.status, "ready_for_dispatch");
     assert.equal(readyReplay.order.id, ready.order.id);
     const quoted = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "request_dispatch", expectedOrderStatus: "ready_for_dispatch", idempotencyKey: `seller-order:${order.id}:request`, logisticsProvider: mockLogisticsProvider });
-    assert.equal(quoted.fact.providerOutcome, "quote_recorded");
-    assert.ok(quoted.fact.quoteId);
-    const queued = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "confirm_dispatch", expectedOrderStatus: "ready_for_dispatch", expectedQuoteId: quoted.fact.quoteId, idempotencyKey: `seller-order:${order.id}:confirm`, logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    assert.equal(quoted.fact.providerOutcome, "queued");
+    assert.ok(quoted.fact.providerCommandId);
+    const quoteComposition = composeGroundedSellerActionResponse({ purpose: "seller_order_action_completed", tool: "seller_order_request_dispatch", fact: quoted.fact, body: "Dispatch quote request queued." });
+    assert.deepEqual({ recovery: quoteComposition.recovery, nextStep: quoteComposition.nextStep, surface: quoteComposition.surface }, { recovery: "wait_for_provider_confirmation", nextStep: "refresh_seller_order", surface: "text" });
+    const quoteCommand = await claimNextOutboxCommand(db, "seller-quote-worker", { now: new Date().toISOString() });
+    assert.equal(quoteCommand?.commandType, "logistics_quote");
+    let ambiguousQuoteCalls = 0;
+    const ambiguousQuoteProvider = {
+      ...mockLogisticsProvider,
+      quoteShipment() {
+        ambiguousQuoteCalls += 1;
+        throw new AmbiguousProviderError("Courier quote timed out after an unknown provider outcome.");
+      },
+    };
+    let ambiguousQuoteError: unknown;
+    try {
+      await deliverShipmentQuoteCommand(db, quoteCommand as Parameters<typeof deliverShipmentQuoteCommand>[1], ambiguousQuoteProvider);
+    } catch (error) {
+      ambiguousQuoteError = error;
+    }
+    assert.ok(ambiguousQuoteError instanceof AmbiguousProviderError);
+    const reconcilingQuote = await failOutboxCommand(db, quoteCommand!, ambiguousQuoteError);
+    assert.equal(reconcilingQuote.status, "reconciling");
+    const quotedReplay = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "request_dispatch", expectedOrderStatus: "ready_for_dispatch", idempotencyKey: `seller-order:${order.id}:request`, logisticsProvider: ambiguousQuoteProvider });
+    assert.equal(quotedReplay.replayed, true);
+    assert.equal(ambiguousQuoteCalls, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type = 'logistics_quote' AND aggregate_id = $1", [order.id]))?.count, 1);
+    await resolveOutboxReconciliation(db, quoteCommand!.id, { outcome: "failed", actor: { actorType: "system", actorId: "seller-quote-reconciler" }, note: "Provider confirmed no quote was created." });
+    const retriedQuote = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "request_dispatch", expectedOrderStatus: "ready_for_dispatch", idempotencyKey: `seller-order:${order.id}:request-after-reconciliation`, logisticsProvider: mockLogisticsProvider });
+    assert.equal(retriedQuote.fact.providerOutcome, "queued");
+    const retriedQuoteCommand = await claimNextOutboxCommand(db, "seller-quote-worker-retry", { now: new Date().toISOString() });
+    assert.equal(retriedQuoteCommand?.commandType, "logistics_quote");
+    const quoteDelivery = await deliverShipmentQuoteCommand(db, retriedQuoteCommand as Parameters<typeof deliverShipmentQuoteCommand>[1], mockLogisticsProvider);
+    await completeOutboxCommand(db, retriedQuoteCommand!.id, quoteDelivery);
+    const queued = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "confirm_dispatch", expectedOrderStatus: "ready_for_dispatch", expectedQuoteId: quoteDelivery.response.id, idempotencyKey: `seller-order:${order.id}:confirm`, logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
     assert.equal(queued.fact.providerOutcome, "queued");
-    const queuedReplay = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "confirm_dispatch", expectedOrderStatus: "ready_for_dispatch", expectedQuoteId: quoted.fact.quoteId, idempotencyKey: `seller-order:${order.id}:confirm`, logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    const queuedReplay = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "confirm_dispatch", expectedOrderStatus: "ready_for_dispatch", expectedQuoteId: quoteDelivery.response.id, idempotencyKey: `seller-order:${order.id}:confirm`, logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
     assert.equal(queuedReplay.replayed, true);
-    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_id = $1", [quoted.fact.quoteId]))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_id = $1", [quoteDelivery.response.id]))?.count, 1);
     await db.execute("UPDATE orders SET status = 'delivered' WHERE id = $1", [order.id]);
     await assert.rejects(executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "complete_order", expectedOrderStatus: "delivered", idempotencyKey: `seller-order:${order.id}:complete-without-shipment` }), /provider-evidenced delivered shipment/i);
     await db.execute("UPDATE orders SET status = 'ready_for_dispatch' WHERE id = $1", [order.id]);
@@ -510,12 +616,19 @@ test("seller fulfilment actions advance one paid merchant-owned state at a time 
     const composition = composeGroundedSellerActionResponse({ purpose: "seller_order_action_completed", tool: "seller_order_complete_order", fact: completed.fact, body: `Order ${completed.order.orderNumber} completed.` });
     assert.equal(composition.purpose, "seller_order_action_completed");
     const authorityBinding = replayAuthority("fulfilment-session", owner.id, "order", order.id);
-    const fulfilmentBinding = { orderId: completed.fact.orderId, action: completed.fact.action, ...(completed.fact.quoteId ? { quoteId: completed.fact.quoteId } : {}), ...(completed.fact.shipmentId ? { shipmentId: completed.fact.shipmentId } : {}), providerOutcome: completed.fact.providerOutcome };
-    const production = { version: "neo-seller-action-replay-v1" as const, tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorization: completed.fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding, fulfilmentDigest: sellerFulfilmentReplayDigest(fulfilmentBinding), result: completed.fact, resultDigest: sellerActionResultDigest(completed.fact) };
+    const fulfilmentBinding = { orderId: completed.fact.orderId, action: completed.fact.action, ...(completed.fact.quoteId ? { quoteId: completed.fact.quoteId } : {}), ...(completed.fact.shipmentId ? { shipmentId: completed.fact.shipmentId } : {}), providerOutcome: completed.fact.providerOutcome, ...(completed.fact.providerCommandId ? { providerCommandId: completed.fact.providerCommandId } : {}) };
+    const production = { version: "neo-seller-action-replay-v1" as const, tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorization: completed.fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding, fulfilmentDigest: sellerFulfilmentReplayDigest(fulfilmentBinding), result: completed.fact, resultDigest: sellerActionResultDigest(completed.fact), groundedResult: structuredClone(completed.fact), groundedResultDigest: sellerActionResultDigest(completed.fact) };
     const replay = replayFrozenSellerAction({ production, candidate: { tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding: structuredClone(fulfilmentBinding), fulfilmentDigest: sellerFulfilmentReplayDigest(fulfilmentBinding) } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
     const tamperedFulfilment = { ...fulfilmentBinding, shipmentId: "other-shipment" };
     assert.throws(() => replayFrozenSellerAction({ production, candidate: { tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding: tamperedFulfilment, fulfilmentDigest: sellerFulfilmentReplayDigest(tamperedFulfilment) } }), /evidence binding/i);
+    const coherentFact: SellerOrderFulfilmentActionFact = { ...completed.fact, orderId: "order-tampered" };
+    const coherentAuthority = replayAuthority("fulfilment-session", owner.id, "order", "order-tampered");
+    const coherentFulfilment = { ...fulfilmentBinding, orderId: "order-tampered" };
+    assert.throws(() => replayFrozenSellerAction({
+      production: { ...production, authorityBinding: coherentAuthority, authorityDigest: sellerReplayAuthorityDigest(coherentAuthority), fulfilmentBinding: coherentFulfilment, fulfilmentDigest: sellerFulfilmentReplayDigest(coherentFulfilment), result: coherentFact, resultDigest: sellerActionResultDigest(coherentFact) },
+      candidate: { tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorityBinding: structuredClone(coherentAuthority), authorityDigest: sellerReplayAuthorityDigest(coherentAuthority), fulfilmentBinding: structuredClone(coherentFulfilment), fulfilmentDigest: sellerFulfilmentReplayDigest(coherentFulfilment) },
+    }), /trusted receipt binding/i);
   } finally { await db.close(); }
 });
 
@@ -557,7 +670,7 @@ test("seller follow-up queues one approved merchant-owned template without buyer
     await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, template: "freeform" as never, idempotencyKey: "seller-follow-up-freeform" }), /approved template/i);
     const fact = results[0]!.fact;
     const authorityBinding = replayAuthority("follow-up-session", owner.id, "buyer", buyer.id);
-    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
+    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact), groundedResult: structuredClone(fact), groundedResultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
     const composition = composeGroundedSellerActionResponse({ purpose: "seller_customer_follow_up_queued", tool: "queue_seller_customer_follow_up", fact, body: "Follow-up queued. Delivery is not confirmed yet." });
     assert.equal(composition.purpose, "seller_customer_follow_up_queued");
@@ -591,7 +704,7 @@ test("protected verification handoff requires current ownership and consent, exp
     await assert.rejects(openSellerProtectedHandoffAction(db, { ...input, explicitConsent: false as never, idempotencyKey: "protected-no-consent" }), /explicit seller consent/i);
     const fact = results[0]!.fact;
     const authorityBinding = replayAuthority("protected-session", owner.id, "merchant", registration.merchant.id);
-    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "open_seller_protected_handoff", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "open_seller_protected_handoff", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
+    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "open_seller_protected_handoff", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact), groundedResult: structuredClone(fact), groundedResultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "open_seller_protected_handoff", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
     const composition = composeGroundedSellerActionResponse({ purpose: "seller_protected_handoff_ready", tool: "open_seller_protected_handoff", fact, body: "Continue securely. No provider was contacted and no money moved." });
     assert.equal(composition.purpose, "seller_protected_handoff_ready");

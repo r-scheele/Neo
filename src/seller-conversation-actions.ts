@@ -23,7 +23,7 @@ import { paymentForOrder } from "./payments";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
 import { sellerCustomerForMerchant, sellerFollowUpBody, type SellerFollowUpTemplate } from "./customers";
 import { applySellerOrderAction, type SellerOrderActionIntent } from "./seller-orders";
-import { getShipmentQuote, latestPendingShipmentQuote, shipmentForOrder, type LogisticsProvider } from "./shipments";
+import { getShipmentQuote, latestPendingShipmentQuote, queueShipmentQuote, shipmentForOrder, type LogisticsProvider } from "./shipments";
 
 export const SELLER_ACTION_REPLAY_VERSION = "neo-seller-action-replay-v1" as const;
 
@@ -86,6 +86,7 @@ export type SellerOrderFulfilmentActionFact = {
   quoteStatus?: string;
   shipmentId?: string;
   shipmentStatus?: string;
+  providerCommandId?: string;
   providerOutcome: "not_contacted" | "quote_recorded" | "queued" | "confirmed";
   completionEvidence?: {
     kind: "shipment_delivered";
@@ -139,6 +140,7 @@ export type SellerFulfilmentReplayBinding = {
   quoteId?: string;
   shipmentId?: string;
   providerOutcome: SellerOrderFulfilmentActionFact["providerOutcome"];
+  providerCommandId?: string;
 };
 
 type ActionReceiptRow = {
@@ -185,6 +187,9 @@ export async function registerSellerWorkspaceAction(
 }> {
   const actorUserId = required(input.actorUserId, "Seller registration actor");
   const idempotencyKey = required(input.idempotencyKey, "Seller registration idempotency key");
+  if (idempotencyKey !== `seller-workspace:${actorUserId}`) {
+    throw new Error("Seller registration requires the stable unique-subject idempotency key.");
+  }
   return await db.withAdvisoryLock(`seller-workspace:${actorUserId}`, async () => await db.transaction(async (transaction) => {
     const user = await getUser(transaction, actorUserId);
     const canonicalActorPhone = normalizeNigerianWhatsAppPhone(input.actorPhoneNumber);
@@ -289,6 +294,7 @@ export async function publishSellerProductAction(
     idempotencyKey: string;
     draftCheckpointId: string;
     draft: { title: string; category: string; description: string; price: number; stock: number; imageUrl?: string };
+    mediaAvailable?: (imageUrl: string) => Promise<boolean>;
     now?: Date;
   },
 ): Promise<{ product: ProductRecord; variant: ProductVariantRecord; fact: SellerProductPublicationActionFact; replayed: boolean; receiptId: string }> {
@@ -302,6 +308,9 @@ export async function publishSellerProductAction(
     throw new Error("Seller product publication requires the stable draft checkpoint idempotency key.");
   }
   const draft = normalizedProductDraft(input.draft);
+  if (draft.imageUrl && input.mediaAvailable && !await input.mediaAvailable(draft.imageUrl)) {
+    throw new Error("Seller product media is unavailable; refresh or remove the image before publishing.");
+  }
   return await db.withAdvisoryLock(`seller-product:${merchantId}:${draftCheckpointId}`, async () => await db.transaction(async (transaction) => {
     const merchant = await getMerchant(transaction, merchantId);
     const store = await getStore(transaction, storeId);
@@ -418,12 +427,30 @@ export async function executeSellerOrderFulfilmentAction(
       [receiptId, `seller_order_${input.action}`, idempotencyKey, actorUserId, orderId, payloadHash, canonicalJson(authorization), now, now],
     );
     try {
-      const result = await applySellerOrderAction(db, { merchant, user, order: before, intent: input.action, logisticsProvider: input.logisticsProvider, logisticsDeliveryMode: input.logisticsDeliveryMode, traceId: input.traceId });
+      let providerCommandId: string | undefined;
+      const logisticsProvider = input.logisticsProvider;
+      const result: Awaited<ReturnType<typeof applySellerOrderAction>> = input.action === "request_dispatch" && logisticsProvider
+        ? await (async () => {
+            if (!merchant.pickupAddressId) throw new Error("Add a merchant pickup address before requesting dispatch.");
+            if (!before.deliveryAddressId) throw new Error("Delivery address is missing for this order. Ask the buyer to complete web checkout or confirm the address in WhatsApp.");
+            const command = await queueShipmentQuote(db, {
+              orderId: before.id,
+              pickupAddressId: merchant.pickupAddressId,
+              deliveryAddressId: before.deliveryAddressId,
+              actor: { actorType: "user", actorId: actorUserId },
+              provider: logisticsProvider,
+              idempotencyKey,
+              traceId: input.traceId ?? `seller-order:${before.id}`,
+            });
+            providerCommandId = command.id;
+            return { order: before };
+          })()
+        : await applySellerOrderAction(db, { merchant, user, order: before, intent: input.action, logisticsProvider: input.logisticsProvider, logisticsDeliveryMode: input.logisticsDeliveryMode, traceId: input.traceId });
       const after = await getOrder(db, orderId);
       const currentQuote = result.quote ?? (quote ? await getShipmentQuote(db, quote.id) : await latestPendingShipmentQuote(db, orderId));
       const shipment = "shipment" in result ? result.shipment ?? await shipmentForOrder(db, orderId) : await shipmentForOrder(db, orderId);
       const providerOutcome: SellerOrderFulfilmentActionFact["providerOutcome"] = input.action === "request_dispatch"
-        ? "quote_recorded"
+        ? providerCommandId ? "queued" : "quote_recorded"
         : input.action === "confirm_dispatch"
           ? input.logisticsDeliveryMode === "outbox" ? "queued" : "confirmed"
           : "not_contacted";
@@ -432,6 +459,7 @@ export async function executeSellerOrderFulfilmentAction(
         beforeStatus: before.status, afterStatus: after.status, ...(payment ? { paymentStatus: payment.status } : {}),
         ...(currentQuote ? { quoteId: currentQuote.id, quoteStatus: currentQuote.status } : {}),
         ...(shipment ? { shipmentId: shipment.id, shipmentStatus: shipment.status } : {}), providerOutcome,
+        ...(providerCommandId ? { providerCommandId } : {}),
         ...(input.action === "complete_order" && shipmentBefore ? { completionEvidence: {
           kind: "shipment_delivered" as const,
           shipmentId: shipmentBefore.id,
@@ -566,6 +594,18 @@ export function replayFrozenSellerAction(input: {
     fulfilmentDigest?: string;
     result: SellerActionFact;
     resultDigest: string;
+    groundedResult: SellerActionFact;
+    groundedResultDigest: string;
+    trustedReceipt: {
+      actionType: string;
+      idempotencyKey: string;
+      actorUserId: string;
+      subjectType: string;
+      subjectId: string;
+      authorization: unknown;
+      result: unknown;
+      status: string;
+    };
   };
   candidate: {
     tool: string;
@@ -585,6 +625,17 @@ export function replayFrozenSellerAction(input: {
   if (production.version !== SELLER_ACTION_REPLAY_VERSION) throw new Error("Unsupported seller action replay version.");
   if (production.tool !== candidate.tool || production.idempotencyKey !== candidate.idempotencyKey) {
     throw new Error("Seller action replay action or idempotency drift.");
+  }
+  const receipt = production.trustedReceipt;
+  if (receipt.status !== "completed"
+    || receipt.actionType !== production.tool
+    || receipt.idempotencyKey !== production.idempotencyKey
+    || receipt.actorUserId !== production.authorityBinding.actorUserId
+    || receipt.subjectType !== production.authorityBinding.subjectType
+    || receipt.subjectId !== production.authorityBinding.subjectId
+    || canonicalJson(receipt.authorization) !== canonicalJson(production.authorization)
+    || canonicalJson(receipt.result) !== canonicalJson(production.result)) {
+    throw new Error("Seller action replay trusted receipt binding is invalid.");
   }
   if (sellerReplayAuthorityDigest(production.authorityBinding) !== production.authorityDigest
     || sellerReplayAuthorityDigest(candidate.authorityBinding) !== candidate.authorityDigest) {
@@ -607,6 +658,10 @@ export function replayFrozenSellerAction(input: {
   }
   if (sellerActionResultDigest(production.result) !== production.resultDigest) {
     throw new Error("Seller action replay result binding is invalid.");
+  }
+  if (sellerActionResultDigest(production.groundedResult) !== production.groundedResultDigest
+    || canonicalJson(production.groundedResult) !== canonicalJson(production.result)) {
+    throw new Error("Seller action replay grounded result binding is invalid.");
   }
   if (production.tool === "create_seller_workspace") {
     const fact = production.result as SellerRegistrationActionFact;
@@ -653,7 +708,8 @@ export function replayFrozenSellerAction(input: {
       || production.fulfilmentBinding.action !== fact.action
       || production.fulfilmentBinding.quoteId !== fact.quoteId
       || production.fulfilmentBinding.shipmentId !== fact.shipmentId
-      || production.fulfilmentBinding.providerOutcome !== fact.providerOutcome) {
+      || production.fulfilmentBinding.providerOutcome !== fact.providerOutcome
+      || production.fulfilmentBinding.providerCommandId !== fact.providerCommandId) {
       throw new Error("Seller fulfilment replay evidence binding is invalid.");
     }
     if (production.authorization.kind !== "verified_seller" || fact.authorization.kind !== "verified_seller"

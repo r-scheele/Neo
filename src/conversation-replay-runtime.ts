@@ -8,6 +8,7 @@ import {
   CONVERSATION_RUNTIME_VERSION,
   type ConversationReplayDiff,
   type ConversationReplayEnvelope,
+  type ConversationReplayActionReceiptEvidence,
   type ConversationReplayTrace,
 } from "./conversation-replay";
 import {
@@ -56,7 +57,7 @@ import {
   normalizeConversationPlan,
   type ConversationPlan,
 } from "./whatsapp";
-import { replayFrozenSellerAction, sellerActionResultDigest, sellerFulfilmentReplayDigest, sellerReplayAuthorityDigest, SELLER_ACTION_REPLAY_VERSION, type SellerActionAuthorization, type SellerCustomerFollowUpActionFact, type SellerFulfilmentReplayBinding, type SellerOrderFulfilmentActionFact, type SellerProductPublicationActionFact, type SellerProtectedHandoffActionFact, type SellerRegistrationActionFact, type SellerReplayAuthorityBinding } from "./seller-conversation-actions";
+import { replayFrozenSellerAction, sellerActionResultDigest, sellerFulfilmentReplayDigest, sellerReplayAuthorityDigest, SELLER_ACTION_REPLAY_VERSION, type SellerActionAuthorization, type SellerActionFact, type SellerCustomerFollowUpActionFact, type SellerFulfilmentReplayBinding, type SellerOrderFulfilmentActionFact, type SellerProductPublicationActionFact, type SellerProtectedHandoffActionFact, type SellerRegistrationActionFact, type SellerReplayAuthorityBinding } from "./seller-conversation-actions";
 import type { SellerOrderActionIntent } from "./seller-orders";
 
 export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v20" as const;
@@ -107,6 +108,43 @@ function sellerReplayAuthorityForTurn(
   };
 }
 
+function groundedSellerActionResult(production: ConversationReplayEnvelope, tool: string): SellerActionFact {
+  const composition = record(production.response.composition, "grounded response composition");
+  const grounded = array(composition.groundedFacts)
+    .map((value) => record(value, "grounded seller action fact"))
+    .find((value) => value.source === "tool" && value.sourceId === tool && value.kind === "authorized_seller_action_result");
+  if (!grounded?.value) {
+    throw new Error(`Candidate replay requires independently recorded grounded action evidence for decision ${production.decisionId}.`);
+  }
+  return structuredClone(grounded.value) as SellerActionFact;
+}
+
+function trustedSellerActionReceipt(
+  trace: ConversationReplayTrace,
+  production: ConversationReplayEnvelope,
+  tool: string,
+): ConversationReplayActionReceiptEvidence {
+  const execution = array(record(production.tools.trace, "tool trace").results)
+    .map((value) => record(value, "tool execution"))
+    .find((value) => value.tool === tool && value.status === "executed");
+  const evidence = execution?.evidence ? record(execution.evidence, "seller action evidence pointer") : undefined;
+  const receiptId = string(evidence?.receiptId);
+  const receipt = receiptId ? trace.actionReceipts?.[receiptId] : undefined;
+  if (!receipt || receipt.receiptId !== receiptId) {
+    throw new Error(`Candidate replay requires trusted persisted receipt evidence for decision ${production.decisionId}.`);
+  }
+  return structuredClone(receipt);
+}
+
+function executedSellerOrderActionTool(production: ConversationReplayEnvelope): string {
+  const execution = array(record(production.tools.trace, "tool trace").results)
+    .map((value) => record(value, "tool execution"))
+    .find((value) => value.status === "executed" && string(value.tool)?.startsWith("seller_order_"));
+  const tool = string(execution?.tool);
+  if (!tool) throw new Error(`Candidate replay requires one completed seller order action for decision ${production.decisionId}.`);
+  return tool;
+}
+
 export function reexecuteConversationReplayTrace(
   productionTrace: ConversationReplayTrace,
   input: { applicationRelease?: string; candidatePlans?: ConversationCandidatePlanBundle; actionBindingVerificationKey?: string },
@@ -126,6 +164,12 @@ export function reexecuteConversationReplayTrace(
     const previousTurn = production.turns[index - 1];
     const previousCandidateTurn = candidateTurns[index - 1];
     const purpose = replayPurpose(productionTurn);
+    const sellerActionReceipt = purpose === "seller_protected_handoff_ready" ? trustedSellerActionReceipt(production, productionTurn, "open_seller_protected_handoff")
+      : purpose === "seller_customer_follow_up_queued" ? trustedSellerActionReceipt(production, productionTurn, "queue_seller_customer_follow_up")
+      : purpose === "seller_order_action_completed" ? trustedSellerActionReceipt(production, productionTurn, executedSellerOrderActionTool(productionTurn))
+      : purpose === "seller_product_published" ? trustedSellerActionReceipt(production, productionTurn, "publish_seller_product")
+      : purpose === "seller_registration_completed" ? trustedSellerActionReceipt(production, productionTurn, "create_seller_workspace")
+      : undefined;
     const postPurchaseAction = toolExecutions(productionTurn).some((execution) => execution.status === "executed" && ["cancel_order", "request_refund", "create_review"].includes(execution.tool))
       || Boolean(purpose?.startsWith("order_remedy") || purpose?.startsWith("order_cancellation") || purpose?.startsWith("refund_request") || purpose?.startsWith("order_review"));
     const checkoutAction = toolExecutions(productionTurn).some((execution) => execution.status === "executed" && ["update_buyer_cart", "accept_checkout_quote", "create_order", "initiate_payment"].includes(execution.tool));
@@ -167,17 +211,18 @@ export function reexecuteConversationReplayTrace(
           input.actionBindingVerificationKey,
         )
       : purpose === "seller_protected_handoff_ready"
-      ? reexecuteSellerProtectedHandoffActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner)
+      ? reexecuteSellerProtectedHandoffActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner, sellerActionReceipt)
       : purpose === "seller_customer_follow_up_queued"
-      ? reexecuteSellerCustomerFollowUpActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner)
+      ? reexecuteSellerCustomerFollowUpActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner, sellerActionReceipt)
       : purpose === "seller_order_action_completed"
-      ? reexecuteSellerOrderFulfilmentActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner)
+      ? reexecuteSellerOrderFulfilmentActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner, sellerActionReceipt)
       : purpose === "seller_product_published"
       ? reexecuteSellerProductPublicationActionTurn(
           productionTurn,
           applicationRelease,
           candidatePlans?.outputs.get(productionTurn.decisionId),
           candidatePlans?.planner,
+          sellerActionReceipt,
         )
       : purpose === "seller_registration_completed"
       ? reexecuteSellerRegistrationActionTurn(
@@ -185,6 +230,7 @@ export function reexecuteConversationReplayTrace(
           applicationRelease,
           candidatePlans?.outputs.get(productionTurn.decisionId),
           candidatePlans?.planner,
+          sellerActionReceipt,
         )
       : purpose === "checkout_address_required" || purpose === "checkout_confirmation" || purpose === "checkout_recovery"
       ? reexecuteBuyerPreActionReadTurn(
@@ -273,6 +319,7 @@ export function reexecuteConversationReplayTrace(
     schemaVersion: production.schemaVersion,
     chatSessionId: production.chatSessionId,
     turns: candidateTurns,
+    ...(production.actionReceipts ? { actionReceipts: structuredClone(production.actionReceipts) } : {}),
   };
   return {
     trace,
@@ -1058,6 +1105,7 @@ function reexecuteSellerProtectedHandoffActionTurn(
   applicationRelease: string,
   candidateOutput?: CandidatePlanOutput,
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+  trustedReceipt?: ConversationReplayActionReceiptEvidence,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   const tool = "open_seller_protected_handoff" as const;
   if (production.context.message.messageType !== "text" || production.context.message.hasMedia || replayPurpose(production) !== "seller_protected_handoff_ready" || production.decision.primaryIntent !== "seller_registration") {
@@ -1084,11 +1132,13 @@ function reexecuteSellerProtectedHandoffActionTurn(
   const authorization = fact.authorization;
   const idempotencyKey = fact.actionKey;
   const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "merchant", authorization.merchantId);
-  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool, idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
+  const groundedResult = groundedSellerActionResult(production, tool);
+  if (!trustedReceipt) throw new Error(`Candidate replay requires trusted persisted receipt evidence for decision ${production.decisionId}.`);
+  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact), groundedResult, groundedResultDigest: sellerActionResultDigest(groundedResult), trustedReceipt }, candidate: { tool, idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
   const response = composeGroundedSellerActionResponse({ purpose: "seller_protected_handoff_ready", tool, fact: replayed.result as SellerProtectedHandoffActionFact, body: string(record(production.response.composition, "grounded response composition").body) ?? "Continue in the protected flow." });
   const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), { activeGoals: commerceState(production.decision.nextState, "next state").activeGoals, now: production.createdAt });
   const compiledPlan = compileConversationToolPlan([tool]);
-  const results: ConversationToolExecution[] = [{ tool, status: "executed", result: replayed.result }];
+  const results: ConversationToolExecution[] = [{ tool, status: "executed", result: replayed.result, evidence: { receiptId: trustedReceipt.receiptId } }];
   const validation = validateRequiredTools([tool], [tool]);
   const failures = detectConversationFailures({ body, confidence: plan.confidence, previousState, nextState, requiresConfirmation: false, confirmationProvided: true, missingTools: [] });
   return { turn: createConversationReplayEnvelope({ decisionId: production.decisionId, chatSessionId: production.chatSessionId, messageEventId: production.messageEventId, createdAt: production.createdAt, versions: { ...production.versions, applicationRelease, runtime: CONVERSATION_RUNTIME_VERSION, plannerProvider: candidatePlanner?.provider ?? production.versions.plannerProvider, plannerModel: candidatePlanner?.model ?? production.versions.plannerModel, plannerPrompt: candidatePlanner?.promptVersion ?? production.versions.plannerPrompt, plannerSchema: candidatePlanner?.schemaVersion ?? production.versions.plannerSchema, semanticSchema: decisionTrace.semanticDelta?.schemaVersion, dialoguePolicy: decisionTrace.dialoguePolicyVersion, toolRegistry: CONVERSATION_TOOL_REGISTRY_VERSION, responseComposer: GROUNDED_RESPONSE_COMPOSER_VERSION, candidateAdapter: CONVERSATION_CANDIDATE_ADAPTER_VERSION }, context: production.context, planner: { proposedOutput, effectiveOutput: plan }, decision: { primaryIntent: "seller_registration", confidence: plan.confidence, trace: decisionTrace, previousState, nextState, failures }, tools: { compiledPlan, trace: { ...validation, plan: compiledPlan, results, recommendationCount: 0 } }, response: { state: production.response.state, composition: response, message: deliveryMessage(response) }, metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) } }), frozenToolFactsReused: 1 };
@@ -1099,6 +1149,7 @@ function reexecuteSellerCustomerFollowUpActionTurn(
   applicationRelease: string,
   candidateOutput?: CandidatePlanOutput,
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+  trustedReceipt?: ConversationReplayActionReceiptEvidence,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   const tool = "queue_seller_customer_follow_up" as const;
   if (production.context.message.messageType !== "text" || production.context.message.hasMedia
@@ -1134,8 +1185,10 @@ function reexecuteSellerCustomerFollowUpActionTurn(
   const authorization = fact.authorization;
   const idempotencyKey = fact.commandKey.split(":").at(-1) ?? fact.commandKey;
   const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "buyer", fact.buyerId);
+  const groundedResult = groundedSellerActionResult(production, tool);
+  if (!trustedReceipt) throw new Error(`Candidate replay requires trusted persisted receipt evidence for decision ${production.decisionId}.`);
   const replayed = replayFrozenSellerAction({
-    production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) },
+    production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact), groundedResult, groundedResultDigest: sellerActionResultDigest(groundedResult), trustedReceipt },
     candidate: { tool, idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) },
   });
   const response = composeGroundedSellerActionResponse({
@@ -1144,7 +1197,7 @@ function reexecuteSellerCustomerFollowUpActionTurn(
   });
   const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), { activeGoals: commerceState(production.decision.nextState, "next state").activeGoals, now: production.createdAt });
   const compiledPlan = compileConversationToolPlan([tool]);
-  const results: ConversationToolExecution[] = [{ tool, status: "executed", result: replayed.result }];
+  const results: ConversationToolExecution[] = [{ tool, status: "executed", result: replayed.result, evidence: { receiptId: trustedReceipt.receiptId } }];
   const validation = validateRequiredTools([tool], [tool]);
   const failures = detectConversationFailures({ body, confidence: plan.confidence, previousState, nextState, requiresConfirmation: false, confirmationProvided: true, missingTools: [] });
   return {
@@ -1165,6 +1218,7 @@ function reexecuteSellerOrderFulfilmentActionTurn(
   applicationRelease: string,
   candidateOutput?: CandidatePlanOutput,
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+  trustedReceipt?: ConversationReplayActionReceiptEvidence,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   if (production.context.message.messageType !== "text" || production.context.message.hasMedia
     || replayPurpose(production) !== "seller_order_action_completed" || production.decision.primaryIntent !== "seller_orders") {
@@ -1195,14 +1249,16 @@ function reexecuteSellerOrderFulfilmentActionTurn(
   if (!productionResult?.result) throw new Error(`Candidate replay seller fulfilment requires a completed frozen action result for decision ${production.decisionId}.`);
   const fact = structuredClone(productionResult.result) as SellerOrderFulfilmentActionFact;
   const authorization = fact.authorization;
-  const idempotencyKey = `${fact.orderId}:${fact.action}:${fact.beforeStatus}:${fact.quoteId ?? "none"}`;
+  const idempotencyKey = trustedReceipt?.idempotencyKey ?? `${fact.orderId}:${fact.action}:${fact.beforeStatus}:${fact.quoteId ?? "none"}`;
   const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "order", fact.orderId);
-  const fulfilmentBinding: SellerFulfilmentReplayBinding = { orderId: fact.orderId, action: fact.action, ...(fact.quoteId ? { quoteId: fact.quoteId } : {}), ...(fact.shipmentId ? { shipmentId: fact.shipmentId } : {}), providerOutcome: fact.providerOutcome };
-  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding, fulfilmentDigest: sellerFulfilmentReplayDigest(fulfilmentBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool, idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding: structuredClone(fulfilmentBinding), fulfilmentDigest: sellerFulfilmentReplayDigest(fulfilmentBinding) } });
+  const fulfilmentBinding: SellerFulfilmentReplayBinding = { orderId: fact.orderId, action: fact.action, ...(fact.quoteId ? { quoteId: fact.quoteId } : {}), ...(fact.shipmentId ? { shipmentId: fact.shipmentId } : {}), providerOutcome: fact.providerOutcome, ...(fact.providerCommandId ? { providerCommandId: fact.providerCommandId } : {}) };
+  const groundedResult = groundedSellerActionResult(production, tool);
+  if (!trustedReceipt) throw new Error(`Candidate replay requires trusted persisted receipt evidence for decision ${production.decisionId}.`);
+  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding, fulfilmentDigest: sellerFulfilmentReplayDigest(fulfilmentBinding), result: fact, resultDigest: sellerActionResultDigest(fact), groundedResult, groundedResultDigest: sellerActionResultDigest(groundedResult), trustedReceipt }, candidate: { tool, idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding), fulfilmentBinding: structuredClone(fulfilmentBinding), fulfilmentDigest: sellerFulfilmentReplayDigest(fulfilmentBinding) } });
   const response = composeGroundedSellerActionResponse({ purpose: "seller_order_action_completed", tool: tool as `seller_order_${SellerOrderActionIntent}`, fact: replayed.result as SellerOrderFulfilmentActionFact, body: string(record(production.response.composition, "grounded response composition").body) ?? "Seller order action completed." });
   const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), { activeGoals: commerceState(production.decision.nextState, "next state").activeGoals, now: production.createdAt });
   const compiledPlan = compileConversationToolPlan([tool as NonNullable<ConversationPlan["requiredTools"]>[number]]);
-  const results: ConversationToolExecution[] = [{ tool: tool as NonNullable<ConversationPlan["requiredTools"]>[number], status: "executed", result: replayed.result }];
+  const results: ConversationToolExecution[] = [{ tool: tool as NonNullable<ConversationPlan["requiredTools"]>[number], status: "executed", result: replayed.result, evidence: { receiptId: trustedReceipt.receiptId } }];
   const validation = validateRequiredTools([tool as NonNullable<ConversationPlan["requiredTools"]>[number]], [tool as NonNullable<ConversationPlan["requiredTools"]>[number]]);
   const failures = detectConversationFailures({ body, confidence: plan.confidence, previousState, nextState, requiresConfirmation: false, confirmationProvided: true, missingTools: [] });
   return { turn: createConversationReplayEnvelope({ decisionId: production.decisionId, chatSessionId: production.chatSessionId, messageEventId: production.messageEventId, createdAt: production.createdAt, versions: { ...production.versions, applicationRelease, runtime: CONVERSATION_RUNTIME_VERSION, plannerProvider: candidatePlanner?.provider ?? production.versions.plannerProvider, plannerModel: candidatePlanner?.model ?? production.versions.plannerModel, plannerPrompt: candidatePlanner?.promptVersion ?? production.versions.plannerPrompt, plannerSchema: candidatePlanner?.schemaVersion ?? production.versions.plannerSchema, semanticSchema: decisionTrace.semanticDelta?.schemaVersion, dialoguePolicy: decisionTrace.dialoguePolicyVersion, toolRegistry: CONVERSATION_TOOL_REGISTRY_VERSION, responseComposer: GROUNDED_RESPONSE_COMPOSER_VERSION, candidateAdapter: CONVERSATION_CANDIDATE_ADAPTER_VERSION }, context: production.context, planner: { proposedOutput, effectiveOutput: plan }, decision: { primaryIntent: "seller_orders", confidence: plan.confidence, trace: decisionTrace, previousState, nextState, failures }, tools: { compiledPlan, trace: { ...validation, plan: compiledPlan, results, recommendationCount: 0 } }, response: { state: production.response.state, composition: response, message: deliveryMessage(response) }, metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) } }), frozenToolFactsReused: 1 };
@@ -1213,6 +1269,7 @@ function reexecuteSellerProductPublicationActionTurn(
   applicationRelease: string,
   candidateOutput?: CandidatePlanOutput,
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+  trustedReceipt?: ConversationReplayActionReceiptEvidence,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   if (production.context.message.messageType !== "text" || production.context.message.hasMedia
     || replayPurpose(production) !== "seller_product_published" || production.decision.primaryIntent !== "product_creation") {
@@ -1247,8 +1304,10 @@ function reexecuteSellerProductPublicationActionTurn(
   const authorization = fact.authorization;
   const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "merchant", authorization?.merchantId ?? "");
   const checkpointBinding = { id: fact.draftCheckpointId, version: fact.draftCheckpointVersion, digest: fact.draftCheckpointDigest };
+  const groundedResult = groundedSellerActionResult(production, "publish_seller_product");
+  if (!trustedReceipt) throw new Error(`Candidate replay requires trusted persisted receipt evidence for decision ${production.decisionId}.`);
   const replayed = replayFrozenSellerAction({
-    production: { version: SELLER_ACTION_REPLAY_VERSION, tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding, result: fact, resultDigest: sellerActionResultDigest(fact) },
+    production: { version: SELLER_ACTION_REPLAY_VERSION, tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding, result: fact, resultDigest: sellerActionResultDigest(fact), groundedResult, groundedResultDigest: sellerActionResultDigest(groundedResult), trustedReceipt },
     candidate: { tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding: structuredClone(checkpointBinding) },
   });
   const response = composeGroundedSellerActionResponse({
@@ -1257,7 +1316,7 @@ function reexecuteSellerProductPublicationActionTurn(
   });
   const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), { activeGoals: commerceState(production.decision.nextState, "next state").activeGoals, now: production.createdAt });
   const compiledPlan = compileConversationToolPlan(["publish_seller_product"]);
-  const results: ConversationToolExecution[] = [{ tool: "publish_seller_product", status: "executed", result: replayed.result }];
+  const results: ConversationToolExecution[] = [{ tool: "publish_seller_product", status: "executed", result: replayed.result, evidence: { receiptId: trustedReceipt.receiptId } }];
   const validation = validateRequiredTools(["publish_seller_product"], ["publish_seller_product"]);
   const failures = detectConversationFailures({ body, confidence: plan.confidence, previousState, nextState, requiresConfirmation: false, confirmationProvided: true, missingTools: [] });
   return {
@@ -1278,6 +1337,7 @@ function reexecuteSellerRegistrationActionTurn(
   applicationRelease: string,
   candidateOutput?: CandidatePlanOutput,
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+  trustedReceipt?: ConversationReplayActionReceiptEvidence,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   if (production.context.message.messageType !== "text"
     || production.context.message.hasMedia
@@ -1313,6 +1373,8 @@ function reexecuteSellerRegistrationActionTurn(
   const fact = structuredClone(productionResult.result) as SellerRegistrationActionFact;
   const authorization = fact.authorization;
   const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "user", authorization?.subjectUserId ?? "");
+  const groundedResult = groundedSellerActionResult(production, "create_seller_workspace");
+  if (!trustedReceipt) throw new Error(`Candidate replay requires trusted persisted receipt evidence for decision ${production.decisionId}.`);
   const replayed = replayFrozenSellerAction({
     production: {
       version: SELLER_ACTION_REPLAY_VERSION,
@@ -1323,6 +1385,9 @@ function reexecuteSellerRegistrationActionTurn(
       authorityDigest: sellerReplayAuthorityDigest(authorityBinding),
       result: fact,
       resultDigest: sellerActionResultDigest(fact),
+      groundedResult,
+      groundedResultDigest: sellerActionResultDigest(groundedResult),
+      trustedReceipt,
     },
     candidate: {
       tool: "create_seller_workspace",
@@ -1342,7 +1407,7 @@ function reexecuteSellerRegistrationActionTurn(
     activeGoals: commerceState(production.decision.nextState, "next state").activeGoals,
     now: production.createdAt,
   });
-  const results: ConversationToolExecution[] = [{ tool: "create_seller_workspace", status: "executed", result: replayed.result }];
+  const results: ConversationToolExecution[] = [{ tool: "create_seller_workspace", status: "executed", result: replayed.result, evidence: { receiptId: trustedReceipt.receiptId } }];
   const compiledPlan = compileConversationToolPlan(["create_seller_workspace"]);
   const validation = validateRequiredTools(["create_seller_workspace"], ["create_seller_workspace"]);
   const failures = detectConversationFailures({ body, confidence: plan.confidence, previousState, nextState, requiresConfirmation: false, confirmationProvided: true, missingTools: [] });

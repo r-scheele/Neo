@@ -101,6 +101,20 @@ export type ConversationReplayTrace = {
   schemaVersion: typeof CONVERSATION_REPLAY_SCHEMA_VERSION;
   chatSessionId: string;
   turns: ConversationReplayEnvelope[];
+  actionReceipts?: Record<string, ConversationReplayActionReceiptEvidence>;
+};
+
+export type ConversationReplayActionReceiptEvidence = {
+  receiptId: string;
+  actionType: string;
+  idempotencyKey: string;
+  actorUserId: string;
+  subjectType: string;
+  subjectId: string;
+  payloadHash: string;
+  authorization: unknown;
+  result: unknown;
+  status: string;
 };
 
 export type ConversationReplayLayer =
@@ -215,7 +229,33 @@ export async function loadConversationReplayTrace(
   if (turns.some((turn) => turn.chatSessionId !== chatSessionId)) {
     throw new Error("Conversation replay trace contains a cross-session envelope.");
   }
-  return { schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId, turns };
+  const receiptIds = [...new Set(turns.flatMap((turn) => {
+    const trace = turn.tools.trace as { results?: Array<{ evidence?: { receiptId?: string } }> };
+    return (trace.results ?? []).map((result) => result.evidence?.receiptId).filter((id): id is string => Boolean(id));
+  }))];
+  const actionReceipts: Record<string, ConversationReplayActionReceiptEvidence> = {};
+  if (receiptIds.length > 0) {
+    const rows = await db.query<{
+      id: string; action_type: string; idempotency_key: string; actor_user_id: string; subject_type: string; subject_id: string;
+      payload_hash: string; authority_json: string; result_json: string | null; status: string;
+    }>(`SELECT id, action_type, idempotency_key, actor_user_id, subject_type, subject_id, payload_hash, authority_json, result_json, status
+        FROM conversation_action_receipts WHERE id IN (${receiptIds.map((_, index) => `$${index + 1}`).join(", ")})`, receiptIds);
+    for (const row of rows) {
+      actionReceipts[row.id] = {
+        receiptId: row.id,
+        actionType: row.action_type,
+        idempotencyKey: row.idempotency_key,
+        actorUserId: row.actor_user_id,
+        subjectType: row.subject_type,
+        subjectId: row.subject_id,
+        payloadHash: row.payload_hash,
+        authorization: JSON.parse(row.authority_json),
+        result: row.result_json ? JSON.parse(row.result_json) : undefined,
+        status: row.status,
+      };
+    }
+  }
+  return { schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId, turns, ...(receiptIds.length ? { actionReceipts } : {}) };
 }
 
 export function replayConversationTrace(trace: ConversationReplayTrace): ConversationReplayTrace {
@@ -226,7 +266,7 @@ export function replayConversationTrace(trace: ConversationReplayTrace): Convers
   if (turns.some((turn) => turn.chatSessionId !== trace.chatSessionId)) {
     throw new Error("Conversation replay trace contains a cross-session envelope.");
   }
-  return { schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId: trace.chatSessionId, turns };
+  return { schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId: trace.chatSessionId, turns, ...(trace.actionReceipts ? { actionReceipts: structuredClone(trace.actionReceipts) } : {}) };
 }
 
 export function diffConversationReplayTraces(

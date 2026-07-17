@@ -567,6 +567,7 @@ export type ConversationToolExecution = {
   status: "executed" | "blocked" | "deferred_action";
   result?: ConversationToolResult;
   blocker?: string;
+  evidence?: { receiptId: string };
 };
 
 export type ConversationReadPlanResult = {

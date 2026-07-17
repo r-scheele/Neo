@@ -2980,7 +2980,7 @@ async function advanceSellerOrders(
   if (input.plannedRead) {
     return await sellerOrderReadReply(db, input, input.plannedRead);
   }
-  const { merchant } = await ensureSellerWorkspace(db, input.user);
+  const { merchant } = await ensureSellerWorkspaceViaTypedAction(db, input.user, new Date(input.now));
   const answer = optional(input.body);
 
   const existing = input.metadata.sellerOrders;
@@ -3048,7 +3048,7 @@ async function advanceSellerOrders(
     return {
       ...reply,
       responseComposition: composeGroundedSellerActionResponse({ purpose: "seller_order_action_completed", tool: `seller_order_${action}`, fact: result.fact, body }),
-      toolExecution: { tool: `seller_order_${action}`, status: "executed", result: result.fact },
+      toolExecution: { tool: `seller_order_${action}`, status: "executed", result: result.fact, evidence: { receiptId: result.receiptId } },
     };
   }
 
@@ -3201,7 +3201,9 @@ async function sellerOrderActionReply(
       db,
       input.session,
       input.provider,
-      nextAction ? await sellerOrderDetailMessage(db, merchant, order, body) : sellerOrderCompletedMessage(body),
+      fact.providerOutcome === "queued"
+        ? textInputPrompt(body)
+        : nextAction ? await sellerOrderDetailMessage(db, merchant, order, body) : sellerOrderCompletedMessage(body),
       input.now,
     ),
     merchant,
@@ -3235,7 +3237,7 @@ async function advanceSellerCustomers(
   if (input.plannedRead) {
     return await sellerCustomerReadReply(db, input, input.plannedRead);
   }
-  const { merchant } = await ensureSellerWorkspace(db, input.user);
+  const { merchant } = await ensureSellerWorkspaceViaTypedAction(db, input.user, new Date(input.now));
   const answer = optional(input.body);
 
   const existing = input.metadata.sellerCustomers;
@@ -3305,7 +3307,7 @@ async function advanceSellerCustomers(
       ),
       merchant,
       responseComposition,
-      toolExecution: { tool: "queue_seller_customer_follow_up", status: "executed", result: action.fact },
+      toolExecution: { tool: "queue_seller_customer_follow_up", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
     };
   }
 
@@ -5560,7 +5562,7 @@ async function advanceProductCreation(
   responseComposition?: GroundedBuyerDiscoveryResponse;
   toolExecution?: ConversationToolExecution;
 }> {
-  const { merchant, store } = await ensureSellerWorkspace(db, input.user);
+  const { merchant, store } = await ensureSellerWorkspaceViaTypedAction(db, input.user, new Date(input.now));
 
   const existing = input.metadata.productCreation;
   const answer = optional(input.event.body);
@@ -5616,7 +5618,7 @@ async function advanceProductCreation(
         fact: created.fact,
         body: `Published: ${created.product.title} — ${created.variant.name}.`,
       }),
-      toolExecution: { tool: "publish_seller_product", status: "executed", result: created.fact },
+      toolExecution: { tool: "publish_seller_product", status: "executed", result: created.fact, evidence: { receiptId: created.receiptId } },
     };
   }
 
@@ -5853,7 +5855,7 @@ async function advanceSellerRegistration(
     };
   }
   if (input.verificationRequest) {
-    const { merchant, store } = await ensureSellerWorkspace(db, input.user);
+    const { merchant, store } = await ensureSellerWorkspaceViaTypedAction(db, input.user, new Date(input.now));
     const action = await openSellerProtectedHandoffAction(db, {
       actorUserId: input.user.id,
       merchantId: merchant.id,
@@ -5880,7 +5882,7 @@ async function advanceSellerRegistration(
         merchant: action.merchant,
         store,
         responseComposition,
-        toolExecution: { tool: "open_seller_protected_handoff", status: "executed", result: action.fact },
+        toolExecution: { tool: "open_seller_protected_handoff", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
       };
     }
     return {
@@ -5901,7 +5903,7 @@ async function advanceSellerRegistration(
       merchant: action.merchant,
       store,
       responseComposition,
-      toolExecution: { tool: "open_seller_protected_handoff", status: "executed", result: action.fact },
+      toolExecution: { tool: "open_seller_protected_handoff", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
     };
   }
 
@@ -5919,44 +5921,22 @@ async function advanceSellerRegistration(
     merchant: action.merchant,
     store: action.store,
     responseComposition: composeGroundedSellerActionResponse({ purpose: "seller_registration_completed", tool: "create_seller_workspace", fact: action.fact, body }),
-    toolExecution: { tool: "create_seller_workspace", status: "executed", result: action.fact },
+    toolExecution: { tool: "create_seller_workspace", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
   };
 }
 
-async function ensureSellerWorkspace(db: AppDatabase, user: UserRecord): Promise<{ merchant: MerchantRecord; store: StoreRecord }> {
-  const owner = await addUserRole(db, user.id, "merchant_owner");
-  const existingMerchant = await merchantForOwner(db, owner.id);
-
-  if (existingMerchant) {
-    const existingStore = await storeForMerchant(db, existingMerchant.id);
-    return {
-      merchant: existingMerchant,
-      store:
-        existingStore ??
-        await createStore(db, {
-          merchantId: existingMerchant.id,
-          name: existingMerchant.businessName,
-          slug: storeSlug(existingMerchant.businessName, existingMerchant.id),
-        }),
-    };
-  }
-
-  const businessName = progressiveShopName(owner.phoneNumber);
-  const merchant = await createMerchant(db, {
-    ownerUserId: owner.id,
-    businessName,
-    businessType: "whatsapp_progressive",
-    category: "general",
-    whatsappNumber: owner.phoneNumber,
-    description: "Created automatically from WhatsApp. Delivery is the default fulfilment method.",
+async function ensureSellerWorkspaceViaTypedAction(
+  db: AppDatabase,
+  user: UserRecord,
+  now: Date,
+): Promise<{ merchant: MerchantRecord; store: StoreRecord }> {
+  const action = await registerSellerWorkspaceAction(db, {
+    actorUserId: user.id,
+    actorPhoneNumber: user.phoneNumber,
+    idempotencyKey: `seller-workspace:${user.id}`,
+    now,
   });
-  const store = await createStore(db, {
-    merchantId: merchant.id,
-    name: merchant.businessName,
-    slug: storeSlug(merchant.businessName, merchant.id),
-  });
-
-  return { merchant, store };
+  return { merchant: action.merchant, store: action.store };
 }
 
 function progressiveShopName(phoneNumber: string): string {
@@ -9133,6 +9113,10 @@ async function sellerOrderActionBody(db: AppDatabase, order: OrderRecord, action
 
   if (action === "confirm_dispatch" && fact.providerOutcome === "queued") {
     return `Dispatch booking for ${order.orderNumber} is queued. Courier confirmation and tracking are not available yet.`;
+  }
+
+  if (action === "request_dispatch" && fact.providerOutcome === "queued") {
+    return `Dispatch quote request for ${order.orderNumber} is queued. A courier quote is not available yet; refresh the order after provider confirmation.`;
   }
 
   if (action === "confirm_dispatch" && fact.providerOutcome === "confirmed" && shipment) {
