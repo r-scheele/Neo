@@ -26,6 +26,7 @@ export const CONVERSATION_INTENT_TYPES = [
   "create_review",
   "seller_action",
   "privacy_request",
+  "human_support_request",
   "general_conversation",
   "unknown",
 ] as const;
@@ -59,6 +60,7 @@ export const CONVERSATION_TOOL_NAMES = [
   "request_refund",
   "create_review",
   "record_privacy_request",
+  "request_human_support",
 ] as const;
 
 export type ConversationToolName = (typeof CONVERSATION_TOOL_NAMES)[number];

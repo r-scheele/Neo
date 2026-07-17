@@ -1,4 +1,4 @@
-import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY, CONVERSATION_TOOL_REGISTRY_VERSION, type BuyerCartMutationToolFact, type BuyerCheckoutOrderToolFact, type BuyerCheckoutPaymentToolFact, type BuyerCheckoutQuoteAcceptanceToolFact, type BuyerOrderRemedyActionToolFact, type BuyerOrderReviewActionToolFact, type BuyerPendingCheckoutToolFact, type BuyerSavedCartToolFact, type CatalogueToolFact, type ConversationToolExecution, type ConversationToolResult, type GroupDealParticipationToolFact, type GroupDealToolFact, type OrderStatusToolFact, type PrivacyDeletionActionFact, type SellerCatalogueItemToolFact, type SellerCatalogueListToolFact, type SellerCustomerDetailToolFact, type SellerCustomerListToolFact, type SellerCustomerSummaryToolFact, type SellerOrderDetailToolFact, type SellerOrderListToolFact, type SellerPayoutSummaryToolFact, type SellerProductDraftToolFact, type SellerWorkspaceStatusToolFact } from "./conversation-plan";
+import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY, CONVERSATION_TOOL_REGISTRY_VERSION, type BuyerCartMutationToolFact, type BuyerCheckoutOrderToolFact, type BuyerCheckoutPaymentToolFact, type BuyerCheckoutQuoteAcceptanceToolFact, type BuyerOrderRemedyActionToolFact, type BuyerOrderReviewActionToolFact, type BuyerPendingCheckoutToolFact, type BuyerSavedCartToolFact, type CatalogueToolFact, type ConversationToolExecution, type ConversationToolResult, type GroupDealParticipationToolFact, type GroupDealToolFact, type HumanSupportActionFact, type OrderStatusToolFact, type PrivacyDeletionActionFact, type SellerCatalogueItemToolFact, type SellerCatalogueListToolFact, type SellerCustomerDetailToolFact, type SellerCustomerListToolFact, type SellerCustomerSummaryToolFact, type SellerOrderDetailToolFact, type SellerOrderListToolFact, type SellerPayoutSummaryToolFact, type SellerProductDraftToolFact, type SellerWorkspaceStatusToolFact } from "./conversation-plan";
 import { applyBuyerDiscoveryDialoguePolicy, DIALOGUE_POLICY_VERSION, type BuyerDiscoveryOutcomeContext } from "./conversation-policy";
 import {
   createConversationReplayEnvelope,
@@ -18,6 +18,7 @@ import {
   composeGroundedSellerWorkspaceStatusResponse,
   composeGroundedSellerProductResponse,
   composeGroundedPrivacyDeletionResponse,
+  composeGroundedHumanSupportResponse,
   composeGroundedWorkflowResponse,
   GROUNDED_RESPONSE_COMPOSER_VERSION,
   type GroundedBuyerDiscoveryResponse,
@@ -44,11 +45,12 @@ import {
   groundSellerWorkspaceStatusReadPlan,
   groundSellerProductReadPlan,
   groundPrivacyDeletionIntakePlan,
+  groundHumanSupportEscalationPlan,
   normalizeConversationPlan,
   type ConversationPlan,
 } from "./whatsapp";
 
-export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v14" as const;
+export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v15" as const;
 export const CONVERSATION_CANDIDATE_PLAN_BUNDLE_VERSION = "neo-conversation-candidate-plans-v1" as const;
 
 export type ConversationCandidatePlanBundle = {
@@ -119,6 +121,13 @@ export function reexecuteConversationReplayTrace(
         )
       : purpose === "group_deal_participation_result"
       ? reexecuteGroupDealParticipationTurn(
+          productionTurn,
+          applicationRelease,
+          candidatePlans?.outputs.get(productionTurn.decisionId),
+          candidatePlans?.planner,
+        )
+      : purpose === "human_support_opened" || purpose === "human_support_already_open"
+      ? reexecuteHumanSupportEscalationTurn(
           productionTurn,
           applicationRelease,
           candidatePlans?.outputs.get(productionTurn.decisionId),
@@ -588,6 +597,127 @@ function reexecuteBuyerPostPurchaseActionTurn(
     }),
     frozenToolFactsReused: executedFacts.size,
   };
+}
+
+function reexecuteHumanSupportEscalationTurn(
+  production: ConversationReplayEnvelope,
+  applicationRelease: string,
+  candidateOutput?: CandidatePlanOutput,
+  candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
+  const purpose = replayPurpose(production);
+  if (production.context.message.messageType !== "text"
+    || production.context.message.hasMedia
+    || production.context.message.referredProduct
+    || production.context.message.catalogueCart
+    || production.context.message.flowType
+    || (purpose !== "human_support_opened" && purpose !== "human_support_already_open")) {
+    throw new Error(`Candidate replay human support requires a grounded text-only requester turn for decision ${production.decisionId}.`);
+  }
+  const proposedOutput = structuredClone(record(candidateOutput?.plan ?? production.planner.proposedOutput, candidateOutput ? "candidate planner output" : "planner proposed output"));
+  const normalizedPlan = normalizeConversationPlan(proposedOutput);
+  const recordedPlan = candidateOutput ? normalizedPlan : proposedOutput as unknown as ConversationPlan;
+  if (recordedPlan.action !== "none" || recordedPlan.requiresConfirmation
+    || (recordedPlan.requiredTools ?? []).some((tool) => tool !== "request_human_support")) {
+    throw new Error(`Candidate replay human support rejects assignment, resume, commerce, or other action authority beyond the frozen support request for decision ${production.decisionId}.`);
+  }
+  const plan = groundHumanSupportEscalationPlan(recordedPlan, purpose === "human_support_already_open");
+  const previousState = commerceState(production.decision.previousState, "previous state");
+  let decisionTrace = createConversationDecisionTrace(plan, production.context.message.body ?? "", production.decisionId);
+  const policy = applyBuyerDiscoveryDialoguePolicy({
+    enabled: true,
+    message: production.context.message.body ?? "",
+    currentState: previousState,
+    trace: decisionTrace,
+    semanticDelta: plan.semanticDelta,
+    action: plan.action,
+  });
+  decisionTrace = policy.trace;
+  if (!policy.applied || policy.acceptedDelta?.goal.type !== "human_support_escalation") {
+    throw new Error(`Candidate replay human support requires an accepted semantic policy for decision ${production.decisionId}.`);
+  }
+  const steps = array(production.tools.compiledPlan).map((value) => record(value, "compiled tool step"));
+  if (steps.length !== 1 || steps[0]?.tool !== "request_human_support" || steps[0]?.kind !== "action"
+    || steps[0]?.authorization !== "verified_requester" || steps[0]?.idempotency !== "unique_session_requester") {
+    throw new Error(`Candidate replay human support requires the frozen verified-requester action contract for decision ${production.decisionId}.`);
+  }
+  const productionToolTrace = record(production.tools.trace, "tool trace");
+  const execution = array(productionToolTrace.results)
+    .map((value) => record(value, "tool execution") as unknown as ConversationToolExecution)
+    .find((result) => result.tool === "request_human_support");
+  const fact = humanSupportActionResult(execution);
+  if (!fact
+    || fact.authorization.chatSessionId !== production.chatSessionId
+    || fact.authorization.actorUserId !== fact.authorization.sessionUserId
+    || fact.authorization.actorUserId !== fact.authorization.requesterUserId) {
+    throw new Error(`Candidate replay found invalid or unbound support authorization evidence for decision ${production.decisionId}.`);
+  }
+  if ((purpose === "human_support_already_open") !== fact.duplicate) {
+    throw new Error(`Candidate replay human support found stale or mismatched frozen case state for decision ${production.decisionId}.`);
+  }
+  const response = composeGroundedHumanSupportResponse({ fact });
+  const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), {
+    activeGoals: commerceState(production.decision.nextState, "next state").activeGoals,
+    now: production.createdAt,
+  });
+  const compiledPlan = compileConversationToolPlan(["request_human_support"]);
+  return {
+    turn: createConversationReplayEnvelope({
+      decisionId: production.decisionId,
+      chatSessionId: production.chatSessionId,
+      messageEventId: production.messageEventId,
+      createdAt: production.createdAt,
+      versions: {
+        ...production.versions,
+        applicationRelease,
+        runtime: CONVERSATION_RUNTIME_VERSION,
+        plannerProvider: candidatePlanner?.provider ?? production.versions.plannerProvider,
+        plannerModel: candidatePlanner?.model ?? production.versions.plannerModel,
+        plannerPrompt: candidatePlanner?.promptVersion ?? production.versions.plannerPrompt,
+        plannerSchema: candidatePlanner?.schemaVersion ?? production.versions.plannerSchema,
+        semanticSchema: decisionTrace.semanticDelta?.schemaVersion,
+        dialoguePolicy: decisionTrace.dialoguePolicyVersion,
+        toolRegistry: CONVERSATION_TOOL_REGISTRY_VERSION,
+        responseComposer: GROUNDED_RESPONSE_COMPOSER_VERSION,
+        candidateAdapter: CONVERSATION_CANDIDATE_ADAPTER_VERSION,
+      },
+      context: production.context,
+      planner: { proposedOutput, effectiveOutput: plan },
+      decision: { primaryIntent: production.decision.primaryIntent, confidence: 1, trace: decisionTrace, previousState, nextState, failures: production.decision.failures },
+      tools: {
+        compiledPlan,
+        trace: { required: ["request_human_support"], executed: ["request_human_support"], missing: [], plan: compiledPlan, results: [structuredClone(execution)], recommendationCount: 0 },
+      },
+      response: { state: production.response.state, composition: response, message: deliveryMessage(response) },
+      metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },
+    }),
+    frozenToolFactsReused: 1,
+  };
+}
+
+function humanSupportActionResult(execution: ConversationToolExecution | undefined): HumanSupportActionFact | undefined {
+  if (execution?.status !== "executed" || execution.tool !== "request_human_support" || !execution.result || typeof execution.result !== "object") return undefined;
+  const fact = execution.result as Partial<HumanSupportActionFact>;
+  const authorization = fact.authorization;
+  const transcript = fact.transcriptCheckpoint;
+  const resume = fact.resumeState;
+  if (!authorization || authorization.kind !== "verified_requester"
+    || typeof authorization.chatSessionId !== "string"
+    || typeof authorization.sessionUserId !== "string"
+    || typeof authorization.actorUserId !== "string"
+    || typeof authorization.requesterUserId !== "string"
+    || typeof fact.supportCaseId !== "string"
+    || typeof fact.supportReference !== "string"
+    || (fact.status !== "open" && fact.status !== "assigned")
+    || typeof fact.duplicate !== "boolean"
+    || !["low", "normal", "high", "urgent"].includes(fact.severity ?? "")
+    || typeof fact.slaDueAt !== "string"
+    || (fact.slaStatus !== "within_sla" && fact.slaStatus !== "overdue")
+    || !transcript || typeof transcript.messageCount !== "number" || typeof transcript.capturedAt !== "string"
+    || !resume || typeof resume.roleContext !== "string" || typeof resume.state !== "string" || typeof resume.stateVersion !== "number"
+    || fact.automationStatus !== "paused"
+    || fact.expectedHandling !== "assigned_admin_resume_required") return undefined;
+  return fact as HumanSupportActionFact;
 }
 
 function reexecutePrivacyDeletionIntakeTurn(

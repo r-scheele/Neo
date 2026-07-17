@@ -1143,6 +1143,8 @@ test("human handoff opens one durable case and suppresses planning and commerce 
       rawBody: firstBody,
       signature: createMockWhatsAppSignature(firstBody),
       conversationPlanner: forbiddenPlanner,
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
     });
 
     assert.equal(plannerCalls, 0);
@@ -1156,16 +1158,41 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    const firstDecision = await db.queryOne<{ id: string; semantic_delta_json: string | null; dialogue_policy_applied: number; required_tools_json: string; tool_results_json: string; response_composition_json: string | null }>(
+      "SELECT id, semantic_delta_json, dialogue_policy_applied, required_tools_json, tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [first.message.id],
+    );
+    assert.ok(firstDecision);
+    assert.deepEqual(JSON.parse(firstDecision.required_tools_json), ["request_human_support"]);
+    assert.deepEqual((JSON.parse(firstDecision.tool_results_json) as { executed: string[] }).executed, ["request_human_support"]);
+    assert.equal(JSON.parse(firstDecision.semantic_delta_json ?? "{}").goal.type, "human_support_escalation");
+    assert.equal(firstDecision.dialogue_policy_applied, 1);
+    const supportFact = (JSON.parse(firstDecision.tool_results_json) as { results: Array<{ result?: { authorization?: unknown; supportReference?: string; automationStatus?: string; expectedHandling?: string; slaStatus?: string } }> }).results[0]?.result;
+    assert.deepEqual(supportFact?.authorization, {
+      kind: "verified_requester",
+      chatSessionId: first.session.id,
+      sessionUserId: first.session.userId,
+      actorUserId: first.session.userId,
+      requesterUserId: first.session.userId,
+    });
+    assert.equal(supportFact?.supportReference, first.supportCase?.reference);
+    assert.equal(supportFact?.automationStatus, "paused");
+    assert.equal(supportFact?.expectedHandling, "assigned_admin_resume_required");
+    assert.equal(supportFact?.slaStatus, "within_sla");
+    assert.equal((JSON.parse(firstDecision.response_composition_json ?? "{}") as { purpose?: string }).purpose, "human_support_opened");
 
     const secondBody = mockInboundBody({
       eventId: "wa-event-support-2",
       providerMessageId: "wa-message-support-2",
       body: "I also paid already, please check",
     });
+    await db.execute("UPDATE support_cases SET sla_due_at = $1 WHERE id = $2", ["2000-01-01T00:00:00.000Z", first.supportCase!.id]);
     const second = await ingestWhatsAppWebhook(db, {
       rawBody: secondBody,
       signature: createMockWhatsAppSignature(secondBody),
       conversationPlanner: forbiddenPlanner,
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
     });
     const openCase = await openSupportCaseForSession(db, first.session.id);
 
@@ -1174,13 +1201,42 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     assert.equal(second.supportCase?.id, first.supportCase?.id);
     assert.equal(openCase?.id, first.supportCase?.id);
     assert.match(second.outboundMessage?.body ?? "", /still open/i);
+    assert.match(second.outboundMessage?.body ?? "", /past its current support SLA/i);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 1);
     assert.deepEqual((await supportCaseEvents(db, openCase!.id)).map((event) => event.eventType), ["opened", "message_received"]);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_decisions"))?.count, 3);
     assert.equal((await db.queryOne<{ count: number }>(
       "SELECT COUNT(*) AS count FROM conversation_tool_runs WHERE message_event_id IN ($1, $2)",
       [first.message.id, second.message.id],
-    ))?.count, 0);
+    ))?.count, 2);
+
+    const trace = await loadConversationReplayTrace(db, first.session.id);
+    const secondDecision = await db.queryOne<{ id: string }>("SELECT id FROM conversation_decisions WHERE message_event_id = $1", [second.message.id]);
+    assert.ok(secondDecision);
+    const duplicateReplay = reexecuteConversationReplayTrace(
+      { ...trace, turns: trace.turns.filter((turn) => turn.decisionId === secondDecision.id) },
+      { applicationRelease: "human-support-duplicate-candidate-v1" },
+    );
+    assert.equal((duplicateReplay.trace.turns[0]?.response.composition as { purpose?: string }).purpose, "human_support_already_open");
+    assert.deepEqual({ reads: duplicateReplay.coverage.databaseReads, writes: duplicateReplay.coverage.databaseWrites, providers: duplicateReplay.coverage.providerCalls }, { reads: 0, writes: 0, providers: 0 });
+    const bounded = { ...trace, turns: trace.turns.filter((turn) => turn.decisionId === firstDecision.id) };
+    const replayed = reexecuteConversationReplayTrace(bounded, { applicationRelease: "human-support-candidate-v1" });
+    assert.deepEqual({ reads: replayed.coverage.databaseReads, writes: replayed.coverage.databaseWrites, providers: replayed.coverage.providerCalls }, { reads: 0, writes: 0, providers: 0 });
+    assert.equal((replayed.trace.turns[0]?.response.composition as { purpose?: string }).purpose, "human_support_opened");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 1);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM support_cases WHERE id = $1", [openCase!.id]))?.status, "open");
+    assert.equal((await db.queryOne<{ automation_status: string }>("SELECT automation_status FROM chat_sessions WHERE id = $1", [first.session.id]))?.automation_status, "paused");
+    assert.equal((await supportCaseEvents(db, openCase!.id)).length, 2);
+
+    const tampered = structuredClone(bounded);
+    const tamperedTrace = tampered.turns[0]!.tools.trace as { results: Array<{ result?: { authorization?: { chatSessionId?: string } } }> };
+    tamperedTrace.results[0]!.result!.authorization!.chatSessionId = "another-session";
+    const { integritySha256: _integritySha256, schemaVersion: _schemaVersion, ...tamperedUnsigned } = tampered.turns[0]!;
+    tampered.turns[0] = createConversationReplayEnvelope(tamperedUnsigned);
+    assert.throws(
+      () => reexecuteConversationReplayTrace(tampered, { applicationRelease: "human-support-candidate-v2" }),
+      /invalid or unbound support authorization evidence/i,
+    );
 
     const admin = await createUser(db, { phoneNumber: "+2348011111122", roles: ["support_admin"] });
     await assignSupportCase(db, {

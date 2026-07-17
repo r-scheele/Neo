@@ -10,6 +10,7 @@ import {
   composeGroundedSellerWorkspaceStatusResponse,
   composeGroundedSellerProductResponse,
   composeGroundedPrivacyDeletionResponse,
+  composeGroundedHumanSupportResponse,
   composeGroundedWorkflowResponse,
 } from "../src/conversation-response";
 
@@ -54,6 +55,39 @@ test("privacy intake composer distinguishes intake from deletion completion and 
     }),
     /verified subject/i,
   );
+});
+
+test("human support composer uses exact case, SLA, pause, and admin-resume facts", () => {
+  const fact = {
+    authorization: { kind: "verified_requester" as const, chatSessionId: "session-1", sessionUserId: "buyer-1", actorUserId: "buyer-1", requesterUserId: "buyer-1" },
+    supportCaseId: "support-1",
+    supportReference: "NEO-SUP-0123456789",
+    status: "open" as const,
+    duplicate: false,
+    severity: "normal" as const,
+    slaDueAt: "2026-07-17T18:00:00.000Z",
+    slaStatus: "within_sla" as const,
+    transcriptCheckpoint: { lastMessageId: "message-1", messageCount: 1, capturedAt: "2026-07-17T10:00:00.000Z" },
+    resumeState: { roleContext: "buyer", currentIntent: "order_tracking", state: "order_tracking_needs_reference", stateVersion: 2 },
+    automationStatus: "paused" as const,
+    expectedHandling: "assigned_admin_resume_required" as const,
+  };
+  const response = composeGroundedHumanSupportResponse({ fact });
+  assert.equal(response.purpose, "human_support_opened");
+  assert.equal(response.surface, "text");
+  assert.equal(response.nextStep, "wait_for_human_support");
+  assert.match(response.body, /NEO-SUP-0123456789/);
+  assert.match(response.body, /paused/i);
+  assert.match(response.body, /assigned support admin/i);
+  assert.match(response.body, /within the current support SLA/i);
+
+  const overdue = composeGroundedHumanSupportResponse({ fact: { ...fact, duplicate: true, slaStatus: "overdue" } });
+  assert.equal(overdue.purpose, "human_support_already_open");
+  assert.match(overdue.body, /past its current support SLA/i);
+
+  assert.throws(() => composeGroundedHumanSupportResponse({
+    fact: { ...fact, authorization: { ...fact.authorization, requesterUserId: "buyer-2" } },
+  }), /verified requester/i);
 });
 
 test("grounded composer builds result copy only from registered search facts", () => {

@@ -1,5 +1,5 @@
 import type { SemanticTurnDelta } from "./conversation-policy";
-import type { OrderStatusToolFact, PrivacyDeletionActionFact, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerPayoutSummaryToolFact, SellerProductDraftToolFact, SellerWorkspaceStatusToolFact } from "./conversation-plan";
+import type { HumanSupportActionFact, OrderStatusToolFact, PrivacyDeletionActionFact, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerPayoutSummaryToolFact, SellerProductDraftToolFact, SellerWorkspaceStatusToolFact } from "./conversation-plan";
 
 export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v3" as const;
 
@@ -57,6 +57,8 @@ export type GroundedResponsePurpose =
   | "seller_product_access_denied"
   | "privacy_deletion_intake_recorded"
   | "privacy_deletion_intake_duplicate"
+  | "human_support_opened"
+  | "human_support_already_open"
   | "goal_completed"
   | "goal_abandoned"
   | "goal_terminal_unavailable"
@@ -94,7 +96,8 @@ export type GroundedResponseRecovery =
   | "restart_seller_customer_read"
   | "restart_seller_workspace_status_read"
   | "restart_seller_product_read"
-  | "review_privacy_deletion_policy";
+  | "review_privacy_deletion_policy"
+  | "wait_for_human_support";
 
 export type GroundedResponseNextStep =
   | "none"
@@ -127,7 +130,8 @@ export type GroundedResponseNextStep =
   | "review_seller_workspace"
   | "review_seller_catalogue"
   | "resume_seller_product_draft"
-  | "review_privacy_deletion_policy";
+  | "review_privacy_deletion_policy"
+  | "wait_for_human_support";
 
 export type GroundedResponseSurface = "text" | "category_list" | "option_list" | "product_list" | "image" | "cta_url" | "flow" | "buttons";
 
@@ -236,6 +240,43 @@ export function composeGroundedPrivacyDeletionResponse(input: { fact: PrivacyDel
     nextStep: "review_privacy_deletion_policy",
     surface: "cta_url",
     body: `${prefix}. Reference ${fact.confirmationReference}. This records an intake request for admin review; it does not mean your data has already been deleted. Neo normally reviews eligible requests within 30 days. ${fact.retentionDisclosure}`,
+  };
+}
+
+export function composeGroundedHumanSupportResponse(input: { fact: HumanSupportActionFact }): GroundedBuyerDiscoveryResponse {
+  const { fact } = input;
+  const authorization = fact.authorization;
+  if (authorization.kind !== "verified_requester"
+    || !authorization.chatSessionId
+    || authorization.actorUserId !== authorization.sessionUserId
+    || authorization.actorUserId !== authorization.requesterUserId) {
+    throw new Error("Grounded human support response requires an exact verified requester.");
+  }
+  if (!/^NEO-SUP-[A-F0-9]{10}$/.test(fact.supportReference)
+    || (fact.status !== "open" && fact.status !== "assigned")
+    || !Number.isFinite(Date.parse(fact.slaDueAt))
+    || (fact.slaStatus !== "within_sla" && fact.slaStatus !== "overdue")
+    || fact.transcriptCheckpoint.messageCount < 1
+    || !fact.transcriptCheckpoint.lastMessageId
+    || fact.automationStatus !== "paused"
+    || fact.expectedHandling !== "assigned_admin_resume_required") {
+    throw new Error("Grounded human support response requires current case, SLA, transcript, pause, and resume evidence.");
+  }
+  const purpose = fact.duplicate ? "human_support_already_open" : "human_support_opened";
+  const caseState = fact.duplicate
+    ? `Your support case ${fact.supportReference} is still ${fact.status}. I added this message to its transcript.`
+    : `I opened support case ${fact.supportReference}.`;
+  const sla = fact.slaStatus === "overdue"
+    ? "The case is past its current support SLA and remains queued for human review."
+    : "The case is within the current support SLA.";
+  return {
+    version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+    purpose,
+    groundedFacts: [{ source: "tool", sourceId: "request_human_support", kind: "authorized_human_support_case", value: fact }],
+    recovery: "wait_for_human_support",
+    nextStep: "wait_for_human_support",
+    surface: "text",
+    body: `${caseState} ${sla} I paused automated commerce actions. An assigned support admin must review the conversation and explicitly resume automation.`,
   };
 }
 

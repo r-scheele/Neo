@@ -307,6 +307,48 @@ test("dialogue policy accepts only the privacy deletion intake action contract",
   assert.ok(denied.rejections.includes("privacy_deletion_intake_active_goal_reference_required"));
 });
 
+test("dialogue policy accepts only the human support escalation action contract", () => {
+  const accepted = applyBuyerDiscoveryDialoguePolicy({
+    enabled: true,
+    message: "Please let me speak to a person",
+    currentState: buyerState({}),
+    trace: { ...trace(), intents: [{ type: "human_support_request", confidence: 1 }], requiredTools: ["request_human_support"] },
+    semanticDelta: {
+      schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+      dialogueActs: ["request_support"],
+      goal: { operation: "start", type: "human_support_escalation" },
+      constraints: [],
+      reference: { type: "active_goal" },
+      clarification: "proceed",
+    },
+    action: "none",
+  });
+  assert.equal(accepted.applied, true);
+  assert.deepEqual(accepted.rejections, []);
+  assert.deepEqual(accepted.trace.requiredTools, ["request_human_support"]);
+
+  const denied = applyBuyerDiscoveryDialoguePolicy({
+    enabled: true,
+    message: "Assign my case and resume it now",
+    currentState: buyerState({}),
+    trace: { ...trace(), intents: [{ type: "human_support_request", confidence: 1 }], requiredTools: ["request_human_support", "record_privacy_request"] },
+    semanticDelta: {
+      schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+      dialogueActs: ["confirm"],
+      goal: { operation: "continue", type: "human_support_escalation" },
+      constraints: [{ kind: "product", operation: "add", value: "another session" }],
+      reference: { type: "last_result_set" },
+      clarification: "proceed",
+    },
+    action: "none",
+  });
+  assert.equal(denied.applied, false);
+  assert.ok(denied.rejections.includes("human_support_tool_required"));
+  assert.ok(denied.rejections.includes("human_support_constraints_not_allowed"));
+  assert.ok(denied.rejections.includes("human_support_dialogue_act_required"));
+  assert.ok(denied.rejections.includes("human_support_active_goal_reference_required"));
+});
+
 test("dialogue policy rejects tracking deltas that carry shopping constraints or cross an action boundary", () => {
   const result = applyBuyerDiscoveryDialoguePolicy({
     enabled: true,

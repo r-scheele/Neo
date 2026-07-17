@@ -60,6 +60,7 @@ const GOAL_TOOL_REQUIREMENTS: Partial<Record<ConversationIntentType, Conversatio
   read_seller_customers: ["list_seller_customers", "get_seller_customer"],
   read_seller_workspace_status: ["get_seller_workspace_status"],
   privacy_request: ["record_privacy_request"],
+  human_support_request: ["request_human_support"],
 };
 
 const BUYER_COMMERCE_GOAL_TYPES: ConversationIntentType[] = [

@@ -115,7 +115,7 @@ test("persists an immutable redacted replay envelope and validates it offline wi
     const candidate = reexecuteConversationReplayTrace(trace, { applicationRelease: "release-candidate-1" });
     assert.equal(candidate.trace.turns.length, 1);
     assert.equal(candidate.trace.turns[0]?.versions.applicationRelease, "release-candidate-1");
-    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v14");
+    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v15");
     assert.equal(candidate.coverage.turnsReexecuted, 1);
     assert.equal(candidate.coverage.providerCalls, 0);
     assert.equal(candidate.coverage.databaseReads, 0);
@@ -315,7 +315,7 @@ test("replays verified-buyer saved-cart recovery from exact frozen facts without
     assert.ok(productionTurn);
     const boundedTrace = { ...trace, turns: [productionTurn] };
     const candidate = reexecuteConversationReplayTrace(boundedTrace, { applicationRelease: "buyer-pre-action-candidate-v1" });
-    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v14");
+    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v15");
     assert.equal(candidate.coverage.frozenToolFactsReused, 2);
     assert.equal(candidate.coverage.databaseReads, 0);
     assert.equal(candidate.coverage.databaseWrites, 0);

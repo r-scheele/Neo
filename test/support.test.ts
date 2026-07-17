@@ -79,6 +79,15 @@ test("support cases pause automation, preserve a resume checkpoint, enforce owne
     assert.equal(duplicate.duplicate, true);
     assert.equal(duplicate.supportCase.id, opened.supportCase.id);
     assert.equal((await supportCaseEvents(db, opened.supportCase.id)).length, 2);
+    const replayedMessage = await openSupportCase(db, {
+      chatSessionId: sessionId,
+      requesterUserId: buyer.id,
+      reason: "Repeated provider delivery",
+      messageEventId: "support-message-1",
+      now: openedAt,
+    });
+    assert.equal(replayedMessage.duplicate, true);
+    assert.equal((await supportCaseEvents(db, opened.supportCase.id)).length, 2);
     assert.equal((await supportCasesForQueue(db))[0]?.id, opened.supportCase.id);
 
     const assigned = await assignSupportCase(db, {

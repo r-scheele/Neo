@@ -197,3 +197,54 @@ test("privacy intake requires an exact verified session subject and stable subje
     /stable subject idempotency key/i,
   );
 });
+
+test("human support requests require the exact verified session requester and stable session key", async () => {
+  const authorization = {
+    kind: "verified_requester" as const,
+    chatSessionId: "session-1",
+    sessionUserId: "buyer-1",
+    actorUserId: "buyer-1",
+    requesterUserId: "buyer-1",
+    idempotencyKey: "support-request:session-1:buyer-1",
+  };
+  const supportFact = {
+    authorization,
+    supportCaseId: "support-1",
+    supportReference: "NEO-SUP-0123456789",
+    status: "open" as const,
+    duplicate: false,
+    severity: "normal" as const,
+    slaDueAt: "2026-07-17T18:00:00.000Z",
+    slaStatus: "within_sla" as const,
+    transcriptCheckpoint: { lastMessageId: "message-1", messageCount: 1, capturedAt: "2026-07-17T10:00:00.000Z" },
+    resumeState: { roleContext: "buyer", currentIntent: "order_tracking", state: "order_tracking_needs_reference", stateVersion: 2 },
+    automationStatus: "paused" as const,
+    expectedHandling: "assigned_admin_resume_required" as const,
+  };
+  const execution = await executeRegisteredConversationAction({
+    tool: "request_human_support",
+    authorization,
+    execute: async () => ({ id: "support-1" }),
+    summarize: () => supportFact,
+  });
+  assert.equal(execution.execution.status, "executed");
+
+  await assert.rejects(
+    executeRegisteredConversationAction({
+      tool: "request_human_support",
+      authorization: { ...authorization, requesterUserId: "buyer-2" },
+      execute: async () => ({ id: "support-2" }),
+      summarize: () => ({ ...supportFact, authorization: { ...authorization, requesterUserId: "buyer-2" } }),
+    }),
+    /exact verified session requester/i,
+  );
+  await assert.rejects(
+    executeRegisteredConversationAction({
+      tool: "request_human_support",
+      authorization: { ...authorization, idempotencyKey: "support-request:session-2:buyer-1" },
+      execute: async () => ({ id: "support-2" }),
+      summarize: () => supportFact,
+    }),
+    /stable session requester idempotency key/i,
+  );
+});

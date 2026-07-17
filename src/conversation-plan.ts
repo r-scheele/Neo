@@ -12,10 +12,10 @@ import { shipmentForOrder, type ShipmentRecord } from "./shipments";
 import type { ConversationToolName } from "./conversation-state";
 
 export type ConversationToolKind = "read" | "action";
-export type ConversationToolAuthorization = "public" | "verified_buyer" | "verified_seller" | "pending_action" | "verified_identity";
-export type ConversationToolIdempotency = "read_only" | "pending_action" | "unique_subject";
+export type ConversationToolAuthorization = "public" | "verified_buyer" | "verified_seller" | "pending_action" | "verified_identity" | "verified_requester";
+export type ConversationToolIdempotency = "read_only" | "pending_action" | "unique_subject" | "unique_session_requester";
 
-export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v14" as const;
+export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v15" as const;
 
 export type ConversationToolDefinition = {
   kind: ConversationToolKind;
@@ -51,6 +51,7 @@ export const CONVERSATION_TOOL_REGISTRY: Record<ConversationToolName, Conversati
   request_refund: { kind: "action", dependencies: ["get_order_status"], authorization: "pending_action", idempotency: "pending_action" },
   create_review: { kind: "action", dependencies: ["get_order_status"], authorization: "verified_buyer", idempotency: "unique_subject" },
   record_privacy_request: { kind: "action", dependencies: [], authorization: "verified_identity", idempotency: "unique_subject" },
+  request_human_support: { kind: "action", dependencies: [], authorization: "verified_requester", idempotency: "unique_session_requester" },
 };
 
 export type CompiledConversationToolStep = {
@@ -162,6 +163,39 @@ export type PrivacyDeletionActionFact = {
   duplicate: boolean;
   expectedHandling: "admin_review_required";
   retentionDisclosure: string;
+};
+
+export type VerifiedRequesterActionAuthorization = {
+  kind: "verified_requester";
+  chatSessionId: string;
+  sessionUserId: string;
+  actorUserId: string;
+  requesterUserId: string;
+};
+
+export type HumanSupportActionFact = {
+  authorization: VerifiedRequesterActionAuthorization;
+  supportCaseId: string;
+  supportReference: string;
+  status: "open" | "assigned";
+  duplicate: boolean;
+  severity: "low" | "normal" | "high" | "urgent";
+  slaDueAt: string;
+  slaStatus: "within_sla" | "overdue";
+  transcriptCheckpoint: {
+    firstMessageId?: string;
+    lastMessageId?: string;
+    messageCount: number;
+    capturedAt: string;
+  };
+  resumeState: {
+    roleContext: string;
+    currentIntent?: string;
+    state: string;
+    stateVersion: number;
+  };
+  automationStatus: "paused";
+  expectedHandling: "assigned_admin_resume_required";
 };
 
 export type BuyerSavedCartToolFact = {
@@ -496,7 +530,8 @@ export type ConversationToolResult =
   | { orderId: string; orderNumber: string }
   | { paymentId: string; orderId: string; paymentStatus: string; provider: string }
   | { orderId: string; orderNumber: string; orderStatus: string; alreadyApplied: boolean; providerRefund?: "not_initiated" }
-  | PrivacyDeletionActionFact;
+  | PrivacyDeletionActionFact
+  | HumanSupportActionFact;
 
 export type ConversationToolExecution = {
   tool: ConversationToolName;
@@ -566,6 +601,14 @@ export type RegisteredConversationActionAuthorization =
   | {
       kind: "verified_buyer";
       actorUserId: string;
+      idempotencyKey: string;
+    }
+  | {
+      kind: "verified_requester";
+      chatSessionId: string;
+      sessionUserId: string;
+      actorUserId: string;
+      requesterUserId: string;
       idempotencyKey: string;
     };
 
@@ -1192,7 +1235,7 @@ export async function executeConversationReadPlan(
 }
 
 export async function executeRegisteredConversationAction<T>(input: {
-  tool: Extract<ConversationToolName, "join_group_deal" | "update_buyer_cart" | "accept_checkout_quote" | "create_order" | "initiate_payment" | "cancel_order" | "request_refund" | "create_review" | "record_privacy_request">;
+  tool: Extract<ConversationToolName, "join_group_deal" | "update_buyer_cart" | "accept_checkout_quote" | "create_order" | "initiate_payment" | "cancel_order" | "request_refund" | "create_review" | "record_privacy_request" | "request_human_support">;
   authorization: RegisteredConversationActionAuthorization;
   execute: () => Promise<T>;
   summarize: (value: T) => ConversationToolResult;
@@ -1214,6 +1257,17 @@ export async function executeRegisteredConversationAction<T>(input: {
     }
     if (input.authorization.idempotencyKey !== `privacy-deletion:${input.authorization.subjectUserId}`) {
       throw new Error(`${input.tool} requires a stable subject idempotency key.`);
+    }
+  }
+  if (definition.authorization === "verified_requester") {
+    if (input.authorization.kind !== "verified_requester"
+      || !input.authorization.chatSessionId.trim()
+      || input.authorization.actorUserId !== input.authorization.sessionUserId
+      || input.authorization.actorUserId !== input.authorization.requesterUserId) {
+      throw new Error(`${input.tool} requires the exact verified session requester.`);
+    }
+    if (input.authorization.idempotencyKey !== `support-request:${input.authorization.chatSessionId}:${input.authorization.requesterUserId}`) {
+      throw new Error(`${input.tool} requires a stable session requester idempotency key.`);
     }
   }
   if (definition.idempotency === "pending_action") {
