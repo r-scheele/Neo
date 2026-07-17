@@ -4178,10 +4178,23 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.match(selected.outboundMessage?.body ?? "", /Next action: Confirm stock/);
 
     const stockConfirmed = await ingestMockWhatsApp(db, "wa-event-seller-orders-3", "Confirm stock");
+    const stockDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; response_composition_json: string }>("SELECT required_tools_json, tool_results_json, semantic_delta_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [stockConfirmed.message.id]);
     assert.equal((await getOrder(db, confirmed.order.id)).status, "accepted");
     assert.equal(stockConfirmed.session.state, "seller_orders_selected");
     assert.match(stockConfirmed.outboundMessage?.body ?? "", /Stock confirmed done/);
     assert.match(stockConfirmed.outboundMessage?.body ?? "", /Next action: Mark preparing/);
+    assert.deepEqual(JSON.parse(stockDecision!.required_tools_json), ["seller_order_confirm_stock"]);
+    assert.equal((JSON.parse(stockDecision!.semantic_delta_json) as { goal: { type: string } }).goal.type, "seller_order_fulfilment_action");
+    assert.deepEqual((JSON.parse(stockDecision!.tool_results_json) as { executed: string[] }).executed, ["seller_order_confirm_stock"]);
+    assert.equal((JSON.parse(stockDecision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_order_action_completed");
+    const loadedReplay = await loadConversationReplayTrace(db, stockConfirmed.session.id);
+    const stockTurn = loadedReplay.turns.find((turn) => turn.messageEventId === stockConfirmed.message.id);
+    assert.ok(stockTurn);
+    const beforeReplay = { orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, shipments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM shipments"))?.count, outbox: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands"))?.count };
+    const candidate = reexecuteConversationReplayTrace({ ...loadedReplay, turns: [stockTurn] }, { applicationRelease: "seller-fulfilment-candidate-v1" });
+    assert.equal((candidate.trace.turns[0]?.response.composition as GroundedBuyerDiscoveryResponse).purpose, "seller_order_action_completed");
+    assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
+    assert.deepEqual({ orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, shipments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM shipments"))?.count, outbox: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands"))?.count }, beforeReplay);
 
     const preparing = await ingestMockWhatsApp(db, "wa-event-seller-orders-4", "Mark preparing");
     assert.equal((await getOrder(db, confirmed.order.id)).status, "preparing");

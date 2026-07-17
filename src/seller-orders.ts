@@ -5,7 +5,7 @@ import type { OrderRecord } from "./orders";
 import { getOrder, transitionOrderStatus } from "./orders";
 import { confirmShipmentQuote, latestPendingShipmentQuote, queueShipmentBooking, requestShipmentQuote, shipmentForOrder, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord } from "./shipments";
 
-export type SellerOrderActionIntent = "confirm_stock" | "mark_preparing" | "mark_ready" | "request_dispatch" | "confirm_dispatch";
+export type SellerOrderActionIntent = "confirm_stock" | "mark_preparing" | "mark_ready" | "request_dispatch" | "confirm_dispatch" | "complete_order";
 
 export function nextSellerOrderAction(order: OrderRecord, quote?: ShipmentQuoteRecord): { intent: SellerOrderActionIntent; label: string } | undefined {
   if (order.status === "paid") {
@@ -25,6 +25,8 @@ export function nextSellerOrderAction(order: OrderRecord, quote?: ShipmentQuoteR
     if (quote?.status === "pending" && new Date(quote.expiresAt).getTime() > Date.now()) return { intent: "confirm_dispatch", label: "Confirm dispatch" };
     return { intent: "request_dispatch", label: "Request dispatch" };
   }
+
+  if (order.status === "delivered") return { intent: "complete_order", label: "Complete order" };
 
   return undefined;
 }
@@ -77,6 +79,9 @@ export async function applySellerOrderAction(
 
   if (input.intent === "mark_ready") {
     return { order: await transitionOrderStatus(db, input.order.id, "ready_for_dispatch", actor) };
+  }
+  if (input.intent === "complete_order") {
+    return { order: await transitionOrderStatus(db, input.order.id, "completed", actor) };
   }
 
   if (input.order.status !== "ready_for_dispatch") {

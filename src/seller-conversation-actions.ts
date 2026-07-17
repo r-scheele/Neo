@@ -15,8 +15,13 @@ import {
   type StoreRecord,
 } from "./commerce";
 import type { AppDatabase } from "./db";
+import type { DeliveryMode } from "./durable-queue";
 import type { MerchantStatus, MerchantVerificationStatus, StoreStatus } from "./domain";
+import { getOrder, type OrderRecord } from "./orders";
+import { paymentForOrder } from "./payments";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
+import { applySellerOrderAction, type SellerOrderActionIntent } from "./seller-orders";
+import { getShipmentQuote, latestPendingShipmentQuote, shipmentForOrder, type LogisticsProvider } from "./shipments";
 
 export const SELLER_ACTION_REPLAY_VERSION = "neo-seller-action-replay-v1" as const;
 
@@ -62,7 +67,25 @@ export type SellerProductPublicationActionFact = {
   mediaAttached: boolean;
 };
 
-export type SellerActionFact = SellerRegistrationActionFact | SellerProductPublicationActionFact;
+export type SellerOrderFulfilmentAction = SellerOrderActionIntent;
+
+export type SellerOrderFulfilmentActionFact = {
+  authorization: Extract<SellerActionAuthorization, { kind: "verified_seller" }>;
+  action: SellerOrderFulfilmentAction;
+  merchantId: string;
+  orderId: string;
+  orderNumber: string;
+  beforeStatus: string;
+  afterStatus: string;
+  paymentStatus?: string;
+  quoteId?: string;
+  quoteStatus?: string;
+  shipmentId?: string;
+  shipmentStatus?: string;
+  providerOutcome: "not_contacted" | "quote_recorded" | "queued" | "confirmed";
+};
+
+export type SellerActionFact = SellerRegistrationActionFact | SellerProductPublicationActionFact | SellerOrderFulfilmentActionFact;
 
 type ActionReceiptRow = {
   id: string;
@@ -265,6 +288,85 @@ export async function publishSellerProductAction(
   }));
 }
 
+export async function executeSellerOrderFulfilmentAction(
+  db: AppDatabase,
+  input: {
+    actorUserId: string;
+    merchantId: string;
+    orderId: string;
+    action: SellerOrderFulfilmentAction;
+    expectedOrderStatus: string;
+    expectedQuoteId?: string;
+    idempotencyKey: string;
+    logisticsProvider?: LogisticsProvider;
+    logisticsDeliveryMode?: DeliveryMode;
+    traceId?: string;
+    now?: Date;
+  },
+): Promise<{ order: OrderRecord; fact: SellerOrderFulfilmentActionFact; replayed: boolean; receiptId: string }> {
+  const actorUserId = required(input.actorUserId, "Seller fulfilment actor");
+  const merchantId = required(input.merchantId, "Seller fulfilment merchant");
+  const orderId = required(input.orderId, "Seller fulfilment order");
+  const idempotencyKey = required(input.idempotencyKey, "Seller fulfilment idempotency key");
+  return await db.withAdvisoryLock(`seller-fulfilment:${orderId}`, async () => {
+    const merchant = await getMerchant(db, merchantId);
+    const user = await getUser(db, actorUserId);
+    if (merchant.ownerUserId !== actorUserId) throw new Error("Seller fulfilment requires the current merchant owner.");
+    const authorization: SellerOrderFulfilmentActionFact["authorization"] = { kind: "verified_seller", actorUserId, merchantOwnerUserId: merchant.ownerUserId, merchantId };
+    const payloadHash = sha256(canonicalJson({ merchantId, orderId, action: input.action, expectedOrderStatus: input.expectedOrderStatus, expectedQuoteId: input.expectedQuoteId }));
+    const existing = await db.queryOne<ActionReceiptRow>("SELECT * FROM conversation_action_receipts WHERE action_type = $1 AND idempotency_key = $2", [`seller_order_${input.action}`, idempotencyKey]);
+    if (existing) {
+      assertReceiptBinding(existing, { actorUserId, subjectType: "order", subjectId: orderId, payloadHash, authorization });
+      if (existing.status !== "completed" || !existing.result_json) throw new Error("Seller fulfilment action requires reconciliation before retry.");
+      const fact = parseSellerOrderFulfilmentFact(existing.result_json);
+      const order = await getOrder(db, fact.orderId);
+      assertSellerOrderFulfilmentOwnership(fact, order, merchantId, actorUserId);
+      return { order, fact, replayed: true, receiptId: existing.id };
+    }
+    const before = await getOrder(db, orderId);
+    if (before.merchantId !== merchantId) throw new Error("Order is not linked to this seller.");
+    if (before.status !== input.expectedOrderStatus) throw new Error("Seller order state is stale; refresh before acting.");
+    const payment = await paymentForOrder(db, orderId);
+    if (payment?.status !== "confirmed" || !["paid", "accepted", "preparing", "ready_for_dispatch", "delivered"].includes(before.status)) {
+      throw new Error("Seller fulfilment requires a confirmed buyer payment and current paid order state.");
+    }
+    const quote = await latestPendingShipmentQuote(db, orderId);
+    if (input.expectedQuoteId !== undefined && quote?.id !== input.expectedQuoteId) throw new Error("Seller dispatch quote is stale or changed.");
+    const now = (input.now ?? new Date()).toISOString();
+    const receiptId = randomUUID();
+    await db.execute(
+      `INSERT INTO conversation_action_receipts (id, action_type, idempotency_key, actor_user_id, subject_type, subject_id, payload_hash, authority_json, result_json, status, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, 'order', $5, $6, $7, NULL, 'processing', $8, $9)`,
+      [receiptId, `seller_order_${input.action}`, idempotencyKey, actorUserId, orderId, payloadHash, canonicalJson(authorization), now, now],
+    );
+    try {
+      const result = await applySellerOrderAction(db, { merchant, user, order: before, intent: input.action, logisticsProvider: input.logisticsProvider, logisticsDeliveryMode: input.logisticsDeliveryMode, traceId: input.traceId });
+      const after = await getOrder(db, orderId);
+      const currentQuote = result.quote ?? (quote ? await getShipmentQuote(db, quote.id) : await latestPendingShipmentQuote(db, orderId));
+      const shipment = "shipment" in result ? result.shipment ?? await shipmentForOrder(db, orderId) : await shipmentForOrder(db, orderId);
+      const providerOutcome: SellerOrderFulfilmentActionFact["providerOutcome"] = input.action === "request_dispatch"
+        ? "quote_recorded"
+        : input.action === "confirm_dispatch"
+          ? input.logisticsDeliveryMode === "outbox" ? "queued" : "confirmed"
+          : "not_contacted";
+      const fact: SellerOrderFulfilmentActionFact = {
+        authorization, action: input.action, merchantId, orderId, orderNumber: after.orderNumber,
+        beforeStatus: before.status, afterStatus: after.status, ...(payment ? { paymentStatus: payment.status } : {}),
+        ...(currentQuote ? { quoteId: currentQuote.id, quoteStatus: currentQuote.status } : {}),
+        ...(shipment ? { shipmentId: shipment.id, shipmentStatus: shipment.status } : {}), providerOutcome,
+      };
+      await db.transaction(async (transaction) => {
+        await transaction.execute("UPDATE conversation_action_receipts SET result_json = $1, status = 'completed', updated_at = $2 WHERE id = $3 AND status = 'processing'", [canonicalJson(fact), now, receiptId]);
+        await insertAuditLogAsync(transaction, { actor: { actorType: "user", actorId: actorUserId }, action: `seller.order_${input.action}`, entityType: "order", entityId: orderId, before, after: fact });
+      });
+      return { order: after, fact, replayed: false, receiptId };
+    } catch (error) {
+      await db.execute("UPDATE conversation_action_receipts SET status = 'reconciling', updated_at = $1 WHERE id = $2 AND status = 'processing'", [now, receiptId]);
+      throw error;
+    }
+  });
+}
+
 export function sellerActionResultDigest(result: SellerActionFact): string {
   return sha256(canonicalJson(result));
 }
@@ -327,10 +429,33 @@ export function replayFrozenSellerAction(input: {
       || fact.productStatus !== "published" || fact.variantStatus !== "active") {
       throw new Error("Seller product replay result binding is invalid.");
     }
+  } else if (production.tool.startsWith("seller_order_")) {
+    const fact = production.result as SellerOrderFulfilmentActionFact;
+    if (production.authorization.kind !== "verified_seller" || fact.authorization.kind !== "verified_seller"
+      || fact.authorization.actorUserId !== actorUserId || fact.authorization.merchantOwnerUserId !== actorUserId
+      || fact.authorization.merchantId !== subjectId || fact.merchantId !== subjectId
+      || !fact.orderId?.trim() || !fact.orderNumber?.trim() || production.tool !== `seller_order_${fact.action}`) {
+      throw new Error("Seller order fulfilment replay result binding is invalid.");
+    }
   } else {
     throw new Error(`Unsupported seller action replay tool: ${production.tool}.`);
   }
   return { result: structuredClone(production.result), effects: { databaseReads: 0, databaseWrites: 0, providerCalls: 0 } };
+}
+
+function parseSellerOrderFulfilmentFact(value: string): SellerOrderFulfilmentActionFact {
+  const fact = JSON.parse(value) as SellerOrderFulfilmentActionFact;
+  if (fact.authorization?.kind !== "verified_seller" || !fact.orderId?.trim() || !fact.merchantId?.trim()
+    || !fact.beforeStatus?.trim() || !fact.afterStatus?.trim()) throw new Error("Seller fulfilment receipt result is invalid.");
+  return fact;
+}
+
+function assertSellerOrderFulfilmentOwnership(fact: SellerOrderFulfilmentActionFact, order: OrderRecord, merchantId: string, actorUserId: string): void {
+  if (fact.authorization.actorUserId !== actorUserId || fact.authorization.merchantOwnerUserId !== actorUserId
+    || fact.authorization.merchantId !== merchantId || fact.merchantId !== merchantId || fact.orderId !== order.id
+    || order.merchantId !== merchantId || order.status !== fact.afterStatus) {
+    throw new Error("Seller fulfilment action ownership or current order state changed after completion.");
+  }
 }
 
 function normalizedProductDraft(draft: { title: string; category: string; description: string; price: number; stock: number; imageUrl?: string }) {

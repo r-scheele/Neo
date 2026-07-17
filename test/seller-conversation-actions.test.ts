@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createMerchant, createStore, createUser, merchantForOwner, storeForMerchant } from "../src/commerce";
+import { createAddress, createMerchant, createStore, createUser, merchantForOwner, storeForMerchant } from "../src/commerce";
 import { applyBuyerDiscoveryDialoguePolicy, SEMANTIC_TURN_DELTA_VERSION } from "../src/conversation-policy";
 import { compileConversationToolPlan } from "../src/conversation-plan";
 import { composeGroundedSellerActionResponse } from "../src/conversation-response";
@@ -11,10 +11,14 @@ import { openDatabase, runMigrations } from "../src/db";
 import {
   registerSellerWorkspaceAction,
   publishSellerProductAction,
+  executeSellerOrderFulfilmentAction,
   replayFrozenSellerAction,
   sellerActionResultDigest,
   type SellerRegistrationActionFact,
 } from "../src/seller-conversation-actions";
+import { createOrderFromVariant } from "../src/orders";
+import { initiatePayment, processPaymentWebhook } from "../src/payments";
+import { mockLogisticsProvider } from "../src/shipments";
 
 function registrationTrace(): ConversationDecisionTrace {
   return {
@@ -354,6 +358,52 @@ test("concurrent seller product confirmation converges on one published SKU and 
     const composition = composeGroundedSellerActionResponse({ purpose: "seller_product_published", tool: "publish_seller_product", fact, body: "Published Leather sandals with 5 in stock." });
     assert.equal(composition.purpose, "seller_product_published");
     const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, actorUserId: owner.id, subjectId: registration.merchant.id } });
+    assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
+  } finally { await db.close(); }
+});
+
+test("seller fulfilment actions advance one paid merchant-owned state at a time and queue dispatch idempotently", async () => {
+  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348050000065", roles: ["merchant_owner"] });
+    const buyer = await createUser(db, { phoneNumber: "+2348050000075", roles: ["buyer"] });
+    const pickup = await createAddress(db, { userId: owner.id, recipientName: "Seller", phoneNumber: owner.phoneNumber, line1: "1 Seller Road", city: "Lagos", state: "Lagos" });
+    const delivery = await createAddress(db, { userId: buyer.id, recipientName: "Buyer", phoneNumber: buyer.phoneNumber, line1: "2 Buyer Road", city: "Lagos", state: "Lagos" });
+    const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
+    await db.execute("UPDATE merchants SET pickup_address_id = $1 WHERE id = $2", [pickup.id, registration.merchant.id]);
+    const listing = await publishSellerProductAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, idempotencyKey: "seller-product:fulfilment", draftCheckpointId: "fulfilment", draft: { title: "Fulfilment item", category: "general", description: "Order fulfilment fixture", price: 1200000, stock: 5 } });
+    const order = await createOrderFromVariant(db, { buyerId: buyer.id, merchantId: registration.merchant.id, storeId: registration.store.id, productVariantId: listing.variant.id, quantity: 1, deliveryAddressId: delivery.id, actor: { actorType: "user", actorId: buyer.id } });
+    const otherOwner = await createUser(db, { phoneNumber: "+2348050000085", roles: ["merchant_owner"] });
+    const otherRegistration = await registerSellerWorkspaceAction(db, { actorUserId: otherOwner.id, actorPhoneNumber: otherOwner.phoneNumber, idempotencyKey: `seller-workspace:${otherOwner.id}` });
+    await assert.rejects(executeSellerOrderFulfilmentAction(db, { actorUserId: otherOwner.id, merchantId: otherRegistration.merchant.id, orderId: order.id, action: "confirm_stock", expectedOrderStatus: "awaiting_payment", idempotencyKey: `seller-order:${order.id}:wrong-merchant` }), /linked to this seller/i);
+    await assert.rejects(executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "confirm_stock", expectedOrderStatus: "awaiting_payment", idempotencyKey: `seller-order:${order.id}:unpaid` }), /confirmed buyer payment/i);
+    const payment = await initiatePayment(db, { orderId: order.id, actor: { actorType: "user", actorId: buyer.id } });
+    await processPaymentWebhook(db, { payload: { eventId: "fulfilment-payment", providerReference: payment.providerReference, status: "confirmed", confirmedAt: new Date().toISOString() } });
+    const act = async (action: "confirm_stock" | "mark_preparing" | "mark_ready", expectedOrderStatus: string) => await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action, expectedOrderStatus, idempotencyKey: `seller-order:${order.id}:${action}` });
+    const accepted = await act("confirm_stock", "paid");
+    assert.equal(accepted.order.status, "accepted");
+    assert.equal((await act("confirm_stock", "paid")).replayed, true);
+    await assert.rejects(executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "mark_ready", expectedOrderStatus: "accepted", idempotencyKey: `seller-order:${order.id}:mark-ready-invalid` }), /legal|transition|preparing|cannot move/i);
+    const preparing = await act("mark_preparing", "accepted");
+    assert.equal(preparing.order.status, "preparing");
+    const [ready, readyReplay] = await Promise.all([act("mark_ready", "preparing"), act("mark_ready", "preparing")]);
+    assert.equal(ready.order.status, "ready_for_dispatch");
+    assert.equal(readyReplay.order.id, ready.order.id);
+    const quoted = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "request_dispatch", expectedOrderStatus: "ready_for_dispatch", idempotencyKey: `seller-order:${order.id}:request`, logisticsProvider: mockLogisticsProvider });
+    assert.equal(quoted.fact.providerOutcome, "quote_recorded");
+    assert.ok(quoted.fact.quoteId);
+    const queued = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "confirm_dispatch", expectedOrderStatus: "ready_for_dispatch", expectedQuoteId: quoted.fact.quoteId, idempotencyKey: `seller-order:${order.id}:confirm`, logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    assert.equal(queued.fact.providerOutcome, "queued");
+    const queuedReplay = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "confirm_dispatch", expectedOrderStatus: "ready_for_dispatch", expectedQuoteId: quoted.fact.quoteId, idempotencyKey: `seller-order:${order.id}:confirm`, logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    assert.equal(queuedReplay.replayed, true);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_id = $1", [quoted.fact.quoteId]))?.count, 1);
+    await db.execute("UPDATE orders SET status = 'delivered' WHERE id = $1", [order.id]);
+    const completed = await executeSellerOrderFulfilmentAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, orderId: order.id, action: "complete_order", expectedOrderStatus: "delivered", idempotencyKey: `seller-order:${order.id}:complete` });
+    assert.equal(completed.order.status, "completed");
+    const composition = composeGroundedSellerActionResponse({ purpose: "seller_order_action_completed", tool: "seller_order_complete_order", fact: completed.fact, body: `Order ${completed.order.orderNumber} completed.` });
+    assert.equal(composition.purpose, "seller_order_action_completed");
+    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorization: completed.fact.authorization, result: completed.fact, resultDigest: sellerActionResultDigest(completed.fact) }, candidate: { tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, actorUserId: owner.id, subjectId: registration.merchant.id } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
   } finally { await db.close(); }
 });

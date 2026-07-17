@@ -50,12 +50,14 @@ import {
   groundHumanSupportEscalationPlan,
   groundSellerRegistrationActionPlan,
   groundSellerProductPublicationActionPlan,
+  groundSellerOrderFulfilmentActionPlan,
   normalizeConversationPlan,
   type ConversationPlan,
 } from "./whatsapp";
-import { replayFrozenSellerAction, sellerActionResultDigest, SELLER_ACTION_REPLAY_VERSION, type SellerProductPublicationActionFact, type SellerRegistrationActionFact } from "./seller-conversation-actions";
+import { replayFrozenSellerAction, sellerActionResultDigest, SELLER_ACTION_REPLAY_VERSION, type SellerOrderFulfilmentActionFact, type SellerProductPublicationActionFact, type SellerRegistrationActionFact } from "./seller-conversation-actions";
+import type { SellerOrderActionIntent } from "./seller-orders";
 
-export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v17" as const;
+export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v18" as const;
 export const CONVERSATION_CANDIDATE_PLAN_BUNDLE_VERSION = "neo-conversation-candidate-plans-v1" as const;
 
 export type ConversationCandidatePlanBundle = {
@@ -147,6 +149,8 @@ export function reexecuteConversationReplayTrace(
           candidatePlans?.planner,
           input.actionBindingVerificationKey,
         )
+      : purpose === "seller_order_action_completed"
+      ? reexecuteSellerOrderFulfilmentActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner)
       : purpose === "seller_product_published"
       ? reexecuteSellerProductPublicationActionTurn(
           productionTurn,
@@ -1026,6 +1030,52 @@ function reexecuteSellerCustomerReadTurn(
     }),
     frozenToolFactsReused: frozen.reused,
   };
+}
+
+function reexecuteSellerOrderFulfilmentActionTurn(
+  production: ConversationReplayEnvelope,
+  applicationRelease: string,
+  candidateOutput?: CandidatePlanOutput,
+  candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
+  if (production.context.message.messageType !== "text" || production.context.message.hasMedia
+    || replayPurpose(production) !== "seller_order_action_completed" || production.decision.primaryIntent !== "seller_orders") {
+    throw new Error(`Candidate replay does not support seller fulfilment decision ${production.decisionId}.`);
+  }
+  const steps = array(production.tools.compiledPlan).map((value) => record(value, "compiled tool step"));
+  const tool = string(steps[0]?.tool);
+  if (steps.length !== 1 || !tool?.startsWith("seller_order_") || steps[0]?.kind !== "action"
+    || steps[0]?.authorization !== "verified_seller" || steps[0]?.idempotency !== "unique_subject") {
+    throw new Error(`Candidate replay seller fulfilment requires one owner-bound order action for decision ${production.decisionId}.`);
+  }
+  const action = tool.slice("seller_order_".length) as SellerOrderActionIntent;
+  const body = production.context.message.body ?? "";
+  const proposedOutput = structuredClone(record(candidateOutput?.plan ?? production.planner.proposedOutput, candidateOutput ? "candidate planner output" : "planner proposed output"));
+  const normalized = normalizeConversationPlan(proposedOutput);
+  const recordedPlan = candidateOutput ? normalized : proposedOutput as unknown as ConversationPlan;
+  if (recordedPlan.action !== "none" || (recordedPlan.requiredTools ?? []).some((candidateTool) => candidateTool !== tool)) {
+    throw new Error(`Candidate replay seller fulfilment rejects unrelated candidate authority for decision ${production.decisionId}.`);
+  }
+  let plan = groundSellerOrderFulfilmentActionPlan(recordedPlan, action);
+  const previousState = commerceState(production.decision.previousState, "previous state");
+  let decisionTrace = createConversationDecisionTrace(plan, body, production.decisionId);
+  const policy = applyBuyerDiscoveryDialoguePolicy({ enabled: true, message: body, currentState: previousState, trace: decisionTrace, semanticDelta: plan.semanticDelta, action: plan.action });
+  decisionTrace = policy.trace;
+  if (!policy.applied || policy.acceptedDelta?.goal.type !== "seller_order_fulfilment_action") throw new Error(`Candidate replay seller fulfilment requires an accepted semantic action policy for decision ${production.decisionId}.`);
+  plan = { ...plan, requiredTools: decisionTrace.requiredTools, missingInformation: decisionTrace.missingInformation };
+  const productionResult = array(record(production.tools.trace, "tool trace").results).map((value) => record(value, "tool execution") as unknown as ConversationToolExecution).find((execution) => execution.tool === tool && execution.status === "executed");
+  if (!productionResult?.result) throw new Error(`Candidate replay seller fulfilment requires a completed frozen action result for decision ${production.decisionId}.`);
+  const fact = structuredClone(productionResult.result) as SellerOrderFulfilmentActionFact;
+  const authorization = fact.authorization;
+  const idempotencyKey = `${fact.orderId}:${fact.action}:${fact.beforeStatus}:${fact.quoteId ?? "none"}`;
+  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool, idempotencyKey, actorUserId: authorization.actorUserId, subjectId: authorization.merchantId } });
+  const response = composeGroundedSellerActionResponse({ purpose: "seller_order_action_completed", tool: tool as `seller_order_${SellerOrderActionIntent}`, fact: replayed.result as SellerOrderFulfilmentActionFact, body: string(record(production.response.composition, "grounded response composition").body) ?? "Seller order action completed." });
+  const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), { activeGoals: commerceState(production.decision.nextState, "next state").activeGoals, now: production.createdAt });
+  const compiledPlan = compileConversationToolPlan([tool as NonNullable<ConversationPlan["requiredTools"]>[number]]);
+  const results: ConversationToolExecution[] = [{ tool: tool as NonNullable<ConversationPlan["requiredTools"]>[number], status: "executed", result: replayed.result }];
+  const validation = validateRequiredTools([tool as NonNullable<ConversationPlan["requiredTools"]>[number]], [tool as NonNullable<ConversationPlan["requiredTools"]>[number]]);
+  const failures = detectConversationFailures({ body, confidence: plan.confidence, previousState, nextState, requiresConfirmation: false, confirmationProvided: true, missingTools: [] });
+  return { turn: createConversationReplayEnvelope({ decisionId: production.decisionId, chatSessionId: production.chatSessionId, messageEventId: production.messageEventId, createdAt: production.createdAt, versions: { ...production.versions, applicationRelease, runtime: CONVERSATION_RUNTIME_VERSION, plannerProvider: candidatePlanner?.provider ?? production.versions.plannerProvider, plannerModel: candidatePlanner?.model ?? production.versions.plannerModel, plannerPrompt: candidatePlanner?.promptVersion ?? production.versions.plannerPrompt, plannerSchema: candidatePlanner?.schemaVersion ?? production.versions.plannerSchema, semanticSchema: decisionTrace.semanticDelta?.schemaVersion, dialoguePolicy: decisionTrace.dialoguePolicyVersion, toolRegistry: CONVERSATION_TOOL_REGISTRY_VERSION, responseComposer: GROUNDED_RESPONSE_COMPOSER_VERSION, candidateAdapter: CONVERSATION_CANDIDATE_ADAPTER_VERSION }, context: production.context, planner: { proposedOutput, effectiveOutput: plan }, decision: { primaryIntent: "seller_orders", confidence: plan.confidence, trace: decisionTrace, previousState, nextState, failures }, tools: { compiledPlan, trace: { ...validation, plan: compiledPlan, results, recommendationCount: 0 } }, response: { state: production.response.state, composition: response, message: deliveryMessage(response) }, metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) } }), frozenToolFactsReused: 1 };
 }
 
 function reexecuteSellerProductPublicationActionTurn(

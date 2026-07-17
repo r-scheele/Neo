@@ -1,6 +1,6 @@
 import type { SemanticTurnDelta } from "./conversation-policy";
 import type { HumanSupportActionFact, OrderStatusToolFact, PrivacyDeletionActionFact, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerPayoutSummaryToolFact, SellerProductDraftToolFact, SellerWorkspaceStatusToolFact } from "./conversation-plan";
-import type { SellerProductPublicationActionFact, SellerRegistrationActionFact } from "./seller-conversation-actions";
+import type { SellerOrderFulfilmentActionFact, SellerProductPublicationActionFact, SellerRegistrationActionFact } from "./seller-conversation-actions";
 
 export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v3" as const;
 
@@ -62,6 +62,7 @@ export type GroundedResponsePurpose =
   | "human_support_already_open"
   | "seller_registration_completed"
   | "seller_product_published"
+  | "seller_order_action_completed"
   | "goal_completed"
   | "goal_abandoned"
   | "goal_terminal_unavailable"
@@ -286,6 +287,7 @@ export function composeGroundedHumanSupportResponse(input: { fact: HumanSupportA
 export function composeGroundedSellerActionResponse(input:
   | { purpose: "seller_registration_completed"; tool: "create_seller_workspace"; fact: SellerRegistrationActionFact; body: string }
   | { purpose: "seller_product_published"; tool: "publish_seller_product"; fact: SellerProductPublicationActionFact; body: string }
+  | { purpose: "seller_order_action_completed"; tool: `seller_order_${SellerOrderFulfilmentActionFact["action"]}`; fact: SellerOrderFulfilmentActionFact; body: string }
 ): GroundedBuyerDiscoveryResponse {
   if (input.tool === "create_seller_workspace") {
     if (input.fact.authorization.kind !== "verified_identity"
@@ -294,11 +296,16 @@ export function composeGroundedSellerActionResponse(input:
       || input.fact.registrationSeparateFromVerification !== true) {
       throw new Error("Grounded seller registration requires exact identity-bound action evidence.");
     }
-  } else if (input.fact.authorization.kind !== "verified_seller"
+  } else if (input.tool === "publish_seller_product" && (input.fact.authorization.kind !== "verified_seller"
     || input.fact.authorization.actorUserId !== input.fact.authorization.merchantOwnerUserId
     || input.fact.authorization.merchantId !== input.fact.merchantId
-    || input.fact.productStatus !== "published" || input.fact.variantStatus !== "active") {
+    || input.fact.productStatus !== "published" || input.fact.variantStatus !== "active")) {
     throw new Error("Grounded seller product publication requires exact owner-bound action evidence.");
+  } else if (input.purpose === "seller_order_action_completed" && (input.fact.authorization.kind !== "verified_seller"
+    || input.fact.authorization.actorUserId !== input.fact.authorization.merchantOwnerUserId
+    || input.fact.authorization.merchantId !== input.fact.merchantId
+    || input.tool !== `seller_order_${input.fact.action}` || !input.fact.orderId.trim())) {
+    throw new Error("Grounded seller fulfilment requires exact owner-bound order action evidence.");
   }
   return {
     version: GROUNDED_RESPONSE_COMPOSER_VERSION,
