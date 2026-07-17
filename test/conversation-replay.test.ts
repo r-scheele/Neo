@@ -15,6 +15,7 @@ import {
   createConversationReplayEnvelope,
   diffConversationReplayTraces,
   loadConversationReplayTrace,
+  redactConversationReplayEvidence,
   replayConversationTrace,
   type ConversationReplayTrace,
 } from "../src/conversation-replay";
@@ -28,6 +29,21 @@ import { createGroupDeal } from "../src/group-deals";
 import { createOrderFromVariant } from "../src/orders";
 import { mockLogisticsProvider } from "../src/shipments";
 import { initiatePayment, processPaymentWebhook } from "../src/payments";
+
+test("replay redaction preserves opaque action keys even when UUID digits resemble a phone number", () => {
+  const actionKey = "seller-follow-up:12345678-1234-1234-1234-080123456789:buyer-id:payment_reminder";
+  assert.deepEqual(redactConversationReplayEvidence({
+    actionKey,
+    commandKey: `seller_follow_up:${actionKey}`,
+    idempotencyKey: actionKey,
+    phoneNumber: "+2348012345678",
+  }), {
+    actionKey,
+    commandKey: `seller_follow_up:${actionKey}`,
+    idempotencyKey: actionKey,
+    phoneNumber: "[redacted-phone]",
+  });
+});
 import { payoutLedgerForMerchant } from "../src/payouts";
 import {
   createMockWhatsAppSignature,
