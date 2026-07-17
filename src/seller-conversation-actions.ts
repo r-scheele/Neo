@@ -15,11 +15,12 @@ import {
   type StoreRecord,
 } from "./commerce";
 import type { AppDatabase } from "./db";
-import type { DeliveryMode } from "./durable-queue";
+import { enqueueOutboxCommand, type DeliveryMode } from "./durable-queue";
 import type { MerchantStatus, MerchantVerificationStatus, StoreStatus } from "./domain";
 import { getOrder, type OrderRecord } from "./orders";
 import { paymentForOrder } from "./payments";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
+import { sellerCustomerForMerchant, sellerFollowUpBody, type SellerFollowUpTemplate } from "./customers";
 import { applySellerOrderAction, type SellerOrderActionIntent } from "./seller-orders";
 import { getShipmentQuote, latestPendingShipmentQuote, shipmentForOrder, type LogisticsProvider } from "./shipments";
 
@@ -85,7 +86,19 @@ export type SellerOrderFulfilmentActionFact = {
   providerOutcome: "not_contacted" | "quote_recorded" | "queued" | "confirmed";
 };
 
-export type SellerActionFact = SellerRegistrationActionFact | SellerProductPublicationActionFact | SellerOrderFulfilmentActionFact;
+export type SellerCustomerFollowUpActionFact = {
+  authorization: Extract<SellerActionAuthorization, { kind: "verified_seller" }>;
+  merchantId: string;
+  buyerId: string;
+  template: SellerFollowUpTemplate;
+  commandId: string;
+  commandKey: string;
+  deliveryState: "queued";
+  messageBodyDigest: string;
+  unrelatedBuyerSessionCreated: false;
+};
+
+export type SellerActionFact = SellerRegistrationActionFact | SellerProductPublicationActionFact | SellerOrderFulfilmentActionFact | SellerCustomerFollowUpActionFact;
 
 type ActionReceiptRow = {
   id: string;
@@ -367,6 +380,53 @@ export async function executeSellerOrderFulfilmentAction(
   });
 }
 
+export async function queueSellerCustomerFollowUpAction(
+  db: AppDatabase,
+  input: { actorUserId: string; merchantId: string; buyerId: string; template: SellerFollowUpTemplate; provider: string; idempotencyKey: string; traceId: string; now?: Date },
+): Promise<{ fact: SellerCustomerFollowUpActionFact; replayed: boolean; receiptId: string }> {
+  const actorUserId = required(input.actorUserId, "Seller follow-up actor");
+  const merchantId = required(input.merchantId, "Seller follow-up merchant");
+  const buyerId = required(input.buyerId, "Seller follow-up buyer");
+  const idempotencyKey = required(input.idempotencyKey, "Seller follow-up idempotency key");
+  const provider = required(input.provider, "Seller follow-up provider");
+  if (!(["payment_reminder", "thank_you", "fresh_stock"] as string[]).includes(input.template)) {
+    throw new Error("Seller follow-up requires an approved template.");
+  }
+  return await db.withAdvisoryLock(`seller-follow-up:${merchantId}:${buyerId}:${input.template}`, async () => await db.transaction(async (transaction) => {
+    const merchant = await getMerchant(transaction, merchantId);
+    if (merchant.ownerUserId !== actorUserId) throw new Error("Seller follow-up requires the current merchant owner.");
+    const customer = await sellerCustomerForMerchant(transaction, merchantId, buyerId);
+    if (!customer || customer.buyer.id !== buyerId) throw new Error("Seller customer is not in this merchant's order history.");
+    const body = sellerFollowUpBody(merchant, customer, input.template);
+    if (body.length > 500) throw new Error("Seller follow-up template output is too long.");
+    const authorization: SellerCustomerFollowUpActionFact["authorization"] = { kind: "verified_seller", actorUserId, merchantOwnerUserId: merchant.ownerUserId, merchantId };
+    const payloadHash = sha256(canonicalJson({ merchantId, buyerId, template: input.template, bodyDigest: sha256(body), provider }));
+    const existing = await transaction.queryOne<ActionReceiptRow>("SELECT * FROM conversation_action_receipts WHERE action_type = 'seller_customer_follow_up' AND idempotency_key = $1", [idempotencyKey]);
+    if (existing) {
+      assertReceiptBinding(existing, { actorUserId, subjectType: "buyer", subjectId: buyerId, payloadHash, authorization });
+      if (existing.status !== "completed" || !existing.result_json) throw new Error("Seller follow-up action requires reconciliation before retry.");
+      return { fact: parseSellerCustomerFollowUpFact(existing.result_json), replayed: true, receiptId: existing.id };
+    }
+    const now = (input.now ?? new Date()).toISOString();
+    const receiptId = randomUUID();
+    await transaction.execute(
+      `INSERT INTO conversation_action_receipts (id, action_type, idempotency_key, actor_user_id, subject_type, subject_id, payload_hash, authority_json, result_json, status, created_at, updated_at)
+       VALUES ($1, 'seller_customer_follow_up', $2, $3, 'buyer', $4, $5, $6, NULL, 'processing', $7, $8)`,
+      [receiptId, idempotencyKey, actorUserId, buyerId, payloadHash, canonicalJson(authorization), now, now],
+    );
+    const commandKey = `seller_follow_up:${merchantId}:${buyerId}:${input.template}:${idempotencyKey}`;
+    const { command } = await enqueueOutboxCommand(transaction, {
+      commandType: "whatsapp_send", aggregateType: "seller_customer", aggregateId: `${merchantId}:${buyerId}`,
+      payload: { message: { toPhoneNumber: customer.buyer.phoneNumber, messageType: "text", body }, sourceEventId: idempotencyKey },
+      idempotencyKey: commandKey, orderingSequence: 0, provider, traceId: input.traceId,
+    });
+    const fact: SellerCustomerFollowUpActionFact = { authorization, merchantId, buyerId, template: input.template, commandId: command.id, commandKey, deliveryState: "queued", messageBodyDigest: sha256(body), unrelatedBuyerSessionCreated: false };
+    await transaction.execute("UPDATE conversation_action_receipts SET result_json = $1, status = 'completed', updated_at = $2 WHERE id = $3 AND status = 'processing'", [canonicalJson(fact), now, receiptId]);
+    await insertAuditLogAsync(transaction, { actor: { actorType: "user", actorId: actorUserId }, action: "seller.customer_follow_up_queued", entityType: "user", entityId: buyerId, before: null, after: fact });
+    return { fact, replayed: false, receiptId };
+  }));
+}
+
 export function sellerActionResultDigest(result: SellerActionFact): string {
   return sha256(canonicalJson(result));
 }
@@ -437,10 +497,27 @@ export function replayFrozenSellerAction(input: {
       || !fact.orderId?.trim() || !fact.orderNumber?.trim() || production.tool !== `seller_order_${fact.action}`) {
       throw new Error("Seller order fulfilment replay result binding is invalid.");
     }
+  } else if (production.tool === "queue_seller_customer_follow_up") {
+    const fact = production.result as SellerCustomerFollowUpActionFact;
+    if (production.authorization.kind !== "verified_seller" || fact.authorization.kind !== "verified_seller"
+      || fact.authorization.actorUserId !== actorUserId || fact.authorization.merchantOwnerUserId !== actorUserId
+      || fact.authorization.merchantId !== subjectId || fact.merchantId !== subjectId || !fact.buyerId?.trim()
+      || !fact.commandId?.trim() || !fact.commandKey?.trim() || fact.deliveryState !== "queued" || fact.unrelatedBuyerSessionCreated !== false) {
+      throw new Error("Seller customer follow-up replay result binding is invalid.");
+    }
   } else {
     throw new Error(`Unsupported seller action replay tool: ${production.tool}.`);
   }
   return { result: structuredClone(production.result), effects: { databaseReads: 0, databaseWrites: 0, providerCalls: 0 } };
+}
+
+function parseSellerCustomerFollowUpFact(value: string): SellerCustomerFollowUpActionFact {
+  const fact = JSON.parse(value) as SellerCustomerFollowUpActionFact;
+  if (fact.authorization?.kind !== "verified_seller" || !fact.merchantId?.trim() || !fact.buyerId?.trim()
+    || !fact.commandId?.trim() || fact.deliveryState !== "queued" || fact.unrelatedBuyerSessionCreated !== false) {
+    throw new Error("Seller follow-up receipt result is invalid.");
+  }
+  return fact;
 }
 
 function parseSellerOrderFulfilmentFact(value: string): SellerOrderFulfilmentActionFact {

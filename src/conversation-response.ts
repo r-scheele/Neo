@@ -1,6 +1,6 @@
 import type { SemanticTurnDelta } from "./conversation-policy";
 import type { HumanSupportActionFact, OrderStatusToolFact, PrivacyDeletionActionFact, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerPayoutSummaryToolFact, SellerProductDraftToolFact, SellerWorkspaceStatusToolFact } from "./conversation-plan";
-import type { SellerOrderFulfilmentActionFact, SellerProductPublicationActionFact, SellerRegistrationActionFact } from "./seller-conversation-actions";
+import type { SellerCustomerFollowUpActionFact, SellerOrderFulfilmentActionFact, SellerProductPublicationActionFact, SellerRegistrationActionFact } from "./seller-conversation-actions";
 
 export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v3" as const;
 
@@ -63,6 +63,7 @@ export type GroundedResponsePurpose =
   | "seller_registration_completed"
   | "seller_product_published"
   | "seller_order_action_completed"
+  | "seller_customer_follow_up_queued"
   | "goal_completed"
   | "goal_abandoned"
   | "goal_terminal_unavailable"
@@ -288,6 +289,7 @@ export function composeGroundedSellerActionResponse(input:
   | { purpose: "seller_registration_completed"; tool: "create_seller_workspace"; fact: SellerRegistrationActionFact; body: string }
   | { purpose: "seller_product_published"; tool: "publish_seller_product"; fact: SellerProductPublicationActionFact; body: string }
   | { purpose: "seller_order_action_completed"; tool: `seller_order_${SellerOrderFulfilmentActionFact["action"]}`; fact: SellerOrderFulfilmentActionFact; body: string }
+  | { purpose: "seller_customer_follow_up_queued"; tool: "queue_seller_customer_follow_up"; fact: SellerCustomerFollowUpActionFact; body: string }
 ): GroundedBuyerDiscoveryResponse {
   if (input.tool === "create_seller_workspace") {
     if (input.fact.authorization.kind !== "verified_identity"
@@ -306,6 +308,11 @@ export function composeGroundedSellerActionResponse(input:
     || input.fact.authorization.merchantId !== input.fact.merchantId
     || input.tool !== `seller_order_${input.fact.action}` || !input.fact.orderId.trim())) {
     throw new Error("Grounded seller fulfilment requires exact owner-bound order action evidence.");
+  } else if (input.purpose === "seller_customer_follow_up_queued" && (input.fact.authorization.kind !== "verified_seller"
+    || input.fact.authorization.actorUserId !== input.fact.authorization.merchantOwnerUserId
+    || input.fact.authorization.merchantId !== input.fact.merchantId || input.fact.deliveryState !== "queued"
+    || input.fact.unrelatedBuyerSessionCreated !== false)) {
+    throw new Error("Grounded seller follow-up requires an exact owner-bound queued command fact.");
   }
   return {
     version: GROUNDED_RESPONSE_COMPOSER_VERSION,

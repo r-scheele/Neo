@@ -4509,14 +4509,46 @@ test("seller can follow up with customers through WhatsApp", async () => {
     assert.match(selected.outboundMessage?.body ?? "", /Unpaid: 1/);
     assert.match(JSON.stringify(selected.outboundMessage?.rawPayload), /payment_reminder/);
 
-    const sent = await ingestMockWhatsApp(db, "wa-event-seller-customers-3", "payment_reminder");
-    const buyerEvents = await messageEventsForSession(db, ordered.session.id);
+    const buyerEventsBefore = await messageEventsForSession(db, ordered.session.id);
+    const buyerSessionsBefore = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions WHERE user_id = $1", [ordered.session.userId]))?.count;
+    const queued = await ingestMockWhatsApp(db, "wa-event-seller-customers-3", "payment_reminder", "+2348011111111", {
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const decision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; response_composition_json: string }>(
+      "SELECT required_tools_json, tool_results_json, semantic_delta_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [queued.message.id],
+    );
+    const result = (JSON.parse(decision!.tool_results_json) as { results: Array<{ result?: { deliveryState?: string; unrelatedBuyerSessionCreated?: boolean } }> }).results[0]?.result;
 
-    assert.equal(sent.session.state, "seller_customers_sent");
-    assert.match(sent.outboundMessage?.body ?? "", /Sent payment nudge/);
-    assert.equal(buyerEvents.at(-1)?.direction, "outbound");
-    assert.match(buyerEvents.at(-1)?.body ?? "", new RegExp(order.orderNumber));
-    assert.match(buyerEvents.at(-1)?.body ?? "", /still waiting for payment/);
+    assert.equal(queued.session.state, "seller_customers_queued");
+    assert.match(queued.outboundMessage?.body ?? "", /Queued the payment nudge/);
+    assert.match(queued.outboundMessage?.body ?? "", /Delivery is not confirmed yet/);
+    assert.deepEqual(JSON.parse(decision!.required_tools_json), ["queue_seller_customer_follow_up"]);
+    assert.equal(JSON.parse(decision!.semantic_delta_json).goal.type, "seller_customer_follow_up_action");
+    assert.equal((JSON.parse(decision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_customer_follow_up_queued");
+    assert.equal(result?.deliveryState, "queued");
+    assert.equal(result?.unrelatedBuyerSessionCreated, false);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'", []))?.count, 1);
+    assert.equal((await messageEventsForSession(db, ordered.session.id)).length, buyerEventsBefore.length);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions WHERE user_id = $1", [ordered.session.userId]))?.count, buyerSessionsBefore);
+    assert.match(JSON.stringify((await db.queryOne<{ canonical_payload_json: string }>("SELECT canonical_payload_json FROM outbox_commands WHERE aggregate_type = 'seller_customer'", []))?.canonical_payload_json), new RegExp(order.orderNumber));
+    const replayTrace = await loadConversationReplayTrace(db, queued.session.id);
+    const followUpTurn = replayTrace.turns.find((turn) => turn.messageEventId === queued.message.id);
+    assert.ok(followUpTurn);
+    const beforeReplay = {
+      sessions: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions", []))?.count,
+      messages: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events", []))?.count,
+      outbox: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands", []))?.count,
+    };
+    const candidate = reexecuteConversationReplayTrace({ ...replayTrace, turns: [followUpTurn] }, { applicationRelease: "seller-follow-up-candidate-v1" });
+    assert.equal((candidate.trace.turns[0]?.response.composition as GroundedBuyerDiscoveryResponse).purpose, "seller_customer_follow_up_queued");
+    assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
+    assert.deepEqual({
+      sessions: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions", []))?.count,
+      messages: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events", []))?.count,
+      outbox: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands", []))?.count,
+    }, beforeReplay);
   });
 });
 

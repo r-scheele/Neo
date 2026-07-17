@@ -8,10 +8,13 @@ import { composeGroundedSellerActionResponse } from "../src/conversation-respons
 import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant } from "../src/catalog";
 import { emptyCommerceSessionState, type ConversationDecisionTrace } from "../src/conversation-state";
 import { openDatabase, runMigrations } from "../src/db";
+import { AmbiguousProviderError, claimNextOutboxCommand, completeOutboxCommand, failOutboxCommand, getOutboxCommand } from "../src/durable-queue";
+import { deliverWhatsAppOutboxCommand, type WhatsAppSendCommandPayload } from "../src/provider-runtime";
 import {
   registerSellerWorkspaceAction,
   publishSellerProductAction,
   executeSellerOrderFulfilmentAction,
+  queueSellerCustomerFollowUpAction,
   replayFrozenSellerAction,
   sellerActionResultDigest,
   type SellerRegistrationActionFact,
@@ -19,6 +22,7 @@ import {
 import { createOrderFromVariant } from "../src/orders";
 import { initiatePayment, processPaymentWebhook } from "../src/payments";
 import { mockLogisticsProvider } from "../src/shipments";
+import { mockWhatsAppProvider } from "../src/whatsapp";
 
 function registrationTrace(): ConversationDecisionTrace {
   return {
@@ -405,5 +409,50 @@ test("seller fulfilment actions advance one paid merchant-owned state at a time 
     assert.equal(composition.purpose, "seller_order_action_completed");
     const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorization: completed.fact.authorization, result: completed.fact, resultDigest: sellerActionResultDigest(completed.fact) }, candidate: { tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, actorUserId: owner.id, subjectId: registration.merchant.id } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
+  } finally { await db.close(); }
+});
+
+test("seller follow-up queues one approved merchant-owned template without buyer sessions and frozen replay is inert", async () => {
+  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348050000115", roles: ["merchant_owner"] });
+    const buyer = await createUser(db, { phoneNumber: "+2348050000125", roles: ["buyer"] });
+    const outsider = await createUser(db, { phoneNumber: "+2348050000135", roles: ["buyer"] });
+    const otherOwner = await createUser(db, { phoneNumber: "+2348050000145", roles: ["merchant_owner"] });
+    const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
+    const listing = await publishSellerProductAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, idempotencyKey: "seller-product:follow-up", draftCheckpointId: "follow-up", draft: { title: "Follow-up item", category: "general", description: "Follow-up fixture", price: 1500000, stock: 4 } });
+    await createOrderFromVariant(db, { buyerId: buyer.id, merchantId: registration.merchant.id, storeId: registration.store.id, productVariantId: listing.variant.id, quantity: 1, actor: { actorType: "user", actorId: buyer.id } });
+    const input = { actorUserId: owner.id, merchantId: registration.merchant.id, buyerId: buyer.id, template: "payment_reminder" as const, provider: "mock", idempotencyKey: "seller-follow-up-1", traceId: "trace-follow-up-1" };
+    const results = await Promise.all(Array.from({ length: 6 }, () => queueSellerCustomerFollowUpAction(db, input)));
+    assert.equal(new Set(results.map((result) => result.fact.commandId)).size, 1);
+    assert.equal(results.filter((result) => !result.replayed).length, 1);
+    assert.equal(results[0]?.fact.deliveryState, "queued");
+    assert.equal(results[0]?.fact.unrelatedBuyerSessionCreated, false);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_id = $1", [`${registration.merchant.id}:${buyer.id}`]))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions WHERE user_id = $1", [buyer.id]))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_action_receipts WHERE action_type = 'seller_customer_follow_up'", []))?.count, 1);
+    const claimed = await claimNextOutboxCommand(db, "seller-follow-up-worker", { now: new Date().toISOString() });
+    assert.equal(claimed?.id, results[0]?.fact.commandId);
+    const delivered = await deliverWhatsAppOutboxCommand(db, claimed as Parameters<typeof deliverWhatsAppOutboxCommand>[1] & { payload: WhatsAppSendCommandPayload }, mockWhatsAppProvider);
+    const completed = await completeOutboxCommand(db, claimed!.id, delivered);
+    assert.equal(completed.status, "completed");
+    assert.ok(completed.providerReference);
+    const ambiguous = await queueSellerCustomerFollowUpAction(db, { ...input, template: "thank_you", idempotencyKey: "seller-follow-up-ambiguous" });
+    const ambiguousClaim = await claimNextOutboxCommand(db, "seller-follow-up-worker", { now: new Date().toISOString() });
+    assert.equal(ambiguousClaim?.id, ambiguous.fact.commandId);
+    await failOutboxCommand(db, ambiguousClaim!, new AmbiguousProviderError("Meta timed out after accepting the send"));
+    const reconciling = await getOutboxCommand(db, ambiguous.fact.commandId);
+    assert.equal(reconciling.status, "reconciling");
+    assert.equal(reconciling.reconciliationStatus, "pending");
+    await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, actorUserId: otherOwner.id, idempotencyKey: "seller-follow-up-wrong-owner" }), /current merchant owner/i);
+    await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, buyerId: outsider.id, idempotencyKey: "seller-follow-up-outsider" }), /order history/i);
+    await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, template: "freeform" as never, idempotencyKey: "seller-follow-up-freeform" }), /approved template/i);
+    const fact = results[0]!.fact;
+    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, actorUserId: owner.id, subjectId: registration.merchant.id } });
+    assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
+    const composition = composeGroundedSellerActionResponse({ purpose: "seller_customer_follow_up_queued", tool: "queue_seller_customer_follow_up", fact, body: "Follow-up queued. Delivery is not confirmed yet." });
+    assert.equal(composition.purpose, "seller_customer_follow_up_queued");
+    assert.match(composition.body, /not confirmed/i);
   } finally { await db.close(); }
 });

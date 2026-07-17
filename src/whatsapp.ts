@@ -29,7 +29,7 @@ import {
   type UserRecord,
 } from "./commerce";
 import { buyerOrderVerifyPath, createBuyerOrderAuthChallenge } from "./buyer-auth";
-import { sellerCustomerForMerchant, sellerCustomersForMerchant, sellerFollowUpBody, type SellerCustomerRecord, type SellerFollowUpTemplate } from "./customers";
+import { sellerCustomerForMerchant, sellerCustomersForMerchant, type SellerCustomerRecord, type SellerFollowUpTemplate } from "./customers";
 import type { AppDatabase } from "./db";
 import type { DeliveryMode } from "./durable-queue";
 import type { RuntimeEnv } from "./env";
@@ -114,7 +114,7 @@ import {
 } from "./conversation-response";
 import { groupDealPageByCode, type GroupDealPage } from "./group-deals";
 import { BuyerGroupDealActionError, confirmGroupDealParticipation, stageGroupDealParticipation } from "./buyer-conversation-actions";
-import { executeSellerOrderFulfilmentAction, publishSellerProductAction, registerSellerWorkspaceAction } from "./seller-conversation-actions";
+import { executeSellerOrderFulfilmentAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction } from "./seller-conversation-actions";
 import {
   BuyerOrderRemedyError,
   buyerOrderCancellationEligibility,
@@ -1218,6 +1218,14 @@ export async function ingestWhatsAppWebhook(
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
       route = routeFromConversationPlan(plan);
     }
+    const sellerCustomerFollowUpTemplate = activeMetadata.sellerCustomers?.step === "selected" && event.body
+      ? sellerFollowUpTemplateIntent(event.body)
+      : undefined;
+    if (sellerCustomerFollowUpTemplate) {
+      plan = groundSellerCustomerFollowUpActionPlan(plan);
+      decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
+      route = routeFromConversationPlan(plan);
+    }
     if (boundedProductReference) {
       const unavailableOrdinal = boundedProductReference.status === "missing" && boundedProductReference.request.kind === "ordinal";
       route = {
@@ -1335,7 +1343,8 @@ export async function ingestWhatsAppWebhook(
         || Boolean(sellerProductReadMode)
         || sellerRegistrationAction
         || sellerProductPublicationAction
-        || Boolean(sellerOrderActionIntent))
+        || Boolean(sellerOrderActionIntent)
+        || Boolean(sellerCustomerFollowUpTemplate))
       && plan.action === "none"
       && !event.referredProduct
       && !event.catalogOrder
@@ -2170,6 +2179,8 @@ export async function ingestWhatsAppWebhook(
         user,
         body: sellerWorkflowReference?.request.operation === "resume" ? undefined : event.body,
         provider,
+        sourceEventId: event.eventId,
+        traceId: `whatsapp:${event.eventId}`,
         plannedRead: sellerCustomerReadMode ? readPlan : undefined,
         sellerCustomerResume: sellerWorkflowReference?.request.workflow === "seller_customers" && sellerWorkflowReference.request.operation === "resume",
         groundedResponseEnabled: Boolean(input.assistantGroundedResponseEnabled),
@@ -2182,6 +2193,7 @@ export async function ingestWhatsAppWebhook(
       outboundMessage = sellerCustomers.outboundMessage;
       merchant = sellerCustomers.merchant;
       responseComposition = sellerCustomers.responseComposition;
+      if (sellerCustomers.toolExecution) completedToolExecutions.push(sellerCustomers.toolExecution);
     } else if (isOrderTracking) {
       const tracking = await advanceOrderTracking(db, {
         session,
@@ -3181,6 +3193,8 @@ async function advanceSellerCustomers(
     user: UserRecord;
     body: string | undefined;
     provider: WhatsAppProvider;
+    sourceEventId: string;
+    traceId: string;
     plannedRead?: ConversationReadPlanResult;
     sellerCustomerResume?: boolean;
     groundedResponseEnabled?: boolean;
@@ -3192,6 +3206,7 @@ async function advanceSellerCustomers(
   outboundMessage: MessageEventRecord;
   merchant?: MerchantRecord;
   responseComposition?: GroundedBuyerDiscoveryResponse;
+  toolExecution?: ConversationToolExecution;
 }> {
   if (input.plannedRead) {
     return await sellerCustomerReadReply(db, input, input.plannedRead);
@@ -3239,21 +3254,34 @@ async function advanceSellerCustomers(
       return sellerCustomerSelectedReply(db, input, merchant, customer, "Use one of the follow-up buttons.");
     }
 
-    const body = sellerFollowUpBody(merchant, customer, template);
-    const buyerSession = await getOrCreateWhatsAppSession(db, customer.buyer.phoneNumber, input.now);
-    await insertOutboundWhatsAppMessage(db, buyerSession, input.provider, buyerFollowUpMessage(body), input.now);
+    const action = await queueSellerCustomerFollowUpAction(db, {
+      actorUserId: input.user.id,
+      merchantId: merchant.id,
+      buyerId: customer.buyer.id,
+      template,
+      provider: input.provider.name,
+      idempotencyKey: input.sourceEventId,
+      traceId: input.traceId,
+      now: new Date(input.now),
+    });
+    const responseBody = `Queued the ${sellerFollowUpTemplateLabel(template)} for ${customer.buyer.name ?? "this customer"}. Delivery is not confirmed yet.`;
+    const responseComposition = input.groundedResponseEnabled
+      ? composeGroundedSellerActionResponse({ purpose: "seller_customer_follow_up_queued", tool: "queue_seller_customer_follow_up", fact: action.fact, body: responseBody })
+      : undefined;
 
     return {
       sellerCustomers: { step: "sent", selectedBuyerId: customer.buyer.id, lastTemplate: template },
-      state: "seller_customers_sent",
+      state: "seller_customers_queued",
       outboundMessage: await insertOutboundWhatsAppMessage(
         db,
         input.session,
         input.provider,
-        sellerFollowUpSentMessage(`Sent ${sellerFollowUpTemplateLabel(template)} to ${customer.buyer.name ?? customer.buyer.phoneNumber}.`),
+        sellerFollowUpSentMessage(responseComposition?.body ?? responseBody),
         input.now,
       ),
       merchant,
+      responseComposition,
+      toolExecution: { tool: "queue_seller_customer_follow_up", status: "executed", result: action.fact },
     };
   }
 
@@ -6548,6 +6576,7 @@ function decisionIntentForPlan(plan: ConversationPlan): ConversationIntentType {
   if (plan.intent === "seller_orders" && plan.semanticDelta?.goal.type === "seller_order_fulfilment_action") return "seller_order_fulfilment_action";
   if (plan.intent === "seller_payouts" && plan.semanticDelta?.goal.type === "seller_payout_reads") return "read_seller_payouts";
   if (plan.intent === "seller_customers" && plan.semanticDelta?.goal.type === "seller_customer_reads") return "read_seller_customers";
+  if (plan.intent === "seller_customers" && plan.semanticDelta?.goal.type === "seller_customer_follow_up_action") return "seller_customer_follow_up_action";
   if (plan.intent === "seller_registration" && plan.semanticDelta?.goal.type === "seller_workspace_status_reads") return "read_seller_workspace_status";
   if (plan.intent === "seller_registration" && plan.semanticDelta?.goal.type === "seller_registration_action") return "seller_registration_action";
   if (plan.intent === "product_creation" && plan.semanticDelta?.goal.type === "seller_product_reads") return "read_seller_products";
@@ -6733,7 +6762,7 @@ function normalizeSemanticTurnDelta(value: Record<string, unknown> | undefined):
   const goalOperation = stringValue(goalValue?.operation);
   const goalType = stringValue(goalValue?.type);
   if (!goalOperation || !ASSISTANT_GOAL_OPERATIONS.includes(goalOperation as SemanticTurnDelta["goal"]["operation"])) throw new Error(`Conversation planner returned invalid goal operation: ${goalOperation ?? "missing"}.`);
-  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_cart_mutation" && goalType !== "buyer_checkout_staging" && goalType !== "buyer_confirmed_checkout" && goalType !== "buyer_order_cancellation" && goalType !== "buyer_refund_request" && goalType !== "buyer_order_review" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "privacy_deletion_intake" && goalType !== "human_support_escalation" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads" && goalType !== "seller_registration_action" && goalType !== "seller_product_publication_action" && goalType !== "seller_order_fulfilment_action") {
+  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_cart_mutation" && goalType !== "buyer_checkout_staging" && goalType !== "buyer_confirmed_checkout" && goalType !== "buyer_order_cancellation" && goalType !== "buyer_refund_request" && goalType !== "buyer_order_review" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "privacy_deletion_intake" && goalType !== "human_support_escalation" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads" && goalType !== "seller_registration_action" && goalType !== "seller_product_publication_action" && goalType !== "seller_order_fulfilment_action" && goalType !== "seller_customer_follow_up_action") {
     throw new Error(`Conversation planner returned invalid goal type: ${goalType ?? "missing"}.`);
   }
   const constraints = arrayValue(value.constraints).map((constraintValue) => {
@@ -7378,6 +7407,24 @@ export function groundSellerOrderFulfilmentActionPlan(plan: ConversationPlan, ac
   };
 }
 
+export function groundSellerCustomerFollowUpActionPlan(plan: ConversationPlan): ConversationPlan {
+  return {
+    ...plan,
+    intent: "seller_customers",
+    roleContext: "seller",
+    action: "none",
+    intents: [{ type: "seller_customer_follow_up_action", confidence: Math.max(plan.confidence, plan.intents?.[0]?.confidence ?? 0) }],
+    requiredTools: ["queue_seller_customer_follow_up"],
+    missingInformation: [],
+    requiresConfirmation: false,
+    confirmationProvided: true,
+    needsClarification: false,
+    clarificationQuestion: "",
+    responsePlan: "Queue exactly one approved follow-up template for the selected merchant-owned customer without creating a buyer session or claiming delivery.",
+    semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["confirm"], goal: { operation: "continue", type: "seller_customer_follow_up_action" }, constraints: [], reference: { type: "active_goal" }, clarification: "proceed" },
+  };
+}
+
 export function groundSellerPayoutReadPlan(
   plan: ConversationPlan,
   input: { resume?: boolean },
@@ -7764,7 +7811,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
                   additionalProperties: false,
                   properties: {
                     operation: { type: "string", enum: ASSISTANT_GOAL_OPERATIONS },
-                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_cart_mutation", "buyer_checkout_staging", "buyer_confirmed_checkout", "buyer_order_cancellation", "buyer_refund_request", "buyer_order_review", "buyer_order_tracking", "buyer_pre_action_reads", "privacy_deletion_intake", "human_support_escalation", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads", "seller_registration_action", "seller_product_publication_action", "seller_order_fulfilment_action"] },
+                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_cart_mutation", "buyer_checkout_staging", "buyer_confirmed_checkout", "buyer_order_cancellation", "buyer_refund_request", "buyer_order_review", "buyer_order_tracking", "buyer_pre_action_reads", "privacy_deletion_intake", "human_support_escalation", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads", "seller_registration_action", "seller_product_publication_action", "seller_order_fulfilment_action", "seller_customer_follow_up_action"] },
                   },
                   required: ["operation", "type"],
                 },
@@ -9103,10 +9150,6 @@ function sellerCustomersRecoveryMessage(): WhatsAppOutboundMessageContent {
   ]);
 }
 
-function buyerFollowUpMessage(body: string): WhatsAppOutboundMessageContent {
-  return buyerActionMenuMessage(body);
-}
-
 function sellerFollowUpSentMessage(body: string): WhatsAppOutboundMessageContent {
   return interactiveButtons(body, [
     { id: "list", title: "Other customers" },
@@ -9263,6 +9306,11 @@ function sellerFollowUpTemplateFromReply(answer: string, customer: SellerCustome
   }
 
   return undefined;
+}
+
+function sellerFollowUpTemplateIntent(answer: string): SellerFollowUpTemplate | undefined {
+  const normalized = answer.trim().toLowerCase();
+  return normalized === "payment_reminder" || normalized === "thank_you" || normalized === "fresh_stock" ? normalized : undefined;
 }
 
 function canRequestSellerDispatch(merchant: MerchantRecord, order: OrderRecord): boolean {
