@@ -23,7 +23,6 @@ import {
   getStore,
   merchantForOwner,
   storeForMerchant,
-  updateMerchantVerificationStatus,
   type MerchantRecord,
   type StoreRecord,
   type UserRecord,
@@ -114,7 +113,7 @@ import {
 } from "./conversation-response";
 import { groupDealPageByCode, type GroupDealPage } from "./group-deals";
 import { BuyerGroupDealActionError, confirmGroupDealParticipation, stageGroupDealParticipation } from "./buyer-conversation-actions";
-import { executeSellerOrderFulfilmentAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction } from "./seller-conversation-actions";
+import { executeSellerOrderFulfilmentAction, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction } from "./seller-conversation-actions";
 import {
   BuyerOrderRemedyError,
   buyerOrderCancellationEligibility,
@@ -1153,6 +1152,12 @@ export async function ingestWhatsAppWebhook(
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
       route = routeFromConversationPlan(plan);
     }
+    const sellerProtectedHandoffAction = !sellerWorkspaceStatusRead && (event.flowResponse?.flow_type === "verification" || isSellerVerificationRequest(event.body));
+    if (sellerProtectedHandoffAction) {
+      plan = groundSellerProtectedHandoffActionPlan(plan);
+      decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
+      route = routeFromConversationPlan(plan);
+    }
     const sellerProductReadMode = sellerProductReadModeForTurn({
       body: event.body,
       workflowReference: sellerWorkflowReference,
@@ -1342,6 +1347,7 @@ export async function ingestWhatsAppWebhook(
         || sellerWorkspaceStatusRead
         || Boolean(sellerProductReadMode)
         || sellerRegistrationAction
+        || sellerProtectedHandoffAction
         || sellerProductPublicationAction
         || Boolean(sellerOrderActionIntent)
         || Boolean(sellerCustomerFollowUpTemplate))
@@ -2073,7 +2079,9 @@ export async function ingestWhatsAppWebhook(
             user,
             body: event.body,
             provider,
-            verificationRequest: isSellerVerification,
+            verificationRequest: sellerProtectedHandoffAction,
+            sensitiveIdentityMessage: isSensitiveIdentityMessage(event.body),
+            sourceEventId: event.eventId,
             appUrl: input.appUrl,
             now,
           });
@@ -2869,8 +2877,8 @@ async function sellerPayoutReadReply(
     .join(" · ");
   const empty = fact.itemCount === 0 && fact.heldBalance === 0 && fact.availableBalance === 0;
   const body = empty
-    ? `Estimated net payout summary: no persisted payout items or settlement balance. ${fact.eligibilityReason} Continue in the protected provider flow. Transfers are not enabled yet, and this read did not start verification, change a payout account, queue a transfer, reconcile a provider, or move money.`
-    : `Estimated net payout summary: Available ${formatNaira(fact.availableBalance)} · Held ${formatNaira(fact.heldBalance)}${totals ? ` · Recorded statuses: ${totals}` : ""}. ${fact.eligibilityReason} Continue in the protected provider flow to review current controls. Transfers are not enabled yet by this read; it did not start verification, change a payout account, queue a transfer, reconcile a provider, or prove funds moved.`;
+    ? `Estimated net payout summary: no persisted payout items or settlement balance. ${fact.eligibilityReason} Continue in the protected flow for account-name confirmation, recipient version and cooling checks, eligibility, kill switch, provider evidence, reconciliation, and ledger controls. This read did not start verification, change an account or recipient, queue a transfer, contact a provider, or move money. Sandbox evidence is never live money movement.`
+    : `Estimated net payout summary: Available ${formatNaira(fact.availableBalance)} · Held ${formatNaira(fact.heldBalance)}${totals ? ` · Recorded statuses: ${totals}` : ""}. ${fact.eligibilityReason} Continue in the protected flow for account-name confirmation, recipient version and cooling checks, eligibility, kill switch, provider evidence, reconciliation, and ledger controls. This read did not start verification, change an account or recipient, queue a transfer, contact a provider, or prove funds moved. Sandbox evidence is never live money movement.`;
   const purpose = empty ? "seller_payouts_empty" as const : "seller_payout_summary" as const;
   const responseComposition = input.groundedResponseEnabled
     ? composeGroundedSellerPayoutResponse({ purpose, fact, body })
@@ -2907,6 +2915,21 @@ async function sellerPayoutSummaryFact(
       ? snapshot.availableBalance > 0 ? "protected_review_required" : "no_released_balance"
       : "verification_required",
     protectedDestination: eligible ? "/seller/payouts" : "/seller/payout-verification",
+    protectedBoundary: {
+      bankNameResolutionIsVerification: false,
+      accountNumberDisclosure: "last4_only",
+      explicitConfirmationRequired: true,
+      recipientVersionRequired: true,
+      coolingPeriodEnforced: true,
+      payoutEligibilityRequired: true,
+      ledgerBalanceRequired: true,
+      killSwitchRequired: true,
+      providerSuccessRequired: true,
+      ambiguousOutcomeRequiresReconciliation: true,
+      sandboxSuccessIsLive: false,
+      chatCanQueueTransfer: false,
+      moneyMoved: false,
+    },
   };
 }
 
@@ -3260,7 +3283,7 @@ async function advanceSellerCustomers(
       buyerId: customer.buyer.id,
       template,
       provider: input.provider.name,
-      idempotencyKey: input.sourceEventId,
+      idempotencyKey: `seller-protected-handoff:${merchant.id}:${input.sourceEventId}`,
       traceId: input.traceId,
       now: new Date(input.now),
     });
@@ -5800,6 +5823,8 @@ async function advanceSellerRegistration(
     body: string | undefined;
     provider: WhatsAppProvider;
     verificationRequest?: boolean;
+    sensitiveIdentityMessage?: boolean;
+    sourceEventId: string;
     appUrl?: string;
     now: string;
   },
@@ -5812,9 +5837,34 @@ async function advanceSellerRegistration(
   responseComposition?: GroundedBuyerDiscoveryResponse;
   toolExecution?: ConversationToolExecution;
 }> {
+  if (input.sensitiveIdentityMessage && !input.verificationRequest) {
+    return {
+      sellerRegistration: input.metadata.sellerRegistration ?? { step: "completed" },
+      state: "seller_verification_protected_input_required",
+      outboundMessage: await insertOutboundWhatsAppMessage(
+        db,
+        input.session,
+        input.provider,
+        textInputPrompt("I removed the identity number from this chat. Never send BVN, NIN, account numbers, OTPs, provider tokens, or identity documents here. Ask to verify your shop when you are ready to continue in the protected flow."),
+        input.now,
+      ),
+    };
+  }
   if (input.verificationRequest) {
     const { merchant, store } = await ensureSellerWorkspace(db, input.user);
-    if (merchant.verificationStatus === "verified") {
+    const action = await openSellerProtectedHandoffAction(db, {
+      actorUserId: input.user.id,
+      merchantId: merchant.id,
+      storeId: store.id,
+      explicitConsent: true,
+      idempotencyKey: input.sourceEventId,
+      now: new Date(input.now),
+    });
+    const responseBody = action.fact.verificationStatus === "verified"
+      ? `${store.name} is already verified. No identity data was accepted in chat and no provider was contacted or money moved.`
+      : "Protected verification is ready. Continue in the protected provider flow on the secure page. Never send BVN, NIN, account numbers, OTPs, provider tokens, or identity documents in chat. Bank-name resolution alone does not make payouts eligible, and this handoff did not contact a provider or move money.";
+    const responseComposition = composeGroundedSellerActionResponse({ purpose: "seller_protected_handoff_ready", tool: "open_seller_protected_handoff", fact: action.fact, body: responseBody });
+    if (action.fact.verificationStatus === "verified") {
       return {
         sellerRegistration: { step: "completed", merchantId: merchant.id, storeId: store.id },
         state: "seller_verification_complete",
@@ -5822,40 +5872,34 @@ async function advanceSellerRegistration(
           db,
           input.session,
           input.provider,
-          sellerActionMenuMessage(`✓ ${store.name} is already a verified shop. Buyers will see the badge beside its name.`),
+          sellerActionMenuMessage(responseComposition.body),
           input.now,
         ),
-        merchant,
+        merchant: action.merchant,
         store,
+        responseComposition,
+        toolExecution: { tool: "open_seller_protected_handoff", status: "executed", result: action.fact },
       };
     }
-
-    const requestedMerchant = merchant.verificationStatus === "pending"
-      ? merchant
-      : await updateMerchantVerificationStatus(
-          db,
-          merchant.id,
-          "pending",
-          { actorType: "user", actorId: input.user.id },
-          "Seller requested optional shop verification from WhatsApp. Identity evidence must be completed through a protected provider flow.",
-        );
     return {
-      sellerRegistration: { step: "completed", merchantId: requestedMerchant.id, storeId: store.id },
+      sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: store.id },
       state: "seller_verification_pending",
       outboundMessage: await insertOutboundWhatsAppMessage(
         db,
         input.session,
         input.provider,
         securePageMessage(
-          "Verification requested. Continue in the protected provider flow. Never send BVN, NIN, or identity documents in this chat. A bank-name match alone does not make payouts eligible.",
+          responseComposition.body,
           "Verify securely",
           "/seller/payout-verification",
           input.appUrl,
         ),
         input.now,
       ),
-      merchant: requestedMerchant,
+      merchant: action.merchant,
       store,
+      responseComposition,
+      toolExecution: { tool: "open_seller_protected_handoff", status: "executed", result: action.fact },
     };
   }
 
@@ -6176,18 +6220,22 @@ function sellerProductReadModeForTurn(input: {
 }
 
 function isSensitiveIdentityMessage(body: string | undefined): boolean {
-  return /\b(?:nin|bvn)\b/i.test(body ?? "");
+  return /\b(?:nin|bvn|account\s*(?:number|no\.?|#)|otp|one[- ]time\s+(?:password|code)|provider\s+token|verification\s+token)\b/i.test(body ?? "");
 }
 
 function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): WhatsAppInboundWebhookEvent {
-  if (!isSensitiveIdentityMessage(event.body) && !event.flowResponse?.nin) return event;
+  if (!isSensitiveIdentityMessage(event.body) && !event.flowResponse?.nin && !event.flowResponse?.bvn) return event;
 
-  const redact = (value: string) => value.replace(/\b\d{11}\b/g, "[REDACTED ID]");
+  const redact = (value: string) => value
+    .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:is|:|=)?\s*)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
+    .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]");
 
   return {
     ...event,
     body: event.body ? redact(event.body) : event.body,
-    flowResponse: event.flowResponse,
+    flowResponse: event.flowResponse
+      ? redactSensitivePayload(event.flowResponse, redact) as Record<string, string>
+      : event.flowResponse,
     rawPayload: redactSensitivePayload(event.rawPayload, redact),
   };
 }
@@ -6579,6 +6627,7 @@ function decisionIntentForPlan(plan: ConversationPlan): ConversationIntentType {
   if (plan.intent === "seller_customers" && plan.semanticDelta?.goal.type === "seller_customer_follow_up_action") return "seller_customer_follow_up_action";
   if (plan.intent === "seller_registration" && plan.semanticDelta?.goal.type === "seller_workspace_status_reads") return "read_seller_workspace_status";
   if (plan.intent === "seller_registration" && plan.semanticDelta?.goal.type === "seller_registration_action") return "seller_registration_action";
+  if (plan.intent === "seller_registration" && plan.semanticDelta?.goal.type === "seller_protected_handoff_action") return "seller_protected_handoff_action";
   if (plan.intent === "product_creation" && plan.semanticDelta?.goal.type === "seller_product_reads") return "read_seller_products";
   if (plan.intent === "product_creation" && plan.semanticDelta?.goal.type === "seller_product_publication_action") return "seller_product_publication_action";
   if (plan.intent === "privacy_request") return "privacy_request";
@@ -6762,7 +6811,7 @@ function normalizeSemanticTurnDelta(value: Record<string, unknown> | undefined):
   const goalOperation = stringValue(goalValue?.operation);
   const goalType = stringValue(goalValue?.type);
   if (!goalOperation || !ASSISTANT_GOAL_OPERATIONS.includes(goalOperation as SemanticTurnDelta["goal"]["operation"])) throw new Error(`Conversation planner returned invalid goal operation: ${goalOperation ?? "missing"}.`);
-  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_cart_mutation" && goalType !== "buyer_checkout_staging" && goalType !== "buyer_confirmed_checkout" && goalType !== "buyer_order_cancellation" && goalType !== "buyer_refund_request" && goalType !== "buyer_order_review" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "privacy_deletion_intake" && goalType !== "human_support_escalation" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads" && goalType !== "seller_registration_action" && goalType !== "seller_product_publication_action" && goalType !== "seller_order_fulfilment_action" && goalType !== "seller_customer_follow_up_action") {
+  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_cart_mutation" && goalType !== "buyer_checkout_staging" && goalType !== "buyer_confirmed_checkout" && goalType !== "buyer_order_cancellation" && goalType !== "buyer_refund_request" && goalType !== "buyer_order_review" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "privacy_deletion_intake" && goalType !== "human_support_escalation" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads" && goalType !== "seller_registration_action" && goalType !== "seller_product_publication_action" && goalType !== "seller_order_fulfilment_action" && goalType !== "seller_customer_follow_up_action" && goalType !== "seller_protected_handoff_action") {
     throw new Error(`Conversation planner returned invalid goal type: ${goalType ?? "missing"}.`);
   }
   const constraints = arrayValue(value.constraints).map((constraintValue) => {
@@ -7425,6 +7474,24 @@ export function groundSellerCustomerFollowUpActionPlan(plan: ConversationPlan): 
   };
 }
 
+export function groundSellerProtectedHandoffActionPlan(plan: ConversationPlan): ConversationPlan {
+  return {
+    ...plan,
+    intent: "seller_registration",
+    roleContext: "seller",
+    action: "none",
+    intents: [{ type: "seller_protected_handoff_action", confidence: Math.max(plan.confidence, plan.intents?.[0]?.confidence ?? 0) }],
+    requiredTools: ["open_seller_protected_handoff"],
+    missingInformation: [],
+    requiresConfirmation: false,
+    confirmationProvided: true,
+    needsClarification: false,
+    clarificationQuestion: "",
+    responsePlan: "Open only the current owner-bound protected identity and payout setup handoff; accept no secrets in chat and claim no provider success or money movement.",
+    semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["confirm"], goal: { operation: "continue", type: "seller_protected_handoff_action" }, constraints: [], reference: { type: "active_goal" }, clarification: "proceed" },
+  };
+}
+
 export function groundSellerPayoutReadPlan(
   plan: ConversationPlan,
   input: { resume?: boolean },
@@ -7811,7 +7878,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
                   additionalProperties: false,
                   properties: {
                     operation: { type: "string", enum: ASSISTANT_GOAL_OPERATIONS },
-                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_cart_mutation", "buyer_checkout_staging", "buyer_confirmed_checkout", "buyer_order_cancellation", "buyer_refund_request", "buyer_order_review", "buyer_order_tracking", "buyer_pre_action_reads", "privacy_deletion_intake", "human_support_escalation", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads", "seller_registration_action", "seller_product_publication_action", "seller_order_fulfilment_action", "seller_customer_follow_up_action"] },
+                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_cart_mutation", "buyer_checkout_staging", "buyer_confirmed_checkout", "buyer_order_cancellation", "buyer_refund_request", "buyer_order_review", "buyer_order_tracking", "buyer_pre_action_reads", "privacy_deletion_intake", "human_support_escalation", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads", "seller_registration_action", "seller_product_publication_action", "seller_order_fulfilment_action", "seller_customer_follow_up_action", "seller_protected_handoff_action"] },
                   },
                   required: ["operation", "type"],
                 },

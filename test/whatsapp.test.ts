@@ -1650,6 +1650,23 @@ test("seller verification routes to a hosted provider and never stores submitted
     const openPayload = opened.outboundMessage?.rawPayload as { interactive?: { type?: string; url?: string } };
     assert.equal(openPayload.interactive?.type, "cta_url");
     assert.equal(openPayload.interactive?.url, "https://app.example.test/seller/payout-verification");
+    assert.match(opened.outboundMessage?.body ?? "", /account numbers, OTPs, provider tokens/i);
+    assert.match(opened.outboundMessage?.body ?? "", /did not contact a provider or move money/i);
+    const openDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; response_composition_json: string }>("SELECT required_tools_json, tool_results_json, semantic_delta_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [opened.message.id]);
+    assert.deepEqual(JSON.parse(openDecision!.required_tools_json), ["open_seller_protected_handoff"]);
+    assert.equal(JSON.parse(openDecision!.semantic_delta_json).goal.type, "seller_protected_handoff_action");
+    assert.equal((JSON.parse(openDecision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_protected_handoff_ready");
+    const protectedFact = (JSON.parse(openDecision!.tool_results_json) as { results: Array<{ result?: { providerContacted?: boolean; moneyMoved?: boolean; secretsAcceptedInChat?: boolean } }> }).results[0]?.result;
+    assert.deepEqual(protectedFact, { ...protectedFact, providerContacted: false, moneyMoved: false, secretsAcceptedInChat: false });
+    assert.doesNotMatch(JSON.stringify(protectedFact), /12345678901|nin|bvn|otp|provider.token/i);
+    const loadedReplay = await loadConversationReplayTrace(db, opened.session.id);
+    const openTurn = loadedReplay.turns.find((turn) => turn.messageEventId === opened.message.id);
+    assert.ok(openTurn);
+    const beforeReplay = { attempts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_verification_attempts", []))?.count, recipients: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_recipients", []))?.count, transfers: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts", []))?.count };
+    const candidate = reexecuteConversationReplayTrace({ ...loadedReplay, turns: [openTurn] }, { applicationRelease: "protected-handoff-candidate-v1" });
+    assert.equal((candidate.trace.turns[0]?.response.composition as GroundedBuyerDiscoveryResponse).purpose, "seller_protected_handoff_ready");
+    assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
+    assert.deepEqual({ attempts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_verification_attempts", []))?.count, recipients: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_recipients", []))?.count, transfers: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts", []))?.count }, beforeReplay);
 
     const submitted = await ingest({
       eventId: "verify-flow-submit", providerMessageId: "verify-flow-submit", fromPhoneNumber: "+2348019191919", messageType: "interactive", body: "flow completed",
@@ -1691,10 +1708,44 @@ test("raw NIN or BVN sent in chat is redacted before planning and persistence", 
 
     const result = await ingestMockWhatsApp(db, "wa-event-sensitive-id-1", "My NIN is 12345678901", "+2348011111111", { conversationPlanner });
 
-    assert.equal(plannedBody, "My NIN is [REDACTED ID]");
-    assert.equal(result.message.body, "My NIN is [REDACTED ID]");
+    assert.equal(plannedBody, "My NIN is [REDACTED SECRET]");
+    assert.equal(result.message.body, "My NIN is [REDACTED SECRET]");
     assert.doesNotMatch(JSON.stringify(result.message.rawPayload), /12345678901/);
     assert.match(result.outboundMessage?.body ?? "", /never send BVN, NIN/i);
+  });
+});
+
+test("account numbers, OTPs, and provider tokens are redacted before planning and persistence", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    let plannedBody = "";
+    const conversationPlanner: ConversationPlanner = {
+      name: "financial-secret-redaction-test",
+      plan(input) {
+        plannedBody = input.body ?? "";
+        return Promise.resolve({
+          intent: "seller_registration",
+          roleContext: "seller",
+          confidence: 0.99,
+          replyMode: "button",
+          action: "none",
+          selectionIndex: 0,
+          needsClarification: false,
+          clarificationQuestion: "",
+          language: "en-NG",
+          reason: "seller attempted protected payout setup in chat",
+        });
+      },
+    };
+    const secretBody = "My account number is 0123456789, OTP is 739201, and provider token is tok_live_ABC123";
+    const result = await ingestMockWhatsApp(db, "wa-event-sensitive-payout-1", secretBody, "+2348011111111", { conversationPlanner });
+    const persisted = JSON.stringify(await messageEventsForSession(db, result.session.id));
+
+    assert.doesNotMatch(plannedBody, /0123456789|739201|tok_live_ABC123/);
+    assert.doesNotMatch(result.message.body ?? "", /0123456789|739201|tok_live_ABC123/);
+    assert.doesNotMatch(JSON.stringify(result.message.rawPayload), /0123456789|739201|tok_live_ABC123/);
+    assert.doesNotMatch(persisted, /0123456789|739201|tok_live_ABC123/);
+    assert.match(result.outboundMessage?.body ?? "", /never send BVN, NIN, account numbers, OTPs, provider tokens/i);
   });
 });
 
@@ -4418,9 +4469,11 @@ test("seller can check payout ledger through WhatsApp", async () => {
     assert.equal(summary.session.state, "seller_payouts_summary");
     assert.equal(summary.outboundMessage?.messageType, "interactive");
     assert.match(summary.outboundMessage?.body ?? "", /Estimated net payout summary/);
-    assert.match(summary.outboundMessage?.body ?? "", /Transfers are not enabled yet/);
+    assert.match(summary.outboundMessage?.body ?? "", /did not.*queue a transfer/i);
     assert.match(summary.outboundMessage?.body ?? "", /Payout verification has not started/);
-    assert.match(summary.outboundMessage?.body ?? "", /protected provider flow/);
+    assert.match(summary.outboundMessage?.body ?? "", /protected flow/);
+    assert.match(summary.outboundMessage?.body ?? "", /recipient version and cooling checks/i);
+    assert.match(summary.outboundMessage?.body ?? "", /Sandbox evidence is never live money movement/i);
     assert.match(JSON.stringify(summary.outboundMessage?.rawPayload), /seller\/payout-verification/);
     const decision = await db.queryOne<{ semantic_delta_json: string; required_tools_json: string; tool_results_json: string; response_composition_json: string }>(
       "SELECT semantic_delta_json, required_tools_json, tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
@@ -4429,10 +4482,12 @@ test("seller can check payout ledger through WhatsApp", async () => {
     assert.ok(decision);
     assert.equal(JSON.parse(decision.semantic_delta_json).goal.type, "seller_payout_reads");
     assert.deepEqual(JSON.parse(decision.required_tools_json), ["get_seller_payout_summary"]);
-    const toolResult = (JSON.parse(decision.tool_results_json) as { results: Array<{ result?: { authorization?: { actorUserId?: string; merchantOwnerUserId?: string }; heldBalance?: number } }> }).results[0]?.result;
+    const toolResult = (JSON.parse(decision.tool_results_json) as { results: Array<{ result?: { authorization?: { actorUserId?: string; merchantOwnerUserId?: string }; heldBalance?: number; protectedBoundary?: { chatCanQueueTransfer?: boolean; moneyMoved?: boolean; providerSuccessRequired?: boolean; ambiguousOutcomeRequiresReconciliation?: boolean; sandboxSuccessIsLive?: boolean } } }> }).results[0]?.result;
     assert.ok(toolResult);
     assert.equal(toolResult.authorization?.actorUserId, toolResult.authorization?.merchantOwnerUserId);
     assert.equal(toolResult.heldBalance, confirmed.payment.amount);
+    assert.deepEqual(toolResult.protectedBoundary, { ...toolResult.protectedBoundary, chatCanQueueTransfer: false, moneyMoved: false, providerSuccessRequired: true, ambiguousOutcomeRequiresReconciliation: true, sandboxSuccessIsLive: false });
+    assert.doesNotMatch(JSON.stringify(toolResult), /"accountNumber"\s*:|"account_number"\s*:|"providerToken"\s*:|"otp"\s*:|\b\d{10,11}\b/i);
     assert.equal((JSON.parse(decision.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_payout_summary");
     assert.deepEqual({
       payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,

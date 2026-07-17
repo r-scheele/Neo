@@ -52,13 +52,14 @@ import {
   groundSellerProductPublicationActionPlan,
   groundSellerOrderFulfilmentActionPlan,
   groundSellerCustomerFollowUpActionPlan,
+  groundSellerProtectedHandoffActionPlan,
   normalizeConversationPlan,
   type ConversationPlan,
 } from "./whatsapp";
-import { replayFrozenSellerAction, sellerActionResultDigest, SELLER_ACTION_REPLAY_VERSION, type SellerCustomerFollowUpActionFact, type SellerOrderFulfilmentActionFact, type SellerProductPublicationActionFact, type SellerRegistrationActionFact } from "./seller-conversation-actions";
+import { replayFrozenSellerAction, sellerActionResultDigest, SELLER_ACTION_REPLAY_VERSION, type SellerCustomerFollowUpActionFact, type SellerOrderFulfilmentActionFact, type SellerProductPublicationActionFact, type SellerProtectedHandoffActionFact, type SellerRegistrationActionFact } from "./seller-conversation-actions";
 import type { SellerOrderActionIntent } from "./seller-orders";
 
-export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v19" as const;
+export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v20" as const;
 export const CONVERSATION_CANDIDATE_PLAN_BUNDLE_VERSION = "neo-conversation-candidate-plans-v1" as const;
 
 export type ConversationCandidatePlanBundle = {
@@ -150,6 +151,8 @@ export function reexecuteConversationReplayTrace(
           candidatePlans?.planner,
           input.actionBindingVerificationKey,
         )
+      : purpose === "seller_protected_handoff_ready"
+      ? reexecuteSellerProtectedHandoffActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner)
       : purpose === "seller_customer_follow_up_queued"
       ? reexecuteSellerCustomerFollowUpActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner)
       : purpose === "seller_order_action_completed"
@@ -1033,6 +1036,46 @@ function reexecuteSellerCustomerReadTurn(
     }),
     frozenToolFactsReused: frozen.reused,
   };
+}
+
+function reexecuteSellerProtectedHandoffActionTurn(
+  production: ConversationReplayEnvelope,
+  applicationRelease: string,
+  candidateOutput?: CandidatePlanOutput,
+  candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
+  const tool = "open_seller_protected_handoff" as const;
+  if (production.context.message.messageType !== "text" || production.context.message.hasMedia || replayPurpose(production) !== "seller_protected_handoff_ready" || production.decision.primaryIntent !== "seller_registration") {
+    throw new Error(`Candidate replay does not support protected handoff decision ${production.decisionId}.`);
+  }
+  const steps = array(production.tools.compiledPlan).map((value) => record(value, "compiled tool step"));
+  if (steps.length !== 1 || string(steps[0]?.tool) !== tool || steps[0]?.kind !== "action" || steps[0]?.authorization !== "verified_seller" || steps[0]?.idempotency !== "unique_subject") {
+    throw new Error(`Candidate replay protected handoff requires one owner-bound action for decision ${production.decisionId}.`);
+  }
+  const body = production.context.message.body ?? "";
+  const proposedOutput = structuredClone(record(candidateOutput?.plan ?? production.planner.proposedOutput, candidateOutput ? "candidate planner output" : "planner proposed output"));
+  const recordedPlan = candidateOutput ? normalizeConversationPlan(proposedOutput) : proposedOutput as unknown as ConversationPlan;
+  if (recordedPlan.action !== "none" || (recordedPlan.requiredTools ?? []).some((candidateTool) => candidateTool !== tool)) throw new Error(`Candidate replay protected handoff rejects unrelated authority for decision ${production.decisionId}.`);
+  let plan = groundSellerProtectedHandoffActionPlan(recordedPlan);
+  const previousState = commerceState(production.decision.previousState, "previous state");
+  let decisionTrace = createConversationDecisionTrace(plan, body, production.decisionId);
+  const policy = applyBuyerDiscoveryDialoguePolicy({ enabled: true, message: body, currentState: previousState, trace: decisionTrace, semanticDelta: plan.semanticDelta, action: plan.action });
+  decisionTrace = policy.trace;
+  if (!policy.applied || policy.acceptedDelta?.goal.type !== "seller_protected_handoff_action") throw new Error(`Candidate replay protected handoff requires accepted explicit authority for decision ${production.decisionId}.`);
+  plan = { ...plan, requiredTools: decisionTrace.requiredTools, missingInformation: decisionTrace.missingInformation };
+  const productionResult = array(record(production.tools.trace, "tool trace").results).map((value) => record(value, "tool execution") as unknown as ConversationToolExecution).find((execution) => execution.tool === tool && execution.status === "executed");
+  if (!productionResult?.result) throw new Error(`Candidate replay protected handoff requires a frozen action result for decision ${production.decisionId}.`);
+  const fact = structuredClone(productionResult.result) as SellerProtectedHandoffActionFact;
+  const authorization = fact.authorization;
+  const idempotencyKey = fact.actionKey;
+  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool, idempotencyKey, actorUserId: authorization.actorUserId, subjectId: authorization.merchantId } });
+  const response = composeGroundedSellerActionResponse({ purpose: "seller_protected_handoff_ready", tool, fact: replayed.result as SellerProtectedHandoffActionFact, body: string(record(production.response.composition, "grounded response composition").body) ?? "Continue in the protected flow." });
+  const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), { activeGoals: commerceState(production.decision.nextState, "next state").activeGoals, now: production.createdAt });
+  const compiledPlan = compileConversationToolPlan([tool]);
+  const results: ConversationToolExecution[] = [{ tool, status: "executed", result: replayed.result }];
+  const validation = validateRequiredTools([tool], [tool]);
+  const failures = detectConversationFailures({ body, confidence: plan.confidence, previousState, nextState, requiresConfirmation: false, confirmationProvided: true, missingTools: [] });
+  return { turn: createConversationReplayEnvelope({ decisionId: production.decisionId, chatSessionId: production.chatSessionId, messageEventId: production.messageEventId, createdAt: production.createdAt, versions: { ...production.versions, applicationRelease, runtime: CONVERSATION_RUNTIME_VERSION, plannerProvider: candidatePlanner?.provider ?? production.versions.plannerProvider, plannerModel: candidatePlanner?.model ?? production.versions.plannerModel, plannerPrompt: candidatePlanner?.promptVersion ?? production.versions.plannerPrompt, plannerSchema: candidatePlanner?.schemaVersion ?? production.versions.plannerSchema, semanticSchema: decisionTrace.semanticDelta?.schemaVersion, dialoguePolicy: decisionTrace.dialoguePolicyVersion, toolRegistry: CONVERSATION_TOOL_REGISTRY_VERSION, responseComposer: GROUNDED_RESPONSE_COMPOSER_VERSION, candidateAdapter: CONVERSATION_CANDIDATE_ADAPTER_VERSION }, context: production.context, planner: { proposedOutput, effectiveOutput: plan }, decision: { primaryIntent: "seller_registration", confidence: plan.confidence, trace: decisionTrace, previousState, nextState, failures }, tools: { compiledPlan, trace: { ...validation, plan: compiledPlan, results, recommendationCount: 0 } }, response: { state: production.response.state, composition: response, message: deliveryMessage(response) }, metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) } }), frozenToolFactsReused: 1 };
 }
 
 function reexecuteSellerCustomerFollowUpActionTurn(

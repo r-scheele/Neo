@@ -1,6 +1,6 @@
 import type { SemanticTurnDelta } from "./conversation-policy";
 import type { HumanSupportActionFact, OrderStatusToolFact, PrivacyDeletionActionFact, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerPayoutSummaryToolFact, SellerProductDraftToolFact, SellerWorkspaceStatusToolFact } from "./conversation-plan";
-import type { SellerCustomerFollowUpActionFact, SellerOrderFulfilmentActionFact, SellerProductPublicationActionFact, SellerRegistrationActionFact } from "./seller-conversation-actions";
+import type { SellerCustomerFollowUpActionFact, SellerOrderFulfilmentActionFact, SellerProductPublicationActionFact, SellerProtectedHandoffActionFact, SellerRegistrationActionFact } from "./seller-conversation-actions";
 
 export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v3" as const;
 
@@ -64,6 +64,7 @@ export type GroundedResponsePurpose =
   | "seller_product_published"
   | "seller_order_action_completed"
   | "seller_customer_follow_up_queued"
+  | "seller_protected_handoff_ready"
   | "goal_completed"
   | "goal_abandoned"
   | "goal_terminal_unavailable"
@@ -290,6 +291,7 @@ export function composeGroundedSellerActionResponse(input:
   | { purpose: "seller_product_published"; tool: "publish_seller_product"; fact: SellerProductPublicationActionFact; body: string }
   | { purpose: "seller_order_action_completed"; tool: `seller_order_${SellerOrderFulfilmentActionFact["action"]}`; fact: SellerOrderFulfilmentActionFact; body: string }
   | { purpose: "seller_customer_follow_up_queued"; tool: "queue_seller_customer_follow_up"; fact: SellerCustomerFollowUpActionFact; body: string }
+  | { purpose: "seller_protected_handoff_ready"; tool: "open_seller_protected_handoff"; fact: SellerProtectedHandoffActionFact; body: string }
 ): GroundedBuyerDiscoveryResponse {
   if (input.tool === "create_seller_workspace") {
     if (input.fact.authorization.kind !== "verified_identity"
@@ -313,6 +315,13 @@ export function composeGroundedSellerActionResponse(input:
     || input.fact.authorization.merchantId !== input.fact.merchantId || input.fact.deliveryState !== "queued"
     || input.fact.unrelatedBuyerSessionCreated !== false)) {
     throw new Error("Grounded seller follow-up requires an exact owner-bound queued command fact.");
+  } else if (input.purpose === "seller_protected_handoff_ready" && (input.fact.authorization.kind !== "verified_seller"
+    || input.fact.authorization.actorUserId !== input.fact.authorization.merchantOwnerUserId
+    || input.fact.authorization.merchantId !== input.fact.merchantId || input.fact.explicitConsent !== true
+    || !input.fact.actionKey?.trim()
+    || input.fact.secretsAcceptedInChat !== false || input.fact.providerContacted !== false || input.fact.moneyMoved !== false
+    || input.fact.sandboxSuccessTreatedAsLive !== false)) {
+    throw new Error("Grounded protected handoff requires exact owner-bound redacted no-provider evidence.");
   }
   return {
     version: GROUNDED_RESPONSE_COMPOSER_VERSION,

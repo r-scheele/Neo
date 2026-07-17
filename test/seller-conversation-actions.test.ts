@@ -15,6 +15,7 @@ import {
   publishSellerProductAction,
   executeSellerOrderFulfilmentAction,
   queueSellerCustomerFollowUpAction,
+  openSellerProtectedHandoffAction,
   replayFrozenSellerAction,
   sellerActionResultDigest,
   type SellerRegistrationActionFact,
@@ -454,5 +455,37 @@ test("seller follow-up queues one approved merchant-owned template without buyer
     const composition = composeGroundedSellerActionResponse({ purpose: "seller_customer_follow_up_queued", tool: "queue_seller_customer_follow_up", fact, body: "Follow-up queued. Delivery is not confirmed yet." });
     assert.equal(composition.purpose, "seller_customer_follow_up_queued");
     assert.match(composition.body, /not confirmed/i);
+  } finally { await db.close(); }
+});
+
+test("protected verification handoff requires current ownership and consent, exposes no secrets, and replays without effects", async () => {
+  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348050000155", roles: ["merchant_owner"] });
+    const other = await createUser(db, { phoneNumber: "+2348050000165", roles: ["merchant_owner"] });
+    const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
+    const input = { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, explicitConsent: true as const, idempotencyKey: "protected-handoff-1" };
+    const results = await Promise.all(Array.from({ length: 6 }, () => openSellerProtectedHandoffAction(db, input)));
+    assert.equal(results.filter((result) => !result.replayed).length, 1);
+    assert.equal(results[0]?.merchant.verificationStatus, "pending");
+    assert.equal(results[0]?.fact.actionKey, input.idempotencyKey);
+    assert.equal(results[0]?.fact.explicitConsent, true);
+    assert.equal(results[0]?.fact.secretsAcceptedInChat, false);
+    assert.equal(results[0]?.fact.providerContacted, false);
+    assert.equal(results[0]?.fact.moneyMoved, false);
+    assert.equal(results[0]?.fact.sandboxSuccessTreatedAsLive, false);
+    assert.doesNotMatch(JSON.stringify(results[0]?.fact), /nin|bvn|account.number|otp|token/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_action_receipts WHERE action_type = 'seller_protected_handoff'", []))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_verification_attempts", []))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_recipients", []))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts", []))?.count, 0);
+    await assert.rejects(openSellerProtectedHandoffAction(db, { ...input, actorUserId: other.id, idempotencyKey: "protected-wrong-owner" }), /current merchant owner/i);
+    await assert.rejects(openSellerProtectedHandoffAction(db, { ...input, explicitConsent: false as never, idempotencyKey: "protected-no-consent" }), /explicit seller consent/i);
+    const fact = results[0]!.fact;
+    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "open_seller_protected_handoff", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "open_seller_protected_handoff", idempotencyKey: input.idempotencyKey, actorUserId: owner.id, subjectId: registration.merchant.id } });
+    assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
+    const composition = composeGroundedSellerActionResponse({ purpose: "seller_protected_handoff_ready", tool: "open_seller_protected_handoff", fact, body: "Continue securely. No provider was contacted and no money moved." });
+    assert.equal(composition.purpose, "seller_protected_handoff_ready");
   } finally { await db.close(); }
 });

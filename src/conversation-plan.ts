@@ -16,7 +16,7 @@ export type ConversationToolKind = "read" | "action";
 export type ConversationToolAuthorization = "public" | "verified_buyer" | "verified_seller" | "pending_action" | "verified_identity" | "verified_requester";
 export type ConversationToolIdempotency = "read_only" | "pending_action" | "unique_subject" | "unique_session_requester";
 
-export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v19" as const;
+export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v20" as const;
 
 export type ConversationToolDefinition = {
   kind: ConversationToolKind;
@@ -55,6 +55,7 @@ export const CONVERSATION_TOOL_REGISTRY: Record<ConversationToolName, Conversati
   seller_order_confirm_dispatch: { kind: "action", dependencies: [], authorization: "verified_seller", idempotency: "unique_subject" },
   seller_order_complete_order: { kind: "action", dependencies: [], authorization: "verified_seller", idempotency: "unique_subject" },
   queue_seller_customer_follow_up: { kind: "action", dependencies: [], authorization: "verified_seller", idempotency: "unique_subject" },
+  open_seller_protected_handoff: { kind: "action", dependencies: [], authorization: "verified_seller", idempotency: "unique_subject" },
   create_order: { kind: "action", dependencies: ["get_product_details", "check_inventory", "get_delivery_options"], authorization: "pending_action", idempotency: "pending_action" },
   initiate_payment: { kind: "action", dependencies: ["create_order"], authorization: "pending_action", idempotency: "pending_action" },
   cancel_order: { kind: "action", dependencies: ["get_order_status"], authorization: "pending_action", idempotency: "pending_action" },
@@ -481,6 +482,21 @@ export type SellerPayoutSummaryToolFact = {
   coolingUntil?: string;
   readiness: "verification_required" | "no_released_balance" | "protected_review_required";
   protectedDestination: "/seller/payout-verification" | "/seller/payouts";
+  protectedBoundary?: {
+    bankNameResolutionIsVerification: false;
+    accountNumberDisclosure: "last4_only";
+    explicitConfirmationRequired: true;
+    recipientVersionRequired: true;
+    coolingPeriodEnforced: true;
+    payoutEligibilityRequired: true;
+    ledgerBalanceRequired: true;
+    killSwitchRequired: true;
+    providerSuccessRequired: true;
+    ambiguousOutcomeRequiresReconciliation: true;
+    sandboxSuccessIsLive: false;
+    chatCanQueueTransfer: false;
+    moneyMoved: false;
+  };
 };
 
 export type SellerOrderSummaryToolFact = {
