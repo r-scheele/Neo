@@ -165,7 +165,7 @@ export function reexecuteConversationReplayTrace(
     const previousCandidateTurn = candidateTurns[index - 1];
     const purpose = replayPurpose(productionTurn);
     const sellerActionReceipt = purpose === "seller_protected_handoff_ready" ? trustedSellerActionReceipt(production, productionTurn, "open_seller_protected_handoff")
-      : purpose === "seller_customer_follow_up_queued" ? trustedSellerActionReceipt(production, productionTurn, "queue_seller_customer_follow_up")
+      : purpose?.startsWith("seller_customer_follow_up_") ? trustedSellerActionReceipt(production, productionTurn, "queue_seller_customer_follow_up")
       : purpose === "seller_order_action_completed" ? trustedSellerActionReceipt(production, productionTurn, executedSellerOrderActionTool(productionTurn))
       : purpose === "seller_product_published" ? trustedSellerActionReceipt(production, productionTurn, "publish_seller_product")
       : purpose === "seller_registration_completed" ? trustedSellerActionReceipt(production, productionTurn, "create_seller_workspace")
@@ -212,7 +212,7 @@ export function reexecuteConversationReplayTrace(
         )
       : purpose === "seller_protected_handoff_ready"
       ? reexecuteSellerProtectedHandoffActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner, sellerActionReceipt)
-      : purpose === "seller_customer_follow_up_queued"
+      : purpose?.startsWith("seller_customer_follow_up_")
       ? reexecuteSellerCustomerFollowUpActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner, sellerActionReceipt)
       : purpose === "seller_order_action_completed"
       ? reexecuteSellerOrderFulfilmentActionTurn(productionTurn, applicationRelease, candidatePlans?.outputs.get(productionTurn.decisionId), candidatePlans?.planner, sellerActionReceipt)
@@ -1153,7 +1153,7 @@ function reexecuteSellerCustomerFollowUpActionTurn(
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   const tool = "queue_seller_customer_follow_up" as const;
   if (production.context.message.messageType !== "text" || production.context.message.hasMedia
-    || replayPurpose(production) !== "seller_customer_follow_up_queued" || production.decision.primaryIntent !== "seller_customers") {
+    || !replayPurpose(production)?.startsWith("seller_customer_follow_up_") || production.decision.primaryIntent !== "seller_customers") {
     throw new Error(`Candidate replay does not support seller follow-up decision ${production.decisionId}.`);
   }
   const steps = array(production.tools.compiledPlan).map((value) => record(value, "compiled tool step"));
@@ -1183,7 +1183,7 @@ function reexecuteSellerCustomerFollowUpActionTurn(
   if (!productionResult?.result) throw new Error(`Candidate replay seller follow-up requires a completed frozen action result for decision ${production.decisionId}.`);
   const fact = structuredClone(productionResult.result) as SellerCustomerFollowUpActionFact;
   const authorization = fact.authorization;
-  const idempotencyKey = fact.commandKey.split(":").at(-1) ?? fact.commandKey;
+  const idempotencyKey = fact.actionKey;
   const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "buyer", fact.buyerId);
   const groundedResult = groundedSellerActionResult(production, tool);
   if (!trustedReceipt) throw new Error(`Candidate replay requires trusted persisted receipt evidence for decision ${production.decisionId}.`);
@@ -1192,7 +1192,7 @@ function reexecuteSellerCustomerFollowUpActionTurn(
     candidate: { tool, idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) },
   });
   const response = composeGroundedSellerActionResponse({
-    purpose: "seller_customer_follow_up_queued", tool, fact: replayed.result as SellerCustomerFollowUpActionFact,
+    purpose: replayPurpose(production) as "seller_customer_follow_up_queued" | "seller_customer_follow_up_reconciling" | "seller_customer_follow_up_failed" | "seller_customer_follow_up_delivered", tool, fact: replayed.result as SellerCustomerFollowUpActionFact,
     body: string(record(production.response.composition, "grounded response composition").body) ?? "Customer follow-up queued. Delivery is not confirmed yet.",
   });
   const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), { activeGoals: commerceState(production.decision.nextState, "next state").activeGoals, now: production.createdAt });

@@ -64,6 +64,9 @@ export type GroundedResponsePurpose =
   | "seller_product_published"
   | "seller_order_action_completed"
   | "seller_customer_follow_up_queued"
+  | "seller_customer_follow_up_reconciling"
+  | "seller_customer_follow_up_failed"
+  | "seller_customer_follow_up_delivered"
   | "seller_protected_handoff_ready"
   | "goal_completed"
   | "goal_abandoned"
@@ -299,7 +302,7 @@ export function composeGroundedSellerActionResponse(input:
   | { purpose: "seller_registration_completed"; tool: "create_seller_workspace"; fact: SellerRegistrationActionFact; body: string }
   | { purpose: "seller_product_published"; tool: "publish_seller_product"; fact: SellerProductPublicationActionFact; body: string }
   | { purpose: "seller_order_action_completed"; tool: `seller_order_${SellerOrderFulfilmentActionFact["action"]}`; fact: SellerOrderFulfilmentActionFact; body: string }
-  | { purpose: "seller_customer_follow_up_queued"; tool: "queue_seller_customer_follow_up"; fact: SellerCustomerFollowUpActionFact; body: string }
+  | { purpose: "seller_customer_follow_up_queued" | "seller_customer_follow_up_reconciling" | "seller_customer_follow_up_failed" | "seller_customer_follow_up_delivered"; tool: "queue_seller_customer_follow_up"; fact: SellerCustomerFollowUpActionFact; body: string }
   | { purpose: "seller_protected_handoff_ready"; tool: "open_seller_protected_handoff"; fact: SellerProtectedHandoffActionFact; body: string }
 ): GroundedBuyerDiscoveryResponse {
   if (input.tool === "create_seller_workspace") {
@@ -319,15 +322,23 @@ export function composeGroundedSellerActionResponse(input:
     || input.fact.authorization.merchantId !== input.fact.merchantId
     || input.tool !== `seller_order_${input.fact.action}` || !input.fact.orderId.trim())) {
     throw new Error("Grounded seller fulfilment requires exact owner-bound order action evidence.");
-  } else if (input.purpose === "seller_customer_follow_up_queued" && (input.fact.authorization.kind !== "verified_seller"
+  } else if (input.tool === "queue_seller_customer_follow_up" && (input.fact.authorization.kind !== "verified_seller"
     || input.fact.authorization.actorUserId !== input.fact.authorization.merchantOwnerUserId
-    || input.fact.authorization.merchantId !== input.fact.merchantId || input.fact.deliveryState !== "queued"
+    || input.fact.authorization.merchantId !== input.fact.merchantId
+    || input.purpose !== `seller_customer_follow_up_${input.fact.deliveryState}`
+    || (input.fact.deliveryState === "delivered" && !/^[0-9a-f]{64}$/i.test(input.fact.providerReferenceDigest ?? ""))
     || input.fact.unrelatedBuyerSessionCreated !== false)) {
-    throw new Error("Grounded seller follow-up requires an exact owner-bound queued command fact.");
+    throw new Error("Grounded seller follow-up requires exact owner-bound provider-state evidence.");
   } else if (input.purpose === "seller_protected_handoff_ready" && (input.fact.authorization.kind !== "verified_seller"
     || input.fact.authorization.actorUserId !== input.fact.authorization.merchantOwnerUserId
     || input.fact.authorization.merchantId !== input.fact.merchantId || input.fact.explicitConsent !== true
     || !input.fact.actionKey?.trim()
+    || input.fact.scope !== "protected_identity_and_payout"
+    || input.fact.protectedDestinations.identityVerification !== "/seller/payout-verification"
+    || input.fact.protectedDestinations.payoutAccount !== "/seller/settings/payouts"
+    || input.fact.protectedDestinations.payoutLedger !== "/seller/payouts"
+    || input.fact.transfer.confirmationRequired !== true || typeof input.fact.transfer.killSwitchEnabled !== "boolean"
+    || input.fact.ledger.currency !== "NGN"
     || input.fact.secretsAcceptedInChat !== false || input.fact.providerContacted !== false || input.fact.moneyMoved !== false
     || input.fact.sandboxSuccessTreatedAsLive !== false)) {
     throw new Error("Grounded protected handoff requires exact owner-bound redacted no-provider evidence.");
@@ -335,13 +346,20 @@ export function composeGroundedSellerActionResponse(input:
   const orderMetadata = input.purpose === "seller_order_action_completed"
     ? sellerOrderActionResponseMetadata(input.fact)
     : undefined;
+  const followUpMetadata = input.tool === "queue_seller_customer_follow_up"
+    ? input.fact.deliveryState === "delivered"
+      ? { recovery: "none" as const, nextStep: "review_seller_customer" as const, surface: "text" as const }
+      : input.fact.deliveryState === "failed"
+        ? { recovery: "retry_request" as const, nextStep: "review_seller_customer" as const, surface: "text" as const }
+        : { recovery: "wait_for_provider_confirmation" as const, nextStep: "review_seller_customer" as const, surface: "text" as const }
+    : undefined;
   return {
     version: GROUNDED_RESPONSE_COMPOSER_VERSION,
     purpose: input.purpose,
     groundedFacts: [{ source: "tool", sourceId: input.tool, kind: "authorized_seller_action_result", value: input.fact }],
-    recovery: orderMetadata?.recovery ?? "none",
-    nextStep: orderMetadata?.nextStep ?? "review_seller_workspace",
-    surface: orderMetadata?.surface ?? "text",
+    recovery: orderMetadata?.recovery ?? followUpMetadata?.recovery ?? "none",
+    nextStep: orderMetadata?.nextStep ?? followUpMetadata?.nextStep ?? "review_seller_workspace",
+    surface: orderMetadata?.surface ?? followUpMetadata?.surface ?? "text",
     body: normalizedBody(input.body),
   };
 }

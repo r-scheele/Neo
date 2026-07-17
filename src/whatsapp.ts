@@ -900,6 +900,7 @@ export async function ingestWhatsAppWebhook(
     addressFlowId?: string;
     verificationFlowId?: string;
     identityHashSecret?: string;
+    payoutTransfersEnabled?: boolean;
     automatedCommerceWritesEnabled?: boolean;
     assistantDialoguePolicyEnabled?: boolean;
     assistantGroundedResponseEnabled?: boolean;
@@ -927,7 +928,7 @@ export async function ingestWhatsAppWebhook(
   const aiProvider = input.aiProvider ?? mockCatalogueAiProvider;
   const conversationPlanner = input.conversationPlanner ?? mockConversationPlanner;
 
-  const event = input.verifiedEvent ?? verifyAndParseWhatsAppWebhook(provider, required(input.rawBody, "WhatsApp webhook body"), input.signature);
+  const event = redactSensitiveIdentityEvent(input.verifiedEvent ?? verifyAndParseWhatsAppWebhook(provider, required(input.rawBody, "WhatsApp webhook body"), input.signature));
   const duplicateBeforePlanning = await db.queryOne<WebhookEventRow>(
     "SELECT message_event_id FROM whatsapp_webhook_events WHERE provider = $1 AND provider_event_id = $2",
     [provider.name, event.eventId],
@@ -1152,7 +1153,9 @@ export async function ingestWhatsAppWebhook(
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
       route = routeFromConversationPlan(plan);
     }
-    const sellerProtectedHandoffAction = !sellerWorkspaceStatusRead && (event.flowResponse?.flow_type === "verification" || isSellerVerificationRequest(event.body));
+    const verificationFlowWithoutConsent = event.flowResponse?.flow_type === "verification" && !hasExplicitVerificationConsent(event);
+    const sellerProtectedHandoffAction = !sellerWorkspaceStatusRead && !verificationFlowWithoutConsent
+      && (isSellerVerificationRequest(event.body) || (event.flowResponse?.flow_type === "verification" && hasExplicitVerificationConsent(event)));
     if (sellerProtectedHandoffAction) {
       plan = groundSellerProtectedHandoffActionPlan(plan);
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
@@ -2080,9 +2083,11 @@ export async function ingestWhatsAppWebhook(
             body: event.body,
             provider,
             verificationRequest: sellerProtectedHandoffAction,
-            sensitiveIdentityMessage: isSensitiveIdentityMessage(event.body),
+            verificationConsentMissing: verificationFlowWithoutConsent,
+            sensitiveIdentityMessage: hasSensitiveIdentityEvent(event),
             sourceEventId: event.eventId,
             appUrl: input.appUrl,
+            payoutTransfersEnabled: input.payoutTransfersEnabled,
             now,
           });
       nextMetadata = registration.sellerRegistration ? { ...metadata, sellerRegistration: registration.sellerRegistration } : metadata;
@@ -3286,7 +3291,7 @@ async function advanceSellerCustomers(
       buyerId: customer.buyer.id,
       template,
       provider: input.provider.name,
-      idempotencyKey: `seller-protected-handoff:${merchant.id}:${input.sourceEventId}`,
+      idempotencyKey: `seller-follow-up:${merchant.id}:${customer.buyer.id}:${template}`,
       traceId: input.traceId,
       now: new Date(input.now),
     });
@@ -5827,9 +5832,11 @@ async function advanceSellerRegistration(
     body: string | undefined;
     provider: WhatsAppProvider;
     verificationRequest?: boolean;
+    verificationConsentMissing?: boolean;
     sensitiveIdentityMessage?: boolean;
     sourceEventId: string;
     appUrl?: string;
+    payoutTransfersEnabled?: boolean;
     now: string;
   },
 ): Promise<{
@@ -5841,6 +5848,19 @@ async function advanceSellerRegistration(
   responseComposition?: GroundedBuyerDiscoveryResponse;
   toolExecution?: ConversationToolExecution;
 }> {
+  if (input.verificationConsentMissing) {
+    return {
+      sellerRegistration: input.metadata.sellerRegistration ?? { step: "completed" },
+      state: "seller_verification_consent_required",
+      outboundMessage: await insertOutboundWhatsAppMessage(
+        db,
+        input.session,
+        input.provider,
+        textInputPrompt("Verification was not started. Confirm that you consent to continue in the protected verification flow; never send identity or bank secrets in chat."),
+        input.now,
+      ),
+    };
+  }
   if (input.sensitiveIdentityMessage && !input.verificationRequest) {
     return {
       sellerRegistration: input.metadata.sellerRegistration ?? { step: "completed" },
@@ -5862,6 +5882,7 @@ async function advanceSellerRegistration(
       storeId: store.id,
       explicitConsent: true,
       idempotencyKey: input.sourceEventId,
+      transfersEnabled: input.payoutTransfersEnabled,
       now: new Date(input.now),
     });
     const responseBody = action.fact.verificationStatus === "verified"
@@ -6206,15 +6227,14 @@ function isSensitiveIdentityMessage(body: string | undefined): boolean {
 }
 
 function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): WhatsAppInboundWebhookEvent {
-  if (!isSensitiveIdentityMessage(event.body) && !event.flowResponse?.nin && !event.flowResponse?.bvn) return event;
-
   const redact = (value: string) => value
     .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:is|:|=)?\s*)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
+    .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
     .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]");
 
   return {
     ...event,
-    body: event.body ? redact(event.body) : event.body,
+    body: isSensitiveIdentityMessage(event.body) && event.body ? redact(event.body) : event.body,
     flowResponse: event.flowResponse
       ? redactSensitivePayload(event.flowResponse, redact) as Record<string, string>
       : event.flowResponse,
@@ -6222,12 +6242,35 @@ function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): Whats
   };
 }
 
-function redactSensitivePayload(value: unknown, redact: (value: string) => string): unknown {
+function redactSensitivePayload(value: unknown, redact: (value: string) => string, key?: string): unknown {
+  if (isSensitiveStructuredKey(key)) return "[REDACTED SECRET]";
   if (typeof value === "string") return redact(value);
-  if (Array.isArray(value)) return value.map((item) => redactSensitivePayload(item, redact));
+  if (Array.isArray(value)) return value.map((item) => redactSensitivePayload(item, redact, key));
   if (!value || typeof value !== "object") return value;
 
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactSensitivePayload(item, redact)]));
+  return Object.fromEntries(Object.entries(value).map(([childKey, item]) => [childKey, redactSensitivePayload(item, redact, childKey)]));
+}
+
+function isSensitiveStructuredKey(key: string | undefined): boolean {
+  const normalized = (key ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  return /^(?:nin|bvn|accountnumber|accountno|otp|onetimepassword|onetimecode|providertoken|verificationtoken|accesstoken|refreshtoken|authorization|secret|secretkey)$/.test(normalized);
+}
+
+function hasSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): boolean {
+  return isSensitiveIdentityMessage(event.body) || containsSensitiveStructuredKey(event.flowResponse) || containsSensitiveStructuredKey(event.rawPayload);
+}
+
+function containsSensitiveStructuredKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(containsSensitiveStructuredKey);
+  if (!value || typeof value !== "object") return false;
+  return Object.entries(value).some(([key, item]) => isSensitiveStructuredKey(key) || containsSensitiveStructuredKey(item));
+}
+
+function hasExplicitVerificationConsent(event: WhatsAppInboundWebhookEvent): boolean {
+  if (isSellerVerificationRequest(event.body)) return true;
+  const response = event.flowResponse ?? {};
+  const value = response.consent ?? response.explicit_consent ?? response.confirmed ?? response.agree ?? response.accepted;
+  return /^(?:true|yes|y|1|agree|agreed|accept|accepted|confirm|confirmed)$/i.test(String(value ?? "").trim());
 }
 
 function isActiveProductCreation(metadata: ChatMetadata): boolean {

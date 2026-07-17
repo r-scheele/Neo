@@ -15,6 +15,7 @@ import {
   publishSellerProductAction,
   executeSellerOrderFulfilmentAction,
   queueSellerCustomerFollowUpAction,
+  sellerCustomerFollowUpDeliveryStatus,
   openSellerProtectedHandoffAction,
   replayFrozenSellerAction as replayFrozenSellerActionWithReceipt,
   sellerActionResultDigest,
@@ -76,7 +77,9 @@ function replayFrozenSellerAction(
     production: {
       ...production,
       trustedReceipt: production.trustedReceipt ?? trustedReceipt(
-        production.tool,
+        production.tool === "queue_seller_customer_follow_up"
+          ? "seller_customer_follow_up"
+          : production.tool === "open_seller_protected_handoff" ? "seller_protected_handoff" : production.tool,
         production.idempotencyKey,
         production.authorityBinding,
         production.authorization,
@@ -643,7 +646,7 @@ test("seller follow-up queues one approved merchant-owned template without buyer
     const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
     const listing = await publishSellerProductAction(db, await durableProductInput(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, merchantId: registration.merchant.id, storeId: registration.store.id, checkpointId: "follow-up", draft: { title: "Follow-up item", category: "general", description: "Follow-up fixture", price: 1500000, stock: 4 } }));
     await createOrderFromVariant(db, { buyerId: buyer.id, merchantId: registration.merchant.id, storeId: registration.store.id, productVariantId: listing.variant.id, quantity: 1, actor: { actorType: "user", actorId: buyer.id } });
-    const input = { actorUserId: owner.id, merchantId: registration.merchant.id, buyerId: buyer.id, template: "payment_reminder" as const, provider: "mock", idempotencyKey: "seller-follow-up-1", traceId: "trace-follow-up-1" };
+    const input = { actorUserId: owner.id, merchantId: registration.merchant.id, buyerId: buyer.id, template: "payment_reminder" as const, provider: "mock", idempotencyKey: `seller-follow-up:${registration.merchant.id}:${buyer.id}:payment_reminder`, traceId: "trace-follow-up-1" };
     const results = await Promise.all(Array.from({ length: 6 }, () => queueSellerCustomerFollowUpAction(db, input)));
     assert.equal(new Set(results.map((result) => result.fact.commandId)).size, 1);
     assert.equal(results.filter((result) => !result.replayed).length, 1);
@@ -658,15 +661,23 @@ test("seller follow-up queues one approved merchant-owned template without buyer
     const completed = await completeOutboxCommand(db, claimed!.id, delivered);
     assert.equal(completed.status, "completed");
     assert.ok(completed.providerReference);
-    const ambiguous = await queueSellerCustomerFollowUpAction(db, { ...input, template: "thank_you", idempotencyKey: "seller-follow-up-ambiguous" });
+    const deliveredFact = await sellerCustomerFollowUpDeliveryStatus(db, input);
+    assert.equal(deliveredFact.deliveryState, "delivered");
+    assert.match(deliveredFact.providerReferenceDigest ?? "", /^[0-9a-f]{64}$/);
+    const deliveredComposition = composeGroundedSellerActionResponse({ purpose: "seller_customer_follow_up_delivered", tool: "queue_seller_customer_follow_up", fact: deliveredFact, body: "The provider has confirmed delivery." });
+    assert.deepEqual({ recovery: deliveredComposition.recovery, nextStep: deliveredComposition.nextStep, surface: deliveredComposition.surface }, { recovery: "none", nextStep: "review_seller_customer", surface: "text" });
+    const ambiguous = await queueSellerCustomerFollowUpAction(db, { ...input, template: "thank_you", idempotencyKey: `seller-follow-up:${registration.merchant.id}:${buyer.id}:thank_you` });
     const ambiguousClaim = await claimNextOutboxCommand(db, "seller-follow-up-worker", { now: new Date().toISOString() });
     assert.equal(ambiguousClaim?.id, ambiguous.fact.commandId);
     await failOutboxCommand(db, ambiguousClaim!, new AmbiguousProviderError("Meta timed out after accepting the send"));
     const reconciling = await getOutboxCommand(db, ambiguous.fact.commandId);
     assert.equal(reconciling.status, "reconciling");
+    const reconcilingFact = await sellerCustomerFollowUpDeliveryStatus(db, { ...input, template: "thank_you" });
+    assert.equal(reconcilingFact.deliveryState, "reconciling");
+    assert.equal(composeGroundedSellerActionResponse({ purpose: "seller_customer_follow_up_reconciling", tool: "queue_seller_customer_follow_up", fact: reconcilingFact, body: "Delivery confirmation is still reconciling." }).recovery, "wait_for_provider_confirmation");
     assert.equal(reconciling.reconciliationStatus, "pending");
-    await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, actorUserId: otherOwner.id, idempotencyKey: "seller-follow-up-wrong-owner" }), /current merchant owner/i);
-    await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, buyerId: outsider.id, idempotencyKey: "seller-follow-up-outsider" }), /order history/i);
+    await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, actorUserId: otherOwner.id }), /current merchant owner/i);
+    await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, buyerId: outsider.id, idempotencyKey: `seller-follow-up:${registration.merchant.id}:${outsider.id}:payment_reminder` }), /order history/i);
     await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, template: "freeform" as never, idempotencyKey: "seller-follow-up-freeform" }), /approved template/i);
     const fact = results[0]!.fact;
     const authorityBinding = replayAuthority("follow-up-session", owner.id, "buyer", buyer.id);
@@ -685,7 +696,7 @@ test("protected verification handoff requires current ownership and consent, exp
     const owner = await createUser(db, { phoneNumber: "+2348050000155", roles: ["merchant_owner"] });
     const other = await createUser(db, { phoneNumber: "+2348050000165", roles: ["merchant_owner"] });
     const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
-    const input = { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, explicitConsent: true as const, idempotencyKey: "protected-handoff-1" };
+    const input = { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, explicitConsent: true as const, idempotencyKey: "protected-handoff-1", transfersEnabled: false };
     const results = await Promise.all(Array.from({ length: 6 }, () => openSellerProtectedHandoffAction(db, input)));
     assert.equal(results.filter((result) => !result.replayed).length, 1);
     assert.equal(results[0]?.merchant.verificationStatus, "pending");
@@ -695,6 +706,11 @@ test("protected verification handoff requires current ownership and consent, exp
     assert.equal(results[0]?.fact.providerContacted, false);
     assert.equal(results[0]?.fact.moneyMoved, false);
     assert.equal(results[0]?.fact.sandboxSuccessTreatedAsLive, false);
+    assert.equal(results[0]?.fact.scope, "protected_identity_and_payout");
+    assert.equal(results[0]?.fact.eligibility.status, "not_started");
+    assert.deepEqual(results[0]?.fact.ledger, { currency: "NGN", heldBalance: 0, availableBalance: 0 });
+    assert.deepEqual(results[0]?.fact.transfer, { confirmationRequired: true, killSwitchEnabled: false, latestStatus: "not_started", reconciliationRequired: false });
+    assert.equal(results[0]?.fact.protectedDestinations.identityVerification, "/seller/payout-verification");
     assert.doesNotMatch(JSON.stringify(results[0]?.fact), /nin|bvn|account.number|otp|token/i);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_action_receipts WHERE action_type = 'seller_protected_handoff'", []))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_verification_attempts", []))?.count, 0);

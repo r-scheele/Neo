@@ -341,6 +341,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
           addressFlowId: dependencies.addressFlowId,
           verificationFlowId: dependencies.verificationFlowId,
           identityHashSecret: dependencies.identityHashSecret,
+          payoutTransfersEnabled: dependencies.payoutTransfersEnabled,
           automatedCommerceWritesEnabled: dependencies.automatedCommerceWritesEnabled,
           assistantDialoguePolicyEnabled: dependencies.assistantDialoguePolicyEnabled,
           assistantGroundedResponseEnabled: dependencies.assistantGroundedResponseEnabled,

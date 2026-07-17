@@ -1691,6 +1691,23 @@ test("seller verification routes to a hosted provider and never stores submitted
     assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
     assert.deepEqual({ attempts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_verification_attempts", []))?.count, recipients: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_recipients", []))?.count, transfers: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts", []))?.count }, beforeReplay);
 
+    const beforeDeclined = {
+      merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,
+      receipts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_action_receipts WHERE action_type = 'seller_protected_handoff'"))?.count,
+    };
+    const declined = await ingest({
+      eventId: "verify-flow-declined", providerMessageId: "verify-flow-declined", fromPhoneNumber: "+2348019191919", messageType: "interactive", body: "flow completed",
+      flowResponse: { flow_type: "verification", consent: "no", account_number: "0123456789", otp: "739201", provider_token: "tok_live_ABC123" },
+      rawPayload: { nested: { access_token: "access_live_XYZ789", account_number: "0123456789" } },
+    });
+    assert.equal(declined.session.state, "seller_verification_consent_required");
+    assert.match(declined.outboundMessage?.body ?? "", /consent/i);
+    assert.doesNotMatch(JSON.stringify(declined.message.rawPayload), /0123456789|739201|tok_live_ABC123|access_live_XYZ789/);
+    assert.deepEqual({
+      merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,
+      receipts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_action_receipts WHERE action_type = 'seller_protected_handoff'"))?.count,
+    }, beforeDeclined);
+
     const submitted = await ingest({
       eventId: "verify-flow-submit", providerMessageId: "verify-flow-submit", fromPhoneNumber: "+2348019191919", messageType: "interactive", body: "flow completed",
       flowResponse: { flow_type: "verification", legal_name: "Adaeze Nwosu", nin: "12345678901", consent: "yes" },

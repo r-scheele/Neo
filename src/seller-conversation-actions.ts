@@ -16,10 +16,14 @@ import {
   type StoreRecord,
 } from "./commerce";
 import type { AppDatabase } from "./db";
-import { enqueueOutboxCommand, type DeliveryMode } from "./durable-queue";
+import { enqueueOutboxCommand, getOutboxCommand, type DeliveryMode } from "./durable-queue";
 import type { MerchantStatus, MerchantVerificationStatus, StoreStatus } from "./domain";
 import { getOrder, type OrderRecord } from "./orders";
 import { paymentForOrder } from "./payments";
+import { activePayoutAccountForMerchant } from "./identity";
+import { payoutTransferAttemptsForOwner } from "./payout-execution";
+import { activePayoutRecipientForOwner, latestPayoutVerificationAttemptForOwner, payoutEligibilityForOwner } from "./payout-verification";
+import { merchantPayoutReadSnapshot } from "./payouts";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
 import { sellerCustomerForMerchant, sellerFollowUpBody, type SellerFollowUpTemplate } from "./customers";
 import { applySellerOrderAction, type SellerOrderActionIntent } from "./seller-orders";
@@ -103,7 +107,9 @@ export type SellerCustomerFollowUpActionFact = {
   template: SellerFollowUpTemplate;
   commandId: string;
   commandKey: string;
-  deliveryState: "queued";
+  actionKey: string;
+  deliveryState: "queued" | "reconciling" | "failed" | "delivered";
+  providerReferenceDigest?: string;
   messageBodyDigest: string;
   unrelatedBuyerSessionCreated: false;
 };
@@ -113,10 +119,45 @@ export type SellerProtectedHandoffActionFact = {
   actionKey: string;
   merchantId: string;
   storeId: string;
-  scope: "identity_verification";
+  scope: "protected_identity_and_payout";
   previousVerificationStatus: MerchantVerificationStatus;
   verificationStatus: MerchantVerificationStatus;
-  protectedDestination: "/seller/payout-verification";
+  protectedDestinations: {
+    identityVerification: "/seller/payout-verification";
+    payoutAccount: "/seller/settings/payouts";
+    payoutLedger: "/seller/payouts";
+  };
+  payoutAccount?: {
+    id: string;
+    bankName: string;
+    resolvedAccountName: string;
+    status: "pending_confirmation" | "confirmed" | "declined" | "replaced";
+  };
+  recipient?: {
+    id: string;
+    version: string;
+    provider: string;
+    bankName: string;
+    accountName: string;
+    status: "pending_review" | "active" | "replaced" | "rejected" | "revoked";
+    coolingUntil?: string;
+  };
+  eligibility: {
+    status: "not_started" | "ineligible" | "pending_review" | "cooling" | "eligible" | "rejected" | "revoked";
+    reason: string;
+    coolingUntil?: string;
+  };
+  transfer: {
+    confirmationRequired: true;
+    killSwitchEnabled: boolean;
+    latestStatus: "not_started" | "queued" | "processing" | "reconciling" | "paid" | "failed" | "cancelled";
+    attemptId?: string;
+    recipientId?: string;
+    providerEvidenceDigest?: string;
+    reconciliationRequired: boolean;
+  };
+  ledger: { currency: "NGN"; heldBalance: number; availableBalance: number };
+  verificationAttemptStatus?: string;
   explicitConsent: true;
   secretsAcceptedInChat: false;
   providerContacted: false;
@@ -491,6 +532,8 @@ export async function queueSellerCustomerFollowUpAction(
   if (!(["payment_reminder", "thank_you", "fresh_stock"] as string[]).includes(input.template)) {
     throw new Error("Seller follow-up requires an approved template.");
   }
+  const actionKey = `seller-follow-up:${merchantId}:${buyerId}:${input.template}`;
+  if (idempotencyKey !== actionKey) throw new Error("Seller follow-up requires the stable merchant, customer, and template command key.");
   return await db.withAdvisoryLock(`seller-follow-up:${merchantId}:${buyerId}:${input.template}`, async () => await db.transaction(async (transaction) => {
     const merchant = await getMerchant(transaction, merchantId);
     if (merchant.ownerUserId !== actorUserId) throw new Error("Seller follow-up requires the current merchant owner.");
@@ -513,22 +556,46 @@ export async function queueSellerCustomerFollowUpAction(
        VALUES ($1, 'seller_customer_follow_up', $2, $3, 'buyer', $4, $5, $6, NULL, 'processing', $7, $8)`,
       [receiptId, idempotencyKey, actorUserId, buyerId, payloadHash, canonicalJson(authorization), now, now],
     );
-    const commandKey = `seller_follow_up:${merchantId}:${buyerId}:${input.template}:${idempotencyKey}`;
+    const commandKey = `seller_follow_up:${actionKey}`;
     const { command } = await enqueueOutboxCommand(transaction, {
       commandType: "whatsapp_send", aggregateType: "seller_customer", aggregateId: `${merchantId}:${buyerId}`,
       payload: { message: { toPhoneNumber: customer.buyer.phoneNumber, messageType: "text", body }, sourceEventId: idempotencyKey },
       idempotencyKey: commandKey, orderingSequence: 0, provider, traceId: input.traceId,
     });
-    const fact: SellerCustomerFollowUpActionFact = { authorization, merchantId, buyerId, template: input.template, commandId: command.id, commandKey, deliveryState: "queued", messageBodyDigest: sha256(body), unrelatedBuyerSessionCreated: false };
+    const fact: SellerCustomerFollowUpActionFact = { authorization, merchantId, buyerId, template: input.template, commandId: command.id, commandKey, actionKey, deliveryState: "queued", messageBodyDigest: sha256(body), unrelatedBuyerSessionCreated: false };
     await transaction.execute("UPDATE conversation_action_receipts SET result_json = $1, status = 'completed', updated_at = $2 WHERE id = $3 AND status = 'processing'", [canonicalJson(fact), now, receiptId]);
     await insertAuditLogAsync(transaction, { actor: { actorType: "user", actorId: actorUserId }, action: "seller.customer_follow_up_queued", entityType: "user", entityId: buyerId, before: null, after: fact });
     return { fact, replayed: false, receiptId };
   }));
 }
 
+export async function sellerCustomerFollowUpDeliveryStatus(
+  db: AppDatabase,
+  input: { actorUserId: string; merchantId: string; buyerId: string; template: SellerFollowUpTemplate },
+): Promise<SellerCustomerFollowUpActionFact> {
+  const actionKey = `seller-follow-up:${required(input.merchantId, "Seller follow-up merchant")}:${required(input.buyerId, "Seller follow-up buyer")}:${input.template}`;
+  const merchant = await getMerchant(db, input.merchantId);
+  if (merchant.ownerUserId !== input.actorUserId) throw new Error("Seller follow-up status requires the current merchant owner.");
+  if (!await sellerCustomerForMerchant(db, input.merchantId, input.buyerId)) throw new Error("Seller customer is not in this merchant's order history.");
+  const receipt = await db.queryOne<ActionReceiptRow>("SELECT * FROM conversation_action_receipts WHERE action_type = 'seller_customer_follow_up' AND idempotency_key = $1", [actionKey]);
+  if (!receipt?.result_json || receipt.status !== "completed") throw new Error("Seller follow-up has not been queued for this customer and template.");
+  const fact = parseSellerCustomerFollowUpFact(receipt.result_json);
+  const command = await getOutboxCommand(db, fact.commandId);
+  const deliveryState: SellerCustomerFollowUpActionFact["deliveryState"] = command.status === "completed" && command.providerReference
+    ? "delivered"
+    : command.status === "reconciling" ? "reconciling"
+    : command.status === "dead_letter" || command.status === "cancelled" ? "failed"
+    : "queued";
+  return {
+    ...fact,
+    deliveryState,
+    ...(deliveryState === "delivered" ? { providerReferenceDigest: sha256(command.providerReference!) } : {}),
+  };
+}
+
 export async function openSellerProtectedHandoffAction(
   db: AppDatabase,
-  input: { actorUserId: string; merchantId: string; storeId: string; explicitConsent: true; idempotencyKey: string; now?: Date },
+  input: { actorUserId: string; merchantId: string; storeId: string; explicitConsent: true; idempotencyKey: string; transfersEnabled?: boolean; now?: Date },
 ): Promise<{ merchant: MerchantRecord; store: StoreRecord; fact: SellerProtectedHandoffActionFact; replayed: boolean; receiptId: string }> {
   const actorUserId = required(input.actorUserId, "Protected handoff actor");
   const merchantId = required(input.merchantId, "Protected handoff merchant");
@@ -540,7 +607,7 @@ export async function openSellerProtectedHandoffAction(
     const store = await getStore(transaction, storeId);
     if (merchant.ownerUserId !== actorUserId || store.merchantId !== merchant.id) throw new Error("Protected handoff requires the current merchant owner and owned store.");
     const authorization: SellerProtectedHandoffActionFact["authorization"] = { kind: "verified_seller", actorUserId, merchantOwnerUserId: merchant.ownerUserId, merchantId };
-    const payloadHash = sha256(canonicalJson({ merchantId, storeId, scope: "identity_verification", explicitConsent: true }));
+    const payloadHash = sha256(canonicalJson({ merchantId, storeId, scope: "protected_identity_and_payout", explicitConsent: true, transfersEnabled: input.transfersEnabled === true }));
     const existing = await transaction.queryOne<ActionReceiptRow>("SELECT * FROM conversation_action_receipts WHERE action_type = 'seller_protected_handoff' AND idempotency_key = $1", [idempotencyKey]);
     if (existing) {
       assertReceiptBinding(existing, { actorUserId, subjectType: "merchant", subjectId: merchantId, payloadHash, authorization });
@@ -559,9 +626,30 @@ export async function openSellerProtectedHandoffAction(
     if (merchant.verificationStatus !== "verified" && merchant.verificationStatus !== "pending") {
       merchant = await updateMerchantVerificationStatus(transaction, merchant.id, "pending", { actorType: "user", actorId: actorUserId }, "Seller explicitly consented to continue identity verification in the protected provider flow.");
     }
+    const payoutAccount = await activePayoutAccountForMerchant(transaction, merchantId);
+    const recipient = await activePayoutRecipientForOwner(transaction, "merchant", merchantId);
+    const eligibility = await payoutEligibilityForOwner(transaction, "merchant", merchantId);
+    const verificationAttempt = await latestPayoutVerificationAttemptForOwner(transaction, "merchant", merchantId);
+    const transferAttempts = await payoutTransferAttemptsForOwner(transaction, "merchant", merchantId);
+    const latestTransfer = transferAttempts[0];
+    const ledger = await merchantPayoutReadSnapshot(transaction, merchantId);
     const fact: SellerProtectedHandoffActionFact = {
-      authorization, actionKey: idempotencyKey, merchantId, storeId, scope: "identity_verification", previousVerificationStatus, verificationStatus: merchant.verificationStatus,
-      protectedDestination: "/seller/payout-verification", explicitConsent: true, secretsAcceptedInChat: false, providerContacted: false, moneyMoved: false, sandboxSuccessTreatedAsLive: false,
+      authorization, actionKey: idempotencyKey, merchantId, storeId, scope: "protected_identity_and_payout", previousVerificationStatus, verificationStatus: merchant.verificationStatus,
+      protectedDestinations: { identityVerification: "/seller/payout-verification", payoutAccount: "/seller/settings/payouts", payoutLedger: "/seller/payouts" },
+      ...(payoutAccount ? { payoutAccount: { id: payoutAccount.id, bankName: payoutAccount.bankName, resolvedAccountName: payoutAccount.resolvedAccountName, status: payoutAccount.status } } : {}),
+      ...(recipient ? { recipient: { id: recipient.id, version: recipient.updatedAt, provider: recipient.provider, bankName: recipient.bankName, accountName: recipient.accountName, status: recipient.status, ...(recipient.coolingUntil ? { coolingUntil: recipient.coolingUntil } : {}) } } : {}),
+      eligibility: eligibility ? { status: eligibility.status, reason: eligibility.reason, ...(eligibility.coolingUntil ? { coolingUntil: eligibility.coolingUntil } : {}) } : { status: "not_started", reason: "Complete the protected payout verification and review flow before transfers can be eligible." },
+      transfer: {
+        confirmationRequired: true,
+        killSwitchEnabled: input.transfersEnabled === true,
+        latestStatus: latestTransfer?.status ?? "not_started",
+        ...(latestTransfer ? { attemptId: latestTransfer.id, recipientId: latestTransfer.recipientId } : {}),
+        ...(latestTransfer?.status === "paid" && latestTransfer.providerReference ? { providerEvidenceDigest: sha256(latestTransfer.providerReference) } : {}),
+        reconciliationRequired: latestTransfer?.status === "processing" || latestTransfer?.status === "reconciling",
+      },
+      ledger: { currency: ledger.currency, heldBalance: ledger.heldBalance, availableBalance: ledger.availableBalance },
+      ...(verificationAttempt ? { verificationAttemptStatus: verificationAttempt.status } : {}),
+      explicitConsent: true, secretsAcceptedInChat: false, providerContacted: false, moneyMoved: false, sandboxSuccessTreatedAsLive: false,
     };
     await transaction.execute("UPDATE conversation_action_receipts SET result_json = $1, status = 'completed', updated_at = $2 WHERE id = $3 AND status = 'processing'", [canonicalJson(fact), now, receiptId]);
     await insertAuditLogAsync(transaction, { actor: { actorType: "user", actorId: actorUserId }, action: "seller.protected_verification_handoff_opened", entityType: "merchant", entityId: merchantId, before: { verificationStatus: previousVerificationStatus }, after: fact });
@@ -627,8 +715,11 @@ export function replayFrozenSellerAction(input: {
     throw new Error("Seller action replay action or idempotency drift.");
   }
   const receipt = production.trustedReceipt;
+  const receiptActionType = production.tool === "queue_seller_customer_follow_up"
+    ? "seller_customer_follow_up"
+    : production.tool === "open_seller_protected_handoff" ? "seller_protected_handoff" : production.tool;
   if (receipt.status !== "completed"
-    || receipt.actionType !== production.tool
+    || receipt.actionType !== receiptActionType
     || receipt.idempotencyKey !== production.idempotencyKey
     || receipt.actorUserId !== production.authorityBinding.actorUserId
     || receipt.subjectType !== production.authorityBinding.subjectType
@@ -732,7 +823,10 @@ export function replayFrozenSellerAction(input: {
       || fact.authorization.actorUserId !== actorUserId || fact.authorization.merchantOwnerUserId !== actorUserId
       || fact.authorization.merchantId !== subjectId || fact.merchantId !== subjectId || !fact.buyerId?.trim()
       || production.authorityBinding.subjectType !== "buyer" || production.authorityBinding.subjectId !== fact.buyerId
-      || !fact.commandId?.trim() || !fact.commandKey?.trim() || fact.deliveryState !== "queued" || fact.unrelatedBuyerSessionCreated !== false) {
+      || !fact.commandId?.trim() || !fact.commandKey?.trim() || !fact.actionKey?.trim()
+      || !["queued", "reconciling", "failed", "delivered"].includes(fact.deliveryState)
+      || (fact.deliveryState === "delivered" && !/^[0-9a-f]{64}$/i.test(fact.providerReferenceDigest ?? ""))
+      || fact.unrelatedBuyerSessionCreated !== false) {
       throw new Error("Seller customer follow-up replay result binding is invalid.");
     }
   } else if (production.tool === "open_seller_protected_handoff") {
@@ -742,7 +836,10 @@ export function replayFrozenSellerAction(input: {
       || fact.authorization.merchantId !== subjectId || fact.merchantId !== subjectId || !fact.storeId?.trim()
       || production.authorityBinding.subjectType !== "merchant" || production.authorityBinding.subjectId !== fact.merchantId
       || !fact.actionKey?.trim() || fact.actionKey !== production.idempotencyKey
-      || fact.scope !== "identity_verification" || fact.explicitConsent !== true || fact.secretsAcceptedInChat !== false
+      || fact.scope !== "protected_identity_and_payout" || fact.explicitConsent !== true || fact.secretsAcceptedInChat !== false
+      || fact.transfer.confirmationRequired !== true || typeof fact.transfer.killSwitchEnabled !== "boolean"
+      || fact.ledger.currency !== "NGN" || fact.ledger.heldBalance < 0 || fact.ledger.availableBalance < 0
+      || (fact.transfer.latestStatus === "paid" && !/^[0-9a-f]{64}$/i.test(fact.transfer.providerEvidenceDigest ?? ""))
       || fact.providerContacted !== false || fact.moneyMoved !== false || fact.sandboxSuccessTreatedAsLive !== false) {
       throw new Error("Seller protected handoff replay result binding is invalid.");
     }
@@ -755,7 +852,10 @@ export function replayFrozenSellerAction(input: {
 function parseSellerCustomerFollowUpFact(value: string): SellerCustomerFollowUpActionFact {
   const fact = JSON.parse(value) as SellerCustomerFollowUpActionFact;
   if (fact.authorization?.kind !== "verified_seller" || !fact.merchantId?.trim() || !fact.buyerId?.trim()
-    || !fact.commandId?.trim() || fact.deliveryState !== "queued" || fact.unrelatedBuyerSessionCreated !== false) {
+    || !fact.commandId?.trim() || !fact.actionKey?.trim() || !fact.commandKey?.trim()
+    || !["queued", "reconciling", "failed", "delivered"].includes(fact.deliveryState)
+    || (fact.deliveryState === "delivered" && !/^[0-9a-f]{64}$/i.test(fact.providerReferenceDigest ?? ""))
+    || fact.unrelatedBuyerSessionCreated !== false) {
     throw new Error("Seller follow-up receipt result is invalid.");
   }
   return fact;
@@ -764,7 +864,9 @@ function parseSellerCustomerFollowUpFact(value: string): SellerCustomerFollowUpA
 function parseSellerProtectedHandoffFact(value: string): SellerProtectedHandoffActionFact {
   const fact = JSON.parse(value) as SellerProtectedHandoffActionFact;
   if (fact.authorization?.kind !== "verified_seller" || !fact.actionKey?.trim() || !fact.merchantId?.trim() || !fact.storeId?.trim()
-    || fact.scope !== "identity_verification" || fact.explicitConsent !== true || fact.secretsAcceptedInChat !== false
+    || fact.scope !== "protected_identity_and_payout" || fact.explicitConsent !== true || fact.secretsAcceptedInChat !== false
+    || fact.transfer?.confirmationRequired !== true || typeof fact.transfer.killSwitchEnabled !== "boolean"
+    || fact.ledger?.currency !== "NGN"
     || fact.providerContacted !== false || fact.moneyMoved !== false || fact.sandboxSuccessTreatedAsLive !== false) {
     throw new Error("Seller protected handoff receipt result is invalid.");
   }
