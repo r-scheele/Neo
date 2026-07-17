@@ -2,6 +2,7 @@ import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY, CONVERSATION_T
 import { applyBuyerDiscoveryDialoguePolicy, DIALOGUE_POLICY_VERSION, type BuyerDiscoveryOutcomeContext } from "./conversation-policy";
 import {
   createConversationReplayEnvelope,
+  conversationBuyerActionReplayEvidence,
   diffConversationReplayTraces,
   replayConversationTrace,
   verifyConversationActionReplayBinding,
@@ -60,7 +61,7 @@ import {
 import { replayFrozenSellerAction, sellerActionResultDigest, sellerFulfilmentReplayDigest, sellerReplayAuthorityDigest, SELLER_ACTION_REPLAY_VERSION, type SellerActionAuthorization, type SellerActionFact, type SellerCustomerFollowUpActionFact, type SellerFulfilmentReplayBinding, type SellerOrderFulfilmentActionFact, type SellerProductPublicationActionFact, type SellerProtectedHandoffActionFact, type SellerRegistrationActionFact, type SellerReplayAuthorityBinding } from "./seller-conversation-actions";
 import type { SellerOrderActionIntent } from "./seller-orders";
 
-export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v20" as const;
+export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v21" as const;
 export const CONVERSATION_CANDIDATE_PLAN_BUNDLE_VERSION = "neo-conversation-candidate-plans-v1" as const;
 
 export type ConversationCandidatePlanBundle = {
@@ -179,6 +180,7 @@ export function reexecuteConversationReplayTrace(
           applicationRelease,
           candidatePlans?.outputs.get(productionTurn.decisionId),
           candidatePlans?.planner,
+          input.actionBindingVerificationKey,
         )
       : checkoutAction
       ? reexecuteBuyerCheckoutActionTurn(
@@ -186,6 +188,7 @@ export function reexecuteConversationReplayTrace(
           applicationRelease,
           candidatePlans?.outputs.get(productionTurn.decisionId),
           candidatePlans?.planner,
+          input.actionBindingVerificationKey,
         )
       : purpose === "group_deal_participation_result"
       ? reexecuteGroupDealParticipationTurn(
@@ -193,6 +196,7 @@ export function reexecuteConversationReplayTrace(
           applicationRelease,
           candidatePlans?.outputs.get(productionTurn.decisionId),
           candidatePlans?.planner,
+          input.actionBindingVerificationKey,
         )
       : purpose === "human_support_opened" || purpose === "human_support_already_open"
       ? reexecuteHumanSupportEscalationTurn(
@@ -341,6 +345,7 @@ function reexecuteGroupDealParticipationTurn(
   applicationRelease: string,
   candidateOutput?: CandidatePlanOutput,
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+  actionBindingVerificationKey?: string,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   const proposedOutput = structuredClone(record(
     candidateOutput?.plan ?? production.planner.proposedOutput,
@@ -376,6 +381,7 @@ function reexecuteGroupDealParticipationTurn(
     || fact.participant?.buyerId !== authorization.actorUserId) {
     throw new Error(`Candidate replay group-deal participation rejects unbound buyer or pending-action authority for decision ${production.decisionId}.`);
   }
+  requireBuyerActionReplayBinding(production, authorization.actorUserId as string, actionBindingVerificationKey);
   if (!fact.deal?.dealId || !fact.deal?.productId || !fact.deal?.variantId || (fact.deal.status !== "active" && fact.deal.status !== "successful")) {
     throw new Error(`Candidate replay group-deal participation rejects incomplete deal evidence for decision ${production.decisionId}.`);
   }
@@ -430,6 +436,7 @@ function reexecuteBuyerCheckoutActionTurn(
   applicationRelease: string,
   candidateOutput?: CandidatePlanOutput,
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+  actionBindingVerificationKey?: string,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   const proposedOutput = structuredClone(record(
     candidateOutput?.plan ?? production.planner.effectiveOutput,
@@ -486,6 +493,7 @@ function reexecuteBuyerCheckoutActionTurn(
     }
   }
   if (actorIds.size !== 1) throw new Error(`Candidate replay checkout rejects buyer authority drift for decision ${production.decisionId}.`);
+  requireBuyerActionReplayBinding(production, [...actorIds][0]!, actionBindingVerificationKey);
   if (phase === "cart") {
     const fact = facts.get("update_buyer_cart") as unknown as BuyerCartMutationToolFact;
     if (!fact.cartId || fact.cartVersion < 1 || fact.status !== "active" || fact.items.length < 1 || fact.itemCount < fact.productCount) {
@@ -547,6 +555,7 @@ function reexecuteBuyerPostPurchaseActionTurn(
   applicationRelease: string,
   candidateOutput?: CandidatePlanOutput,
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+  actionBindingVerificationKey?: string,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   const proposedOutput = structuredClone(record(
     candidateOutput?.plan ?? production.planner.effectiveOutput,
@@ -629,6 +638,7 @@ function reexecuteBuyerPostPurchaseActionTurn(
         throw new Error(`Candidate replay post-purchase action rejects incomplete ${action} evidence for decision ${production.decisionId}.`);
       }
     }
+    requireBuyerActionReplayBinding(production, actorUserId, actionBindingVerificationKey);
   }
   const composition = structuredClone(record(production.response.composition, "post-purchase action composition")) as GroundedBuyerDiscoveryResponse;
   const purpose = string(composition.purpose);
@@ -3207,6 +3217,32 @@ function previousBuyerDiscoveryOutcome(
 function toolExecutions(turn: ConversationReplayEnvelope): ConversationToolExecution[] {
   const trace = record(turn.tools.trace, "tool trace");
   return array(trace.results).map((value) => record(value, "tool execution") as unknown as ConversationToolExecution);
+}
+
+function requireBuyerActionReplayBinding(
+  production: ConversationReplayEnvelope,
+  actorUserId: string,
+  actionBindingVerificationKey?: string,
+): void {
+  const evidence = conversationBuyerActionReplayEvidence(toolExecutions(production));
+  const actionBinding = production.tools.actionBinding;
+  const actionTools = evidence.map((execution) => execution.tool).join(",");
+  if (!actionBindingVerificationKey || evidence.length === 0 || !actionBinding
+    || !verifyConversationActionReplayBinding(actionBinding, evidence, actionBindingVerificationKey)
+    || actionBinding.tool !== "buyer_action_set"
+    || actionBinding.decisionId !== production.decisionId
+    || actionBinding.messageEventId !== production.messageEventId
+    || actionBinding.chatSessionId !== production.chatSessionId
+    || actionBinding.sessionUserId !== actorUserId
+    || actionBinding.actorUserId !== actorUserId
+    || actionBinding.subjectType !== "user"
+    || actionBinding.subjectId !== actorUserId
+    || actionBinding.idempotencyKey !== `buyer-action-set:${production.decisionId}`
+    || actionBinding.resultIdentity !== production.decisionId
+    || actionBinding.resultStatus !== "completed"
+    || actionBinding.resultReference !== actionTools) {
+    throw new Error(`Candidate replay requires independently attested buyer action evidence for decision ${production.decisionId}.`);
+  }
 }
 
 function searchResult(execution: ConversationToolExecution | undefined): { query: string; matches: CatalogueToolFact[] } | undefined {

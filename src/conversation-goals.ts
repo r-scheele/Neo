@@ -59,6 +59,7 @@ const GOAL_TOOL_REQUIREMENTS: Partial<Record<ConversationIntentType, Conversatio
   read_seller_payouts: ["get_seller_payout_summary"],
   read_seller_customers: ["list_seller_customers", "get_seller_customer"],
   read_seller_workspace_status: ["get_seller_workspace_status"],
+  read_seller_products: ["list_seller_catalogue", "get_seller_product_draft"],
   seller_registration_action: ["create_seller_workspace"],
   seller_product_publication_action: ["publish_seller_product"],
   seller_order_fulfilment_action: [
@@ -69,6 +70,8 @@ const GOAL_TOOL_REQUIREMENTS: Partial<Record<ConversationIntentType, Conversatio
     "seller_order_confirm_dispatch",
     "seller_order_complete_order",
   ],
+  seller_customer_follow_up_action: ["queue_seller_customer_follow_up"],
+  seller_protected_handoff_action: ["open_seller_protected_handoff"],
   privacy_request: ["record_privacy_request"],
   human_support_request: ["request_human_support"],
 };

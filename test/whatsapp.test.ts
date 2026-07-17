@@ -1679,6 +1679,10 @@ test("seller verification routes to a hosted provider and never stores submitted
     assert.deepEqual(JSON.parse(openDecision!.required_tools_json), ["open_seller_protected_handoff"]);
     assert.equal(JSON.parse(openDecision!.semantic_delta_json).goal.type, "seller_protected_handoff_action");
     assert.equal((JSON.parse(openDecision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_protected_handoff_ready");
+    const protectedGoal = await db.queryOne<{ status: string; required_tools_json: string; completed_tools_json: string }>("SELECT status, required_tools_json, completed_tools_json FROM conversation_goals WHERE chat_session_id = $1 AND goal_type = 'seller_protected_handoff_action' ORDER BY updated_at DESC LIMIT 1", [opened.session.id]);
+    assert.equal(protectedGoal?.status, "completed");
+    assert.deepEqual(JSON.parse(protectedGoal?.required_tools_json ?? "[]"), ["open_seller_protected_handoff"]);
+    assert.deepEqual(JSON.parse(protectedGoal?.completed_tools_json ?? "[]"), ["open_seller_protected_handoff"]);
     const protectedFact = (JSON.parse(openDecision!.tool_results_json) as { results: Array<{ result?: { providerContacted?: boolean; moneyMoved?: boolean; secretsAcceptedInChat?: boolean } }> }).results[0]?.result;
     assert.deepEqual(protectedFact, { ...protectedFact, providerContacted: false, moneyMoved: false, secretsAcceptedInChat: false });
     assert.doesNotMatch(JSON.stringify(protectedFact), /12345678901|nin|bvn|otp|provider.token/i);
@@ -2298,6 +2302,7 @@ test("native catalog cart stages address and quote until its one-time action is 
         addressFlowId: "flow-address",
         logisticsProvider: mockLogisticsProvider,
         appUrl: "https://shopwithneo.com",
+        identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
       });
     };
 
@@ -2430,8 +2435,8 @@ test("grounded checkout composes cart, confirmation, and payment stages without 
     };
     const production = await loadConversationReplayTrace(db, completed.session.id);
     const actionTurns = production.turns.filter((turn) => JSON.stringify(turn.tools.trace).match(/update_buyer_cart|accept_checkout_quote|create_order|initiate_payment/));
-    const candidate = reexecuteConversationReplayTrace({ ...production, turns: actionTurns }, { applicationRelease: "checkout-candidate-v1" });
-    assert.equal(candidate.trace.turns.every((turn) => turn.versions.candidateAdapter === "neo-conversation-candidate-adapter-v20"), true);
+    const candidate = reexecuteConversationReplayTrace({ ...production, turns: actionTurns }, { applicationRelease: "checkout-candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY });
+    assert.equal(candidate.trace.turns.every((turn) => turn.versions.candidateAdapter === "neo-conversation-candidate-adapter-v21"), true);
     assert.equal(candidate.coverage.frozenToolFactsReused, 4);
     assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
     assert.deepEqual({
@@ -2451,7 +2456,7 @@ test("grounded checkout composes cart, confirmation, and payment stages without 
     const { schemaVersion: _schemaVersion, integritySha256: _integritySha256, ...unsignedTampered } = tamperedInput;
     const tampered = createConversationReplayEnvelope(unsignedTampered);
     assert.throws(
-      () => reexecuteConversationReplayTrace({ ...production, turns: [tampered] }, { applicationRelease: "checkout-candidate-tampered" }),
+      () => reexecuteConversationReplayTrace({ ...production, turns: [tampered] }, { applicationRelease: "checkout-candidate-tampered", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY }),
       /unbound buyer authority/i,
     );
   });
@@ -2520,8 +2525,8 @@ test("buyer cancellation requires the bound command and releases unpaid stock ex
     assert.ok(actionTurn);
     const recoveryTurns = production.turns.filter((turn) => turn.messageEventId === missingReference.message.id || turn.messageEventId === deniedReference.message.id);
     assert.equal(recoveryTurns.length, 2);
-    const candidate = reexecuteConversationReplayTrace({ ...production, turns: [...recoveryTurns, actionTurn] }, { applicationRelease: "cancel-candidate-v1" });
-    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v20");
+    const candidate = reexecuteConversationReplayTrace({ ...production, turns: [...recoveryTurns, actionTurn] }, { applicationRelease: "cancel-candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY });
+    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v21");
     assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
     assert.deepEqual({
       orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
@@ -2539,7 +2544,7 @@ test("buyer cancellation requires the bound command and releases unpaid stock ex
     cancelFact.authorization.subjectBuyerId = "other-buyer";
     const { schemaVersion: _schemaVersion, integritySha256: _integritySha256, ...unsignedTampered } = tamperedInput;
     const tampered = createConversationReplayEnvelope(unsignedTampered);
-    assert.throws(() => reexecuteConversationReplayTrace({ ...production, turns: [tampered] }, { applicationRelease: "cancel-candidate-tampered" }), /unbound buyer authority/i);
+    assert.throws(() => reexecuteConversationReplayTrace({ ...production, turns: [tampered] }, { applicationRelease: "cancel-candidate-tampered", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY }), /unbound buyer authority|independently attested buyer action/i);
   });
 });
 
@@ -2587,7 +2592,7 @@ test("buyer refund confirmation holds the order without changing payment or call
     const production = await loadConversationReplayTrace(db, confirmed.session.id);
     const actionTurn = production.turns.find((turn) => JSON.stringify(turn.tools.trace).includes('"tool":"request_refund","status":"executed"'));
     assert.ok(actionTurn);
-    const candidate = reexecuteConversationReplayTrace({ ...production, turns: [actionTurn] }, { applicationRelease: "refund-candidate-v1" });
+    const candidate = reexecuteConversationReplayTrace({ ...production, turns: [actionTurn] }, { applicationRelease: "refund-candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY });
     assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
     assert.deepEqual({
       orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
@@ -2668,6 +2673,7 @@ test("native catalogue carts create one confirmed same-shop multi-item order and
         metaCatalogId: "catalog-multi",
         addressFlowId: "flow-address",
         logisticsProvider: mockLogisticsProvider,
+        identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
       });
     };
     await ingest({ eventId: "multi-search", providerMessageId: "multi-search", fromPhoneNumber: phone, messageType: "text", body: "travel bags" });
@@ -3852,6 +3858,7 @@ test("buyer can discover an active group deal through WhatsApp", async () => {
       appUrl: "https://shopwithneo.com",
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
+      identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
     });
     const addressPrompt = await ingestGroupAction({ eventId: "wa-event-group-join", body: "join_group_deal:AIRFRY10" });
     assert.equal(addressPrompt.session.state, "buyer_group_deal_address_pending");
@@ -3974,7 +3981,7 @@ test("buyer can leave a verified review after tracking a delivered order", async
     const production = await loadConversationReplayTrace(db, reviewed.session.id);
     const actionTurn = production.turns.find((turn) => turn.messageEventId === reviewed.message.id);
     assert.ok(actionTurn);
-    const candidate = reexecuteConversationReplayTrace({ ...production, turns: [actionTurn] }, { applicationRelease: "review-candidate-v1" });
+    const candidate = reexecuteConversationReplayTrace({ ...production, turns: [actionTurn] }, { applicationRelease: "review-candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY });
     assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
     assert.deepEqual({
       orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
@@ -4624,6 +4631,10 @@ test("seller can follow up with customers through WhatsApp", async () => {
     assert.deepEqual(JSON.parse(decision!.required_tools_json), ["queue_seller_customer_follow_up"]);
     assert.equal(JSON.parse(decision!.semantic_delta_json).goal.type, "seller_customer_follow_up_action");
     assert.equal((JSON.parse(decision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_customer_follow_up_queued");
+    const followUpGoal = await db.queryOne<{ status: string; required_tools_json: string; completed_tools_json: string }>("SELECT status, required_tools_json, completed_tools_json FROM conversation_goals WHERE chat_session_id = $1 AND goal_type = 'seller_customer_follow_up_action' ORDER BY updated_at DESC LIMIT 1", [queued.session.id]);
+    assert.equal(followUpGoal?.status, "completed");
+    assert.deepEqual(JSON.parse(followUpGoal?.required_tools_json ?? "[]"), ["queue_seller_customer_follow_up"]);
+    assert.deepEqual(JSON.parse(followUpGoal?.completed_tools_json ?? "[]"), ["queue_seller_customer_follow_up"]);
     assert.equal(result?.deliveryState, "queued");
     assert.equal(result?.unrelatedBuyerSessionCreated, false);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'", []))?.count, 1);
@@ -4863,6 +4874,10 @@ test("AQ6 seller catalogue reads are owner-scoped, grounded, empty-aware, denied
     const composition = JSON.parse(decision.response_composition_json) as GroundedBuyerDiscoveryResponse;
     assert.equal(composition.purpose, "seller_catalogue_list");
     assert.equal(composition.surface, "text");
+    const catalogueGoal = await db.queryOne<{ status: string; required_tools_json: string; completed_tools_json: string }>("SELECT status, required_tools_json, completed_tools_json FROM conversation_goals WHERE chat_session_id = $1 AND goal_type = 'read_seller_products' ORDER BY updated_at DESC LIMIT 1", [listed.session.id]);
+    assert.equal(catalogueGoal?.status, "completed");
+    assert.deepEqual(JSON.parse(catalogueGoal?.required_tools_json ?? "[]"), ["list_seller_catalogue"]);
+    assert.deepEqual(JSON.parse(catalogueGoal?.completed_tools_json ?? "[]"), ["list_seller_catalogue"]);
     assert.deepEqual({
       products: await db.query<{ id: string; title: string; status: string; base_price: number }>("SELECT id, title, status, base_price FROM products ORDER BY id"),
       variants: await db.query<{ id: string; status: string; quantity_available: number; reserved_quantity: number }>("SELECT id, status, quantity_available, reserved_quantity FROM product_variants ORDER BY id"),
@@ -6101,6 +6116,7 @@ async function stageNativeCheckout(
       assistantDialoguePolicyEnabled: true,
       automatedCommerceWritesEnabled: options.automatedCommerceWritesEnabled,
       assistantGroundedResponseEnabled: groundedResponseEnabled,
+      identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
     });
   };
   await ingest({ eventId: "safety-search", providerMessageId: "safety-search", fromPhoneNumber: buyerPhone, messageType: "text", body: "Safety loafer" });

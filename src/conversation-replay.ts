@@ -27,6 +27,25 @@ export type ConversationActionReplayBinding = {
   attestationHmacSha256: string;
 };
 
+const BUYER_ACTION_REPLAY_TOOLS = new Set([
+  "join_group_deal",
+  "update_buyer_cart",
+  "accept_checkout_quote",
+  "create_order",
+  "initiate_payment",
+  "cancel_order",
+  "request_refund",
+  "create_review",
+]);
+
+export function conversationBuyerActionReplayEvidence(
+  executions: Array<{ tool: string; status: string; result?: unknown }>,
+): Array<{ tool: string; result: unknown }> {
+  return executions
+    .filter((execution) => execution.status === "executed" && BUYER_ACTION_REPLAY_TOOLS.has(execution.tool) && execution.result !== undefined)
+    .map((execution) => ({ tool: execution.tool, result: structuredClone(execution.result) }));
+}
+
 export type ConversationReplayEnvelope = {
   schemaVersion: typeof CONVERSATION_REPLAY_SCHEMA_VERSION;
   decisionId: string;

@@ -60,6 +60,7 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
         metaCatalogId: "phase2-catalog",
         addressFlowId: "phase2-address-flow",
         logisticsProvider: mockLogisticsProvider,
+        identityHashSecret: "phase2-action-replay-test-key",
       });
     };
 

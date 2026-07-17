@@ -67,6 +67,7 @@ import {
   CONVERSATION_RUNTIME_VERSION,
   DEFAULT_APPLICATION_RELEASE,
   createConversationActionReplayBinding,
+  conversationBuyerActionReplayEvidence,
   recordConversationReplayEnvelope,
   type ConversationActionReplayBinding,
 } from "./conversation-replay";
@@ -2324,6 +2325,25 @@ export async function ingestWhatsAppWebhook(
     });
     if (supportCase && !failureFlags.includes("human_escalation")) failureFlags.push("human_escalation");
     if (plannerRecovery && !failureFlags.includes("model_error")) failureFlags.push("model_error");
+    const buyerActionReplayEvidence = conversationBuyerActionReplayEvidence(completedToolExecutions);
+    if (!actionReplayBinding && buyerActionReplayEvidence.length > 0) {
+      const actionTools = buyerActionReplayEvidence.map((execution) => execution.tool).join(",");
+      actionReplayBinding = createConversationActionReplayBinding({
+        tool: "buyer_action_set",
+        decisionId: decisionTrace.id,
+        messageEventId: messageId,
+        chatSessionId: session.id,
+        sessionUserId: session.userId ?? user.id,
+        actorUserId: user.id,
+        subjectType: "user",
+        subjectId: user.id,
+        idempotencyKey: `buyer-action-set:${decisionTrace.id}`,
+        resultIdentity: decisionTrace.id,
+        resultStatus: "completed",
+        resultReference: actionTools,
+        result: buyerActionReplayEvidence,
+      }, required(input.identityHashSecret, "Conversation action replay attestation key"));
+    }
     const persistedToolTrace = {
       ...toolValidation,
       plan: readPlan.plan,

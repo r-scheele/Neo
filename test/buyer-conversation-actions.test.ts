@@ -10,13 +10,15 @@ import { createMerchant, createStore, createUser } from "../src/commerce";
 import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY_VERSION } from "../src/conversation-plan";
 import { DIALOGUE_POLICY_VERSION, SEMANTIC_TURN_DELTA_VERSION } from "../src/conversation-policy";
 import { reexecuteConversationReplayTrace } from "../src/conversation-replay-runtime";
-import { createConversationReplayEnvelope, CONVERSATION_CONTEXT_SCHEMA_VERSION, CONVERSATION_REPLAY_SCHEMA_VERSION, CONVERSATION_RUNTIME_VERSION } from "../src/conversation-replay";
+import { createConversationActionReplayBinding, createConversationReplayEnvelope, CONVERSATION_CONTEXT_SCHEMA_VERSION, CONVERSATION_REPLAY_SCHEMA_VERSION, CONVERSATION_RUNTIME_VERSION } from "../src/conversation-replay";
 import { GROUNDED_RESPONSE_COMPOSER_VERSION } from "../src/conversation-response";
 import { emptyCommerceSessionState } from "../src/conversation-state";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createGroupDeal } from "../src/group-deals";
 import { getPendingAction, PendingActionError } from "../src/pending-actions";
 import { createConversationDecisionTrace, type ConversationPlan } from "../src/whatsapp";
+
+const ACTION_REPLAY_ATTESTATION_KEY = "buyer-action-replay-test-key";
 
 test("confirmed group-deal participation is buyer-bound, idempotent, and truthful before and after conversion", async () => {
   await withDb(async (db) => {
@@ -255,24 +257,56 @@ test("offline candidate replay validates frozen participation authority without 
       context: { message: { body: "Confirm group deal", messageType: "interactive", hasMedia: false, referredProduct: false, catalogueCart: false }, plannerInput: {} },
       planner: { proposedOutput: plan, effectiveOutput: plan },
       decision: { primaryIntent: "buyer_discovery", confidence: 1, trace, previousState: state, nextState: state, failures: [] },
-      tools: { compiledPlan: compileConversationToolPlan(["join_group_deal"]), trace: { results: [confirmed.execution] } },
+      tools: {
+        compiledPlan: compileConversationToolPlan(["join_group_deal"]),
+        trace: { results: [confirmed.execution] },
+        actionBinding: createConversationActionReplayBinding({
+          tool: "buyer_action_set",
+          decisionId: trace.id,
+          messageEventId: "message-replay",
+          chatSessionId: buyer.sessionId,
+          sessionUserId: buyer.id,
+          actorUserId: buyer.id,
+          subjectType: "user",
+          subjectId: buyer.id,
+          idempotencyKey: `buyer-action-set:${trace.id}`,
+          resultIdentity: trace.id,
+          resultStatus: "completed",
+          resultReference: "join_group_deal",
+          result: [{ tool: "join_group_deal", result: confirmed.fact }],
+        }, ACTION_REPLAY_ATTESTATION_KEY),
+      },
       response: { state: "buyer_group_deal_joined", composition: confirmed.response, message: { messageType: "text", body: confirmed.response.body, hasMedia: false } },
       metrics: { plannerLatencyMs: 0, totalLatencyMs: 0 },
     });
-    const candidate = reexecuteConversationReplayTrace({ schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId: buyer.sessionId, turns: [turn] }, { applicationRelease: "candidate-v1" });
-    assert.equal(candidate.coverage.scope, "grounded_authorization_aware_read_replay");
+    const candidate = reexecuteConversationReplayTrace({ schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId: buyer.sessionId, turns: [turn] }, { applicationRelease: "candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY });
+    assert.equal(candidate.coverage.scope, "grounded_authorization_aware_replay");
     assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
     assert.deepEqual(await sideEffects(db), before);
 
     const tamperedFact = { ...confirmed.fact, authorization: { ...confirmed.fact.authorization, subjectBuyerId: "other-buyer" } };
     const tampered = createConversationReplayEnvelope({
       ...withoutEnvelopeIntegrity(turn),
-      tools: { compiledPlan: turn.tools.compiledPlan, trace: { results: [{ ...confirmed.execution, result: tamperedFact }] } },
+      tools: { ...turn.tools, trace: { results: [{ ...confirmed.execution, result: tamperedFact }] } },
       response: { ...turn.response, composition: { ...confirmed.response, groundedFacts: [{ source: "tool", sourceId: "join_group_deal", kind: "authorized_group_deal_participation", value: tamperedFact }] } },
     });
     assert.throws(
-      () => reexecuteConversationReplayTrace({ schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId: buyer.sessionId, turns: [tampered] }, { applicationRelease: "candidate-v2" }),
-      /unbound buyer/i,
+      () => reexecuteConversationReplayTrace({ schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId: buyer.sessionId, turns: [tampered] }, { applicationRelease: "candidate-v2", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY }),
+      /unbound buyer|independently attested buyer action/i,
+    );
+
+    const coherentlyTamperedFact = {
+      ...confirmed.fact,
+      participant: { ...confirmed.fact.participant, participantId: "coherently-tampered-participant" },
+    };
+    const coherentlyTampered = createConversationReplayEnvelope({
+      ...withoutEnvelopeIntegrity(turn),
+      tools: { ...turn.tools, trace: { results: [{ ...confirmed.execution, result: coherentlyTamperedFact }] } },
+      response: { ...turn.response, composition: { ...confirmed.response, groundedFacts: [{ source: "tool", sourceId: "join_group_deal", kind: "authorized_group_deal_participation", value: coherentlyTamperedFact }] } },
+    });
+    assert.throws(
+      () => reexecuteConversationReplayTrace({ schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId: buyer.sessionId, turns: [coherentlyTampered] }, { applicationRelease: "candidate-v3", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY }),
+      /independently attested buyer action/i,
     );
   });
 });
