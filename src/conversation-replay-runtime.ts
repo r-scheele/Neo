@@ -56,7 +56,7 @@ import {
   normalizeConversationPlan,
   type ConversationPlan,
 } from "./whatsapp";
-import { replayFrozenSellerAction, sellerActionResultDigest, SELLER_ACTION_REPLAY_VERSION, type SellerCustomerFollowUpActionFact, type SellerOrderFulfilmentActionFact, type SellerProductPublicationActionFact, type SellerProtectedHandoffActionFact, type SellerRegistrationActionFact } from "./seller-conversation-actions";
+import { replayFrozenSellerAction, sellerActionResultDigest, sellerReplayAuthorityDigest, SELLER_ACTION_REPLAY_VERSION, type SellerActionAuthorization, type SellerCustomerFollowUpActionFact, type SellerOrderFulfilmentActionFact, type SellerProductPublicationActionFact, type SellerProtectedHandoffActionFact, type SellerRegistrationActionFact, type SellerReplayAuthorityBinding } from "./seller-conversation-actions";
 import type { SellerOrderActionIntent } from "./seller-orders";
 
 export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v20" as const;
@@ -91,6 +91,21 @@ export type ConversationCandidateReplayResult = {
     databaseWrites: 0;
   };
 };
+
+function sellerReplayAuthorityForTurn(
+  production: ConversationReplayEnvelope,
+  authorization: SellerActionAuthorization,
+  subjectType: SellerReplayAuthorityBinding["subjectType"],
+  subjectId: string,
+): SellerReplayAuthorityBinding {
+  return {
+    chatSessionId: production.chatSessionId,
+    sessionUserId: authorization.actorUserId,
+    actorUserId: authorization.actorUserId,
+    subjectType,
+    subjectId,
+  };
+}
 
 export function reexecuteConversationReplayTrace(
   productionTrace: ConversationReplayTrace,
@@ -1068,7 +1083,8 @@ function reexecuteSellerProtectedHandoffActionTurn(
   const fact = structuredClone(productionResult.result) as SellerProtectedHandoffActionFact;
   const authorization = fact.authorization;
   const idempotencyKey = fact.actionKey;
-  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool, idempotencyKey, actorUserId: authorization.actorUserId, subjectId: authorization.merchantId } });
+  const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "merchant", authorization.merchantId);
+  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool, idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
   const response = composeGroundedSellerActionResponse({ purpose: "seller_protected_handoff_ready", tool, fact: replayed.result as SellerProtectedHandoffActionFact, body: string(record(production.response.composition, "grounded response composition").body) ?? "Continue in the protected flow." });
   const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), { activeGoals: commerceState(production.decision.nextState, "next state").activeGoals, now: production.createdAt });
   const compiledPlan = compileConversationToolPlan([tool]);
@@ -1116,9 +1132,11 @@ function reexecuteSellerCustomerFollowUpActionTurn(
   if (!productionResult?.result) throw new Error(`Candidate replay seller follow-up requires a completed frozen action result for decision ${production.decisionId}.`);
   const fact = structuredClone(productionResult.result) as SellerCustomerFollowUpActionFact;
   const authorization = fact.authorization;
+  const idempotencyKey = fact.commandKey.split(":").at(-1) ?? fact.commandKey;
+  const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "buyer", fact.buyerId);
   const replayed = replayFrozenSellerAction({
-    production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey: fact.commandKey.split(":").at(-1) ?? fact.commandKey, authorization, result: fact, resultDigest: sellerActionResultDigest(fact) },
-    candidate: { tool, idempotencyKey: fact.commandKey.split(":").at(-1) ?? fact.commandKey, actorUserId: authorization.actorUserId, subjectId: authorization.merchantId },
+    production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) },
+    candidate: { tool, idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) },
   });
   const response = composeGroundedSellerActionResponse({
     purpose: "seller_customer_follow_up_queued", tool, fact: replayed.result as SellerCustomerFollowUpActionFact,
@@ -1178,7 +1196,8 @@ function reexecuteSellerOrderFulfilmentActionTurn(
   const fact = structuredClone(productionResult.result) as SellerOrderFulfilmentActionFact;
   const authorization = fact.authorization;
   const idempotencyKey = `${fact.orderId}:${fact.action}:${fact.beforeStatus}:${fact.quoteId ?? "none"}`;
-  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool, idempotencyKey, actorUserId: authorization.actorUserId, subjectId: authorization.merchantId } });
+  const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "order", fact.orderId);
+  const replayed = replayFrozenSellerAction({ production: { version: SELLER_ACTION_REPLAY_VERSION, tool, idempotencyKey, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool, idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
   const response = composeGroundedSellerActionResponse({ purpose: "seller_order_action_completed", tool: tool as `seller_order_${SellerOrderActionIntent}`, fact: replayed.result as SellerOrderFulfilmentActionFact, body: string(record(production.response.composition, "grounded response composition").body) ?? "Seller order action completed." });
   const nextState = syncCommerceSessionState(applyConversationDecision(previousState, decisionTrace, production.createdAt), { activeGoals: commerceState(production.decision.nextState, "next state").activeGoals, now: production.createdAt });
   const compiledPlan = compileConversationToolPlan([tool as NonNullable<ConversationPlan["requiredTools"]>[number]]);
@@ -1225,9 +1244,10 @@ function reexecuteSellerProductPublicationActionTurn(
   if (!productionResult?.result) throw new Error(`Candidate replay seller product publication requires a completed frozen action result for decision ${production.decisionId}.`);
   const fact = structuredClone(productionResult.result) as SellerProductPublicationActionFact;
   const authorization = fact.authorization;
+  const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "merchant", authorization?.merchantId ?? "");
   const replayed = replayFrozenSellerAction({
-    production: { version: SELLER_ACTION_REPLAY_VERSION, tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, authorization, result: fact, resultDigest: sellerActionResultDigest(fact) },
-    candidate: { tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, actorUserId: authorization?.actorUserId ?? "", subjectId: authorization?.merchantId ?? "" },
+    production: { version: SELLER_ACTION_REPLAY_VERSION, tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) },
+    candidate: { tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) },
   });
   const response = composeGroundedSellerActionResponse({
     purpose: "seller_product_published", tool: "publish_seller_product", fact: replayed.result as SellerProductPublicationActionFact,
@@ -1290,20 +1310,23 @@ function reexecuteSellerRegistrationActionTurn(
   if (!productionResult?.result) throw new Error(`Candidate replay seller registration requires one completed frozen action result for decision ${production.decisionId}.`);
   const fact = structuredClone(productionResult.result) as SellerRegistrationActionFact;
   const authorization = fact.authorization;
+  const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "user", authorization?.subjectUserId ?? "");
   const replayed = replayFrozenSellerAction({
     production: {
       version: SELLER_ACTION_REPLAY_VERSION,
       tool: "create_seller_workspace",
       idempotencyKey: `seller-workspace:${authorization?.actorUserId ?? ""}`,
       authorization,
+      authorityBinding,
+      authorityDigest: sellerReplayAuthorityDigest(authorityBinding),
       result: fact,
       resultDigest: sellerActionResultDigest(fact),
     },
     candidate: {
       tool: "create_seller_workspace",
       idempotencyKey: `seller-workspace:${authorization?.actorUserId ?? ""}`,
-      actorUserId: authorization?.actorUserId ?? "",
-      subjectId: authorization?.subjectUserId ?? "",
+      authorityBinding: structuredClone(authorityBinding),
+      authorityDigest: sellerReplayAuthorityDigest(authorityBinding),
     },
   });
   const composition = record(production.response.composition, "grounded response composition");

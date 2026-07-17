@@ -117,6 +117,14 @@ export type SellerProtectedHandoffActionFact = {
 
 export type SellerActionFact = SellerRegistrationActionFact | SellerProductPublicationActionFact | SellerOrderFulfilmentActionFact | SellerCustomerFollowUpActionFact | SellerProtectedHandoffActionFact;
 
+export type SellerReplayAuthorityBinding = {
+  chatSessionId: string;
+  sessionUserId: string;
+  actorUserId: string;
+  subjectType: "user" | "merchant" | "order" | "buyer";
+  subjectId: string;
+};
+
 type ActionReceiptRow = {
   id: string;
   action_type: string;
@@ -491,20 +499,26 @@ export function sellerActionResultDigest(result: SellerActionFact): string {
   return sha256(canonicalJson(result));
 }
 
+export function sellerReplayAuthorityDigest(binding: SellerReplayAuthorityBinding): string {
+  return sha256(canonicalJson(binding));
+}
+
 export function replayFrozenSellerAction(input: {
   production: {
     version: typeof SELLER_ACTION_REPLAY_VERSION;
     tool: string;
     idempotencyKey: string;
     authorization: SellerActionAuthorization;
+    authorityBinding: SellerReplayAuthorityBinding;
+    authorityDigest: string;
     result: SellerActionFact;
     resultDigest: string;
   };
   candidate: {
     tool: string;
     idempotencyKey: string;
-    actorUserId: string;
-    subjectId: string;
+    authorityBinding: SellerReplayAuthorityBinding;
+    authorityDigest: string;
   };
   effects?: { database?: () => void; provider?: () => void };
 }): {
@@ -516,11 +530,23 @@ export function replayFrozenSellerAction(input: {
   if (production.tool !== candidate.tool || production.idempotencyKey !== candidate.idempotencyKey) {
     throw new Error("Seller action replay action or idempotency drift.");
   }
+  if (sellerReplayAuthorityDigest(production.authorityBinding) !== production.authorityDigest
+    || sellerReplayAuthorityDigest(candidate.authorityBinding) !== candidate.authorityDigest) {
+    throw new Error("Seller action replay authority digest is invalid.");
+  }
+  const authorityFields: Array<keyof SellerReplayAuthorityBinding> = ["chatSessionId", "sessionUserId", "actorUserId", "subjectType", "subjectId"];
+  if (authorityFields.some((field) => production.authorityBinding[field] !== candidate.authorityBinding[field])) {
+    throw new Error("Seller action replay authority drift.");
+  }
   const actorUserId = production.authorization.actorUserId;
   const subjectId = production.authorization.kind === "verified_identity"
     ? production.authorization.subjectUserId
     : production.authorization.merchantId;
-  if (candidate.actorUserId !== actorUserId || candidate.subjectId !== subjectId) {
+  if (production.authorityBinding.actorUserId !== actorUserId
+    || production.authorityBinding.sessionUserId !== actorUserId
+    || (production.authorization.kind === "verified_identity"
+      ? production.authorityBinding.subjectType !== "user" || production.authorityBinding.subjectId !== subjectId
+      : production.authorityBinding.subjectType === "user")) {
     throw new Error("Seller action replay authority drift.");
   }
   if (sellerActionResultDigest(production.result) !== production.resultDigest) {
@@ -532,6 +558,7 @@ export function replayFrozenSellerAction(input: {
       || fact.authorization.kind !== "verified_identity"
       || fact.authorization.actorUserId !== actorUserId
       || fact.authorization.subjectUserId !== subjectId
+      || production.authorityBinding.subjectId !== fact.authorization.subjectUserId
       || !fact.merchantId.trim()
       || !fact.storeId.trim()
       || fact.registrationSeparateFromVerification !== true) {
@@ -545,6 +572,7 @@ export function replayFrozenSellerAction(input: {
       || fact.authorization.merchantOwnerUserId !== actorUserId
       || fact.authorization.merchantId !== subjectId
       || fact.merchantId !== subjectId
+      || production.authorityBinding.subjectType !== "merchant" || production.authorityBinding.subjectId !== fact.merchantId
       || !fact.storeId?.trim() || !fact.productId?.trim() || !fact.variantId?.trim() || !fact.sku?.trim()
       || fact.productStatus !== "published" || fact.variantStatus !== "active") {
       throw new Error("Seller product replay result binding is invalid.");
@@ -554,6 +582,7 @@ export function replayFrozenSellerAction(input: {
     if (production.authorization.kind !== "verified_seller" || fact.authorization.kind !== "verified_seller"
       || fact.authorization.actorUserId !== actorUserId || fact.authorization.merchantOwnerUserId !== actorUserId
       || fact.authorization.merchantId !== subjectId || fact.merchantId !== subjectId
+      || production.authorityBinding.subjectType !== "order" || production.authorityBinding.subjectId !== fact.orderId
       || !fact.orderId?.trim() || !fact.orderNumber?.trim() || production.tool !== `seller_order_${fact.action}`) {
       throw new Error("Seller order fulfilment replay result binding is invalid.");
     }
@@ -562,6 +591,7 @@ export function replayFrozenSellerAction(input: {
     if (production.authorization.kind !== "verified_seller" || fact.authorization.kind !== "verified_seller"
       || fact.authorization.actorUserId !== actorUserId || fact.authorization.merchantOwnerUserId !== actorUserId
       || fact.authorization.merchantId !== subjectId || fact.merchantId !== subjectId || !fact.buyerId?.trim()
+      || production.authorityBinding.subjectType !== "buyer" || production.authorityBinding.subjectId !== fact.buyerId
       || !fact.commandId?.trim() || !fact.commandKey?.trim() || fact.deliveryState !== "queued" || fact.unrelatedBuyerSessionCreated !== false) {
       throw new Error("Seller customer follow-up replay result binding is invalid.");
     }
@@ -570,6 +600,7 @@ export function replayFrozenSellerAction(input: {
     if (production.authorization.kind !== "verified_seller" || fact.authorization.kind !== "verified_seller"
       || fact.authorization.actorUserId !== actorUserId || fact.authorization.merchantOwnerUserId !== actorUserId
       || fact.authorization.merchantId !== subjectId || fact.merchantId !== subjectId || !fact.storeId?.trim()
+      || production.authorityBinding.subjectType !== "merchant" || production.authorityBinding.subjectId !== fact.merchantId
       || !fact.actionKey?.trim() || fact.actionKey !== production.idempotencyKey
       || fact.scope !== "identity_verification" || fact.explicitConsent !== true || fact.secretsAcceptedInChat !== false
       || fact.providerContacted !== false || fact.moneyMoved !== false || fact.sandboxSuccessTreatedAsLive !== false) {

@@ -18,7 +18,9 @@ import {
   openSellerProtectedHandoffAction,
   replayFrozenSellerAction,
   sellerActionResultDigest,
+  sellerReplayAuthorityDigest,
   type SellerRegistrationActionFact,
+  type SellerReplayAuthorityBinding,
 } from "../src/seller-conversation-actions";
 import { createOrderFromVariant } from "../src/orders";
 import { initiatePayment, processPaymentWebhook } from "../src/payments";
@@ -37,6 +39,15 @@ function registrationTrace(): ConversationDecisionTrace {
     confirmationProvided: true,
     responsePlan: "Create or resume exactly one workspace owned by the canonical WhatsApp user.",
   };
+}
+
+function replayAuthority(
+  chatSessionId: string,
+  actorUserId: string,
+  subjectType: SellerReplayAuthorityBinding["subjectType"],
+  subjectId: string,
+): SellerReplayAuthorityBinding {
+  return { chatSessionId, sessionUserId: actorUserId, actorUserId, subjectType, subjectId };
 }
 
 test("seller registration is a versioned verified-identity action with a validated semantic policy", () => {
@@ -240,20 +251,23 @@ test("seller registration composition and frozen replay disclose only exact crea
 
   let databaseEffects = 0;
   let providerEffects = 0;
+  const authorityBinding = replayAuthority("session-1", "owner-1", "user", "owner-1");
   const replay = replayFrozenSellerAction({
     production: {
       version: "neo-seller-action-replay-v1",
       tool: "create_seller_workspace",
       idempotencyKey: "seller-workspace:owner-1",
       authorization: fact.authorization,
+      authorityBinding,
+      authorityDigest: sellerReplayAuthorityDigest(authorityBinding),
       result: fact,
       resultDigest: sellerActionResultDigest(fact),
     },
     candidate: {
       tool: "create_seller_workspace",
       idempotencyKey: "seller-workspace:owner-1",
-      actorUserId: "owner-1",
-      subjectId: "owner-1",
+      authorityBinding: structuredClone(authorityBinding),
+      authorityDigest: sellerReplayAuthorityDigest(authorityBinding),
     },
     effects: {
       database: () => { databaseEffects += 1; },
@@ -271,10 +285,12 @@ test("seller registration composition and frozen replay disclose only exact crea
       tool: "create_seller_workspace",
       idempotencyKey: "seller-workspace:owner-1",
       authorization: fact.authorization,
+      authorityBinding,
+      authorityDigest: sellerReplayAuthorityDigest(authorityBinding),
       result: fact,
       resultDigest: sellerActionResultDigest(fact),
     },
-    candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", actorUserId: "owner-2", subjectId: "owner-1" },
+    candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorityBinding: { ...authorityBinding, actorUserId: "owner-2" }, authorityDigest: sellerReplayAuthorityDigest({ ...authorityBinding, actorUserId: "owner-2" }) },
   }), /authority drift/i);
   assert.throws(() => replayFrozenSellerAction({
     production: {
@@ -282,11 +298,25 @@ test("seller registration composition and frozen replay disclose only exact crea
       tool: "create_seller_workspace",
       idempotencyKey: "seller-workspace:owner-1",
       authorization: fact.authorization,
+      authorityBinding,
+      authorityDigest: sellerReplayAuthorityDigest(authorityBinding),
       result: { ...fact, storeId: "tampered-store" },
       resultDigest: sellerActionResultDigest(fact),
     },
-    candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", actorUserId: "owner-1", subjectId: "owner-1" },
+    candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) },
   }), /result binding/i);
+
+  for (const [field, value] of [["chatSessionId", "session-2"], ["sessionUserId", "owner-2"], ["actorUserId", "owner-2"], ["subjectId", "owner-2"]] as const) {
+    const tampered = { ...authorityBinding, [field]: value };
+    assert.throws(() => replayFrozenSellerAction({
+      production: { version: "neo-seller-action-replay-v1", tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) },
+      candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorityBinding: tampered, authorityDigest: sellerReplayAuthorityDigest(tampered) },
+    }), /authority drift/i, field);
+  }
+  assert.throws(() => replayFrozenSellerAction({
+    production: { version: "neo-seller-action-replay-v1", tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorization: fact.authorization, authorityBinding, authorityDigest: "0".repeat(64), result: fact, resultDigest: sellerActionResultDigest(fact) },
+    candidate: { tool: "create_seller_workspace", idempotencyKey: "seller-workspace:owner-1", authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding) },
+  }), /authority digest/i);
 });
 
 test("seller product publication is a distinct verified-seller action policy", () => {
@@ -362,7 +392,8 @@ test("concurrent seller product confirmation converges on one published SKU and 
     const fact = results[0]!.fact;
     const composition = composeGroundedSellerActionResponse({ purpose: "seller_product_published", tool: "publish_seller_product", fact, body: "Published Leather sandals with 5 in stock." });
     assert.equal(composition.purpose, "seller_product_published");
-    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, actorUserId: owner.id, subjectId: registration.merchant.id } });
+    const authorityBinding = replayAuthority("product-session", owner.id, "merchant", registration.merchant.id);
+    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
   } finally { await db.close(); }
 });
@@ -408,7 +439,8 @@ test("seller fulfilment actions advance one paid merchant-owned state at a time 
     assert.equal(completed.order.status, "completed");
     const composition = composeGroundedSellerActionResponse({ purpose: "seller_order_action_completed", tool: "seller_order_complete_order", fact: completed.fact, body: `Order ${completed.order.orderNumber} completed.` });
     assert.equal(composition.purpose, "seller_order_action_completed");
-    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorization: completed.fact.authorization, result: completed.fact, resultDigest: sellerActionResultDigest(completed.fact) }, candidate: { tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, actorUserId: owner.id, subjectId: registration.merchant.id } });
+    const authorityBinding = replayAuthority("fulfilment-session", owner.id, "order", order.id);
+    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorization: completed.fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: completed.fact, resultDigest: sellerActionResultDigest(completed.fact) }, candidate: { tool: "seller_order_complete_order", idempotencyKey: `seller-order:${order.id}:complete`, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
   } finally { await db.close(); }
 });
@@ -450,7 +482,8 @@ test("seller follow-up queues one approved merchant-owned template without buyer
     await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, buyerId: outsider.id, idempotencyKey: "seller-follow-up-outsider" }), /order history/i);
     await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, template: "freeform" as never, idempotencyKey: "seller-follow-up-freeform" }), /approved template/i);
     const fact = results[0]!.fact;
-    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, actorUserId: owner.id, subjectId: registration.merchant.id } });
+    const authorityBinding = replayAuthority("follow-up-session", owner.id, "buyer", buyer.id);
+    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
     const composition = composeGroundedSellerActionResponse({ purpose: "seller_customer_follow_up_queued", tool: "queue_seller_customer_follow_up", fact, body: "Follow-up queued. Delivery is not confirmed yet." });
     assert.equal(composition.purpose, "seller_customer_follow_up_queued");
@@ -483,7 +516,8 @@ test("protected verification handoff requires current ownership and consent, exp
     await assert.rejects(openSellerProtectedHandoffAction(db, { ...input, actorUserId: other.id, idempotencyKey: "protected-wrong-owner" }), /current merchant owner/i);
     await assert.rejects(openSellerProtectedHandoffAction(db, { ...input, explicitConsent: false as never, idempotencyKey: "protected-no-consent" }), /explicit seller consent/i);
     const fact = results[0]!.fact;
-    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "open_seller_protected_handoff", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "open_seller_protected_handoff", idempotencyKey: input.idempotencyKey, actorUserId: owner.id, subjectId: registration.merchant.id } });
+    const authorityBinding = replayAuthority("protected-session", owner.id, "merchant", registration.merchant.id);
+    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "open_seller_protected_handoff", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "open_seller_protected_handoff", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
     const composition = composeGroundedSellerActionResponse({ purpose: "seller_protected_handoff_ready", tool: "open_seller_protected_handoff", fact, body: "Continue securely. No provider was contacted and no money moved." });
     assert.equal(composition.purpose, "seller_protected_handoff_ready");
