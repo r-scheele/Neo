@@ -156,6 +156,21 @@ export type OrderRecord = {
 
 export type OrderPaymentSnapshot = { id: string; status: PaymentStatus };
 
+type LinkedPayoutRow = { id: string; payment_id: string | null; status: string };
+type LinkedPayoutTransferRow = {
+  id: string;
+  payout_id: string;
+  status: "queued" | "processing" | "reconciling" | "paid" | "failed" | "cancelled";
+  outbox_command_id: string | null;
+  provider_reference: string | null;
+  outbox_status: "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled" | null;
+  outbox_attempts: number | null;
+  outbox_provider_reference: string | null;
+  outbox_response_json: string | null;
+  outbox_reconciliation_status: "none" | "pending" | "succeeded" | "failed" | null;
+  outbox_lease_owner: string | null;
+};
+
 export type BuyerOrderRemedyEligibility =
   | { eligible: true; order: OrderRecord; payment?: OrderPaymentSnapshot }
   | { eligible: false; order: OrderRecord; payment?: OrderPaymentSnapshot; reason: string };
@@ -608,11 +623,19 @@ export async function requestOrderRefundByBuyer(
   },
 ): Promise<{ order: OrderRecord; payment: OrderPaymentSnapshot; alreadyApplied: boolean; providerRefund: "not_initiated" }> {
   const reason = requiredReason(input.reason);
-  return await db.withAdvisoryLock(`payment-adjustment:${input.expectedPaymentId}`, async () => await db.withAdvisoryLock(`buyer-order-remedy:${input.orderId}`, async () => await db.transaction(async (transaction) => {
+  return await db.withAdvisoryLock(`payment-adjustment:${input.expectedPaymentId}`, async () => {
+    const payoutIds = (await db.query<{ id: string }>("SELECT id FROM payouts WHERE order_id = $1 ORDER BY id", [input.orderId])).map((row) => row.id);
+    return await withAdvisoryLocks(db, payoutIds.map((id) => `payout-transfer:${id}`), async () => await db.withAdvisoryLock(`buyer-order-remedy:${input.orderId}`, async () => await db.transaction(async (transaction) => {
     const before = await getOrder(transaction, input.orderId);
     assertBuyerOwnsOrder(before, input.buyerId);
     const payment = await latestOrderPaymentSnapshot(transaction, before.id);
     if (!payment) throw new BuyerOrderRemedyError("not_eligible", "A captured payment is required before a refund can be requested.");
+    const payouts = await transaction.query<LinkedPayoutRow>("SELECT id, payment_id, status FROM payouts WHERE order_id = $1 ORDER BY id", [before.id]);
+    if (payouts.some((payout) => !payoutIds.includes(payout.id))) {
+      throw new BuyerOrderRemedyError("state_changed", "A linked payout appeared while the refund was being confirmed. Retry after the payout state settles.");
+    }
+    const transfers = await linkedPayoutTransferRows(transaction, before.id);
+    const cancellableTransfers = assertRefundPayoutState(payouts, transfers, payment.id);
     if (before.status === "refund_requested") {
       if (payment.id !== input.expectedPaymentId || payment.status !== "confirmed") {
         throw new BuyerOrderRemedyError("state_changed", "The refund-requested order no longer matches the confirmed payment snapshot.");
@@ -624,24 +647,42 @@ export async function requestOrderRefundByBuyer(
     if (ineligible) throw new BuyerOrderRemedyError("not_eligible", ineligible);
 
     const now = new Date().toISOString();
+    for (const attempt of cancellableTransfers) {
+      const cancellationReason = "Buyer requested a refund before provider delivery.";
+      const outboxChanged = await transaction.execute(
+        `UPDATE outbox_commands SET status = 'cancelled', error_type = 'RefundRequested', error_message = $1, updated_at = $2
+         WHERE id = $3 AND status = 'pending' AND attempts = 0 AND provider_reference IS NULL AND response_json IS NULL
+           AND reconciliation_status = 'none' AND lease_owner IS NULL`,
+        [cancellationReason, now, attempt.outbox_command_id],
+      );
+      if (Number(outboxChanged.changes) !== 1) throw new BuyerOrderRemedyError("state_changed", "A payout command was claimed while the refund was being confirmed. Reconciliation is required.");
+      const attemptChanged = await transaction.execute(
+        "UPDATE payout_transfer_attempts SET status = 'cancelled', failure_reason = $1, completed_at = $2, updated_at = $3 WHERE id = $4 AND status = 'queued' AND outbox_command_id = $5",
+        [cancellationReason, now, now, attempt.id, attempt.outbox_command_id],
+      );
+      if (Number(attemptChanged.changes) !== 1) throw new BuyerOrderRemedyError("state_changed", "A payout transfer changed while the refund was being confirmed. Reconciliation is required.");
+      await transaction.execute(
+        "INSERT INTO payout_transfer_events (id, payout_transfer_attempt_id, status, actor_type, actor_id, reason, provider_reference, created_at) VALUES ($1, $2, 'cancelled', 'user', $3, $4, NULL, $5)",
+        [randomUUID(), attempt.id, input.buyerId, cancellationReason, now],
+      );
+      await insertAuditLogAsync(transaction, {
+        actor: { actorType: "user", actorId: input.buyerId },
+        action: "payout.transfer_cancelled_for_refund",
+        entityType: "payout_transfer_attempt",
+        entityId: attempt.id,
+        before: attempt,
+        after: { ...attempt, status: "cancelled", failureReason: cancellationReason },
+      });
+    }
+    await transaction.execute(
+      "UPDATE payouts SET status = 'held', amount = 0, reason = $1, updated_at = $2 WHERE order_id = $3 AND status IN ('pending', 'eligible', 'held', 'processing', 'failed')",
+      ["Buyer refund request is awaiting finance operations review.", now, before.id],
+    );
     const changed = await transaction.execute(
       "UPDATE orders SET status = 'refund_requested', updated_at = $1 WHERE id = $2 AND status = $3",
       [now, before.id, before.status],
     );
     if (Number(changed.changes) !== 1) throw new BuyerOrderRemedyError("state_changed", "The order changed before the refund request could complete.");
-    await transaction.execute(
-      "UPDATE payouts SET status = 'dispute_held', amount = 0, reason = $1, updated_at = $2 WHERE order_id = $3 AND status IN ('pending', 'eligible', 'held')",
-      ["Buyer refund request is awaiting finance operations review.", now, before.id],
-    );
-    const queuedTransfers = await transaction.query<{ id: string; outbox_command_id: string | null }>(
-      `SELECT id, outbox_command_id FROM payout_transfer_attempts
-       WHERE payout_id IN (SELECT id FROM payouts WHERE order_id = $1) AND status = 'queued'`,
-      [before.id],
-    );
-    for (const attempt of queuedTransfers) {
-      await transaction.execute("UPDATE payout_transfer_attempts SET status = 'cancelled', failure_reason = $1, completed_at = $2, updated_at = $3 WHERE id = $4 AND status = 'queued'", ["Buyer requested a refund before provider delivery.", now, now, attempt.id]);
-      if (attempt.outbox_command_id) await transaction.execute("UPDATE outbox_commands SET status = 'cancelled', error_type = 'RefundRequested', error_message = $1, updated_at = $2 WHERE id = $3 AND status IN ('pending', 'retry')", ["Buyer requested a refund before provider delivery.", now, attempt.outbox_command_id]);
-    }
     const after = await getOrder(transaction, before.id);
     await insertAuditLogAsync(transaction, {
       actor: { actorType: "user", actorId: input.buyerId },
@@ -652,7 +693,70 @@ export async function requestOrderRefundByBuyer(
       after: { order: after, payment, reason, providerRefund: "not_initiated" },
     });
     return { order: after, payment, alreadyApplied: false, providerRefund: "not_initiated" };
-  })));
+    })));
+  });
+}
+
+async function linkedPayoutTransferRows(db: AppDatabase, orderId: string): Promise<LinkedPayoutTransferRow[]> {
+  return await db.query<LinkedPayoutTransferRow>(
+    `SELECT attempt.id, attempt.payout_id, attempt.status, attempt.outbox_command_id, attempt.provider_reference,
+            command.status AS outbox_status, command.attempts AS outbox_attempts,
+            command.provider_reference AS outbox_provider_reference, command.response_json AS outbox_response_json,
+            command.reconciliation_status AS outbox_reconciliation_status, command.lease_owner AS outbox_lease_owner
+     FROM payout_transfer_attempts attempt
+     INNER JOIN payouts payout ON payout.id = attempt.payout_id
+     LEFT JOIN outbox_commands command ON command.id = attempt.outbox_command_id
+     WHERE payout.order_id = $1
+     ORDER BY attempt.created_at, attempt.id`,
+    [orderId],
+  );
+}
+
+function assertRefundPayoutState(
+  payouts: LinkedPayoutRow[],
+  transfers: LinkedPayoutTransferRow[],
+  paymentId: string,
+): LinkedPayoutTransferRow[] {
+  for (const payout of payouts) {
+    if (payout.payment_id !== paymentId) throw new BuyerOrderRemedyError("state_changed", "A linked payout no longer matches the confirmed payment.");
+    const attempts = transfers.filter((attempt) => attempt.payout_id === payout.id);
+    if (payout.status === "paid") throw new BuyerOrderRemedyError("state_changed", "A linked payout is already paid. Provider reconciliation is required before requesting a refund.");
+    if (payout.status === "processing" && attempts.every((attempt) => attempt.status !== "queued")) {
+      throw new BuyerOrderRemedyError("state_changed", "A linked payout is processing without a cancellable queued command. Provider reconciliation is required.");
+    }
+  }
+
+  const cancellable: LinkedPayoutTransferRow[] = [];
+  for (const attempt of transfers) {
+    if (["processing", "reconciling", "paid"].includes(attempt.status)) {
+      throw new BuyerOrderRemedyError("state_changed", `A linked payout transfer is ${attempt.status}. Provider reconciliation is required before requesting a refund.`);
+    }
+    if (attempt.status === "queued") {
+      const provablyUndelivered = Boolean(
+        attempt.outbox_command_id
+        && attempt.outbox_status === "pending"
+        && attempt.outbox_attempts === 0
+        && !attempt.provider_reference
+        && !attempt.outbox_provider_reference
+        && !attempt.outbox_response_json
+        && attempt.outbox_reconciliation_status === "none"
+        && !attempt.outbox_lease_owner
+      );
+      if (!provablyUndelivered) {
+        throw new BuyerOrderRemedyError("state_changed", "A queued payout is no longer provably undelivered. Provider reconciliation is required before requesting a refund.");
+      }
+      cancellable.push(attempt);
+    }
+    if (attempt.status === "cancelled" && attempt.outbox_status !== "cancelled") {
+      throw new BuyerOrderRemedyError("state_changed", "A cancelled payout transfer has inconsistent delivery state. Reconciliation is required.");
+    }
+  }
+  return cancellable;
+}
+
+async function withAdvisoryLocks<T>(db: AppDatabase, keys: string[], action: () => Promise<T>): Promise<T> {
+  const [key, ...remaining] = keys;
+  return key ? await db.withAdvisoryLock(key, () => withAdvisoryLocks(db, remaining, action)) : await action();
 }
 
 export async function transitionOrderStatus(db: AppDatabase, orderId: string, nextStatus: OrderStatus, actor: AuditActor): Promise<OrderRecord> {

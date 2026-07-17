@@ -12,7 +12,7 @@ import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { AmbiguousProviderError, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
 import { platformClearingBalance, recipientSettlementBalance, reverseJournalTransaction } from "../src/finance/ledger";
 import { reconcileFinancialPeriod } from "../src/finance/reconciliation";
-import { createOrderFromVariant, transitionOrderStatus } from "../src/orders";
+import { BuyerOrderRemedyError, createOrderFromVariant, getOrder, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/orders";
 import { getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhook } from "../src/payments";
 import { processPaymentAdjustmentEvent } from "../src/payment-adjustments";
 import { getPayoutTransferAttempt, queuePayoutTransfer } from "../src/payout-execution";
@@ -119,6 +119,75 @@ test("recovers provider success after a local worker crash without creating a se
     assert.equal(fixture.provider.transfers.length, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_events WHERE payout_transfer_attempt_id = $1 AND status = 'paid'", [queued.attempt.id]))?.count, 1);
   });
+});
+
+test("buyer refund cancels only a provably undelivered payout command under the shared locks", async () => {
+  await withExecutablePayout(async (db, fixture) => {
+    const queued = await queuePayoutTransfer(db, { actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider: fixture.provider, transfersEnabled: true });
+    await db.execute("UPDATE orders SET status = 'paid', updated_at = $1 WHERE id = $2", [new Date().toISOString(), fixture.orderId]);
+
+    const refund = await requestOrderRefundByBuyer(db, {
+      orderId: fixture.orderId,
+      buyerId: fixture.buyerId,
+      expectedOrderStatus: "paid",
+      expectedPaymentId: fixture.paymentId,
+      expectedPaymentStatus: "confirmed",
+      reason: "Refund before payout delivery",
+    });
+
+    assert.equal(refund.order.status, "refund_requested");
+    assert.equal((await getPayoutTransferAttempt(db, queued.attempt.id)).status, "cancelled");
+    assert.equal((await getOutboxCommand(db, queued.command.id)).status, "cancelled");
+    const heldPayout = await db.queryOne<{ status: string; amount: number }>("SELECT status, amount FROM payouts WHERE id = $1", [fixture.payoutId]);
+    assert.equal(heldPayout?.status, "held");
+    assert.equal(heldPayout?.amount, 0);
+    assert.equal(fixture.provider.transfers.length, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_events WHERE payout_transfer_attempt_id = $1 AND status = 'cancelled'", [queued.attempt.id]))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_type = 'payout_transfer_attempt' AND entity_id = $1 AND action = 'payout.transfer_cancelled_for_refund'", [queued.attempt.id]))?.count, 1);
+  });
+});
+
+test("buyer refund fails closed for claimed, reconciling, and paid payout transfers", async () => {
+  for (const state of ["processing", "reconciling", "paid"] as const) {
+    await withExecutablePayout(async (db, fixture) => {
+      const queued = await queuePayoutTransfer(db, { actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider: fixture.provider, transfersEnabled: true });
+      if (state === "paid") {
+        await runDurableWorkerOnce(db, handlers(db, fixture.provider), { workerId: "refund-paid-state" });
+      } else {
+        await db.execute(
+          `UPDATE payout_transfer_attempts SET status = $1, provider_reference = $2, started_at = $3, updated_at = $4 WHERE id = $5`,
+          [state, state === "reconciling" ? "TRF_ambiguous" : null, new Date().toISOString(), new Date().toISOString(), queued.attempt.id],
+        );
+        await db.execute(
+          `UPDATE outbox_commands SET status = $1, attempts = 1, reconciliation_status = $2, provider_reference = $3, lease_owner = $4, updated_at = $5 WHERE id = $6`,
+          [state, state === "reconciling" ? "pending" : "none", state === "reconciling" ? "TRF_ambiguous" : null, state === "processing" ? "payout-worker" : null, new Date().toISOString(), queued.command.id],
+        );
+      }
+      await db.execute("UPDATE orders SET status = 'paid', updated_at = $1 WHERE id = $2", [new Date().toISOString(), fixture.orderId]);
+      const before = {
+        order: await getOrder(db, fixture.orderId),
+        attempt: await getPayoutTransferAttempt(db, queued.attempt.id),
+        payout: await getPayout(db, fixture.payoutId),
+      };
+
+      await assert.rejects(
+        () => requestOrderRefundByBuyer(db, {
+          orderId: fixture.orderId,
+          buyerId: fixture.buyerId,
+          expectedOrderStatus: "paid",
+          expectedPaymentId: fixture.paymentId,
+          expectedPaymentStatus: "confirmed",
+          reason: `Refund during ${state} payout`,
+        }),
+        (error) => error instanceof BuyerOrderRemedyError && error.code === "state_changed" && /reconciliation|required/i.test(error.message),
+      );
+
+      assert.equal((await getOrder(db, fixture.orderId)).status, before.order.status);
+      assert.equal((await getPayoutTransferAttempt(db, queued.attempt.id)).status, before.attempt.status);
+      assert.equal((await getPayout(db, fixture.payoutId)).status, before.payout.status);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_type = 'order' AND entity_id = $1 AND action = 'order.refund_requested_by_buyer'", [fixture.orderId]))?.count, 0);
+    });
+  }
 });
 
 test("preserves an ambiguous timeout for reconciliation and later succeeds with the same stable key", async () => {
@@ -374,6 +443,51 @@ test("Postgres serializes payout delivery against a provider dispute", { skip: !
   }
 });
 
+test("Postgres serializes buyer refund confirmation against payout delivery", { skip: !postgresUrl }, async () => {
+  const schema = `neo_payout_refund_${crypto.randomUUID().replaceAll("-", "")}`;
+  const first = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
+  let second: AppDatabase | undefined;
+  try {
+    await runMigrations(first);
+    const fixture = await createExecutableMerchantPayout(first);
+    const queued = await queuePayoutTransfer(first, {
+      actor: { actorType: "user", actorId: fixture.ownerId },
+      payoutId: fixture.payoutId,
+      provider: fixture.provider,
+      transfersEnabled: true,
+    });
+    await first.execute("UPDATE orders SET status = 'paid', updated_at = $1 WHERE id = $2", [new Date().toISOString(), fixture.orderId]);
+    second = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+
+    const [delivery, refund] = await Promise.allSettled([
+      runDurableWorkerOnce(first, handlers(first, fixture.provider), { workerId: "payout-refund-delivery" }),
+      requestOrderRefundByBuyer(second, {
+        orderId: fixture.orderId,
+        buyerId: fixture.buyerId,
+        expectedOrderStatus: "paid",
+        expectedPaymentId: fixture.paymentId,
+        expectedPaymentStatus: "confirmed",
+        reason: "Concurrent refund and payout delivery",
+      }),
+    ]);
+
+    const attempt = await getPayoutTransferAttempt(first, queued.attempt.id);
+    const order = await getOrder(first, fixture.orderId);
+    const command = await getOutboxCommand(first, queued.command.id);
+    assert.equal([delivery, refund].filter((result) => result.status === "fulfilled").length >= 1, true);
+    assert.equal(
+      (attempt.status === "cancelled" && order.status === "refund_requested" && fixture.provider.transfers.length === 0)
+      || (attempt.status === "failed" && command.status === "dead_letter" && order.status === "refund_requested" && fixture.provider.transfers.length === 0)
+      || (attempt.status === "paid" && order.status === "paid" && fixture.provider.transfers.length === 1),
+      true,
+      JSON.stringify({ attemptStatus: attempt.status, attemptFailure: attempt.failureReason, commandStatus: command.status, commandError: command.errorMessage, orderStatus: order.status, providerTransfers: fixture.provider.transfers.length, delivery: delivery.status, refund: refund.status }),
+    );
+  } finally {
+    await first.close();
+    await second?.close();
+  }
+});
+
 function handlers(db: AppDatabase, provider: ReturnType<typeof createMockPayoutProvider>) {
   return createRuntimeWorkerHandlers(db, {
     whatsappProvider: mockWhatsAppProvider,
@@ -390,7 +504,7 @@ function handlers(db: AppDatabase, provider: ReturnType<typeof createMockPayoutP
   });
 }
 
-async function withExecutablePayout(fn: (db: AppDatabase, fixture: { adminId: string; merchantId: string; ownerId: string; paymentId: string; payoutId: string; provider: ReturnType<typeof createMockPayoutProvider>; verificationAttemptId: string }) => Promise<void>): Promise<void> {
+async function withExecutablePayout(fn: (db: AppDatabase, fixture: { adminId: string; buyerId: string; merchantId: string; orderId: string; ownerId: string; paymentId: string; payoutId: string; provider: ReturnType<typeof createMockPayoutProvider>; verificationAttemptId: string }) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-payout-execution-"));
   const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
   try {
@@ -422,7 +536,7 @@ async function createExecutableMerchantPayout(db: AppDatabase) {
   await refreshPayoutVerification(db, { actor: { actorType: "user", actorId: owner.id }, attemptId: verification.attempt.id, encryptionSecret: SECRET, ownerId: merchant.id, ownerType: "merchant", provider });
   await reviewPayoutVerification(db, { actor: { actorType: "admin", actorId: admin.id }, attemptId: verification.attempt.id, decision: "approve", notes: "Execution recipient approved.", ownerId: merchant.id, ownerType: "merchant" });
   assert.equal((await getPayment(db, confirmed.payment.id)).providerFee, 0);
-  return { adminId: admin.id, merchantId: merchant.id, ownerId: owner.id, paymentId: confirmed.payment.id, payoutId: payout.id, provider, verificationAttemptId: verification.attempt.id };
+  return { adminId: admin.id, buyerId: buyer.id, merchantId: merchant.id, orderId: order.id, ownerId: owner.id, paymentId: confirmed.payment.id, payoutId: payout.id, provider, verificationAttemptId: verification.attempt.id };
 }
 
 async function createExecutableCreatorPayout(db: AppDatabase) {

@@ -197,7 +197,10 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
          )
          UPDATE outbox_commands command SET status = 'processing', attempts = command.attempts + 1,
            lease_owner = $3, lease_expires_at = $4, error_type = NULL, error_message = NULL, updated_at = $5
-         FROM candidate WHERE command.id = candidate.id RETURNING command.*`,
+         FROM candidate WHERE command.id = candidate.id
+           AND ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
+             OR (command.status = 'processing' AND command.lease_expires_at <= $2))
+         RETURNING command.*`,
         [now, now, workerId, leaseExpiresAt, now],
       );
       return claimed ? mapOutbox(claimed) : undefined;
