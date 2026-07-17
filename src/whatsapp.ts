@@ -124,7 +124,7 @@ import {
   type CartRecord,
   type OrderRecord,
 } from "./orders";
-import { getPayment, initiatePayment, initiatePaymentAsync, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "./payments";
+import { getPayment, initiatePayment, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "./payments";
 import {
   PendingActionError,
   beginPendingActionExecution,
@@ -4528,22 +4528,20 @@ async function advancePendingOrderConfirmation(
       }),
     });
     const { address, order } = created.value;
-    const queuedPayment = Boolean(input.paymentProvider && input.paymentDeliveryMode === "outbox");
+    const queuedPayment = Boolean(input.paymentProvider);
     const initiated = await executeRegisteredConversationAction({
       tool: "initiate_payment",
       authorization,
       execute: async () => input.paymentProvider
-        ? queuedPayment
-          ? await queuePaymentInitialization(db, {
-              orderId: order.id,
-              method: "payment_link",
-              provider: input.paymentProvider,
-              callbackUrl: input.appUrl ? new URL(`/orders/${order.orderNumber}`, input.appUrl).toString() : undefined,
-              actor: { actorType: "user", actorId: input.user.id },
-              traceId: `whatsapp:${input.event.eventId}`,
-              notification: { chatSessionId: input.session.id, phoneNumber: input.user.phoneNumber, provider: input.provider.name },
-            })
-          : await initiatePaymentAsync(db, { orderId: order.id, method: "payment_link", provider: input.paymentProvider, callbackUrl: input.appUrl ? new URL(`/orders/${order.orderNumber}`, input.appUrl).toString() : undefined, actor: { actorType: "user", actorId: input.user.id } })
+        ? await queuePaymentInitialization(db, {
+            orderId: order.id,
+            method: "payment_link",
+            provider: input.paymentProvider,
+            callbackUrl: input.appUrl ? new URL(`/orders/${order.orderNumber}`, input.appUrl).toString() : undefined,
+            actor: { actorType: "user", actorId: input.user.id },
+            traceId: `whatsapp:${input.event.eventId}`,
+            notification: { chatSessionId: input.session.id, phoneNumber: input.user.phoneNumber, provider: input.provider.name },
+          })
         : await initiatePayment(db, { orderId: order.id, actor: { actorType: "user", actorId: input.user.id } }),
       summarize: (payment) => ({
         authorization: {
@@ -4558,7 +4556,7 @@ async function advancePendingOrderConfirmation(
         orderId: payment.orderId,
         paymentStatus: payment.status,
         provider: payment.provider,
-        providerDelivery: !input.paymentProvider ? "mock" as const : queuedPayment ? "outbox" as const : "inline" as const,
+        providerDelivery: input.paymentProvider ? "outbox" as const : "mock" as const,
       }),
     });
     const payment = initiated.value;

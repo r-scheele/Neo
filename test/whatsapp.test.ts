@@ -9,6 +9,7 @@ import { createProduct, createProductVariant, getProduct, getProductVariant, inv
 import { createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, merchantForOwner, storeForMerchant } from "../src/commerce";
 import { createCreatorProfile } from "../src/creators";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import type { DeliveryMode } from "../src/durable-queue";
 import { createGroupDeal } from "../src/group-deals";
 import {
   type CatalogueAiProvider,
@@ -2417,7 +2418,7 @@ test("commerce write kill switch blocks a valid action without consuming it", as
   });
 });
 
-test("checkout rolls back address, reservation, order, payment, and action claim when payment initiation fails", async () => {
+test("confirmed checkout queues real-provider initialization even when direct delivery is requested", async () => {
   await withWhatsAppDb(async (db) => {
     let providerCalls = 0;
     const failingPaymentProvider: PaymentProvider = {
@@ -2428,19 +2429,17 @@ test("checkout rolls back address, reservation, order, payment, and action claim
         throw new Error("simulated checkout provider failure");
       },
     };
-    const fixture = await stageNativeCheckout(db, { paymentProvider: failingPaymentProvider });
-    const addressesBefore = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses"))?.count;
-    const stockBefore = (await getProductVariant(db, fixture.variant.id)).availableForSale;
-    await assert.rejects(
-      () => fixture.ingest({ eventId: "checkout-payment-failure", providerMessageId: "checkout-payment-failure", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId }),
-      /simulated checkout provider failure/i,
-    );
-    assert.equal(providerCalls, 1);
-    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses"))?.count, addressesBefore);
-    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
-    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
-    assert.equal((await getProductVariant(db, fixture.variant.id)).availableForSale, stockBefore);
-    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [fixture.action!.id]))?.status, "awaiting_confirmation");
+    const fixture = await stageNativeCheckout(db, { paymentProvider: failingPaymentProvider, paymentDeliveryMode: "direct" });
+    const confirmed = await fixture.ingest({ eventId: "checkout-payment-queued", providerMessageId: "checkout-payment-queued", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId });
+
+    assert.equal(providerCalls, 0);
+    assert.ok(confirmed.order && confirmed.payment);
+    assert.match(confirmed.payment.providerReference, /^outbox:/);
+    assert.match(confirmed.outboundMessage?.body ?? "", /preparing the hosted payment link/i);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [fixture.action!.id]))?.status, "completed");
+    const command = await db.queryOne<{ id: string; status: string; action_id: string }>("SELECT id, status, action_id FROM outbox_commands WHERE command_type = 'payment_initialize' AND aggregate_id = $1", [confirmed.order.id]);
+    assert.deepEqual(command && { status: command.status, actionId: command.action_id }, { status: "pending", actionId: confirmed.payment.id });
+    assert.equal((await getProductVariant(db, fixture.variant.id)).reservedQuantity, 2);
   });
 });
 
@@ -5523,7 +5522,7 @@ async function registerSeller(db: AppDatabase): Promise<void> {
 
 async function stageNativeCheckout(
   db: AppDatabase,
-  options: { withPickup?: boolean; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; automatedCommerceWritesEnabled?: boolean; assistantGroundedResponseEnabled?: boolean } = {},
+  options: { withPickup?: boolean; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; paymentDeliveryMode?: DeliveryMode; automatedCommerceWritesEnabled?: boolean; assistantGroundedResponseEnabled?: boolean } = {},
 ) {
   const withPickup = options.withPickup ?? true;
   const logisticsProvider = Object.hasOwn(options, "logisticsProvider") ? options.logisticsProvider : mockLogisticsProvider;
@@ -5549,6 +5548,7 @@ async function stageNativeCheckout(
       addressFlowId: "safety-address-flow",
       logisticsProvider,
       paymentProvider: options.paymentProvider,
+      paymentDeliveryMode: options.paymentDeliveryMode,
       assistantDialoguePolicyEnabled: true,
       automatedCommerceWritesEnabled: options.automatedCommerceWritesEnabled,
       assistantGroundedResponseEnabled: groundedResponseEnabled,

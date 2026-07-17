@@ -9,7 +9,7 @@ import { auditLogsForEntity } from "../src/audit";
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
-import { getOutboxCommand } from "../src/durable-queue";
+import { getOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
 import type { RuntimeEnv } from "../src/env";
 import { createOrderFromVariant, getOrder } from "../src/orders";
 import { reconcileProviderCommandSucceeded } from "../src/provider-runtime";
@@ -333,6 +333,50 @@ test("queued payment initialization uses one stable provider key and persists su
     assert.equal((await paymentForOrder(db, fixture.orderId))?.checkoutUrl, "https://pay.test/stable");
     await deliverPaymentInitializationCommand(db, command, provider);
     assert.equal(calls, 1);
+  });
+});
+
+test("provider success followed by local payment persistence failure reconciles without a second provider effect", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    let providerCalls = 0;
+    const provider: PaymentProvider = {
+      name: "paystack",
+      initiatePayment() {
+        providerCalls += 1;
+        return { providerReference: "paystack-ambiguous-1", method: "payment_link", status: "pending", checkoutUrl: "https://pay.test/ambiguous" };
+      },
+      parseWebhook: mockPaymentProvider.parseWebhook,
+    };
+    const payment = await queuePaymentInitialization(db, {
+      orderId: fixture.orderId,
+      method: "payment_link",
+      provider,
+      actor: { actorType: "user", actorId: fixture.buyerId },
+      traceId: "trace-payment-local-failure",
+    });
+    const commandRow = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE action_id = $1", [payment.id]);
+    assert.ok(commandRow);
+    const failingDb = failNextQueuedPaymentPersistence(db);
+
+    const first = await runDurableWorkerOnce(db, {
+      inbox: () => undefined,
+      outbox: (command) => deliverPaymentInitializationCommand(failingDb, command as Parameters<typeof deliverPaymentInitializationCommand>[1], provider),
+    }, { workerId: "payment-local-failure" });
+
+    assert.equal(providerCalls, 1);
+    assert.equal(first.outbox?.status, "reconciling");
+    assert.equal(first.outbox?.providerReference, "paystack-ambiguous-1");
+    assert.equal((await paymentForOrder(db, fixture.orderId))?.providerReference, `outbox:${commandRow.id}`);
+
+    const recovered = await reconcileProviderCommandSucceeded(db, commandRow.id, {
+      actor: { actorType: "admin", actorId: "ops-1" },
+      note: "Retry the recorded provider result after the local commit failure.",
+    });
+
+    assert.equal(recovered.status, "completed");
+    assert.equal(providerCalls, 1);
+    assert.equal((await paymentForOrder(db, fixture.orderId))?.providerReference, "paystack-ambiguous-1");
+    assert.equal((await paymentForOrder(db, fixture.orderId))?.checkoutUrl, "https://pay.test/ambiguous");
   });
 });
 
@@ -759,6 +803,30 @@ async function withPaymentFixtureAsync(
     await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+function failNextQueuedPaymentPersistence(db: AppDatabase): AppDatabase {
+  let failed = false;
+  let proxy: AppDatabase;
+  proxy = new Proxy(db, {
+    get(target, property, receiver) {
+      if (property === "execute") {
+        return async (sql: string, params?: unknown[]) => {
+          if (!failed && sql.includes("UPDATE payments SET provider_reference")) {
+            failed = true;
+            throw new Error("injected queued payment persistence failure");
+          }
+          return await target.execute(sql, params);
+        };
+      }
+      if (property === "transaction") {
+        return <T>(action: (transaction: AppDatabase) => Promise<T> | T) => target.transaction(() => action(proxy));
+      }
+      const value = Reflect.get(target, property, receiver) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return proxy;
 }
 
 async function withPaymentFixture(
