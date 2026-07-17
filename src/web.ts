@@ -152,6 +152,8 @@ import type { CreatorRecord } from "./creators";
 import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy } from "./seller-orders";
 import { createLogisticsProviderFromEnv, latestPendingShipmentQuote, shipmentForOrder, trackingEventsForShipment, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord, type TrackingEventRecord } from "./shipments";
 import { assignSupportCase, resumeSupportCase, supportQueueItems, type SupportQueueItem } from "./support";
+import { conversationShadowTrace, type ConversationShadowTrace } from "./conversation-shadow";
+import { conversationQualityDashboard, type ConversationQualityDashboard } from "./conversation-quality-operations";
 import { createPrivateUpload, createUploadStorageFromEnv, findPrivateUpload, privateUploadIdFromPath, privateUploadPath, removePrivateUpload, type IncomingUploadFile, type UploadStorage } from "./uploads";
 import { joinSellerWaitlist } from "./waitlist";
 import { createMetaWhatsAppProviderFromEnv, mockWhatsAppProvider, sendWhatsAppMessage, type WhatsAppProvider } from "./whatsapp";
@@ -712,6 +714,20 @@ async function adminWebResponse(
 
   if (parts.length === 1 && method === "GET") {
     return session ? htmlResponse(renderAdminDashboardPage(await adminDashboardPage(db, url.searchParams.get("q") ?? ""), session)) : htmlResponse(renderAdminClaimPage());
+  }
+
+  if (parts.length === 2 && parts[1] === "conversation-traces" && method === "GET") {
+    if (!session) return htmlResponse(renderAdminClaimPage());
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    const chatSessionId = url.searchParams.get("sessionId")?.trim() ?? "";
+    const trace = chatSessionId ? await conversationShadowTrace(db, chatSessionId) : undefined;
+    return htmlResponse(renderAdminConversationTracePage({ chatSessionId, trace }, session));
+  }
+
+  if (parts.length === 2 && parts[1] === "conversation-quality" && method === "GET") {
+    if (!session) return htmlResponse(renderAdminClaimPage());
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    return htmlResponse(renderAdminConversationQualityPage(await conversationQualityDashboard(db), session));
   }
 
   if (parts.length === 2 && parts[1] === "payout-verification") {
@@ -3234,8 +3250,10 @@ function adminSection(title: string, cards: string[], empty: string): string {
   `;
 }
 
-function adminSidebar(active: "overview" | "verification" | "payout-verification" | "payout-execution" | "financial-reconciliation" | "payment-adjustments" | "reconciliation" | "disputes" | "risk" | "privacy" | "support"): string {
-  const link = (href: string, key: "overview" | "verification" | "payout-verification" | "payout-execution" | "financial-reconciliation" | "payment-adjustments" | "reconciliation" | "disputes" | "risk" | "privacy" | "support", label: string) =>
+type AdminSidebarSection = "overview" | "verification" | "payout-verification" | "payout-execution" | "financial-reconciliation" | "payment-adjustments" | "reconciliation" | "disputes" | "risk" | "privacy" | "support" | "conversation-quality" | "conversation-traces";
+
+function adminSidebar(active: AdminSidebarSection): string {
+  const link = (href: string, key: AdminSidebarSection, label: string) =>
     `<a href="${href}"${active === key ? ` aria-current="page"` : ""}>${label}</a>`;
 
   return `
@@ -3252,8 +3270,83 @@ function adminSidebar(active: "overview" | "verification" | "payout-verification
       ${link("/admin/risk", "risk", "Risk holds")}
       ${link("/admin/privacy", "privacy", "Privacy requests")}
       ${link("/admin/support", "support", "Support queue")}
+      ${link("/admin/conversation-quality", "conversation-quality", "Conversation quality")}
+      ${link("/admin/conversation-traces", "conversation-traces", "Conversation traces")}
     </aside>
   `;
+}
+
+export function renderAdminConversationQualityPage(page: ConversationQualityDashboard, session: AdminSessionContext): string {
+  const signalCards = Object.entries(page.signals).map(([signal, count]) => sellerMetric(titleCase(signal.replaceAll("_", " ")), String(count))).join("");
+  const alertCards = page.alerts.map((alert) => `
+    <article class="seller-order-card">
+      <div class="section-head"><div><h3>${escapeHtml(titleCase(alert.signal.replaceAll("_", " ")))}</h3><p>${escapeHtml(titleCase(alert.severity))} · ${escapeHtml(titleCase(alert.status))}</p></div><span class="order-status">${alert.observed} / ${alert.threshold}</span></div>
+      <p>Last triggered ${escapeHtml(formatDateTime(alert.lastTriggeredAt))}${alert.resolvedAt ? ` · resolved ${escapeHtml(formatDateTime(alert.resolvedAt))}` : ""}.</p>
+    </article>`).join("");
+  const layerCards = page.failureLayers.map((cluster) => `
+    <article class="seller-order-card"><div class="section-head"><div><h3>${escapeHtml(titleCase(cluster.firstFailureLayer.replaceAll("_", " ")))}</h3><p>${cluster.approvedCount} approved · ${cluster.regressionIntakeCount} in regression intake</p></div><span class="order-status">${cluster.count}</span></div></article>`).join("");
+  return pageShell(
+    "Neo conversation quality",
+    `<main class="seller-shell">
+      ${adminSidebar("conversation-quality")}
+      <section class="seller-main">
+        <div class="seller-topline">
+          <div><p class="eyebrow">Assistant operations</p><h1>Conversation quality</h1><p class="lede">Durable ${page.windowHours}-hour signals for loops, stale constraints, failed no-result recovery, corrections, tool/provider errors, escalation eligibility, and handoff SLA.</p></div>
+          <div class="seller-status"><span>${escapeHtml(titleCase(session.role))}</span><span>Read-only dashboard</span></div>
+        </div>
+        <section class="seller-metrics" aria-label="Conversation quality signals">${signalCards}</section>
+        <section class="seller-metrics" aria-label="Conversation grading totals">
+          ${sellerMetric("Grading queued", String(page.grading.queued))}
+          ${sellerMetric("Grading failed", String(page.grading.failed))}
+          ${sellerMetric("Grading reviewed", String(page.grading.reviewed))}
+          ${sellerMetric("Approved regressions", String(page.grading.approvedRegressionIntake))}
+        </section>
+        <section class="seller-panel"><div class="section-head"><div><h2>Alerts</h2><p>Deduplicated alert state; evaluation runs through the quality operations command.</p></div></div><div class="seller-order-list">${alertCards || `<p class="empty">No conversation quality alerts have been recorded.</p>`}</div></section>
+        <section class="seller-panel"><div class="section-head"><div><h2>First-failure layers</h2><p>Clusters from the versioned reviewer rubric and human-approved regression intake.</p></div></div><div class="seller-order-list">${layerCards || `<p class="empty">No graded failures have been clustered.</p>`}</div></section>
+      </section>
+    </main>`,
+  );
+}
+
+export function renderAdminConversationTracePage(
+  page: { chatSessionId: string; trace?: ConversationShadowTrace },
+  session: AdminSessionContext,
+): string {
+  const trace = page.trace;
+  const traceSections = trace ? [
+    ["Session", trace.session],
+    ["Integrity", trace.integrityIssues.length ? trace.integrityIssues : [{ status: "ok" }]],
+    ["Goals", trace.goals],
+    ["Constraints", trace.constraints],
+    ["Outcomes", trace.outcomes],
+    ["References", trace.references],
+    ["Response compositions", trace.responseCompositions],
+    ["Redacted transcript", trace.messages],
+  ].map(([title, value]) => `
+    <section class="seller-panel">
+      <div class="section-head"><div><h2>${escapeHtml(String(title))}</h2></div></div>
+      <pre>${escapeHtml(JSON.stringify(value, null, 2))}</pre>
+    </section>
+  `).join("") : page.chatSessionId
+    ? `<p class="empty">No conversation exists for that exact session ID.</p>`
+    : `<p class="empty">Enter an exact session ID to inspect its redacted shadow trace.</p>`;
+  return pageShell(
+    "Neo conversation traces",
+    `<main class="seller-shell">
+      ${adminSidebar("conversation-traces")}
+      <section class="seller-main">
+        <div class="seller-topline">
+          <div><p class="eyebrow">Operations diagnostics</p><h1>Conversation traces</h1><p class="lede">Inspect versioned goals, constraints, outcomes, and references. Message content and account identifiers are redacted.</p></div>
+          <div class="seller-status"><span>${escapeHtml(titleCase(session.role))}</span><span>Step-up active</span></div>
+        </div>
+        <form class="seller-panel catalogue-form" method="get" action="/admin/conversation-traces">
+          <label>Exact session ID <input name="sessionId" value="${escapeAttr(page.chatSessionId)}" autocomplete="off"></label>
+          <button class="primary" type="submit">Inspect trace</button>
+        </form>
+        ${traceSections}
+      </section>
+    </main>`,
+  );
 }
 
 function renderAdminFinancialReconciliationPage(

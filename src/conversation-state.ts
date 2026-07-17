@@ -2,16 +2,24 @@ import { randomUUID } from "node:crypto";
 
 import { formatNigerianPriceConstraint, stripNigerianPriceConstraint } from "./commerce-language";
 import type { AppDatabase } from "./db";
+import type { GroundedBuyerDiscoveryResponse } from "./conversation-response";
 
 export const CONVERSATION_INTENT_TYPES = [
   "search_products",
+  "search_group_deals",
   "select_product",
   "modify_cart",
   "ask_product_question",
   "ask_delivery_question",
   "ask_trust_question",
+  "read_buyer_pre_action",
   "start_checkout",
   "track_order",
+  "read_seller_orders",
+  "read_seller_payouts",
+  "read_seller_customers",
+  "read_seller_workspace_status",
+  "read_seller_products",
   "cancel_order",
   "seller_action",
   "privacy_request",
@@ -23,12 +31,23 @@ export type ConversationIntentType = (typeof CONVERSATION_INTENT_TYPES)[number];
 
 export const CONVERSATION_TOOL_NAMES = [
   "search_products",
+  "search_active_group_deals",
   "get_product_details",
   "check_inventory",
   "get_delivery_options",
   "get_seller_reputation",
+  "get_buyer_saved_cart",
+  "get_buyer_pending_checkout",
   "create_order",
   "get_order_status",
+  "list_seller_orders",
+  "get_seller_order",
+  "get_seller_payout_summary",
+  "list_seller_customers",
+  "get_seller_customer",
+  "get_seller_workspace_status",
+  "list_seller_catalogue",
+  "get_seller_product_draft",
   "initiate_payment",
   "cancel_order",
   "request_refund",
@@ -126,12 +145,17 @@ export type ConversationDecisionTrace = {
   requiresConfirmation: boolean;
   confirmationProvided: boolean;
   responsePlan: string;
+  semanticDelta?: import("./conversation-policy").SemanticTurnDelta;
+  dialoguePolicyVersion?: string;
+  dialoguePolicyApplied?: boolean;
+  dialoguePolicyRejections?: string[];
 };
 
 export type ConversationFailureCategory =
   | "intent_error"
   | "state_loss"
   | "tool_error"
+  | "model_error"
   | "hallucination"
   | "repetition"
   | "unsafe_action"
@@ -154,12 +178,24 @@ export type ConversationQualityReview = {
   requestedUnnecessaryInformation: boolean;
   confirmationHandled: boolean;
   firstFailurePoint?: string;
+  firstFailureLayer?: ConversationFailureLayer;
+  rubricVersion?: string;
   failureLabels: string[];
   suggestedTestCase?: unknown;
   proposedPromptChange?: string;
   status: "pending" | "approved" | "rejected";
   createdAt: string;
 };
+
+export type ConversationFailureLayer =
+  | "context"
+  | "interpretation"
+  | "policy"
+  | "tool_plan"
+  | "tool"
+  | "composition"
+  | "delivery"
+  | "user_abandonment";
 
 export type ConversationReviewCase = {
   decisionId: string;
@@ -358,6 +394,7 @@ export async function insertConversationDecision(
     previousState: CommerceSessionState;
     nextState: CommerceSessionState;
     toolResults: unknown;
+    responseComposition?: GroundedBuyerDiscoveryResponse;
     failures: ConversationFailureCategory[];
     now: string;
   },
@@ -367,8 +404,11 @@ export async function insertConversationDecision(
       id, chat_session_id, message_event_id, planner, provider_response_id, primary_intent,
       confidence, intents_json, entities_json, proposed_state_changes_json, required_tools_json,
       missing_information_json, requires_confirmation, response_plan, previous_state_json,
-      confirmation_provided, next_state_json, tool_results_json, failure_flags_json, created_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
+      confirmation_provided, next_state_json, tool_results_json, failure_flags_json, created_at,
+      semantic_delta_json, dialogue_policy_version, dialogue_policy_applied, dialogue_policy_rejections_json,
+      response_composer_version, response_composition_json
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+      $21, $22, $23, $24, $25, $26)`,
     [input.trace.id,
     input.chatSessionId,
     input.messageEventId,
@@ -388,7 +428,13 @@ export async function insertConversationDecision(
     JSON.stringify(input.nextState),
     JSON.stringify(input.toolResults),
     JSON.stringify(input.failures),
-    input.now],
+    input.now,
+    input.trace.semanticDelta ? JSON.stringify(input.trace.semanticDelta) : null,
+    input.trace.dialoguePolicyVersion ?? null,
+    input.trace.dialoguePolicyApplied ? 1 : 0,
+    JSON.stringify(input.trace.dialoguePolicyRejections ?? []),
+    input.responseComposition?.version ?? null,
+    input.responseComposition ? JSON.stringify(input.responseComposition) : null],
   );
 
   for (const category of input.failures) {
@@ -406,8 +452,8 @@ export async function recordConversationQualityReview(db: AppDatabase, review: C
       id, decision_id, reviewer_provider, reviewer_model, understood_user, preserved_state,
       used_correct_tools, unsupported_claims, advanced_transaction, requested_unnecessary_information,
       confirmation_handled, first_failure_point, failure_labels_json, suggested_test_case_json,
-      proposed_prompt_change, status, created_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+      proposed_prompt_change, status, created_at, rubric_version, first_failure_layer
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
     [review.id,
     review.decisionId,
     review.reviewerProvider,
@@ -424,7 +470,9 @@ export async function recordConversationQualityReview(db: AppDatabase, review: C
     review.suggestedTestCase === undefined ? null : JSON.stringify(review.suggestedTestCase),
     review.proposedPromptChange ?? null,
     review.status,
-    review.createdAt],
+    review.createdAt,
+    review.rubricVersion ?? null,
+    review.firstFailureLayer ?? null],
   );
 }
 
@@ -463,6 +511,14 @@ export async function recordConversationProcessingFailure(
 }
 
 export async function pendingConversationReviewCases(db: AppDatabase, limit = 100): Promise<ConversationReviewCase[]> {
+  return conversationReviewCases(db, limit, true);
+}
+
+export async function unreviewedConversationReviewCases(db: AppDatabase, limit = 500): Promise<ConversationReviewCase[]> {
+  return conversationReviewCases(db, limit, false);
+}
+
+async function conversationReviewCases(db: AppDatabase, limit: number, failuresOnly: boolean): Promise<ConversationReviewCase[]> {
   const rows = await db.query<{
     id: string;
     primary_intent: string;
@@ -492,7 +548,7 @@ export async function pendingConversationReviewCases(db: AppDatabase, limit = 10
      JOIN message_events AS messages ON messages.id = decisions.message_event_id
      LEFT JOIN conversation_quality_reviews AS reviews ON reviews.decision_id = decisions.id
      WHERE reviews.id IS NULL
-       AND decisions.failure_flags_json <> '[]'
+       ${failuresOnly ? "AND decisions.failure_flags_json <> '[]'" : ""}
      ORDER BY decisions.created_at ASC
      LIMIT $1`,
     [Math.max(1, Math.min(500, Math.trunc(limit)))],

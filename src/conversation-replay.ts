@@ -1,0 +1,345 @@
+import { createHash, randomUUID } from "node:crypto";
+
+import type { AppDatabase } from "./db";
+import { redactConversationText } from "./conversation-shadow";
+
+export const CONVERSATION_REPLAY_SCHEMA_VERSION = "neo-conversation-replay-v1" as const;
+export const CONVERSATION_CONTEXT_SCHEMA_VERSION = "neo-conversation-context-v1" as const;
+export const CONVERSATION_RUNTIME_VERSION = "neo-conversation-runtime-v1" as const;
+export const DEFAULT_APPLICATION_RELEASE = "neo-app@0.1.0" as const;
+
+export type ConversationReplayEnvelope = {
+  schemaVersion: typeof CONVERSATION_REPLAY_SCHEMA_VERSION;
+  decisionId: string;
+  chatSessionId: string;
+  messageEventId: string;
+  createdAt: string;
+  versions: {
+    applicationRelease: string;
+    runtime: typeof CONVERSATION_RUNTIME_VERSION;
+    context: typeof CONVERSATION_CONTEXT_SCHEMA_VERSION;
+    stateSchema: number;
+    plannerProvider: string;
+    plannerModel: string;
+    plannerPrompt: string;
+    plannerSchema: string;
+    semanticSchema?: string;
+    dialoguePolicy?: string;
+    toolRegistry: string;
+    responseComposer?: string;
+    candidateAdapter?: string;
+  };
+  context: {
+    message: {
+      body?: string;
+      messageType: string;
+      hasMedia: boolean;
+      referredProduct: boolean;
+      catalogueCart: boolean;
+      flowType?: string;
+    };
+    plannerInput: unknown;
+  };
+  planner: {
+    proposedOutput: unknown;
+    effectiveOutput: unknown;
+    providerResponseId?: string;
+  };
+  decision: {
+    primaryIntent: string;
+    confidence: number;
+    trace: unknown;
+    previousState: unknown;
+    nextState: unknown;
+    failures: string[];
+  };
+  tools: {
+    compiledPlan: unknown;
+    trace: unknown;
+  };
+  response: {
+    state: string;
+    composition?: unknown;
+    message?: {
+      messageType: string;
+      body?: string;
+      hasMedia: boolean;
+    };
+  };
+  metrics: {
+    plannerLatencyMs: number;
+    totalLatencyMs: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+    costUsd?: number;
+  };
+  integritySha256: string;
+};
+
+export type ConversationReplayTrace = {
+  schemaVersion: typeof CONVERSATION_REPLAY_SCHEMA_VERSION;
+  chatSessionId: string;
+  turns: ConversationReplayEnvelope[];
+};
+
+export type ConversationReplayLayer =
+  | "context"
+  | "interpretation"
+  | "policy"
+  | "tool_plan"
+  | "tool"
+  | "composition"
+  | "delivery"
+  | "versions";
+
+export type ConversationReplayDiff = {
+  equal: boolean;
+  productionTurns: number;
+  candidateTurns: number;
+  firstDifference?: { turn: number; layer: ConversationReplayLayer };
+  differences: Array<{ turn: number; layer: ConversationReplayLayer }>;
+};
+
+type RecordReplayEnvelopeInput = Omit<ConversationReplayEnvelope, "schemaVersion" | "integritySha256">;
+
+export async function recordConversationReplayEnvelope(
+  db: AppDatabase,
+  input: RecordReplayEnvelopeInput,
+): Promise<ConversationReplayEnvelope> {
+  const envelope = createConversationReplayEnvelope(input);
+  try {
+    await db.execute(
+      `INSERT INTO conversation_replay_envelopes (
+         id, decision_id, chat_session_id, message_event_id, schema_version, application_release,
+         planner_model, dialogue_policy_version, tool_registry_version, response_composer_version,
+         envelope_json, integrity_sha256, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+      [randomUUID(), envelope.decisionId, envelope.chatSessionId, envelope.messageEventId,
+      envelope.schemaVersion, envelope.versions.applicationRelease, envelope.versions.plannerModel,
+      envelope.versions.dialoguePolicy ?? null, envelope.versions.toolRegistry,
+      envelope.versions.responseComposer ?? null, JSON.stringify(envelope), envelope.integritySha256,
+      envelope.createdAt],
+    );
+  } catch (error) {
+    const references = await db.queryOne<{ decision_id: string | null; session_id: string | null; message_id: string | null }>(
+      `SELECT decisions.id AS decision_id, sessions.id AS session_id, messages.id AS message_id
+       FROM conversation_decisions decisions
+       LEFT JOIN chat_sessions sessions ON sessions.id = $2
+       LEFT JOIN message_events messages ON messages.id = $3
+       WHERE decisions.id = $1`,
+      [envelope.decisionId, envelope.chatSessionId, envelope.messageEventId],
+    );
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Conversation replay envelope insert failed (${message}); references=${JSON.stringify(references ?? {})}.`, { cause: error });
+  }
+  return envelope;
+}
+
+export function createConversationReplayEnvelope(
+  input: RecordReplayEnvelopeInput,
+): ConversationReplayEnvelope {
+  const redacted = redactConversationReplayEvidence({
+    ...input,
+    schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION,
+  }) as Omit<ConversationReplayEnvelope, "integritySha256">;
+  const integritySha256 = sha256(stableJson(redacted));
+  return { ...redacted, integritySha256 };
+}
+
+export function redactConversationReplayEvidence(value: unknown): unknown {
+  return redactReplayValue(value);
+}
+
+export async function loadConversationReplayTrace(
+  db: AppDatabase,
+  chatSessionId: string,
+): Promise<ConversationReplayTrace> {
+  const rows = await db.query<{ envelope_json: string }>(
+    `SELECT envelope_json FROM conversation_replay_envelopes
+     WHERE chat_session_id = $1 ORDER BY created_at ASC, id ASC`,
+    [chatSessionId],
+  );
+  const turns = rows.map((row) => parseConversationReplayEnvelope(row.envelope_json));
+  if (turns.some((turn) => turn.chatSessionId !== chatSessionId)) {
+    throw new Error("Conversation replay trace contains a cross-session envelope.");
+  }
+  return { schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId, turns };
+}
+
+export function replayConversationTrace(trace: ConversationReplayTrace): ConversationReplayTrace {
+  if (trace.schemaVersion !== CONVERSATION_REPLAY_SCHEMA_VERSION) {
+    throw new Error(`Unsupported conversation replay schema: ${String(trace.schemaVersion)}`);
+  }
+  const turns = trace.turns.map((turn) => parseConversationReplayEnvelope(JSON.stringify(turn)));
+  if (turns.some((turn) => turn.chatSessionId !== trace.chatSessionId)) {
+    throw new Error("Conversation replay trace contains a cross-session envelope.");
+  }
+  return { schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId: trace.chatSessionId, turns };
+}
+
+export function diffConversationReplayTraces(
+  production: ConversationReplayTrace,
+  candidate: ConversationReplayTrace,
+): ConversationReplayDiff {
+  const left = replayConversationTrace(production);
+  const right = replayConversationTrace(candidate);
+  const differences: ConversationReplayDiff["differences"] = [];
+  const turnCount = Math.max(left.turns.length, right.turns.length);
+
+  for (let index = 0; index < turnCount; index += 1) {
+    const productionTurn = left.turns[index];
+    const candidateTurn = right.turns[index];
+    if (!productionTurn || !candidateTurn) {
+      differences.push({ turn: index + 1, layer: "context" });
+      continue;
+    }
+    for (const layer of changedLayers(productionTurn, candidateTurn)) {
+      differences.push({ turn: index + 1, layer });
+    }
+  }
+
+  return {
+    equal: differences.length === 0,
+    productionTurns: left.turns.length,
+    candidateTurns: right.turns.length,
+    firstDifference: differences[0],
+    differences,
+  };
+}
+
+export function parseConversationReplayEnvelope(value: string): ConversationReplayEnvelope {
+  const parsed = JSON.parse(value) as ConversationReplayEnvelope;
+  if (parsed.schemaVersion !== CONVERSATION_REPLAY_SCHEMA_VERSION) {
+    throw new Error(`Unsupported conversation replay envelope schema: ${String(parsed.schemaVersion)}`);
+  }
+  const { integritySha256, ...unsigned } = parsed;
+  if (!integritySha256 || sha256(stableJson(unsigned)) !== integritySha256) {
+    throw new Error(`Conversation replay envelope ${parsed.decisionId ?? "<unknown>"} failed its integrity check.`);
+  }
+  return parsed;
+}
+
+function changedLayers(
+  production: ConversationReplayEnvelope,
+  candidate: ConversationReplayEnvelope,
+): ConversationReplayLayer[] {
+  const changes: ConversationReplayLayer[] = [];
+  if (!same(production.context, candidate.context)) changes.push("context");
+  if (!same(
+    { planner: plannerBehavior(production.planner), intent: production.decision.primaryIntent, confidence: production.decision.confidence },
+    { planner: plannerBehavior(candidate.planner), intent: candidate.decision.primaryIntent, confidence: candidate.decision.confidence },
+  )) changes.push("interpretation");
+  if (!same(
+    { trace: decisionBehavior(production.decision.trace), previousState: production.decision.previousState, nextState: production.decision.nextState, failures: production.decision.failures },
+    { trace: decisionBehavior(candidate.decision.trace), previousState: candidate.decision.previousState, nextState: candidate.decision.nextState, failures: candidate.decision.failures },
+  )) changes.push("policy");
+  if (!same(production.tools.compiledPlan, candidate.tools.compiledPlan)) changes.push("tool_plan");
+  if (!same(production.tools.trace, candidate.tools.trace)) changes.push("tool");
+  if (!same(production.response.composition, candidate.response.composition)) changes.push("composition");
+  if (!same(
+    { state: production.response.state, message: production.response.message },
+    { state: candidate.response.state, message: candidate.response.message },
+  )) changes.push("delivery");
+  if (!same(production.versions, candidate.versions)) changes.push("versions");
+  return changes;
+}
+
+function plannerBehavior(planner: ConversationReplayEnvelope["planner"]): unknown {
+  return {
+    proposedOutput: omitTopLevelKeys(planner.proposedOutput, ["providerResponseId", "providerUsage"]),
+    effectiveOutput: omitTopLevelKeys(planner.effectiveOutput, ["providerResponseId", "providerUsage"]),
+  };
+}
+
+function decisionBehavior(trace: unknown): unknown {
+  return omitTopLevelKeys(trace, ["id", "providerResponseId"]);
+}
+
+function omitTopLevelKeys(value: unknown, keys: string[]): unknown {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+  const omitted = new Set(keys);
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([key]) => !omitted.has(key)));
+}
+
+function redactReplayValue(value: unknown, key = ""): unknown {
+  if (value === null || value === undefined || typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    if (isFullyRedactedKey(key)) return `[redacted-${redactionLabel(key)}]`;
+    if (isStructuralReplayString(key, value)) return value;
+    return redactConversationText(redactUrlSecrets(value));
+  }
+  if (Array.isArray(value)) return value.map((item) => redactReplayValue(item, key));
+  if (typeof value === "object") {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([childKey, childValue]) => [
+      childKey,
+      redactReplayValue(childValue, childKey),
+    ]));
+  }
+  return String(value);
+}
+
+function isStructuralReplayString(key: string, value: string): boolean {
+  const normalized = key.replaceAll(/[^a-z]/gi, "").toLowerCase();
+  return normalized === "id"
+    || normalized.endsWith("id")
+    || normalized.endsWith("ids")
+    || normalized.endsWith("version")
+    || normalized.endsWith("schema")
+    || normalized.endsWith("release")
+    || normalized.endsWith("createdat")
+    || normalized.endsWith("updatedat")
+    || normalized.endsWith("completedat")
+    || normalized.endsWith("expiresat")
+    || /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(value)
+    || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(value);
+}
+
+function isFullyRedactedKey(key: string): boolean {
+  return /(?:phone|email|password|secret|token|otp|accountnumber|nin|bvn|mediaurl|recipientname|addressline)/i.test(key.replaceAll(/[^a-z]/gi, ""));
+}
+
+function redactionLabel(key: string): string {
+  const normalized = key.replaceAll(/[^a-z]/gi, "").toLowerCase();
+  if (normalized.includes("phone")) return "phone";
+  if (normalized.includes("email")) return "email";
+  if (normalized.includes("media")) return "media";
+  if (normalized.includes("account")) return "account";
+  if (normalized.includes("address") || normalized.includes("recipient")) return "address";
+  return "secret";
+}
+
+function redactUrlSecrets(value: string): string {
+  return value.replace(/https?:\/\/[^\s]+/gi, (candidate) => {
+    try {
+      const url = new URL(candidate);
+      url.search = "";
+      url.hash = "";
+      return url.toString();
+    } catch {
+      return "[redacted-url]";
+    }
+  });
+}
+
+function same(left: unknown, right: unknown): boolean {
+  return stableJson(left) === stableJson(right);
+}
+
+function stableJson(value: unknown): string {
+  return JSON.stringify(sortValue(value));
+}
+
+function sortValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortValue);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => [key, sortValue(item)]));
+  }
+  return value;
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}

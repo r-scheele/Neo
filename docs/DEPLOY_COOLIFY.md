@@ -29,6 +29,7 @@ Required production values:
 
 ```dotenv
 APP_ENV=production
+APPLICATION_RELEASE=neo-app@0.1.0-<git-commit>
 PUBLIC_SITE_URL=https://shopwithneo.com
 APP_URL=https://app.shopwithneo.com
 API_URL=https://api.shopwithneo.com

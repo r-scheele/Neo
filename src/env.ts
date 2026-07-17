@@ -7,6 +7,7 @@ export type ProviderDeliveryMode = "direct" | "outbox";
 
 export type RuntimeEnv = {
   APP_ENV: AppEnv;
+  APPLICATION_RELEASE?: string;
   APP_URL: string;
   PUBLIC_SITE_URL?: string;
   API_URL?: string;
@@ -23,6 +24,8 @@ export type RuntimeEnv = {
   CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED?: boolean;
   PAYOUT_TRANSFERS_ENABLED?: boolean;
   PAYMENT_REFUNDS_ENABLED?: boolean;
+  ASSISTANT_DIALOGUE_POLICY_ENABLED?: boolean;
+  ASSISTANT_GROUNDED_RESPONSE_ENABLED?: boolean;
   PROVIDER_CERTIFICATION_ENVIRONMENT?: string;
   META_CREDENTIAL_VERSION?: string;
   PAYMENT_CREDENTIAL_VERSION?: string;
@@ -95,6 +98,7 @@ const BOOLEAN_FIELDS = [
 type BooleanField = (typeof BOOLEAN_FIELDS)[number];
 
 const OPTIONAL_STRING_FIELDS = [
+  "APPLICATION_RELEASE",
   "AUTH_SESSION_SECRET",
   "AUTH_OTP_PEPPER",
   "PAYMENT_PROVIDER",
@@ -194,6 +198,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const closedBetaSandboxPayoutsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED, false, "CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED", issues);
   const payoutTransfersEnabled = readBoolean(source.PAYOUT_TRANSFERS_ENABLED, false, "PAYOUT_TRANSFERS_ENABLED", issues);
   const paymentRefundsEnabled = readBoolean(source.PAYMENT_REFUNDS_ENABLED, false, "PAYMENT_REFUNDS_ENABLED", issues);
+  const assistantDialoguePolicyEnabled = readBoolean(source.ASSISTANT_DIALOGUE_POLICY_ENABLED, false, "ASSISTANT_DIALOGUE_POLICY_ENABLED", issues);
+  const assistantGroundedResponseEnabled = readBoolean(source.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false, "ASSISTANT_GROUNDED_RESPONSE_ENABLED", issues);
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
   const defaultDeliveryMode: ProviderDeliveryMode = appEnv === "production" ? "outbox" : "direct";
   const whatsappDeliveryMode = readEnum(source.WHATSAPP_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "WHATSAPP_DELIVERY_MODE", issues);
@@ -217,6 +223,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED: closedBetaSandboxPayoutsEnabled,
     PAYOUT_TRANSFERS_ENABLED: payoutTransfersEnabled,
     PAYMENT_REFUNDS_ENABLED: paymentRefundsEnabled,
+    ASSISTANT_DIALOGUE_POLICY_ENABLED: assistantDialoguePolicyEnabled,
+    ASSISTANT_GROUNDED_RESPONSE_ENABLED: assistantGroundedResponseEnabled,
     PROCESS_ROLE: processRole,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
@@ -284,6 +292,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   }
   if (env.PROVIDER_CERTIFICATION_ENVIRONMENT && !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(env.PROVIDER_CERTIFICATION_ENVIRONMENT)) {
     issues.push("PROVIDER_CERTIFICATION_ENVIRONMENT must be a non-secret deployment label.");
+  }
+  if (env.APPLICATION_RELEASE && (!/^[A-Za-z0-9][A-Za-z0-9@._:/+-]*$/.test(env.APPLICATION_RELEASE) || env.APPLICATION_RELEASE.length > 120)) {
+    issues.push("APPLICATION_RELEASE must be a non-secret immutable build or commit label.");
   }
 
   if (!env.MOCK_WHATSAPP_PROVIDER) {

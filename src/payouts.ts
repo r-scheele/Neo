@@ -71,6 +71,14 @@ export type PayoutLedger = {
   totals: Partial<Record<PayoutStatus, number>>;
 };
 
+export type MerchantPayoutReadSnapshot = {
+  currency: "NGN";
+  itemCount: number;
+  totals: Partial<Record<PayoutStatus, number>>;
+  heldBalance: number;
+  availableBalance: number;
+};
+
 export { calculateCreatorCommission } from "./finance/ledger";
 
 export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: string): Promise<PayoutLedger> {
@@ -95,6 +103,53 @@ export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: strin
   return {
     items,
     totals: payoutTotals(items),
+  };
+}
+
+export async function merchantPayoutReadSnapshot(db: AppDatabase, merchantId: string): Promise<MerchantPayoutReadSnapshot> {
+  const payoutRows = await db.query<{ status: PayoutStatus; amount: number; item_count: number }>(
+    `SELECT status, COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS item_count
+     FROM payouts
+     WHERE recipient_type = 'merchant' AND recipient_id = $1 AND currency = 'NGN'
+     GROUP BY status`,
+    [merchantId],
+  );
+  const balanceRows = await db.query<{ account_code: string; balance: number }>(
+    `SELECT financial_accounts.account_code,
+            COALESCE(SUM(CASE WHEN financial_journal_entries.direction = 'credit'
+                              THEN financial_journal_entries.amount ELSE -financial_journal_entries.amount END), 0) AS balance
+     FROM financial_journal_entries
+     INNER JOIN financial_accounts ON financial_accounts.id = financial_journal_entries.account_id
+     WHERE financial_accounts.owner_type = 'merchant'
+       AND financial_accounts.owner_id = $1
+       AND financial_accounts.currency = 'NGN'
+       AND financial_accounts.account_code IN ('merchant_payable_held', 'merchant_payable_available')
+     GROUP BY financial_accounts.account_code`,
+    [merchantId],
+  );
+  const totals: Partial<Record<PayoutStatus, number>> = {};
+  let itemCount = 0;
+  for (const row of payoutRows) {
+    assertPayoutStatus(row.status);
+    const amount = Number(row.amount);
+    const count = Number(row.item_count);
+    if (!Number.isSafeInteger(amount) || amount < 0 || !Number.isSafeInteger(count) || count < 0) {
+      throw new Error("Persisted payout ledger totals are invalid.");
+    }
+    totals[row.status] = amount;
+    itemCount += count;
+  }
+  const balance = (accountCode: string): number => {
+    const amount = Number(balanceRows.find((row) => row.account_code === accountCode)?.balance ?? 0);
+    if (!Number.isSafeInteger(amount) || amount < 0) throw new Error("Persisted merchant settlement balance is invalid.");
+    return amount;
+  };
+  return {
+    currency: "NGN",
+    itemCount,
+    totals,
+    heldBalance: balance("merchant_payable_held"),
+    availableBalance: balance("merchant_payable_available"),
   };
 }
 

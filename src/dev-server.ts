@@ -66,6 +66,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     paymentProvider,
     logisticsProvider,
     conversationPlanner: createConversationPlannerFromEnv(env) ?? mockConversationPlanner,
+    applicationRelease: env.APPLICATION_RELEASE,
     whatsappDeliveryMode: env.WHATSAPP_DELIVERY_MODE ?? "direct",
     paymentDeliveryMode: env.PAYMENT_DELIVERY_MODE ?? "direct",
     logisticsDeliveryMode: env.LOGISTICS_DELIVERY_MODE ?? "direct",
@@ -79,6 +80,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     paymentRefundsEnabled: env.PAYMENT_REFUNDS_ENABLED,
     payoutEncryptionSecret: env.AUTH_SESSION_SECRET,
     automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? env.APP_ENV !== "production",
+    assistantDialoguePolicyEnabled: env.ASSISTANT_DIALOGUE_POLICY_ENABLED ?? false,
+    assistantGroundedResponseEnabled: env.ASSISTANT_GROUNDED_RESPONSE_ENABLED ?? false,
     closedBeta: betaPolicy,
   });
   let workerRunning = false;

@@ -42,15 +42,54 @@ export type ConversationGoalRecord = {
 
 const GOAL_TOOL_REQUIREMENTS: Partial<Record<ConversationIntentType, ConversationToolName[]>> = {
   search_products: ["search_products", "check_inventory"],
+  search_group_deals: ["search_active_group_deals"],
   select_product: ["get_product_details", "check_inventory"],
   modify_cart: ["get_product_details", "check_inventory"],
   ask_product_question: ["get_product_details"],
   ask_delivery_question: ["get_delivery_options"],
   ask_trust_question: ["get_seller_reputation"],
+  read_buyer_pre_action: ["get_buyer_saved_cart", "get_buyer_pending_checkout"],
   start_checkout: ["create_order", "initiate_payment"],
   track_order: ["get_order_status"],
+  read_seller_orders: ["list_seller_orders", "get_seller_order"],
+  read_seller_payouts: ["get_seller_payout_summary"],
+  read_seller_customers: ["list_seller_customers", "get_seller_customer"],
+  read_seller_workspace_status: ["get_seller_workspace_status"],
   privacy_request: ["record_privacy_request"],
 };
+
+const BUYER_COMMERCE_GOAL_TYPES: ConversationIntentType[] = [
+  "search_products",
+  "search_group_deals",
+  "select_product",
+  "modify_cart",
+  "ask_product_question",
+  "ask_delivery_question",
+  "ask_trust_question",
+  "read_buyer_pre_action",
+  "start_checkout",
+];
+
+export async function closeBuyerCommerceConversationGoals(
+  db: AppDatabase,
+  input: {
+    chatSessionId: string;
+    messageEventId: string;
+    operation: "complete" | "abandon";
+    now: string;
+  },
+): Promise<void> {
+  const status: ConversationGoalStatus = input.operation === "complete" ? "completed" : "cancelled";
+  const placeholders = BUYER_COMMERCE_GOAL_TYPES.map((_, index) => `$${index + 6}`).join(", ");
+  await db.execute(
+    `UPDATE conversation_goals
+     SET status = $1, checkpoint = $2, last_message_event_id = $3, updated_at = $4, completed_at = $4
+     WHERE chat_session_id = $5 AND status IN ('pending', 'suspended')
+       AND goal_type IN (${placeholders})`,
+    [status, input.operation === "complete" ? "completed_by_buyer" : "abandoned_by_buyer",
+    input.messageEventId, input.now, input.chatSessionId, ...BUYER_COMMERCE_GOAL_TYPES],
+  );
+}
 
 export async function openConversationGoals(db: AppDatabase, chatSessionId: string): Promise<ConversationGoalRecord[]> {
   const rows = await db.query<ConversationGoalRow>(

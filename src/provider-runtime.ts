@@ -39,6 +39,7 @@ export type RuntimeWorkerDependencies = {
   paymentProvider: PaymentProvider;
   logisticsProvider: LogisticsProvider;
   conversationPlanner: ConversationPlanner;
+  applicationRelease?: string;
   aiProvider?: CatalogueAiProvider;
   whatsappDeliveryMode: DeliveryMode;
   paymentDeliveryMode: DeliveryMode;
@@ -53,6 +54,8 @@ export type RuntimeWorkerDependencies = {
   paymentRefundsEnabled?: boolean;
   payoutEncryptionSecret?: string;
   automatedCommerceWritesEnabled: boolean;
+  assistantDialoguePolicyEnabled?: boolean;
+  assistantGroundedResponseEnabled?: boolean;
   closedBeta?: ClosedBetaPolicy;
 };
 
@@ -328,6 +331,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
           provider,
           aiProvider: dependencies.aiProvider,
           conversationPlanner: dependencies.conversationPlanner,
+          applicationRelease: dependencies.applicationRelease,
           paymentProvider: dependencies.paymentProvider,
           paymentDeliveryMode: dependencies.paymentDeliveryMode,
           logisticsProvider: dependencies.logisticsProvider,
@@ -338,6 +342,8 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
           verificationFlowId: dependencies.verificationFlowId,
           identityHashSecret: dependencies.identityHashSecret,
           automatedCommerceWritesEnabled: dependencies.automatedCommerceWritesEnabled,
+          assistantDialoguePolicyEnabled: dependencies.assistantDialoguePolicyEnabled,
+          assistantGroundedResponseEnabled: dependencies.assistantGroundedResponseEnabled,
           inboxEvent: { id: event.id, occurredAt: event.occurredAt, providerSequence: event.providerSequence, receiptOrder: event.receiptOrder },
           lateEvent,
         });

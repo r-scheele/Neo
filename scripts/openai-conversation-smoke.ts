@@ -37,6 +37,8 @@ async function ingest(phoneNumber: string, body: string) {
     rawBody,
     signature: createMockWhatsAppSignature(rawBody),
     conversationPlanner: planner,
+    assistantDialoguePolicyEnabled: true,
+    assistantGroundedResponseEnabled: true,
   });
 }
 

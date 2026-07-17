@@ -1,0 +1,722 @@
+import type { SemanticTurnDelta } from "./conversation-policy";
+import type { OrderStatusToolFact, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerPayoutSummaryToolFact, SellerProductDraftToolFact, SellerWorkspaceStatusToolFact } from "./conversation-plan";
+
+export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v3" as const;
+
+export type GroundedResponsePurpose =
+  | "clarification"
+  | "catalogue_results"
+  | "catalogue_no_results"
+  | "selection_unavailable"
+  | "selection_required"
+  | "product_selected"
+  | "product_context"
+  | "product_image"
+  | "group_deal_result"
+  | "group_deal_no_results"
+  | "order_tracking_result"
+  | "order_tracking_reference_required"
+  | "order_tracking_access_denied"
+  | "seller_order_list"
+  | "seller_order_detail"
+  | "seller_orders_empty"
+  | "seller_order_selection_required"
+  | "seller_order_stale"
+  | "seller_order_access_denied"
+  | "seller_payout_summary"
+  | "seller_payouts_empty"
+  | "seller_payout_stale"
+  | "seller_payout_access_denied"
+  | "seller_customer_list"
+  | "seller_customer_detail"
+  | "seller_customers_empty"
+  | "seller_customer_selection_required"
+  | "seller_customer_stale"
+  | "seller_customer_access_denied"
+  | "seller_workspace_status"
+  | "seller_workspace_stale"
+  | "seller_workspace_access_denied"
+  | "seller_catalogue_list"
+  | "seller_catalogue_empty"
+  | "seller_product_draft"
+  | "seller_product_stale"
+  | "seller_product_access_denied"
+  | "goal_completed"
+  | "goal_abandoned"
+  | "goal_terminal_unavailable"
+  | "checkout_cancelled"
+  | "checkout_recovery"
+  | "checkout_address_required"
+  | "checkout_confirmation"
+  | "checkout_reconfirmation"
+  | "checkout_payment_pending"
+  | "stale_reference"
+  | "tool_unavailable"
+  | "model_unavailable";
+
+export type GroundedResponseRecovery =
+  | "none"
+  | "ask_product"
+  | "change_search_or_browse"
+  | "choose_current_option_or_search"
+  | "choose_exact_product"
+  | "resume_checkout"
+  | "correct_cart"
+  | "review_confirmation"
+  | "complete_payment"
+  | "refresh_search"
+  | "retry_search"
+  | "retry_request"
+  | "provide_order_reference"
+  | "retry_owned_order_reference"
+  | "choose_seller_order"
+  | "restart_seller_order_read"
+  | "restart_seller_payout_read"
+  | "choose_seller_customer"
+  | "restart_seller_customer_read"
+  | "restart_seller_workspace_status_read"
+  | "restart_seller_product_read";
+
+export type GroundedResponseNextStep =
+  | "none"
+  | "provide_product_or_browse"
+  | "compare_and_select"
+  | "add_catalogue_cart"
+  | "change_search_or_browse"
+  | "choose_option_or_new_search"
+  | "choose_exact_product"
+  | "add_to_cart"
+  | "continue_checkout"
+  | "send_single_shop_cart"
+  | "add_delivery_address"
+  | "confirm_or_cancel"
+  | "pay_or_wait_for_link"
+  | "retry_checkout"
+  | "search_again"
+  | "retry_search"
+  | "retry_request"
+  | "open_secure_tracking"
+  | "provide_order_reference"
+  | "choose_seller_order"
+  | "review_seller_order"
+  | "review_seller_payouts"
+  | "choose_seller_customer"
+  | "review_seller_customer"
+  | "review_seller_workspace"
+  | "review_seller_catalogue"
+  | "resume_seller_product_draft";
+
+export type GroundedResponseSurface = "text" | "category_list" | "option_list" | "product_list" | "image" | "cta_url" | "flow" | "buttons";
+
+export type GroundedResponseFact = {
+  source: "tool" | "session" | "policy" | "runtime";
+  sourceId: string;
+  kind: string;
+  value: unknown;
+};
+
+export type GroundedBuyerDiscoveryResponse = {
+  version: typeof GROUNDED_RESPONSE_COMPOSER_VERSION;
+  purpose: GroundedResponsePurpose;
+  acknowledgment?: string;
+  groundedFacts: GroundedResponseFact[];
+  recovery: GroundedResponseRecovery;
+  nextStep: GroundedResponseNextStep;
+  surface: GroundedResponseSurface;
+  body: string;
+};
+
+export type GroundedCatalogueMatch = {
+  productId: string;
+  variantId: string;
+  title: string;
+  price: number;
+  availableForSale: number;
+};
+
+export type GroundedWorkflowResponseInput = {
+  purpose: Exclude<GroundedResponsePurpose,
+    | "clarification"
+    | "catalogue_results"
+    | "catalogue_no_results"
+    | "selection_unavailable"
+    | "order_tracking_result"
+    | "order_tracking_reference_required"
+    | "order_tracking_access_denied"
+    | "seller_order_list"
+    | "seller_order_detail"
+    | "seller_orders_empty"
+    | "seller_order_selection_required"
+    | "seller_order_stale"
+    | "seller_order_access_denied"
+    | "seller_payout_summary"
+    | "seller_payouts_empty"
+    | "seller_payout_stale"
+    | "seller_payout_access_denied"
+    | "seller_workspace_status"
+    | "seller_workspace_stale"
+    | "seller_workspace_access_denied"
+    | "seller_catalogue_list"
+    | "seller_catalogue_empty"
+    | "seller_product_draft"
+    | "seller_product_stale"
+    | "seller_product_access_denied"
+    | "stale_reference"
+    | "tool_unavailable"
+    | "model_unavailable">;
+  groundedFacts: GroundedResponseFact[];
+  recovery: GroundedResponseRecovery;
+  nextStep: GroundedResponseNextStep;
+  surface: GroundedResponseSurface;
+  body: string;
+  acknowledgment?: string;
+};
+
+export function composeGroundedWorkflowResponse(input: GroundedWorkflowResponseInput): GroundedBuyerDiscoveryResponse {
+  if (input.groundedFacts.length === 0) throw new Error("Grounded workflow response requires at least one fact.");
+  const body = normalizedBody(input.body);
+  const acknowledgment = normalizedAcknowledgment(input.acknowledgment);
+  return {
+    version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+    purpose: input.purpose,
+    ...(acknowledgment ? { acknowledgment } : {}),
+    groundedFacts: input.groundedFacts,
+    recovery: input.recovery,
+    nextStep: input.nextStep,
+    surface: input.surface,
+    body,
+  };
+}
+
+export function composeGroundedOrderTrackingResponse(input:
+  | { purpose: "order_tracking_result"; fact: OrderStatusToolFact; body: string; surface: "cta_url" | "buttons" }
+  | { purpose: "order_tracking_reference_required"; blocker: "order_reference_required"; body: string }
+  | { purpose: "order_tracking_access_denied"; blocker: string; body: string }
+): GroundedBuyerDiscoveryResponse {
+  if (input.purpose === "order_tracking_result") {
+    if (input.fact.authorization.kind !== "verified_buyer"
+      || !input.fact.authorization.actorUserId
+      || input.fact.authorization.actorUserId !== input.fact.authorization.subjectBuyerId) {
+      throw new Error("Grounded order tracking requires buyer-bound authorization evidence.");
+    }
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{ source: "tool", sourceId: "get_order_status", kind: "authorized_order_status", value: input.fact }],
+      recovery: "none",
+      nextStep: "open_secure_tracking",
+      surface: input.surface,
+      body: normalizedBody(input.body),
+    };
+  }
+  return {
+    version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+    purpose: input.purpose,
+    groundedFacts: [{
+      source: "tool",
+      sourceId: "get_order_status",
+      kind: "authorized_order_status_blocked",
+      value: { blocker: safeBlocker(input.blocker), factsDisclosed: false },
+    }],
+    recovery: input.purpose === "order_tracking_reference_required" ? "provide_order_reference" : "retry_owned_order_reference",
+    nextStep: "provide_order_reference",
+    surface: "buttons",
+    body: normalizedBody(input.body),
+  };
+}
+
+export function composeGroundedSellerOrderResponse(input:
+  | { purpose: "seller_order_list"; fact: SellerOrderListToolFact; body: string }
+  | { purpose: "seller_orders_empty"; fact: SellerOrderListToolFact; body: string }
+  | { purpose: "seller_order_detail"; fact: SellerOrderDetailToolFact; body: string }
+  | { purpose: "seller_order_selection_required"; blocker: string; body: string }
+  | { purpose: "seller_order_stale"; blocker: string; body: string }
+  | { purpose: "seller_order_access_denied"; blocker: string; body: string }
+): GroundedBuyerDiscoveryResponse {
+  if (input.purpose === "seller_order_list" || input.purpose === "seller_orders_empty") {
+    assertSellerAuthorization(input.fact.authorization);
+    if (input.purpose === "seller_order_list" && input.fact.orders.length === 0) {
+      throw new Error("Grounded seller order list requires at least one order.");
+    }
+    if (input.purpose === "seller_orders_empty" && input.fact.orders.length !== 0) {
+      throw new Error("Grounded seller order empty response cannot contain orders.");
+    }
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{ source: "tool", sourceId: "list_seller_orders", kind: "authorized_seller_order_list", value: input.fact }],
+      recovery: input.purpose === "seller_order_list" ? "choose_seller_order" : "none",
+      nextStep: input.purpose === "seller_order_list" ? "choose_seller_order" : "none",
+      surface: input.purpose === "seller_order_list" ? "option_list" : "text",
+      body: normalizedBody(input.body),
+    };
+  }
+  if (input.purpose === "seller_order_detail") {
+    assertSellerAuthorization(input.fact.authorization);
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{ source: "tool", sourceId: "get_seller_order", kind: "authorized_seller_order_detail", value: input.fact }],
+      recovery: "none",
+      nextStep: "review_seller_order",
+      surface: "buttons",
+      body: normalizedBody(input.body),
+    };
+  }
+  return {
+    version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+    purpose: input.purpose,
+    groundedFacts: [{
+      source: "tool",
+      sourceId: input.purpose === "seller_order_selection_required" ? "list_seller_orders" : "get_seller_order",
+      kind: "authorized_seller_order_read_blocked",
+      value: { blocker: safeBlocker(input.blocker), factsDisclosed: false },
+    }],
+    recovery: input.purpose === "seller_order_selection_required" ? "choose_seller_order" : "restart_seller_order_read",
+    nextStep: "choose_seller_order",
+    surface: "text",
+    body: normalizedBody(input.body),
+  };
+}
+
+function assertSellerAuthorization(authorization: SellerOrderListToolFact["authorization"]): void {
+  if (authorization.kind !== "verified_seller"
+    || !authorization.actorUserId
+    || authorization.actorUserId !== authorization.merchantOwnerUserId
+    || !authorization.merchantId) {
+    throw new Error("Grounded seller order response requires merchant-bound authorization evidence.");
+  }
+}
+
+export function composeGroundedSellerCustomerResponse(input:
+  | { purpose: "seller_customer_list"; fact: SellerCustomerListToolFact; body: string }
+  | { purpose: "seller_customers_empty"; fact: SellerCustomerListToolFact; body: string }
+  | { purpose: "seller_customer_detail"; fact: SellerCustomerDetailToolFact; body: string }
+  | { purpose: "seller_customer_selection_required"; blocker: string; body: string }
+  | { purpose: "seller_customer_stale"; blocker: string; body: string }
+  | { purpose: "seller_customer_access_denied"; blocker: string; body: string }
+): GroundedBuyerDiscoveryResponse {
+  if (input.purpose === "seller_customer_list" || input.purpose === "seller_customers_empty") {
+    assertSellerAuthorization(input.fact.authorization);
+    if ((input.purpose === "seller_customers_empty") !== (input.fact.customers.length === 0)) {
+      throw new Error("Grounded seller customer response does not match the merchant-scoped list outcome.");
+    }
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{ source: "tool", sourceId: "list_seller_customers", kind: "authorized_seller_customer_list", value: input.fact }],
+      recovery: input.purpose === "seller_customer_list" ? "choose_seller_customer" : "none",
+      nextStep: input.purpose === "seller_customer_list" ? "choose_seller_customer" : "none",
+      surface: input.purpose === "seller_customer_list" ? "option_list" : "text",
+      body: normalizedBody(input.body),
+    };
+  }
+  if (input.purpose === "seller_customer_detail") {
+    assertSellerAuthorization(input.fact.authorization);
+    if (!input.fact.buyerId || !input.fact.displayName || !input.fact.buyerPhoneNumber) {
+      throw new Error("Grounded seller customer detail requires a complete merchant-scoped fact.");
+    }
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{ source: "tool", sourceId: "get_seller_customer", kind: "authorized_seller_customer_detail", value: input.fact }],
+      recovery: "none",
+      nextStep: "review_seller_customer",
+      surface: "buttons",
+      body: normalizedBody(input.body),
+    };
+  }
+  return {
+    version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+    purpose: input.purpose,
+    groundedFacts: [{
+      source: "tool",
+      sourceId: input.purpose === "seller_customer_selection_required" ? "list_seller_customers" : "get_seller_customer",
+      kind: "authorized_seller_customer_read_blocked",
+      value: { blocker: safeBlocker(input.blocker), factsDisclosed: false },
+    }],
+    recovery: input.purpose === "seller_customer_selection_required" ? "choose_seller_customer" : "restart_seller_customer_read",
+    nextStep: "choose_seller_customer",
+    surface: "text",
+    body: normalizedBody(input.body),
+  };
+}
+
+export function composeGroundedSellerPayoutResponse(input:
+  | { purpose: "seller_payout_summary"; fact: SellerPayoutSummaryToolFact; body: string }
+  | { purpose: "seller_payouts_empty"; fact: SellerPayoutSummaryToolFact; body: string }
+  | { purpose: "seller_payout_stale"; blocker: string; body: string }
+  | { purpose: "seller_payout_access_denied"; blocker: string; body: string }
+): GroundedBuyerDiscoveryResponse {
+  if (input.purpose === "seller_payout_summary" || input.purpose === "seller_payouts_empty") {
+    assertSellerPayoutFact(input.fact);
+    const empty = input.fact.itemCount === 0 && input.fact.heldBalance === 0 && input.fact.availableBalance === 0;
+    if ((input.purpose === "seller_payouts_empty") !== empty) {
+      throw new Error("Grounded seller payout response does not match the persisted ledger outcome.");
+    }
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{ source: "tool", sourceId: "get_seller_payout_summary", kind: "authorized_seller_payout_summary", value: input.fact }],
+      recovery: "none",
+      nextStep: "review_seller_payouts",
+      surface: "cta_url",
+      body: normalizedBody(input.body),
+    };
+  }
+  return {
+    version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+    purpose: input.purpose,
+    groundedFacts: [{
+      source: "tool",
+      sourceId: "get_seller_payout_summary",
+      kind: "authorized_seller_payout_read_blocked",
+      value: { blocker: safeBlocker(input.blocker), factsDisclosed: false },
+    }],
+    recovery: "restart_seller_payout_read",
+    nextStep: "review_seller_payouts",
+    surface: "text",
+    body: normalizedBody(input.body),
+  };
+}
+
+function assertSellerPayoutFact(fact: SellerPayoutSummaryToolFact): void {
+  assertSellerAuthorization(fact.authorization);
+  const amounts = [fact.itemCount, fact.heldBalance, fact.availableBalance, ...Object.values(fact.totals)];
+  if (fact.currency !== "NGN" || amounts.some((amount) => !Number.isSafeInteger(amount) || amount < 0) || !fact.eligibilityReason.trim()) {
+    throw new Error("Grounded seller payout response requires a valid persisted ledger fact.");
+  }
+  const eligible = fact.eligibilityStatus === "eligible";
+  if ((eligible && fact.protectedDestination !== "/seller/payouts")
+    || (!eligible && fact.protectedDestination !== "/seller/payout-verification")
+    || (eligible && fact.availableBalance > 0 && fact.readiness !== "protected_review_required")
+    || (eligible && fact.availableBalance === 0 && fact.readiness !== "no_released_balance")
+    || (!eligible && fact.readiness !== "verification_required")) {
+    throw new Error("Grounded seller payout response found inconsistent eligibility or readiness evidence.");
+  }
+}
+
+export function composeGroundedSellerWorkspaceStatusResponse(input:
+  | { purpose: "seller_workspace_status"; fact: SellerWorkspaceStatusToolFact; body: string }
+  | { purpose: "seller_workspace_stale"; blocker: string; body: string }
+  | { purpose: "seller_workspace_access_denied"; blocker: string; body: string }
+): GroundedBuyerDiscoveryResponse {
+  if (input.purpose === "seller_workspace_status") {
+    assertSellerAuthorization(input.fact.authorization);
+    if (input.fact.authorization.merchantId !== input.fact.merchantId || !input.fact.storeId || !input.fact.merchantName.trim() || !input.fact.storeName.trim()) {
+      throw new Error("Grounded seller workspace status requires a complete owner-bound merchant and store fact.");
+    }
+    const operational = !["paused", "suspended"].includes(input.fact.merchantStatus) && !["paused", "suspended"].includes(input.fact.storeStatus);
+    const shouldBeAvailable = operational && !["verified", "suspended"].includes(input.fact.verificationStatus);
+    const expectedReason = !operational
+      ? "workspace_inactive"
+      : input.fact.verificationStatus === "verified"
+        ? "already_verified"
+        : input.fact.verificationStatus === "pending"
+          ? "verification_pending"
+          : input.fact.verificationStatus === "suspended"
+            ? "verification_suspended"
+            : "verification_available";
+    if (input.fact.protectedNextStep.available !== shouldBeAvailable
+      || (shouldBeAvailable && input.fact.protectedNextStep.destination !== "/seller/payout-verification")
+      || (!shouldBeAvailable && input.fact.protectedNextStep.destination !== undefined)
+      || input.fact.protectedNextStep.reason !== expectedReason) {
+      throw new Error("Grounded seller workspace status found inconsistent protected next-step evidence.");
+    }
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{ source: "tool", sourceId: "get_seller_workspace_status", kind: "authorized_seller_workspace_status", value: input.fact }],
+      recovery: "none",
+      nextStep: "review_seller_workspace",
+      surface: input.fact.protectedNextStep.available ? "cta_url" : "text",
+      body: normalizedBody(input.body),
+    };
+  }
+  return {
+    version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+    purpose: input.purpose,
+    groundedFacts: [{ source: "tool", sourceId: "get_seller_workspace_status", kind: "authorized_seller_workspace_status_blocked", value: { blocker: safeBlocker(input.blocker), factsDisclosed: false } }],
+    recovery: "restart_seller_workspace_status_read",
+    nextStep: "review_seller_workspace",
+    surface: "text",
+    body: normalizedBody(input.body),
+  };
+}
+
+export function composeGroundedSellerProductResponse(input:
+  | { purpose: "seller_catalogue_list" | "seller_catalogue_empty"; fact: SellerCatalogueListToolFact; body: string }
+  | { purpose: "seller_product_draft"; fact: SellerProductDraftToolFact; body: string }
+  | { purpose: "seller_product_stale" | "seller_product_access_denied"; tool: "list_seller_catalogue" | "get_seller_product_draft"; blocker: string; body: string }
+): GroundedBuyerDiscoveryResponse {
+  if (input.purpose === "seller_catalogue_list" || input.purpose === "seller_catalogue_empty") {
+    assertSellerAuthorization(input.fact.authorization);
+    if (input.fact.authorization.merchantId !== input.fact.merchantId || !input.fact.store.id || !input.fact.store.name.trim()) {
+      throw new Error("Grounded seller catalogue requires complete owner-bound store evidence.");
+    }
+    const empty = input.fact.items.length === 0;
+    if ((input.purpose === "seller_catalogue_empty") !== empty || input.fact.summary.totalProducts !== input.fact.items.length) {
+      throw new Error("Grounded seller catalogue found inconsistent listing evidence.");
+    }
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{ source: "tool", sourceId: "list_seller_catalogue", kind: empty ? "authorized_seller_catalogue_empty" : "authorized_seller_catalogue", value: input.fact }],
+      recovery: "none",
+      nextStep: "review_seller_catalogue",
+      surface: "text",
+      body: normalizedBody(input.body),
+    };
+  }
+  if (input.purpose === "seller_product_draft") {
+    assertSellerAuthorization(input.fact.authorization);
+    if (input.fact.authorization.merchantId !== input.fact.merchantId || !input.fact.store.id || !input.fact.store.name.trim()
+      || (input.fact.listingState === "ready_for_confirmation" && (!input.fact.draft.title?.trim() || !Number.isInteger(input.fact.draft.price) || !Number.isInteger(input.fact.draft.stock)))) {
+      throw new Error("Grounded seller product draft requires complete owner-bound checkpoint evidence.");
+    }
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{ source: "tool", sourceId: "get_seller_product_draft", kind: "authorized_seller_product_draft", value: input.fact }],
+      recovery: "none",
+      nextStep: "resume_seller_product_draft",
+      surface: input.fact.listingState === "ready_for_confirmation" ? "buttons" : "text",
+      body: normalizedBody(input.body),
+    };
+  }
+  if (!("tool" in input)) throw new Error("Grounded seller product response found an unsupported purpose.");
+  return {
+    version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+    purpose: input.purpose,
+    groundedFacts: [{ source: "tool", sourceId: input.tool, kind: "authorized_seller_product_read_blocked", value: { blocker: safeBlocker(input.blocker), factsDisclosed: false } }],
+    recovery: "restart_seller_product_read",
+    nextStep: "review_seller_catalogue",
+    surface: "text",
+    body: normalizedBody(input.body),
+  };
+}
+
+export function composeGroundedBuyerDiscoveryResponse(input:
+  | {
+      purpose: "clarification";
+      question: string;
+      offersCategoryChoices: boolean;
+    }
+  | {
+      purpose: "catalogue_results" | "catalogue_no_results";
+      query: string;
+      matches: GroundedCatalogueMatch[];
+      semanticDelta?: SemanticTurnDelta;
+      policyNotice?: string;
+      nativeCatalogue: boolean;
+      deliveryQuoteBlocked?: boolean;
+    }
+  | {
+      purpose: "selection_unavailable";
+      requestedSelection: number;
+      availableSelectionCount: number;
+    }
+  | {
+      purpose: "stale_reference";
+      referenceType: "catalogue_product" | "result_selection";
+    }
+  | {
+      purpose: "tool_unavailable";
+      tool: "search_products";
+      blocker: string;
+      query?: string;
+    }
+  | {
+      purpose: "model_unavailable";
+      planner: string;
+      retryTarget?: "product_search" | "request";
+    }
+): GroundedBuyerDiscoveryResponse {
+  if (input.purpose === "clarification") {
+    const question = input.question.trim().replace(/\s+/g, " ");
+    if (!question) throw new Error("Grounded clarification requires one question.");
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{
+        source: "runtime",
+        sourceId: "buyer_discovery",
+        kind: "missing_product_query",
+        value: { offersCategoryChoices: input.offersCategoryChoices },
+      }],
+      recovery: "ask_product",
+      nextStep: "provide_product_or_browse",
+      surface: input.offersCategoryChoices ? "category_list" : "text",
+      body: question,
+    };
+  }
+
+  if (input.purpose === "catalogue_results" || input.purpose === "catalogue_no_results") {
+    const query = normalizedQuery(input.query);
+    const resultCount = input.matches.length;
+    if (input.purpose === "catalogue_results" && resultCount === 0) throw new Error("Catalogue results response requires grounded matches.");
+    if (input.purpose === "catalogue_no_results" && resultCount !== 0) throw new Error("No-results response cannot contain matches.");
+    const acknowledgment = normalizedAcknowledgment(input.policyNotice);
+    const groundedFacts: GroundedResponseFact[] = [
+      {
+        source: "tool",
+        sourceId: "search_products",
+        kind: resultCount > 0 ? "catalogue_matches" : "catalogue_no_results",
+        value: {
+          query,
+          count: resultCount,
+          matches: input.matches.map((match) => ({
+            productId: match.productId,
+            variantId: match.variantId,
+            title: match.title,
+            price: match.price,
+            availableForSale: match.availableForSale,
+          })),
+        },
+      },
+    ];
+    if (input.semanticDelta) {
+      groundedFacts.push({
+        source: "policy",
+        sourceId: input.semanticDelta.schemaVersion,
+        kind: "accepted_semantic_delta",
+        value: input.semanticDelta,
+      });
+    }
+    if (resultCount === 0) {
+      return {
+        version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+        purpose: input.purpose,
+        ...(acknowledgment ? { acknowledgment } : {}),
+        groundedFacts,
+        recovery: "change_search_or_browse",
+        nextStep: "change_search_or_browse",
+        surface: "text",
+        body: joinAcknowledgment(acknowledgment, `I couldn't find an in-stock match for “${shortText(query, 80)}” from any Neo seller. Try another product or type “browse categories”.`),
+      };
+    }
+    const deliveryBoundary = input.deliveryQuoteBlocked
+      ? " I need the exact delivery address before a courier can confirm the fee or arrival time."
+      : "";
+    const nativeNextStep = "Open the cards to compare, add the products you want from one shop to your cart, and send the cart here.";
+    const optionNextStep = "Tap below to compare and choose.";
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      ...(acknowledgment ? { acknowledgment } : {}),
+      groundedFacts,
+      recovery: "none",
+      nextStep: input.nativeCatalogue ? "add_catalogue_cart" : "compare_and_select",
+      surface: input.nativeCatalogue ? "product_list" : "option_list",
+      body: joinAcknowledgment(
+        acknowledgment,
+        `I found ${resultCount} in-stock ${resultCount === 1 ? "option" : "options"}.${deliveryBoundary} ${input.nativeCatalogue ? nativeNextStep : optionNextStep}`,
+      ),
+    };
+  }
+
+  if (input.purpose === "selection_unavailable") {
+    const count = Math.max(0, Math.trunc(input.availableSelectionCount));
+    const selection = Math.max(1, Math.trunc(input.requestedSelection));
+    const nextStep = count > 0
+      ? `Choose ${count === 1 ? "option 1" : `an option from 1 to ${count}`} or send another search.`
+      : "Send a fresh product search.";
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{
+        source: "session",
+        sourceId: "current_recommendations",
+        kind: "selection_bounds",
+        value: { requestedSelection: selection, availableSelectionCount: count },
+      }],
+      recovery: "choose_current_option_or_search",
+      nextStep: "choose_option_or_new_search",
+      surface: count > 0 ? "option_list" : "text",
+      body: `Option ${selection} isn't in the current results. ${nextStep}`,
+    };
+  }
+
+  if (input.purpose === "stale_reference") {
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{
+        source: "session",
+        sourceId: input.referenceType,
+        kind: "reference_unavailable",
+        value: { referenceType: input.referenceType },
+      }],
+      recovery: "refresh_search",
+      nextStep: "search_again",
+      surface: "text",
+      body: "That product is no longer available from the current results. Search again to get fresh in-stock options.",
+    };
+  }
+
+  if (input.purpose === "tool_unavailable") {
+    return {
+      version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+      purpose: input.purpose,
+      groundedFacts: [{
+        source: "tool",
+        sourceId: input.tool,
+        kind: "tool_blocker",
+        value: { blocker: safeBlocker(input.blocker), query: input.query ? normalizedQuery(input.query) : undefined },
+      }],
+      recovery: "retry_search",
+      nextStep: "retry_search",
+      surface: "text",
+      body: "I couldn't complete the catalogue search just now. Please try the search again.",
+    };
+  }
+
+  if (input.purpose !== "model_unavailable") throw new Error(`Unsupported grounded response purpose: ${input.purpose}`);
+  const retryTarget = input.retryTarget ?? "request";
+  return {
+    version: GROUNDED_RESPONSE_COMPOSER_VERSION,
+    purpose: input.purpose,
+    groundedFacts: [{
+      source: "runtime",
+      sourceId: input.planner,
+      kind: "model_unavailable",
+      value: { recoveredWithoutCommerceAction: true, retryTarget },
+    }],
+    recovery: retryTarget === "product_search" ? "retry_search" : "retry_request",
+    nextStep: retryTarget === "product_search" ? "retry_search" : "retry_request",
+    surface: "text",
+    body: retryTarget === "product_search"
+      ? "I couldn't interpret that reliably just now, so I made no commerce changes. Please send the product search again."
+      : "I couldn't interpret that reliably just now, so I made no commerce changes. Please send your request again.",
+  };
+}
+
+function normalizedQuery(value: string): string {
+  const normalized = value.trim().replace(/\s+/g, " ");
+  if (!normalized) throw new Error("Grounded catalogue response requires a query.");
+  return normalized;
+}
+
+function normalizedAcknowledgment(value: string | undefined): string | undefined {
+  const normalized = value?.trim().replace(/\s+/g, " ");
+  return normalized || undefined;
+}
+
+function normalizedBody(value: string): string {
+  const normalized = value.trim();
+  if (!normalized) throw new Error("Grounded workflow response requires a body.");
+  return normalized;
+}
+
+function joinAcknowledgment(acknowledgment: string | undefined, body: string): string {
+  return acknowledgment ? `${acknowledgment} ${body}` : body;
+}
+
+function safeBlocker(value: string): string {
+  const normalized = value.toLowerCase().replace(/[^a-z0-9:_-]+/g, "_").slice(0, 120);
+  return normalized || "tool_unavailable";
+}
+
+function shortText(value: string, limit: number): string {
+  return value.length <= limit ? value : `${value.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
+}

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
+import { completeSupportHandoffShadowGoal } from "./conversation-shadow";
 import type { AppDatabase } from "./db";
 import { createSortableId } from "./domain";
 
@@ -303,7 +304,10 @@ export async function resumeSupportCase(
       "SELECT id FROM support_cases WHERE chat_session_id = $1 AND status IN ('open', 'assigned') LIMIT 1",
       [before.chatSessionId],
     );
-    if (!stillOpen) await transaction.execute("UPDATE chat_sessions SET automation_status = 'active' WHERE id = $1", [before.chatSessionId]);
+    if (!stillOpen) {
+      await transaction.execute("UPDATE chat_sessions SET automation_status = 'active' WHERE id = $1", [before.chatSessionId]);
+      await completeSupportHandoffShadowGoal(transaction, { chatSessionId: before.chatSessionId, now });
+    }
     const after = await getSupportCase(transaction, before.id);
     await insertSupportCaseEvent(transaction, {
       supportCaseId: after.id,

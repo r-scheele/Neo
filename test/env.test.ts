@@ -25,7 +25,25 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.RUN_LIVE_INTEGRATION_TESTS, false);
   assert.equal(env.PAYOUT_TRANSFERS_ENABLED, false);
   assert.equal(env.PAYMENT_REFUNDS_ENABLED, false);
+  assert.equal(env.ASSISTANT_DIALOGUE_POLICY_ENABLED, false);
+  assert.equal(env.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false);
   assert.equal(isFullyMocked(env), true);
+});
+
+test("keeps the semantic dialogue policy behind an independent feature flag", () => {
+  assert.equal(readEnv({ ASSISTANT_DIALOGUE_POLICY_ENABLED: "true" }).ASSISTANT_DIALOGUE_POLICY_ENABLED, true);
+});
+
+test("keeps the grounded response composer behind an independent feature flag", () => {
+  assert.equal(readEnv({ ASSISTANT_GROUNDED_RESPONSE_ENABLED: "true" }).ASSISTANT_GROUNDED_RESPONSE_ENABLED, true);
+});
+
+test("accepts an immutable application release label for replay evidence", () => {
+  assert.equal(readEnv({ APPLICATION_RELEASE: "neo-app@0.1.0-abc123" }).APPLICATION_RELEASE, "neo-app@0.1.0-abc123");
+  assert.throws(
+    () => readEnv({ APPLICATION_RELEASE: "Bearer secret" }),
+    (error) => error instanceof EnvError && error.message.includes("APPLICATION_RELEASE"),
+  );
 });
 
 test("allows the refund switch only behind runtime certification evidence", () => {

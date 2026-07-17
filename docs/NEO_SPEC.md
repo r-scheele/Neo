@@ -784,6 +784,10 @@ Seller AI must not:
 
 Later, AI can summarise disputes, risky merchants, and reconciliation issues. Human review remains required for sensitive decisions in MVP.
 
+### Assistant-quality architecture
+
+The [assistant architecture plan](NEO_ASSISTANT_ARCHITECTURE_PLAN.md) defines how Neo moves beyond a flat conversation snapshot without giving the model commerce authority. New conversational work uses goal-scoped constraints with provenance/lifecycle, bounded outcome/reference memory, a validated semantic turn delta, deterministic outcome-aware policy, typed backend tools, grounded response composition, and transcript/replay evaluation. AQ0–AQ5 are complete. AQ6 now covers the public reads, authenticated buyer tracking and pre-action recovery, and authenticated seller order, payout, customer, workspace-status, product-draft, and catalogue reads. `neo-conversation-tools-v10` adds session-bound verified-buyer saved-cart and pending-checkout facts: cart items are revalidated against current price/stock/publication state, while an already-staged checkout exposes only its current cart version, address/quote state, totals, and confirmation readiness. `neo-conversation-candidate-adapter-v10` replays those exact frozen facts with zero database/provider access or writes and rejects authorization/cart drift. Recovery never mutates a cart, reserves inventory, creates an order/payment, or requests a courier quote; explicit confirmation remains a later action slice. Group-deal participation is AQ6.9; customer-message sending remains AQ6.17. Other action workflows remain unsupported. The plan's authoritative AQ6 continuation protocol orders reads before consequential actions and defines the final route-by-route coverage audit; a bare `continue` advances the first unchecked slice only after its full verification gate passes. Migration `055_conversation_quality_grading.sql`, the protected `/admin/conversation-quality` dashboard, and `npm run ai:quality:ops` provide the bounded quality loop. The 12-turn benchmark remains the zero-unintended-write contract.
+
 ## 12. Trust and risk requirements
 
 MVP trust signals:

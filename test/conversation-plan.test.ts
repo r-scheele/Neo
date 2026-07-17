@@ -47,6 +47,56 @@ test("backend-required tools supplement planner output without duplicates", () =
   );
 });
 
+test("seller order reads are isolated verified-seller tools with no action dependencies", () => {
+  const plan = compileConversationToolPlan(["list_seller_orders", "get_seller_order"]);
+
+  assert.deepEqual(plan.map((step) => step.tool), ["list_seller_orders", "get_seller_order"]);
+  assert.ok(plan.every((step) => step.kind === "read"));
+  assert.ok(plan.every((step) => step.authorization === "verified_seller"));
+  assert.ok(plan.every((step) => step.idempotency === "read_only"));
+  assert.ok(plan.every((step) => step.dependencies.length === 0));
+});
+
+test("seller payout summaries are isolated verified-seller reads with no action dependencies", () => {
+  const plan = compileConversationToolPlan(["get_seller_payout_summary"]);
+
+  assert.deepEqual(plan.map((step) => step.tool), ["get_seller_payout_summary"]);
+  assert.equal(plan[0]?.kind, "read");
+  assert.equal(plan[0]?.authorization, "verified_seller");
+  assert.equal(plan[0]?.idempotency, "read_only");
+  assert.deepEqual(plan[0]?.dependencies, []);
+});
+
+test("seller customer list and detail are isolated verified-seller reads", () => {
+  const plan = compileConversationToolPlan(["list_seller_customers", "get_seller_customer"]);
+  assert.deepEqual(plan.map((step) => step.tool), ["list_seller_customers", "get_seller_customer"]);
+  assert.ok(plan.every((step) => step.kind === "read" && step.authorization === "verified_seller" && step.idempotency === "read_only"));
+  assert.ok(plan.every((step) => step.dependencies.length === 0));
+});
+
+test("seller workspace status is one isolated verified-seller read", () => {
+  const plan = compileConversationToolPlan(["get_seller_workspace_status"]);
+  assert.deepEqual(plan.map((step) => step.tool), ["get_seller_workspace_status"]);
+  assert.equal(plan[0]?.kind, "read");
+  assert.equal(plan[0]?.authorization, "verified_seller");
+  assert.equal(plan[0]?.idempotency, "read_only");
+  assert.deepEqual(plan[0]?.dependencies, []);
+});
+
+test("seller catalogue and product draft are isolated verified-seller reads", () => {
+  const plan = compileConversationToolPlan(["list_seller_catalogue", "get_seller_product_draft"]);
+  assert.deepEqual(plan.map((step) => step.tool), ["list_seller_catalogue", "get_seller_product_draft"]);
+  assert.ok(plan.every((step) => step.kind === "read" && step.authorization === "verified_seller" && step.idempotency === "read_only"));
+  assert.ok(plan.every((step) => step.dependencies.length === 0));
+});
+
+test("buyer saved-cart and pending-checkout recovery are isolated verified-buyer reads", () => {
+  const plan = compileConversationToolPlan(["get_buyer_saved_cart", "get_buyer_pending_checkout"]);
+  assert.deepEqual(plan.map((step) => step.tool), ["get_buyer_saved_cart", "get_buyer_pending_checkout"]);
+  assert.ok(plan.every((step) => step.kind === "read" && step.authorization === "verified_buyer" && step.idempotency === "read_only"));
+  assert.ok(plan.every((step) => step.dependencies.length === 0));
+});
+
 test("registered actions reject the wrong authorization and require pending-action idempotency", async () => {
   await assert.rejects(
     executeRegisteredConversationAction({

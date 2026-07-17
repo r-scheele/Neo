@@ -2738,6 +2738,111 @@ test("admin verification queue rejects unauthenticated decisions", async () => {
   });
 });
 
+test("operations admins inspect exact redacted conversation shadow traces", async () => {
+  await withWebDbAsync(async (db) => {
+    const buyer = await createUser(db, { phoneNumber: "+2348085554401", roles: ["buyer"], name: "Trace Buyer" });
+    const opsAdmin = await createUser(db, { phoneNumber: "+2348085554402", roles: ["ops_admin"], name: "Trace Ops" });
+    const supportAdmin = await createUser(db, { phoneNumber: "+2348085554403", roles: ["support_admin"], name: "Trace Support" });
+    const now = "2026-07-16T10:00:00.000Z";
+    await db.execute(
+      `INSERT INTO chat_sessions (
+        id, channel, user_id, phone_number, role_context, current_intent, state, metadata_json,
+        started_at, last_message_at, conversation_identity, state_version, state_schema_version, automation_status
+      ) VALUES ('trace-session-1', 'whatsapp', $1, $2, 'buyer', 'buyer_discovery', 'recommendations_ready', '{}', $3, $3, $4, 1, 1, 'active')`,
+      [buyer.id, buyer.phoneNumber, now, `whatsapp:${buyer.phoneNumber}`],
+    );
+    await db.execute(
+      `INSERT INTO message_events (
+        id, chat_session_id, provider, direction, provider_message_id, message_type, body, media_url,
+        parsed_intent, ai_response_id, raw_payload, created_at
+      ) VALUES ('trace-message-1', 'trace-session-1', 'mock', 'inbound', 'trace-provider-1', 'text',
+        'Email me at buyer@example.com or call +2348085554401. OTP 123456.', NULL, 'buyer_discovery', NULL, '{}', $1)`,
+      [now],
+    );
+    await db.execute(
+      `INSERT INTO conversation_decisions (
+        id, chat_session_id, message_event_id, planner, provider_response_id, primary_intent,
+        confidence, intents_json, entities_json, proposed_state_changes_json, required_tools_json,
+        missing_information_json, requires_confirmation, confirmation_provided, response_plan,
+        previous_state_json, next_state_json, tool_results_json, failure_flags_json, created_at,
+        response_composer_version, response_composition_json
+      ) VALUES (
+        'trace-decision-1', 'trace-session-1', 'trace-message-1', 'trace-planner', NULL, 'search_products',
+        0.98, '[]', '{}', '[]', '["search_products"]', '[]', 0, 0, 'Show grounded results.',
+        '{}', '{}', '{}', '[]', $1, 'neo-grounded-response-v3', $2
+      )`,
+      [now, JSON.stringify({
+        version: "neo-grounded-response-v3",
+        purpose: "catalogue_results",
+        groundedFacts: [{
+          source: "tool",
+          sourceId: "search_products",
+          kind: "catalogue_matches",
+          value: { query: "composition@example.net +2348085554411 token abcdef123", count: 1 },
+        }],
+        recovery: "none",
+        nextStep: "compare_and_select",
+        surface: "option_list",
+        body: "I found one option. Account: 0123456789.",
+      })],
+    );
+    await db.execute(
+      `INSERT INTO conversation_shadow_goals (
+        id, chat_session_id, actor_user_id, goal_type, status, schema_version, checkpoint, blocker,
+        resume_policy, parent_goal_id, source_message_event_id, last_message_event_id,
+        created_at, updated_at, completed_at, expires_at
+      ) VALUES ('trace-goal-1', 'trace-session-1', $1, 'buyer_commerce', 'active',
+        'neo-conversation-shadow-v1', 'awaiting_selection', NULL, 'resume_latest_active_goal', NULL,
+        'trace-message-1', 'trace-message-1', $2, $2, NULL, NULL)`,
+      [buyer.id, now],
+    );
+    await db.execute(
+      `INSERT INTO conversation_goal_constraints (
+        id, shadow_goal_id, chat_session_id, constraint_kind, normalized_value_json, provenance,
+        confidence, lifecycle, persistence_scope, schema_version, source_message_event_id,
+        last_observed_message_event_id, source_tool_run_id, created_at, updated_at, ended_at
+      ) VALUES ('trace-constraint-1', 'trace-goal-1', 'trace-session-1', 'product_query', '"loafers"',
+        'explicit_user', 0.98, 'active', 'current_goal', 'neo-conversation-shadow-v1',
+        'trace-message-1', 'trace-message-1', NULL, $1, $1, NULL)`,
+      [now],
+    );
+
+    const unauthenticated = await webResponseForRequest(db, testEnv, "GET", "/admin/conversation-traces?sessionId=trace-session-1");
+    assert.equal(unauthenticated?.status, 200);
+    assert.match(String(unauthenticated?.body), /Step up to admin access/);
+
+    const supportSession = await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, supportAdmin.phoneNumber)).token);
+    const supportCookie = adminSessionCookie(supportSession, testEnv.AUTH_SESSION_SECRET!);
+    const forbidden = await webResponseForRequest(db, testEnv, "GET", "/admin/conversation-traces?sessionId=trace-session-1", undefined, { cookie: supportCookie });
+    assert.equal(forbidden?.status, 403);
+
+    const opsSession = await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, opsAdmin.phoneNumber)).token);
+    const opsCookie = adminSessionCookie(opsSession, testEnv.AUTH_SESSION_SECRET!);
+    const response = await webResponseForRequest(db, testEnv, "GET", "/admin/conversation-traces?sessionId=trace-session-1", undefined, { cookie: opsCookie });
+    const body = String(response?.body ?? "");
+    assert.equal(response?.status, 200);
+    assert.match(body, /Conversation traces/);
+    assert.match(body, /neo-conversation-shadow-v1/);
+    assert.match(body, /Response compositions/);
+    assert.match(body, /neo-grounded-response-v3/);
+    assert.match(body, /\*\*\*4401/);
+    assert.match(body, /\[redacted-email\]/);
+    assert.match(body, /\[redacted-phone\]/);
+    assert.match(body, /\[redacted-secret\]/);
+    assert.match(body, /\[redacted-account\]/);
+    assert.doesNotMatch(body, /buyer@example\.com|composition@example\.net|\+2348085554401|\+2348085554411|OTP 123456|abcdef123|0123456789/);
+    assert.match(body, /&quot;status&quot;: &quot;ok&quot;/);
+
+    const forbiddenQuality = await webResponseForRequest(db, testEnv, "GET", "/admin/conversation-quality", undefined, { cookie: supportCookie });
+    assert.equal(forbiddenQuality?.status, 403);
+    const quality = await webResponseForRequest(db, testEnv, "GET", "/admin/conversation-quality", undefined, { cookie: opsCookie });
+    assert.equal(quality?.status, 200);
+    assert.match(String(quality?.body), /Conversation quality/);
+    assert.match(String(quality?.body), /Read-only dashboard/);
+    assert.match(String(quality?.body), /Handoff Sla Overdue/);
+  });
+});
+
 test("support admins claim paused conversations and explicitly resume automation through the protected queue", async () => {
   await withWebDbAsync(async (db) => {
     const buyer = await createUser(db, { phoneNumber: "+2348082223301", roles: ["buyer"], name: "Support Buyer" });

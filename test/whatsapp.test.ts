@@ -37,6 +37,17 @@ import { reviewForOrder } from "../src/reviews";
 import { latestPendingShipmentQuote, mockLogisticsProvider, shipmentForOrder, type LogisticsProvider } from "../src/shipments";
 import { assignSupportCase, openSupportCaseForSession, resumeSupportCase, supportCaseEvents } from "../src/support";
 import { conversationFailureClusters, pendingConversationReviewCases } from "../src/conversation-state";
+import type { ConversationReadPlanResult, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerProductDraftToolFact } from "../src/conversation-plan";
+import { GROUNDED_RESPONSE_COMPOSER_VERSION, type GroundedBuyerDiscoveryResponse } from "../src/conversation-response";
+import { backfillDerivableConversationOutcomes, conversationShadowIntegrity } from "../src/conversation-shadow";
+import {
+  parseBuyerGoalTerminalRequest,
+  parseSellerWorkflowReference,
+  resolveBoundedBuyerGoalTerminalRequest,
+  resolveBoundedBuyerProductReference,
+  resolveBoundedBuyerWorkflowReference,
+  resolveBoundedSellerWorkflowReference,
+} from "../src/conversation-reference";
 import { reviewPendingConversations } from "../src/conversation-review";
 
 test("mock WhatsApp provider satisfies provider contract", async () => {
@@ -319,7 +330,28 @@ test("OpenAI conversation planner requests structured intent output", async () =
     const body = JSON.parse(String(requestInit?.body)) as {
       model: string;
       input: { role: string; content: string }[];
-      text: { format: { type: string; name: string; strict: boolean; schema: { required: string[]; properties: { extractedEntities: { required: string[] } } } } };
+      text: {
+        format: {
+          type: string;
+          name: string;
+          strict: boolean;
+          schema: {
+            required: string[];
+            properties: {
+              extractedEntities: { required: string[] };
+              semanticDelta: {
+                type: string[];
+                required: string[];
+                properties: {
+                  goal: { required: string[]; properties: { type: { enum: string[] } } };
+                  constraints: { items: { required: string[] } };
+                  reference: { required: string[] };
+                };
+              };
+            };
+          };
+        };
+      };
     };
 
     assert.equal(requestUrl, "https://api.openai.test/v1/responses");
@@ -334,8 +366,24 @@ test("OpenAI conversation planner requests structured intent output", async () =
     assert.ok(body.text.format.schema.required.includes("intents"));
     assert.ok(body.text.format.schema.required.includes("extractedEntities"));
     assert.ok(body.text.format.schema.required.includes("requiredTools"));
+    assert.ok(body.text.format.schema.required.includes("semanticDelta"));
+    assert.deepEqual(body.text.format.schema.properties.semanticDelta.type, ["object", "null"]);
     assert.ok(body.text.format.schema.properties.extractedEntities.required.includes("minimumPriceNaira"));
     assert.ok(body.text.format.schema.properties.extractedEntities.required.includes("maximumPriceNaira"));
+    assert.deepEqual(
+      body.text.format.schema.properties.semanticDelta.required,
+      ["schemaVersion", "dialogueActs", "goal", "constraints", "reference", "clarification"],
+    );
+    assert.deepEqual(body.text.format.schema.properties.semanticDelta.properties.goal.required, ["operation", "type"]);
+    assert.ok(body.text.format.schema.properties.semanticDelta.properties.goal.properties.type.enum.includes("buyer_order_tracking"));
+    assert.ok(body.text.format.schema.properties.semanticDelta.properties.goal.properties.type.enum.includes("seller_payout_reads"));
+    assert.ok(body.text.format.schema.properties.semanticDelta.properties.goal.properties.type.enum.includes("seller_customer_reads"));
+    assert.ok(body.text.format.schema.properties.semanticDelta.properties.goal.properties.type.enum.includes("seller_workspace_status_reads"));
+    assert.deepEqual(
+      body.text.format.schema.properties.semanticDelta.properties.constraints.items.required,
+      ["kind", "operation", "value", "previousValue"],
+    );
+    assert.deepEqual(body.text.format.schema.properties.semanticDelta.properties.reference.required, ["type", "outcomeId"]);
     assert.match(body.input[0]?.content ?? "", /always reply in concise Nigerian English/);
     assert.match(body.input[0]?.content ?? "", /every meaning in the message/);
     assert.match(body.input[0]?.content ?? "", /must come from backend tools/);
@@ -345,6 +393,9 @@ test("OpenAI conversation planner requests structured intent output", async () =
     assert.match(body.input[0]?.content ?? "", /Never repeat a generic product prompt/);
     assert.match(body.input[0]?.content ?? "", /30k means 30000/);
     assert.match(body.input[0]?.content ?? "", /no pass 40k/);
+    assert.match(body.input[0]?.content ?? "", /read-only seller workspace status, return semanticDelta/);
+    assert.match(body.input[0]?.content ?? "", /For every other intent return semanticDelta as null/);
+    assert.match(body.input[0]?.content ?? "", /last_failed_search/);
     assert.equal(plan.intent, "seller_payouts");
     assert.equal(plan.roleContext, "seller");
     assert.equal(plan.action, "none");
@@ -436,6 +487,27 @@ test("OpenAI conversation planner retries a transient rate limit before returnin
     const plan = await planner.plan({ body: "Find shoes", messageType: "text" });
     assert.equal(calls, 2);
     assert.equal(plan.intent, "buyer_discovery");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("OpenAI conversation planner capture can disable automatic provider retries", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    return new Response(JSON.stringify({ error: { message: "Rate limit reached. Please try again in 0ms." } }), {
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "0" },
+    });
+  }) as typeof fetch;
+
+  try {
+    const planner = createOpenAiConversationPlanner({ apiKey: "openai-test-key", model: "gpt-test", maximumAttempts: 1 });
+    await assert.rejects(async () => planner.capturePlan?.({ body: "Find shoes", messageType: "text" }), /rate limit reached/i);
+    assert.equal(planner.providerRequestsPerPlan, 1);
+    assert.equal(calls, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1240,6 +1312,106 @@ test("seller can request optional verification without sending NIN in WhatsApp",
   });
 });
 
+test("seller workspace status revalidates ownership without creating or mutating commerce records", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348011111198";
+    await ingestMockWhatsApp(db, "workspace-status-register", "Register my shop", phone, { intent: "seller_registration", roleContext: "seller" });
+    const user = await findUserByPhoneNumber(db, phone);
+    const merchant = user ? await merchantForOwner(db, user.id) : undefined;
+    assert.ok(merchant);
+    const before = {
+      merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,
+      stores: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count,
+      verificationRequests: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchant_identity_verification_requests"))?.count,
+      verificationStatus: merchant!.verificationStatus,
+    };
+    const status = await ingestMockWhatsApp(db, "workspace-status-read", "What is my shop verification status?", phone, {
+      intent: "seller_registration",
+      roleContext: "seller",
+      appUrl: "https://shopwithneo.com",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(status.session.state, "seller_workspace_status_unverified");
+    assert.match(status.outboundMessage?.body ?? "", /current verification status is unverified/i);
+    assert.match(JSON.stringify(status.outboundMessage?.rawPayload), /seller\/payout-verification/);
+    const decision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; response_composition_json: string }>(
+      "SELECT required_tools_json, tool_results_json, semantic_delta_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [status.message.id],
+    );
+    assert.deepEqual(JSON.parse(decision!.required_tools_json), ["get_seller_workspace_status"]);
+    assert.equal(JSON.parse(decision!.semantic_delta_json).goal.type, "seller_workspace_status_reads");
+    const composition = JSON.parse(decision!.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "seller_workspace_status");
+    assert.equal(composition.surface, "cta_url");
+    const result = (JSON.parse(decision!.tool_results_json) as { results: Array<{ result?: { verificationStatus?: string; protectedNextStep?: { available?: boolean } } }> }).results[0]?.result;
+    assert.equal(result?.verificationStatus, "unverified");
+    assert.equal(result?.protectedNextStep?.available, true);
+    assert.deepEqual({
+      merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,
+      stores: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count,
+      verificationRequests: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchant_identity_verification_requests"))?.count,
+      verificationStatus: (await merchantForOwner(db, user!.id))?.verificationStatus,
+    }, before);
+
+    const statusGoal = await db.queryOne<{ id: string }>(
+      "SELECT id FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'seller_registration' AND status = 'active' ORDER BY created_at DESC, id DESC LIMIT 1",
+      [status.session.id],
+    );
+    assert.ok(statusGoal);
+    await db.execute("UPDATE conversation_shadow_goals SET expires_at = $1 WHERE id = $2", ["2020-01-01T00:00:00.000Z", statusGoal.id]);
+    const stale = await ingestMockWhatsApp(db, "workspace-status-stale", "Resume seller verification", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(stale.session.state, "seller_registration_reference_expired");
+    const staleComposition = JSON.parse((await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [stale.message.id],
+    ))!.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(staleComposition.purpose, "seller_workspace_stale");
+    assert.equal((staleComposition.groundedFacts[0]?.value as { factsDisclosed?: boolean }).factsDisclosed, false);
+
+    const deniedPhone = "+2348011111199";
+    const denied = await ingestMockWhatsApp(db, "workspace-status-denied", "Check my shop status", deniedPhone, {
+      intent: "seller_registration",
+      roleContext: "seller",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(denied.session.state, "seller_workspace_access_denied");
+    const deniedComposition = JSON.parse((await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [denied.message.id],
+    ))!.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(deniedComposition.purpose, "seller_workspace_access_denied");
+    assert.deepEqual((deniedComposition.groundedFacts[0]?.value as { factsDisclosed?: boolean }).factsDisclosed, false);
+    assert.deepEqual({
+      merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,
+      stores: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count,
+    }, { merchants: before.merchants, stores: before.stores });
+
+    const noStoreOwner = await createUser(db, { phoneNumber: "+2348011111197", roles: ["merchant_owner"] });
+    await createMerchant(db, { ownerUserId: noStoreOwner.id, businessName: "No store merchant", category: "general", whatsappNumber: noStoreOwner.phoneNumber, status: "active" });
+    const storeCountBefore = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count;
+    const noStore = await ingestMockWhatsApp(db, "workspace-status-no-store", "Show my shop status", noStoreOwner.phoneNumber, {
+      intent: "seller_registration",
+      roleContext: "seller",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(noStore.session.state, "seller_workspace_access_denied");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count, storeCountBefore);
+    const noStoreComposition = JSON.parse((await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [noStore.message.id],
+    ))!.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.deepEqual(noStoreComposition.groundedFacts[0]?.value, { blocker: "verified_seller_store_required", factsDisclosed: false });
+  });
+});
+
 test("seller verification routes to a hosted provider and never stores submitted identity numbers", async () => {
   await withWhatsAppDb(async (db) => {
     const ingest = (event: Record<string, unknown>) => {
@@ -1533,6 +1705,16 @@ test("buyer recommendations include variant, trust, and media without text-deriv
     assert.match(rawPayload?.interactive?.sections?.[0]?.rows?.[0]?.description ?? "", /Color: Black, Size: 42/);
     assert.match(rawPayload?.interactive?.sections?.[0]?.rows?.[0]?.description ?? "", /✓ Verified Kicks/);
     assert.doesNotMatch(rawPayload?.interactive?.sections?.[0]?.rows?.[0]?.description ?? "", /tomorrow|same-day|fastest delivery/i);
+    const priceConstraint = await db.queryOne<{ normalized_value_json: string; provenance: string; persistence_scope: string; source_message_event_id: string }>(
+      `SELECT normalized_value_json, provenance, persistence_scope, source_message_event_id
+       FROM conversation_goal_constraints
+       WHERE chat_session_id = $1 AND constraint_kind = 'maximum_price_naira' AND lifecycle = 'active'`,
+      [result.session.id],
+    );
+    assert.equal(JSON.parse(priceConstraint?.normalized_value_json ?? "null"), 80_000);
+    assert.equal(priceConstraint?.provenance, "deterministic_parser");
+    assert.equal(priceConstraint?.persistence_scope, "current_search");
+    assert.equal(priceConstraint?.source_message_event_id, result.message.id);
   });
 });
 
@@ -1713,6 +1895,61 @@ test("compound buyer turns preserve confirmed constraints and persist a validate
     assert.equal(toolRuns.length, 5);
     assert.equal(toolRuns.find((run) => run.tool_name === "get_delivery_options")?.status, "blocked");
     assert.deepEqual(JSON.parse(toolRuns.find((run) => run.tool_name === "get_delivery_options")?.dependencies_json ?? "[]"), ["get_product_details", "check_inventory"]);
+    const shadowGoals = await db.query<{ id: string; status: string; checkpoint: string; source_message_event_id: string; last_message_event_id: string; schema_version: string }>(
+      "SELECT id, status, checkpoint, source_message_event_id, last_message_event_id, schema_version FROM conversation_shadow_goals WHERE chat_session_id = $1",
+      [second.session.id],
+    );
+    assert.equal(shadowGoals.length, 1);
+    assert.equal(shadowGoals[0]?.status, "suspended");
+    assert.equal(shadowGoals[0]?.checkpoint, "blocked:get_delivery_options");
+    assert.equal(shadowGoals[0]?.source_message_event_id, first.message.id);
+    assert.equal(shadowGoals[0]?.last_message_event_id, casual.message.id);
+    assert.equal(shadowGoals[0]?.schema_version, "neo-conversation-shadow-v1");
+    const shadowConstraints = await db.query<{ constraint_kind: string; normalized_value_json: string; provenance: string; lifecycle: string; source_message_event_id: string; last_observed_message_event_id: string }>(
+      "SELECT constraint_kind, normalized_value_json, provenance, lifecycle, source_message_event_id, last_observed_message_event_id FROM conversation_goal_constraints WHERE chat_session_id = $1 ORDER BY created_at ASC, id ASC",
+      [second.session.id],
+    );
+    assert.deepEqual(
+      shadowConstraints.filter((constraint) => constraint.constraint_kind === "colour").map((constraint) => [JSON.parse(constraint.normalized_value_json), constraint.lifecycle]),
+      [["black", "superseded"], ["brown", "active"]],
+    );
+    assert.deepEqual(
+      shadowConstraints.filter((constraint) => constraint.constraint_kind === "size").map((constraint) => [JSON.parse(constraint.normalized_value_json), constraint.source_message_event_id, constraint.last_observed_message_event_id]),
+      [["43", first.message.id, second.message.id]],
+    );
+    assert.equal(shadowConstraints.find((constraint) => constraint.constraint_kind === "product_query")?.provenance, "explicit_user");
+    const shadowOutcomes = await db.query<{ outcome_type: string; canonical_query: string; result_count: number; message_event_id: string }>(
+      "SELECT outcome_type, canonical_query, result_count, message_event_id FROM conversation_outcomes WHERE chat_session_id = $1 ORDER BY created_at ASC, id ASC",
+      [second.session.id],
+    );
+    assert.deepEqual(
+      shadowOutcomes.map((outcome) => [outcome.outcome_type, outcome.canonical_query, Number(outcome.result_count), outcome.message_event_id])
+        .sort((left, right) => left.join(":").localeCompare(right.join(":"))),
+      [
+        ["blocked", "leather loafers", 0, second.message.id],
+        ["results", "leather loafers black size 43", 1, first.message.id],
+        ["results", "leather loafers brown size 43 Kaduna tomorrow", 1, second.message.id],
+      ],
+    );
+    const shadowReferences = await db.query<{ reference_type: string; target_type: string }>(
+      "SELECT reference_type, target_type FROM conversation_references WHERE chat_session_id = $1",
+      [second.session.id],
+    );
+    assert.equal(shadowReferences.filter((reference) => reference.reference_type === "active_goal").length, 2);
+    assert.equal(shadowReferences.filter((reference) => reference.reference_type === "result_set").length, 2);
+    assert.equal(shadowReferences.filter((reference) => reference.reference_type === "product" && reference.target_type === "product_variant").length, 2);
+    assert.deepEqual(await conversationShadowIntegrity(db, second.session.id), []);
+    await db.execute("DELETE FROM conversation_outcomes WHERE chat_session_id = $1", [second.session.id]);
+    assert.deepEqual(await backfillDerivableConversationOutcomes(db, { limit: 10 }), { candidates: 2, written: 0, skipped: 0, applied: false });
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_outcomes WHERE chat_session_id = $1", [second.session.id]))?.count, 0);
+    assert.deepEqual(await backfillDerivableConversationOutcomes(db, { apply: true, limit: 10 }), { candidates: 2, written: 2, skipped: 0, applied: true });
+    const backfilled = await db.query<{ shadow_goal_id: string | null; canonical_query: string }>(
+      "SELECT shadow_goal_id, canonical_query FROM conversation_outcomes WHERE chat_session_id = $1 ORDER BY created_at ASC, id ASC",
+      [second.session.id],
+    );
+    assert.deepEqual(backfilled.map((outcome) => outcome.shadow_goal_id), [null, null]);
+    assert.deepEqual(backfilled.map((outcome) => outcome.canonical_query), ["leather loafers black size 43", "leather loafers brown size 43 Kaduna tomorrow"]);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_references WHERE chat_session_id = $1", [second.session.id]))?.count, 2);
   });
 });
 
@@ -1823,6 +2060,41 @@ test("native catalog cart stages address and quote until its one-time action is 
     const replayDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [replay.message.id]);
     assert.ok(replayDecision);
     assert.deepEqual((JSON.parse(replayDecision.tool_results_json) as { missing: string[] }).missing, ["create_order", "initiate_payment"]);
+  });
+});
+
+test("grounded checkout composes cart, confirmation, and payment stages without bypassing the pending action", async () => {
+  await withWhatsAppDb(async (db) => {
+    const fixture = await stageNativeCheckout(db, { assistantGroundedResponseEnabled: true });
+    assert.ok(fixture.action);
+
+    const cartComposition = JSON.parse((await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [fixture.cartResponse.message.id],
+    ))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
+    assert.equal(cartComposition.purpose, "checkout_address_required");
+    assert.equal(cartComposition.surface, "flow");
+
+    const confirmationComposition = JSON.parse((await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [fixture.staged.message.id],
+    ))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
+    assert.equal(confirmationComposition.purpose, "checkout_confirmation");
+    assert.equal(confirmationComposition.nextStep, "confirm_or_cancel");
+    assert.equal(confirmationComposition.surface, "buttons");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+
+    const completed = await fixture.ingest({ eventId: "grounded-checkout-confirm", providerMessageId: "grounded-checkout-confirm", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId });
+    const paymentComposition = JSON.parse((await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [completed.message.id],
+    ))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
+    assert.equal(paymentComposition.purpose, "checkout_payment_pending");
+    assert.equal(paymentComposition.nextStep, "pay_or_wait_for_link");
+    assert.deepEqual(paymentComposition.groundedFacts.map((fact) => fact.sourceId), ["create_order", "initiate_payment"]);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 1);
   });
 });
 
@@ -1998,7 +2270,7 @@ test("native catalogue carts create one confirmed same-shop multi-item order and
 
 test("address submission omits confirmation when a current delivery quote is unavailable", async () => {
   await withWhatsAppDb(async (db) => {
-    const fixture = await stageNativeCheckout(db, { withPickup: false, logisticsProvider: undefined });
+    const fixture = await stageNativeCheckout(db, { withPickup: false, logisticsProvider: undefined, assistantGroundedResponseEnabled: true });
     assert.equal(fixture.staged.session.state, "buyer_delivery_quote_unavailable");
     assert.equal(fixture.staged.order, undefined);
     assert.equal(fixture.staged.payment, undefined);
@@ -2006,12 +2278,15 @@ test("address submission omits confirmation when a current delivery quote is una
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM pending_actions"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    const composition = JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [fixture.staged.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "checkout_recovery");
+    assert.equal(composition.surface, "text");
   });
 });
 
 test("price or stock changes invalidate confirmation and generate a new summary", async () => {
   await withWhatsAppDb(async (db) => {
-    const fixture = await stageNativeCheckout(db);
+    const fixture = await stageNativeCheckout(db, { assistantGroundedResponseEnabled: true });
     assert.ok(fixture.action);
     await db.execute("UPDATE product_variants SET price = $1, quantity_available = $2, updated_at = $3 WHERE id = $4", [5_000_000, 4, "2026-07-14T12:00:00.000Z", fixture.variant.id]);
 
@@ -2024,6 +2299,9 @@ test("price or stock changes invalidate confirmation and generate a new summary"
     assert.match(refreshed.outboundMessage?.body ?? "", /changed/i);
     assert.match(refreshed.outboundMessage?.body ?? "", /NGN 102,500\.00/);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    const composition = JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [refreshed.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "checkout_reconfirmation");
+    assert.equal(composition.nextStep, "confirm_or_cancel");
   });
 });
 
@@ -2078,7 +2356,7 @@ test("delivery quote changes invalidate confirmation and generate a new summary"
 
 test("commerce write kill switch blocks a valid action without consuming it", async () => {
   await withWhatsAppDb(async (db) => {
-    const fixture = await stageNativeCheckout(db, { automatedCommerceWritesEnabled: false });
+    const fixture = await stageNativeCheckout(db, { automatedCommerceWritesEnabled: false, assistantGroundedResponseEnabled: true });
     const blocked = await fixture.ingest({ eventId: "kill-switch-confirm", providerMessageId: "kill-switch-confirm", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId });
 
     assert.equal(blocked.session.state, "buyer_commerce_writes_paused");
@@ -2086,6 +2364,9 @@ test("commerce write kill switch blocks a valid action without consuming it", as
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [fixture.action!.id]))?.status, "awaiting_confirmation");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+    const composition = JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [blocked.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "checkout_recovery");
+    assert.equal(composition.nextStep, "confirm_or_cancel");
   });
 });
 
@@ -2102,7 +2383,7 @@ test("catalogue product enquiries preserve the selected SKU and require selectio
       [variant.id, variant.sku, now, now, now]);
 
     const phoneNumber = "+2348022222298";
-    const ingest = (id: string, body: string, referredProduct?: { catalogId: string; retailerId: string }, needsClarification = false) => {
+    const ingest = (id: string, body: string, referredProduct?: { catalogId: string; retailerId: string }, needsClarification = false, groundedResponseEnabled = false) => {
       const rawBody = JSON.stringify({ eventId: id, providerMessageId: id, fromPhoneNumber: phoneNumber, messageType: "text", body, referredProduct });
       return ingestWhatsAppWebhook(db, {
         rawBody,
@@ -2110,6 +2391,7 @@ test("catalogue product enquiries preserve the selected SKU and require selectio
         conversationPlanner: testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer", needsClarification, clarificationQuestion: "Which product do you mean?" }),
         metaCatalogId: "catalog-context",
         appUrl: "https://shopwithneo.com",
+        assistantGroundedResponseEnabled: groundedResponseEnabled,
       });
     };
 
@@ -2118,17 +2400,19 @@ test("catalogue product enquiries preserve the selected SKU and require selectio
     assert.equal(missingSelection.session.state, "buyer_selection_required");
     assert.match(missingSelection.outboundMessage?.body ?? "", /select the exact product/i);
 
-    const selected = await ingest("context-selected", "I want five of this", { catalogId: "catalog-context", retailerId: variant.sku }, true);
+    const selected = await ingest("context-selected", "I want five of this", { catalogId: "catalog-context", retailerId: variant.sku }, true, true);
     assert.equal(selected.session.state, "buyer_product_selected");
     assert.equal(selected.selectedRecommendation?.variantId, variant.id);
     assert.equal(selected.outboundMessage?.messageType, "image");
     assert.equal(selected.outboundMessage?.mediaUrl, "https://shopwithneo.com/assets/school-shoes.webp");
     assert.match(selected.outboundMessage?.body ?? "", /add it to your cart/i);
+    assert.equal((JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [selected.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "product_selected");
 
-    const delivery = await ingest("context-delivery", "Delivered to Asokoro", undefined, true);
+    const delivery = await ingest("context-delivery", "Delivered to Asokoro", undefined, true, true);
     assert.equal(delivery.session.state, "buyer_product_selected");
     assert.equal(delivery.selectedRecommendation?.variantId, variant.id);
     assert.match(delivery.outboundMessage?.body ?? "", /delivery details after the cart arrives/i);
+    assert.equal((JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [delivery.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "product_context");
   });
 });
 
@@ -2152,6 +2436,7 @@ test("fallback recommendation selection collects quantity and delivery before cr
       roleContext: "buyer",
       selectionIndex: 1,
       appUrl: "https://shopwithneo.com",
+      assistantGroundedResponseEnabled: true,
     });
 
     assert.equal(selected.session.state, "buyer_checkout_details_pending");
@@ -2160,6 +2445,9 @@ test("fallback recommendation selection collects quantity and delivery before cr
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.match(selected.outboundMessage?.body ?? "", /quantity and add the delivery address/i);
     assert.match(JSON.stringify(selected.outboundMessage?.rawPayload), /office-shoes-checkout\/products\/.+\/checkout/);
+    const composition = JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [selected.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "product_selected");
+    assert.equal(composition.surface, "cta_url");
   });
 });
 
@@ -3034,7 +3322,7 @@ test("buyer can discover an active group deal through WhatsApp", async () => {
       "wa-event-group-search-1",
       "Is there a group buy on a 6-litre air fryer from any verified seller? I'm in Abuja.",
       "+2348022222222",
-      { intent: "buyer_discovery", roleContext: "buyer", appUrl: "https://shopwithneo.com" },
+      { intent: "buyer_discovery", roleContext: "buyer", appUrl: "https://shopwithneo.com", assistantGroundedResponseEnabled: true },
     );
 
     assert.equal(result.session.state, "buyer_discovery_group_deal");
@@ -3042,6 +3330,26 @@ test("buyer can discover an active group deal through WhatsApp", async () => {
     assert.match(result.outboundMessage?.body ?? "", /✓ Seller on Neo/);
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /WhatsApp Shop 1111/);
     assert.match(JSON.stringify(result.outboundMessage?.rawPayload), /AIRFRY10/);
+    const composition = JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [result.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "group_deal_result");
+    assert.equal(composition.surface, "cta_url");
+  });
+});
+
+test("grounded group-deal search records a plain no-results recovery", async () => {
+  await withWhatsAppDb(async (db) => {
+    const result = await ingestMockWhatsApp(db, "grounded-group-empty", "Find me a group deal on a solar generator", "+2348022222277", {
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+      assistantGroundedResponseEnabled: true,
+    });
+
+    assert.equal(result.session.state, "buyer_discovery_no_results");
+    assert.equal(result.outboundMessage?.messageType, "text");
+    const composition = JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [result.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "group_deal_no_results");
+    assert.equal(composition.recovery, "change_search_or_browse");
+    assert.equal(composition.surface, "text");
   });
 });
 
@@ -3089,6 +3397,8 @@ test("buyer can track their WhatsApp order with a secure order link", async () =
       intent: "order_tracking",
       roleContext: "buyer",
       appUrl: "https://neo.example",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
     });
     const challengeCount = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_order_auth_challenges WHERE order_id = $1", [order.id]))?.count ?? 0;
 
@@ -3103,8 +3413,8 @@ test("buyer can track their WhatsApp order with a secure order link", async () =
     assert.equal(tracking.outboundMessage?.messageType, "interactive");
     assert.match(JSON.stringify(tracking.outboundMessage?.rawPayload), new RegExp(`https://neo\\.example/orders/${order.orderNumber}/verify\\?token=`));
     assert.equal(challengeCount, 1);
-    const decision = await db.queryOne<{ required_tools_json: string; tool_results_json: string }>(
-      "SELECT required_tools_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
+    const decision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; dialogue_policy_applied: number; response_composition_json: string }>(
+      "SELECT required_tools_json, tool_results_json, semantic_delta_json, dialogue_policy_applied, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
       [tracking.message.id],
     );
     assert.ok(decision);
@@ -3113,6 +3423,15 @@ test("buyer can track their WhatsApp order with a secure order link", async () =
     assert.deepEqual(tools.executed, ["get_order_status"]);
     assert.deepEqual(tools.missing, []);
     assert.equal(tools.results[0]?.result?.orderId, order.id);
+    assert.equal((tools.results[0]?.result as { authorization?: { kind?: string; actorUserId?: string; subjectBuyerId?: string } })?.authorization?.kind, "verified_buyer");
+    assert.equal((tools.results[0]?.result as { authorization?: { actorUserId?: string; subjectBuyerId?: string } })?.authorization?.actorUserId, order.buyerId);
+    assert.equal((tools.results[0]?.result as { authorization?: { actorUserId?: string; subjectBuyerId?: string } })?.authorization?.subjectBuyerId, order.buyerId);
+    assert.equal(JSON.parse(decision.semantic_delta_json).goal.type, "buyer_order_tracking");
+    assert.equal(Boolean(decision.dialogue_policy_applied), true);
+    const composition = JSON.parse(decision.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "order_tracking_result");
+    assert.equal(composition.surface, "cta_url");
+    assert.equal((composition.groundedFacts[0]?.value as { authorization?: { kind?: string } }).authorization?.kind, "verified_buyer");
   });
 });
 
@@ -3130,6 +3449,8 @@ test("order tracking does not reveal order details to a different WhatsApp phone
       intent: "order_tracking",
       roleContext: "buyer",
       appUrl: "https://neo.example",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
     });
     const challengeCount = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_order_auth_challenges WHERE order_id = $1", [order.id]))?.count ?? 0;
 
@@ -3141,12 +3462,16 @@ test("order tracking does not reveal order details to a different WhatsApp phone
     assert.doesNotMatch(tracking.outboundMessage?.body ?? "", /Payment:/);
     assert.doesNotMatch(tracking.outboundMessage?.body ?? "", /verify\?token=/);
     assert.equal(challengeCount, 0);
-    const decision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [tracking.message.id]);
+    const decision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>("SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [tracking.message.id]);
     assert.ok(decision);
     const tools = JSON.parse(decision.tool_results_json) as { missing: string[]; results: Array<{ tool: string; status: string; blocker?: string; result?: unknown }> };
     assert.deepEqual(tools.missing, ["get_order_status"]);
     assert.equal(tools.results[0]?.blocker, "order_not_found_or_not_owned");
     assert.equal(tools.results[0]?.result, undefined);
+    const composition = JSON.parse(decision.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "order_tracking_access_denied");
+    assert.equal((composition.groundedFacts[0]?.value as { factsDisclosed?: boolean }).factsDisclosed, false);
+    assert.doesNotMatch(JSON.stringify(composition), new RegExp(order.id));
   });
 });
 
@@ -3374,6 +3699,142 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
   });
 });
 
+test("AQ6 seller order reads are merchant-scoped, grounded, resumable, and action-free", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "aq6-seller-orders-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    await ingestMockWhatsApp(db, "aq6-seller-orders-product-2", "publish");
+    const search = await ingestMockWhatsApp(db, "aq6-seller-orders-search", "Show me affordable wigs", "+2348022222299", { intent: "buyer_discovery", roleContext: "buyer" });
+    const ordered = await createDownstreamOrderFixture(db, search.session);
+    const payment = ordered.payment ?? await paymentForOrder(db, ordered.order?.id ?? "");
+    assert.ok(payment);
+    const confirmed = await processWhatsAppPaymentWebhook(db, {
+      payload: {
+        eventId: "aq6-seller-orders-payment",
+        providerReference: payment.providerReference,
+        status: "confirmed",
+        payerName: "Ada Buyer",
+        confirmedAt: "2026-07-17T08:00:00.000Z",
+      },
+    });
+    const originalStatus = confirmed.order.status;
+    const beforeOutbox = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands"))?.count ?? 0;
+
+    const listed = await ingestMockWhatsApp(db, "aq6-seller-orders-list", "What orders do I have today?", "+2348011111111", {
+      intent: "seller_orders",
+      roleContext: "seller",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(listed.session.state, "seller_orders_list");
+    const listDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; dialogue_policy_applied: number; response_composition_json: string }>(
+      "SELECT required_tools_json, tool_results_json, semantic_delta_json, dialogue_policy_applied, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [listed.message.id],
+    );
+    assert.ok(listDecision);
+    assert.deepEqual(JSON.parse(listDecision.required_tools_json), ["list_seller_orders"]);
+    const listTools = JSON.parse(listDecision.tool_results_json) as { executed: string[]; results: Array<{ result?: SellerOrderListToolFact }> };
+    assert.deepEqual(listTools.executed, ["list_seller_orders"]);
+    assert.equal(listTools.results[0]?.result?.authorization.kind, "verified_seller");
+    assert.equal(listTools.results[0]?.result?.authorization.actorUserId, listTools.results[0]?.result?.authorization.merchantOwnerUserId);
+    assert.equal(listTools.results[0]?.result?.orders[0]?.orderId, confirmed.order.id);
+    assert.equal(JSON.parse(listDecision.semantic_delta_json).goal.type, "seller_order_reads");
+    assert.equal(Boolean(listDecision.dialogue_policy_applied), true);
+    const listComposition = JSON.parse(listDecision.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(listComposition.purpose, "seller_order_list");
+    assert.equal(listComposition.surface, "option_list");
+
+    const selected = await ingestMockWhatsApp(db, "aq6-seller-orders-detail", "1", "+2348011111111", {
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(selected.session.state, "seller_orders_selected");
+    const detailDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; response_composition_json: string }>(
+      "SELECT required_tools_json, tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [selected.message.id],
+    );
+    assert.ok(detailDecision);
+    assert.deepEqual(JSON.parse(detailDecision.required_tools_json), ["get_seller_order"]);
+    const detailTools = JSON.parse(detailDecision.tool_results_json) as { results: Array<{ result?: SellerOrderDetailToolFact }> };
+    assert.equal(detailTools.results[0]?.result?.authorization.merchantId, listTools.results[0]?.result?.authorization.merchantId);
+    assert.equal(detailTools.results[0]?.result?.orderId, confirmed.order.id);
+    const detailComposition = JSON.parse(detailDecision.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(detailComposition.purpose, "seller_order_detail");
+    assert.equal((detailComposition.groundedFacts[0]?.value as SellerOrderDetailToolFact).authorization.kind, "verified_seller");
+
+    await ingestMockWhatsApp(db, "aq6-seller-orders-refresh", "Other orders", "+2348011111111", {
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const missingSelection = await ingestMockWhatsApp(db, "aq6-seller-orders-missing-selection", "9", "+2348011111111", {
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const missingSelectionDecision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>(
+      "SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [missingSelection.message.id],
+    );
+    assert.ok(missingSelectionDecision);
+    assert.equal((JSON.parse(missingSelectionDecision.tool_results_json) as { results: Array<{ blocker?: string }> }).results[0]?.blocker, "seller_order_reference_missing");
+    assert.equal((JSON.parse(missingSelectionDecision.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_order_selection_required");
+
+    await db.execute("UPDATE conversation_shadow_goals SET expires_at = $1 WHERE chat_session_id = $2 AND goal_type = 'seller_orders'", ["2026-07-16T00:00:00.000Z", listed.session.id]);
+    const stale = await ingestMockWhatsApp(db, "aq6-seller-orders-stale", "Resume my seller orders", "+2348011111111", {
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const staleDecision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>(
+      "SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [stale.message.id],
+    );
+    assert.ok(staleDecision);
+    const staleTools = JSON.parse(staleDecision.tool_results_json) as { results: Array<{ blocker?: string; result?: unknown }> };
+    assert.equal(staleTools.results[0]?.blocker, "seller_order_reference_stale");
+    assert.equal(staleTools.results[0]?.result, undefined);
+    assert.equal((JSON.parse(staleDecision.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_order_stale");
+
+    const merchantCountBeforeDenied = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count ?? 0;
+    const denied = await ingestMockWhatsApp(db, "aq6-seller-orders-denied", `Show order ${confirmed.order.orderNumber}`, "+2348099999999", {
+      intent: "seller_orders",
+      roleContext: "seller",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const deniedDecision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>(
+      "SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [denied.message.id],
+    );
+    assert.ok(deniedDecision);
+    const deniedTools = JSON.parse(deniedDecision.tool_results_json) as { results: Array<{ blocker?: string; result?: unknown }> };
+    assert.equal(deniedTools.results[0]?.blocker, "verified_seller_workspace_required");
+    assert.equal(deniedTools.results[0]?.result, undefined);
+    const deniedComposition = JSON.parse(deniedDecision.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(deniedComposition.purpose, "seller_order_access_denied");
+    assert.equal((deniedComposition.groundedFacts[0]?.value as { factsDisclosed?: boolean }).factsDisclosed, false);
+    assert.doesNotMatch(JSON.stringify(deniedComposition), new RegExp(confirmed.order.id));
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count ?? 0, merchantCountBeforeDenied);
+
+    const emptyOwner = await createUser(db, { phoneNumber: "+2348088888888", roles: ["merchant_owner"] });
+    const emptyMerchant = await createMerchant(db, { ownerUserId: emptyOwner.id, businessName: "Empty Shop", category: "fashion", whatsappNumber: emptyOwner.phoneNumber, status: "active" });
+    await createStore(db, { merchantId: emptyMerchant.id, name: "Empty Shop", slug: "empty-shop", status: "active" });
+    const empty = await ingestMockWhatsApp(db, "aq6-seller-orders-empty", "Show my orders", emptyOwner.phoneNumber, {
+      intent: "seller_orders",
+      roleContext: "seller",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const emptyDecision = await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [empty.message.id],
+    );
+    assert.ok(emptyDecision);
+    assert.equal(empty.session.state, "seller_orders_empty");
+    assert.equal((JSON.parse(emptyDecision.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_orders_empty");
+    assert.equal((await getOrder(db, confirmed.order.id)).status, originalStatus);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands"))?.count ?? 0, beforeOutbox);
+  });
+});
+
 test("seller can check payout ledger through WhatsApp", async () => {
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
@@ -3393,6 +3854,13 @@ test("seller can check payout ledger through WhatsApp", async () => {
         payerName: "Ada Buyer",
       },
     });
+    const financialRowsBefore = {
+      payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,
+      journals: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM financial_journal_transactions"))?.count,
+      attempts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_verification_attempts"))?.count,
+      recipients: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_recipients"))?.count,
+      transfers: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts"))?.count,
+    };
     const naturalPlanner: ConversationPlanner = {
       name: "test-llm",
       plan(input) {
@@ -3414,6 +3882,8 @@ test("seller can check payout ledger through WhatsApp", async () => {
     const summary = await ingestMockWhatsApp(db, "wa-event-seller-payout-1", "Abeg how much una dey owe me for today?", "+2348011111111", {
       conversationPlanner: naturalPlanner,
       appUrl: "https://app.example.test",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
     });
 
     assert.equal(summary.session.roleContext, "seller");
@@ -3425,6 +3895,52 @@ test("seller can check payout ledger through WhatsApp", async () => {
     assert.match(summary.outboundMessage?.body ?? "", /Payout verification has not started/);
     assert.match(summary.outboundMessage?.body ?? "", /protected provider flow/);
     assert.match(JSON.stringify(summary.outboundMessage?.rawPayload), /seller\/payout-verification/);
+    const decision = await db.queryOne<{ semantic_delta_json: string; required_tools_json: string; tool_results_json: string; response_composition_json: string }>(
+      "SELECT semantic_delta_json, required_tools_json, tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [summary.message.id],
+    );
+    assert.ok(decision);
+    assert.equal(JSON.parse(decision.semantic_delta_json).goal.type, "seller_payout_reads");
+    assert.deepEqual(JSON.parse(decision.required_tools_json), ["get_seller_payout_summary"]);
+    const toolResult = (JSON.parse(decision.tool_results_json) as { results: Array<{ result?: { authorization?: { actorUserId?: string; merchantOwnerUserId?: string }; heldBalance?: number } }> }).results[0]?.result;
+    assert.ok(toolResult);
+    assert.equal(toolResult.authorization?.actorUserId, toolResult.authorization?.merchantOwnerUserId);
+    assert.equal(toolResult.heldBalance, confirmed.payment.amount);
+    assert.equal((JSON.parse(decision.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_payout_summary");
+    assert.deepEqual({
+      payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,
+      journals: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM financial_journal_transactions"))?.count,
+      attempts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_verification_attempts"))?.count,
+      recipients: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_recipients"))?.count,
+      transfers: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts"))?.count,
+    }, financialRowsBefore);
+
+    const emptyOwner = await createUser(db, { phoneNumber: "+2348091111191", roles: ["merchant_owner"] });
+    const emptyMerchant = await createMerchant(db, { ownerUserId: emptyOwner.id, businessName: "Empty Payout Shop", category: "general", whatsappNumber: emptyOwner.phoneNumber, status: "active" });
+    await createStore(db, { merchantId: emptyMerchant.id, name: "Empty Payout Shop", slug: "empty-payout-shop", status: "active" });
+    const empty = await ingestMockWhatsApp(db, "wa-event-seller-payout-empty", "View payouts", emptyOwner.phoneNumber, {
+      intent: "seller_payouts",
+      roleContext: "seller",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const emptyDecision = await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [empty.message.id]);
+    assert.equal(empty.session.state, "seller_payouts_empty");
+    assert.equal((JSON.parse(emptyDecision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_payouts_empty");
+
+    const merchantCountBeforeDenied = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count;
+    const denied = await ingestMockWhatsApp(db, "wa-event-seller-payout-denied", "View payouts", "+2348091111192", {
+      intent: "seller_payouts",
+      roleContext: "seller",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const deniedDecision = await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [denied.message.id]);
+    const deniedComposition = JSON.parse(deniedDecision!.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(denied.session.state, "seller_payouts_access_denied");
+    assert.equal(deniedComposition.purpose, "seller_payout_access_denied");
+    assert.equal((deniedComposition.groundedFacts[0]?.value as { factsDisclosed?: boolean }).factsDisclosed, false);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count, merchantCountBeforeDenied);
   });
 });
 
@@ -3477,6 +3993,640 @@ test("seller can follow up with customers through WhatsApp", async () => {
   });
 });
 
+test("AQ6 seller customer reads are merchant-scoped, grounded, empty-safe, and do not create buyer sessions or follow-ups", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "aq6-customer-product-1", "Add product: Customer read wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    await ingestMockWhatsApp(db, "aq6-customer-product-2", "publish");
+    const search = await ingestMockWhatsApp(db, "aq6-customer-search", "Show me customer read wigs", "+2348022222288", { intent: "buyer_discovery", roleContext: "buyer" });
+    await createDownstreamOrderFixture(db, search.session);
+    const buyerMessagesBefore = await messageEventsForSession(db, search.session.id);
+    const buyerSessionsBefore = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions WHERE phone_number = $1", ["+2348022222288"]))?.count;
+
+    const listed = await ingestMockWhatsApp(db, "aq6-customer-list", "Show my customers", "+2348011111111", {
+      intent: "seller_customers",
+      roleContext: "seller",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const listDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; dialogue_policy_applied: number; response_composition_json: string }>(
+      "SELECT required_tools_json, tool_results_json, semantic_delta_json, dialogue_policy_applied, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [listed.message.id],
+    );
+    assert.ok(listDecision);
+    assert.deepEqual(JSON.parse(listDecision.required_tools_json), ["list_seller_customers"]);
+    const listTools = JSON.parse(listDecision.tool_results_json) as { executed: string[]; results: Array<{ result?: SellerCustomerListToolFact }> };
+    assert.deepEqual(listTools.executed, ["list_seller_customers"]);
+    assert.equal(listTools.results[0]?.result?.authorization.actorUserId, listTools.results[0]?.result?.authorization.merchantOwnerUserId);
+    assert.equal(listTools.results[0]?.result?.customers[0]?.buyerId, search.session.userId);
+    assert.equal(JSON.parse(listDecision.semantic_delta_json).goal.type, "seller_customer_reads");
+    assert.equal(Boolean(listDecision.dialogue_policy_applied), true);
+    assert.equal((JSON.parse(listDecision.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_customer_list");
+
+    const selected = await ingestMockWhatsApp(db, "aq6-customer-detail", "1", "+2348011111111", {
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const detailDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; response_composition_json: string }>(
+      "SELECT required_tools_json, tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [selected.message.id],
+    );
+    assert.ok(detailDecision);
+    assert.deepEqual(JSON.parse(detailDecision.required_tools_json), ["get_seller_customer"]);
+    const detail = (JSON.parse(detailDecision.tool_results_json) as { results: Array<{ result?: SellerCustomerDetailToolFact }> }).results[0]?.result;
+    assert.equal(detail?.buyerId, search.session.userId);
+    assert.equal(detail?.authorization.merchantId, listTools.results[0]?.result?.authorization.merchantId);
+    assert.equal((JSON.parse(detailDecision.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_customer_detail");
+    assert.equal((await messageEventsForSession(db, search.session.id)).length, buyerMessagesBefore.length);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions WHERE phone_number = $1", ["+2348022222288"]))?.count, buyerSessionsBefore);
+    await db.execute(
+      "UPDATE conversation_references SET expires_at = $1 WHERE chat_session_id = $2 AND target_type = 'seller_customer'",
+      ["2026-07-16T00:00:00.000Z", selected.session.id],
+    );
+    const stale = await ingestMockWhatsApp(db, "aq6-customer-stale", "Resume customer follow-up", "+2348011111111", { intent: "unknown", roleContext: "unknown", assistantDialoguePolicyEnabled: true, assistantGroundedResponseEnabled: true });
+    const staleDecision = await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [stale.message.id]);
+    assert.equal(stale.session.state, "seller_customers_reference_expired");
+    assert.equal((JSON.parse(staleDecision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_customer_stale");
+    assert.equal((await messageEventsForSession(db, search.session.id)).length, buyerMessagesBefore.length);
+
+    const emptyOwner = await createUser(db, { phoneNumber: "+2348091111288", roles: ["merchant_owner"] });
+    const emptyMerchant = await createMerchant(db, { ownerUserId: emptyOwner.id, businessName: "Empty Customer Shop", category: "general", whatsappNumber: emptyOwner.phoneNumber, status: "active" });
+    await createStore(db, { merchantId: emptyMerchant.id, name: "Empty Customer Shop", slug: "empty-customer-shop", status: "active" });
+    const empty = await ingestMockWhatsApp(db, "aq6-customer-empty", "Show my customers", emptyOwner.phoneNumber, { intent: "seller_customers", roleContext: "seller", assistantDialoguePolicyEnabled: true, assistantGroundedResponseEnabled: true });
+    const emptyDecision = await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [empty.message.id]);
+    assert.equal(empty.session.state, "seller_customers_empty");
+    assert.equal((JSON.parse(emptyDecision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_customers_empty");
+
+    const merchantsBeforeDenied = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count;
+    const denied = await ingestMockWhatsApp(db, "aq6-customer-denied", "Show my customers", "+2348091111289", { intent: "seller_customers", roleContext: "seller", assistantDialoguePolicyEnabled: true, assistantGroundedResponseEnabled: true });
+    const deniedDecision = await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [denied.message.id]);
+    const deniedComposition = JSON.parse(deniedDecision!.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(denied.session.state, "seller_customers_access_denied");
+    assert.equal(deniedComposition.purpose, "seller_customer_access_denied");
+    assert.equal((deniedComposition.groundedFacts[0]?.value as { factsDisclosed?: boolean }).factsDisclosed, false);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count, merchantsBeforeDenied);
+  });
+});
+
+test("seller order and customer goals resume safely and close without accidental actions", async () => {
+  assert.deepEqual(parseSellerWorkflowReference("Resume my seller orders"), { workflow: "seller_orders", operation: "resume" });
+  assert.deepEqual(parseSellerWorkflowReference("I'm done with seller order work"), { workflow: "seller_orders", operation: "complete" });
+  assert.deepEqual(parseSellerWorkflowReference("Stop this customer follow-up"), { workflow: "seller_customers", operation: "abandon" });
+  assert.equal(parseSellerWorkflowReference("Cancel my orders"), undefined);
+  assert.equal(parseSellerWorkflowReference("Cancel order NEO-20260716-ABC123"), undefined);
+
+  await withWhatsAppDb(async (db) => {
+    const sellerPhone = "+2348011111111";
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "seller-resume-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", sellerPhone, { intent: "product_creation", roleContext: "seller" });
+    await ingestMockWhatsApp(db, "seller-resume-product-2", "publish");
+
+    const search = await ingestMockWhatsApp(db, "seller-resume-buyer-search", "Show me affordable wigs", "+2348022222490", { intent: "buyer_discovery", roleContext: "buyer" });
+    const ordered = await createDownstreamOrderFixture(db, search.session);
+    const payment = ordered.payment ?? await paymentForOrder(db, ordered.order?.id ?? "");
+    assert.ok(payment);
+    const confirmed = await processWhatsAppPaymentWebhook(db, {
+      payload: {
+        eventId: "seller-resume-payment",
+        providerReference: payment.providerReference,
+        status: "confirmed",
+        payerName: "Ada Buyer",
+      },
+    });
+    assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
+
+    const listed = await ingestMockWhatsApp(db, "seller-resume-orders-list", "View orders", sellerPhone, { intent: "seller_orders", roleContext: "seller" });
+    await ingestMockWhatsApp(db, "seller-resume-orders-select", "1");
+    const orderReference = await resolveBoundedSellerWorkflowReference(db, { chatSessionId: listed.session.id, message: "Resume my seller orders" });
+    assert.equal(orderReference?.status, "resolved", JSON.stringify(orderReference));
+    assert.equal(orderReference?.targetType, "seller_order");
+    assert.equal(orderReference?.targetId, confirmed.order.id);
+    const firstOrderGoal = await db.queryOne<{ id: string; status: string }>(
+      "SELECT id, status FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'seller_orders' ORDER BY created_at DESC, id DESC LIMIT 1",
+      [listed.session.id],
+    );
+    assert.equal(firstOrderGoal?.status, "active");
+
+    const buyerMessagesBeforeResume = await messageEventsForSession(db, ordered.session.id);
+    const interrupted = await ingestMockWhatsApp(db, "seller-resume-buyer-interrupt", "Find me a Lagos glow wig", sellerPhone, { intent: "buyer_discovery", roleContext: "buyer" });
+    assert.equal(interrupted.session.currentIntent, "buyer_discovery");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [firstOrderGoal?.id]))?.status, "suspended");
+
+    const resumed = await ingestMockWhatsApp(db, "seller-resume-orders", "Resume my seller orders", sellerPhone, { intent: "unknown", roleContext: "unknown" });
+    assert.equal(resumed.session.state, "seller_orders_selected");
+    assert.match(resumed.outboundMessage?.body ?? "", /Resumed after checking the current order state/);
+    assert.match(resumed.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
+    assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
+    assert.equal((await messageEventsForSession(db, ordered.session.id)).length, buyerMessagesBeforeResume.length);
+
+    const finished = await ingestMockWhatsApp(db, "seller-resume-orders-finish", "I'm done with seller order work", sellerPhone, { intent: "unknown", roleContext: "unknown" });
+    assert.equal(finished.session.state, "seller_orders_completed");
+    assert.match(finished.outboundMessage?.body ?? "", /did not change any order/i);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [firstOrderGoal?.id]))?.status, "completed");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_references WHERE shadow_goal_id = $1 AND status = 'active'", [firstOrderGoal?.id]))?.count, 0);
+
+    await ingestMockWhatsApp(db, "seller-resume-orders-new", "View orders", sellerPhone, { intent: "seller_orders", roleContext: "seller" });
+    await ingestMockWhatsApp(db, "seller-resume-orders-new-select", "1");
+    const stopped = await ingestMockWhatsApp(db, "seller-resume-orders-stop", "Stop this order workflow", sellerPhone, { intent: "unknown", roleContext: "unknown" });
+    assert.equal(stopped.session.state, "seller_orders_abandoned");
+    assert.equal((await db.queryOne<{ status: string }>(
+      "SELECT status FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'seller_orders' ORDER BY created_at DESC, id DESC LIMIT 1",
+      [stopped.session.id],
+    ))?.status, "abandoned");
+    assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
+
+    const customerList = await ingestMockWhatsApp(db, "seller-resume-customers-list", "Show my customers", sellerPhone, { intent: "seller_customers", roleContext: "seller" });
+    await ingestMockWhatsApp(db, "seller-resume-customers-select", "1");
+    const customerGoal = await db.queryOne<{ id: string; status: string }>(
+      "SELECT id, status FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'seller_customers' ORDER BY created_at DESC, id DESC LIMIT 1",
+      [customerList.session.id],
+    );
+    assert.equal(customerGoal?.status, "active");
+    const buyerMessagesBeforeSupport = await messageEventsForSession(db, ordered.session.id);
+
+    const support = await ingestMockWhatsApp(db, "seller-resume-support", "Please let me speak to a human support agent", sellerPhone);
+    assert.ok(support.supportCase);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [customerGoal?.id]))?.status, "suspended");
+    const whilePaused = await ingestMockWhatsApp(db, "seller-resume-support-paused", "Resume customer follow-up", sellerPhone, { intent: "unknown", roleContext: "unknown" });
+    assert.equal(whilePaused.supportCase?.id, support.supportCase?.id);
+    assert.equal(whilePaused.session.automationStatus, "paused");
+
+    const admin = await createUser(db, { phoneNumber: "+2348047222491", roles: ["support_admin"] });
+    await assignSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id } });
+    await resumeSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id }, notes: "Seller can resume the bounded customer task." });
+
+    const resumedCustomer = await ingestMockWhatsApp(db, "seller-resume-customers", "Resume customer follow-up", sellerPhone, { intent: "unknown", roleContext: "unknown" });
+    assert.equal(resumedCustomer.session.state, "seller_customers_selected");
+    assert.match(resumedCustomer.outboundMessage?.body ?? "", /still in your shop history/);
+    assert.equal((await messageEventsForSession(db, ordered.session.id)).length, buyerMessagesBeforeSupport.length);
+    const customerFinished = await ingestMockWhatsApp(db, "seller-resume-customers-finish", "Done with customer follow-up", sellerPhone, { intent: "unknown", roleContext: "unknown" });
+    assert.equal(customerFinished.session.state, "seller_customers_completed");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [customerGoal?.id]))?.status, "completed");
+
+    const isolated = await ingestMockWhatsApp(db, "seller-resume-isolated", "Resume customer follow-up", "+2348011111199", { intent: "unknown", roleContext: "unknown" });
+    assert.equal(isolated.session.state, "seller_customers_reference_expired");
+    assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
+    assert.equal((await messageEventsForSession(db, ordered.session.id)).length, buyerMessagesBeforeSupport.length);
+  });
+});
+
+test("AQ6 seller catalogue reads are owner-scoped, grounded, empty-aware, denied safely, and mutation-free", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "aq6-seller-catalogue-draft", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    await ingestMockWhatsApp(db, "aq6-seller-catalogue-publish", "publish", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    const before = {
+      products: await db.query<{ id: string; title: string; status: string; base_price: number }>("SELECT id, title, status, base_price FROM products ORDER BY id"),
+      variants: await db.query<{ id: string; status: string; quantity_available: number; reserved_quantity: number }>("SELECT id, status, quantity_available, reserved_quantity FROM product_variants ORDER BY id"),
+      inventory: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger"))?.count,
+      audits: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs"))?.count,
+    };
+
+    const listed = await ingestMockWhatsApp(db, "aq6-seller-catalogue-list", "Show my catalogue", "+2348011111111", {
+      intent: "product_creation",
+      roleContext: "seller",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(listed.session.state, "seller_catalogue_list");
+    assert.match(listed.outboundMessage?.body ?? "", /Lagos glow wig \(published, 5 available\)/i);
+    const decision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; dialogue_policy_applied: number; response_composition_json: string }>(
+      "SELECT required_tools_json, tool_results_json, semantic_delta_json, dialogue_policy_applied, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [listed.message.id],
+    );
+    assert.ok(decision);
+    assert.deepEqual(JSON.parse(decision.required_tools_json), ["list_seller_catalogue"]);
+    const tools = JSON.parse(decision.tool_results_json) as { executed: string[]; results: Array<{ result?: SellerCatalogueListToolFact }> };
+    assert.deepEqual(tools.executed, ["list_seller_catalogue"]);
+    assert.equal(tools.results[0]?.result?.authorization.actorUserId, tools.results[0]?.result?.authorization.merchantOwnerUserId);
+    assert.equal(tools.results[0]?.result?.authorization.merchantId, tools.results[0]?.result?.merchantId);
+    assert.equal(tools.results[0]?.result?.items[0]?.title, "Lagos Glow Wig");
+    assert.equal(tools.results[0]?.result?.items[0]?.variants[0]?.availableForSale, 5);
+    assert.equal(JSON.parse(decision.semantic_delta_json).goal.type, "seller_product_reads");
+    assert.equal(Boolean(decision.dialogue_policy_applied), true);
+    const composition = JSON.parse(decision.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "seller_catalogue_list");
+    assert.equal(composition.surface, "text");
+    assert.deepEqual({
+      products: await db.query<{ id: string; title: string; status: string; base_price: number }>("SELECT id, title, status, base_price FROM products ORDER BY id"),
+      variants: await db.query<{ id: string; status: string; quantity_available: number; reserved_quantity: number }>("SELECT id, status, quantity_available, reserved_quantity FROM product_variants ORDER BY id"),
+      inventory: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger"))?.count,
+      audits: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs"))?.count,
+    }, before);
+
+    const emptyPhone = "+2348022222508";
+    await ingestMockWhatsApp(db, "aq6-seller-catalogue-empty-register", "Register my shop", emptyPhone, { intent: "seller_registration", roleContext: "seller" });
+    const empty = await ingestMockWhatsApp(db, "aq6-seller-catalogue-empty", "View my products", emptyPhone, { intent: "product_creation", roleContext: "seller", assistantDialoguePolicyEnabled: true, assistantGroundedResponseEnabled: true });
+    assert.equal(empty.session.state, "seller_catalogue_empty");
+    const emptyComposition = JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [empty.message.id]))!.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(emptyComposition.purpose, "seller_catalogue_empty");
+
+    const merchantCount = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count;
+    const storeCount = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count;
+    const denied = await ingestMockWhatsApp(db, "aq6-seller-catalogue-denied", "Show my catalogue", "+2348022222509", { intent: "product_creation", roleContext: "seller", assistantDialoguePolicyEnabled: true, assistantGroundedResponseEnabled: true });
+    assert.equal(denied.session.state, "seller_product_access_denied");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count, merchantCount);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count, storeCount);
+    const deniedComposition = JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [denied.message.id]))!.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(deniedComposition.purpose, "seller_product_access_denied");
+    assert.equal((deniedComposition.groundedFacts[0]?.value as { factsDisclosed?: boolean }).factsDisclosed, false);
+
+    await ingestMockWhatsApp(db, "aq6-seller-draft-stale-start", "Add product", emptyPhone, { intent: "product_creation", roleContext: "seller" });
+    const staleDraft = await ingestMockWhatsApp(db, "aq6-seller-draft-stale-details", "Blue tote bag ₦12,000 stock 2", emptyPhone, { intent: "product_creation", roleContext: "seller" });
+    await db.execute("UPDATE conversation_shadow_goals SET expires_at = $1 WHERE chat_session_id = $2 AND goal_type = 'product_creation'", ["2020-01-01T00:00:00.000Z", staleDraft.session.id]);
+    const stale = await ingestMockWhatsApp(db, "aq6-seller-draft-stale", "Resume my product draft", emptyPhone, { intent: "unknown", roleContext: "unknown", assistantDialoguePolicyEnabled: true, assistantGroundedResponseEnabled: true });
+    assert.equal(stale.session.state, "product_creation_reference_expired");
+    const staleDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; response_composition_json: string }>("SELECT required_tools_json, tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [stale.message.id]);
+    assert.deepEqual(JSON.parse(staleDecision!.required_tools_json), ["get_seller_product_draft"]);
+    assert.equal((JSON.parse(staleDecision!.tool_results_json) as { results: Array<{ blocker?: string }> }).results[0]?.blocker, "seller_product_reference_stale");
+    assert.equal((JSON.parse(staleDecision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_product_stale");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 1);
+  });
+});
+
+test("seller product drafts resume from durable typed checkpoints without publishing implicitly", async () => {
+  assert.deepEqual(parseSellerWorkflowReference("Resume my product draft"), { workflow: "product_creation", operation: "resume" });
+  assert.deepEqual(parseSellerWorkflowReference("Stop this product listing"), { workflow: "product_creation", operation: "abandon" });
+  assert.equal(parseSellerWorkflowReference("Cancel product listing"), undefined);
+
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348022222510";
+    const started = await ingestMockWhatsApp(db, "seller-product-resume-start", "Add product", phone, {
+      intent: "product_creation",
+      roleContext: "seller",
+    });
+    assert.equal(started.session.state, "product_creation_collect_details");
+    const drafted = await ingestMockWhatsApp(db, "seller-product-resume-draft", "Indigo Ankara dress ₦25,000 stock 3", phone, {
+      intent: "product_creation",
+      roleContext: "seller",
+    });
+    assert.equal(drafted.session.state, "product_creation_confirm");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM product_variants"))?.count, 0);
+    const goal = await db.queryOne<{ id: string; status: string; checkpoint_data_json: string }>(
+      "SELECT id, status, checkpoint_data_json FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'product_creation' AND status = 'active'",
+      [drafted.session.id],
+    );
+    assert.ok(goal);
+    assert.match(goal.checkpoint_data_json, /Indigo Ankara dress/);
+
+    await ingestMockWhatsApp(db, "seller-product-resume-interrupt", "Find me running shoes", phone, {
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+    });
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "suspended");
+    await db.execute("UPDATE chat_sessions SET last_message_at = $1 WHERE id = $2", ["2000-01-01T00:00:00.000Z", drafted.session.id]);
+
+    const resumed = await ingestMockWhatsApp(db, "seller-product-resume", "Resume my product draft", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(resumed.session.state, "product_creation_confirm");
+    assert.match(resumed.outboundMessage?.body ?? "", /Resumed this draft/);
+    assert.match(resumed.outboundMessage?.body ?? "", /Indigo Ankara dress/i);
+    assert.match(JSON.stringify(resumed.outboundMessage?.rawPayload), /"title":"Publish"/);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
+    const resumeDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; dialogue_policy_applied: number; response_composition_json: string }>(
+      "SELECT required_tools_json, tool_results_json, semantic_delta_json, dialogue_policy_applied, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [resumed.message.id],
+    );
+    assert.ok(resumeDecision);
+    assert.deepEqual(JSON.parse(resumeDecision.required_tools_json), ["get_seller_product_draft"]);
+    const resumeTools = JSON.parse(resumeDecision.tool_results_json) as { executed: string[]; results: Array<{ result?: SellerProductDraftToolFact }> };
+    assert.deepEqual(resumeTools.executed, ["get_seller_product_draft"]);
+    assert.equal(resumeTools.results[0]?.result?.listingState, "ready_for_confirmation");
+    assert.equal(resumeTools.results[0]?.result?.draft.title, "Indigo Ankara Dress");
+    assert.equal(resumeTools.results[0]?.result?.persistedProductId, undefined);
+    assert.equal(JSON.parse(resumeDecision.semantic_delta_json).goal.type, "seller_product_reads");
+    assert.equal(Boolean(resumeDecision.dialogue_policy_applied), true);
+    const resumeComposition = JSON.parse(resumeDecision.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(resumeComposition.purpose, "seller_product_draft");
+    assert.equal(resumeComposition.surface, "buttons");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "active");
+
+    const stopped = await ingestMockWhatsApp(db, "seller-product-resume-stop", "Stop this product listing", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+    });
+    assert.equal(stopped.session.state, "product_creation_abandoned");
+    assert.equal((stopped.session.metadata as { productCreation?: unknown }).productCreation, undefined);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "abandoned");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
+
+    const fresh = await ingestMockWhatsApp(db, "seller-product-resume-fresh", "List a product", phone, {
+      intent: "product_creation",
+      roleContext: "seller",
+    });
+    assert.equal(fresh.session.state, "product_creation_collect_details");
+    await ingestMockWhatsApp(db, "seller-product-resume-fresh-draft", "Emerald kaftan ₦35,000 stock 2", phone, {
+      intent: "product_creation",
+      roleContext: "seller",
+    });
+    const published = await ingestMockWhatsApp(db, "seller-product-resume-publish", "publish", phone, {
+      intent: "product_creation",
+      roleContext: "seller",
+    });
+    assert.equal(published.session.state, "product_creation_published");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM product_variants"))?.count, 1);
+    assert.equal((await db.queryOne<{ status: string }>(
+      "SELECT status FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'product_creation' ORDER BY created_at DESC, id DESC LIMIT 1",
+      [published.session.id],
+    ))?.status, "completed");
+  });
+});
+
+test("seller verification and payout checkpoints resume read-only through support and ownership boundaries", async () => {
+  assert.deepEqual(parseSellerWorkflowReference("Resume seller verification"), { workflow: "seller_registration", operation: "resume" });
+  assert.deepEqual(parseSellerWorkflowReference("Resume seller payouts"), { workflow: "seller_payouts", operation: "resume" });
+  assert.equal(parseSellerWorkflowReference("Cancel seller payouts"), undefined);
+
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348022222520";
+    const verification = await ingestMockWhatsApp(db, "seller-registration-resume-start", "Verify my shop", phone, {
+      intent: "seller_registration",
+      roleContext: "seller",
+      appUrl: "https://shopwithneo.com",
+    });
+    assert.equal(verification.session.state, "seller_verification_pending");
+    assert.ok(verification.merchant);
+    const registrationGoal = await db.queryOne<{ id: string; status: string }>(
+      "SELECT id, status FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'seller_registration' AND status = 'active'",
+      [verification.session.id],
+    );
+    assert.ok(registrationGoal);
+    const stableWorkspace = {
+      merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,
+      stores: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count,
+    };
+
+    const support = await ingestMockWhatsApp(db, "seller-registration-resume-support", "Please let me speak to human support", phone);
+    assert.ok(support.supportCase);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [registrationGoal.id]))?.status, "suspended");
+    const paused = await ingestMockWhatsApp(db, "seller-registration-resume-paused", "Resume seller verification", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+    });
+    assert.equal(paused.session.automationStatus, "paused");
+    assert.equal(paused.supportCase?.id, support.supportCase?.id);
+
+    const admin = await createUser(db, { phoneNumber: "+2348047222520", roles: ["support_admin"] });
+    await assignSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id } });
+    await resumeSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id }, notes: "Seller can resume secure verification setup." });
+
+    const registrationResumed = await ingestMockWhatsApp(db, "seller-registration-resume", "Resume seller verification", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      appUrl: "https://shopwithneo.com",
+    });
+    assert.equal(registrationResumed.session.state, "seller_workspace_status_pending");
+    assert.match(registrationResumed.outboundMessage?.body ?? "", /current verification status is pending/i);
+    assert.match(JSON.stringify(registrationResumed.outboundMessage?.rawPayload), /seller\/payout-verification/);
+    assert.deepEqual({
+      merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,
+      stores: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count,
+    }, stableWorkspace);
+    assert.equal((await db.queryOne<{ verification_status: string }>("SELECT verification_status FROM merchants WHERE id = $1", [verification.merchant!.id]))?.verification_status, "pending");
+
+    const registrationStopped = await ingestMockWhatsApp(db, "seller-registration-resume-stop", "Stop seller verification", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+    });
+    assert.equal(registrationStopped.session.state, "seller_registration_abandoned");
+    assert.equal((await db.queryOne<{ verification_status: string }>("SELECT verification_status FROM merchants WHERE id = $1", [verification.merchant!.id]))?.verification_status, "pending");
+
+    const payouts = await ingestMockWhatsApp(db, "seller-payout-resume-start", "View payouts", phone, {
+      intent: "seller_payouts",
+      roleContext: "seller",
+      appUrl: "https://shopwithneo.com",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const payoutGoal = await db.queryOne<{ id: string; status: string }>(
+      "SELECT id, status FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'seller_payouts' AND status = 'active'",
+      [payouts.session.id],
+    );
+    assert.ok(payoutGoal);
+    const financialRowsBefore = {
+      payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,
+      attempts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_verification_attempts"))?.count,
+      recipients: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_recipients"))?.count,
+      transfers: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts"))?.count,
+    };
+    await ingestMockWhatsApp(db, "seller-payout-resume-interrupt", "Find me a handbag", phone, {
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+    });
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [payoutGoal.id]))?.status, "suspended");
+
+    const payoutResumed = await ingestMockWhatsApp(db, "seller-payout-resume", "Resume seller payouts", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      appUrl: "https://shopwithneo.com",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.match(payoutResumed.session.state, /^seller_payouts_(?:empty|summary)$/);
+    assert.match(JSON.stringify(payoutResumed.outboundMessage?.rawPayload), /seller\/payout-verification|seller\/payouts/);
+    assert.deepEqual({
+      payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,
+      attempts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_verification_attempts"))?.count,
+      recipients: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_recipients"))?.count,
+      transfers: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts"))?.count,
+    }, financialRowsBefore);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [payoutGoal.id]))?.status, "active");
+
+    const merchantCountBeforeIsolation = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count;
+    const isolated = await ingestMockWhatsApp(db, "seller-payout-resume-isolated", "Resume seller payouts", "+2348022222521", {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(isolated.session.state, "seller_payouts_reference_expired");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count, merchantCountBeforeIsolation);
+    assert.deepEqual({
+      payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,
+      attempts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_verification_attempts"))?.count,
+      recipients: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_recipients"))?.count,
+      transfers: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts"))?.count,
+    }, financialRowsBefore);
+
+    await db.execute("UPDATE conversation_shadow_goals SET expires_at = $1 WHERE id = $2", ["2020-01-01T00:00:00.000Z", payoutGoal.id]);
+    const stale = await ingestMockWhatsApp(db, "seller-payout-resume-stale", "Resume seller payouts", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const staleDecision = await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [stale.message.id]);
+    const staleComposition = JSON.parse(staleDecision!.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(stale.session.state, "seller_payouts_reference_expired");
+    assert.equal(staleComposition.purpose, "seller_payout_stale");
+    assert.equal((staleComposition.groundedFacts[0]?.value as { factsDisclosed?: boolean }).factsDisclosed, false);
+  });
+});
+
+test("buyer shopping goals complete only after support resumes and clear stale discovery state", async () => {
+  assert.deepEqual(parseBuyerGoalTerminalRequest("I'm done with this shopping search"), { operation: "complete" });
+  assert.deepEqual(parseBuyerGoalTerminalRequest("Mark my shopping goal complete"), { operation: "complete" });
+  assert.deepEqual(parseBuyerGoalTerminalRequest("Stop this shopping search"), { operation: "abandon" });
+  assert.equal(parseBuyerGoalTerminalRequest("Cancel my order"), undefined);
+  assert.equal(parseBuyerGoalTerminalRequest("Cancel checkout"), undefined);
+  assert.equal(parseBuyerGoalTerminalRequest("Cancel my cart"), undefined);
+
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348022222500";
+    const search = await ingestMockWhatsApp(db, "buyer-terminal-search", "Find me shoes under 50k", phone, {
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+      assistantGroundedResponseEnabled: true,
+    });
+    const goal = await db.queryOne<{ id: string; status: string }>(
+      "SELECT id, status FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'buyer_commerce' AND status = 'active'",
+      [search.session.id],
+    );
+    assert.ok(goal);
+    assert.equal((await resolveBoundedBuyerGoalTerminalRequest(db, {
+      chatSessionId: search.session.id,
+      message: "I'm done with this shopping search",
+    }))?.goalId, goal.id);
+
+    const support = await ingestMockWhatsApp(db, "buyer-terminal-support", "Please let me speak to a human support agent", phone);
+    assert.ok(support.supportCase);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "suspended");
+    const whilePaused = await ingestMockWhatsApp(db, "buyer-terminal-support-paused", "I'm done with this shopping search", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(whilePaused.supportCase?.id, support.supportCase?.id);
+    assert.equal(whilePaused.session.automationStatus, "paused");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "suspended");
+
+    const admin = await createUser(db, { phoneNumber: "+2348047222500", roles: ["support_admin"] });
+    await assignSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id } });
+    await resumeSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id }, notes: "Buyer can close the shopping goal safely." });
+
+    const completed = await ingestMockWhatsApp(db, "buyer-terminal-complete", "I'm done with this shopping search", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(completed.session.state, "buyer_goal_completed");
+    assert.equal(completed.session.currentIntent, "unknown");
+    assert.match(completed.outboundMessage?.body ?? "", /did not change any saved cart, order, payment, refund, or delivery/i);
+    assert.equal((JSON.parse((await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [completed.message.id],
+    ))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "goal_completed");
+    assert.equal((await db.queryOne<{ status: string; checkpoint: string }>("SELECT status, checkpoint FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "completed");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_references WHERE shadow_goal_id = $1 AND status = 'active'", [goal.id]))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_goal_constraints WHERE shadow_goal_id = $1 AND lifecycle = 'active'", [goal.id]))?.count, 0);
+    assert.equal((completed.session.metadata as { commerceState?: { buyer?: { maximumPriceNaira?: number; activeProductIds?: string[] } } }).commerceState?.buyer?.maximumPriceNaira, undefined);
+    assert.deepEqual((completed.session.metadata as { commerceState?: { buyer?: { activeProductIds?: string[] } } }).commerceState?.buyer?.activeProductIds, []);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+
+    const fresh = await ingestMockWhatsApp(db, "buyer-terminal-fresh-search", "Find me handbags", phone, {
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+      assistantGroundedResponseEnabled: true,
+    });
+    const freshState = (fresh.session.metadata as { commerceState?: { buyer?: { maximumPriceNaira?: number } } }).commerceState?.buyer;
+    assert.equal(freshState?.maximumPriceNaira, undefined);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'buyer_commerce' AND status = 'active'", [fresh.session.id]))?.count, 1);
+  });
+});
+
+test("buyer goal abandonment waits for the bound checkout cancellation and preserves domain records", async () => {
+  await withWhatsAppDb(async (db) => {
+    const staged = await stageNativeCheckout(db, { assistantGroundedResponseEnabled: true });
+    assert.ok(staged.action);
+    const goal = await db.queryOne<{ id: string; status: string }>(
+      "SELECT id, status FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'buyer_commerce' AND status = 'active'",
+      [staged.staged.session.id],
+    );
+    assert.ok(goal);
+    const cartId = (staged.staged.session.metadata as { commerceState?: { buyer?: { cartId?: string } } }).commerceState?.buyer?.cartId;
+    assert.ok(cartId);
+    const before = {
+      addresses: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses"))?.count,
+      carts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM carts"))?.count,
+      orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+      payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+    };
+
+    const blocked = await staged.ingest({
+      eventId: "buyer-terminal-pending-block",
+      providerMessageId: "buyer-terminal-pending-block",
+      fromPhoneNumber: staged.buyerPhone,
+      messageType: "text",
+      body: "Stop this shopping search",
+    });
+    assert.equal(blocked.session.state, "buyer_order_confirmation_pending");
+    assert.equal((JSON.parse((await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [blocked.message.id],
+    ))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "checkout_confirmation");
+    assert.match(blocked.outboundMessage?.body ?? "", /Use Confirm order or Cancel below before closing/i);
+    assert.match(JSON.stringify(blocked.outboundMessage?.rawPayload), /dismiss_checkout/);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [staged.action!.id]))?.status, "awaiting_confirmation");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "active");
+
+    const checkoutCancelled = await staged.ingest({
+      eventId: "buyer-terminal-bound-cancel",
+      providerMessageId: "buyer-terminal-bound-cancel",
+      fromPhoneNumber: staged.buyerPhone,
+      messageType: "interactive",
+      body: `dismiss_checkout:${staged.action!.id}`,
+    });
+    assert.equal(checkoutCancelled.session.state, "buyer_order_cancelled");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [staged.action!.id]))?.status, "cancelled");
+
+    const abandoned = await staged.ingest({
+      eventId: "buyer-terminal-abandon",
+      providerMessageId: "buyer-terminal-abandon",
+      fromPhoneNumber: staged.buyerPhone,
+      messageType: "text",
+      body: "Stop this shopping search",
+    });
+    assert.equal(abandoned.session.state, "buyer_goal_abandoned");
+    assert.equal((JSON.parse((await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [abandoned.message.id],
+    ))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "goal_abandoned");
+    assert.equal((await db.queryOne<{ status: string; checkpoint: string }>("SELECT status, checkpoint FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "abandoned");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_references WHERE shadow_goal_id = $1 AND status = 'active'", [goal.id]))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM conversation_goals WHERE chat_session_id = $1 AND status IN ('pending', 'suspended') AND goal_type IN ('search_products', 'select_product', 'modify_cart', 'ask_product_question', 'ask_delivery_question', 'ask_trust_question', 'start_checkout')",
+      [abandoned.session.id],
+    ))?.count, 0);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM carts WHERE id = $1", [cartId]))?.status, "active");
+    assert.deepEqual({
+      addresses: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses"))?.count,
+      carts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM carts"))?.count,
+      orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+      payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+    }, before);
+
+    const isolated = await ingestMockWhatsApp(db, "buyer-terminal-isolated", "Stop this shopping search", "+2348022222501", {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(isolated.session.state, "buyer_goal_terminal_unavailable");
+    assert.equal((JSON.parse((await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [isolated.message.id],
+    ))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "goal_terminal_unavailable");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, before.orders);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, before.payments);
+  });
+});
+
 test("bounded-choice surfaces stay tappable while informational and typed replies stay text", async () => {
   await withWhatsAppDb(async (db) => {
     const productInput = await ingestMockWhatsApp(db, "wa-event-visual-product", "Add product", "+2348030000004", {
@@ -3489,26 +4639,26 @@ test("bounded-choice surfaces stay tappable while informational and typed replie
       roleContext: "buyer",
       appUrl: "https://neo.example",
     });
+    const sellerOrdersDenied = await ingestMockWhatsApp(db, "wa-event-visual-orders", "View orders", "+2348030000005", {
+      intent: "seller_orders",
+      roleContext: "seller",
+      appUrl: "https://neo.example",
+    });
+    const sellerPayoutsDenied = await ingestMockWhatsApp(db, "wa-event-visual-payouts", "View payouts", "+2348030000006", {
+      intent: "seller_payouts",
+      roleContext: "seller",
+      appUrl: "https://neo.example",
+    });
+    const sellerCustomersDenied = await ingestMockWhatsApp(db, "wa-event-visual-customers", "Show my customers", "+2348030000007", {
+      intent: "seller_customers",
+      roleContext: "seller",
+      appUrl: "https://neo.example",
+    });
     const responses = [
       await ingestMockWhatsApp(db, "wa-event-visual-menu", "Hello", "+2348030000001", { appUrl: "https://neo.example" }),
       await ingestMockWhatsApp(db, "wa-event-visual-track", "Track order", "+2348030000003", {
         intent: "order_tracking",
         roleContext: "buyer",
-        appUrl: "https://neo.example",
-      }),
-      await ingestMockWhatsApp(db, "wa-event-visual-orders", "View orders", "+2348030000005", {
-        intent: "seller_orders",
-        roleContext: "seller",
-        appUrl: "https://neo.example",
-      }),
-      await ingestMockWhatsApp(db, "wa-event-visual-payouts", "View payouts", "+2348030000006", {
-        intent: "seller_payouts",
-        roleContext: "seller",
-        appUrl: "https://neo.example",
-      }),
-      await ingestMockWhatsApp(db, "wa-event-visual-customers", "Show my customers", "+2348030000007", {
-        intent: "seller_customers",
-        roleContext: "seller",
         appUrl: "https://neo.example",
       }),
       await ingestMockWhatsApp(db, "wa-event-visual-privacy", "Delete my Neo data", "+2348030000008", {
@@ -3523,7 +4673,7 @@ test("bounded-choice surfaces stay tappable while informational and typed replie
       assert.match(JSON.stringify(response.outboundMessage?.rawPayload), /"interactive":\{"type":"(?:button|list|cta_url)"/);
     }
 
-    for (const response of [productInput, noStock]) {
+    for (const response of [productInput, noStock, sellerOrdersDenied, sellerPayoutsDenied, sellerCustomersDenied]) {
       assert.equal(response.outboundMessage?.messageType, "text");
       assert.equal((response.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
     }
@@ -3614,6 +4764,532 @@ test("conversation processing failures are persisted outside the rolled-back com
   });
 });
 
+test("grounded response runtime recovers a catalogue tool timeout without a legacy fallback search", async () => {
+  await withWhatsAppDb(async (db) => {
+    const rawBody = JSON.stringify({
+      eventId: "wa-event-grounded-tool-timeout",
+      providerMessageId: "wa-message-grounded-tool-timeout",
+      fromPhoneNumber: "+2348022222401",
+      messageType: "text",
+      body: "Find me a speaker",
+    });
+    const planner: ConversationPlanner = {
+      name: "grounded-timeout-planner",
+      plan() {
+        return {
+          intent: "buyer_discovery",
+          roleContext: "buyer",
+          confidence: 0.98,
+          replyMode: "text",
+          action: "none",
+          selectionIndex: 0,
+          needsClarification: false,
+          clarificationQuestion: "",
+          language: "en-NG",
+          reason: "search for a speaker",
+          intents: [{ type: "search_products", confidence: 0.98 }],
+          extractedEntities: { productQuery: "speaker" },
+          proposedStateChanges: [],
+          requiredTools: ["search_products"],
+          missingInformation: [],
+          requiresConfirmation: false,
+          confirmationProvided: false,
+          responsePlan: "Use only the registered search result.",
+        };
+      },
+    };
+    const timedOutPlan: ConversationReadPlanResult = {
+      plan: [{
+        tool: "search_products",
+        kind: "read",
+        authorization: "public",
+        idempotency: "read_only",
+        requested: true,
+        dependencies: [],
+      }],
+      results: [{ tool: "search_products", status: "blocked", blocker: "tool_timeout:search_products" }],
+      executed: [],
+      missing: ["search_products"],
+    };
+
+    const result = await ingestWhatsAppWebhook(db, {
+      rawBody,
+      signature: createMockWhatsAppSignature(rawBody),
+      conversationPlanner: planner,
+      assistantGroundedResponseEnabled: true,
+      conversationReadPlanExecutor: async () => timedOutPlan,
+    });
+
+    assert.equal(result.session.state, "buyer_discovery_tool_unavailable");
+    assert.equal(result.outboundMessage?.messageType, "text");
+    assert.match(result.outboundMessage?.body ?? "", /couldn't complete the catalogue search/i);
+    assert.equal(result.recommendations?.length, 0);
+    const decision = await db.queryOne<{ response_composer_version: string; response_composition_json: string; failure_flags_json: string }>(
+      "SELECT response_composer_version, response_composition_json, failure_flags_json FROM conversation_decisions WHERE message_event_id = $1",
+      [result.message.id],
+    );
+    assert.ok(decision);
+    assert.equal(decision.response_composer_version, GROUNDED_RESPONSE_COMPOSER_VERSION);
+    const composition = JSON.parse(decision.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "tool_unavailable");
+    assert.equal(composition.recovery, "retry_search");
+    assert.ok((JSON.parse(decision.failure_flags_json) as string[]).includes("tool_error"));
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+  });
+});
+
+test("grounded response runtime persists a safe model-failure reply without commerce state changes", async () => {
+  await withWhatsAppDb(async (db) => {
+    const rawBody = JSON.stringify({
+      eventId: "wa-event-grounded-model-failure",
+      providerMessageId: "wa-message-grounded-model-failure",
+      fromPhoneNumber: "+2348022222402",
+      messageType: "text",
+      body: "Find me a handbag",
+    });
+    const planner: ConversationPlanner = {
+      name: "unavailable-planner",
+      plan() {
+        throw new Error("provider timed out with private diagnostic details");
+      },
+    };
+
+    const result = await ingestWhatsAppWebhook(db, {
+      rawBody,
+      signature: createMockWhatsAppSignature(rawBody),
+      conversationPlanner: planner,
+      assistantGroundedResponseEnabled: true,
+    });
+
+    assert.equal(result.session.state, "assistant_model_unavailable");
+    assert.equal(result.outboundMessage?.messageType, "text");
+    assert.match(result.outboundMessage?.body ?? "", /made no commerce changes/i);
+    assert.doesNotMatch(result.outboundMessage?.body ?? "", /private diagnostic|provider timed out/i);
+    const decision = await db.queryOne<{ response_composition_json: string; failure_flags_json: string; previous_state_json: string; next_state_json: string }>(
+      "SELECT response_composition_json, failure_flags_json, previous_state_json, next_state_json FROM conversation_decisions WHERE message_event_id = $1",
+      [result.message.id],
+    );
+    assert.ok(decision);
+    const composition = JSON.parse(decision.response_composition_json) as GroundedBuyerDiscoveryResponse;
+    assert.equal(composition.purpose, "model_unavailable");
+    assert.ok((JSON.parse(decision.failure_flags_json) as string[]).includes("model_error"));
+    assert.deepEqual(JSON.parse(decision.next_state_json), JSON.parse(decision.previous_state_json));
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+  });
+});
+
+test("grounded response runtime bounds an unavailable selection to the current recommendations", async () => {
+  await withWhatsAppDb(async (db) => {
+    const owner = await createUser(db, { phoneNumber: "+2348047222403", roles: ["merchant_owner"] });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "One Bag Shop", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active" });
+    const store = await createStore(db, { merchantId: merchant.id, name: "One Bag Shop", slug: "one-bag-shop", status: "active" });
+    const product = await createProduct(db, { storeId: store.id, title: "Brown Leather Handbag", category: "fashion", basePrice: 25_000_00 });
+    await createProductVariant(db, { productId: product.id, sku: "ONE-BAG-1", name: "Default", price: 25_000_00, initialStock: 2 });
+    await publishProduct(db, product.id);
+    const phone = "+2348022222403";
+    const ingest = async (eventId: string, body: string, selectionIndex = 0) => {
+      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: phone, messageType: "text", body });
+      const planner: ConversationPlanner = {
+        name: "grounded-selection-planner",
+        plan() {
+          return {
+            intent: "buyer_discovery",
+            roleContext: "buyer",
+            confidence: 0.98,
+            replyMode: "text",
+            action: "none",
+            selectionIndex,
+            needsClarification: false,
+            clarificationQuestion: "",
+            language: "en-NG",
+            reason: selectionIndex ? "select a recommendation" : "search for a handbag",
+            intents: [{ type: selectionIndex ? "select_product" as const : "search_products" as const, confidence: 0.98 }],
+            extractedEntities: selectionIndex ? {} : { productQuery: "brown handbag" },
+            proposedStateChanges: [],
+            requiredTools: selectionIndex ? [] : ["search_products" as const],
+            missingInformation: [],
+            requiresConfirmation: false,
+            confirmationProvided: false,
+            responsePlan: "Use the current grounded options.",
+          };
+        },
+      };
+      return ingestWhatsAppWebhook(db, {
+        rawBody,
+        signature: createMockWhatsAppSignature(rawBody),
+        conversationPlanner: planner,
+        assistantGroundedResponseEnabled: true,
+      });
+    };
+
+    const search = await ingest("grounded-selection-search", "Find me a brown handbag");
+    assert.equal(search.recommendations?.length, 1);
+    const unavailable = await ingest("grounded-selection-unavailable", "Option 3", 3);
+    assert.equal(unavailable.session.state, "buyer_discovery_results");
+    assert.match(unavailable.outboundMessage?.body ?? "", /Option 3 isn't in the current results/);
+    const payload = unavailable.outboundMessage?.rawPayload as { interactive?: { type?: string; buttons?: unknown[] } } | undefined;
+    assert.equal(payload?.interactive?.type, "button");
+    assert.equal(payload?.interactive?.buttons?.length, 1);
+    const decision = await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [unavailable.message.id],
+    );
+    assert.equal((JSON.parse(decision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "selection_unavailable");
+  });
+});
+
+test("grounded response runtime turns an expired catalogue reference into plain refresh guidance", async () => {
+  await withWhatsAppDb(async (db) => {
+    const planner: ConversationPlanner = {
+      name: "grounded-stale-reference-planner",
+      plan() {
+        return {
+          intent: "buyer_discovery",
+          roleContext: "buyer",
+          confidence: 0.99,
+          replyMode: "text",
+          action: "none",
+          selectionIndex: 0,
+          needsClarification: false,
+          clarificationQuestion: "",
+          language: "en-NG",
+          reason: "resolve the referred catalogue product",
+          intents: [{ type: "select_product", confidence: 0.99 }],
+          extractedEntities: {},
+          proposedStateChanges: [],
+          requiredTools: [],
+          missingInformation: [],
+          requiresConfirmation: false,
+          confirmationProvided: false,
+          responsePlan: "Revalidate the referred product.",
+        };
+      },
+    };
+    const result = await ingestWhatsAppWebhook(db, {
+      verifiedEvent: {
+        eventId: "grounded-stale-reference",
+        providerMessageId: "grounded-stale-reference-message",
+        fromPhoneNumber: "+2348022222404",
+        messageType: "text",
+        body: "This one",
+        rawPayload: {},
+        referredProduct: { catalogId: "expired-catalogue", retailerId: "expired-product" },
+      },
+      conversationPlanner: planner,
+      assistantGroundedResponseEnabled: true,
+      metaCatalogId: "active-catalogue",
+    });
+
+    assert.equal(result.session.state, "buyer_catalog_item_expired");
+    assert.equal(result.outboundMessage?.messageType, "text");
+    assert.match(result.outboundMessage?.body ?? "", /Search again to get fresh in-stock options/);
+    assert.equal((result.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    const decision = await db.queryOne<{ response_composition_json: string }>(
+      "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
+      [result.message.id],
+    );
+    assert.equal((JSON.parse(decision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "stale_reference");
+  });
+});
+
+test("bounded product references resume a suspended buyer goal without leaking the interrupted seller flow", async () => {
+  await withWhatsAppDb(async (db) => {
+    const owner = await createUser(db, { phoneNumber: "+2348047222410", roles: ["merchant_owner"] });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Reference Bags", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active" });
+    const store = await createStore(db, { merchantId: merchant.id, name: "Reference Bags", slug: "reference-bags", status: "active" });
+    const firstProduct = await createProduct(db, { storeId: store.id, title: "Brown Leather Handbag", category: "fashion", basePrice: 25_000_00 });
+    const firstVariant = await createProductVariant(db, { productId: firstProduct.id, sku: "REF-BAG-1", name: "Brown", price: 25_000_00, initialStock: 2 });
+    const secondProduct = await createProduct(db, { storeId: store.id, title: "Black Leather Handbag", category: "fashion", basePrice: 29_000_00 });
+    const secondVariant = await createProductVariant(db, { productId: secondProduct.id, sku: "REF-BAG-2", name: "Black", price: 29_000_00, initialStock: 3 });
+    await publishProduct(db, firstProduct.id);
+    await publishProduct(db, secondProduct.id);
+    const phone = "+2348022222410";
+    const searchPlanner: ConversationPlanner = {
+      name: "bounded-reference-search-planner",
+      plan() {
+        return {
+          intent: "buyer_discovery",
+          roleContext: "buyer",
+          confidence: 0.99,
+          replyMode: "list",
+          action: "none",
+          selectionIndex: 0,
+          needsClarification: false,
+          clarificationQuestion: "",
+          language: "en-NG",
+          reason: "search the catalogue",
+          intents: [{ type: "search_products" as const, confidence: 0.99 }],
+          extractedEntities: { productQuery: "leather handbag" },
+          proposedStateChanges: [],
+          requiredTools: ["search_products" as const],
+          missingInformation: [],
+          requiresConfirmation: false,
+          confirmationProvided: false,
+          responsePlan: "Show current in-stock matches.",
+        };
+      },
+    };
+
+    const search = await ingestMockWhatsApp(db, "bounded-reference-search", "Find me a leather handbag", phone, {
+      conversationPlanner: searchPlanner,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(search.recommendations?.length, 2);
+    const expectedSecondVariantId = search.recommendations?.[1]?.variantId;
+    assert.ok(expectedSecondVariantId === firstVariant.id || expectedSecondVariantId === secondVariant.id);
+    const originalGoal = await db.queryOne<{ id: string; status: string; resume_policy: string; expires_at: string | null }>(
+      "SELECT id, status, resume_policy, expires_at FROM conversation_shadow_goals WHERE chat_session_id = $1",
+      [search.session.id],
+    );
+    assert.equal(originalGoal?.status, "active");
+    assert.equal(originalGoal?.resume_policy, "resume_if_fresh_then_revalidate");
+    assert.ok(originalGoal?.expires_at);
+
+    const ambiguous = await ingestMockWhatsApp(db, "bounded-reference-ambiguous", "Show me that product", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(ambiguous.session.state, "buyer_discovery_reference_ambiguous");
+    assert.match(ambiguous.outboundMessage?.body ?? "", /option from 1 to 2/i);
+
+    const interruption = await ingestMockWhatsApp(db, "bounded-reference-interruption", "I want to open a shop", phone, {
+      intent: "seller_registration",
+      roleContext: "seller",
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(interruption.session.currentIntent, "seller_registration");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [originalGoal?.id]))?.status, "suspended");
+
+    const resumed = await ingestMockWhatsApp(db, "bounded-reference-resume", "The second one", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(resumed.session.currentIntent, "buyer_discovery");
+    assert.equal(resumed.session.state, "buyer_checkout_details_pending");
+    assert.equal(resumed.selectedRecommendation?.variantId, expectedSecondVariantId);
+    assert.equal((await db.queryOne<{ id: string; status: string }>("SELECT id, status FROM conversation_shadow_goals WHERE status = 'active' AND chat_session_id = $1", [resumed.session.id]))?.id, originalGoal?.id);
+    const selectedReference = await db.queryOne<{ target_id: string; target_index: number | null }>(
+      `SELECT target_id, target_index FROM conversation_references
+       WHERE chat_session_id = $1 AND reference_type = 'product' AND target_index IS NULL
+       ORDER BY updated_at DESC, id DESC LIMIT 1`,
+      [resumed.session.id],
+    );
+    assert.equal(selectedReference?.target_id, expectedSecondVariantId);
+
+    const resolvedDemonstrative = await resolveBoundedBuyerProductReference(db, {
+      chatSessionId: resumed.session.id,
+      message: "Show me that product",
+    });
+    assert.equal(resolvedDemonstrative?.status, "resolved", JSON.stringify(resolvedDemonstrative));
+
+    const demonstrative = await ingestMockWhatsApp(db, "bounded-reference-demonstrative", "Show me that product", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(demonstrative.selectedRecommendation?.variantId, expectedSecondVariantId, JSON.stringify({
+      state: demonstrative.session.state,
+      body: demonstrative.outboundMessage?.body,
+      metadata: demonstrative.session.metadata,
+    }));
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+
+    await db.execute("UPDATE conversation_shadow_goals SET expires_at = $1 WHERE id = $2", ["2000-01-01T00:00:00.000Z", originalGoal?.id]);
+    const expired = await ingestMockWhatsApp(db, "bounded-reference-expired", "Option 1", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(expired.session.state, "buyer_catalog_item_expired");
+    assert.match(expired.outboundMessage?.body ?? "", /fresh in-stock options/i);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [originalGoal?.id]))?.status, "abandoned");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_shadow_goals WHERE chat_session_id = $1", [expired.session.id]))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+  });
+});
+
+test("bounded cart and order references resume through support and tracking dependencies without bypassing safety gates", async () => {
+  await withWhatsAppDb(async (db) => {
+    const owner = await createUser(db, { phoneNumber: "+2348047222420", roles: ["merchant_owner"] });
+    const pickup = await createAddress(db, { userId: owner.id, recipientName: "Reference Home", phoneNumber: owner.phoneNumber, line1: "8 Warehouse Lane", city: "Ikeja", state: "Lagos" });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Reference Home", category: "home", whatsappNumber: owner.phoneNumber, pickupAddressId: pickup.id, status: "active" });
+    const store = await createStore(db, { merchantId: merchant.id, name: "Reference Home", slug: "reference-home", status: "active" });
+    const product = await createProduct(db, { storeId: store.id, title: "Reference Table Lamp", category: "home", images: ["https://shopwithneo.com/reference-lamp.webp"], basePrice: 18_000_00 });
+    const variant = await createProductVariant(db, { productId: product.id, sku: "REF-LAMP-1", name: "Black", price: 18_000_00, initialStock: 3 });
+    await publishProduct(db, product.id);
+    const now = new Date().toISOString();
+    await db.execute(
+      `INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at)
+       VALUES ($1, 'reference-catalog', $2, 'reference-fingerprint', 'synced', $3, $3, $3)`,
+      [variant.id, variant.sku, now],
+    );
+
+    const phone = "+2348022222420";
+    const planner: ConversationPlanner = {
+      name: "bounded-workflow-reference-planner",
+      plan(input) {
+        if (/open a shop/i.test(input.body ?? "")) return testPlan({ intent: "seller_registration", roleContext: "seller" });
+        if (input.messageType === "order" || /(?:continue|track) that/i.test(input.body ?? "")) return testPlan({ intent: "unknown", roleContext: "unknown" });
+        return testPlan({ intent: "buyer_discovery", roleContext: "buyer" });
+      },
+    };
+    const ingest = (event: Record<string, unknown>) => {
+      const rawBody = JSON.stringify({ fromPhoneNumber: phone, ...event });
+      return ingestWhatsAppWebhook(db, {
+        rawBody,
+        signature: createMockWhatsAppSignature(rawBody),
+        conversationPlanner: planner,
+        metaCatalogId: "reference-catalog",
+        addressFlowId: "reference-address-flow",
+        logisticsProvider: mockLogisticsProvider,
+        appUrl: "https://shopwithneo.com",
+        assistantDialoguePolicyEnabled: true,
+      });
+    };
+
+    const search = await ingest({ eventId: "bounded-workflow-search", providerMessageId: "bounded-workflow-search", messageType: "text", body: "Find me a table lamp" });
+    assert.equal(search.recommendations?.length, 1, JSON.stringify({ state: search.session.state, body: search.outboundMessage?.body, metadata: search.session.metadata }));
+    const parentGoal = await db.queryOne<{ id: string }>(
+      "SELECT id FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'buyer_commerce' AND status = 'active'",
+      [search.session.id],
+    );
+    assert.ok(parentGoal);
+
+    const cartTurn = await ingest({
+      eventId: "bounded-workflow-cart",
+      providerMessageId: "bounded-workflow-cart",
+      messageType: "order",
+      body: "catalog order",
+      catalogOrder: { catalogId: "reference-catalog", items: [{ retailerId: variant.sku, quantity: 1 }] },
+    });
+    assert.equal(cartTurn.session.state, "buyer_order_address_pending");
+    assert.ok(cartTurn.order === undefined && cartTurn.payment === undefined);
+    const cartReference = await resolveBoundedBuyerWorkflowReference(db, { chatSessionId: cartTurn.session.id, message: "Continue with that cart" });
+    assert.equal(cartReference?.status, "resolved", JSON.stringify(cartReference));
+    assert.equal(cartReference?.targetId, (cartTurn.session.metadata as { commerceState?: { buyer?: { cartId?: string } } }).commerceState?.buyer?.cartId);
+
+    const support = await ingest({ eventId: "bounded-workflow-support", providerMessageId: "bounded-workflow-support", messageType: "text", body: "Please let me speak to a human support agent" });
+    assert.ok(support.supportCase);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [parentGoal.id]))?.status, "suspended");
+    const supportGoal = await db.queryOne<{ id: string; status: string; parent_goal_id: string | null }>(
+      "SELECT id, status, parent_goal_id FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'support_handoff'",
+      [search.session.id],
+    );
+    assert.equal(supportGoal?.status, "escalated");
+    assert.equal(supportGoal?.parent_goal_id, parentGoal.id);
+
+    const whilePaused = await ingest({ eventId: "bounded-workflow-paused-cart", providerMessageId: "bounded-workflow-paused-cart", messageType: "text", body: "Continue with that cart" });
+    assert.equal(whilePaused.supportCase?.id, support.supportCase?.id);
+    assert.equal(whilePaused.session.automationStatus, "paused");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [parentGoal.id]))?.status, "suspended");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+
+    const admin = await createUser(db, { phoneNumber: "+2348047222421", roles: ["support_admin"] });
+    await assignSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id } });
+    await resumeSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id }, notes: "Buyer can safely resume the saved cart." });
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [supportGoal?.id]))?.status, "completed");
+
+    const resumedCart = await ingest({ eventId: "bounded-workflow-resume-cart", providerMessageId: "bounded-workflow-resume-cart", messageType: "text", body: "Continue with that cart" });
+    assert.equal(resumedCart.session.state, "buyer_order_address_pending");
+    assert.equal((resumedCart.outboundMessage?.rawPayload as { interactive?: { type?: string } } | undefined)?.interactive?.type, "flow");
+    const resumedCartDecision = await db.queryOne<{ intents_json: string; required_tools_json: string; tool_results_json: string; semantic_delta_json: string; dialogue_policy_applied: number }>(
+      "SELECT intents_json, required_tools_json, tool_results_json, semantic_delta_json, dialogue_policy_applied FROM conversation_decisions WHERE message_event_id = $1",
+      [resumedCart.message.id],
+    );
+    assert.deepEqual(JSON.parse(resumedCartDecision!.intents_json), [{ type: "read_buyer_pre_action", confidence: 1 }]);
+    assert.deepEqual(JSON.parse(resumedCartDecision!.required_tools_json), ["get_buyer_saved_cart", "get_buyer_pending_checkout"]);
+    assert.equal((JSON.parse(resumedCartDecision!.semantic_delta_json) as { goal?: { type?: string } }).goal?.type, "buyer_pre_action_reads");
+    assert.equal(resumedCartDecision!.dialogue_policy_applied, 1);
+    const resumedCartTools = JSON.parse(resumedCartDecision!.tool_results_json) as {
+      executed: string[];
+      missing: string[];
+      results: Array<{ tool: string; result?: { authorization?: { actorUserId?: string; subjectBuyerId?: string }; readyForAddress?: boolean; state?: string } }>;
+    };
+    assert.deepEqual(resumedCartTools.executed, ["get_buyer_saved_cart", "get_buyer_pending_checkout"]);
+    assert.deepEqual(resumedCartTools.missing, []);
+    const savedCartFact = resumedCartTools.results.find((result) => result.tool === "get_buyer_saved_cart")?.result;
+    assert.deepEqual(savedCartFact?.authorization, { kind: "verified_buyer", chatSessionId: resumedCart.session.id, actorUserId: resumedCart.session.userId, subjectBuyerId: resumedCart.session.userId });
+    assert.equal(savedCartFact?.readyForAddress, true);
+    assert.equal(resumedCartTools.results.find((result) => result.tool === "get_buyer_pending_checkout")?.result?.state, "not_started");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [parentGoal.id]))?.status, "active");
+
+    const address = await ingest({
+      eventId: "bounded-workflow-address",
+      providerMessageId: "bounded-workflow-address",
+      messageType: "interactive",
+      body: "flow completed",
+      flowResponse: { flow_type: "address", recipient_name: "Ada Nwosu", line1: "1 Admiralty Way", city: "Lekki", state: "Lagos" },
+    });
+    assert.equal(address.session.state, "buyer_order_confirmation_pending");
+    const pending = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'");
+    assert.ok(pending);
+
+    await ingest({ eventId: "bounded-workflow-seller-interrupt", providerMessageId: "bounded-workflow-seller-interrupt", messageType: "text", body: "I want to open a shop" });
+    const resumedConfirmation = await ingest({ eventId: "bounded-workflow-resume-confirm", providerMessageId: "bounded-workflow-resume-confirm", messageType: "text", body: "Continue with that cart" });
+    assert.equal(resumedConfirmation.session.state, "buyer_order_confirmation_pending");
+    assert.match(resumedConfirmation.outboundMessage?.body ?? "", /action-specific confirmation/i);
+    const resumedConfirmationDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [resumedConfirmation.message.id]);
+    const pendingCheckoutFact = (JSON.parse(resumedConfirmationDecision!.tool_results_json) as {
+      results: Array<{ tool: string; result?: { state?: string; readyForConfirmation?: boolean; quote?: { current?: boolean }; cartVersionMatches?: boolean } }>;
+    }).results.find((result) => result.tool === "get_buyer_pending_checkout")?.result;
+    assert.equal(pendingCheckoutFact?.state, "pending");
+    assert.equal(pendingCheckoutFact?.quote?.current, true);
+    assert.equal(pendingCheckoutFact?.cartVersionMatches, true);
+    assert.equal(pendingCheckoutFact?.readyForConfirmation, true);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM pending_actions"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+
+    const completed = await ingest({
+      eventId: "bounded-workflow-confirm",
+      providerMessageId: "bounded-workflow-confirm",
+      messageType: "interactive",
+      body: `confirm_order:${pending.id}:${pending.payload_digest}`,
+    });
+    assert.ok(completed.order);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 1);
+    const orderReference = await resolveBoundedBuyerWorkflowReference(db, { chatSessionId: completed.session.id, message: "Track that order" });
+    assert.equal(orderReference?.status, "resolved", JSON.stringify(orderReference));
+    assert.equal(orderReference?.targetId, completed.order?.id);
+
+    await ingest({ eventId: "bounded-workflow-order-interrupt", providerMessageId: "bounded-workflow-order-interrupt", messageType: "text", body: "I want to open a shop" });
+    const tracked = await ingest({ eventId: "bounded-workflow-track-order", providerMessageId: "bounded-workflow-track-order", messageType: "text", body: "Track that order" });
+    assert.equal(tracked.session.state, "order_tracking_shared");
+    assert.equal(tracked.order?.id, completed.order?.id);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_order_auth_challenges WHERE order_id = $1", [completed.order?.id]))?.count, 1);
+    const trackingGoal = await db.queryOne<{ status: string; parent_goal_id: string | null }>(
+      "SELECT status, parent_goal_id FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'buyer_order_tracking' ORDER BY created_at DESC, id DESC LIMIT 1",
+      [completed.session.id],
+    );
+    assert.equal(trackingGoal?.status, "completed");
+    assert.equal(trackingGoal?.parent_goal_id, parentGoal.id);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [parentGoal.id]))?.status, "suspended");
+
+    await db.execute(
+      "UPDATE conversation_references SET expires_at = $1 WHERE chat_session_id = $2 AND reference_type = 'previous_response' AND target_type = 'order'",
+      ["2000-01-01T00:00:00.000Z", completed.session.id],
+    );
+    const expiredOrder = await ingest({ eventId: "bounded-workflow-expired-order", providerMessageId: "bounded-workflow-expired-order", messageType: "text", body: "Track that order" });
+    assert.equal(expiredOrder.session.state, "order_tracking_reference_expired");
+    assert.match(expiredOrder.outboundMessage?.body ?? "", /no longer current/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_order_auth_challenges WHERE order_id = $1", [completed.order?.id]))?.count, 1);
+
+    const otherPhone = "+2348022222422";
+    const isolated = await ingestMockWhatsApp(db, "bounded-workflow-other-session", "Track that order", otherPhone, { intent: "unknown", roleContext: "unknown", appUrl: "https://shopwithneo.com" });
+    assert.equal(isolated.session.state, "identified");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_order_auth_challenges WHERE order_id = $1", [completed.order?.id]))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 1);
+  });
+});
+
 test("invalid WhatsApp webhook signature is rejected before persistence", async () => {
   await withWhatsAppDb(async (db) => {
     const rawBody = mockInboundBody({ eventId: "wa-event-bad-signature", providerMessageId: "wa-message-bad-signature", body: "Hello" });
@@ -3658,6 +5334,8 @@ async function ingestMockWhatsApp(
     clarificationQuestion?: string;
     mediaUrl?: string;
     appUrl?: string;
+    assistantDialoguePolicyEnabled?: boolean;
+    assistantGroundedResponseEnabled?: boolean;
     messageType?: "text" | "image" | "audio" | "interactive" | "template" | "flow";
   } = {},
 ) {
@@ -3674,6 +5352,8 @@ async function ingestMockWhatsApp(
     aiProvider: options.aiProvider,
     conversationPlanner: options.conversationPlanner ?? testConversationPlanner(options),
     appUrl: options.appUrl,
+    assistantDialoguePolicyEnabled: options.assistantDialoguePolicyEnabled,
+    assistantGroundedResponseEnabled: options.assistantGroundedResponseEnabled,
     rawBody,
     signature: createMockWhatsAppSignature(rawBody),
   });
@@ -3729,7 +5409,7 @@ async function registerSeller(db: AppDatabase): Promise<void> {
 
 async function stageNativeCheckout(
   db: AppDatabase,
-  options: { withPickup?: boolean; logisticsProvider?: LogisticsProvider; automatedCommerceWritesEnabled?: boolean } = {},
+  options: { withPickup?: boolean; logisticsProvider?: LogisticsProvider; automatedCommerceWritesEnabled?: boolean; assistantGroundedResponseEnabled?: boolean } = {},
 ) {
   const withPickup = options.withPickup ?? true;
   const logisticsProvider = Object.hasOwn(options, "logisticsProvider") ? options.logisticsProvider : mockLogisticsProvider;
@@ -3744,6 +5424,7 @@ async function stageNativeCheckout(
   await db.execute(`INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at) VALUES ($1, 'safety-catalog', $2, 'safety-fingerprint', 'synced', $3, $4, $5)`,
     [variant.id, variant.sku, now, now, now]);
   const buyerPhone = "+2348020000000";
+  let groundedResponseEnabled = false;
   const ingest = (event: Record<string, unknown>) => {
     const rawBody = JSON.stringify(event);
     return ingestWhatsAppWebhook(db, {
@@ -3754,15 +5435,18 @@ async function stageNativeCheckout(
       addressFlowId: "safety-address-flow",
       logisticsProvider,
       automatedCommerceWritesEnabled: options.automatedCommerceWritesEnabled,
+      assistantGroundedResponseEnabled: groundedResponseEnabled,
     });
   };
   await ingest({ eventId: "safety-search", providerMessageId: "safety-search", fromPhoneNumber: buyerPhone, messageType: "text", body: "Safety loafer" });
-  await ingest({ eventId: "safety-cart", providerMessageId: "safety-cart", fromPhoneNumber: buyerPhone, messageType: "order", body: "catalog order", catalogOrder: { catalogId: "safety-catalog", items: [{ retailerId: variant.sku, quantity: 2 }] } });
+  groundedResponseEnabled = options.assistantGroundedResponseEnabled ?? false;
+  const cartResponse = await ingest({ eventId: "safety-cart", providerMessageId: "safety-cart", fromPhoneNumber: buyerPhone, messageType: "order", body: "catalog order", catalogOrder: { catalogId: "safety-catalog", items: [{ retailerId: variant.sku, quantity: 2 }] } });
   const staged = await ingest({ eventId: "safety-address", providerMessageId: "safety-address", fromPhoneNumber: buyerPhone, messageType: "interactive", body: "flow completed", flowResponse: { flow_type: "address", recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos" } });
   const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation' ORDER BY created_at DESC, id DESC LIMIT 1");
   return {
     action,
     buyerPhone,
+    cartResponse,
     confirmationId: action ? `confirm_order:${action.id}:${action.payload_digest}` : `confirm_order:00000000-0000-0000-0000-000000000000:${"0".repeat(64)}`,
     ingest,
     merchant,
