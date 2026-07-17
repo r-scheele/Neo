@@ -5585,6 +5585,7 @@ async function advanceProductCreation(
     const draft = requireProductCreationDraft(existing);
     const created = await publishSellerProductAction(db, {
       actorUserId: input.user.id,
+      chatSessionId: input.session.id,
       merchantId: merchant.id,
       storeId: store.id,
       idempotencyKey: `seller-product:${draft.checkpointId}`,

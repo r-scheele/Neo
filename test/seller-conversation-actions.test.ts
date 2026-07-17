@@ -7,7 +7,7 @@ import { compileConversationToolPlan } from "../src/conversation-plan";
 import { composeGroundedSellerActionResponse } from "../src/conversation-response";
 import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant } from "../src/catalog";
 import { emptyCommerceSessionState, type ConversationDecisionTrace } from "../src/conversation-state";
-import { openDatabase, runMigrations } from "../src/db";
+import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { AmbiguousProviderError, claimNextOutboxCommand, completeOutboxCommand, failOutboxCommand, getOutboxCommand } from "../src/durable-queue";
 import { deliverWhatsAppOutboxCommand, type WhatsAppSendCommandPayload } from "../src/provider-runtime";
 import {
@@ -48,6 +48,52 @@ function replayAuthority(
   subjectId: string,
 ): SellerReplayAuthorityBinding {
   return { chatSessionId, sessionUserId: actorUserId, actorUserId, subjectType, subjectId };
+}
+
+async function durableProductInput(
+  db: AppDatabase,
+  input: {
+    actorUserId: string;
+    actorPhoneNumber: string;
+    merchantId: string;
+    storeId: string;
+    checkpointId: string;
+    draft: { title: string; category: string; description: string; price: number; stock: number; imageUrl?: string };
+  },
+) {
+  const suffix = input.checkpointId.replaceAll(/[^a-z0-9-]/gi, "-");
+  const chatSessionId = `product-session-${suffix}`;
+  const messageEventId = `product-message-${suffix}`;
+  const goalId = `product-goal-${suffix}`;
+  const now = "2026-07-17T10:00:00.000Z";
+  await db.execute(
+    `INSERT INTO chat_sessions (id, channel, user_id, phone_number, role_context, current_intent, state, metadata_json, started_at, last_message_at)
+     VALUES ($1, 'whatsapp', $2, $3, 'seller', 'product_creation', 'product_creation_confirm', '{}', $4, $5)`,
+    [chatSessionId, input.actorUserId, input.actorPhoneNumber, now, now],
+  );
+  await db.execute(
+    `INSERT INTO message_events (id, chat_session_id, provider, direction, provider_message_id, message_type, body, raw_payload, created_at)
+     VALUES ($1, $2, 'mock', 'inbound', $3, 'text', 'product draft', '{}', $4)`,
+    [messageEventId, chatSessionId, messageEventId, now],
+  );
+  await db.execute(
+    `INSERT INTO conversation_shadow_goals (
+       id, chat_session_id, actor_user_id, goal_type, status, schema_version, checkpoint, checkpoint_data_json,
+       blocker, resume_policy, source_message_event_id, last_message_event_id, created_at, updated_at, expires_at
+     ) VALUES ($1, $2, $3, 'product_creation', 'active', 'neo-conversation-shadow-v1', 'product_creation_confirm', $4,
+       NULL, 'resume_if_fresh_then_revalidate', $5, $5, $6, $6, $7)`,
+    [goalId, chatSessionId, input.actorUserId, JSON.stringify({ merchantId: input.merchantId, storeId: input.storeId, productCreation: { step: "confirm", checkpointId: input.checkpointId, ...input.draft } }), messageEventId, now, "2026-07-18T10:00:00.000Z"],
+  );
+  return {
+    actorUserId: input.actorUserId,
+    chatSessionId,
+    merchantId: input.merchantId,
+    storeId: input.storeId,
+    idempotencyKey: `seller-product:${input.checkpointId}`,
+    draftCheckpointId: input.checkpointId,
+    draft: input.draft,
+    now: new Date(now),
+  };
 }
 
 test("seller registration is a versioned verified-identity action with a validated semantic policy", () => {
@@ -341,7 +387,7 @@ test("seller product publication commits product, variant, inventory, publicatio
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348050000015", roles: ["merchant_owner"] });
     const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
-    const input = { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, idempotencyKey: "seller-product:checkpoint-15", draftCheckpointId: "checkpoint-15", draft: { title: "Linen shirt", category: "fashion", description: "Breathable linen shirt", price: 2500000, stock: 4 } };
+    const input = await durableProductInput(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, merchantId: registration.merchant.id, storeId: registration.store.id, checkpointId: "checkpoint-15", draft: { title: "Linen shirt", category: "fashion", description: "Breathable linen shirt", price: 2500000, stock: 4 } });
     const first = await publishSellerProductAction(db, input);
     const replay = await publishSellerProductAction(db, input);
     assert.equal(first.fact.productStatus, "published");
@@ -362,7 +408,7 @@ test("seller product publication rejects wrong ownership, stale checkpoints, inv
     const other = await createUser(db, { phoneNumber: "+2348050000035", roles: ["merchant_owner"] });
     const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
     const otherRegistration = await registerSellerWorkspaceAction(db, { actorUserId: other.id, actorPhoneNumber: other.phoneNumber, idempotencyKey: `seller-workspace:${other.id}` });
-    const base = { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, idempotencyKey: "seller-product:checkpoint-25", draftCheckpointId: "checkpoint-25", draft: { title: "Canvas bag", category: "fashion", description: "Strong canvas bag", price: 1800000, stock: 2 } };
+    const base = await durableProductInput(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, merchantId: registration.merchant.id, storeId: registration.store.id, checkpointId: "checkpoint-25", draft: { title: "Canvas bag", category: "fashion", description: "Strong canvas bag", price: 1800000, stock: 2 } });
     await assert.rejects(publishSellerProductAction(db, { ...base, actorUserId: other.id }), /owner/i);
     await assert.rejects(publishSellerProductAction(db, { ...base, storeId: otherRegistration.store.id }), /owned store/i);
     await assert.rejects(publishSellerProductAction(db, { ...base, idempotencyKey: "seller-product:wrong-checkpoint" }), /checkpoint idempotency/i);
@@ -370,11 +416,22 @@ test("seller product publication rejects wrong ownership, stale checkpoints, inv
     await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, price: 0 } }), /price/i);
     await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, stock: 0 } }), /stock/i);
     await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, imageUrl: "http://unsafe.test/bag.jpg" } }), /https/i);
+    await assert.rejects(publishSellerProductAction(db, { ...base, chatSessionId: "another-session" }), /checkpoint/i);
+    const durable = await db.queryOne<{ checkpoint_data_json: string }>("SELECT checkpoint_data_json FROM conversation_shadow_goals WHERE chat_session_id = $1", [base.chatSessionId]);
+    assert.ok(durable);
+    const changedCheckpoint = JSON.parse(durable.checkpoint_data_json) as { productCreation: { stock: number } };
+    changedCheckpoint.productCreation.stock = 3;
+    await db.execute("UPDATE conversation_shadow_goals SET checkpoint_data_json = $1, updated_at = $2 WHERE chat_session_id = $3", [JSON.stringify(changedCheckpoint), "2026-07-17T10:01:00.000Z", base.chatSessionId]);
+    await assert.rejects(publishSellerProductAction(db, base), /binding|stale/i);
+    await db.execute("UPDATE conversation_shadow_goals SET checkpoint_data_json = $1, updated_at = $2 WHERE chat_session_id = $3", [durable.checkpoint_data_json, "2026-07-17T10:02:00.000Z", base.chatSessionId]);
     const created = await publishSellerProductAction(db, base);
+    assert.match(created.fact.draftCheckpointVersion, /^product-goal-/);
+    assert.match(created.fact.draftCheckpointDigest, /^[0-9a-f]{64}$/);
     await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, stock: 3 } }), /stale|tampered/i);
     assert.equal((await getProduct(db, created.product.id)).status, "published");
     await db.execute("CREATE TRIGGER fail_product_variant BEFORE INSERT ON product_variants BEGIN SELECT RAISE(FAIL, 'variant failure'); END");
-    await assert.rejects(publishSellerProductAction(db, { ...base, idempotencyKey: "seller-product:rollback", draftCheckpointId: "rollback", draft: { ...base.draft, title: "Rollback item" } }), /variant failure/);
+    const rollbackInput = await durableProductInput(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, merchantId: registration.merchant.id, storeId: registration.store.id, checkpointId: "rollback", draft: { ...base.draft, title: "Rollback item" } });
+    await assert.rejects(publishSellerProductAction(db, rollbackInput), /variant failure/);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 1);
   } finally { await db.close(); }
 });
@@ -385,7 +442,7 @@ test("concurrent seller product confirmation converges on one published SKU and 
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348050000045", roles: ["merchant_owner"] });
     const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
-    const input = { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, idempotencyKey: "seller-product:concurrent", draftCheckpointId: "concurrent", draft: { title: "Leather sandals", category: "fashion", description: "Handmade leather sandals", price: 3200000, stock: 5 } };
+    const input = await durableProductInput(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, merchantId: registration.merchant.id, storeId: registration.store.id, checkpointId: "concurrent", draft: { title: "Leather sandals", category: "fashion", description: "Handmade leather sandals", price: 3200000, stock: 5 } });
     const results = await Promise.all(Array.from({ length: 6 }, () => publishSellerProductAction(db, input)));
     assert.equal(new Set(results.map((result) => result.product.id)).size, 1);
     assert.equal(new Set(results.map((result) => result.variant.sku)).size, 1);
@@ -393,8 +450,12 @@ test("concurrent seller product confirmation converges on one published SKU and 
     const composition = composeGroundedSellerActionResponse({ purpose: "seller_product_published", tool: "publish_seller_product", fact, body: "Published Leather sandals with 5 in stock." });
     assert.equal(composition.purpose, "seller_product_published");
     const authorityBinding = replayAuthority("product-session", owner.id, "merchant", registration.merchant.id);
-    const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });
+    const checkpointBinding = { id: fact.draftCheckpointId, version: fact.draftCheckpointVersion, digest: fact.draftCheckpointDigest };
+    const production = { version: "neo-seller-action-replay-v1" as const, tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding, result: fact, resultDigest: sellerActionResultDigest(fact) };
+    const replay = replayFrozenSellerAction({ production, candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding: structuredClone(checkpointBinding) } });
     assert.deepEqual(replay.effects, { databaseReads: 0, databaseWrites: 0, providerCalls: 0 });
+    assert.throws(() => replayFrozenSellerAction({ production, candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding: { ...checkpointBinding, version: `${checkpointBinding.version}:tampered` } } }), /checkpoint binding/i);
+    assert.throws(() => replayFrozenSellerAction({ production, candidate: { tool: "publish_seller_product", idempotencyKey: input.idempotencyKey, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding: { ...checkpointBinding, digest: "0".repeat(64) } } }), /checkpoint binding/i);
   } finally { await db.close(); }
 });
 
@@ -408,7 +469,7 @@ test("seller fulfilment actions advance one paid merchant-owned state at a time 
     const delivery = await createAddress(db, { userId: buyer.id, recipientName: "Buyer", phoneNumber: buyer.phoneNumber, line1: "2 Buyer Road", city: "Lagos", state: "Lagos" });
     const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
     await db.execute("UPDATE merchants SET pickup_address_id = $1 WHERE id = $2", [pickup.id, registration.merchant.id]);
-    const listing = await publishSellerProductAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, idempotencyKey: "seller-product:fulfilment", draftCheckpointId: "fulfilment", draft: { title: "Fulfilment item", category: "general", description: "Order fulfilment fixture", price: 1200000, stock: 5 } });
+    const listing = await publishSellerProductAction(db, await durableProductInput(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, merchantId: registration.merchant.id, storeId: registration.store.id, checkpointId: "fulfilment", draft: { title: "Fulfilment item", category: "general", description: "Order fulfilment fixture", price: 1200000, stock: 5 } }));
     const order = await createOrderFromVariant(db, { buyerId: buyer.id, merchantId: registration.merchant.id, storeId: registration.store.id, productVariantId: listing.variant.id, quantity: 1, deliveryAddressId: delivery.id, actor: { actorType: "user", actorId: buyer.id } });
     const otherOwner = await createUser(db, { phoneNumber: "+2348050000085", roles: ["merchant_owner"] });
     const otherRegistration = await registerSellerWorkspaceAction(db, { actorUserId: otherOwner.id, actorPhoneNumber: otherOwner.phoneNumber, idempotencyKey: `seller-workspace:${otherOwner.id}` });
@@ -454,7 +515,7 @@ test("seller follow-up queues one approved merchant-owned template without buyer
     const outsider = await createUser(db, { phoneNumber: "+2348050000135", roles: ["buyer"] });
     const otherOwner = await createUser(db, { phoneNumber: "+2348050000145", roles: ["merchant_owner"] });
     const registration = await registerSellerWorkspaceAction(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, idempotencyKey: `seller-workspace:${owner.id}` });
-    const listing = await publishSellerProductAction(db, { actorUserId: owner.id, merchantId: registration.merchant.id, storeId: registration.store.id, idempotencyKey: "seller-product:follow-up", draftCheckpointId: "follow-up", draft: { title: "Follow-up item", category: "general", description: "Follow-up fixture", price: 1500000, stock: 4 } });
+    const listing = await publishSellerProductAction(db, await durableProductInput(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, merchantId: registration.merchant.id, storeId: registration.store.id, checkpointId: "follow-up", draft: { title: "Follow-up item", category: "general", description: "Follow-up fixture", price: 1500000, stock: 4 } }));
     await createOrderFromVariant(db, { buyerId: buyer.id, merchantId: registration.merchant.id, storeId: registration.store.id, productVariantId: listing.variant.id, quantity: 1, actor: { actorType: "user", actorId: buyer.id } });
     const input = { actorUserId: owner.id, merchantId: registration.merchant.id, buyerId: buyer.id, template: "payment_reminder" as const, provider: "mock", idempotencyKey: "seller-follow-up-1", traceId: "trace-follow-up-1" };
     const results = await Promise.all(Array.from({ length: 6 }, () => queueSellerCustomerFollowUpAction(db, input)));

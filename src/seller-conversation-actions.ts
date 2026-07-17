@@ -56,6 +56,8 @@ export type SellerProductPublicationActionFact = {
   authorization: Extract<SellerActionAuthorization, { kind: "verified_seller" }>;
   outcome: "published";
   draftCheckpointId: string;
+  draftCheckpointVersion: string;
+  draftCheckpointDigest: string;
   merchantId: string;
   storeId: string;
   productId: string;
@@ -138,6 +140,18 @@ type ActionReceiptRow = {
   status: "processing" | "completed" | "reconciling";
   created_at: string;
   updated_at: string;
+};
+
+type SellerProductCheckpointRow = {
+  id: string;
+  chat_session_id: string;
+  actor_user_id: string;
+  schema_version: string;
+  checkpoint: string;
+  checkpoint_data_json: string;
+  status: string;
+  updated_at: string;
+  expires_at: string | null;
 };
 
 export async function registerSellerWorkspaceAction(
@@ -255,6 +269,7 @@ export async function publishSellerProductAction(
   db: AppDatabase,
   input: {
     actorUserId: string;
+    chatSessionId: string;
     merchantId: string;
     storeId: string;
     idempotencyKey: string;
@@ -264,6 +279,7 @@ export async function publishSellerProductAction(
   },
 ): Promise<{ product: ProductRecord; variant: ProductVariantRecord; fact: SellerProductPublicationActionFact; replayed: boolean; receiptId: string }> {
   const actorUserId = required(input.actorUserId, "Seller product actor");
+  const chatSessionId = required(input.chatSessionId, "Seller product chat session");
   const merchantId = required(input.merchantId, "Seller product merchant");
   const storeId = required(input.storeId, "Seller product store");
   const idempotencyKey = required(input.idempotencyKey, "Seller product idempotency key");
@@ -278,10 +294,13 @@ export async function publishSellerProductAction(
     if (merchant.ownerUserId !== actorUserId || store.merchantId !== merchant.id) {
       throw new Error("Seller product publication requires the current merchant owner and owned store.");
     }
+    const checkpoint = await currentSellerProductCheckpoint(transaction, {
+      chatSessionId, actorUserId, merchantId, storeId, draftCheckpointId, draft, now: input.now ?? new Date(),
+    });
     const authorization: SellerProductPublicationActionFact["authorization"] = {
       kind: "verified_seller", actorUserId, merchantOwnerUserId: merchant.ownerUserId, merchantId: merchant.id,
     };
-    const payloadHash = sha256(canonicalJson({ draftCheckpointId, merchantId, storeId, draft }));
+    const payloadHash = sha256(canonicalJson({ draftCheckpointId, draftCheckpointVersion: checkpoint.version, draftCheckpointDigest: checkpoint.digest, merchantId, storeId, draft }));
     const existing = await transaction.queryOne<ActionReceiptRow>(
       "SELECT * FROM conversation_action_receipts WHERE action_type = 'publish_seller_product' AND idempotency_key = $1",
       [idempotencyKey],
@@ -315,7 +334,7 @@ export async function publishSellerProductAction(
     });
     const published = await publishProduct(transaction, product.id);
     const fact: SellerProductPublicationActionFact = {
-      authorization, outcome: "published", draftCheckpointId, merchantId, storeId,
+      authorization, outcome: "published", draftCheckpointId, draftCheckpointVersion: checkpoint.version, draftCheckpointDigest: checkpoint.digest, merchantId, storeId,
       productId: published.id, variantId: variant.id, sku: variant.sku, title: published.title,
       price: variant.price, initialStock: variant.quantityAvailable, productStatus: "published",
       variantStatus: "active", mediaAttached: Boolean(draft.imageUrl),
@@ -511,6 +530,7 @@ export function replayFrozenSellerAction(input: {
     authorization: SellerActionAuthorization;
     authorityBinding: SellerReplayAuthorityBinding;
     authorityDigest: string;
+    checkpointBinding?: { id: string; version: string; digest: string };
     result: SellerActionFact;
     resultDigest: string;
   };
@@ -519,6 +539,7 @@ export function replayFrozenSellerAction(input: {
     idempotencyKey: string;
     authorityBinding: SellerReplayAuthorityBinding;
     authorityDigest: string;
+    checkpointBinding?: { id: string; version: string; digest: string };
   };
   effects?: { database?: () => void; provider?: () => void };
 }): {
@@ -566,6 +587,15 @@ export function replayFrozenSellerAction(input: {
     }
   } else if (production.tool === "publish_seller_product") {
     const fact = production.result as SellerProductPublicationActionFact;
+    if (!production.checkpointBinding || !candidate.checkpointBinding
+      || production.checkpointBinding.id !== candidate.checkpointBinding.id
+      || production.checkpointBinding.version !== candidate.checkpointBinding.version
+      || production.checkpointBinding.digest !== candidate.checkpointBinding.digest
+      || production.checkpointBinding.id !== fact.draftCheckpointId
+      || production.checkpointBinding.version !== fact.draftCheckpointVersion
+      || production.checkpointBinding.digest !== fact.draftCheckpointDigest) {
+      throw new Error("Seller product replay checkpoint binding is invalid.");
+    }
     if (production.authorization.kind !== "verified_seller"
       || fact.authorization.kind !== "verified_seller"
       || fact.authorization.actorUserId !== actorUserId
@@ -573,6 +603,7 @@ export function replayFrozenSellerAction(input: {
       || fact.authorization.merchantId !== subjectId
       || fact.merchantId !== subjectId
       || production.authorityBinding.subjectType !== "merchant" || production.authorityBinding.subjectId !== fact.merchantId
+      || !fact.draftCheckpointVersion?.trim() || !/^[0-9a-f]{64}$/i.test(fact.draftCheckpointDigest)
       || !fact.storeId?.trim() || !fact.productId?.trim() || !fact.variantId?.trim() || !fact.sku?.trim()
       || fact.productStatus !== "published" || fact.variantStatus !== "active") {
       throw new Error("Seller product replay result binding is invalid.");
@@ -657,6 +688,69 @@ function normalizedProductDraft(draft: { title: string; category: string; descri
   return { title, category, description, price: draft.price, stock: draft.stock, ...(imageUrl ? { imageUrl } : {}) };
 }
 
+async function currentSellerProductCheckpoint(
+  db: AppDatabase,
+  input: {
+    chatSessionId: string;
+    actorUserId: string;
+    merchantId: string;
+    storeId: string;
+    draftCheckpointId: string;
+    draft: ReturnType<typeof normalizedProductDraft>;
+    now: Date;
+  },
+): Promise<{ version: string; digest: string }> {
+  const row = await db.queryOne<SellerProductCheckpointRow>(
+    `SELECT id, chat_session_id, actor_user_id, schema_version, checkpoint, checkpoint_data_json, status, updated_at, expires_at
+     FROM conversation_shadow_goals
+     WHERE chat_session_id = $1 AND actor_user_id = $2 AND goal_type = 'product_creation' AND status = 'active'
+     ORDER BY updated_at DESC, id DESC LIMIT 1`,
+    [input.chatSessionId, input.actorUserId],
+  );
+  if (!row || row.expires_at && row.expires_at <= input.now.toISOString()) {
+    throw new Error("Seller product draft checkpoint is missing, expired, or no longer active.");
+  }
+  let checkpointData: Record<string, unknown>;
+  try {
+    checkpointData = JSON.parse(row.checkpoint_data_json) as Record<string, unknown>;
+  } catch {
+    throw new Error("Seller product draft checkpoint is invalid.");
+  }
+  const productCreation = checkpointData.productCreation;
+  if (!productCreation || typeof productCreation !== "object" || Array.isArray(productCreation)) {
+    throw new Error("Seller product draft checkpoint is invalid.");
+  }
+  const durableDraft = productCreation as Record<string, unknown>;
+  const expectedDraft = canonicalJson({ step: "confirm", checkpointId: input.draftCheckpointId, ...input.draft });
+  const durableDraftValue = canonicalJson({
+    step: durableDraft.step,
+    checkpointId: durableDraft.checkpointId,
+    title: durableDraft.title,
+    category: durableDraft.category,
+    description: durableDraft.description,
+    price: durableDraft.price,
+    stock: durableDraft.stock,
+    ...(durableDraft.imageUrl === undefined ? {} : { imageUrl: durableDraft.imageUrl }),
+  });
+  if (checkpointData.merchantId !== input.merchantId
+    || checkpointData.storeId !== input.storeId
+    || row.checkpoint !== "product_creation_confirm"
+    || durableDraftValue !== expectedDraft) {
+    throw new Error("Seller product draft checkpoint binding or version is stale.");
+  }
+  const digest = sha256(canonicalJson({
+    goalId: row.id,
+    chatSessionId: row.chat_session_id,
+    actorUserId: row.actor_user_id,
+    schemaVersion: row.schema_version,
+    checkpoint: row.checkpoint,
+    checkpointData,
+    status: row.status,
+    updatedAt: row.updated_at,
+  }));
+  return { version: `${row.id}:${row.updated_at}`, digest };
+}
+
 function deterministicSellerSku(merchantId: string, checkpointId: string): string {
   return `WA-${sha256(`${merchantId}:${checkpointId}`).slice(0, 16).toUpperCase()}`;
 }
@@ -664,6 +758,7 @@ function deterministicSellerSku(merchantId: string, checkpointId: string): strin
 function parseProductPublicationFact(value: string): SellerProductPublicationActionFact {
   const fact = JSON.parse(value) as SellerProductPublicationActionFact;
   if (fact.authorization?.kind !== "verified_seller" || fact.productStatus !== "published" || fact.variantStatus !== "active"
+    || !fact.draftCheckpointVersion?.trim() || !/^[0-9a-f]{64}$/i.test(fact.draftCheckpointDigest)
     || !fact.productId?.trim() || !fact.variantId?.trim() || !fact.storeId?.trim() || !fact.sku?.trim()) {
     throw new Error("Seller product receipt result is invalid.");
   }

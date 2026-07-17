@@ -1245,9 +1245,10 @@ function reexecuteSellerProductPublicationActionTurn(
   const fact = structuredClone(productionResult.result) as SellerProductPublicationActionFact;
   const authorization = fact.authorization;
   const authorityBinding = sellerReplayAuthorityForTurn(production, authorization, "merchant", authorization?.merchantId ?? "");
+  const checkpointBinding = { id: fact.draftCheckpointId, version: fact.draftCheckpointVersion, digest: fact.draftCheckpointDigest };
   const replayed = replayFrozenSellerAction({
-    production: { version: SELLER_ACTION_REPLAY_VERSION, tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact) },
-    candidate: { tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) },
+    production: { version: SELLER_ACTION_REPLAY_VERSION, tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding, result: fact, resultDigest: sellerActionResultDigest(fact) },
+    candidate: { tool: "publish_seller_product", idempotencyKey: `seller-product:${fact.draftCheckpointId}`, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding), checkpointBinding: structuredClone(checkpointBinding) },
   });
   const response = composeGroundedSellerActionResponse({
     purpose: "seller_product_published", tool: "publish_seller_product", fact: replayed.result as SellerProductPublicationActionFact,
