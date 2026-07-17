@@ -42,6 +42,7 @@ if (args.session) {
     const captured = await captureConversationCandidatePlans(production, {
       applicationRelease: args.candidateRelease,
       maximumProviderCalls: parseMaximumProviderCalls(args.maximumProviderCalls),
+      actionBindingVerificationKey: env.AUTH_SESSION_SECRET,
       planner: createOpenAiConversationPlanner({
         apiKey,
         baseUrl: env.AI_DRAFT_BASE_URL,
@@ -60,10 +61,12 @@ if (args.session) {
     }, null, 2));
   } else if (args.candidateRelease || args.candidatePlans) {
     if (!args.out) throw new Error("--out is required for candidate-runtime re-execution.");
+    const env = envSourceFromDotEnv();
     const candidatePlans = args.candidatePlans ? readCandidatePlans(args.candidatePlans) : undefined;
     const candidate = reexecuteConversationReplayTrace(production, {
       ...(args.candidateRelease ? { applicationRelease: args.candidateRelease } : {}),
       ...(candidatePlans ? { candidatePlans } : {}),
+      actionBindingVerificationKey: env.AUTH_SESSION_SECRET,
     });
     writePrivateJson(args.out, candidate.trace);
     if (args.diffOut) writePrivateJson(args.diffOut, candidate.diff);

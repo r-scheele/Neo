@@ -50,8 +50,10 @@ import {
   resolveBoundedSellerWorkflowReference,
 } from "../src/conversation-reference";
 import { reviewPendingConversations } from "../src/conversation-review";
-import { createConversationReplayEnvelope, loadConversationReplayTrace } from "../src/conversation-replay";
+import { conversationActionReplayResultDigest, createConversationReplayEnvelope, loadConversationReplayTrace } from "../src/conversation-replay";
 import { reexecuteConversationReplayTrace } from "../src/conversation-replay-runtime";
+
+const ACTION_REPLAY_ATTESTATION_KEY = "test-action-replay-attestation-key";
 
 test("mock WhatsApp provider satisfies provider contract", async () => {
   await assertWhatsAppProviderContract(mockWhatsAppProvider);
@@ -1059,7 +1061,7 @@ test("WhatsApp data deletion requests are durable, audited, and idempotent", asy
 
     const trace = await loadConversationReplayTrace(db, first.session.id);
     const bounded = { ...trace, turns: trace.turns.filter((turn) => turn.decisionId === firstDecision.id) };
-    const replayed = reexecuteConversationReplayTrace(bounded, { applicationRelease: "privacy-intake-candidate-v1" });
+    const replayed = reexecuteConversationReplayTrace(bounded, { applicationRelease: "privacy-intake-candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY });
     assert.equal(replayed.coverage.databaseReads, 0);
     assert.equal(replayed.coverage.databaseWrites, 0);
     assert.equal(replayed.coverage.providerCalls, 0);
@@ -1071,18 +1073,27 @@ test("WhatsApp data deletion requests are durable, audited, and idempotent", asy
       authorization?: { sessionUserId?: string; actorUserId?: string; subjectUserId?: string };
       privacyRequestId?: string;
       confirmationReference?: string;
+      status?: string;
+      retentionDisclosure?: string;
     } }> };
     const tamperedResult = tamperedTrace.results[0]!.result!;
-    tamperedResult.authorization!.sessionUserId = "another-user";
-    tamperedResult.authorization!.actorUserId = "another-user";
-    tamperedResult.authorization!.subjectUserId = "another-user";
     tamperedResult.privacyRequestId = "another-request";
     tamperedResult.confirmationReference = "another-reference";
+    tamperedResult.status = "in_review";
+    tamperedResult.retentionDisclosure = "Tampered retention terms.";
+    const tamperedResponse = tampered.turns[0]!.response.composition as { groundedFacts: Array<{ value: unknown }> };
+    tamperedResponse.groundedFacts[0]!.value = structuredClone(tamperedResult);
+    const tamperedBinding = tampered.turns[0]!.tools.actionBinding!;
+    tamperedBinding.subjectId = tamperedResult.authorization!.subjectUserId!;
+    tamperedBinding.resultIdentity = tamperedResult.privacyRequestId;
+    tamperedBinding.resultStatus = tamperedResult.status;
+    tamperedBinding.resultReference = tamperedResult.confirmationReference;
+    tamperedBinding.resultDigestSha256 = conversationActionReplayResultDigest(tamperedResult);
     const { integritySha256: _integritySha256, schemaVersion: _schemaVersion, ...tamperedUnsigned } = tampered.turns[0]!;
     tampered.turns[0] = createConversationReplayEnvelope(tamperedUnsigned);
     assert.throws(
-      () => reexecuteConversationReplayTrace(tampered, { applicationRelease: "privacy-intake-candidate-v2" }),
-      /response evidence bound to the exact frozen action result/i,
+      () => reexecuteConversationReplayTrace(tampered, { applicationRelease: "privacy-intake-candidate-v2", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY }),
+      /independently attested action binding/i,
     );
   });
 });
@@ -1145,6 +1156,7 @@ test("human handoff opens one durable case and suppresses planning and commerce 
       conversationPlanner: forbiddenPlanner,
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
+      identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
     });
 
     assert.equal(plannerCalls, 0);
@@ -1193,6 +1205,7 @@ test("human handoff opens one durable case and suppresses planning and commerce 
       conversationPlanner: forbiddenPlanner,
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
+      identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
     });
     const openCase = await openSupportCaseForSession(db, first.session.id);
 
@@ -1215,12 +1228,12 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     assert.ok(secondDecision);
     const duplicateReplay = reexecuteConversationReplayTrace(
       { ...trace, turns: trace.turns.filter((turn) => turn.decisionId === secondDecision.id) },
-      { applicationRelease: "human-support-duplicate-candidate-v1" },
+      { applicationRelease: "human-support-duplicate-candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY },
     );
     assert.equal((duplicateReplay.trace.turns[0]?.response.composition as { purpose?: string }).purpose, "human_support_already_open");
     assert.deepEqual({ reads: duplicateReplay.coverage.databaseReads, writes: duplicateReplay.coverage.databaseWrites, providers: duplicateReplay.coverage.providerCalls }, { reads: 0, writes: 0, providers: 0 });
     const bounded = { ...trace, turns: trace.turns.filter((turn) => turn.decisionId === firstDecision.id) };
-    const replayed = reexecuteConversationReplayTrace(bounded, { applicationRelease: "human-support-candidate-v1" });
+    const replayed = reexecuteConversationReplayTrace(bounded, { applicationRelease: "human-support-candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY });
     assert.deepEqual({ reads: replayed.coverage.databaseReads, writes: replayed.coverage.databaseWrites, providers: replayed.coverage.providerCalls }, { reads: 0, writes: 0, providers: 0 });
     assert.equal((replayed.trace.turns[0]?.response.composition as { purpose?: string }).purpose, "human_support_opened");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 1);
@@ -1233,20 +1246,35 @@ test("human handoff opens one durable case and suppresses planning and commerce 
       authorization?: { sessionUserId?: string; actorUserId?: string; requesterUserId?: string };
       supportCaseId?: string;
       supportReference?: string;
+      status?: string;
+      severity?: string;
       slaDueAt?: string;
+      transcriptCheckpoint?: { messageCount?: number; capturedAt?: string };
+      resumeState?: { state?: string; stateVersion?: number };
     } }> };
     const tamperedResult = tamperedTrace.results[0]!.result!;
-    tamperedResult.authorization!.sessionUserId = "another-user";
-    tamperedResult.authorization!.actorUserId = "another-user";
-    tamperedResult.authorization!.requesterUserId = "another-user";
     tamperedResult.supportCaseId = "another-case";
     tamperedResult.supportReference = "SUP-ANOTHER";
+    tamperedResult.status = "assigned";
+    tamperedResult.severity = "urgent";
     tamperedResult.slaDueAt = "2099-01-01T00:00:00.000Z";
+    tamperedResult.transcriptCheckpoint!.messageCount = 999;
+    tamperedResult.transcriptCheckpoint!.capturedAt = "2099-01-01T00:00:00.000Z";
+    tamperedResult.resumeState!.state = "tampered";
+    tamperedResult.resumeState!.stateVersion = 999;
+    const tamperedResponse = tampered.turns[0]!.response.composition as { groundedFacts: Array<{ value: unknown }> };
+    tamperedResponse.groundedFacts[0]!.value = structuredClone(tamperedResult);
+    const tamperedBinding = tampered.turns[0]!.tools.actionBinding!;
+    tamperedBinding.subjectId = tamperedResult.supportCaseId;
+    tamperedBinding.resultIdentity = tamperedResult.supportCaseId;
+    tamperedBinding.resultStatus = tamperedResult.status;
+    tamperedBinding.resultReference = tamperedResult.supportReference;
+    tamperedBinding.resultDigestSha256 = conversationActionReplayResultDigest(tamperedResult);
     const { integritySha256: _integritySha256, schemaVersion: _schemaVersion, ...tamperedUnsigned } = tampered.turns[0]!;
     tampered.turns[0] = createConversationReplayEnvelope(tamperedUnsigned);
     assert.throws(
-      () => reexecuteConversationReplayTrace(tampered, { applicationRelease: "human-support-candidate-v2" }),
-      /response evidence bound to the exact frozen action result/i,
+      () => reexecuteConversationReplayTrace(tampered, { applicationRelease: "human-support-candidate-v2", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY }),
+      /independently attested action binding/i,
     );
 
     const admin = await createUser(db, { phoneNumber: "+2348011111122", roles: ["support_admin"] });
@@ -1330,6 +1358,7 @@ test("semantic human-support intent opens a case for a non-regex paraphrase", as
       conversationPlanner: semanticSupportPlanner,
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
+      identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
     });
 
     assert.equal(plannerCalls, 1);
@@ -5617,6 +5646,7 @@ test("bounded cart and order references resume through support and tracking depe
         logisticsProvider: mockLogisticsProvider,
         appUrl: "https://shopwithneo.com",
         assistantDialoguePolicyEnabled: true,
+        identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
       });
     };
 
@@ -5821,6 +5851,7 @@ async function ingestMockWhatsApp(
     appUrl: options.appUrl,
     assistantDialoguePolicyEnabled: options.assistantDialoguePolicyEnabled,
     assistantGroundedResponseEnabled: options.assistantGroundedResponseEnabled,
+    identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
     rawBody,
     signature: createMockWhatsAppSignature(rawBody),
   });

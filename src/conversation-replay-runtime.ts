@@ -4,6 +4,7 @@ import {
   createConversationReplayEnvelope,
   diffConversationReplayTraces,
   replayConversationTrace,
+  verifyConversationActionReplayBinding,
   CONVERSATION_RUNTIME_VERSION,
   type ConversationReplayDiff,
   type ConversationReplayEnvelope,
@@ -85,7 +86,7 @@ export type ConversationCandidateReplayResult = {
 
 export function reexecuteConversationReplayTrace(
   productionTrace: ConversationReplayTrace,
-  input: { applicationRelease?: string; candidatePlans?: ConversationCandidatePlanBundle },
+  input: { applicationRelease?: string; candidatePlans?: ConversationCandidatePlanBundle; actionBindingVerificationKey?: string },
 ): ConversationCandidateReplayResult {
   const production = replayConversationTrace(productionTrace);
   const candidatePlans = input.candidatePlans ? validateCandidatePlanBundle(input.candidatePlans, production) : undefined;
@@ -132,6 +133,7 @@ export function reexecuteConversationReplayTrace(
           applicationRelease,
           candidatePlans?.outputs.get(productionTurn.decisionId),
           candidatePlans?.planner,
+          input.actionBindingVerificationKey,
         )
       : purpose === "privacy_deletion_intake_recorded" || purpose === "privacy_deletion_intake_duplicate"
       ? reexecutePrivacyDeletionIntakeTurn(
@@ -139,6 +141,7 @@ export function reexecuteConversationReplayTrace(
           applicationRelease,
           candidatePlans?.outputs.get(productionTurn.decisionId),
           candidatePlans?.planner,
+          input.actionBindingVerificationKey,
         )
       : purpose === "checkout_address_required" || purpose === "checkout_confirmation" || purpose === "checkout_recovery"
       ? reexecuteBuyerPreActionReadTurn(
@@ -604,6 +607,7 @@ function reexecuteHumanSupportEscalationTurn(
   applicationRelease: string,
   candidateOutput?: CandidatePlanOutput,
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+  actionBindingVerificationKey?: string,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   const purpose = replayPurpose(production);
   if (production.context.message.messageType !== "text"
@@ -652,6 +656,23 @@ function reexecuteHumanSupportEscalationTurn(
     || fact.authorization.actorUserId !== fact.authorization.requesterUserId) {
     throw new Error(`Candidate replay found invalid or unbound support authorization evidence for decision ${production.decisionId}.`);
   }
+  const actionBinding = production.tools.actionBinding;
+  if (!actionBindingVerificationKey || !actionBinding
+    || !verifyConversationActionReplayBinding(actionBinding, fact, actionBindingVerificationKey)
+    || actionBinding.tool !== "request_human_support"
+    || actionBinding.decisionId !== production.decisionId
+    || actionBinding.messageEventId !== production.messageEventId
+    || actionBinding.chatSessionId !== production.chatSessionId
+    || actionBinding.sessionUserId !== fact.authorization.sessionUserId
+    || actionBinding.actorUserId !== fact.authorization.actorUserId
+    || actionBinding.subjectType !== "support_case"
+    || actionBinding.subjectId !== fact.supportCaseId
+    || actionBinding.idempotencyKey !== `support-request:${production.chatSessionId}:${fact.authorization.requesterUserId}`
+    || actionBinding.resultIdentity !== fact.supportCaseId
+    || actionBinding.resultStatus !== fact.status
+    || actionBinding.resultReference !== fact.supportReference) {
+    throw new Error(`Candidate replay human support requires an independently attested action binding for decision ${production.decisionId}.`);
+  }
   if (!groundedActionResultMatches(production, "request_human_support", "authorized_human_support_case", fact)) {
     throw new Error(`Candidate replay human support requires response evidence bound to the exact frozen action result for decision ${production.decisionId}.`);
   }
@@ -690,6 +711,7 @@ function reexecuteHumanSupportEscalationTurn(
       tools: {
         compiledPlan,
         trace: { required: ["request_human_support"], executed: ["request_human_support"], missing: [], plan: compiledPlan, results: [structuredClone(execution)], recommendationCount: 0 },
+        actionBinding: structuredClone(actionBinding),
       },
       response: { state: production.response.state, composition: response, message: deliveryMessage(response) },
       metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },
@@ -728,6 +750,7 @@ function reexecutePrivacyDeletionIntakeTurn(
   applicationRelease: string,
   candidateOutput?: CandidatePlanOutput,
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+  actionBindingVerificationKey?: string,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   const purpose = replayPurpose(production);
   if (production.context.message.messageType !== "text"
@@ -777,6 +800,23 @@ function reexecutePrivacyDeletionIntakeTurn(
     || fact.authorization.actorUserId !== fact.authorization.subjectUserId) {
     throw new Error(`Candidate replay found invalid or unbound privacy authorization evidence for decision ${production.decisionId}.`);
   }
+  const actionBinding = production.tools.actionBinding;
+  if (!actionBindingVerificationKey || !actionBinding
+    || !verifyConversationActionReplayBinding(actionBinding, fact, actionBindingVerificationKey)
+    || actionBinding.tool !== "record_privacy_request"
+    || actionBinding.decisionId !== production.decisionId
+    || actionBinding.messageEventId !== production.messageEventId
+    || actionBinding.chatSessionId !== production.chatSessionId
+    || actionBinding.sessionUserId !== fact.authorization.sessionUserId
+    || actionBinding.actorUserId !== fact.authorization.actorUserId
+    || actionBinding.subjectType !== "user"
+    || actionBinding.subjectId !== fact.authorization.subjectUserId
+    || actionBinding.idempotencyKey !== `privacy-deletion:${fact.authorization.subjectUserId}`
+    || actionBinding.resultIdentity !== fact.privacyRequestId
+    || actionBinding.resultStatus !== fact.status
+    || actionBinding.resultReference !== fact.confirmationReference) {
+    throw new Error(`Candidate replay privacy intake requires an independently attested action binding for decision ${production.decisionId}.`);
+  }
   if (!groundedActionResultMatches(production, "record_privacy_request", "authorized_privacy_deletion_intake", fact)) {
     throw new Error(`Candidate replay privacy intake requires response evidence bound to the exact frozen action result for decision ${production.decisionId}.`);
   }
@@ -814,6 +854,7 @@ function reexecutePrivacyDeletionIntakeTurn(
       tools: {
         compiledPlan: compileConversationToolPlan(["record_privacy_request"]),
         trace: { required: ["record_privacy_request"], executed: ["record_privacy_request"], missing: [], plan: compileConversationToolPlan(["record_privacy_request"]), results: [structuredClone(execution)], recommendationCount: 0 },
+        actionBinding: structuredClone(actionBinding),
       },
       response: { state: "privacy_request_recorded", composition: response, message: deliveryMessage(response) },
       metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },

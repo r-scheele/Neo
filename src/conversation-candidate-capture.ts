@@ -30,6 +30,7 @@ export async function captureConversationCandidatePlans(
     applicationRelease: string;
     planner: ConversationPlanner;
     maximumProviderCalls: number;
+    actionBindingVerificationKey?: string;
   },
 ): Promise<ConversationCandidateCaptureResult> {
   const production = replayConversationTrace(productionTrace);
@@ -66,7 +67,10 @@ export async function captureConversationCandidatePlans(
       plan: turn.planner.proposedOutput,
     })),
   }, production);
-  reexecuteConversationReplayTrace(production, { applicationRelease: template.applicationRelease });
+  reexecuteConversationReplayTrace(production, {
+    applicationRelease: template.applicationRelease,
+    actionBindingVerificationKey: input.actionBindingVerificationKey,
+  });
 
   const outputs: ConversationCandidatePlanBundle["outputs"] = [];
   for (const [index, turn] of production.turns.entries()) {

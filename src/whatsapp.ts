@@ -70,7 +70,9 @@ import {
   CONVERSATION_CONTEXT_SCHEMA_VERSION,
   CONVERSATION_RUNTIME_VERSION,
   DEFAULT_APPLICATION_RELEASE,
+  createConversationActionReplayBinding,
   recordConversationReplayEnvelope,
+  type ConversationActionReplayBinding,
 } from "./conversation-replay";
 import { closeBuyerCommerceConversationGoals, openConversationGoals, recordConversationToolRuns, syncConversationGoals } from "./conversation-goals";
 import { latestBuyerDiscoveryOutcome, recordConversationShadowTurn, recordSellerWorkflowShadowTurn } from "./conversation-shadow";
@@ -1514,6 +1516,7 @@ export async function ingestWhatsAppWebhook(
     });
     if (buyerSavedCartRecoveryId && !readPlan.buyerSavedCartContext) boundedWorkflowRecovery = "cart";
     const completedToolExecutions: ConversationToolExecution[] = [];
+    let actionReplayBinding: ConversationActionReplayBinding | undefined;
     const messageId = createSortableId(new Date(now));
 
     await transaction.execute(
@@ -1606,6 +1609,46 @@ export async function ingestWhatsAppWebhook(
           expectedHandling: "assigned_admin_resume_required",
         }),
       });
+      const supportBindingFact: HumanSupportActionFact = {
+        authorization: {
+          kind: "verified_requester",
+          chatSessionId: session.id,
+          sessionUserId: session.userId ?? user.id,
+          actorUserId: user.id,
+          requesterUserId: user.id,
+        },
+        supportCaseId: supportAction.value.supportCase.id,
+        supportReference: supportAction.value.supportCase.reference,
+        status: supportAction.value.supportCase.status === "assigned" ? "assigned" : "open",
+        duplicate: supportAction.value.duplicate,
+        severity: supportAction.value.supportCase.severity,
+        slaDueAt: supportAction.value.supportCase.slaDueAt,
+        slaStatus: Date.parse(now) > Date.parse(supportAction.value.supportCase.slaDueAt) ? "overdue" : "within_sla",
+        transcriptCheckpoint: supportAction.value.supportCase.transcriptCheckpoint,
+        resumeState: {
+          roleContext: supportAction.value.supportCase.resumeState.roleContext,
+          currentIntent: supportAction.value.supportCase.resumeState.currentIntent,
+          state: supportAction.value.supportCase.resumeState.state,
+          stateVersion: supportAction.value.supportCase.resumeState.stateVersion,
+        },
+        automationStatus: "paused",
+        expectedHandling: "assigned_admin_resume_required",
+      };
+      actionReplayBinding = createConversationActionReplayBinding({
+        tool: "request_human_support",
+        decisionId: decisionTrace.id,
+        messageEventId: messageId,
+        chatSessionId: session.id,
+        sessionUserId: session.userId ?? user.id,
+        actorUserId: user.id,
+        subjectType: "support_case",
+        subjectId: supportAction.value.supportCase.id,
+        idempotencyKey: `support-request:${session.id}:${user.id}`,
+        resultIdentity: supportAction.value.supportCase.id,
+        resultStatus: supportBindingFact.status,
+        resultReference: supportAction.value.supportCase.reference,
+        result: supportBindingFact,
+      }, required(input.identityHashSecret, "Conversation action replay attestation key"));
       supportCase = supportAction.value.supportCase;
       completedToolExecutions.push(supportAction.execution);
       currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
@@ -1653,6 +1696,36 @@ export async function ingestWhatsAppWebhook(
           retentionDisclosure: "Some transaction, dispute, fraud-prevention, audit, or legal records may need to be retained.",
         }),
       });
+      const privacyBindingFact: PrivacyDeletionActionFact = {
+        authorization: {
+          kind: "verified_identity",
+          chatSessionId: session.id,
+          sessionUserId: session.userId ?? user.id,
+          actorUserId: user.id,
+          subjectUserId: user.id,
+        },
+        privacyRequestId: privacyAction.value.request.id,
+        confirmationReference: privacyAction.value.request.confirmationCode,
+        status: privacyAction.value.request.status === "in_review" ? "in_review" : "pending",
+        duplicate: privacyAction.value.duplicate,
+        expectedHandling: "admin_review_required",
+        retentionDisclosure: "Some transaction, dispute, fraud-prevention, audit, or legal records may need to be retained.",
+      };
+      actionReplayBinding = createConversationActionReplayBinding({
+        tool: "record_privacy_request",
+        decisionId: decisionTrace.id,
+        messageEventId: messageId,
+        chatSessionId: session.id,
+        sessionUserId: session.userId ?? user.id,
+        actorUserId: user.id,
+        subjectType: "user",
+        subjectId: user.id,
+        idempotencyKey: `privacy-deletion:${user.id}`,
+        resultIdentity: privacyAction.value.request.id,
+        resultStatus: privacyBindingFact.status,
+        resultReference: privacyAction.value.request.confirmationCode,
+        result: privacyBindingFact,
+      }, required(input.identityHashSecret, "Conversation action replay attestation key"));
       privacyRequest = privacyAction.value.request;
       completedToolExecutions.push(privacyAction.execution);
       currentIntent = "privacy_request";
@@ -2263,6 +2336,7 @@ export async function ingestWhatsAppWebhook(
       tools: {
         compiledPlan: readPlan.plan,
         trace: persistedToolTrace,
+        actionBinding: actionReplayBinding,
       },
       response: {
         state,

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 import type { AppDatabase } from "./db";
 import { redactConversationText } from "./conversation-shadow";
@@ -6,7 +6,26 @@ import { redactConversationText } from "./conversation-shadow";
 export const CONVERSATION_REPLAY_SCHEMA_VERSION = "neo-conversation-replay-v1" as const;
 export const CONVERSATION_CONTEXT_SCHEMA_VERSION = "neo-conversation-context-v1" as const;
 export const CONVERSATION_RUNTIME_VERSION = "neo-conversation-runtime-v1" as const;
+export const CONVERSATION_ACTION_REPLAY_BINDING_VERSION = "neo-conversation-action-binding-v1" as const;
 export const DEFAULT_APPLICATION_RELEASE = "neo-app@0.1.0" as const;
+
+export type ConversationActionReplayBinding = {
+  version: typeof CONVERSATION_ACTION_REPLAY_BINDING_VERSION;
+  tool: string;
+  decisionId: string;
+  messageEventId: string;
+  chatSessionId: string;
+  sessionUserId: string;
+  actorUserId: string;
+  subjectType: "user" | "support_case";
+  subjectId: string;
+  idempotencyKey: string;
+  resultIdentity: string;
+  resultStatus: string;
+  resultReference: string;
+  resultDigestSha256: string;
+  attestationHmacSha256: string;
+};
 
 export type ConversationReplayEnvelope = {
   schemaVersion: typeof CONVERSATION_REPLAY_SCHEMA_VERSION;
@@ -56,6 +75,7 @@ export type ConversationReplayEnvelope = {
   tools: {
     compiledPlan: unknown;
     trace: unknown;
+    actionBinding?: ConversationActionReplayBinding;
   };
   response: {
     state: string;
@@ -145,6 +165,37 @@ export function createConversationReplayEnvelope(
   }) as Omit<ConversationReplayEnvelope, "integritySha256">;
   const integritySha256 = sha256(stableJson(redacted));
   return { ...redacted, integritySha256 };
+}
+
+export function createConversationActionReplayBinding(
+  input: Omit<ConversationActionReplayBinding, "version" | "resultDigestSha256" | "attestationHmacSha256"> & { result: unknown },
+  attestationKey: string,
+): ConversationActionReplayBinding {
+  const { result, ...fields } = input;
+  const binding = {
+    version: CONVERSATION_ACTION_REPLAY_BINDING_VERSION,
+    ...fields,
+    resultDigestSha256: conversationActionReplayResultDigest(result),
+  };
+  return { ...binding, attestationHmacSha256: actionBindingAttestation(binding, attestationKey) };
+}
+
+export function conversationActionReplayResultDigest(result: unknown): string {
+  return sha256(stableJson(redactConversationReplayEvidence(result)));
+}
+
+export function verifyConversationActionReplayBinding(binding: ConversationActionReplayBinding, result: unknown, attestationKey: string): boolean {
+  if (binding.version !== CONVERSATION_ACTION_REPLAY_BINDING_VERSION
+    || binding.resultDigestSha256 !== conversationActionReplayResultDigest(result)
+    || !/^[0-9a-f]{64}$/i.test(binding.attestationHmacSha256)) return false;
+  const { attestationHmacSha256, ...attested } = binding;
+  const expected = actionBindingAttestation(attested, attestationKey);
+  return timingSafeEqual(Buffer.from(attestationHmacSha256, "hex"), Buffer.from(expected, "hex"));
+}
+
+function actionBindingAttestation(binding: Omit<ConversationActionReplayBinding, "attestationHmacSha256">, attestationKey: string): string {
+  if (!attestationKey.trim()) throw new Error("Conversation action replay attestation key is required.");
+  return createHmac("sha256", attestationKey).update(stableJson(binding)).digest("hex");
 }
 
 export function redactConversationReplayEvidence(value: unknown): unknown {
