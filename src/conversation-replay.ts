@@ -382,6 +382,10 @@ function isStructuralReplayString(key: string, value: string): boolean {
     || normalized.endsWith("updatedat")
     || normalized.endsWith("completedat")
     || normalized.endsWith("expiresat")
+    || normalized.endsWith("digest")
+    || normalized.endsWith("sha")
+    || normalized.endsWith("sha256")
+    || /^[0-9a-f]{64}$/i.test(value)
     || /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(value)
     || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(value);
 }
