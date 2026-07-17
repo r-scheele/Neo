@@ -1,4 +1,4 @@
-import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY, CONVERSATION_TOOL_REGISTRY_VERSION, type BuyerCartMutationToolFact, type BuyerCheckoutOrderToolFact, type BuyerCheckoutPaymentToolFact, type BuyerCheckoutQuoteAcceptanceToolFact, type BuyerOrderRemedyActionToolFact, type BuyerOrderReviewActionToolFact, type BuyerPendingCheckoutToolFact, type BuyerSavedCartToolFact, type CatalogueToolFact, type ConversationToolExecution, type GroupDealParticipationToolFact, type GroupDealToolFact, type OrderStatusToolFact, type PrivacyDeletionActionFact, type SellerCatalogueItemToolFact, type SellerCatalogueListToolFact, type SellerCustomerDetailToolFact, type SellerCustomerListToolFact, type SellerCustomerSummaryToolFact, type SellerOrderDetailToolFact, type SellerOrderListToolFact, type SellerPayoutSummaryToolFact, type SellerProductDraftToolFact, type SellerWorkspaceStatusToolFact } from "./conversation-plan";
+import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY, CONVERSATION_TOOL_REGISTRY_VERSION, type BuyerCartMutationToolFact, type BuyerCheckoutOrderToolFact, type BuyerCheckoutPaymentToolFact, type BuyerCheckoutQuoteAcceptanceToolFact, type BuyerOrderRemedyActionToolFact, type BuyerOrderReviewActionToolFact, type BuyerPendingCheckoutToolFact, type BuyerSavedCartToolFact, type CatalogueToolFact, type ConversationToolExecution, type ConversationToolResult, type GroupDealParticipationToolFact, type GroupDealToolFact, type OrderStatusToolFact, type PrivacyDeletionActionFact, type SellerCatalogueItemToolFact, type SellerCatalogueListToolFact, type SellerCustomerDetailToolFact, type SellerCustomerListToolFact, type SellerCustomerSummaryToolFact, type SellerOrderDetailToolFact, type SellerOrderListToolFact, type SellerPayoutSummaryToolFact, type SellerProductDraftToolFact, type SellerWorkspaceStatusToolFact } from "./conversation-plan";
 import { applyBuyerDiscoveryDialoguePolicy, DIALOGUE_POLICY_VERSION, type BuyerDiscoveryOutcomeContext } from "./conversation-policy";
 import {
   createConversationReplayEnvelope,
@@ -644,6 +644,9 @@ function reexecutePrivacyDeletionIntakeTurn(
     || fact.authorization.actorUserId !== fact.authorization.subjectUserId) {
     throw new Error(`Candidate replay found invalid or unbound privacy authorization evidence for decision ${production.decisionId}.`);
   }
+  if (!groundedActionResultMatches(production, "record_privacy_request", "authorized_privacy_deletion_intake", fact)) {
+    throw new Error(`Candidate replay privacy intake requires response evidence bound to the exact frozen action result for decision ${production.decisionId}.`);
+  }
   if ((purpose === "privacy_deletion_intake_duplicate") !== fact.duplicate) {
     throw new Error(`Candidate replay privacy intake found stale or mismatched frozen request state for decision ${production.decisionId}.`);
   }
@@ -702,6 +705,21 @@ function privacyDeletionActionResult(execution: ConversationToolExecution | unde
     || fact.expectedHandling !== "admin_review_required"
     || typeof fact.retentionDisclosure !== "string") return undefined;
   return fact as PrivacyDeletionActionFact;
+}
+
+function groundedActionResultMatches(
+  production: ConversationReplayEnvelope,
+  sourceId: ConversationToolName,
+  kind: string,
+  result: ConversationToolResult,
+): boolean {
+  const composition = record(production.response.composition, "grounded action response composition");
+  return array(composition.groundedFacts)
+    .map((value) => record(value, "grounded action response fact"))
+    .some((fact) => fact.source === "tool"
+      && fact.sourceId === sourceId
+      && fact.kind === kind
+      && JSON.stringify(fact.value) === JSON.stringify(result));
 }
 
 function reexecuteSellerCustomerReadTurn(

@@ -1067,13 +1067,22 @@ test("WhatsApp data deletion requests are durable, audited, and idempotent", asy
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 1);
 
     const tampered = structuredClone(bounded);
-    const tamperedTrace = tampered.turns[0]!.tools.trace as { results: Array<{ result?: { authorization?: { subjectUserId?: string } } }> };
-    tamperedTrace.results[0]!.result!.authorization!.subjectUserId = "another-user";
+    const tamperedTrace = tampered.turns[0]!.tools.trace as { results: Array<{ result?: {
+      authorization?: { sessionUserId?: string; actorUserId?: string; subjectUserId?: string };
+      privacyRequestId?: string;
+      confirmationReference?: string;
+    } }> };
+    const tamperedResult = tamperedTrace.results[0]!.result!;
+    tamperedResult.authorization!.sessionUserId = "another-user";
+    tamperedResult.authorization!.actorUserId = "another-user";
+    tamperedResult.authorization!.subjectUserId = "another-user";
+    tamperedResult.privacyRequestId = "another-request";
+    tamperedResult.confirmationReference = "another-reference";
     const { integritySha256: _integritySha256, schemaVersion: _schemaVersion, ...tamperedUnsigned } = tampered.turns[0]!;
     tampered.turns[0] = createConversationReplayEnvelope(tamperedUnsigned);
     assert.throws(
       () => reexecuteConversationReplayTrace(tampered, { applicationRelease: "privacy-intake-candidate-v2" }),
-      /invalid or unbound privacy authorization evidence/i,
+      /response evidence bound to the exact frozen action result/i,
     );
   });
 });
