@@ -22,6 +22,8 @@ export const CONVERSATION_INTENT_TYPES = [
   "read_seller_workspace_status",
   "read_seller_products",
   "cancel_order",
+  "request_refund",
+  "create_review",
   "seller_action",
   "privacy_request",
   "general_conversation",
@@ -55,6 +57,7 @@ export const CONVERSATION_TOOL_NAMES = [
   "initiate_payment",
   "cancel_order",
   "request_refund",
+  "create_review",
   "record_privacy_request",
 ] as const;
 

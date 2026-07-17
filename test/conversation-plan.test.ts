@@ -46,6 +46,11 @@ test("order remedies require verified order state and a claimed pending action",
     assert.equal(plan.at(-1)?.authorization, "pending_action");
     assert.equal(plan.at(-1)?.idempotency, "pending_action");
   }
+
+  const review = compileConversationToolPlan(["create_review"]);
+  assert.deepEqual(review.map((step) => step.tool), ["get_order_status", "create_review"]);
+  assert.equal(review.at(-1)?.authorization, "verified_buyer");
+  assert.equal(review.at(-1)?.idempotency, "unique_subject");
 });
 
 test("backend-required tools supplement planner output without duplicates", () => {

@@ -1,4 +1,4 @@
-import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY, CONVERSATION_TOOL_REGISTRY_VERSION, type BuyerCartMutationToolFact, type BuyerCheckoutOrderToolFact, type BuyerCheckoutPaymentToolFact, type BuyerCheckoutQuoteAcceptanceToolFact, type BuyerPendingCheckoutToolFact, type BuyerSavedCartToolFact, type CatalogueToolFact, type ConversationToolExecution, type GroupDealParticipationToolFact, type GroupDealToolFact, type OrderStatusToolFact, type SellerCatalogueItemToolFact, type SellerCatalogueListToolFact, type SellerCustomerDetailToolFact, type SellerCustomerListToolFact, type SellerCustomerSummaryToolFact, type SellerOrderDetailToolFact, type SellerOrderListToolFact, type SellerPayoutSummaryToolFact, type SellerProductDraftToolFact, type SellerWorkspaceStatusToolFact } from "./conversation-plan";
+import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY, CONVERSATION_TOOL_REGISTRY_VERSION, type BuyerCartMutationToolFact, type BuyerCheckoutOrderToolFact, type BuyerCheckoutPaymentToolFact, type BuyerCheckoutQuoteAcceptanceToolFact, type BuyerOrderRemedyActionToolFact, type BuyerOrderReviewActionToolFact, type BuyerPendingCheckoutToolFact, type BuyerSavedCartToolFact, type CatalogueToolFact, type ConversationToolExecution, type GroupDealParticipationToolFact, type GroupDealToolFact, type OrderStatusToolFact, type SellerCatalogueItemToolFact, type SellerCatalogueListToolFact, type SellerCustomerDetailToolFact, type SellerCustomerListToolFact, type SellerCustomerSummaryToolFact, type SellerOrderDetailToolFact, type SellerOrderListToolFact, type SellerPayoutSummaryToolFact, type SellerProductDraftToolFact, type SellerWorkspaceStatusToolFact } from "./conversation-plan";
 import { applyBuyerDiscoveryDialoguePolicy, DIALOGUE_POLICY_VERSION, type BuyerDiscoveryOutcomeContext } from "./conversation-policy";
 import {
   createConversationReplayEnvelope,
@@ -46,7 +46,7 @@ import {
   type ConversationPlan,
 } from "./whatsapp";
 
-export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v12" as const;
+export const CONVERSATION_CANDIDATE_ADAPTER_VERSION = "neo-conversation-candidate-adapter-v13" as const;
 export const CONVERSATION_CANDIDATE_PLAN_BUNDLE_VERSION = "neo-conversation-candidate-plans-v1" as const;
 
 export type ConversationCandidatePlanBundle = {
@@ -98,8 +98,17 @@ export function reexecuteConversationReplayTrace(
     const previousTurn = production.turns[index - 1];
     const previousCandidateTurn = candidateTurns[index - 1];
     const purpose = replayPurpose(productionTurn);
+    const postPurchaseAction = toolExecutions(productionTurn).some((execution) => execution.status === "executed" && ["cancel_order", "request_refund", "create_review"].includes(execution.tool))
+      || Boolean(purpose?.startsWith("order_remedy") || purpose?.startsWith("order_cancellation") || purpose?.startsWith("refund_request") || purpose?.startsWith("order_review"));
     const checkoutAction = toolExecutions(productionTurn).some((execution) => execution.status === "executed" && ["update_buyer_cart", "accept_checkout_quote", "create_order", "initiate_payment"].includes(execution.tool));
-    const result = checkoutAction
+    const result = postPurchaseAction
+      ? reexecuteBuyerPostPurchaseActionTurn(
+          productionTurn,
+          applicationRelease,
+          candidatePlans?.outputs.get(productionTurn.decisionId),
+          candidatePlans?.planner,
+        )
+      : checkoutAction
       ? reexecuteBuyerCheckoutActionTurn(
           productionTurn,
           applicationRelease,
@@ -419,6 +428,156 @@ function reexecuteBuyerCheckoutActionTurn(
       metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },
     }),
     frozenToolFactsReused: facts.size,
+  };
+}
+
+function reexecuteBuyerPostPurchaseActionTurn(
+  production: ConversationReplayEnvelope,
+  applicationRelease: string,
+  candidateOutput?: CandidatePlanOutput,
+  candidatePlanner?: ConversationCandidatePlanBundle["planner"],
+): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
+  const proposedOutput = structuredClone(record(
+    candidateOutput?.plan ?? production.planner.effectiveOutput,
+    candidateOutput ? "candidate planner output" : "effective post-purchase action output",
+  ));
+  const plan = normalizeConversationPlan(proposedOutput);
+  const goal = plan.semanticDelta?.goal.type;
+  const action = goal === "buyer_order_cancellation"
+    ? "cancel_order"
+    : goal === "buyer_refund_request"
+      ? "request_refund"
+      : goal === "buyer_order_review"
+        ? "create_review"
+        : undefined;
+  if (!action) throw new Error(`Candidate replay post-purchase action requires an exact supported semantic goal for decision ${production.decisionId}.`);
+  const requiresConfirmation = action !== "create_review";
+  const expectedTools: ConversationToolName[] = ["get_order_status", action];
+  if (plan.intent !== "order_tracking"
+    || plan.action !== "none"
+    || plan.requiresConfirmation !== requiresConfirmation
+    || !sameStrings(plan.requiredTools ?? [], expectedTools)
+    || !plan.intents?.some((intent) => intent.type === action)) {
+    throw new Error(`Candidate replay post-purchase action requires the exact ${action} semantic contract for decision ${production.decisionId}.`);
+  }
+  const compiled = array(production.tools.compiledPlan).map((value) => record(value, "compiled post-purchase step"));
+  for (const tool of expectedTools) {
+    const step = compiled.find((candidate) => candidate.tool === tool);
+    const definition = CONVERSATION_TOOL_REGISTRY[tool];
+    if (!step || step.kind !== definition.kind || step.authorization !== definition.authorization || step.idempotency !== definition.idempotency) {
+      throw new Error(`Candidate replay post-purchase action rejects the frozen ${tool} contract for decision ${production.decisionId}.`);
+    }
+  }
+  const executions = toolExecutions(production).filter((execution) => expectedTools.includes(execution.tool));
+  const executedFacts = new Map(executions
+    .filter((execution) => execution.status === "executed" && execution.result)
+    .map((execution) => [execution.tool, structuredClone(record(execution.result, `${execution.tool} result`))]));
+  const status = executedFacts.get("get_order_status") as unknown as OrderStatusToolFact | undefined;
+  if (status) {
+    if (status.authorization.kind !== "verified_buyer"
+      || !status.authorization.actorUserId
+      || status.authorization.actorUserId !== status.authorization.subjectBuyerId
+      || !status.orderId
+      || !status.orderNumber) {
+      throw new Error(`Candidate replay post-purchase action rejects unbound order-read authority for decision ${production.decisionId}.`);
+    }
+  }
+  const actionFact = executedFacts.get(action);
+  if (actionFact) {
+    const authorization = record(actionFact.authorization, `${action} authorization`);
+    const actorUserId = string(authorization.actorUserId);
+    if (!actorUserId
+      || actorUserId !== authorization.subjectBuyerId
+      || authorization.chatSessionId !== production.chatSessionId
+      || (status && actorUserId !== status.authorization.actorUserId)) {
+      throw new Error(`Candidate replay post-purchase action rejects unbound buyer authority for decision ${production.decisionId}.`);
+    }
+    if (action === "create_review") {
+      const fact = actionFact as unknown as BuyerOrderReviewActionToolFact;
+      if (authorization.kind !== "verified_buyer"
+        || authorization.idempotencyKey !== `order-review:${fact.orderId}`
+        || !fact.reviewId
+        || !fact.orderId
+        || !fact.productId
+        || !fact.merchantId
+        || fact.rating < 1
+        || fact.rating > 5
+        || fact.status !== "published") {
+        throw new Error(`Candidate replay post-purchase action rejects incomplete review evidence for decision ${production.decisionId}.`);
+      }
+    } else {
+      const fact = actionFact as unknown as BuyerOrderRemedyActionToolFact;
+      if (authorization.kind !== "pending_action"
+        || !string(authorization.actionId)
+        || !string(authorization.confirmationEventId)
+        || fact.action !== action
+        || !fact.orderId
+        || !fact.orderNumber
+        || (action === "cancel_order" && fact.orderStatus !== "cancelled")
+        || (action === "request_refund" && (fact.orderStatus !== "refund_requested" || fact.providerRefund !== "not_initiated" || !fact.payment))) {
+        throw new Error(`Candidate replay post-purchase action rejects incomplete ${action} evidence for decision ${production.decisionId}.`);
+      }
+    }
+  }
+  const composition = structuredClone(record(production.response.composition, "post-purchase action composition")) as GroundedBuyerDiscoveryResponse;
+  const purpose = string(composition.purpose);
+  const allowedPurposes = new Set([
+    "order_remedy_reference_required", "order_remedy_access_denied", "order_remedy_ineligible", "order_remedy_invalid",
+    "order_cancellation_confirmation", "order_cancellation_result", "refund_request_confirmation", "refund_request_result",
+    "order_review_result", "order_review_ineligible", "order_review_access_denied",
+  ]);
+  if (!purpose || !allowedPurposes.has(purpose)) {
+    throw new Error(`Candidate replay post-purchase action rejects an unsupported response purpose for decision ${production.decisionId}.`);
+  }
+  const groundedFacts = array(composition.groundedFacts).map((value) => record(value, "post-purchase grounded fact"));
+  for (const [tool, fact] of executedFacts) {
+    const grounded = groundedFacts.filter((candidate) => candidate.source === "tool" && candidate.sourceId === tool);
+    if (grounded.length > 0 && !grounded.some((candidate) => JSON.stringify(candidate.value) === JSON.stringify(fact))) {
+      throw new Error(`Candidate replay post-purchase action rejects changed frozen ${tool} evidence for decision ${production.decisionId}.`);
+    }
+  }
+  if (actionFact) {
+    const bound = groundedFacts.some((candidate) => candidate.source === "tool" && candidate.sourceId === action && JSON.stringify(candidate.value) === JSON.stringify(actionFact));
+    if (!bound) throw new Error(`Candidate replay post-purchase action requires exact frozen ${action} response evidence for decision ${production.decisionId}.`);
+  } else if (groundedFacts.some((candidate) => candidate.source === "tool" && candidate.sourceId === action)) {
+    throw new Error(`Candidate replay post-purchase action rejects unfounded ${action} execution evidence for decision ${production.decisionId}.`);
+  }
+  for (const pending of groundedFacts.filter((candidate) => candidate.kind === "pending_order_remedy")) {
+    const value = record(pending.value, "pending order remedy fact");
+    if (!string(value.actionId)
+      || value.actionType !== action
+      || !string(value.payloadDigest)
+      || !string(value.subjectBuyerId)
+      || (status && value.subjectBuyerId !== status.authorization.actorUserId)) {
+      throw new Error(`Candidate replay post-purchase action rejects unbound pending authority for decision ${production.decisionId}.`);
+    }
+  }
+  return {
+    turn: createConversationReplayEnvelope({
+      decisionId: production.decisionId,
+      chatSessionId: production.chatSessionId,
+      messageEventId: production.messageEventId,
+      createdAt: production.createdAt,
+      versions: {
+        ...production.versions,
+        applicationRelease,
+        runtime: CONVERSATION_RUNTIME_VERSION,
+        plannerProvider: candidatePlanner?.provider ?? production.versions.plannerProvider,
+        plannerModel: candidatePlanner?.model ?? production.versions.plannerModel,
+        plannerPrompt: candidatePlanner?.promptVersion ?? production.versions.plannerPrompt,
+        plannerSchema: candidatePlanner?.schemaVersion ?? production.versions.plannerSchema,
+        toolRegistry: CONVERSATION_TOOL_REGISTRY_VERSION,
+        responseComposer: GROUNDED_RESPONSE_COMPOSER_VERSION,
+        candidateAdapter: CONVERSATION_CANDIDATE_ADAPTER_VERSION,
+      },
+      context: production.context,
+      planner: { proposedOutput, effectiveOutput: plan },
+      decision: production.decision,
+      tools: { compiledPlan: structuredClone(production.tools.compiledPlan), trace: structuredClone(production.tools.trace) },
+      response: { state: production.response.state, composition, message: structuredClone(production.response.message) },
+      metrics: { plannerLatencyMs: 0, totalLatencyMs: 0, ...plannerUsage(proposedOutput.providerUsage) },
+    }),
+    frozenToolFactsReused: executedFacts.size,
   };
 }
 

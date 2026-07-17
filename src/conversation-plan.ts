@@ -15,7 +15,7 @@ export type ConversationToolKind = "read" | "action";
 export type ConversationToolAuthorization = "public" | "verified_buyer" | "verified_seller" | "pending_action" | "verified_identity";
 export type ConversationToolIdempotency = "read_only" | "pending_action" | "unique_subject";
 
-export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v12" as const;
+export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v13" as const;
 
 export type ConversationToolDefinition = {
   kind: ConversationToolKind;
@@ -49,6 +49,7 @@ export const CONVERSATION_TOOL_REGISTRY: Record<ConversationToolName, Conversati
   initiate_payment: { kind: "action", dependencies: ["create_order"], authorization: "pending_action", idempotency: "pending_action" },
   cancel_order: { kind: "action", dependencies: ["get_order_status"], authorization: "pending_action", idempotency: "pending_action" },
   request_refund: { kind: "action", dependencies: ["get_order_status"], authorization: "pending_action", idempotency: "pending_action" },
+  create_review: { kind: "action", dependencies: ["get_order_status"], authorization: "verified_buyer", idempotency: "unique_subject" },
   record_privacy_request: { kind: "action", dependencies: [], authorization: "verified_identity", idempotency: "unique_subject" },
 };
 
@@ -254,6 +255,36 @@ export type BuyerCheckoutPaymentToolFact = {
   providerDelivery: "inline" | "outbox" | "mock";
 };
 
+export type BuyerOrderRemedyActionToolFact = {
+  authorization: {
+    kind: "pending_action";
+    chatSessionId: string;
+    actorUserId: string;
+    subjectBuyerId: string;
+    actionId: string;
+    confirmationEventId: string;
+  };
+  action: "cancel_order" | "request_refund";
+  orderId: string;
+  orderNumber: string;
+  orderStatus: string;
+  payment?: { id: string; status: string };
+  alreadyApplied: boolean;
+  inventoryCompensated?: boolean;
+  providerRefund?: "not_initiated";
+};
+
+export type BuyerOrderReviewActionToolFact = {
+  authorization: BuyerReadAuthorization & { idempotencyKey: string };
+  reviewId: string;
+  orderId: string;
+  productId: string;
+  merchantId: string;
+  rating: number;
+  status: string;
+  alreadyApplied: boolean;
+};
+
 export type SellerOrderAuthorization = {
   kind: "verified_seller";
   actorUserId: string;
@@ -433,6 +464,8 @@ export type ConversationToolResult =
   | BuyerCheckoutQuoteAcceptanceToolFact
   | BuyerCheckoutOrderToolFact
   | BuyerCheckoutPaymentToolFact
+  | BuyerOrderRemedyActionToolFact
+  | BuyerOrderReviewActionToolFact
   | SellerOrderListToolFact
   | SellerOrderDetailToolFact
   | SellerPayoutSummaryToolFact
@@ -1138,7 +1171,7 @@ export async function executeConversationReadPlan(
 }
 
 export async function executeRegisteredConversationAction<T>(input: {
-  tool: Extract<ConversationToolName, "join_group_deal" | "update_buyer_cart" | "accept_checkout_quote" | "create_order" | "initiate_payment" | "cancel_order" | "request_refund" | "record_privacy_request">;
+  tool: Extract<ConversationToolName, "join_group_deal" | "update_buyer_cart" | "accept_checkout_quote" | "create_order" | "initiate_payment" | "cancel_order" | "request_refund" | "create_review" | "record_privacy_request">;
   authorization: RegisteredConversationActionAuthorization;
   execute: () => Promise<T>;
   summarize: (value: T) => ConversationToolResult;

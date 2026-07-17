@@ -550,6 +550,37 @@ test("dialogue policy keeps cart, quote staging, and confirmed checkout as disti
   assert.ok(crossed.rejections.includes("exactly_one_checkout_staging_action_required"));
 });
 
+test("dialogue policy keeps cancellation, refund request, and review as separately authorized buyer actions", () => {
+  const cases = [
+    { intent: "cancel_order" as const, action: "cancel_order" as const, goal: "buyer_order_cancellation" as const, confirmation: true, act: "cancel" as const },
+    { intent: "request_refund" as const, action: "request_refund" as const, goal: "buyer_refund_request" as const, confirmation: true, act: "confirm" as const },
+    { intent: "create_review" as const, action: "create_review" as const, goal: "buyer_order_review" as const, confirmation: false, act: "confirm" as const },
+  ];
+  for (const item of cases) {
+    const result = applyBuyerDiscoveryDialoguePolicy({
+      enabled: true,
+      message: "structured post-purchase buyer action",
+      currentState: buyerState({}),
+      trace: { ...trace(), intents: [{ type: item.intent, confidence: 1 }], requiredTools: ["get_order_status", item.action], requiresConfirmation: item.confirmation, confirmationProvided: item.confirmation },
+      semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: [item.act], goal: { operation: "continue", type: item.goal }, constraints: [], reference: { type: "active_goal" }, clarification: "proceed" },
+      action: "none",
+    });
+    assert.equal(result.applied, true, item.goal);
+    assert.deepEqual(result.trace.requiredTools, ["get_order_status", item.action]);
+  }
+
+  const crossed = applyBuyerDiscoveryDialoguePolicy({
+    enabled: true,
+    message: "refund and review together",
+    currentState: buyerState({}),
+    trace: { ...trace(), intents: [{ type: "request_refund", confidence: 1 }], requiredTools: ["get_order_status", "request_refund", "create_review"], requiresConfirmation: true },
+    semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["confirm"], goal: { operation: "continue", type: "buyer_refund_request" }, constraints: [], reference: { type: "active_goal" }, clarification: "proceed" },
+    action: "none",
+  });
+  assert.equal(crossed.applied, false);
+  assert.ok(crossed.rejections.includes("buyer_refund_request_tools_required"));
+});
+
 function semanticDelta(input: {
   dialogueActs: SemanticTurnDelta["dialogueActs"];
   constraints: SemanticTurnDelta["constraints"];

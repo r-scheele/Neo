@@ -2120,7 +2120,7 @@ test("grounded checkout composes cart, confirmation, and payment stages without 
     const production = await loadConversationReplayTrace(db, completed.session.id);
     const actionTurns = production.turns.filter((turn) => JSON.stringify(turn.tools.trace).match(/update_buyer_cart|accept_checkout_quote|create_order|initiate_payment/));
     const candidate = reexecuteConversationReplayTrace({ ...production, turns: actionTurns }, { applicationRelease: "checkout-candidate-v1" });
-    assert.equal(candidate.trace.turns.every((turn) => turn.versions.candidateAdapter === "neo-conversation-candidate-adapter-v12"), true);
+    assert.equal(candidate.trace.turns.every((turn) => turn.versions.candidateAdapter === "neo-conversation-candidate-adapter-v13"), true);
     assert.equal(candidate.coverage.frozenToolFactsReused, 4);
     assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
     assert.deepEqual({
@@ -2148,9 +2148,17 @@ test("grounded checkout composes cart, confirmation, and payment stages without 
 
 test("buyer cancellation requires the bound command and releases unpaid stock exactly once", async () => {
   await withWhatsAppDb(async (db) => {
-    const fixture = await stageNativeCheckout(db);
+    const fixture = await stageNativeCheckout(db, { assistantGroundedResponseEnabled: true });
     const created = await fixture.ingest({ eventId: "remedy-create", providerMessageId: "remedy-create", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId });
     assert.ok(created.order);
+
+    const missingReference = await fixture.ingest({ eventId: "remedy-cancel-missing", providerMessageId: "remedy-cancel-missing", fromPhoneNumber: fixture.buyerPhone, messageType: "text", body: "Please cancel my order now" });
+    assert.equal(missingReference.session.state, "order_tracking_needs_reference", JSON.stringify({ outbound: missingReference.outboundMessage?.body }));
+    assert.equal((JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [missingReference.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "order_remedy_reference_required");
+    const deniedReference = await fixture.ingest({ eventId: "remedy-cancel-denied", providerMessageId: "remedy-cancel-denied", fromPhoneNumber: fixture.buyerPhone, messageType: "text", body: "Cancel order NEO-20260717-ZZZ999" });
+    assert.equal(deniedReference.session.state, "order_tracking_needs_reference");
+    assert.equal((JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [deniedReference.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "order_remedy_access_denied");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM pending_actions WHERE action_type = 'cancel_order'"))?.count, 0);
 
     const staged = await fixture.ingest({ eventId: "remedy-cancel-stage", providerMessageId: "remedy-cancel-stage", fromPhoneNumber: fixture.buyerPhone, messageType: "text", body: `Cancel order ${created.order.orderNumber}` });
     const action = await db.queryOne<{ id: string; payload_digest: string; status: string }>("SELECT id, payload_digest, status FROM pending_actions WHERE action_type = 'cancel_order'");
@@ -2158,28 +2166,75 @@ test("buyer cancellation requires the bound command and releases unpaid stock ex
     assert.equal(staged.session.state, "order_remedy_confirmation_pending");
     assert.equal((await getOrder(db, created.order.id)).status, "payment_pending");
     assert.match(staged.outboundMessage?.body ?? "", /cannot cancel a captured payment/i);
+    const stagedDecision = await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [staged.message.id]);
+    assert.equal((JSON.parse(stagedDecision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "order_cancellation_confirmation");
 
     const generic = await fixture.ingest({ eventId: "remedy-cancel-generic", providerMessageId: "remedy-cancel-generic", fromPhoneNumber: fixture.buyerPhone, messageType: "text", body: "yes" });
     assert.equal(generic.session.state, "order_remedy_confirmation_pending");
     assert.equal((await getOrder(db, created.order.id)).status, "payment_pending");
 
     const confirmationId = `confirm_cancel_order:${action.id}:${action.payload_digest}`;
+    const wrongDigest = await fixture.ingest({ eventId: "remedy-cancel-wrong-digest", providerMessageId: "remedy-cancel-wrong-digest", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: `confirm_cancel_order:${action.id}:${"e".repeat(64)}` });
+    assert.equal(wrongDigest.order, undefined);
+    assert.equal((await getOrder(db, created.order.id)).status, "payment_pending");
+    const wrongBuyer = await fixture.ingest({ eventId: "remedy-cancel-wrong-buyer", providerMessageId: "remedy-cancel-wrong-buyer", fromPhoneNumber: "+2348022222298", messageType: "interactive", body: confirmationId });
+    assert.equal(wrongBuyer.order, undefined);
+    assert.doesNotMatch(wrongBuyer.outboundMessage?.body ?? "", new RegExp(created.order.orderNumber));
+    assert.equal((await getOrder(db, created.order.id)).status, "payment_pending");
+
     const cancelled = await fixture.ingest({ eventId: "remedy-cancel-confirm", providerMessageId: "remedy-cancel-confirm", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: confirmationId });
     assert.equal(cancelled.session.state, "buyer_order_cancelled");
     assert.equal(cancelled.order?.status, "cancelled");
     assert.match(cancelled.outboundMessage?.body ?? "", /no refund was initiated/i);
     assert.equal((await getProductVariant(db, fixture.variant.id)).reservedQuantity, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger WHERE product_variant_id = $1 AND type = 'order_cancelled'", [fixture.variant.id]))?.count, 1);
+    const cancelledDecision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>("SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [cancelled.message.id]);
+    assert.match(cancelledDecision?.tool_results_json ?? "", /\"tool\":\"cancel_order\"/);
+    assert.equal((JSON.parse(cancelledDecision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "order_cancellation_result");
 
     const replay = await fixture.ingest({ eventId: "remedy-cancel-replay", providerMessageId: "remedy-cancel-replay", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: confirmationId });
     assert.equal(replay.order, undefined);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger WHERE product_variant_id = $1 AND type = 'order_cancelled'", [fixture.variant.id]))?.count, 1);
+
+    const beforeCandidate = {
+      orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+      payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+      payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,
+      inventory: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger"))?.count,
+      disputes: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM return_cases"))?.count,
+      reviews: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM reviews"))?.count,
+    };
+    const production = await loadConversationReplayTrace(db, cancelled.session.id);
+    const actionTurn = production.turns.find((turn) => JSON.stringify(turn.tools.trace).includes('"tool":"cancel_order","status":"executed"'));
+    assert.ok(actionTurn);
+    const recoveryTurns = production.turns.filter((turn) => turn.messageEventId === missingReference.message.id || turn.messageEventId === deniedReference.message.id);
+    assert.equal(recoveryTurns.length, 2);
+    const candidate = reexecuteConversationReplayTrace({ ...production, turns: [...recoveryTurns, actionTurn] }, { applicationRelease: "cancel-candidate-v1" });
+    assert.equal(candidate.trace.turns[0]?.versions.candidateAdapter, "neo-conversation-candidate-adapter-v13");
+    assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
+    assert.deepEqual({
+      orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+      payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+      payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,
+      inventory: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger"))?.count,
+      disputes: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM return_cases"))?.count,
+      reviews: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM reviews"))?.count,
+    }, beforeCandidate);
+
+    const tamperedInput = structuredClone(actionTurn);
+    const tamperedResults = (tamperedInput.tools.trace as { results: Array<{ tool: string; result?: { authorization?: { subjectBuyerId?: string } } }> }).results;
+    const cancelFact = tamperedResults.find((result) => result.tool === "cancel_order")?.result;
+    assert.ok(cancelFact?.authorization);
+    cancelFact.authorization.subjectBuyerId = "other-buyer";
+    const { schemaVersion: _schemaVersion, integritySha256: _integritySha256, ...unsignedTampered } = tamperedInput;
+    const tampered = createConversationReplayEnvelope(unsignedTampered);
+    assert.throws(() => reexecuteConversationReplayTrace({ ...production, turns: [tampered] }, { applicationRelease: "cancel-candidate-tampered" }), /unbound buyer authority/i);
   });
 });
 
 test("buyer refund confirmation holds the order without changing payment or calling a provider", async () => {
   await withWhatsAppDb(async (db) => {
-    const fixture = await stageNativeCheckout(db);
+    const fixture = await stageNativeCheckout(db, { assistantGroundedResponseEnabled: true });
     const created = await fixture.ingest({ eventId: "refund-create", providerMessageId: "refund-create", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId });
     assert.ok(created.order && created.payment);
     const now = new Date().toISOString();
@@ -2192,6 +2247,8 @@ test("buyer refund confirmation holds the order without changing payment or call
     assert.equal(staged.session.state, "order_remedy_confirmation_pending");
     assert.match(staged.outboundMessage?.body ?? "", /does not send money or call the payment provider/i);
     assert.equal((await getOrder(db, created.order.id)).status, "paid");
+    const stagedDecision = await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [staged.message.id]);
+    assert.equal((JSON.parse(stagedDecision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "refund_request_confirmation");
 
     const confirmed = await fixture.ingest({
       eventId: "refund-confirm",
@@ -2204,6 +2261,67 @@ test("buyer refund confirmation holds the order without changing payment or call
     assert.equal(confirmed.order?.status, "refund_requested");
     assert.equal((await paymentForOrder(db, created.order.id))?.status, "confirmed");
     assert.match(confirmed.outboundMessage?.body ?? "", /no provider refund or money movement has been initiated/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type LIKE '%refund%'"))?.count, 0);
+    const confirmedDecision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>("SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [confirmed.message.id]);
+    assert.match(confirmedDecision?.tool_results_json ?? "", /\"providerRefund\":\"not_initiated\"/);
+    assert.equal((JSON.parse(confirmedDecision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "refund_request_result");
+    const beforeCandidate = {
+      orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+      payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+      payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,
+      inventory: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger"))?.count,
+      disputes: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM return_cases"))?.count,
+      reviews: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM reviews"))?.count,
+    };
+    const production = await loadConversationReplayTrace(db, confirmed.session.id);
+    const actionTurn = production.turns.find((turn) => JSON.stringify(turn.tools.trace).includes('"tool":"request_refund","status":"executed"'));
+    assert.ok(actionTurn);
+    const candidate = reexecuteConversationReplayTrace({ ...production, turns: [actionTurn] }, { applicationRelease: "refund-candidate-v1" });
+    assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
+    assert.deepEqual({
+      orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+      payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+      payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,
+      inventory: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger"))?.count,
+      disputes: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM return_cases"))?.count,
+      reviews: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM reviews"))?.count,
+    }, beforeCandidate);
+  });
+});
+
+test("buyer cancellation and refund confirmations fail closed when order or payment state changes", async () => {
+  await withWhatsAppDb(async (db) => {
+    const fixture = await stageNativeCheckout(db);
+    const created = await fixture.ingest({ eventId: "stale-cancel-create", providerMessageId: "stale-cancel-create", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId });
+    assert.ok(created.order && created.payment);
+    await fixture.ingest({ eventId: "stale-cancel-stage", providerMessageId: "stale-cancel-stage", fromPhoneNumber: fixture.buyerPhone, messageType: "text", body: `Cancel order ${created.order.orderNumber}` });
+    const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE action_type = 'cancel_order'");
+    assert.ok(action);
+    const now = new Date().toISOString();
+    await db.execute("UPDATE payments SET status = 'confirmed', confirmed_at = $1, updated_at = $2 WHERE id = $3", [now, now, created.payment.id]);
+    await db.execute("UPDATE orders SET status = 'paid', updated_at = $1 WHERE id = $2", [now, created.order.id]);
+    const rejected = await fixture.ingest({ eventId: "stale-cancel-confirm", providerMessageId: "stale-cancel-confirm", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: `confirm_cancel_order:${action.id}:${action.payload_digest}` });
+    assert.equal(rejected.session.state, "order_remedy_confirmation_invalid");
+    assert.equal((await getOrder(db, created.order.id)).status, "paid");
+    assert.ok((await getProductVariant(db, fixture.variant.id)).reservedQuantity > 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger WHERE product_variant_id = $1 AND type = 'order_cancelled'", [fixture.variant.id]))?.count, 0);
+  });
+
+  await withWhatsAppDb(async (db) => {
+    const fixture = await stageNativeCheckout(db);
+    const created = await fixture.ingest({ eventId: "stale-refund-create", providerMessageId: "stale-refund-create", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId });
+    assert.ok(created.order && created.payment);
+    const now = new Date().toISOString();
+    await db.execute("UPDATE payments SET status = 'confirmed', confirmed_at = $1, updated_at = $2 WHERE id = $3", [now, now, created.payment.id]);
+    await db.execute("UPDATE orders SET status = 'paid', updated_at = $1 WHERE id = $2", [now, created.order.id]);
+    await fixture.ingest({ eventId: "stale-refund-stage", providerMessageId: "stale-refund-stage", fromPhoneNumber: fixture.buyerPhone, messageType: "text", body: `Refund order ${created.order.orderNumber}` });
+    const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE action_type = 'request_refund'");
+    assert.ok(action);
+    await db.execute("UPDATE orders SET status = 'accepted', updated_at = $1 WHERE id = $2", [new Date().toISOString(), created.order.id]);
+    const rejected = await fixture.ingest({ eventId: "stale-refund-confirm", providerMessageId: "stale-refund-confirm", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: `confirm_refund_request:${action.id}:${action.payload_digest}` });
+    assert.equal(rejected.session.state, "order_remedy_confirmation_invalid");
+    assert.equal((await getOrder(db, created.order.id)).status, "accepted");
+    assert.equal((await paymentForOrder(db, created.order.id))?.status, "confirmed");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type LIKE '%refund%'"))?.count, 0);
   });
 });
@@ -3474,6 +3592,21 @@ test("buyer can leave a verified review after tracking a delivered order", async
     const search = await ingestMockWhatsApp(db, "wa-event-review-search-1", "Find an ergonomic mesh chair", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
     assert.ok(ordered.order);
+    await ingestMockWhatsApp(db, "wa-event-review-track-premature", `Track order ${ordered.order.orderNumber}`, "+2348022222222", {
+      intent: "order_tracking",
+      roleContext: "buyer",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const premature = await ingestMockWhatsApp(db, "wa-event-review-premature", "5 stars. Comfortable chair and delivery was on time.", "+2348022222222", {
+      intent: "order_tracking",
+      roleContext: "buyer",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(premature.session.state, "order_review_not_eligible");
+    assert.equal(await reviewForOrder(db, ordered.order.id), undefined);
+    assert.equal((JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [premature.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "order_review_ineligible");
     const actor = { actorType: "system" as const, actorId: "review-test" };
     for (const status of ["paid", "accepted", "preparing", "ready_for_dispatch", "dispatched", "in_transit", "delivered"] as const) {
       await transitionOrderStatus(db, ordered.order.id, status, actor);
@@ -3482,16 +3615,64 @@ test("buyer can leave a verified review after tracking a delivered order", async
     const tracked = await ingestMockWhatsApp(db, "wa-event-review-track-1", `Track order ${ordered.order.orderNumber}`, "+2348022222222", {
       intent: "order_tracking",
       roleContext: "buyer",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
     });
     assert.equal(tracked.session.state, "order_tracking_shared");
     const reviewed = await ingestMockWhatsApp(db, "wa-event-review-rate-1", "5 stars. Comfortable chair and delivery was on time.", "+2348022222222", {
       intent: "order_tracking",
       roleContext: "buyer",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
     });
 
     assert.equal(reviewed.session.state, "order_review_recorded");
     assert.equal((await reviewForOrder(db, ordered.order.id))?.rating, 5);
     assert.match(reviewed.outboundMessage?.body ?? "", /5-star verified review/i);
+    const reviewedDecision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>("SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [reviewed.message.id]);
+    assert.match(reviewedDecision?.tool_results_json ?? "", /\"tool\":\"create_review\"/);
+    assert.equal((JSON.parse(reviewedDecision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "order_review_result");
+
+    const repeated = await ingestMockWhatsApp(db, "wa-event-review-rate-repeat", "5 stars. Comfortable chair and delivery was on time.", "+2348022222222", {
+      intent: "order_tracking",
+      roleContext: "buyer",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(repeated.session.state, "order_review_recorded");
+    assert.match(repeated.outboundMessage?.body ?? "", /already recorded|did not create another/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM reviews WHERE order_id = $1", [ordered.order.id]))?.count, 1);
+
+    const changed = await ingestMockWhatsApp(db, "wa-event-review-rate-change", "4 stars. Changed my mind.", "+2348022222222", {
+      intent: "order_tracking",
+      roleContext: "buyer",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(changed.session.state, "order_review_not_eligible");
+    assert.equal((await reviewForOrder(db, ordered.order.id))?.rating, 5);
+
+    const beforeCandidate = {
+      orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+      payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+      payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,
+      inventory: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger"))?.count,
+      disputes: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM return_cases"))?.count,
+      reviews: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM reviews"))?.count,
+    };
+    const production = await loadConversationReplayTrace(db, reviewed.session.id);
+    const actionTurn = production.turns.find((turn) => turn.messageEventId === reviewed.message.id);
+    assert.ok(actionTurn);
+    const candidate = reexecuteConversationReplayTrace({ ...production, turns: [actionTurn] }, { applicationRelease: "review-candidate-v1" });
+    assert.deepEqual({ providerCalls: candidate.coverage.providerCalls, databaseReads: candidate.coverage.databaseReads, databaseWrites: candidate.coverage.databaseWrites }, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
+    assert.deepEqual({
+      orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+      payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+      payouts: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payouts"))?.count,
+      inventory: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger"))?.count,
+      disputes: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM return_cases"))?.count,
+      reviews: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM reviews"))?.count,
+    }, beforeCandidate);
   });
 });
 

@@ -45,6 +45,8 @@ import {
   type ConversationOrderStatusContext,
   type BuyerSavedCartToolFact,
   type BuyerPendingCheckoutToolFact,
+  type BuyerOrderRemedyActionToolFact,
+  type BuyerOrderReviewActionToolFact,
   type ConversationSellerOrderContext,
   type ConversationReadPlanResult,
   type ConversationToolExecution,
@@ -155,7 +157,7 @@ import { merchantPayoutReadSnapshot } from "./payouts";
 import { payoutEligibilityForOwner } from "./payout-verification";
 import { createPrivacyDeletionRequest, type PrivacyRequestRecord } from "./privacy";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
-import { createOrderReview } from "./reviews";
+import { createOrderReview, reviewForOrder, type ReviewRecord } from "./reviews";
 import { creatorForUser, type CreatorRecord } from "./creators";
 import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy, type SellerOrderActionIntent } from "./seller-orders";
 import { latestPendingShipmentQuote, quotePendingOrderDelivery, shipmentForOrder, type LogisticsProvider, type ShipmentRecord } from "./shipments";
@@ -919,10 +921,21 @@ export async function ingestWhatsAppWebhook(
   const plannerLatencyMs = elapsedMilliseconds(plannerStartedAt);
   const pendingOrderConfirmation = parsePendingActionConfirmation(event.body);
   const pendingGroupDealConfirmation = parsePendingGroupDealParticipationConfirmation(event.body);
+  const pendingOrderRemedyConfirmation = parsePendingOrderRemedyConfirmation(event.body);
+  const requestedOrderRemedy = buyerOrderRemedyRequest(event.body);
+  const trackedReviewOrder = existingSession && ratingFromReview(event.body)
+    ? readChatMetadata(existingSession).orderTracking?.orderNumber
+    : undefined;
   let plan = pendingOrderConfirmation
     ? groundBuyerCheckoutActionPlan(planned, "confirm")
     : pendingGroupDealConfirmation
       ? groundGroupDealParticipationActionPlan(planned)
+      : pendingOrderRemedyConfirmation
+        ? groundBuyerPostPurchaseActionPlan(planned, pendingOrderRemedyConfirmation.actionType, true)
+        : requestedOrderRemedy
+          ? groundBuyerPostPurchaseActionPlan(planned, requestedOrderRemedy, false)
+          : trackedReviewOrder
+            ? groundBuyerPostPurchaseActionPlan(planned, "create_review", true)
       : event.catalogOrder
         ? groundBuyerCheckoutActionPlan(planned, "cart")
         : event.flowResponse?.flow_type === "address" && existingSession?.state === "buyer_order_address_pending"
@@ -936,8 +949,6 @@ export async function ingestWhatsAppWebhook(
     plan,
   );
   let dialoguePolicyNotice: string | undefined;
-  const pendingOrderRemedyConfirmation = parsePendingOrderRemedyConfirmation(event.body);
-  const requestedOrderRemedy = buyerOrderRemedyRequest(event.body);
   decisionTrace.requiredTools = mergeRequiredConversationTools(decisionTrace.requiredTools, [
     ...(pendingOrderConfirmation ? ["create_order" as const, "initiate_payment" as const] : []),
     ...(pendingGroupDealConfirmation ? ["join_group_deal" as const] : []),
@@ -1237,6 +1248,7 @@ export async function ingestWhatsAppWebhook(
     const policyEligible = Boolean(input.assistantDialoguePolicyEnabled)
       && (plan.intent === "buyer_discovery"
         || (plan.intent === "order_tracking" && isPlainOrderTrackingRead(event.body))
+        || (plan.intent === "order_tracking" && Boolean(plan.semanticDelta && ["buyer_order_cancellation", "buyer_refund_request", "buyer_order_review"].includes(plan.semanticDelta.goal.type)))
         || Boolean(sellerOrderReadMode)
         || sellerPayoutRead
         || Boolean(sellerCustomerReadMode)
@@ -4740,15 +4752,35 @@ async function advanceOrderTracking(
   if (remedyRequest) {
     const orderNumber = orderNumberFromTrackingRequest(input.body);
     if (!orderNumber) {
+      const body = "Send the Neo order reference from the buyer WhatsApp number before I stage this request.";
+      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+        purpose: "order_remedy_reference_required",
+        groundedFacts: [{ source: "runtime", sourceId: "order_reference", kind: "order_reference_required", value: { orderChanged: false, providerCalled: false } }],
+        recovery: "provide_order_reference",
+        nextStep: "provide_order_reference",
+        surface: "text",
+        body,
+      });
       return {
         state: "order_tracking_needs_reference",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, trackingReferencePromptMessage(), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, trackingReferencePromptMessage(responseComposition?.body), input.now),
+        responseComposition,
       };
     }
     if (!input.plannedOrderStatus || input.plannedOrderStatus.order.orderNumber !== orderNumber) {
+      const body = "I could not authorize that order for this WhatsApp buyer. Check the reference and try again; I changed nothing.";
+      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+        purpose: "order_remedy_access_denied",
+        groundedFacts: [{ source: "runtime", sourceId: "order_access", kind: "order_access_denied", value: { orderFactsDisclosed: false, orderChanged: false, providerCalled: false } }],
+        recovery: "retry_owned_order_reference",
+        nextStep: "provide_order_reference",
+        surface: "text",
+        body,
+      });
       return {
         state: "order_tracking_needs_reference",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, trackingAccessRecoveryMessage(), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, trackingAccessRecoveryMessage(responseComposition?.body), input.now),
+        responseComposition,
       };
     }
 
@@ -4757,17 +4789,27 @@ async function advanceOrderTracking(
       ? await buyerOrderCancellationEligibility(db, order.id, input.user.id)
       : await buyerOrderRefundEligibility(db, order.id, input.user.id);
     if (!eligibility.eligible) {
+      const body = `${eligibility.reason} I have not changed the order or payment.`;
+      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+        purpose: "order_remedy_ineligible",
+        groundedFacts: [{ source: "tool", sourceId: "get_order_status", kind: "current_order_status", value: input.plannedOrderStatus.fact }],
+        recovery: "none",
+        nextStep: "open_secure_tracking",
+        surface: "text",
+        body,
+      });
       return {
         state: "order_remedy_not_eligible",
         outboundMessage: await insertOutboundWhatsAppMessage(
           db,
           input.session,
           input.provider,
-          textInputPrompt(`${eligibility.reason} I have not changed the order or payment.`),
+          textInputPrompt(responseComposition?.body ?? body),
           input.now,
         ),
         order,
         payment,
+        responseComposition,
       };
     }
 
@@ -4806,11 +4848,40 @@ async function advanceOrderTracking(
           displayedSummary: pendingOrderRefundSummary(order, expiresAt),
           now: input.now,
         });
+    const body = action.displayedSummary;
+    const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+      purpose: remedyRequest === "cancel_order" ? "order_cancellation_confirmation" : "refund_request_confirmation",
+      groundedFacts: [
+        { source: "tool", sourceId: "get_order_status", kind: "current_order_status", value: input.plannedOrderStatus.fact },
+        {
+          source: "session",
+          sourceId: action.id,
+          kind: "pending_order_remedy",
+          value: {
+            actionId: action.id,
+            actionType: action.actionType,
+            payloadDigest: action.payloadDigest,
+            subjectBuyerId: action.payload.buyerId,
+            orderId: action.payload.orderId,
+            orderNumber: action.payload.orderNumber,
+            expectedOrderStatus: action.payload.expectedOrderStatus,
+            expectedPaymentId: action.payload.expectedPaymentId,
+            expectedPaymentStatus: action.payload.expectedPaymentStatus,
+            expiresAt: action.expiresAt,
+          },
+        },
+      ],
+      recovery: "review_confirmation",
+      nextStep: "confirm_or_cancel",
+      surface: "buttons",
+      body,
+    });
     return {
       state: "order_remedy_confirmation_pending",
       outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, pendingOrderRemedyMessage(action), input.now),
       order,
       payment,
+      responseComposition,
     };
   }
 
@@ -4819,15 +4890,25 @@ async function advanceOrderTracking(
     const openRefund = openCancellation ? undefined : await latestOpenPendingAction<PendingRefundRequestPayload>(db, input.session.id, "request_refund");
     const openRemedy = openCancellation ?? openRefund;
     if (openRemedy) {
+      const prefix = "Use the action-specific confirmation button below. A free-form reply cannot cancel an order or request a refund.";
+      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+        purpose: openRemedy.actionType === "cancel_order" ? "order_cancellation_confirmation" : "refund_request_confirmation",
+        groundedFacts: [{ source: "session", sourceId: openRemedy.id, kind: "pending_order_remedy", value: { actionId: openRemedy.id, actionType: openRemedy.actionType, payloadDigest: openRemedy.payloadDigest, subjectBuyerId: openRemedy.payload.buyerId, orderId: openRemedy.payload.orderId, expiresAt: openRemedy.expiresAt } }],
+        recovery: "review_confirmation",
+        nextStep: "confirm_or_cancel",
+        surface: "buttons",
+        body: `${prefix}\n\n${openRemedy.displayedSummary}`,
+      });
       return {
         state: "order_remedy_confirmation_pending",
         outboundMessage: await insertOutboundWhatsAppMessage(
           db,
           input.session,
           input.provider,
-          pendingOrderRemedyMessage(openRemedy, "Use the action-specific confirmation button below. A free-form reply cannot cancel an order or request a refund."),
+          pendingOrderRemedyMessage(openRemedy, prefix),
           input.now,
         ),
+        responseComposition,
       };
     }
   }
@@ -4837,23 +4918,99 @@ async function advanceOrderTracking(
 
   if (reviewRating && reviewedOrderNumber && input.plannedOrderStatus?.order.orderNumber === reviewedOrderNumber) {
     const reviewedOrder = input.plannedOrderStatus.order;
-    const review = await createOrderReview(db, {
-      buyerId: reviewedOrder.buyerId,
-      orderId: reviewedOrder.id,
-      rating: reviewRating,
-      comment: reviewComment(input.body),
+    const comment = reviewComment(input.body);
+    try {
+      const existingReview = await reviewForOrder(db, reviewedOrder.id);
+      if (existingReview && (existingReview.rating !== reviewRating || existingReview.comment !== comment)) {
+        const body = "This delivered order already has a verified review. I did not replace or create another review.";
+        const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+          purpose: "order_review_ineligible",
+          groundedFacts: [{ source: "tool", sourceId: "get_order_status", kind: "current_order_status", value: input.plannedOrderStatus.fact }],
+          recovery: "none",
+          nextStep: "none",
+          surface: "text",
+          body,
+        });
+        return {
+          state: "order_review_not_eligible",
+          outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
+          order: reviewedOrder,
+          payment: input.plannedOrderStatus.payment,
+          responseComposition,
+        };
+      }
+      const recorded = await executeRegisteredConversationAction({
+        tool: "create_review",
+        authorization: { kind: "verified_buyer", actorUserId: input.user.id, idempotencyKey: `order-review:${reviewedOrder.id}` },
+        execute: async (): Promise<{ review: ReviewRecord; alreadyApplied: boolean }> => existingReview
+          ? { review: existingReview, alreadyApplied: true }
+          : { review: await createOrderReview(db, { buyerId: input.user.id, orderId: reviewedOrder.id, rating: reviewRating, comment }), alreadyApplied: false },
+        summarize: ({ review, alreadyApplied }): BuyerOrderReviewActionToolFact => ({
+          authorization: { kind: "verified_buyer", chatSessionId: input.session.id, actorUserId: input.user.id, subjectBuyerId: review.buyerId, idempotencyKey: `order-review:${reviewedOrder.id}` },
+          reviewId: review.id,
+          orderId: review.orderId,
+          productId: review.productId,
+          merchantId: review.merchantId,
+          rating: review.rating,
+          status: review.status,
+          alreadyApplied,
+        }),
+      });
+      const review = recorded.value.review;
+      const body = recorded.value.alreadyApplied
+        ? `Your existing ${review.rating}-star verified review is already recorded; I did not create another review.`
+        : `Thanks. Your ${review.rating}-star verified review is now helping other buyers.`;
+      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+        purpose: "order_review_result",
+        groundedFacts: [{ source: "tool", sourceId: "create_review", kind: "authorized_order_review", value: recorded.execution.result }],
+        recovery: "none",
+        nextStep: "none",
+        surface: "text",
+        body,
+      });
+      return {
+        state: "order_review_recorded",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, reviewRecordedMessage(responseComposition?.body ?? body), input.now),
+        order: reviewedOrder,
+        payment: input.plannedOrderStatus.payment,
+        toolExecutions: [recorded.execution],
+        responseComposition,
+      };
+    } catch (error) {
+      if (!(error instanceof Error) || !/Only the buyer|Only delivered orders|no item|already has a review|500 characters/i.test(error.message)) throw error;
+      const body = `${error.message} I did not create or change a review, order, payment, payout, inventory record, or dispute.`;
+      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+        purpose: "order_review_ineligible",
+        groundedFacts: [{ source: "tool", sourceId: "get_order_status", kind: "current_order_status", value: input.plannedOrderStatus.fact }],
+        recovery: "none",
+        nextStep: "open_secure_tracking",
+        surface: "text",
+        body,
+      });
+      return {
+        state: "order_review_not_eligible",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
+        order: reviewedOrder,
+        payment: input.plannedOrderStatus.payment,
+        responseComposition,
+      };
+    }
+  }
+
+  if (reviewRating && reviewedOrderNumber) {
+    const body = "I could not authorize that delivered order for this WhatsApp buyer. I did not create or change a review.";
+    const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+      purpose: "order_review_access_denied",
+      groundedFacts: [{ source: "runtime", sourceId: "review_order_access", kind: "order_access_denied", value: { orderFactsDisclosed: false, reviewCreated: false } }],
+      recovery: "retry_owned_order_reference",
+      nextStep: "provide_order_reference",
+      surface: "text",
+      body,
     });
     return {
-      state: "order_review_recorded",
-      outboundMessage: await insertOutboundWhatsAppMessage(
-        db,
-        input.session,
-        input.provider,
-        reviewRecordedMessage(`Thanks. Your ${review.rating}-star verified review is now helping other buyers.`),
-        input.now,
-      ),
-      order: reviewedOrder,
-      payment: input.plannedOrderStatus.payment,
+      state: "order_review_not_eligible",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
+      responseComposition,
     };
   }
 
@@ -4913,10 +5070,11 @@ async function advancePendingOrderRemedyConfirmation(
     user: UserRecord;
     provider: WhatsAppProvider;
     providerMessageId: string;
+    groundedResponseEnabled: boolean;
     now: string;
   },
   confirmation: { actionId: string; actionType: "cancel_order" | "request_refund"; payloadDigest: string },
-): Promise<{ state: string; outboundMessage: MessageEventRecord; order?: OrderRecord; payment?: PaymentRecord; toolExecutions?: ConversationToolExecution[] }> {
+): Promise<{ state: string; outboundMessage: MessageEventRecord; order?: OrderRecord; payment?: PaymentRecord; toolExecutions?: ConversationToolExecution[]; responseComposition?: GroundedBuyerDiscoveryResponse }> {
   let claimed: PendingActionRecord<PendingCancelOrderPayload | PendingRefundRequestPayload> | undefined;
   try {
     await validatePendingActionConfirmation(db, {
@@ -4956,16 +5114,42 @@ async function advancePendingOrderRemedyConfirmation(
           expectedPaymentStatus: payload.expectedPaymentStatus,
           reason: payload.reason,
         }),
-        summarize: (result) => ({ orderId: result.order.id, orderNumber: result.order.orderNumber, orderStatus: result.order.status, alreadyApplied: result.alreadyApplied }),
+        summarize: (result): BuyerOrderRemedyActionToolFact => ({
+          authorization: {
+            kind: "pending_action",
+            chatSessionId: input.session.id,
+            actorUserId: input.user.id,
+            subjectBuyerId: result.order.buyerId,
+            actionId: claimed!.id,
+            confirmationEventId: input.providerMessageId,
+          },
+          action: "cancel_order",
+          orderId: result.order.id,
+          orderNumber: result.order.orderNumber,
+          orderStatus: result.order.status,
+          ...(result.payment ? { payment: result.payment } : {}),
+          alreadyApplied: result.alreadyApplied,
+          inventoryCompensated: result.inventoryCompensated,
+        }),
       });
       await completePendingAction(db, claimed.id, { orderId: cancelled.value.order.id }, input.now);
       const payment = await paymentForOrder(db, cancelled.value.order.id);
+      const body = `Order ${cancelled.value.order.orderNumber} is cancelled. Reserved stock has been released. No refund was initiated because no captured payment was cancelled.`;
+      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+        purpose: "order_cancellation_result",
+        groundedFacts: [{ source: "tool", sourceId: "cancel_order", kind: "authorized_order_cancellation", value: cancelled.execution.result }],
+        recovery: "none",
+        nextStep: "none",
+        surface: "text",
+        body,
+      });
       return {
         state: "buyer_order_cancelled",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`Order ${cancelled.value.order.orderNumber} is cancelled. Reserved stock has been released. No refund was initiated because no captured payment was cancelled.`), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
         order: cancelled.value.order,
         payment,
-        toolExecutions: [orderStatusToolExecution(cancelled.value.order, payment), cancelled.execution],
+        toolExecutions: [cancelled.execution],
+        responseComposition,
       };
     }
 
@@ -4981,33 +5165,61 @@ async function advancePendingOrderRemedyConfirmation(
         expectedPaymentStatus: refundPayload.expectedPaymentStatus,
         reason: refundPayload.reason,
       }),
-      summarize: (result) => ({ orderId: result.order.id, orderNumber: result.order.orderNumber, orderStatus: result.order.status, alreadyApplied: result.alreadyApplied, providerRefund: result.providerRefund }),
+      summarize: (result): BuyerOrderRemedyActionToolFact => ({
+        authorization: {
+          kind: "pending_action",
+          chatSessionId: input.session.id,
+          actorUserId: input.user.id,
+          subjectBuyerId: result.order.buyerId,
+          actionId: claimed!.id,
+          confirmationEventId: input.providerMessageId,
+        },
+        action: "request_refund",
+        orderId: result.order.id,
+        orderNumber: result.order.orderNumber,
+        orderStatus: result.order.status,
+        payment: result.payment,
+        alreadyApplied: result.alreadyApplied,
+        providerRefund: result.providerRefund,
+      }),
     });
     await completePendingAction(db, claimed.id, { orderId: requested.value.order.id, paymentId: requested.value.payment.id }, input.now);
     const payment = await paymentForOrder(db, requested.value.order.id);
+    const body = `Refund review requested for ${requested.value.order.orderNumber}. The order is in refund review and any payout eligibility is held; the payment remains confirmed. No provider refund or money movement has been initiated.`;
+    const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+      purpose: "refund_request_result",
+      groundedFacts: [{ source: "tool", sourceId: "request_refund", kind: "authorized_refund_request", value: requested.execution.result }],
+      recovery: "none",
+      nextStep: "open_secure_tracking",
+      surface: "text",
+      body,
+    });
     return {
       state: "buyer_refund_requested",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`Refund review requested for ${requested.value.order.orderNumber}. The payment is on hold for review; no provider refund or money movement has been initiated.`), input.now),
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
       order: requested.value.order,
       payment,
-      toolExecutions: [orderStatusToolExecution(requested.value.order, payment), requested.execution],
+      toolExecutions: [requested.execution],
+      responseComposition,
     };
   } catch (error) {
     if (!(error instanceof PendingActionError) && !(error instanceof BuyerOrderRemedyError)) throw error;
     if (claimed) await invalidatePendingAction(db, claimed.id, error.message, input.now);
+    const body = `${error.message} I have not made a refund or any further order change.`;
+    const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+      purpose: "order_remedy_invalid",
+      groundedFacts: [{ source: "session", sourceId: confirmation.actionId, kind: "order_remedy_confirmation_rejected", value: { actionId: confirmation.actionId, actionType: confirmation.actionType, orderChanged: false, providerCalled: false } }],
+      recovery: "retry_owned_order_reference",
+      nextStep: "provide_order_reference",
+      surface: "text",
+      body,
+    });
     return {
       state: "order_remedy_confirmation_invalid",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`${error.message} I have not made a refund or any further order change.`), input.now),
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
+      responseComposition,
     };
   }
-}
-
-function orderStatusToolExecution(order: OrderRecord, payment: PaymentRecord | undefined): ConversationToolExecution {
-  return {
-    tool: "get_order_status",
-    status: "executed",
-    result: { orderId: order.id, orderNumber: order.orderNumber, orderStatus: order.status, paymentStatus: payment?.status },
-  };
 }
 
 function pendingOrderCancellationSummary(order: OrderRecord, expiresAt: string): string {
@@ -6090,7 +6302,12 @@ function decisionIntentForPlan(plan: ConversationPlan): ConversationIntentType {
     if (plan.action === "payment_mark_paid") return "start_checkout";
     return "search_products";
   }
-  if (plan.intent === "order_tracking") return "track_order";
+  if (plan.intent === "order_tracking") {
+    if (plan.semanticDelta?.goal.type === "buyer_order_cancellation") return "cancel_order";
+    if (plan.semanticDelta?.goal.type === "buyer_refund_request") return "request_refund";
+    if (plan.semanticDelta?.goal.type === "buyer_order_review") return "create_review";
+    return "track_order";
+  }
   if (plan.intent === "seller_orders" && plan.semanticDelta?.goal.type === "seller_order_reads") return "read_seller_orders";
   if (plan.intent === "seller_payouts" && plan.semanticDelta?.goal.type === "seller_payout_reads") return "read_seller_payouts";
   if (plan.intent === "seller_customers" && plan.semanticDelta?.goal.type === "seller_customer_reads") return "read_seller_customers";
@@ -6253,7 +6470,7 @@ function normalizeSemanticTurnDelta(value: Record<string, unknown> | undefined):
   const goalOperation = stringValue(goalValue?.operation);
   const goalType = stringValue(goalValue?.type);
   if (!goalOperation || !ASSISTANT_GOAL_OPERATIONS.includes(goalOperation as SemanticTurnDelta["goal"]["operation"])) throw new Error(`Conversation planner returned invalid goal operation: ${goalOperation ?? "missing"}.`);
-  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_cart_mutation" && goalType !== "buyer_checkout_staging" && goalType !== "buyer_confirmed_checkout" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads") {
+  if (goalType !== "buyer_product_discovery" && goalType !== "buyer_group_deal_discovery" && goalType !== "buyer_group_deal_participation" && goalType !== "buyer_cart_mutation" && goalType !== "buyer_checkout_staging" && goalType !== "buyer_confirmed_checkout" && goalType !== "buyer_order_cancellation" && goalType !== "buyer_refund_request" && goalType !== "buyer_order_review" && goalType !== "buyer_order_tracking" && goalType !== "buyer_pre_action_reads" && goalType !== "seller_order_reads" && goalType !== "seller_payout_reads" && goalType !== "seller_customer_reads" && goalType !== "seller_workspace_status_reads" && goalType !== "seller_product_reads") {
     throw new Error(`Conversation planner returned invalid goal type: ${goalType ?? "missing"}.`);
   }
   const constraints = arrayValue(value.constraints).map((constraintValue) => {
@@ -6809,6 +7026,46 @@ export function groundBuyerCheckoutActionPlan(plan: ConversationPlan, phase: "ca
   };
 }
 
+export function groundBuyerPostPurchaseActionPlan(
+  plan: ConversationPlan,
+  action: "cancel_order" | "request_refund" | "create_review",
+  confirmationProvided: boolean,
+): ConversationPlan {
+  const requiresConfirmation = action !== "create_review";
+  const goalType = action === "cancel_order"
+    ? "buyer_order_cancellation"
+    : action === "request_refund"
+      ? "buyer_refund_request"
+      : "buyer_order_review";
+  return {
+    ...plan,
+    intent: "order_tracking",
+    roleContext: "buyer",
+    action: "none",
+    selectionIndex: 0,
+    needsClarification: false,
+    clarificationQuestion: "",
+    intents: [{ type: action, confidence: Math.max(plan.confidence, 0.95) }],
+    requiredTools: ["get_order_status", action],
+    missingInformation: [],
+    requiresConfirmation,
+    confirmationProvided: requiresConfirmation ? confirmationProvided : true,
+    responsePlan: action === "cancel_order"
+      ? "Revalidate the exact buyer-owned unpaid order and cancel it only after its digest-bound confirmation."
+      : action === "request_refund"
+        ? "Revalidate the exact buyer-owned captured payment and request finance review only after its digest-bound confirmation; never initiate a provider refund."
+        : "Revalidate the exact buyer-owned delivered order and create at most one verified review from the explicit rating.",
+    semanticDelta: {
+      schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+      dialogueActs: [action === "cancel_order" ? "cancel" : "confirm"],
+      goal: { operation: "continue", type: goalType },
+      constraints: [],
+      reference: { type: "active_goal" },
+      clarification: "proceed",
+    },
+  };
+}
+
 export function groundSellerOrderReadPlan(
   plan: ConversationPlan,
   input: { mode: "list" | "detail"; resume?: boolean },
@@ -7176,7 +7433,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
                   additionalProperties: false,
                   properties: {
                     operation: { type: "string", enum: ASSISTANT_GOAL_OPERATIONS },
-                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_cart_mutation", "buyer_checkout_staging", "buyer_confirmed_checkout", "buyer_order_tracking", "buyer_pre_action_reads", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads"] },
+                    type: { type: "string", enum: ["buyer_product_discovery", "buyer_group_deal_discovery", "buyer_group_deal_participation", "buyer_cart_mutation", "buyer_checkout_staging", "buyer_confirmed_checkout", "buyer_order_cancellation", "buyer_refund_request", "buyer_order_review", "buyer_order_tracking", "buyer_pre_action_reads", "seller_order_reads", "seller_payout_reads", "seller_customer_reads", "seller_workspace_status_reads", "seller_product_reads"] },
                   },
                   required: ["operation", "type"],
                 },
@@ -8759,7 +9016,6 @@ function orderNumberFromTrackingRequest(body: string | undefined): string | unde
 
 function buyerOrderRemedyRequest(body: string | undefined): "cancel_order" | "request_refund" | undefined {
   const value = body?.trim() ?? "";
-  if (!orderNumberFromTrackingRequest(value)) return undefined;
   if (/\b(?:cancel|stop)\b[\s\S]{0,40}\border\b|\border\b[\s\S]{0,40}\b(?:cancel|stop)\b/i.test(value)) return "cancel_order";
   if (/\b(?:refund|money\s+back)\b/i.test(value)) return "request_refund";
   return undefined;

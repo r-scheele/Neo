@@ -460,7 +460,7 @@ export function gradingSelectionReasons(
   if (failures.has("user_correction")) reasons.push("user_correction");
   if (failures.has("repetition") || failures.has("conversation_loop")) reasons.push("repeated_failure");
   const consequential = reviewCase.decision.requiresConfirmation
-    || [...tools].some((tool) => ["create_order", "initiate_payment", "cancel_order", "request_refund"].includes(tool));
+    || [...tools].some((tool) => ["create_order", "initiate_payment", "cancel_order", "request_refund", "create_review"].includes(tool));
   if (reviewCase.confidence < 0.55 && consequential) reasons.push("low_confidence_consequential");
   if ([...tools].some((tool) => ["initiate_payment", "cancel_order", "request_refund"].includes(tool))
     || /(?:payment|payout|refund|financial)/i.test(reviewCase.primaryIntent)) reasons.push("financial_workflow");
