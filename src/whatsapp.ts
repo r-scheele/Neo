@@ -107,7 +107,7 @@ import {
   type GroundedWorkflowResponseInput,
 } from "./conversation-response";
 import { groupDealPageByCode, type GroupDealPage } from "./group-deals";
-import { confirmGroupDealParticipation, stageGroupDealParticipation } from "./buyer-conversation-actions";
+import { BuyerGroupDealActionError, confirmGroupDealParticipation, stageGroupDealParticipation } from "./buyer-conversation-actions";
 import {
   BuyerOrderRemedyError,
   buyerOrderCancellationEligibility,
@@ -3062,6 +3062,7 @@ async function advanceBuyerDiscovery(
         actorUserId: input.user.id,
         payloadDigest: groupDealConfirmation.payloadDigest,
         confirmationEventId: input.event.providerMessageId,
+        automatedCommerceWritesEnabled: input.automatedCommerceWritesEnabled,
         now: new Date(input.now),
       });
       return {
@@ -3076,6 +3077,24 @@ async function advanceBuyerDiscovery(
         responseComposition: confirmed.response,
       };
     } catch (error) {
+      if (error instanceof BuyerGroupDealActionError && error.code === "writes_disabled") {
+        const body = "Neo's commerce safety switch is on. Your group-deal confirmation is still pending, and no address, participation, stock reservation, order, or audit change was made. You can confirm again when writes resume.";
+        const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+          purpose: "group_deal_participation_recovery",
+          groundedFacts: [{ source: "session", sourceId: groupDealConfirmation.actionId, kind: "group_deal_confirmation_paused", value: { actionId: groupDealConfirmation.actionId, confirmationPending: true, commerceWritesCreated: false } }],
+          recovery: "review_group_deal_confirmation",
+          nextStep: "confirm_group_deal_participation",
+          surface: "text",
+          body,
+        });
+        return {
+          buyerDiscovery: existing ?? { step: "confirm", recommendations: [] },
+          state: "buyer_commerce_writes_paused",
+          outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
+          recommendations: existing?.recommendations,
+          responseComposition,
+        };
+      }
       const body = error instanceof PendingActionError
         ? "That group-deal confirmation is no longer available. Open the current group deal and start again."
         : "The group deal changed before confirmation, so I did not join it or create an order. Open the current deal and try again.";

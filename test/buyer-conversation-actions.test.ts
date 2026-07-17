@@ -4,7 +4,7 @@ import { join } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { confirmGroupDealParticipation, stageGroupDealParticipation } from "../src/buyer-conversation-actions";
+import { BuyerGroupDealActionError, confirmGroupDealParticipation, stageGroupDealParticipation } from "../src/buyer-conversation-actions";
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { compileConversationToolPlan, CONVERSATION_TOOL_REGISTRY_VERSION } from "../src/conversation-plan";
@@ -44,6 +44,7 @@ test("confirmed group-deal participation is buyer-bound, idempotent, and truthfu
         actorUserId: wrongBuyer.id,
         payloadDigest: staged.action.payloadDigest,
         confirmationEventId: "wrong-buyer",
+        automatedCommerceWritesEnabled: true,
         now: new Date("2026-07-17T10:01:00.000Z"),
       }),
       (error) => error instanceof PendingActionError && error.code === "wrong_actor",
@@ -55,6 +56,7 @@ test("confirmed group-deal participation is buyer-bound, idempotent, and truthfu
       actorUserId: firstBuyer.id,
       payloadDigest: staged.action.payloadDigest,
       confirmationEventId: "confirm-first",
+      automatedCommerceWritesEnabled: true,
       now: new Date("2026-07-17T10:01:00.000Z"),
     });
     assert.equal(first.fact.conversion.state, "threshold_not_met");
@@ -70,6 +72,7 @@ test("confirmed group-deal participation is buyer-bound, idempotent, and truthfu
         actorUserId: firstBuyer.id,
         payloadDigest: staged.action.payloadDigest,
         confirmationEventId: "replay-first",
+        automatedCommerceWritesEnabled: true,
       }),
       (error) => error instanceof PendingActionError && error.code === "not_open",
     );
@@ -100,6 +103,7 @@ test("confirmed group-deal participation is buyer-bound, idempotent, and truthfu
         actorUserId: secondBuyer.id,
         payloadDigest: secondStaged.action.payloadDigest,
         confirmationEventId: "confirm-second-a",
+        automatedCommerceWritesEnabled: true,
         now: new Date("2026-07-17T10:03:00.000Z"),
       }),
       confirmGroupDealParticipation(db, {
@@ -108,6 +112,7 @@ test("confirmed group-deal participation is buyer-bound, idempotent, and truthfu
         actorUserId: secondBuyer.id,
         payloadDigest: secondStaged.action.payloadDigest,
         confirmationEventId: "confirm-second-b",
+        automatedCommerceWritesEnabled: true,
         now: new Date("2026-07-17T10:03:00.000Z"),
       }),
     ]);
@@ -141,6 +146,7 @@ test("group-deal confirmation fails closed on stale price, stock, deadline, and 
       actorUserId: buyer.id,
       payloadDigest: staged.action.payloadDigest,
       confirmationEventId: "stale-price",
+      automatedCommerceWritesEnabled: true,
       now: new Date("2026-07-17T10:02:00.000Z"),
     }), /price|changed/i);
     assert.equal((await getPendingAction(db, staged.action.id)).status, "invalidated");
@@ -168,6 +174,40 @@ test("group-deal confirmation fails closed on stale price, stock, deadline, and 
   });
 });
 
+test("group-deal confirmation kill switch leaves the bound action pending with zero commerce writes", async () => {
+  await withDb(async (db) => {
+    const fixture = await groupDealFixture(db);
+    const buyer = await buyerSession(db, "+2348096000011", "group-session-paused");
+    const staged = await stageGroupDealParticipation(db, {
+      chatSessionId: buyer.sessionId,
+      actorUserId: buyer.id,
+      buyerId: buyer.id,
+      code: fixture.code,
+      stagedAddress: address(buyer.phoneNumber),
+      now: new Date("2026-07-17T10:00:00.000Z"),
+    });
+    const before = await sideEffects(db);
+
+    await assert.rejects(
+      () => confirmGroupDealParticipation(db, {
+        actionId: staged.action.id,
+        chatSessionId: buyer.sessionId,
+        actorUserId: buyer.id,
+        payloadDigest: staged.action.payloadDigest,
+        confirmationEventId: "paused-confirmation",
+        automatedCommerceWritesEnabled: false,
+        now: new Date("2026-07-17T10:01:00.000Z"),
+      }),
+      (error) => error instanceof BuyerGroupDealActionError && error.code === "writes_disabled",
+    );
+
+    const pending = await getPendingAction(db, staged.action.id);
+    assert.equal(pending.status, "awaiting_confirmation");
+    assert.equal(pending.confirmationEventId, undefined);
+    assert.deepEqual(await sideEffects(db), before);
+  });
+});
+
 test("offline candidate replay validates frozen participation authority without any database or provider effect", async () => {
   await withDb(async (db) => {
     const fixture = await groupDealFixture(db);
@@ -186,6 +226,7 @@ test("offline candidate replay validates frozen participation authority without 
       actorUserId: buyer.id,
       payloadDigest: staged.action.payloadDigest,
       confirmationEventId: "confirm-replay",
+      automatedCommerceWritesEnabled: true,
       now: new Date("2026-07-17T10:01:00.000Z"),
     });
     const before = await sideEffects(db);
@@ -297,6 +338,8 @@ async function sideEffects(db: AppDatabase) {
     payments: await count(db, "payments"),
     carts: await count(db, "carts"),
     outbox: await count(db, "outbox_commands"),
+    audits: await count(db, "audit_logs"),
+    reservedInventory: (await db.queryOne<{ total: number }>("SELECT COALESCE(SUM(reserved_quantity), 0) AS total FROM product_variants"))?.total ?? 0,
   };
 }
 

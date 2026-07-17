@@ -20,6 +20,13 @@ import {
 
 export const BUYER_GROUP_DEAL_ACTION_VERSION = "neo-buyer-group-deal-action-v1" as const;
 
+export class BuyerGroupDealActionError extends Error {
+  constructor(public readonly code: "writes_disabled", message: string) {
+    super(message);
+    this.name = "BuyerGroupDealActionError";
+  }
+}
+
 export type StagedGroupDealParticipation = {
   version: typeof BUYER_GROUP_DEAL_ACTION_VERSION;
   action: PendingActionRecord<PendingGroupDealParticipationPayload>;
@@ -107,9 +114,13 @@ export async function confirmGroupDealParticipation(
     actorUserId: string;
     payloadDigest: string;
     confirmationEventId: string;
+    automatedCommerceWritesEnabled: boolean;
     now?: Date;
   },
 ): Promise<ConfirmedGroupDealParticipation> {
+  if (!input.automatedCommerceWritesEnabled) {
+    throw new BuyerGroupDealActionError("writes_disabled", "Automated commerce writes are paused; this confirmation remains pending.");
+  }
   const now = input.now ?? new Date();
   let action = await beginPendingActionExecution<PendingGroupDealParticipationPayload>(db, {
     actionId: input.actionId,
