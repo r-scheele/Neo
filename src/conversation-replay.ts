@@ -394,6 +394,7 @@ function isStructuralReplayString(key: string, value: string): boolean {
   return normalized === "id"
     || normalized.endsWith("id")
     || normalized.endsWith("ids")
+    || normalized === "ordernumber"
     || normalized === "actionkey"
     || normalized === "commandkey"
     || normalized === "idempotencykey"

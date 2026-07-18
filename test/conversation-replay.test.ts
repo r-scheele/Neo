@@ -30,17 +30,20 @@ import { createOrderFromVariant } from "../src/orders";
 import { mockLogisticsProvider } from "../src/shipments";
 import { initiatePayment, processPaymentWebhook } from "../src/payments";
 
-test("replay redaction preserves opaque action keys even when UUID digits resemble a phone number", () => {
+test("replay redaction preserves opaque action and order keys that resemble phone numbers", () => {
   const actionKey = "seller-follow-up:12345678-1234-1234-1234-080123456789:buyer-id:payment_reminder";
+  const orderNumber = "NEO-20260718-08012345";
   assert.deepEqual(redactConversationReplayEvidence({
     actionKey,
     commandKey: `seller_follow_up:${actionKey}`,
     idempotencyKey: actionKey,
+    orderNumber,
     phoneNumber: "+2348012345678",
   }), {
     actionKey,
     commandKey: `seller_follow_up:${actionKey}`,
     idempotencyKey: actionKey,
+    orderNumber,
     phoneNumber: "[redacted-phone]",
   });
 });
