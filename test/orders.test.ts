@@ -7,7 +7,7 @@ import test from "node:test";
 import { auditLogsForEntity } from "../src/audit";
 import { createProduct, createProductVariant, getProductVariant, inventoryLedgerForVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, createCart, createOrderFromCart, createOrderFromVariant, getBuyerCart, getCart, getOrder, replaceActiveBuyerCart, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/orders";
 import { payoutLedgerForMerchant } from "../src/payouts";
 
@@ -396,7 +396,7 @@ async function withOrderFixture(
   ) => void | Promise<void>,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-orders-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);

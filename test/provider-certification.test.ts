@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound } from "../src/closed-beta";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, testPostgresDatabaseUrl, runMigrations, type AppDatabase } from "../src/db";
 import { receiveInboxEvent } from "../src/durable-queue";
 import type { PaymentProvider } from "../src/payments";
 import { mockWhatsAppProvider } from "../src/whatsapp";
@@ -213,14 +213,14 @@ test("rejects incomplete evidence and limits certification lifetime", async () =
   });
 });
 
-const postgresUrl = process.env.NEO_TEST_POSTGRES_URL;
-test("Postgres records one immutable certification under concurrent replay", { skip: !postgresUrl }, async () => {
+const postgresUrl = testPostgresDatabaseUrl();
+test("Postgres records one immutable certification under concurrent replay", async () => {
   const schema = `neo_provider_cert_${crypto.randomUUID().replaceAll("-", "")}`;
-  const first = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
+  const first = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
   let second: AppDatabase | undefined;
   try {
     await runMigrations(first);
-    second = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+    second = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
     const [left, right] = await Promise.all([
       recordProviderCertification(first, passedInput(target, "cert-postgres-race")),
       recordProviderCertification(second, passedInput(target, "cert-postgres-race")),
@@ -261,7 +261,7 @@ function checksFor(capability: ProviderCertificationTarget["capability"], failed
 
 async function withDatabase(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const directory = mkdtempSync(join(tmpdir(), "neo-provider-certification-"));
-  const db = openDatabase(`file:${join(directory, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     await fn(db);

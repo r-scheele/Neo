@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { auditLogsForEntity } from "../src/audit";
 import { createUser } from "../src/commerce";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import {
   acknowledgeFinancialReconciliationCase,
   financialReconciliationOperationsPage,
@@ -176,7 +176,7 @@ async function postClearingMovement(db: AppDatabase, amount: number, occurredAt:
 
 async function withDatabase(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-financial-reconciliation-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     await fn(db);

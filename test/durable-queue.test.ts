@@ -18,7 +18,7 @@ import {
   resolveOutboxReconciliation,
   runDurableWorkerOnce,
 } from "../src/durable-queue";
-import { openDatabase, runMigrations } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
 
 test("durable inbox deduplicates receipt, leases once, and recovers an expired claim", async () => {
   const db = await queueDb();
@@ -213,7 +213,7 @@ test("a dead-lettered WhatsApp send does not freeze later replies while conseque
 });
 
 async function queueDb() {
-  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   await runMigrations(db);
   return db;
 }

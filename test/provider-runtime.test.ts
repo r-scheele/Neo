@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { TransientProviderError, claimNextInboxEvent, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
-import { openDatabase, runMigrations } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
 import { createRuntimeWorkerHandlers, receiveWhatsAppCallback, WebhookReceiptError } from "../src/provider-runtime";
 import { mockLogisticsProvider } from "../src/shipments";
 import { mockPaymentProvider } from "../src/payments";
@@ -15,7 +15,7 @@ import {
 } from "../src/whatsapp";
 
 test("verified WhatsApp receipt survives a worker crash and outbox delivery remains duplicate-safe", async () => {
-  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   await runMigrations(db);
   let sends = 0;
   let deliveredContext: WhatsAppOutboundMessage["commandContext"];
@@ -80,7 +80,7 @@ test("verified WhatsApp receipt survives a worker crash and outbox delivery rema
 });
 
 test("invalid and malformed signed WhatsApp callbacks fail before durable receipt", async () => {
-  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   await runMigrations(db);
   try {
     await assert.rejects(
@@ -99,7 +99,7 @@ test("invalid and malformed signed WhatsApp callbacks fail before durable receip
 });
 
 test("closed beta durably ignores inbound messages from phones outside the invite list", async () => {
-  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   await runMigrations(db);
   const rawBody = JSON.stringify({ eventId: "closed-beta-outsider", providerMessageId: "wamid-outsider", fromPhoneNumber: "+2348000000099", messageType: "text", body: "hello" });
   try {
@@ -125,7 +125,7 @@ test("closed beta durably ignores inbound messages from phones outside the invit
 });
 
 test("closed beta share link durably enrolls a new tester and redacts the invite token", async () => {
-  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   await runMigrations(db);
   const token = "invite_token_12345678901234567890";
   const phone = "+2348000000098";
@@ -168,7 +168,7 @@ test("closed beta share link durably enrolls a new tester and redacts the invite
 });
 
 test("an ambiguous WhatsApp timeout enters reconciliation instead of blind retry", async () => {
-  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   await runMigrations(db);
   const provider: WhatsAppProvider = {
     ...mockWhatsAppProvider,
@@ -205,7 +205,7 @@ test("an ambiguous WhatsApp timeout enters reconciliation instead of blind retry
 });
 
 test("a late WhatsApp event is interpreted read-only and requests fresh confirmation", async () => {
-  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   await runMigrations(db);
   const handlers = createRuntimeWorkerHandlers(db, {
     whatsappProvider: mockWhatsAppProvider,
@@ -239,7 +239,7 @@ test("a late WhatsApp event is interpreted read-only and requests fresh confirma
 });
 
 test("a delayed WhatsApp reply is superseded after a newer buyer turn", async () => {
-  const db = openDatabase("file::memory:", { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   await runMigrations(db);
   const attemptedBodies: string[] = [];
   const provider: WhatsAppProvider = {

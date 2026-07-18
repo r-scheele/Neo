@@ -7,7 +7,7 @@ import { compileConversationToolPlan } from "../src/conversation-plan";
 import { composeGroundedSellerActionResponse } from "../src/conversation-response";
 import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant } from "../src/catalog";
 import { emptyCommerceSessionState, type ConversationDecisionTrace } from "../src/conversation-state";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { AmbiguousProviderError, claimNextOutboxCommand, completeOutboxCommand, failOutboxCommand, getOutboxCommand, resolveOutboxReconciliation } from "../src/durable-queue";
 import { deliverWhatsAppOutboxCommand, type WhatsAppSendCommandPayload } from "../src/provider-runtime";
 import {
@@ -165,7 +165,7 @@ test("seller registration is a versioned verified-identity action with a validat
 });
 
 test("seller registration creates one owner-bound workspace, resumes idempotently, and never verifies it", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const user = await createUser(db, { phoneNumber: "+2348012345678", roles: ["buyer"] });
@@ -204,7 +204,7 @@ test("seller registration creates one owner-bound workspace, resumes idempotentl
 });
 
 test("seller registration repairs an interrupted owner workspace without replacing the merchant", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const user = await createUser(db, { phoneNumber: "+2348099990000", roles: ["merchant_owner"] });
@@ -230,7 +230,7 @@ test("seller registration repairs an interrupted owner workspace without replaci
 });
 
 test("seller registration resumes an existing complete workspace and rejects another owner using its command key", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348091000000", roles: ["merchant_owner"] });
@@ -266,7 +266,7 @@ test("seller registration resumes an existing complete workspace and rejects ano
 });
 
 test("seller registration rejects canonical-phone drift and rolls merchant creation back with store failure", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const user = await createUser(db, { phoneNumber: "+2348088880000", roles: ["buyer"] });
@@ -280,7 +280,12 @@ test("seller registration rejects canonical-phone drift and rolls merchant creat
     );
     assert.equal(await merchantForOwner(db, user.id), undefined);
 
-    await db.execute("CREATE TRIGGER fail_registration_store BEFORE INSERT ON stores BEGIN SELECT RAISE(ABORT, 'store write failed'); END");
+    await db.execute(`CREATE FUNCTION fail_registration_store() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'store write failed';
+      END;
+    $$ LANGUAGE plpgsql`);
+    await db.execute("CREATE TRIGGER fail_registration_store BEFORE INSERT ON stores FOR EACH ROW EXECUTE FUNCTION fail_registration_store()");
     await assert.rejects(
       registerSellerWorkspaceAction(db, {
         actorUserId: user.id,
@@ -297,7 +302,7 @@ test("seller registration rejects canonical-phone drift and rolls merchant creat
 });
 
 test("concurrent seller registration converges on one merchant, store, and completed receipt", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const user = await createUser(db, { phoneNumber: "+2348070000000", roles: ["buyer"] });
@@ -445,7 +450,7 @@ test("seller product publication is a distinct verified-seller action policy", (
 });
 
 test("seller product publication commits product, variant, inventory, publication, and receipt once", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348050000015", roles: ["merchant_owner"] });
@@ -464,7 +469,7 @@ test("seller product publication commits product, variant, inventory, publicatio
 });
 
 test("seller product publication rejects wrong ownership, stale checkpoints, invalid media, and rolls back partial creation", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348050000025", roles: ["merchant_owner"] });
@@ -497,7 +502,12 @@ test("seller product publication rejects wrong ownership, stale checkpoints, inv
     assert.match(created.fact.draftCheckpointDigest, /^[0-9a-f]{64}$/);
     await assert.rejects(publishSellerProductAction(db, { ...base, draft: { ...base.draft, stock: 3 } }), /stale|tampered/i);
     assert.equal((await getProduct(db, created.product.id)).status, "published");
-    await db.execute("CREATE TRIGGER fail_product_variant BEFORE INSERT ON product_variants BEGIN SELECT RAISE(FAIL, 'variant failure'); END");
+    await db.execute(`CREATE FUNCTION fail_product_variant() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'variant failure';
+      END;
+    $$ LANGUAGE plpgsql`);
+    await db.execute("CREATE TRIGGER fail_product_variant BEFORE INSERT ON product_variants FOR EACH ROW EXECUTE FUNCTION fail_product_variant()");
     const rollbackInput = await durableProductInput(db, { actorUserId: owner.id, actorPhoneNumber: owner.phoneNumber, merchantId: registration.merchant.id, storeId: registration.store.id, checkpointId: "rollback", draft: { ...base.draft, title: "Rollback item" } });
     await assert.rejects(publishSellerProductAction(db, rollbackInput), /variant failure/);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 1);
@@ -505,7 +515,7 @@ test("seller product publication rejects wrong ownership, stale checkpoints, inv
 });
 
 test("concurrent seller product confirmation converges on one published SKU and frozen replay has zero effects", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348050000045", roles: ["merchant_owner"] });
@@ -534,7 +544,7 @@ test("concurrent seller product confirmation converges on one published SKU and 
 });
 
 test("seller fulfilment actions advance one paid merchant-owned state at a time and queue dispatch idempotently", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348050000065", roles: ["merchant_owner"] });
@@ -636,7 +646,7 @@ test("seller fulfilment actions advance one paid merchant-owned state at a time 
 });
 
 test("seller follow-up queues one approved merchant-owned template without buyer sessions and frozen replay is inert", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348050000115", roles: ["merchant_owner"] });
@@ -690,7 +700,7 @@ test("seller follow-up queues one approved merchant-owned template without buyer
 });
 
 test("protected verification handoff requires current ownership and consent, exposes no secrets, and replays without effects", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348050000155", roles: ["merchant_owner"] });

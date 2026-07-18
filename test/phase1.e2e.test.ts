@@ -7,14 +7,14 @@ import test from "node:test";
 import { auditLogsForEntity } from "../src/audit";
 import { createProduct, createProductVariant, dispatchReservedInventory, getProductVariant, inventoryLedgerForVariant, publishProduct } from "../src/catalog";
 import { createAddress, createMerchant, createStore, createUser } from "../src/commerce";
-import { openDatabase, runMigrations } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
 import { createOrderFromVariant, getOrder, transitionOrderStatus } from "../src/orders";
 import { initiatePayment, processPaymentWebhook } from "../src/payments";
 import { createShipment, processTrackingWebhook, trackingEventsForShipment } from "../src/shipments";
 
 test("Phase 1 backend flow completes buyer order through payment, shipment, tracking, and completion", async () => {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase1-e2e-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);

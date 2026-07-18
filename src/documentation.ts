@@ -501,7 +501,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "runtime-contract",
         title: "Runtime contract",
-        body: `<p>PostgreSQL is required for every application runtime. <code>AppDatabase</code> exposes async <code>query</code>, <code>queryOne</code>, <code>execute</code>, <code>transaction</code>, <code>withAdvisoryLock</code>, and <code>close</code>. Application SQL uses PostgreSQL-numbered parameters.</p><p>SQLite is limited to callers that explicitly declare <code>isolated-test</code> or <code>migration-source</code>. It is not a local or production application database.</p>`,
+        body: `<p>PostgreSQL is required for local development, every automated test, and production. <code>AppDatabase</code> exposes async <code>query</code>, <code>queryOne</code>, <code>execute</code>, <code>transaction</code>, <code>withAdvisoryLock</code>, and <code>close</code>. Tests use disposable PostgreSQL schemas and application SQL uses PostgreSQL-numbered parameters.</p><p>SQLite is not an application or test database. It remains available only to the historical one-way migration-source reader.</p>`,
       },
       {
         id: "schema-domains",
@@ -516,7 +516,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "migration-guide",
         title: "Migration guide",
-        body: `${code("npm run db:migrate\nPOSTGRES_DATABASE_URL=postgresql://... npm run db:migrate:postgres\nPOSTGRES_DATABASE_URL=postgresql://... npm run test:postgres", "shell")}<p>Migrations are ordered SQL files in <code>db/migrations</code>. New migrations must work through the project migration translator where SQLite parity is expected, preserve existing data, and add deterministic tests. Never rewrite a migration that has shipped; add a later migration.</p><p>The SQLite-to-PostgreSQL copy command is a controlled cutover tool with dry-run and apply modes. It validates counts, checksums, foreign keys, money, inventory, and queue sequencing. It is not a general synchronization service.</p>`,
+        body: `${code("npm run db:start\nnpm run db:migrate\nnpm test\nPOSTGRES_DATABASE_URL=postgresql://... npm run db:migrate:postgres", "shell")}<p>Migrations are ordered SQL files in <code>db/migrations</code>. New migrations target PostgreSQL, preserve existing data, and add deterministic tests. Never rewrite a migration that has shipped; add a later migration.</p><p>The SQLite-to-PostgreSQL copy command is a historical controlled cutover tool with dry-run and apply modes. It validates counts, checksums, foreign keys, money, inventory, and queue sequencing. It is not a runtime or synchronization service.</p>`,
       },
       {
         id: "evidence",
@@ -661,25 +661,25 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "safe-commands",
         title: "Safe commands",
-        body: `${code("npm run env:check\nnpm run typecheck\nnpm test\nnpm run test:postgres\nnpm audit --omit=dev\nnpm run docs:check", "shell")}<p>Provider canaries and live AI smokes are intentionally not part of routine local setup. They require the correct target, credentials, cost/side-effect approval, and the relevant runbook.</p>${sourceList(["README.md", ".env.example", "src/env.ts", "src/db.ts", "test/env.test.ts"])}`,
+        body: `${code("npm run db:start\nnpm run env:check\nnpm run typecheck\nnpm test\nnpm audit --omit=dev\nnpm run docs:check", "shell")}<p>Provider canaries and live AI smokes are intentionally not part of routine local setup. They require the correct target, credentials, cost/side-effect approval, and the relevant runbook.</p>${sourceList(["README.md", ".env.example", "src/env.ts", "src/db.ts", "test/env.test.ts"])}`,
       },
     ],
   },
   {
     slug: "testing-evaluation",
     title: "Testing, evaluation, and release gates",
-    description: "Deterministic coverage, PostgreSQL parity, concurrency, provider contracts, and OpenAI smoke tests.",
+    description: "Deterministic PostgreSQL coverage, concurrency, provider contracts, and OpenAI smoke tests.",
     group: "Build and operate",
     sections: [
       {
         id: "test-layers",
         title: "Test layers",
-        body: `<table><thead><tr><th>Layer</th><th>Purpose</th></tr></thead><tbody><tr><td>Pure/unit</td><td>Money allocation, state transitions, parsing, rendering, and validation.</td></tr><tr><td>Service integration</td><td>Database writes, ownership, idempotency, callbacks, and audits.</td></tr><tr><td>End-to-end</td><td>Buyer, seller, creator, support, admin, payment, shipment, and finance journeys.</td></tr><tr><td>Concurrency</td><td>Two-connection claims, one-time challenges, inventory, carts, recipients, payouts, and support cases.</td></tr><tr><td>PostgreSQL parity</td><td>Runs the complete applicable corpus plus PostgreSQL-only race and lock cases.</td></tr><tr><td>Provider contracts</td><td>Deterministic adapters, signature checks, retry, ambiguity, and certification gates.</td></tr></tbody></table>`,
+        body: `<table><thead><tr><th>Layer</th><th>Purpose</th></tr></thead><tbody><tr><td>Pure/unit</td><td>Money allocation, state transitions, parsing, rendering, and validation.</td></tr><tr><td>Service integration</td><td>PostgreSQL writes, ownership, idempotency, callbacks, and audits.</td></tr><tr><td>End-to-end</td><td>Buyer, seller, creator, support, admin, payment, shipment, and finance journeys.</td></tr><tr><td>Concurrency</td><td>Two-connection claims, one-time challenges, inventory, carts, recipients, payouts, and support cases.</td></tr><tr><td>PostgreSQL</td><td>Runs the complete corpus, including race and lock cases, with zero database-specific skips.</td></tr><tr><td>Provider contracts</td><td>Deterministic adapters, signature checks, retry, ambiguity, and certification gates.</td></tr></tbody></table>`,
       },
       {
         id: "baseline",
         title: "Baseline gate",
-        body: `${code("npm run env:check\nnpm run typecheck\nnpm test\nnpm run test:postgres\nnpm audit --omit=dev\nnpm run docs:check\ngit diff --check", "shell")}<p>CI runs environment validation, type checking, isolated tests, a dependency audit, PostgreSQL migrations, and PostgreSQL parity. Documentation checks validate page inventory, internal links, anchors, diagrams, and required disclosure vocabulary.</p>`,
+        body: `${code("npm run db:start\nnpm run env:check\nnpm run typecheck\nnpm test\nnpm audit --omit=dev\nnpm run docs:check\ngit diff --check", "shell")}<p>CI runs environment validation, type checking, a dependency audit, PostgreSQL migrations, and the complete PostgreSQL test suite. Documentation checks validate page inventory, internal links, anchors, diagrams, and required disclosure vocabulary.</p>`,
       },
       {
         id: "ai-evaluation",
@@ -806,7 +806,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "verification",
         title: "Documentation verification",
-        body: `${code("npm run docs:check\nnpm run typecheck\nnpm test\nnpm run test:postgres\ngit diff --check", "shell")}<p>Local and deployed browser QA checks navigation, search, tables of contents, Mermaid rendering, internal links, keyboard behavior, 404 pages, responsive layout, and the public/app/API/docs host boundary.</p>${sourceList(["src/documentation.ts", "scripts/check-documentation.ts", "test/documentation.test.ts", "docs/audits/documentation-traceability.md"])}`,
+        body: `${code("npm run docs:check\nnpm run typecheck\nnpm test\ngit diff --check", "shell")}<p>Local and deployed browser QA checks navigation, search, tables of contents, Mermaid rendering, internal links, keyboard behavior, 404 pages, responsive layout, and the public/app/API/docs host boundary.</p>${sourceList(["src/documentation.ts", "scripts/check-documentation.ts", "test/documentation.test.ts", "docs/audits/documentation-traceability.md"])}`,
       },
     ],
   },

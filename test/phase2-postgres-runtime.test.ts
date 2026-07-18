@@ -12,7 +12,7 @@ import { applyProductTitlePriceRepairs, catalogueSummaryForStore, createProduct,
 import { addUserRole, createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, getMerchant, getStore, getUser, merchantForOwner, storeForMerchant, updateMerchantStatus, updateMerchantVerificationStatus } from "../src/commerce";
 import { createCreatorProfile } from "../src/creators";
 import { copySqliteToPostgres } from "../src/database-copy";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openMigrationSourceDatabase, openTestDatabase, testPostgresDatabaseUrl, runMigrations, type AppDatabase } from "../src/db";
 import { getReturnCase, latestReturnCaseForOrder, openReturnCase, resolveReturnCase } from "../src/disputes";
 import { AmbiguousProviderError, claimNextInboxEvent, claimNextOutboxCommand, completeInboxEvent, completeOutboxCommand, enqueueOutboxCommand, failOutboxCommand, getInboxEvent, getOutboxCommand, queueSnapshot, receiveInboxEvent, replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce } from "../src/durable-queue";
 import { createGroupDeal, groupDealPageByCode, joinGroupDeal } from "../src/group-deals";
@@ -34,14 +34,10 @@ import { findWaitlistLeadByPhone, getWaitlistLead, joinSellerWaitlist } from "..
 import { assignSupportCase, openSupportCase, resumeSupportCase, supportCaseEvents } from "../src/support";
 import { createMockWhatsAppSignature, mockConversationPlanner, mockWhatsAppProvider } from "../src/whatsapp";
 
-const postgresUrl = process.env.NEO_TEST_POSTGRES_URL;
+const postgresUrl = testPostgresDatabaseUrl();
 
-test("async database contract uses canonical numbered parameters on SQLite", async () => {
-  assert.throws(
-    () => openDatabase(":memory:", { useTestPostgresOverride: false }),
-    /SQLite is restricted to isolated tests/,
-  );
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+test("async database contract uses canonical numbered parameters on PostgreSQL", async () => {
+  const db = openTestDatabase();
   try {
     for (const method of ["prepare", "exec", "legacyTransaction", "runInTransaction"]) {
       assert.equal(method in db, false);
@@ -58,7 +54,7 @@ test("async database contract uses canonical numbered parameters on SQLite", asy
 });
 
 test("pending-action state transitions use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -135,7 +131,7 @@ test("pending-action state transitions use the async-only database contract", as
 });
 
 test("buyer cancellation and refund-request commands use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -165,7 +161,7 @@ test("buyer cancellation and refund-request commands use the async-only database
 });
 
 test("support handoff lifecycle uses the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -215,7 +211,7 @@ test("support handoff lifecycle uses the async-only database contract", async ()
 });
 
 test("buyer order-auth challenges and sessions use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -265,7 +261,7 @@ test("buyer order-auth challenges and sessions use the async-only database contr
 });
 
 test("seller-auth challenges and sessions use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -306,7 +302,7 @@ test("seller-auth challenges and sessions use the async-only database contract",
 });
 
 test("admin-auth challenges and sessions use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -360,7 +356,7 @@ test("admin-auth challenges and sessions use the async-only database contract", 
 });
 
 test("admin operations pages and risk aggregation use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -430,7 +426,7 @@ test("admin operations pages and risk aggregation use the async-only database co
 });
 
 test("reviews and public catalogue surfaces use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -531,7 +527,7 @@ test("reviews and public catalogue surfaces use the async-only database contract
 });
 
 test("catalogue discovery and title maintenance use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -637,7 +633,7 @@ test("catalogue discovery and title maintenance use the async-only database cont
 });
 
 test("private uploads and return cases use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   const objects = new Map<string, Buffer>();
   const storage: UploadStorage = {
     async get(key) {
@@ -705,7 +701,7 @@ test("private uploads and return cases use the async-only database contract", as
         ownerUserId: "missing-upload-owner",
         purpose: "dispute_evidence",
       }),
-      /constraint failed/,
+      /foreign key constraint/,
     );
     assert.equal(objects.size, storedBeforeFailedMetadata);
 
@@ -806,7 +802,7 @@ test("private uploads and return cases use the async-only database contract", as
 });
 
 test("merchant and creator payout ledgers use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   const objects = new Map<string, Buffer>();
   const storage: UploadStorage = {
     async get(key) {
@@ -976,7 +972,7 @@ test("merchant and creator payout ledgers use the async-only database contract",
 });
 
 test("Meta Commerce catalogue sync and native mapping reads use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -1140,7 +1136,7 @@ test("Meta Commerce catalogue sync and native mapping reads use the async-only d
 });
 
 test("seller waitlist intake and lookup use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -1203,7 +1199,7 @@ test("seller waitlist intake and lookup use the async-only database contract", a
 });
 
 test("privacy request intake and admin review use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -1243,7 +1239,7 @@ test("privacy request intake and admin review use the async-only database contra
          VALUES ('duplicate-open-request', $1, $2, 'deletion', 'pending', 'NEO-PRIV-DUPLICATE', $3)`,
         [buyer.id, buyer.phoneNumber, "2026-07-15T09:00:00.000Z"],
       ),
-      /UNIQUE constraint failed/,
+      /duplicate key value violates unique constraint/,
     );
 
     await assert.rejects(
@@ -1340,7 +1336,7 @@ test("privacy request intake and admin review use the async-only database contra
 });
 
 test("ported commerce, queue, provider runtime, catalogue, order, affiliate, group-deal, payment, shipment, and audit paths use the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const asyncOnly = requireAsyncOnlyDatabase(db);
@@ -1569,7 +1565,7 @@ test("ported commerce, queue, provider runtime, catalogue, order, affiliate, gro
 });
 
 test("WhatsApp worker persists conversation state through the async-only database contract", async () => {
-  const db = openDatabase(":memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const phoneNumber = "+2348000000199";
@@ -1611,11 +1607,11 @@ test("WhatsApp worker persists conversation state through the async-only databas
   }
 });
 
-test("Postgres creates one support case under concurrent escalation", { skip: !postgresUrl }, async () => {
+test("Postgres creates one support case under concurrent escalation", async () => {
   const schema = `neo_support_race_${crypto.randomUUID().replaceAll("-", "")}`;
-  const first = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
+  const first = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
   await runMigrations(first);
-  const second = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+  const second = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
   try {
     const buyer = await createUser(first, { phoneNumber: "+2348000000431", roles: ["buyer"] });
     const now = "2026-07-15T12:00:00.000Z";
@@ -1641,11 +1637,11 @@ test("Postgres creates one support case under concurrent escalation", { skip: !p
   }
 });
 
-test("Postgres serializes conversations, skips locked claims, shares rate limits, and claims auth tokens once", { skip: !postgresUrl }, async () => {
+test("Postgres serializes conversations, skips locked claims, shares rate limits, and claims auth tokens once", async () => {
   const schema = `neo_phase2_${crypto.randomUUID().replaceAll("-", "")}`;
-  const first = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
+  const first = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
   await runMigrations(first);
-  const second = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+  const second = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
   try {
     const receivedAt = "2026-07-14T10:00:00.000Z";
     await receiveInboxEvent(first, { provider: "meta", eventType: "whatsapp_message", providerEventId: "one", conversationKey: "+2348000000001", occurredAt: receivedAt, payload: { value: 1 }, now: receivedAt });
@@ -1759,13 +1755,13 @@ test("Postgres serializes conversations, skips locked claims, shares rate limits
   }
 });
 
-test("two web and two worker database instances drain an ordered inbox without loss", { skip: !postgresUrl }, async () => {
+test("two web and two worker database instances drain an ordered inbox without loss", async () => {
   const schema = `neo_soak_${crypto.randomUUID().replaceAll("-", "")}`;
-  const webOne = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
+  const webOne = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
   await runMigrations(webOne);
-  const webTwo = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
-  const workerOne = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
-  const workerTwo = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+  const webTwo = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
+  const workerOne = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
+  const workerTwo = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
   const databases = [webOne, webTwo, workerOne, workerTwo];
   try {
     const now = "2026-07-14T12:00:00.000Z";
@@ -1796,11 +1792,11 @@ test("two web and two worker database instances drain an ordered inbox without l
   }
 });
 
-test("SQLite to Postgres copy verifies rows, checksums, foreign keys, money, and inventory", { skip: !postgresUrl }, async () => {
+test("SQLite to Postgres copy verifies rows, checksums, foreign keys, money, and inventory", async () => {
   const directory = mkdtempSync(join(tmpdir(), "neo-copy-"));
   const sqliteUrl = `file:${join(directory, "source.sqlite")}`;
   const schema = `neo_copy_${crypto.randomUUID().replaceAll("-", "")}`;
-  const source = openDatabase(sqliteUrl, { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const source = openMigrationSourceDatabase(sqliteUrl);
   try {
     await runMigrations(source);
     await createUser(source, { phoneNumber: "+2348000000099", roles: ["buyer"] });
@@ -1808,14 +1804,14 @@ test("SQLite to Postgres copy verifies rows, checksums, foreign keys, money, and
     await source.close();
   }
   try {
-    const dryRun = await copySqliteToPostgres({ sqliteUrl, postgresUrl: postgresUrl!, postgresSchema: schema });
+    const dryRun = await copySqliteToPostgres({ sqliteUrl, postgresUrl: postgresUrl, postgresSchema: schema });
     assert.equal(dryRun.mode, "dry-run");
     assert.equal(dryRun.sourceForeignKeyViolations, 0);
-    const applied = await copySqliteToPostgres({ sqliteUrl, postgresUrl: postgresUrl!, postgresSchema: schema, apply: true });
+    const applied = await copySqliteToPostgres({ sqliteUrl, postgresUrl: postgresUrl, postgresSchema: schema, apply: true });
     assert.equal(applied.mode, "apply");
     assert.equal(applied.targetForeignKeyViolations, 0);
     assert.ok(applied.tables.every((table) => table.sourceRows === table.targetRows && table.sourceChecksum === table.targetChecksum));
-    const target = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+    const target = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
     try { assert.equal((await target.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 1); }
     finally { await target.close(); }
   } finally {

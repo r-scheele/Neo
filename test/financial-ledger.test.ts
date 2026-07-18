@@ -7,7 +7,7 @@ import test from "node:test";
 import { auditLogsForEntity } from "../src/audit";
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, testPostgresDatabaseUrl, runMigrations, type AppDatabase } from "../src/db";
 import {
   backfillConfirmedPaymentLedger,
   getJournalTransaction,
@@ -149,14 +149,14 @@ test("backfills historical confirmed payments once and releases completed orders
   });
 });
 
-const postgresUrl = process.env.NEO_TEST_POSTGRES_URL;
-test("serializes duplicate journal posting across two Postgres connections", { skip: !postgresUrl }, async () => {
+const postgresUrl = testPostgresDatabaseUrl();
+test("serializes duplicate journal posting across two Postgres connections", async () => {
   const schema = `neo_ledger_${crypto.randomUUID().replaceAll("-", "")}`;
-  const first = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
+  const first = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
   let second: AppDatabase | undefined;
   try {
     await runMigrations(first);
-    second = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+    second = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
     const [left, right] = await Promise.all([
       postJournalTransaction(first, testJournalInput("race-event", "race-key", 9_000)),
       postJournalTransaction(second, testJournalInput("race-event", "race-key", 9_000)),
@@ -246,7 +246,7 @@ function testJournalInput(sourceEventId: string, idempotencyKey: string, amount:
 
 async function withDatabase(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-financial-ledger-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     await fn(db);

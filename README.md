@@ -10,14 +10,14 @@ Private production-beta testers can join from a shareable `wa.me` link. The secr
 
 Neo is a TypeScript/Node.js service with a server-rendered web fallback and admin surfaces. The commerce services, Meta WhatsApp integration, hosted payment adapters, delivery adapters, authentication, reviews, disputes, and privacy-request intake are implemented and covered by automated tests.
 
-Postgres is the runtime in every environment. Verified provider callbacks are durably received before asynchronous processing, Meta/payment/courier commands use a transactional outbox, conversation work is serialized with advisory locks and optimistic state versions, and rate limits are shared in the database. The application, worker, migration runner, scripts, fixtures, and tests use one async database contract; the synchronous compatibility surface and blocking Postgres worker have been removed. SQLite is available only when a test or migration-source reader opts into it explicitly. Safety Programme Phase 2 is complete. See the [architecture audit](docs/audits/neo-conversational-commerce-architecture-audit.md).
+Postgres is the runtime in every environment. Verified provider callbacks are durably received before asynchronous processing, Meta/payment/courier commands use a transactional outbox, conversation work is serialized with advisory locks and optimistic state versions, and rate limits are shared in the database. The application, worker, migration runner, scripts, fixtures, and tests use one async database contract; the synchronous compatibility surface and blocking Postgres worker have been removed. Local development and every automated test use PostgreSQL. SQLite remains only inside the historical one-way cutover reader. Safety Programme Phase 2 is complete. See the [architecture audit](docs/audits/neo-conversational-commerce-architecture-audit.md).
 
 Financial settlement is complete through Phase 3B.6. Confirmed captures post balanced immutable allocations under `platform-collected-ngn-v1`; completion releases funded merchant/creator balances; and payout attempts can consume only the exact funded, unheld owner balance. Merchant and creator payout setup uses consented provider-hosted verification, masked/encrypted recipient references, operations review, one active recipient, and replacement cooling periods. Transfer and refund commands use stable identities and the transactional outbox, preserve ambiguous outcomes, and converge only from provider evidence. Signed payout/refund/chargeback callbacks enter the durable inbox before processing. Refunds and provider reversals post original-allocation compensating journals, reserve affected proceeds, freeze payouts, and recover already-paid losses through visible negative balances and future-settlement offsets. Both money-movement kill switches default off, and production rejects enablement until live providers and reconciliation operations are certified in Phase 4.
 
 ## Stack
 
 - Node.js 24 and TypeScript
-- Postgres runtime, with SQLite limited to isolated tests and migration-source reads
+- PostgreSQL 17 for local development, tests, and production
 - Meta WhatsApp Cloud API and Commerce Catalog
 - OpenAI Responses API for constrained conversation planning
 - Paystack and Flutterwave hosted checkout
@@ -32,6 +32,7 @@ Requirements: Node.js 24 and npm.
 ```sh
 cp .env.example .env
 npm ci
+npm run db:start
 npm run env:check
 npm run db:migrate
 npm run dev
@@ -47,14 +48,13 @@ Do not commit `.env` or provider secrets. Production configuration rejects test-
 npm run env:check
 npm run typecheck
 npm test
-npm run test:postgres
 npm audit --omit=dev
 npm run queue:ops -- inspect
 npm run providers:certify -- plan
 npm run ai:benchmark:baseline
 ```
 
-The same baseline runs on every pull request and push to `main`. Live provider checks are explicit commands because they require credentials and can create external side effects.
+`npm test` starts the local Docker PostgreSQL 17 database when no test URL is supplied, creates one disposable schema per test database, and runs the complete suite with no database-specific skips. CI supplies its own PostgreSQL service. Live provider checks are explicit commands because they require credentials and can create external side effects.
 
 Before changing the production conversation model or prompt, run `npm run ai:smoke:openai` and `npm run ai:smoke:conversation` with the candidate `AI_DRAFT_MODEL`. The first checks structured planner coverage; the second runs the real WhatsApp session, router, tool plan, catalogue search, typo recovery, targeted clarification, and no-stock response against an isolated database. A planner-only pass is not sufficient deployment evidence.
 
@@ -91,11 +91,11 @@ Runtime migrations:
 npm run db:migrate
 ```
 
-Postgres runtime migrations and parity:
+Postgres runtime migrations and tests:
 
 ```sh
 POSTGRES_DATABASE_URL=postgresql://... npm run db:migrate:postgres
-POSTGRES_DATABASE_URL=postgresql://... npm run test:postgres
+POSTGRES_DATABASE_URL=postgresql://... npm test
 ```
 
 Use `npm run db:copy:postgres` for a no-write SQLite cutover report, then repeat with `--apply` only during the documented write freeze.
@@ -120,7 +120,7 @@ The public portal is rendered by `src/documentation.ts` through the existing Nod
 
 ```text
 src/                  Application and provider adapters
-db/migrations/        Ordered SQLite/Postgres-compatible SQL migrations
+db/migrations/        Ordered PostgreSQL migrations with preserved legacy cutover dialect blocks
 test/                 Unit, integration, security, and end-to-end tests
 scripts/              Explicit operational and live-provider commands
 assets/                Brand, landing-page, and seed catalogue assets

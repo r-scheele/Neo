@@ -51,19 +51,16 @@ jobs:
       - name: Check documentation
         run: npm run docs:check
 
-      - name: Run isolated tests
-        run: npm test
-
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
 
-  postgres-parity:
-    name: Postgres parity
+  postgres-tests:
+    name: PostgreSQL tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:17-alpine
         env:
           POSTGRES_USER: neo
           POSTGRES_PASSWORD: neo
@@ -95,5 +92,5 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
-      - name: Run Postgres migration and full parity suite
-        run: npm run db:migrate:postgres && npm run test:postgres
+      - name: Run migrations and the full test suite
+        run: npm run db:migrate:postgres && npm test

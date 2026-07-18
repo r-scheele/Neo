@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import { openDatabase, runMigrations, type AppDatabase } from "./db";
+import { openDatabase, openMigrationSourceDatabase, runMigrations, type AppDatabase } from "./db";
 
 export type DatabaseCopyReport = {
   mode: "dry-run" | "apply";
@@ -19,7 +19,7 @@ export async function copySqliteToPostgres(input: {
   postgresSchema?: string;
   apply?: boolean;
 }): Promise<DatabaseCopyReport> {
-  const source = openDatabase(input.sqliteUrl, { useTestPostgresOverride: false, sqlitePurpose: "migration-source" });
+  const source = openMigrationSourceDatabase(input.sqliteUrl);
   const target = openDatabase(input.postgresUrl, { schema: input.postgresSchema, dropSchemaOnClose: false });
   try {
     const tables = await sqliteTables(source);

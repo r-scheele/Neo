@@ -8,7 +8,7 @@ import { attributeOrderToAffiliateLink, createAffiliateCampaign, createAffiliate
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { createCreatorProfile, updateCreatorVerificationStatus } from "../src/creators";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, testPostgresDatabaseUrl, runMigrations, type AppDatabase } from "../src/db";
 import { AmbiguousProviderError, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
 import { platformClearingBalance, recipientSettlementBalance, reverseJournalTransaction } from "../src/finance/ledger";
 import { reconcileFinancialPeriod } from "../src/finance/reconciliation";
@@ -321,7 +321,7 @@ test("fails closed for the kill switch, missing fee evidence, recipient replacem
 
 test("executes a funded creator commission and queues a creator-specific owner notification", async () => {
   const dir = mkdtempSync(join(tmpdir(), "neo-creator-payout-execution-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const fixture = await createExecutableCreatorPayout(db);
@@ -350,14 +350,14 @@ test("executes a funded creator commission and queues a creator-specific owner n
   }
 });
 
-const postgresUrl = process.env.NEO_TEST_POSTGRES_URL;
-test("Postgres creates and claims one transfer across concurrent queue and worker connections", { skip: !postgresUrl }, async () => {
+const postgresUrl = testPostgresDatabaseUrl();
+test("Postgres creates and claims one transfer across concurrent queue and worker connections", async () => {
   const schema = `neo_payout_execution_${crypto.randomUUID().replaceAll("-", "")}`;
-  const first = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
+  const first = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
   let second: AppDatabase | undefined;
   try {
     await runMigrations(first);
-    second = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+    second = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
     const fixture = await createExecutableMerchantPayout(first);
     const input = { actor: { actorType: "user" as const, actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider: fixture.provider, transfersEnabled: true };
     const [left, right] = await Promise.all([
@@ -396,9 +396,9 @@ test("Postgres creates and claims one transfer across concurrent queue and worke
   }
 });
 
-test("Postgres serializes payout delivery against a provider dispute", { skip: !postgresUrl }, async () => {
+test("Postgres serializes payout delivery against a provider dispute", async () => {
   const schema = `neo_payout_dispute_${crypto.randomUUID().replaceAll("-", "")}`;
-  const first = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
+  const first = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
   let second: AppDatabase | undefined;
   try {
     await runMigrations(first);
@@ -410,7 +410,7 @@ test("Postgres serializes payout delivery against a provider dispute", { skip: !
       transfersEnabled: true,
     });
     const payment = await getPayment(first, fixture.paymentId);
-    second = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+    second = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
 
     await Promise.allSettled([
       runDurableWorkerOnce(first, handlers(first, fixture.provider), { workerId: "payout-dispute-delivery" }),
@@ -443,9 +443,9 @@ test("Postgres serializes payout delivery against a provider dispute", { skip: !
   }
 });
 
-test("Postgres serializes buyer refund confirmation against payout delivery", { skip: !postgresUrl }, async () => {
+test("Postgres serializes buyer refund confirmation against payout delivery", async () => {
   const schema = `neo_payout_refund_${crypto.randomUUID().replaceAll("-", "")}`;
-  const first = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
+  const first = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
   let second: AppDatabase | undefined;
   try {
     await runMigrations(first);
@@ -457,7 +457,7 @@ test("Postgres serializes buyer refund confirmation against payout delivery", { 
       transfersEnabled: true,
     });
     await first.execute("UPDATE orders SET status = 'paid', updated_at = $1 WHERE id = $2", [new Date().toISOString(), fixture.orderId]);
-    second = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+    second = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
 
     const [delivery, refund] = await Promise.allSettled([
       runDurableWorkerOnce(first, handlers(first, fixture.provider), { workerId: "payout-refund-delivery" }),
@@ -506,7 +506,7 @@ function handlers(db: AppDatabase, provider: ReturnType<typeof createMockPayoutP
 
 async function withExecutablePayout(fn: (db: AppDatabase, fixture: { adminId: string; buyerId: string; merchantId: string; orderId: string; ownerId: string; paymentId: string; payoutId: string; provider: ReturnType<typeof createMockPayoutProvider>; verificationAttemptId: string }) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-payout-execution-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     await fn(db, await createExecutableMerchantPayout(db));

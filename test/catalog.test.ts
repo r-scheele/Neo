@@ -27,7 +27,7 @@ import {
 } from "../src/catalog";
 import { auditLogsForEntity } from "../src/audit";
 import { createMerchant, createStore, createUser } from "../src/commerce";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 
 test("creates and publishes a product with initial inventory", async () => {
   await withCatalogue(async (db, storeId) => {
@@ -545,7 +545,7 @@ async function withCatalogueAsync(fn: (db: AppDatabase, storeId: string) => Prom
 
 async function openCatalogueFixture(): Promise<{ db: AppDatabase; dir: string; storeId: string }> {
   const dir = mkdtempSync(join(tmpdir(), "neo-catalogue-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   await runMigrations(db);
   const owner = await createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
   const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Ada Store", category: "general", whatsappNumber: owner.phoneNumber });

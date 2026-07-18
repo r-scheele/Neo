@@ -5,7 +5,7 @@ import { join } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createAppServer } from "../src/dev-server";
 import type { RuntimeEnv } from "../src/env";
 import { createObservability, type ProviderHealthRecord, type StructuredLogEvent } from "../src/observability";
@@ -69,7 +69,7 @@ test("provider health records webhook failures and structured logs", async () =>
 const testEnv: RuntimeEnv = {
   APP_ENV: "test",
   APP_URL: "http://127.0.0.1:3000",
-  DATABASE_URL: "file::memory:",
+  DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/neo_test",
   RUN_LIVE_INTEGRATION_TESTS: false,
   MOCK_WHATSAPP_PROVIDER: true,
   MOCK_PAYMENT_PROVIDER: true,
@@ -82,7 +82,7 @@ const testEnv: RuntimeEnv = {
 
 async function withObservabilityDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-observability-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);

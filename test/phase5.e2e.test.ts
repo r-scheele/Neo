@@ -8,7 +8,7 @@ import test from "node:test";
 import { auditLogsForEntity } from "../src/audit";
 import { createProduct, createProductVariant, getPublicProductPage, publishProduct } from "../src/catalog";
 import { createAddress, createMerchant, createStore, createUser, getMerchant } from "../src/commerce";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createAppServer } from "../src/dev-server";
 import { latestReturnCaseForOrder } from "../src/disputes";
 import type { RuntimeEnv } from "../src/env";
@@ -169,7 +169,7 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
 const testEnv: RuntimeEnv = {
   APP_ENV: "test",
   APP_URL: "http://127.0.0.1:3000",
-  DATABASE_URL: "file::memory:",
+  DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/neo_test",
   RUN_LIVE_INTEGRATION_TESTS: false,
   MOCK_WHATSAPP_PROVIDER: true,
   MOCK_PAYMENT_PROVIDER: true,
@@ -344,7 +344,7 @@ async function buyerOrderCookieFor(db: AppDatabase, baseUrl: string, orderNumber
 
 async function withPhase5Db(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase5-e2e-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);

@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { getProductVariant } from "../src/catalog";
 import { createAddress, findUserByPhoneNumber, merchantForOwner, storeForMerchant } from "../src/commerce";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { getOrder } from "../src/orders";
 import { paymentForOrder } from "../src/payments";
 import { mockLogisticsProvider } from "../src/shipments";
@@ -156,7 +156,7 @@ function testConversationPlanner(plan: { intent?: ChatIntent; roleContext?: Chat
 
 async function withPhase2Db(fn: (db: AppDatabase) => void | Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase2-e2e-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);

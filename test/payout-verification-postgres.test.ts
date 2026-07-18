@@ -3,15 +3,15 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 
 import { createMerchant, createUser } from "../src/commerce";
-import { openDatabase, runMigrations } from "../src/db";
+import { openDatabase, openTestDatabase, testPostgresDatabaseUrl, runMigrations } from "../src/db";
 import { createMockPayoutProvider } from "../src/payout-provider";
 import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/payout-verification";
 
-const postgresUrl = process.env.NEO_TEST_POSTGRES_URL;
+const postgresUrl = testPostgresDatabaseUrl();
 
-test("Postgres serializes concurrent payout-recipient approval to one active recipient", { skip: !postgresUrl }, async () => {
-  const first = openDatabase(postgresUrl!, { useTestPostgresOverride: true });
-  const second = openDatabase(postgresUrl!, { useTestPostgresOverride: true });
+test("Postgres serializes concurrent payout-recipient approval to one active recipient", async () => {
+  const first = openDatabase(postgresUrl);
+  const second = openDatabase(postgresUrl);
   try {
     await runMigrations(first);
     const suffix = randomUUID().slice(0, 8);

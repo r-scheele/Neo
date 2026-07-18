@@ -8,7 +8,7 @@ import test from "node:test";
 import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant, publishProduct, type CatalogueSearchResult } from "../src/catalog";
 import { createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, merchantForOwner, storeForMerchant } from "../src/commerce";
 import { createCreatorProfile } from "../src/creators";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import type { DeliveryMode } from "../src/durable-queue";
 import { createGroupDeal } from "../src/group-deals";
 import {
@@ -6171,7 +6171,7 @@ async function createDownstreamOrderFixture(db: AppDatabase, session: Awaited<Re
 
 async function withWhatsAppDb(fn: (db: AppDatabase) => void | Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-whatsapp-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);

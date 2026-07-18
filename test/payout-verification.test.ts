@@ -7,7 +7,7 @@ import test from "node:test";
 import { auditLogsForEntity } from "../src/audit";
 import { createMerchant, createUser, updateMerchantVerificationStatus } from "../src/commerce";
 import { createCreatorProfile, getCreatorProfile, updateCreatorVerificationStatus } from "../src/creators";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createMockPayoutProvider } from "../src/payout-provider";
 import {
   activePayoutRecipientForOwner,
@@ -137,7 +137,7 @@ test("creator verification uses the same owned flow and supports admin rejection
 
 async function withDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-payout-verification-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     await fn(db);

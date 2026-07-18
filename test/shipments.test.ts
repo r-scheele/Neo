@@ -8,7 +8,7 @@ import test from "node:test";
 import { auditLogsForEntity } from "../src/audit";
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createAddress, createMerchant, createStore, createUser } from "../src/commerce";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createOrderFromVariant, getOrder } from "../src/orders";
 import { initiatePayment, processPaymentWebhook } from "../src/payments";
 import { reconcileProviderCommandSucceeded } from "../src/provider-runtime";
@@ -382,7 +382,7 @@ async function withShipmentFixture(
   ) => Promise<void>,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-shipments-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);

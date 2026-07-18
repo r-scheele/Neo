@@ -239,7 +239,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   }
 
   if (databaseUrl && !isSupportedRuntimeDatabaseUrl(databaseUrl)) {
-    issues.push("DATABASE_URL must use postgres:// or postgresql://; SQLite is restricted to isolated tests and migration-source reads.");
+    issues.push("DATABASE_URL must use postgres:// or postgresql://; SQLite is accepted only by the historical migration-source importer.");
   }
 
   if (appEnv === "production" && !env.AUTH_SESSION_SECRET) {

@@ -24,7 +24,7 @@ import {
   reexecuteConversationReplayTrace,
   type ConversationCandidatePlanBundle,
 } from "../src/conversation-replay-runtime";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createGroupDeal } from "../src/group-deals";
 import { createOrderFromVariant } from "../src/orders";
 import { mockLogisticsProvider } from "../src/shipments";
@@ -33,17 +33,20 @@ import { initiatePayment, processPaymentWebhook } from "../src/payments";
 test("replay redaction preserves opaque action and order keys that resemble phone numbers", () => {
   const actionKey = "seller-follow-up:12345678-1234-1234-1234-080123456789:buyer-id:payment_reminder";
   const orderNumber = "NEO-20260718-08012345";
+  const orderReference = orderNumber;
   assert.deepEqual(redactConversationReplayEvidence({
     actionKey,
     commandKey: `seller_follow_up:${actionKey}`,
     idempotencyKey: actionKey,
     orderNumber,
+    orderReference,
     phoneNumber: "+2348012345678",
   }), {
     actionKey,
     commandKey: `seller_follow_up:${actionKey}`,
     idempotencyKey: actionKey,
     orderNumber,
+    orderReference,
     phoneNumber: "[redacted-phone]",
   });
 });
@@ -56,7 +59,7 @@ import {
 } from "../src/whatsapp";
 
 test("persists an immutable redacted replay envelope and validates it offline without writes or providers", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const plan: ConversationPlan = {
@@ -269,7 +272,7 @@ test("persists an immutable redacted replay envelope and validates it offline wi
 });
 
 test("replays verified-buyer saved-cart recovery from exact frozen facts without database or provider access", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348047000091", roles: ["merchant_owner"] });
@@ -371,7 +374,7 @@ test("replays verified-buyer saved-cart recovery from exact frozen facts without
 });
 
 test("candidate runtime replays verified-buyer order tracking without database access or authorization drift", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348047002101", roles: ["merchant_owner"] });
@@ -511,7 +514,7 @@ test("candidate runtime replays verified-buyer order tracking without database a
 });
 
 test("candidate runtime replays merchant-scoped seller order list and detail reads without authority drift", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348047002201", roles: ["merchant_owner"] });
@@ -625,7 +628,7 @@ test("candidate runtime replays merchant-scoped seller order list and detail rea
 });
 
 test("candidate runtime replays merchant-scoped seller payout summaries without writes or authority drift", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348047002301", roles: ["merchant_owner"] });
@@ -723,7 +726,7 @@ test("candidate runtime replays merchant-scoped seller payout summaries without 
 });
 
 test("candidate runtime replays merchant-scoped seller customer reads without sessions, messages, or authority drift", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348047002401", roles: ["merchant_owner"] });
@@ -803,7 +806,7 @@ test("candidate runtime replays merchant-scoped seller customer reads without se
 });
 
 test("candidate runtime replays identity-bound seller registration from the frozen action result with zero effects", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const plan: ConversationPlan = {
@@ -859,7 +862,7 @@ test("candidate runtime replays identity-bound seller registration from the froz
 });
 
 test("candidate runtime replays confirmed seller product publication without catalogue or inventory writes", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348047002598", roles: ["merchant_owner"] });
@@ -891,7 +894,7 @@ test("candidate runtime replays confirmed seller product publication without cat
 });
 
 test("candidate runtime replays authenticated seller workspace status without database, provider, or verification writes", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348047002501", roles: ["merchant_owner"] });
@@ -964,7 +967,7 @@ test("candidate runtime replays authenticated seller workspace status without da
 });
 
 test("candidate runtime replays seller catalogue and exact product draft reads without database, provider, or catalogue writes", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348047002601", roles: ["merchant_owner"] });
@@ -1042,7 +1045,7 @@ test("candidate runtime replays seller catalogue and exact product draft reads w
 });
 
 test("candidate runtime reexecutes a direct result selection from the immediately preceding frozen catalogue facts", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348011111101", roles: ["merchant_owner"] });
@@ -1274,7 +1277,7 @@ test("candidate runtime reexecutes a direct result selection from the immediatel
 });
 
 test("candidate runtime replays exact public group-deal result and no-result facts", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348011111104", roles: ["merchant_owner"] });
@@ -1429,7 +1432,7 @@ test("candidate runtime replays exact public group-deal result and no-result fac
 });
 
 test("candidate runtime reexecutes multi-turn dialogue policy with frozen catalogue facts", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const fixture = assistantQualityTranscriptFixtures[0]!;

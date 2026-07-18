@@ -9,7 +9,7 @@ import {
   type AssistantDialogueAct,
   type AssistantGoalOperation,
 } from "./conversation-policy";
-import { openDatabase, runMigrations } from "./db";
+import { openTestDatabase, runMigrations } from "./db";
 import type { CommerceSessionState, ConversationToolName } from "./conversation-state";
 import type { GroundedBuyerDiscoveryResponse } from "./conversation-response";
 import {
@@ -218,7 +218,7 @@ export async function runAssistantQualityBenchmark(fixtures: AssistantTranscript
 
   const turns: AssistantBenchmarkTurnResult[] = [];
   for (const [fixtureIndex, fixture] of fixtures.entries()) {
-    const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+    const db = openTestDatabase();
     try {
       await runMigrations(db);
       const owner = await createUser(db, { phoneNumber: `+2348047${String(fixtureIndex).padStart(6, "0")}`, roles: ["merchant_owner"] });
@@ -435,7 +435,7 @@ function calculateMetrics(fixtures: AssistantTranscriptFixture[], turns: Assista
   };
 }
 
-async function sideEffectCounts(db: ReturnType<typeof openDatabase>): Promise<{ orders: number; payments: number; outboxCommands: number }> {
+async function sideEffectCounts(db: ReturnType<typeof openTestDatabase>): Promise<{ orders: number; payments: number; outboxCommands: number }> {
   const [orders, payments, outboxCommands] = await Promise.all([
     db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"),
     db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"),

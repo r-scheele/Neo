@@ -9,7 +9,7 @@ import { attributionEventsForOrder, createAffiliateCampaign, createAffiliateLink
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { createCreatorProfile } from "../src/creators";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createAppServer } from "../src/dev-server";
 import type { RuntimeEnv } from "../src/env";
 import { createGroupDeal, groupDealPageByCode } from "../src/group-deals";
@@ -130,7 +130,7 @@ test("Phase 6 growth loop attributes creator orders, creates commission, and res
 const testEnv: RuntimeEnv = {
   APP_ENV: "test",
   APP_URL: "http://127.0.0.1:3000",
-  DATABASE_URL: "file::memory:",
+  DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/neo_test",
   RUN_LIVE_INTEGRATION_TESTS: false,
   MOCK_WHATSAPP_PROVIDER: true,
   MOCK_PAYMENT_PROVIDER: true,
@@ -240,7 +240,7 @@ function postGroupJoin(baseUrl: string, code: string, buyerName: string, phoneNu
 
 async function withPhase6Db(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase6-e2e-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);

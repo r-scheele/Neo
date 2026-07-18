@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
-import { openDatabase, runMigrations } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
 import type { RuntimeEnv } from "../src/env";
 import { createMetaCatalogProviderFromEnv, metaCatalogItemForVariant, syncMetaCommerceCatalog, type MetaCatalogProvider, type MetaCatalogSyncItem } from "../src/meta-commerce";
 
@@ -101,7 +101,7 @@ function catalogItem(): MetaCatalogSyncItem {
 }
 
 test("Meta catalog sync uses Neo SKUs and skips unchanged items", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   await runMigrations(db);
   try {
     const owner = await createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });

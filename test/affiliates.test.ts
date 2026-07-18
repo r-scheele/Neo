@@ -16,7 +16,7 @@ import {
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { createCreatorProfile } from "../src/creators";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { openReturnCase } from "../src/disputes";
 import type { RuntimeEnv } from "../src/env";
 import { createOrderFromVariant, getOrder, transitionOrderStatus } from "../src/orders";
@@ -344,7 +344,7 @@ async function createAttributedPaidOrder(db: AppDatabase) {
 const testEnv: RuntimeEnv = {
   APP_ENV: "test",
   APP_URL: "http://127.0.0.1:3000",
-  DATABASE_URL: "file::memory:",
+  DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/neo_test",
   RUN_LIVE_INTEGRATION_TESTS: false,
   MOCK_WHATSAPP_PROVIDER: true,
   MOCK_PAYMENT_PROVIDER: true,
@@ -356,7 +356,7 @@ const testEnv: RuntimeEnv = {
 
 async function withAffiliateDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-affiliates-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);
@@ -369,7 +369,7 @@ async function withAffiliateDb(fn: (db: AppDatabase) => Promise<void>): Promise<
 
 async function withAffiliateDbAsync(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-affiliates-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);

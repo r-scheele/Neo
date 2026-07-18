@@ -4,12 +4,12 @@ import test from "node:test";
 
 import { evaluateConversationQualityAlerts } from "../src/conversation-quality-operations";
 import { enqueueConversationGradingJobs } from "../src/conversation-review";
-import { openDatabase, runMigrations } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
 import { openSupportCase } from "../src/support";
 import { createMockWhatsAppSignature, ingestWhatsAppWebhook, type ConversationPlan, type ConversationPlanner } from "../src/whatsapp";
 
 test("quality operations expose durable dashboard signals and deduplicated resolving alerts", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const plan: ConversationPlan = {

@@ -201,11 +201,11 @@ test("requires Postgres for every runtime and rejects SQLite", () => {
   assert.equal(readEnv({ DATABASE_URL: "postgresql://user:pass@localhost:5432/neo" }).DATABASE_URL, "postgresql://user:pass@localhost:5432/neo");
   assert.throws(
     () => readRuntimeEnv({ APP_ENV: "test", DATABASE_URL: "file::memory:" }),
-    (error) => error instanceof EnvError && error.message.includes("SQLite is restricted to isolated tests"),
+    (error) => error instanceof EnvError && error.message.includes("SQLite is accepted only by the historical migration-source importer"),
   );
   assert.throws(
     () => readEnv({ ...productionEnv(), DATABASE_URL: "file:./data/neo-production.sqlite" }),
-    (error) => error instanceof EnvError && error.message.includes("SQLite is restricted to isolated tests"),
+    (error) => error instanceof EnvError && error.message.includes("SQLite is accepted only by the historical migration-source importer"),
   );
 });
 

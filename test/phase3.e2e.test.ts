@@ -8,7 +8,7 @@ import test from "node:test";
 import { auditLogsForEntity } from "../src/audit";
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createAddress, createMerchant, createStore, createUser } from "../src/commerce";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createAppServer } from "../src/dev-server";
 import { latestReturnCaseForOrder } from "../src/disputes";
 import type { RuntimeEnv } from "../src/env";
@@ -142,7 +142,7 @@ test("Phase 3 buyer web fallback flow opens product, checks out, tracks, and rai
 const testEnv: RuntimeEnv = {
   APP_ENV: "test",
   APP_URL: "http://127.0.0.1:3000",
-  DATABASE_URL: "file::memory:",
+  DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/neo_test",
   RUN_LIVE_INTEGRATION_TESTS: false,
   MOCK_WHATSAPP_PROVIDER: true,
   MOCK_PAYMENT_PROVIDER: true,
@@ -223,7 +223,7 @@ async function createStoreFixture(db: AppDatabase) {
 
 async function withPhase3Db(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-phase3-e2e-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);

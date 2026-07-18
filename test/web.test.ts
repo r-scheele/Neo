@@ -22,7 +22,7 @@ import {
 } from "../src/commerce";
 import { createAffiliateCampaign, createAffiliateLink, attributionEventsForOrder } from "../src/affiliates";
 import { createCreatorProfile } from "../src/creators";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createAppServer } from "../src/dev-server";
 import { canTransitionReturnCaseStatus, resolveReturnCase } from "../src/disputes";
 import type { RuntimeEnv } from "../src/env";
@@ -3117,7 +3117,7 @@ test("Sendbox callback verifies its callback token and processes duplicate track
 const testEnv: RuntimeEnv = {
   APP_ENV: "test",
   APP_URL: "http://127.0.0.1:3000",
-  DATABASE_URL: "file::memory:",
+  DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/neo_test",
   RUN_LIVE_INTEGRATION_TESTS: false,
   MOCK_WHATSAPP_PROVIDER: true,
   MOCK_PAYMENT_PROVIDER: true,
@@ -3409,7 +3409,7 @@ function extractCsrfToken(html: string): string {
 
 async function withWebDb(fn: (db: AppDatabase) => void | Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-web-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);
@@ -3422,7 +3422,7 @@ async function withWebDb(fn: (db: AppDatabase) => void | Promise<void>): Promise
 
 async function withWebDbAsync(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-web-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);

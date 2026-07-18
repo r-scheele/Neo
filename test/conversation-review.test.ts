@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { approvedConversationRegressionFixtures, conversationFailureLayerClusters, createOpenAiConversationQualityReviewer, gradeConversationDecisions, gradingSelectionReasons, ingestApprovedConversationRegressions } from "../src/conversation-review";
-import { openDatabase, runMigrations } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
 import { emptyCommerceSessionState, type ConversationReviewCase } from "../src/conversation-state";
 import { createMockWhatsAppSignature, ingestWhatsAppWebhook, type ConversationPlan, type ConversationPlanner } from "../src/whatsapp";
 
@@ -103,7 +103,7 @@ test("risk grading always selects corrections, repeated failures, consequential 
 });
 
 test("automated grading enforces provider cost ceilings and bounded cross-run retries", async () => {
-  const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const plan: ConversationPlan = {

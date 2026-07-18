@@ -325,7 +325,7 @@ export async function searchPublishedProducts(db: AppDatabase, query: string, li
     return [];
   }
 
-  // ponytail: in-memory ranking is fine until catalogue size needs SQLite FTS.
+  // ponytail: in-memory ranking is fine until catalogue size needs PostgreSQL full-text search.
   const rows = await db.query<ProductSearchRow>(
       `SELECT
         products.*,

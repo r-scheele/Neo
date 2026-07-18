@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, testPostgresDatabaseUrl, runMigrations, type AppDatabase } from "../src/db";
 import { AmbiguousProviderError } from "../src/durable-queue";
 import { postPayoutTransferJournal, recipientSettlementBalance, settlementNegativeBalance } from "../src/finance/ledger";
 import { createOrderFromVariant, getOrder, requestOrderRefundByBuyer, transitionOrderStatus, type OrderRecord } from "../src/orders";
@@ -168,16 +168,16 @@ test("durably receives a signed adjustment before any money state is processed",
   });
 });
 
-const postgresUrl = process.env.NEO_TEST_POSTGRES_URL;
-test("Postgres serializes duplicate signed chargeback application across workers", { skip: !postgresUrl }, async () => {
+const postgresUrl = testPostgresDatabaseUrl();
+test("Postgres serializes duplicate signed chargeback application across workers", async () => {
   const schema = `neo_adjustment_${crypto.randomUUID().replaceAll("-", "")}`;
-  const first = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: false });
+  const first = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
   let second: AppDatabase | undefined;
   try {
     await runMigrations(first);
     const fixture = await seedFixture(first);
     const confirmed = await confirmFixturePayment(first, fixture.order);
-    second = openDatabase(postgresUrl!, { schema, dropSchemaOnClose: true });
+    second = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
     const event = adjustmentEvent(confirmed.payment, { eventId: `postgres-chargeback-${confirmed.payment.id}`, providerCaseReference: `postgres-case-${confirmed.payment.id}`, adjustmentType: "chargeback", status: "lost", amount: confirmed.payment.amount });
     const outcomes = await Promise.all([
       processPaymentAdjustmentEvent(first, { provider: "mock", event }),
@@ -203,7 +203,7 @@ type Fixture = {
 
 async function withAdjustmentFixture(fn: (db: AppDatabase, fixture: Fixture) => Promise<void>) {
   const directory = mkdtempSync(join(tmpdir(), "neo-payment-adjustment-"));
-  const db = openDatabase(`file:${join(directory, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const fixture = await seedFixture(db);

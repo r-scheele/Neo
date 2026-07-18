@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce";
-import { openDatabase, runMigrations } from "../src/db";
+import { openTestDatabase, runMigrations } from "../src/db";
 import { envSourceFromDotEnv } from "../src/env";
 import {
   createMockWhatsAppSignature,
@@ -20,7 +20,7 @@ const planner = createOpenAiConversationPlanner({
   model: env.AI_DRAFT_MODEL,
   requestTimeoutMs: 30_000,
 });
-const db = openDatabase(":memory:", { sqlitePurpose: "isolated-test", useTestPostgresOverride: false });
+const db = openTestDatabase();
 let sequence = 0;
 
 async function ingest(phoneNumber: string, body: string) {

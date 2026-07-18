@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { auditLogsForEntity } from "../src/audit";
 import { createUser } from "../src/commerce";
-import { openDatabase, runMigrations } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
 import {
   assignSupportCase,
   getSupportCase,
@@ -17,7 +17,7 @@ import {
 } from "../src/support";
 
 test("support cases pause automation, preserve a resume checkpoint, enforce ownership, and resume explicitly", async () => {
-  const db = openDatabase("file::memory:", { useTestPostgresOverride: false, sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const buyer = await createUser(db, { phoneNumber: "+2348000000401", roles: ["buyer"] });

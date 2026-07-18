@@ -1,6 +1,3 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -14,7 +11,7 @@ import {
   updateMerchantStatus,
   updateMerchantVerificationStatus,
 } from "../src/commerce";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 
 test("creates user, address, merchant, and store records", async () => {
   await withDatabaseAsync(async (db) => {
@@ -128,14 +125,12 @@ test("applies migrations idempotently", async () => {
 });
 
 async function withDatabaseAsync(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "neo-sqlite-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);
     await fn(db);
   } finally {
     await db.close();
-    rmSync(dir, { recursive: true, force: true });
   }
 }

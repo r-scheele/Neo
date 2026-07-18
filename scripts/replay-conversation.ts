@@ -20,7 +20,7 @@ if (args.session) {
   const env = envSourceFromDotEnv();
   const databaseUrl = env.DATABASE_URL?.trim() || env.POSTGRES_DATABASE_URL?.trim();
   if (!databaseUrl) throw new Error("DATABASE_URL or POSTGRES_DATABASE_URL is required for export.");
-  const db = openDatabase(databaseUrl, { useTestPostgresOverride: false });
+  const db = openDatabase(databaseUrl);
   try {
     const trace = await loadConversationReplayTrace(db, args.session);
     writePrivateJson(args.out, trace);

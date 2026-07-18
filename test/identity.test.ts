@@ -6,12 +6,12 @@ import test from "node:test";
 
 import { auditLogsForEntity } from "../src/audit";
 import { createMerchant, createUser, getMerchant } from "../src/commerce";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { activePayoutAccountForMerchant, confirmMerchantPayoutAccount, decryptMerchantPayoutAccountNumber, mockIdentityProvider, payoutAccountsForMerchant, submitMerchantPayoutAccount } from "../src/identity";
 
 test("seller resolves and confirms a masked payout account without granting full merchant verification", async () => {
   const dir = mkdtempSync(join(tmpdir(), "neo-identity-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const user = await createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
@@ -41,7 +41,7 @@ test("seller resolves and confirms a masked payout account without granting full
 
 test("payout account confirmation is merchant scoped and replacement is single-active", async () => {
   const dir = mkdtempSync(join(tmpdir(), "neo-identity-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     const user = await createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });

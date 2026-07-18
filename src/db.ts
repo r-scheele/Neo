@@ -26,21 +26,26 @@ const MIGRATIONS_DIR = resolve(process.cwd(), "db/migrations");
 export type OpenDatabaseOptions = {
   schema?: string;
   dropSchemaOnClose?: boolean;
-  useTestPostgresOverride?: boolean;
-  sqlitePurpose?: "isolated-test" | "migration-source";
 };
 
 export function openDatabase(databaseUrl: string = runtimeDatabaseUrl(), options: OpenDatabaseOptions = {}): AppDatabase {
-  if (isPostgresDatabaseUrl(databaseUrl)) {
-    return new PostgresDatabase(databaseUrl, options.schema ?? process.env.NEO_TEST_POSTGRES_SCHEMA, options.dropSchemaOnClose);
+  if (!isPostgresDatabaseUrl(databaseUrl)) throw new Error("PostgreSQL is required for application and test databases.");
+  return new PostgresDatabase(databaseUrl, options.schema ?? process.env.NEO_TEST_POSTGRES_SCHEMA, options.dropSchemaOnClose);
+}
+
+export function testPostgresDatabaseUrl(): string {
+  const databaseUrl = process.env.NEO_TEST_POSTGRES_URL?.trim() || process.env.POSTGRES_DATABASE_URL?.trim();
+  if (!databaseUrl || !isPostgresDatabaseUrl(databaseUrl)) {
+    throw new Error("NEO_TEST_POSTGRES_URL or POSTGRES_DATABASE_URL must identify a PostgreSQL test database.");
   }
-  const testPostgresUrl = process.env.NEO_TEST_POSTGRES_URL?.trim();
-  if (options.useTestPostgresOverride !== false && testPostgresUrl) {
-    return new PostgresDatabase(testPostgresUrl, `neo_test_${crypto.randomUUID().replaceAll("-", "")}`, true);
-  }
-  if (!options.sqlitePurpose) {
-    throw new Error("SQLite is restricted to isolated tests and explicit migration-source reads.");
-  }
+  return databaseUrl;
+}
+
+export function openTestDatabase(): AppDatabase {
+  return new PostgresDatabase(testPostgresDatabaseUrl(), `neo_test_${crypto.randomUUID().replaceAll("-", "")}`, true);
+}
+
+export function openMigrationSourceDatabase(databaseUrl: string): AppDatabase {
   return new SqliteDatabase(databasePathFromUrl(databaseUrl));
 }
 

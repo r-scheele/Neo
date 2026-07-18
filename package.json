@@ -11,12 +11,14 @@
     "start": "tsx src/dev-server.ts",
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --import tsx --test-reporter=spec \"test/**/*.test.ts\"",
+    "test": "npm run db:test:ensure && npm run test:postgres",
+    "db:test:ensure": "if [ -z \"${NEO_TEST_POSTGRES_URL:-}\" ] && [ -z \"${POSTGRES_DATABASE_URL:-}\" ]; then npm run db:start; fi",
+    "db:start": "docker inspect neo-postgres-test >/dev/null 2>&1 || docker run -d --name neo-postgres-test --restart unless-stopped -e POSTGRES_USER=neo -e POSTGRES_PASSWORD=neo -e POSTGRES_DB=neo_test -p 127.0.0.1:5432:5432 postgres:17-alpine >/dev/null; docker start neo-postgres-test >/dev/null; for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do if docker exec neo-postgres-test pg_isready -U neo -d neo_test >/dev/null 2>&1; then docker exec neo-postgres-test psql -U neo -d neo_test -tAc \"SELECT 1 FROM pg_database WHERE datname='neo'\" | grep -q 1 || docker exec neo-postgres-test createdb -U neo neo; exit 0; fi; sleep 1; done; exit 1",
     "docs:check": "node --import tsx scripts/check-documentation.ts",
     "ai:smoke:openai": "node --import tsx scripts/openai-planner-smoke.ts",
-    "ai:smoke:conversation": "node --import tsx scripts/openai-conversation-smoke.ts",
+    "ai:smoke:conversation": "npm run db:test:ensure && NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --import tsx scripts/openai-conversation-smoke.ts",
     "ai:eval:openai": "node --import tsx scripts/openai-planner-eval.ts",
-    "ai:benchmark:baseline": "node --import tsx scripts/assistant-quality-baseline.ts",
+    "ai:benchmark:baseline": "npm run db:test:ensure && NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --import tsx scripts/assistant-quality-baseline.ts",
     "ai:replay:conversation": "node --import tsx scripts/replay-conversation.ts",
     "ai:backfill:shadow": "node --import tsx scripts/backfill-conversation-shadow.ts",
     "ai:review:conversations": "node --import tsx scripts/review-conversations.ts",
@@ -35,7 +37,7 @@
     "db:migrate": "node --import tsx src/migrate.ts",
     "db:migrate:postgres": "node --import tsx src/migrate-postgres.ts",
     "db:copy:postgres": "node --import tsx scripts/copy-sqlite-to-postgres.ts",
-    "test:postgres": "NEO_TEST_POSTGRES_URL=${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test} node --test --test-concurrency=1 --import tsx --test-reporter=spec \"test/**/*.test.ts\""
+    "test:postgres": "NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --test --test-concurrency=1 --import tsx --test-reporter=spec \"test/**/*.test.ts\""
   },
   "devDependencies": {
     "@types/node": "latest",

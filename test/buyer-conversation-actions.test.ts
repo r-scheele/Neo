@@ -13,7 +13,7 @@ import { reexecuteConversationReplayTrace } from "../src/conversation-replay-run
 import { createConversationActionReplayBinding, createConversationReplayEnvelope, CONVERSATION_CONTEXT_SCHEMA_VERSION, CONVERSATION_REPLAY_SCHEMA_VERSION, CONVERSATION_RUNTIME_VERSION } from "../src/conversation-replay";
 import { GROUNDED_RESPONSE_COMPOSER_VERSION } from "../src/conversation-response";
 import { emptyCommerceSessionState } from "../src/conversation-state";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createGroupDeal } from "../src/group-deals";
 import { getPendingAction, PendingActionError } from "../src/pending-actions";
 import { createConversationDecisionTrace, type ConversationPlan } from "../src/whatsapp";
@@ -388,7 +388,7 @@ function withoutEnvelopeIntegrity(turn: ReturnType<typeof createConversationRepl
 
 async function withDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-buyer-group-action-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
   try {
     await runMigrations(db);
     await fn(db);

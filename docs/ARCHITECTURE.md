@@ -4,7 +4,7 @@
 
 Neo is a WhatsApp-first conversational-commerce service built as one Node.js/TypeScript application. It combines a signed webhook API, deterministic commerce services, provider adapters, a public landing page, buyer fallback pages, seller dashboards, and operations/admin pages.
 
-Postgres is the runtime in local, test, and production environments. SQLite is available only through explicit isolated-test and migration-source adapters. The [architecture audit](audits/neo-conversational-commerce-architecture-audit.md) remains the prioritized production-hardening backlog.
+Postgres is the only database for local, test, and production environments. Tests use disposable PostgreSQL schemas; SQLite remains available only to the historical one-way migration-source reader. The [architecture audit](audits/neo-conversational-commerce-architecture-audit.md) remains the prioritized production-hardening backlog.
 
 Safety Programme Phases 0, 1, and 2 are complete. Consequential WhatsApp `place_order` actions are staged and explicitly confirmed, verified callbacks plus provider commands cross durable inbox/outbox boundaries, and Postgres provides ordered conversation processing through an async-only database contract.
 
@@ -140,7 +140,7 @@ Important invariants:
 Current limitations:
 
 - Process-local health counters are not yet durable telemetry; this remains Phase 4 work.
-- SQLite is not an application runtime; isolated tests and SQLite-to-Postgres migration-source reads must opt in explicitly.
+- SQLite is not an application or test runtime; only the historical SQLite-to-Postgres migration-source reader can open it.
 - The current financial ledger posts balanced capture allocations, provider-clearing assets, owner payables, Neo revenue, completion releases, immutable reversals, controlled provider-confirmed payout transfers, refunds/chargebacks, reserves, and negative-balance recovery. Protected recipient verification, durable financial callbacks, provider polling, admin evidence history, immutable provider-versus-ledger periods, owned divergence cases, balanced recovery proof, and payout blocking are implemented. Live hosted verification, payout transfer, refund delivery, and the remaining continuous event/ageing/payable/SLO reconciliation are not certified, so production money movement remains disabled.
 
 ## Provider strategy
@@ -202,14 +202,13 @@ npm run env:check
 npm run typecheck
 npm run docs:check
 npm test
-npm run test:postgres
 npm audit --omit=dev
 ```
 
-CI runs isolated SQLite tests plus a real Postgres migration and full parity job. Runtime environment validation accepts Postgres only. Live planner/provider checks are separate because they need secrets and can contact external systems.
+The normal local and CI gate runs the complete suite on PostgreSQL 17. Local `npm test` starts the Docker database when no test URL is supplied, and every fixture gets a disposable schema; there are no database-specific skips. Runtime environment validation accepts Postgres only. Live planner/provider checks are separate because they need secrets and can contact external systems.
 
-Phase 2 passes a 292-test corpus: 289 isolated SQLite tests plus strict full-suite Postgres parity including the three Postgres-only cases. It adds canonical numbered SQL, `SKIP LOCKED` claims, advisory conversation, payout-account, payout-row, privacy-request, seller-waitlist, and Meta-catalogue synchronization locks, compare-and-swap state, duplicate/late-event handling, shared rate limits, guarded inventory reservation, database-enforced payout and canonical waitlist-phone uniqueness, single-active payout-account, and one-open privacy-request invariants, two-web/two-worker database load coverage, and verified SQLite-to-Postgres copy tooling.
+The original Phase 2 closure established canonical numbered SQL, `SKIP LOCKED` claims, advisory conversation, payout-account, payout-row, privacy-request, seller-waitlist, and Meta-catalogue synchronization locks, compare-and-swap state, duplicate/late-event handling, shared rate limits, guarded inventory reservation, database-enforced payout and canonical waitlist-phone uniqueness, single-active payout-account, one-open privacy-request invariants, two-web/two-worker database load coverage, and verified historical SQLite-to-Postgres copy tooling. The current 526-test corpus now runs entirely on PostgreSQL.
 
 Twenty-seven runtime slices now use the async contract. The latest slice ports seller-waitlist phone/direct reads and consented join/deduplication writes. A canonical-phone advisory lock and conflict-safe insert preserve one lead across simultaneous local/international number representations. Duplicate signup refreshes raw phone, source, consent text, and update time while retaining status and creation history. Public web and test callers await the ported APIs, the existing 200/201/error responses remain stable, and the async-only lifecycle runs with every legacy statement method disabled.
 
-The final Phase 2 closure ports the audit-log reader, migration runner, scripts, fixtures, and all test setup to the async contract; removes `prepare`, `exec`, `legacyTransaction`, and `runInTransaction`; replaces the blocking Postgres worker bridge with promise-based worker messages; and requires explicit SQLite purpose. Sortable UUIDs preserve deterministic append order when timestamps tie. Two-connection Postgres tests continue to prove one-time auth claims and single-active payout-account confirmation.
+The final Phase 2 closure ports the audit-log reader, migration runner, scripts, fixtures, and all test setup to the async contract; removes `prepare`, `exec`, `legacyTransaction`, and `runInTransaction`; and replaces the blocking Postgres worker bridge with promise-based worker messages. The later PostgreSQL-only test retirement removed the isolated SQLite adapter while preserving the explicit historical migration-source reader. Sortable UUIDs preserve deterministic append order when timestamps tie. Two-connection Postgres tests continue to prove one-time auth claims and single-active payout-account confirmation.

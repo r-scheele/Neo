@@ -15,7 +15,7 @@ import {
   updateCreatorPayoutAccountStatus,
   updateCreatorVerificationStatus,
 } from "../src/creators";
-import { openDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 
 test("creates a creator profile without requiring a merchant", async () => {
   await withCreatorDb(async (db) => {
@@ -157,7 +157,7 @@ test("creator handles are unique and validated", async () => {
 
 async function withCreatorDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-creators-"));
-  const db = openDatabase(`file:${join(dir, "test.sqlite")}`, { sqlitePurpose: "isolated-test" });
+  const db = openTestDatabase();
 
   try {
     await runMigrations(db);
