@@ -1,8 +1,21 @@
 import { randomUUID } from "node:crypto";
 
 import { formatNigerianPriceConstraint, stripNigerianPriceConstraint } from "./commerce-language";
+import {
+  COMMERCE_CONVERSATION_DOMAIN_ADAPTER_VERSION,
+  COMMERCE_CONVERSATION_TOOL_REGISTRATION,
+} from "./commerce-conversation-tools";
 import type { AppDatabase } from "./db";
 import type { GroundedBuyerDiscoveryResponse } from "./conversation-response";
+import {
+  applyDomainPlannerDecision,
+  createDomainSessionState,
+  defineDomainConversationContract,
+  synchronizeDomainSessionState,
+  validateDomainToolExecution,
+} from "./platform/domain-conversation";
+
+export const COMMERCE_SESSION_STATE_SCHEMA_VERSION = "neo-commerce-session-state-v1" as const;
 
 export const CONVERSATION_INTENT_TYPES = [
   "search_products",
@@ -21,6 +34,10 @@ export const CONVERSATION_INTENT_TYPES = [
   "read_seller_customers",
   "read_seller_workspace_status",
   "read_seller_products",
+  "seller_attention_reads",
+  "buyer_order_history_reads",
+  "buyer_reorder_action",
+  "buyer_saved_intent_management",
   "seller_registration_action",
   "seller_product_publication_action",
   "seller_order_fulfilment_action",
@@ -52,6 +69,14 @@ export const CONVERSATION_TOOL_NAMES = [
   "accept_checkout_quote",
   "create_order",
   "get_order_status",
+  "get_seller_attention_summary",
+  "list_buyer_orders",
+  "get_reorder_candidate",
+  "create_reorder_cart",
+  "list_buyer_saved_intents",
+  "save_buyer_intent",
+  "remove_buyer_saved_intent",
+  "set_buyer_notification_consent",
   "list_seller_orders",
   "get_seller_order",
   "get_seller_payout_summary",
@@ -158,6 +183,19 @@ export type CommerceSessionState = {
   updatedAt: string;
 };
 
+export type CommerceSessionStateUpdate = {
+  recommendations?: Array<{ productId: string }>;
+  selected?: { variantId: string };
+  cartItem?: ConversationCartItem;
+  cartItems?: ConversationCartItem[];
+  cartId?: string;
+  cartVersion?: number;
+  activeGoals?: CommerceSessionState["activeGoals"];
+  confirmedAction?: string;
+  resolvedQuestions?: string[];
+  now: string;
+};
+
 export type ConversationDecisionTrace = {
   id: string;
   providerResponseId?: string;
@@ -243,7 +281,27 @@ export type ConversationReviewCase = {
   createdAt: string;
 };
 
+export const COMMERCE_CONVERSATION_STATE_CONTRACT = defineDomainConversationContract<
+  "commerce",
+  CommerceSessionState,
+  ConversationDecisionTrace,
+  CommerceSessionStateUpdate
+>({
+  schemaVersion: "neo-domain-conversation-contract-v1",
+  domain: "commerce",
+  adapterVersion: COMMERCE_CONVERSATION_DOMAIN_ADAPTER_VERSION,
+  plannerContractVersion: "neo-whatsapp-conversation-plan-v2",
+  stateSchemaVersion: COMMERCE_SESSION_STATE_SCHEMA_VERSION,
+  createState: createCommerceSessionState,
+  reduceDecision: reduceCommerceConversationDecision,
+  synchronizeState: synchronizeCommerceState,
+});
+
 export function emptyCommerceSessionState(now: string): CommerceSessionState {
+  return createDomainSessionState(COMMERCE_CONVERSATION_STATE_CONTRACT, now);
+}
+
+function createCommerceSessionState(now: string): CommerceSessionState {
   return {
     buyer: { activeProductIds: [], cart: [], requestedVariants: [] },
     activeGoals: [],
@@ -257,7 +315,15 @@ export function applyConversationDecision(
   trace: ConversationDecisionTrace,
   now: string,
 ): CommerceSessionState {
-  const next = structuredClone(current ?? emptyCommerceSessionState(now));
+  return applyDomainPlannerDecision(COMMERCE_CONVERSATION_STATE_CONTRACT, current, trace, now);
+}
+
+function reduceCommerceConversationDecision(
+  current: CommerceSessionState | undefined,
+  trace: ConversationDecisionTrace,
+  now: string,
+): CommerceSessionState {
+  const next = structuredClone(current ?? createCommerceSessionState(now));
   next.buyer.activeProductIds ??= [];
   next.buyer.cart ??= [];
   next.buyer.requestedVariants ??= [];
@@ -311,18 +377,14 @@ export function applyConversationDecision(
 
 export function syncCommerceSessionState(
   state: CommerceSessionState,
-  input: {
-    recommendations?: Array<{ productId: string }>;
-    selected?: { variantId: string };
-    cartItem?: ConversationCartItem;
-    cartItems?: ConversationCartItem[];
-    cartId?: string;
-    cartVersion?: number;
-    activeGoals?: CommerceSessionState["activeGoals"];
-    confirmedAction?: string;
-    resolvedQuestions?: string[];
-    now: string;
-  },
+  input: CommerceSessionStateUpdate,
+): CommerceSessionState {
+  return synchronizeDomainSessionState(COMMERCE_CONVERSATION_STATE_CONTRACT, state, input);
+}
+
+function synchronizeCommerceState(
+  state: CommerceSessionState,
+  input: CommerceSessionStateUpdate,
 ): CommerceSessionState {
   const next = structuredClone(state);
   if (input.recommendations) next.buyer.activeProductIds = unique(input.recommendations.map((item) => item.productId));
@@ -374,13 +436,7 @@ export function validateRequiredTools(
   required: ConversationToolName[],
   executed: ConversationToolName[],
 ): { required: ConversationToolName[]; executed: ConversationToolName[]; missing: ConversationToolName[] } {
-  const requiredUnique = unique(required);
-  const executedUnique = unique(executed);
-  return {
-    required: requiredUnique,
-    executed: executedUnique,
-    missing: requiredUnique.filter((tool) => !executedUnique.includes(tool)),
-  };
+  return validateDomainToolExecution(COMMERCE_CONVERSATION_TOOL_REGISTRATION, required, executed);
 }
 
 export function detectConversationFailures(input: {

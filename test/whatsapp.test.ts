@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -11,6 +11,8 @@ import { createCreatorProfile } from "../src/creators";
 import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import type { DeliveryMode } from "../src/durable-queue";
 import { createGroupDeal } from "../src/group-deals";
+import { DELIVERY_ADDRESS_FLOW_KEY, DELIVERY_ADDRESS_FLOW_START_SCREEN, DELIVERY_ADDRESS_FLOW_VERSION, PAYMENT_METHOD_FLOW_KEY, PAYMENT_METHOD_FLOW_START_SCREEN, PAYMENT_METHOD_FLOW_VERSION, WhatsAppFlowContractError } from "../src/whatsapp-flow-contracts";
+import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken, WhatsAppFlowTokenError } from "../src/whatsapp-flow-token";
 import {
   type CatalogueAiProvider,
   createMockWhatsAppSignature,
@@ -36,6 +38,7 @@ import { initiatePayment, mockPaymentProvider, paymentForOrder, type PaymentProv
 import { privacyDeletionRequestForPhone } from "../src/privacy";
 import { reviewForOrder } from "../src/reviews";
 import { latestPendingShipmentQuote, mockLogisticsProvider, shipmentForOrder, type LogisticsProvider } from "../src/shipments";
+import type { UploadStorage } from "../src/uploads";
 import { assignSupportCase, isHumanSupportRequest, openSupportCaseForSession, resumeSupportCase, supportCaseEvents } from "../src/support";
 import { conversationFailureClusters, pendingConversationReviewCases } from "../src/conversation-state";
 import type { ConversationReadPlanResult, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerProductDraftToolFact } from "../src/conversation-plan";
@@ -99,6 +102,28 @@ test("Meta WhatsApp provider verifies and parses inbound text webhooks", () => {
   assert.equal(event.body, "Register my shop");
 });
 
+test("Meta WhatsApp provider parses native document and static-location messages", () => {
+  const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone" });
+  const envelope = (message: Record<string, unknown>) => JSON.stringify({
+    object: "whatsapp_business_account",
+    entry: [{ changes: [{ field: "messages", value: { messages: [message] } }] }],
+  });
+  const document = provider.parseInboundWebhook(envelope({
+    id: "wamid.document-1", from: "2348012345678", type: "document",
+    document: { id: "media-document-1", filename: "payment-receipt.pdf", mime_type: "application/pdf", sha256: "hash" },
+  }));
+  assert.equal(document.messageType, "document");
+  assert.equal(document.body, "payment-receipt.pdf");
+  assert.deepEqual(document.media, { id: "media-document-1", kind: "document", mimeType: "application/pdf", fileName: "payment-receipt.pdf", sha256: "hash" });
+
+  const location = provider.parseInboundWebhook(envelope({
+    id: "wamid.location-1", from: "2348012345678", type: "location",
+    location: { latitude: 6.5244, longitude: 3.3792, name: "Delivery gate", address: "Lagos, Nigeria" },
+  }));
+  assert.equal(location.messageType, "location");
+  assert.deepEqual(location.location, { latitude: 6.5244, longitude: 3.3792, name: "Delivery gate", address: "Lagos, Nigeria" });
+});
+
 test("Meta WhatsApp status callbacks are recognized as signed non-message events", () => {
   const statusBody = JSON.stringify({
     object: "whatsapp_business_account",
@@ -149,6 +174,103 @@ test("Meta WhatsApp provider sends outbound text through Graph messages API", as
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("Meta WhatsApp provider sends native documents and locations through Graph", async () => {
+  const originalFetch = globalThis.fetch;
+  const payloads: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (_url, init) => {
+    payloads.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return new Response(JSON.stringify({ messages: [{ id: `wamid.outbound-${payloads.length}` }] }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone" });
+    await provider.sendMessage({
+      toPhoneNumber: "+2348012345678", messageType: "document", mediaUrl: "https://files.example/receipt.pdf",
+      fileName: "receipt.pdf", body: "Your receipt",
+    });
+    await provider.sendMessage({
+      toPhoneNumber: "+2348012345678", messageType: "location",
+      location: { latitude: 6.5244, longitude: 3.3792, name: "Neo pickup", address: "Lagos" },
+    });
+    assert.deepEqual(payloads[0]?.document, { link: "https://files.example/receipt.pdf", caption: "Your receipt", filename: "receipt.pdf" });
+    assert.deepEqual(payloads[1]?.location, { latitude: 6.5244, longitude: 3.3792, name: "Neo pickup", address: "Lagos" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Meta WhatsApp media download authenticates both reads and enforces the declared digest", async () => {
+  const originalFetch = globalThis.fetch;
+  const bytes = Buffer.from("signed receipt evidence");
+  const digest = createHash("sha256").update(bytes).digest("base64");
+  const calls: Array<{ url: string; authorization?: string }> = [];
+  let mediaUrl = "https://lookaside.fbsbx.com/whatsapp_business/attachments/receipt";
+  globalThis.fetch = (async (url, init) => {
+    calls.push({ url: String(url), authorization: (init?.headers as Record<string, string> | undefined)?.authorization });
+    if (String(url).endsWith("/v25.0/media-1")) {
+      return new Response(JSON.stringify({ url: mediaUrl, mime_type: "application/pdf", file_size: bytes.length, sha256: digest }), { status: 200 });
+    }
+    return new Response(bytes, { status: 200, headers: { "content-type": "application/pdf" } });
+  }) as typeof fetch;
+  try {
+    const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone", graphApiVersion: "v25.0" });
+    const file = await provider.downloadMedia!({ id: "media-1", kind: "document", fileName: "receipt.pdf" });
+    assert.equal(file.data.equals(bytes), true);
+    assert.equal(file.contentType, "application/pdf");
+    assert.deepEqual(calls.map((call) => call.authorization), ["Bearer token", "Bearer token"]);
+    mediaUrl = "http://127.0.0.1/private";
+    await assert.rejects(() => provider.downloadMedia!({ id: "media-1", kind: "document", fileName: "receipt.pdf" }), /approved HTTPS host/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("buyer can attach a WhatsApp payment document without the receipt being treated as payment confirmation", async () => {
+  await withWhatsAppDb(async (db) => {
+    const buyer = await createUser(db, { phoneNumber: "+2348023456789", roles: ["buyer"] });
+    const owner = await createUser(db, { phoneNumber: "+2348044444444", roles: ["merchant_owner"] });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Receipt Store", category: "general", whatsappNumber: owner.phoneNumber, status: "active" });
+    const store = await createStore(db, { merchantId: merchant.id, name: "Receipt Store", slug: "receipt-store", status: "active" });
+    const product = await createProduct(db, { storeId: store.id, title: "Receipt Item", category: "general", basePrice: 10_000_00 });
+    const variant = await createProductVariant(db, { productId: product.id, sku: "RECEIPT-ITEM", name: "Default", price: 10_000_00, initialStock: 2 });
+    await publishProduct(db, product.id);
+    const address = await createAddress(db, { userId: buyer.id, recipientName: "Receipt Buyer", phoneNumber: buyer.phoneNumber, line1: "1 Buyer Road", city: "Ikeja", state: "Lagos" });
+    const order = await createOrderFromVariant(db, { buyerId: buyer.id, merchantId: merchant.id, storeId: store.id, productVariantId: variant.id, quantity: 1, deliveryAddressId: address.id, actor: { actorType: "user", actorId: buyer.id } });
+    const payment = await initiatePayment(db, { orderId: order.id, actor: { actorType: "user", actorId: buyer.id } });
+    const sessionId = "native-payment-document-session";
+    const current = new Date().toISOString();
+    await db.execute(
+      `INSERT INTO chat_sessions
+       (id, channel, user_id, phone_number, role_context, current_intent, state, metadata_json, started_at, last_message_at,
+        conversation_identity, platform_conversation_id, state_version, state_schema_version, automation_status)
+       VALUES ($1, 'whatsapp', $2, $3, 'buyer', 'buyer_discovery', 'buyer_order_payment_pending', $4, $5, $6, $7, $8, 0, 1, 'active')`,
+      [sessionId, buyer.id, buyer.phoneNumber, JSON.stringify({ buyerDiscovery: { step: "ordered", orderId: order.id, orderNumber: order.orderNumber, paymentId: payment.id } }), current, current, `whatsapp:${buyer.phoneNumber}`, sessionId],
+    );
+    const stored = new Map<string, Buffer>();
+    const uploadStorage: UploadStorage = {
+      async get(key) { return stored.get(key)!; },
+      async put(key, file) { stored.set(key, file.data); },
+      async remove(key) { stored.delete(key); },
+    };
+    const provider: WhatsAppProvider = {
+      ...mockWhatsAppProvider,
+      async downloadMedia(media) {
+        assert.equal(media.kind, "document");
+        return { data: Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF"), contentType: "application/pdf", fileName: "receipt.pdf" };
+      },
+    };
+    const rawBody = JSON.stringify({
+      eventId: "native-payment-document", providerMessageId: "native-payment-document", fromPhoneNumber: buyer.phoneNumber,
+      messageType: "document", body: "receipt.pdf", media: { id: "meta-media-receipt", kind: "document", mimeType: "application/pdf", fileName: "receipt.pdf" }, rawPayload: {},
+    });
+    const result = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), provider, uploadStorage, identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY });
+    assert.equal(result.session.state, "buyer_payment_receipt_pending_review");
+    assert.match(result.outboundMessage?.body ?? "", /evidence only.*remains unconfirmed/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payment_receipts WHERE payment_id = $1", [payment.id]))?.count, 1);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM payments WHERE id = $1", [payment.id]))?.status, "pending");
+    assert.equal(stored.size, 1);
+  });
 });
 
 test("Meta WhatsApp provider sends outbound interactive list messages through Graph messages API", async () => {
@@ -275,12 +397,13 @@ test("Meta WhatsApp provider parses native catalog orders and Flow completions",
     context: { referred_product: { catalog_id: "catalog-1", product_retailer_id: "SKU-1" } },
   }));
   const order = provider.parseInboundWebhook(wrap({ id: "wamid.order", from: "2349074721412", type: "order", order: { catalog_id: "catalog-1", product_items: [{ product_retailer_id: "SKU-1", quantity: 2, item_price: 45000, currency: "NGN" }] } }));
-  const flow = provider.parseInboundWebhook(wrap({ id: "wamid.flow", from: "2349074721412", type: "interactive", interactive: { type: "nfm_reply", nfm_reply: { response_json: JSON.stringify({ flow_type: "address", recipient_name: "Ada", line1: "1 Main Street", city: "Lekki", state: "Lagos" }) } } }));
+  const flow = provider.parseInboundWebhook(wrap({ id: "wamid.flow", from: "2349074721412", type: "interactive", interactive: { type: "nfm_reply", nfm_reply: { response_json: JSON.stringify({ flow_type: "address", flow_token: "address:session:variant", recipient_name: "Ada", line1: "1 Main Street", city: "Lekki", state: "Lagos" }) } } }));
 
   assert.deepEqual(enquiry.referredProduct, { catalogId: "catalog-1", retailerId: "SKU-1" });
   assert.equal(order.messageType, "order");
   assert.deepEqual(order.catalogOrder, { catalogId: "catalog-1", items: [{ retailerId: "SKU-1", quantity: 2, itemPrice: 45000, currency: "NGN" }] });
   assert.equal(flow.body, "flow completed");
+  assert.equal(flow.flowResponse?.flow_token, "address:session:variant");
   assert.equal(flow.flowResponse?.recipient_name, "Ada");
 });
 
@@ -1552,8 +1675,8 @@ test("seller can request optional verification without sending NIN in WhatsApp",
 
     assert.equal(requested.session.state, "seller_verification_pending");
     assert.equal(merchant?.verificationStatus, "pending");
-    assert.match(requested.outboundMessage?.body ?? "", /protected provider flow/i);
-    assert.match(requested.outboundMessage?.body ?? "", /never send BVN, NIN/i);
+    assert.match(requested.outboundMessage?.body ?? "", /inside the signed Flow/i);
+    assert.match(requested.outboundMessage?.body ?? "", /No BVN is required/i);
     assert.doesNotMatch(requested.outboundMessage?.body ?? "", /send your name and NIN/i);
   });
 });
@@ -1658,7 +1781,7 @@ test("seller workspace status revalidates ownership without creating or mutating
   });
 });
 
-test("seller verification routes to a hosted provider and never stores submitted identity numbers", async () => {
+test("seller verification opens a signed WhatsApp Flow and direct identity submissions are discarded", async () => {
   await withWhatsAppDb(async (db) => {
     const ingest = (event: Record<string, unknown>) => {
       const rawBody = JSON.stringify(event);
@@ -1667,14 +1790,17 @@ test("seller verification routes to a hosted provider and never stores submitted
         signature: createMockWhatsAppSignature(rawBody),
         conversationPlanner: testConversationPlanner({ intent: "seller_registration", roleContext: "seller" }),
         appUrl: "https://app.example.test",
+        verificationFlowId: "seller-identity-flow-test",
+        identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
       });
     };
     const opened = await ingest({ eventId: "verify-flow-open", providerMessageId: "verify-flow-open", fromPhoneNumber: "+2348019191919", messageType: "text", body: "Verify my shop" });
-    const openPayload = opened.outboundMessage?.rawPayload as { interactive?: { type?: string; url?: string } };
-    assert.equal(openPayload.interactive?.type, "cta_url");
-    assert.equal(openPayload.interactive?.url, "https://app.example.test/seller/payout-verification");
-    assert.match(opened.outboundMessage?.body ?? "", /account numbers, OTPs, provider tokens/i);
-    assert.match(opened.outboundMessage?.body ?? "", /did not contact a provider or move money/i);
+    const openPayload = opened.outboundMessage?.rawPayload as { interactive?: { type?: string; flowId?: string; flowToken?: string } };
+    assert.equal(openPayload.interactive?.type, "flow");
+    assert.equal(openPayload.interactive?.flowId, "seller-identity-flow-test");
+    assert.match(openPayload.interactive?.flowToken ?? "", /^wft1\.ey/);
+    assert.match(opened.outboundMessage?.body ?? "", /Enter the NIN only inside the signed Flow/i);
+    assert.match(opened.outboundMessage?.body ?? "", /No BVN is required/i);
     const openDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; response_composition_json: string }>("SELECT required_tools_json, tool_results_json, semantic_delta_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [opened.message.id]);
     assert.deepEqual(JSON.parse(openDecision!.required_tools_json), ["open_seller_protected_handoff"]);
     assert.equal(JSON.parse(openDecision!.semantic_delta_json).goal.type, "seller_protected_handoff_action");
@@ -2300,6 +2426,8 @@ test("native catalog cart stages address and quote until its one-time action is 
         conversationPlanner: planner,
         metaCatalogId: "catalog-1",
         addressFlowId: "flow-address",
+        paymentFlowId: "flow-payment",
+        paymentProvider: { ...mockPaymentProvider, name: "paystack" },
         logisticsProvider: mockLogisticsProvider,
         appUrl: "https://shopwithneo.com",
         identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
@@ -2316,29 +2444,122 @@ test("native catalog cart stages address and quote until its one-time action is 
       eventId: "native-cart", providerMessageId: "native-cart", fromPhoneNumber: "+2348022222299", messageType: "order", body: "catalog order",
       catalogOrder: { catalogId: "catalog-1", items: [{ retailerId: variant.sku, quantity: 2 }] },
     });
-    const cartPayload = cart.outboundMessage?.rawPayload as { interactive?: { type?: string; flowId?: string } };
+    const cartPayload = cart.outboundMessage?.rawPayload as { interactive?: { type?: string; flowId?: string; flowToken?: string; screen?: string } };
     assert.equal(cart.session.state, "buyer_order_address_pending");
     assert.equal(cartPayload.interactive?.type, "flow");
     assert.equal(cartPayload.interactive?.flowId, "flow-address");
+    assert.equal(cartPayload.interactive?.screen, DELIVERY_ADDRESS_FLOW_START_SCREEN);
+    const buyerCart = await db.queryOne<{ id: string }>("SELECT id FROM carts WHERE buyer_id = $1 AND status = 'active'", [cart.session.userId]);
+    assert.ok(buyerCart);
+    const flowToken = cartPayload.interactive?.flowToken;
+    assert.ok(flowToken);
+    assert.ok(flowToken.startsWith("wft1."));
+    const flowClaims = verifyWhatsAppFlowToken({
+      token: flowToken,
+      secret: ACTION_REPLAY_ATTESTATION_KEY,
+      expected: {
+        tenantId: "neo",
+        domain: "commerce",
+        flowKey: DELIVERY_ADDRESS_FLOW_KEY,
+        flowVersion: DELIVERY_ADDRESS_FLOW_VERSION,
+        screen: DELIVERY_ADDRESS_FLOW_START_SCREEN,
+        actorUserId: cart.session.userId!,
+        chatSessionId: cart.session.id,
+        subjectType: "cart",
+        subjectId: buyerCart.id,
+      },
+    });
+    assert.equal(flowClaims.expiresAt, new Date(Date.parse(flowClaims.issuedAt) + 30 * 60 * 1_000).toISOString());
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+    const validFlowResponse = {
+      flow_type: DELIVERY_ADDRESS_FLOW_KEY,
+      flow_version: DELIVERY_ADDRESS_FLOW_VERSION,
+      screen: DELIVERY_ADDRESS_FLOW_START_SCREEN,
+      flow_token: flowToken,
+      recipient_name: "Ada Nwosu",
+      line1: "1 Admiralty Way",
+      city: "Lekki",
+      state: "Lagos",
+      landmark: "Near the mall",
+    };
+
+    const { schemaVersion: _schemaVersion, ...signedClaims } = flowClaims;
+    void _schemaVersion;
+    const invalidTokens: Array<[string, string, string]> = [
+      ["cross-session", issueWhatsAppFlowToken({ secret: ACTION_REPLAY_ATTESTATION_KEY, claims: { ...signedClaims, chatSessionId: "another-session" } }), "token_binding_mismatch"],
+      ["actor-drift", issueWhatsAppFlowToken({ secret: ACTION_REPLAY_ATTESTATION_KEY, claims: { ...signedClaims, actorUserId: "another-buyer" } }), "token_binding_mismatch"],
+      ["subject-drift", issueWhatsAppFlowToken({ secret: ACTION_REPLAY_ATTESTATION_KEY, claims: { ...signedClaims, subjectId: "another-cart" } }), "token_binding_mismatch"],
+      ["expired", issueWhatsAppFlowToken({ secret: ACTION_REPLAY_ATTESTATION_KEY, claims: { ...signedClaims, issuedAt: "2026-07-18T00:00:00.000Z", expiresAt: "2026-07-18T00:30:00.000Z" } }), "expired_token"],
+    ];
+    const messageCountBeforeInvalidTokens = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count;
+    for (const [suffix, invalidToken, code] of invalidTokens) {
+      await assert.rejects(
+        () => ingest({
+          eventId: `native-address-${suffix}`,
+          providerMessageId: `native-address-${suffix}`,
+          fromPhoneNumber: "+2348022222299",
+          messageType: "interactive",
+          body: "flow completed",
+          flowResponse: { ...validFlowResponse, flow_token: invalidToken },
+        }),
+        (error) => error instanceof WhatsAppFlowTokenError && error.code === code,
+      );
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count, messageCountBeforeInvalidTokens);
+    }
 
     const staged = await ingest({
       eventId: "native-address", providerMessageId: "native-address", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: "flow completed",
-      flowResponse: { flow_type: "address", recipient_name: "Ada Nwosu", line1: "1 Admiralty Way", city: "Lekki", state: "Lagos", landmark: "Near the mall" },
+      flowResponse: validFlowResponse,
     });
     const action = await db.queryOne<{ id: string; payload_digest: string; status: string }>("SELECT id, payload_digest, status FROM pending_actions");
     assert.ok(action);
-    assert.equal(staged.session.state, "buyer_order_confirmation_pending");
+    assert.equal(staged.session.state, "buyer_payment_method_pending");
     assert.equal(staged.order, undefined);
     assert.equal(staged.payment, undefined);
     assert.equal(action.status, "awaiting_confirmation");
-    assert.match(staged.outboundMessage?.body ?? "", /2 × Black Leather Loafer/);
-    assert.match(staged.outboundMessage?.body ?? "", /Standard delivery/);
-    assert.match(staged.outboundMessage?.body ?? "", /Total: NGN 92,500\.00/);
+    const paymentPayload = staged.outboundMessage?.rawPayload as { interactive?: { type?: string; flowId?: string; flowToken?: string; screen?: string } };
+    assert.equal(paymentPayload.interactive?.type, "flow");
+    assert.equal(paymentPayload.interactive?.flowId, "flow-payment");
+    assert.equal(paymentPayload.interactive?.screen, PAYMENT_METHOD_FLOW_START_SCREEN);
+    const paymentFlowToken = paymentPayload.interactive?.flowToken;
+    assert.ok(paymentFlowToken);
+    const paymentClaims = verifyWhatsAppFlowToken({
+      token: paymentFlowToken,
+      secret: ACTION_REPLAY_ATTESTATION_KEY,
+      expected: {
+        tenantId: "neo",
+        domain: "commerce",
+        flowKey: PAYMENT_METHOD_FLOW_KEY,
+        flowVersion: PAYMENT_METHOD_FLOW_VERSION,
+        screen: PAYMENT_METHOD_FLOW_START_SCREEN,
+        actorUserId: staged.session.userId!,
+        chatSessionId: staged.session.id,
+        subjectType: "pending_action",
+        subjectId: action.id,
+        pendingActionId: action.id,
+      },
+    });
+    assert.equal(Date.parse(paymentClaims.expiresAt) - Date.parse(paymentClaims.issuedAt) <= 15 * 60 * 1_000, true);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+
+    await assert.rejects(
+      () => ingest({
+        eventId: "native-payment-card", providerMessageId: "native-payment-card", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: "flow completed",
+        flowResponse: { flow_type: PAYMENT_METHOD_FLOW_KEY, flow_version: PAYMENT_METHOD_FLOW_VERSION, screen: PAYMENT_METHOD_FLOW_START_SCREEN, flow_token: paymentFlowToken, payment_method: "card" },
+      }),
+      (error) => error instanceof WhatsAppFlowContractError && error.code === "invalid_response_field",
+    );
+    const paymentSelected = await ingest({
+      eventId: "native-payment", providerMessageId: "native-payment", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: "flow completed",
+      flowResponse: { flow_type: PAYMENT_METHOD_FLOW_KEY, flow_version: PAYMENT_METHOD_FLOW_VERSION, screen: PAYMENT_METHOD_FLOW_START_SCREEN, flow_token: paymentFlowToken, payment_method: "bank_transfer" },
+    });
+    assert.equal(paymentSelected.session.state, "buyer_order_confirmation_pending");
+    assert.match(paymentSelected.outboundMessage?.body ?? "", /2 × Black Leather Loafer/);
+    assert.match(paymentSelected.outboundMessage?.body ?? "", /Standard delivery/);
+    assert.match(paymentSelected.outboundMessage?.body ?? "", /Total: NGN 92,500\.00/);
 
     const generic = await ingest({ eventId: "native-generic-confirm", providerMessageId: "native-generic-confirm", fromPhoneNumber: "+2348022222299", messageType: "text", body: "yes" });
     assert.equal(generic.session.state, "buyer_order_confirmation_pending");
@@ -2363,6 +2584,27 @@ test("native catalog cart stages address and quote until its one-time action is 
     assert.ok(completed.order?.cartId);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM carts WHERE id = $1", [completed.order?.cartId]))?.status, "converted");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM whatsapp_flow_submissions WHERE flow_type = 'address' AND status = 'staged_pending_confirmation'"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM whatsapp_flow_submissions WHERE flow_type = 'payment_method' AND status = 'staged_pending_confirmation'"))?.count, 1);
+    const flowSubmission = await db.queryOne<{ flow_token: string; payload_redacted_json: string }>(
+      "SELECT flow_token, payload_redacted_json FROM whatsapp_flow_submissions WHERE provider_message_id = 'native-address'",
+    );
+    assert.equal(flowSubmission?.flow_token, digestWhatsAppFlowToken(flowToken));
+    assert.equal((JSON.parse(flowSubmission?.payload_redacted_json ?? "{}") as { flow_token?: string }).flow_token, "[REDACTED FLOW TOKEN]");
+    const paymentFlowSubmission = await db.queryOne<{ flow_token: string; payload_redacted_json: string }>(
+      "SELECT flow_token, payload_redacted_json FROM whatsapp_flow_submissions WHERE provider_message_id = 'native-payment'",
+    );
+    assert.equal(paymentFlowSubmission?.flow_token, digestWhatsAppFlowToken(paymentFlowToken));
+    assert.equal((JSON.parse(paymentFlowSubmission?.payload_redacted_json ?? "{}") as { flow_token?: string }).flow_token, "[REDACTED FLOW TOKEN]");
+    const persistedInbound = await db.queryOne<{ raw_payload: string; payload_json: string }>(
+      `SELECT messages.raw_payload, webhooks.payload_json
+       FROM message_events messages
+       JOIN whatsapp_webhook_events webhooks ON webhooks.message_event_id = messages.id
+       WHERE messages.provider_message_id = 'native-address'`,
+    );
+    assert.ok(persistedInbound);
+    assert.doesNotMatch(persistedInbound.raw_payload, /wft1\./);
+    assert.doesNotMatch(persistedInbound.payload_json, /wft1\./);
+    assert.match(persistedInbound.raw_payload, /REDACTED SECRET/);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [action.id]))?.status, "completed");
     const completedDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string }>(
       "SELECT required_tools_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
@@ -2387,6 +2629,42 @@ test("native catalog cart stages address and quote until its one-time action is 
     const replayDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [replay.message.id]);
     assert.ok(replayDecision);
     assert.deepEqual((JSON.parse(replayDecision.tool_results_json) as { missing: string[] }).missing, ["create_order", "initiate_payment"]);
+  });
+});
+
+test("WF-00 rejects unknown delivery-address contract input before message or domain persistence", async () => {
+  await withWhatsAppDb(async (db) => {
+    const fixture = await stageNativeCheckout(db);
+    const before = {
+      messages: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count,
+      webhooks: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM whatsapp_webhook_events"))?.count,
+      submissions: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM whatsapp_flow_submissions"))?.count,
+      pendingActions: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM pending_actions"))?.count,
+      orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+      payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+    };
+    const base = { recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos" };
+    const cases: Array<[string, Record<string, string>, string]> = [
+      ["unknown-key", { ...base, flow_type: "mystery_flow" }, "unknown_flow_key"],
+      ["unknown-version", { ...base, flow_type: DELIVERY_ADDRESS_FLOW_KEY, flow_version: "2" }, "unsupported_flow_version"],
+      ["unknown-screen", { ...base, flow_type: DELIVERY_ADDRESS_FLOW_KEY, flow_version: DELIVERY_ADDRESS_FLOW_VERSION, screen: "OTHER_SCREEN" }, "unknown_flow_screen"],
+      ["unknown-field", { ...base, flow_type: DELIVERY_ADDRESS_FLOW_KEY, flow_version: DELIVERY_ADDRESS_FLOW_VERSION, screen: DELIVERY_ADDRESS_FLOW_START_SCREEN, injected_order_id: "order-other" }, "unknown_response_field"],
+    ];
+
+    for (const [suffix, flowResponse, code] of cases) {
+      await assert.rejects(
+        () => fixture.ingest({ eventId: `wf00-${suffix}`, providerMessageId: `wf00-${suffix}`, fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: "flow completed", flowResponse }),
+        (error) => error instanceof WhatsAppFlowContractError && error.code === code,
+      );
+      assert.deepEqual({
+        messages: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count,
+        webhooks: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM whatsapp_webhook_events"))?.count,
+        submissions: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM whatsapp_flow_submissions"))?.count,
+        pendingActions: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM pending_actions"))?.count,
+        orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
+        payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
+      }, before);
+    }
   });
 });
 
@@ -2713,6 +2991,10 @@ test("native catalogue carts create one confirmed same-shop multi-item order and
     assert.equal(followup.session.state, "buyer_order_address_pending");
     assert.match(followup.outboundMessage?.body ?? "", /received your cart: 3 units across 2 products/i);
     assert.doesNotMatch(followup.outboundMessage?.body ?? "", /what product should I look for|clarify what you mean/i);
+    const legacyVariantId = (followup.session.metadata as {
+      buyerDiscovery?: { pendingCatalogOrder?: { variantId?: string } };
+    }).buyerDiscovery?.pendingCatalogOrder?.variantId;
+    assert.ok(legacyVariantId);
 
     const staged = await ingest({
       eventId: "multi-address",
@@ -2720,7 +3002,14 @@ test("native catalogue carts create one confirmed same-shop multi-item order and
       fromPhoneNumber: phone,
       messageType: "interactive",
       body: "flow completed",
-      flowResponse: { flow_type: "address", recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos" },
+      flowResponse: {
+        flow_type: "address",
+        flow_token: `address:${followup.session.id}:${legacyVariantId}`,
+        recipient_name: "Ada Buyer",
+        line1: "1 Buyer Street",
+        city: "Lekki",
+        state: "Lagos",
+      },
     });
     const action = await db.queryOne<{ id: string; payload_digest: string; canonical_payload_json: string }>("SELECT id, payload_digest, canonical_payload_json FROM pending_actions WHERE status = 'awaiting_confirmation'");
     assert.ok(action);
@@ -2870,11 +3159,34 @@ test("confirmed checkout queues real-provider initialization even when direct de
     assert.equal(providerCalls, 0);
     assert.ok(confirmed.order && confirmed.payment);
     assert.match(confirmed.payment.providerReference, /^outbox:/);
-    assert.match(confirmed.outboundMessage?.body ?? "", /preparing the hosted payment link/i);
+    assert.match(confirmed.outboundMessage?.body ?? "", /preparing a temporary bank-transfer account/i);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [fixture.action!.id]))?.status, "completed");
-    const command = await db.queryOne<{ id: string; status: string; action_id: string }>("SELECT id, status, action_id FROM outbox_commands WHERE command_type = 'payment_initialize' AND aggregate_id = $1", [confirmed.order.id]);
+    const command = await db.queryOne<{ id: string; status: string; action_id: string; canonical_payload_json: string }>("SELECT id, status, action_id, canonical_payload_json FROM outbox_commands WHERE command_type = 'payment_initialize' AND aggregate_id = $1", [confirmed.order.id]);
     assert.deepEqual(command && { status: command.status, actionId: command.action_id }, { status: "pending", actionId: confirmed.payment.id });
+    assert.equal((JSON.parse(command?.canonical_payload_json ?? "{}") as { method?: string }).method, "bank_transfer");
     assert.equal((await getProductVariant(db, fixture.variant.id)).reservedQuantity, 2);
+  });
+});
+
+test("WhatsApp checkout fails closed instead of redirecting to an unsupported hosted payment provider", async () => {
+  await withWhatsAppDb(async (db) => {
+    let providerCalls = 0;
+    const hostedOnlyProvider: PaymentProvider = {
+      ...mockPaymentProvider,
+      name: "flutterwave",
+      initiatePayment() {
+        providerCalls += 1;
+        return { providerReference: "hosted-only", method: "payment_link", status: "pending", checkoutUrl: "https://hosted.example/pay" };
+      },
+    };
+    const fixture = await stageNativeCheckout(db, { paymentProvider: hostedOnlyProvider });
+    const result = await fixture.ingest({ eventId: "hosted-provider-blocked", providerMessageId: "hosted-provider-blocked", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId });
+
+    assert.equal(result.session.state, "buyer_payment_provider_unsupported");
+    assert.match(result.outboundMessage?.body ?? "", /will not redirect/i);
+    assert.equal(providerCalls, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
   });
 });
 
@@ -3863,11 +4175,13 @@ test("buyer can discover an active group deal through WhatsApp", async () => {
     const addressPrompt = await ingestGroupAction({ eventId: "wa-event-group-join", body: "join_group_deal:AIRFRY10" });
     assert.equal(addressPrompt.session.state, "buyer_group_deal_address_pending");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM group_deal_participants"))?.count, 0);
+    const groupAddressFlowToken = (addressPrompt.outboundMessage?.rawPayload as { interactive?: { flowToken?: string } } | undefined)?.interactive?.flowToken;
+    assert.ok(groupAddressFlowToken);
 
     const staged = await ingestGroupAction({
       eventId: "wa-event-group-address",
       body: "flow completed",
-      flowResponse: { flow_type: "address", recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos" },
+      flowResponse: { flow_type: "address", flow_token: groupAddressFlowToken, recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos" },
     });
     assert.equal(staged.session.state, "buyer_group_deal_confirmation_pending");
     const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE chat_session_id = $1 AND action_type = 'join_group_deal'", [staged.session.id]);
@@ -5891,13 +6205,15 @@ test("bounded cart and order references resume through support and tracking depe
     assert.equal(savedCartFact?.readyForAddress, true);
     assert.equal(resumedCartTools.results.find((result) => result.tool === "get_buyer_pending_checkout")?.result?.state, "not_started");
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [parentGoal.id]))?.status, "active");
+    const resumedAddressFlowToken = (resumedCart.outboundMessage?.rawPayload as { interactive?: { flowToken?: string } } | undefined)?.interactive?.flowToken;
+    assert.ok(resumedAddressFlowToken);
 
     const address = await ingest({
       eventId: "bounded-workflow-address",
       providerMessageId: "bounded-workflow-address",
       messageType: "interactive",
       body: "flow completed",
-      flowResponse: { flow_type: "address", recipient_name: "Ada Nwosu", line1: "1 Admiralty Way", city: "Lekki", state: "Lagos" },
+      flowResponse: { flow_type: "address", flow_token: resumedAddressFlowToken, recipient_name: "Ada Nwosu", line1: "1 Admiralty Way", city: "Lekki", state: "Lagos" },
     });
     assert.equal(address.session.state, "buyer_order_confirmation_pending");
     const pending = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'");
@@ -5972,6 +6288,40 @@ test("invalid WhatsApp webhook signature is rejected before persistence", async 
   });
 });
 
+test("shared WhatsApp location is bound to the signed delivery Flow and persisted with delivery instructions", async () => {
+  await withWhatsAppDb(async (db) => {
+    const fixture = await stageNativeCheckout(db);
+    assert.equal(fixture.cartResponse.session.state, "buyer_order_address_pending");
+    await db.execute("DELETE FROM pending_actions");
+    await db.execute("UPDATE chat_sessions SET state = $1, metadata_json = $2 WHERE id = $3", [
+      fixture.cartResponse.session.state,
+      JSON.stringify(fixture.cartResponse.session.metadata),
+      fixture.cartResponse.session.id,
+    ]);
+    const located = await fixture.ingest({
+      eventId: "native-location", providerMessageId: "native-location", fromPhoneNumber: fixture.buyerPhone,
+      messageType: "location", body: "Delivery gate", location: { latitude: 6.5244, longitude: 3.3792, name: "Delivery gate", address: "Lagos" },
+    });
+    assert.equal(located.session.state, "buyer_order_address_pending");
+    const flowToken = (located.outboundMessage?.rawPayload as { interactive?: { flowToken?: string } } | undefined)?.interactive?.flowToken;
+    assert.ok(flowToken);
+    const staged = await fixture.ingest({
+      eventId: "native-location-address", providerMessageId: "native-location-address", fromPhoneNumber: fixture.buyerPhone,
+      messageType: "interactive", body: "flow completed", flowResponse: {
+        flow_type: "address", flow_token: flowToken, recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos",
+        delivery_instructions: "Call at the gate", delivery_window: "afternoon",
+      },
+    });
+    assert.equal(staged.session.state, "buyer_order_confirmation_pending");
+    const pending = await db.queryOne<{ canonical_payload_json: string }>("SELECT canonical_payload_json FROM pending_actions WHERE status = 'awaiting_confirmation' ORDER BY created_at DESC, id DESC LIMIT 1");
+    const payload = JSON.parse(pending!.canonical_payload_json) as { stagedAddress: Record<string, unknown> };
+    assert.deepEqual(payload.stagedAddress, {
+      recipientName: "Ada Buyer", phoneNumber: fixture.buyerPhone, line1: "1 Buyer Street", city: "Lekki", state: "Lagos", country: "Nigeria",
+      latitude: 6.5244, longitude: 3.3792, deliveryInstructions: "Call at the gate", preferredDeliveryWindow: "afternoon",
+    });
+  });
+});
+
 async function assertWhatsAppProviderContract(provider: WhatsAppProvider): Promise<void> {
   const rawBody = mockInboundBody({ eventId: "wa-event-contract", providerMessageId: "wa-message-contract", body: "Register my shop" });
   const event = provider.parseInboundWebhook(rawBody);
@@ -6029,6 +6379,7 @@ async function ingestMockWhatsApp(
     assistantDialoguePolicyEnabled: options.assistantDialoguePolicyEnabled,
     assistantGroundedResponseEnabled: options.assistantGroundedResponseEnabled,
     identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
+    verificationFlowId: "seller-identity-flow-test",
     logisticsProvider: options.logisticsProvider,
     logisticsDeliveryMode: options.logisticsDeliveryMode,
     rawBody,
@@ -6122,7 +6473,9 @@ async function stageNativeCheckout(
   await ingest({ eventId: "safety-search", providerMessageId: "safety-search", fromPhoneNumber: buyerPhone, messageType: "text", body: "Safety loafer" });
   groundedResponseEnabled = options.assistantGroundedResponseEnabled ?? false;
   const cartResponse = await ingest({ eventId: "safety-cart", providerMessageId: "safety-cart", fromPhoneNumber: buyerPhone, messageType: "order", body: "catalog order", catalogOrder: { catalogId: "safety-catalog", items: [{ retailerId: variant.sku, quantity: 2 }] } });
-  const staged = await ingest({ eventId: "safety-address", providerMessageId: "safety-address", fromPhoneNumber: buyerPhone, messageType: "interactive", body: "flow completed", flowResponse: { flow_type: "address", recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos" } });
+  const addressFlowToken = (cartResponse.outboundMessage?.rawPayload as { interactive?: { flowToken?: string } } | undefined)?.interactive?.flowToken;
+  assert.ok(addressFlowToken);
+  const staged = await ingest({ eventId: "safety-address", providerMessageId: "safety-address", fromPhoneNumber: buyerPhone, messageType: "interactive", body: "flow completed", flowResponse: { flow_type: "address", flow_token: addressFlowToken, recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos" } });
   const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation' ORDER BY created_at DESC, id DESC LIMIT 1");
   return {
     action,

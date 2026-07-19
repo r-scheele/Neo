@@ -22,16 +22,24 @@ export type RuntimeEnv = {
   PUBLIC_WHATSAPP_PHONE_NUMBER?: string;
   CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED?: boolean;
   CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED?: boolean;
+  CLOSED_BETA_REAL_MONEY_ENABLED?: boolean;
   PAYOUT_TRANSFERS_ENABLED?: boolean;
   PAYMENT_REFUNDS_ENABLED?: boolean;
   ASSISTANT_DIALOGUE_POLICY_ENABLED?: boolean;
   ASSISTANT_GROUNDED_RESPONSE_ENABLED?: boolean;
+  RETENTION_SELLER_ATTENTION_ENABLED?: boolean;
+  RETENTION_POST_PURCHASE_ENABLED?: boolean;
+  RETENTION_REORDER_ENABLED?: boolean;
+  RETENTION_SAVED_INTENTS_ENABLED?: boolean;
+  RETENTION_ALERTS_ENABLED?: boolean;
+  RETENTION_PERSONALIZATION_ENABLED?: boolean;
   PROVIDER_CERTIFICATION_ENVIRONMENT?: string;
   META_CREDENTIAL_VERSION?: string;
   PAYMENT_CREDENTIAL_VERSION?: string;
   LOGISTICS_CREDENTIAL_VERSION?: string;
   UPLOAD_CREDENTIAL_VERSION?: string;
   PAYOUT_CREDENTIAL_VERSION?: string;
+  IDENTITY_CREDENTIAL_VERSION?: string;
   PROCESS_ROLE?: ProcessRole;
   WHATSAPP_DELIVERY_MODE?: ProviderDeliveryMode;
   PAYMENT_DELIVERY_MODE?: ProviderDeliveryMode;
@@ -41,9 +49,12 @@ export type RuntimeEnv = {
   MOCK_LOGISTICS_PROVIDER: boolean;
   MOCK_AI_PROVIDER: boolean;
   MOCK_IDENTITY_PROVIDER: boolean;
+  MOCK_NIN_PROVIDER?: boolean;
   MOCK_UPLOAD_PROVIDER: boolean;
   PAYMENT_PROVIDER?: string;
   IDENTITY_PROVIDER?: string;
+  NIN_PROVIDER?: string;
+  PAYOUT_PROVIDER?: string;
   LOGISTICS_PROVIDER?: string;
   AUTH_SESSION_SECRET?: string;
   AUTH_OTP_PEPPER?: string;
@@ -58,7 +69,11 @@ export type RuntimeEnv = {
   META_WHATSAPP_WEBHOOK_VERIFY_TOKEN?: string;
   META_COMMERCE_CATALOG_ID?: string;
   META_WHATSAPP_ADDRESS_FLOW_ID?: string;
+  META_WHATSAPP_PAYMENT_FLOW_ID?: string;
   META_WHATSAPP_VERIFICATION_FLOW_ID?: string;
+  DOJAH_APP_ID?: string;
+  DOJAH_PRIVATE_KEY?: string;
+  DOJAH_API_BASE_URL?: string;
   PAYSTACK_SECRET_KEY?: string;
   PAYSTACK_WEBHOOK_SECRET?: string;
   FLUTTERWAVE_SECRET_KEY?: string;
@@ -92,6 +107,7 @@ const BOOLEAN_FIELDS = [
   "MOCK_LOGISTICS_PROVIDER",
   "MOCK_AI_PROVIDER",
   "MOCK_IDENTITY_PROVIDER",
+  "MOCK_NIN_PROVIDER",
   "MOCK_UPLOAD_PROVIDER",
 ] as const;
 
@@ -103,6 +119,8 @@ const OPTIONAL_STRING_FIELDS = [
   "AUTH_OTP_PEPPER",
   "PAYMENT_PROVIDER",
   "IDENTITY_PROVIDER",
+  "NIN_PROVIDER",
+  "PAYOUT_PROVIDER",
   "LOGISTICS_PROVIDER",
   "PROVIDER_CERTIFICATION_ENVIRONMENT",
   "META_CREDENTIAL_VERSION",
@@ -110,6 +128,7 @@ const OPTIONAL_STRING_FIELDS = [
   "LOGISTICS_CREDENTIAL_VERSION",
   "UPLOAD_CREDENTIAL_VERSION",
   "PAYOUT_CREDENTIAL_VERSION",
+  "IDENTITY_CREDENTIAL_VERSION",
   "CLOSED_BETA_INVITE_TOKEN",
   "PUBLIC_WHATSAPP_PHONE_NUMBER",
   "META_APP_ID",
@@ -123,7 +142,10 @@ const OPTIONAL_STRING_FIELDS = [
   "META_WHATSAPP_WEBHOOK_VERIFY_TOKEN",
   "META_COMMERCE_CATALOG_ID",
   "META_WHATSAPP_ADDRESS_FLOW_ID",
+  "META_WHATSAPP_PAYMENT_FLOW_ID",
   "META_WHATSAPP_VERIFICATION_FLOW_ID",
+  "DOJAH_APP_ID",
+  "DOJAH_PRIVATE_KEY",
   "PAYSTACK_SECRET_KEY",
   "PAYSTACK_WEBHOOK_SECRET",
   "FLUTTERWAVE_SECRET_KEY",
@@ -153,6 +175,7 @@ const OPTIONAL_URL_FIELDS = [
   "MINIO_ENDPOINT",
   "SENDBOX_API_BASE_URL",
   "KWIK_API_BASE_URL",
+  "DOJAH_API_BASE_URL",
 ] as const;
 
 export const LIVE_INTEGRATION_SECRET_FIELDS = [
@@ -162,6 +185,7 @@ export const LIVE_INTEGRATION_SECRET_FIELDS = [
   "META_WHATSAPP_PHONE_NUMBER_ID",
   "META_WHATSAPP_WEBHOOK_VERIFY_TOKEN",
   "OPENAI_API_KEY",
+  "DOJAH_PRIVATE_KEY",
 ] as const;
 
 type OptionalStringField = (typeof OPTIONAL_STRING_FIELDS)[number];
@@ -197,9 +221,16 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const closedBetaSandboxLogisticsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED, false, "CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED", issues);
   const closedBetaSandboxPayoutsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED, false, "CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED", issues);
   const payoutTransfersEnabled = readBoolean(source.PAYOUT_TRANSFERS_ENABLED, false, "PAYOUT_TRANSFERS_ENABLED", issues);
+  const closedBetaRealMoneyEnabled = readBoolean(source.CLOSED_BETA_REAL_MONEY_ENABLED, false, "CLOSED_BETA_REAL_MONEY_ENABLED", issues);
   const paymentRefundsEnabled = readBoolean(source.PAYMENT_REFUNDS_ENABLED, false, "PAYMENT_REFUNDS_ENABLED", issues);
   const assistantDialoguePolicyEnabled = readBoolean(source.ASSISTANT_DIALOGUE_POLICY_ENABLED, false, "ASSISTANT_DIALOGUE_POLICY_ENABLED", issues);
   const assistantGroundedResponseEnabled = readBoolean(source.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false, "ASSISTANT_GROUNDED_RESPONSE_ENABLED", issues);
+  const retentionSellerAttentionEnabled = readBoolean(source.RETENTION_SELLER_ATTENTION_ENABLED, false, "RETENTION_SELLER_ATTENTION_ENABLED", issues);
+  const retentionPostPurchaseEnabled = readBoolean(source.RETENTION_POST_PURCHASE_ENABLED, false, "RETENTION_POST_PURCHASE_ENABLED", issues);
+  const retentionReorderEnabled = readBoolean(source.RETENTION_REORDER_ENABLED, false, "RETENTION_REORDER_ENABLED", issues);
+  const retentionSavedIntentsEnabled = readBoolean(source.RETENTION_SAVED_INTENTS_ENABLED, false, "RETENTION_SAVED_INTENTS_ENABLED", issues);
+  const retentionAlertsEnabled = readBoolean(source.RETENTION_ALERTS_ENABLED, false, "RETENTION_ALERTS_ENABLED", issues);
+  const retentionPersonalizationEnabled = readBoolean(source.RETENTION_PERSONALIZATION_ENABLED, false, "RETENTION_PERSONALIZATION_ENABLED", issues);
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
   const defaultDeliveryMode: ProviderDeliveryMode = appEnv === "production" ? "outbox" : "direct";
   const whatsappDeliveryMode = readEnum(source.WHATSAPP_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "WHATSAPP_DELIVERY_MODE", issues);
@@ -222,9 +253,16 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED: closedBetaSandboxLogisticsEnabled,
     CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED: closedBetaSandboxPayoutsEnabled,
     PAYOUT_TRANSFERS_ENABLED: payoutTransfersEnabled,
+    CLOSED_BETA_REAL_MONEY_ENABLED: closedBetaRealMoneyEnabled,
     PAYMENT_REFUNDS_ENABLED: paymentRefundsEnabled,
     ASSISTANT_DIALOGUE_POLICY_ENABLED: assistantDialoguePolicyEnabled,
     ASSISTANT_GROUNDED_RESPONSE_ENABLED: assistantGroundedResponseEnabled,
+    RETENTION_SELLER_ATTENTION_ENABLED: retentionSellerAttentionEnabled,
+    RETENTION_POST_PURCHASE_ENABLED: retentionPostPurchaseEnabled,
+    RETENTION_REORDER_ENABLED: retentionReorderEnabled,
+    RETENTION_SAVED_INTENTS_ENABLED: retentionSavedIntentsEnabled,
+    RETENTION_ALERTS_ENABLED: retentionAlertsEnabled,
+    RETENTION_PERSONALIZATION_ENABLED: retentionPersonalizationEnabled,
     PROCESS_ROLE: processRole,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
@@ -244,6 +282,17 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
 
   if (appEnv === "production" && !env.AUTH_SESSION_SECRET) {
     issues.push("AUTH_SESSION_SECRET is required when APP_ENV=production.");
+  }
+
+  if (env.META_WHATSAPP_ADDRESS_FLOW_ID && !env.AUTH_SESSION_SECRET) {
+    issues.push("META_WHATSAPP_ADDRESS_FLOW_ID requires AUTH_SESSION_SECRET so delivery-address Flow tokens are authenticated.");
+  }
+
+  if (env.META_WHATSAPP_PAYMENT_FLOW_ID && !env.AUTH_SESSION_SECRET) {
+    issues.push("META_WHATSAPP_PAYMENT_FLOW_ID requires AUTH_SESSION_SECRET so payment-method Flow tokens are authenticated.");
+  }
+  if (env.META_WHATSAPP_VERIFICATION_FLOW_ID && !env.AUTH_SESSION_SECRET) {
+    issues.push("META_WHATSAPP_VERIFICATION_FLOW_ID requires AUTH_SESSION_SECRET so seller-identity Flow tokens are authenticated.");
   }
 
   if (appEnv === "production" && env.AUTOMATED_COMMERCE_WRITES_ENABLED
@@ -268,20 +317,31 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     if (Boolean(env.CLOSED_BETA_INVITE_TOKEN) !== Boolean(env.PUBLIC_WHATSAPP_PHONE_NUMBER)) {
       issues.push("CLOSED_BETA_INVITE_TOKEN and PUBLIC_WHATSAPP_PHONE_NUMBER must be configured together.");
     }
-    if ((env.PAYMENT_PROVIDER ?? "paystack") !== "paystack" || !env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")) {
-      issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires Paystack test mode (PAYMENT_PROVIDER=paystack and a sk_test_ key).");
+    if ((env.PAYMENT_PROVIDER ?? "paystack") !== "paystack") {
+      issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires PAYMENT_PROVIDER=paystack.");
+    } else if (env.CLOSED_BETA_REAL_MONEY_ENABLED ? !env.PAYSTACK_SECRET_KEY?.startsWith("sk_live_") : !env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")) {
+      issues.push(env.CLOSED_BETA_REAL_MONEY_ENABLED
+        ? "CLOSED_BETA_REAL_MONEY_ENABLED requires a Paystack live secret key."
+        : "Closed beta requires a Paystack test key unless CLOSED_BETA_REAL_MONEY_ENABLED=true.");
     }
     if (env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED && env.LOGISTICS_PROVIDER !== "manual") {
       issues.push("CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED requires LOGISTICS_PROVIDER=manual so a real courier cannot be contacted accidentally.");
     }
-    if (env.PAYOUT_TRANSFERS_ENABLED && !env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED) {
-      issues.push("Closed-beta payout transfers require CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=true until a live payout adapter is configured.");
+    if (env.CLOSED_BETA_REAL_MONEY_ENABLED && (env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED || env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED)) {
+      issues.push("Real-money beta cannot enable sandbox logistics or sandbox payouts.");
+    }
+    if (env.PAYOUT_TRANSFERS_ENABLED && !env.CLOSED_BETA_REAL_MONEY_ENABLED && !env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED) {
+      issues.push("Closed-beta payout transfers require either CLOSED_BETA_REAL_MONEY_ENABLED=true or CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=true.");
     }
   }
 
   if (appEnv === "production" && env.PAYOUT_TRANSFERS_ENABLED
-    && !(env.CLOSED_BETA_PROVIDER_WRITES_ENABLED && env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED)) {
-    issues.push("PAYOUT_TRANSFERS_ENABLED cannot be enabled until a live payout transfer provider is configured and certified.");
+    && !(env.CLOSED_BETA_PROVIDER_WRITES_ENABLED && (env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED || env.CLOSED_BETA_REAL_MONEY_ENABLED))) {
+    issues.push("PAYOUT_TRANSFERS_ENABLED requires the closed-beta provider boundary and an explicit sandbox or real-money mode.");
+  }
+  if (appEnv === "production" && env.PAYOUT_TRANSFERS_ENABLED && env.CLOSED_BETA_REAL_MONEY_ENABLED
+    && ((env.PAYOUT_PROVIDER ?? "paystack") !== "paystack" || !env.PAYSTACK_SECRET_KEY?.startsWith("sk_live_"))) {
+    issues.push("Real payout transfers require PAYOUT_PROVIDER=paystack and a Paystack live secret key.");
   }
   if (appEnv === "production" && (env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED || env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED)
     && !env.CLOSED_BETA_PROVIDER_WRITES_ENABLED) {
@@ -323,6 +383,15 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
       issues.push(`IDENTITY_PROVIDER must be paystack, received ${env.IDENTITY_PROVIDER}.`);
     } else if (!env.PAYSTACK_SECRET_KEY) {
       issues.push("MOCK_IDENTITY_PROVIDER=false requires PAYSTACK_SECRET_KEY.");
+    }
+  }
+
+  if (!env.MOCK_NIN_PROVIDER) {
+    if ((env.NIN_PROVIDER ?? "dojah") !== "dojah") {
+      issues.push(`NIN_PROVIDER must be dojah, received ${env.NIN_PROVIDER}.`);
+    } else {
+      if (!env.DOJAH_APP_ID) issues.push("NIN_PROVIDER=dojah requires DOJAH_APP_ID.");
+      if (!env.DOJAH_PRIVATE_KEY) issues.push("NIN_PROVIDER=dojah requires DOJAH_PRIVATE_KEY.");
     }
   }
 
@@ -368,7 +437,13 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
       requireCredentialVersion(env.LOGISTICS_CREDENTIAL_VERSION, "LOGISTICS_CREDENTIAL_VERSION", issues);
     }
     requireCredentialVersion(env.UPLOAD_CREDENTIAL_VERSION, "UPLOAD_CREDENTIAL_VERSION", issues);
+    requireCredentialVersion(env.IDENTITY_CREDENTIAL_VERSION, "IDENTITY_CREDENTIAL_VERSION", issues);
     if (env.PAYOUT_TRANSFERS_ENABLED) requireCredentialVersion(env.PAYOUT_CREDENTIAL_VERSION, "PAYOUT_CREDENTIAL_VERSION", issues);
+    if (!env.MOCK_WHATSAPP_PROVIDER) {
+      if (!env.META_WHATSAPP_ADDRESS_FLOW_ID) issues.push("Production WhatsApp checkout requires META_WHATSAPP_ADDRESS_FLOW_ID.");
+      if (!env.META_WHATSAPP_PAYMENT_FLOW_ID) issues.push("Production WhatsApp checkout requires META_WHATSAPP_PAYMENT_FLOW_ID.");
+      if (!env.META_WHATSAPP_VERIFICATION_FLOW_ID) issues.push("Production seller verification requires META_WHATSAPP_VERIFICATION_FLOW_ID.");
+    }
   }
 
   if (runLiveIntegrationTests) {

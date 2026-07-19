@@ -9,8 +9,9 @@ import type { PayoutProvider } from "./payout-provider";
 import type { LogisticsProvider } from "./shipments";
 import type { UploadStorage } from "./uploads";
 import type { WhatsAppProvider } from "./whatsapp";
+import type { NinVerificationProvider } from "./nin-verification";
 
-export const PROVIDER_CAPABILITIES = ["whatsapp", "meta_catalogue", "payment", "refund", "logistics", "object_storage", "payout"] as const;
+export const PROVIDER_CAPABILITIES = ["whatsapp", "meta_catalogue", "payment", "refund", "logistics", "object_storage", "identity", "payout"] as const;
 export type ProviderCapability = (typeof PROVIDER_CAPABILITIES)[number];
 
 export const PROVIDER_CERTIFICATION_CHECKS = [
@@ -109,7 +110,7 @@ const STORAGE_CHECKS = new Set<ProviderCertificationCheckName>([
 const MAX_CERTIFICATION_AGE_MS = 90 * 24 * 60 * 60_000;
 
 export function requiredCertificationChecks(capability: ProviderCapability): ProviderCertificationCheckName[] {
-  return capability === "object_storage"
+  return capability === "object_storage" || capability === "identity"
     ? PROVIDER_CERTIFICATION_CHECKS.filter((check) => STORAGE_CHECKS.has(check))
     : [...PROVIDER_CERTIFICATION_CHECKS];
 }
@@ -276,7 +277,7 @@ export async function providerCertificationHealth(
   return health;
 }
 
-export function providerCertificationTargetsFromEnv(env: RuntimeEnv, providers: { whatsapp: string; payment: string; logistics: string; payout: string }): Record<ProviderCapability, ProviderCertificationTarget> {
+export function providerCertificationTargetsFromEnv(env: RuntimeEnv, providers: { whatsapp: string; payment: string; logistics: string; identity?: string; payout: string }): Record<ProviderCapability, ProviderCertificationTarget> {
   const environment = env.PROVIDER_CERTIFICATION_ENVIRONMENT ?? env.APP_ENV;
   const callbackBase = apiUrl(env);
   const paymentProvider = providers.payment;
@@ -290,7 +291,18 @@ export function providerCertificationTargetsFromEnv(env: RuntimeEnv, providers: 
     refund: target(environment, "refund", paymentProvider, `${paymentProvider}:refunds-v1`, paymentCredentialVersion, callback(callbackBase, `/webhooks/${paymentProvider}`)),
     logistics: target(environment, "logistics", logisticsProvider, `${logisticsProvider}:logistics-v1`, env.LOGISTICS_CREDENTIAL_VERSION ?? "unversioned", callback(callbackBase, `/webhooks/${logisticsProvider}`)),
     object_storage: target(environment, "object_storage", "minio", "minio-object-storage-v1", env.UPLOAD_CREDENTIAL_VERSION ?? "unversioned"),
-    payout: target(environment, "payout", providers.payout, `${providers.payout}:payouts-v1`, env.PAYOUT_CREDENTIAL_VERSION ?? "unversioned", callback(callbackBase, "/webhooks/payout")),
+    identity: target(environment, "identity", providers.identity ?? (env.MOCK_NIN_PROVIDER ? "mock" : env.NIN_PROVIDER ?? "dojah"), `${providers.identity ?? (env.NIN_PROVIDER ?? "dojah")}:nin-identity-v1`, env.IDENTITY_CREDENTIAL_VERSION ?? "unversioned"),
+    payout: target(environment, "payout", providers.payout, `${providers.payout}:payouts-v1`, env.PAYOUT_CREDENTIAL_VERSION ?? "unversioned", callback(callbackBase, providers.payout === "paystack" ? "/webhooks/paystack" : "/webhooks/payout")),
+  };
+}
+
+export function createCertifiedNinProvider(db: AppDatabase, provider: NinVerificationProvider, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy): NinVerificationProvider {
+  return {
+    name: provider.name,
+    async verifyNin(input) {
+      if (!input.subjectPhone || !await isClosedBetaPhoneAuthorized(db, closedBeta, input.subjectPhone)) await assertProviderCertification(db, gate);
+      return await provider.verifyNin(input);
+    },
   };
 }
 
@@ -322,6 +334,7 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
     name: provider.name,
     verifyWebhookSignature: (rawBody, signature) => provider.verifyWebhookSignature(rawBody, signature),
     parseInboundWebhook: (rawBody) => provider.parseInboundWebhook(rawBody),
+    downloadMedia: provider.downloadMedia ? (media) => provider.downloadMedia!(media) : undefined,
     async sendMessage(message) {
       if (!await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber)) await assertProviderCertification(db, gate);
       return await provider.sendMessage(message);

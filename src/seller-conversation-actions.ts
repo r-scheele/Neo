@@ -28,6 +28,7 @@ import { normalizeNigerianWhatsAppPhone } from "./phone";
 import { sellerCustomerForMerchant, sellerFollowUpBody, type SellerFollowUpTemplate } from "./customers";
 import { applySellerOrderAction, type SellerOrderActionIntent } from "./seller-orders";
 import { getShipmentQuote, latestPendingShipmentQuote, queueShipmentQuote, shipmentForOrder, type LogisticsProvider } from "./shipments";
+import { recordRetentionEvent } from "./retention";
 
 export const SELLER_ACTION_REPLAY_VERSION = "neo-seller-action-replay-v1" as const;
 
@@ -564,6 +565,16 @@ export async function queueSellerCustomerFollowUpAction(
     });
     const fact: SellerCustomerFollowUpActionFact = { authorization, merchantId, buyerId, template: input.template, commandId: command.id, commandKey, actionKey, deliveryState: "queued", messageBodyDigest: sha256(body), unrelatedBuyerSessionCreated: false };
     await transaction.execute("UPDATE conversation_action_receipts SET result_json = $1, status = 'completed', updated_at = $2 WHERE id = $3 AND status = 'processing'", [canonicalJson(fact), now, receiptId]);
+    await recordRetentionEvent(transaction, {
+      eventType: "seller_follow_up_queued",
+      sourceType: "conversation_action_receipt",
+      sourceId: receiptId,
+      idempotencyKey: `retention:seller-follow-up:${receiptId}`,
+      actorUserId,
+      merchantId,
+      properties: { template: input.template },
+      occurredAt: now,
+    });
     await insertAuditLogAsync(transaction, { actor: { actorType: "user", actorId: actorUserId }, action: "seller.customer_follow_up_queued", entityType: "user", entityId: buyerId, before: null, after: fact });
     return { fact, replayed: false, receiptId };
   }));

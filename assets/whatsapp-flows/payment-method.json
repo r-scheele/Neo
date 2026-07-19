@@ -1,0 +1,42 @@
+{
+  "version": "7.2",
+  "screens": [
+    {
+      "id": "PAYMENT_METHOD",
+      "title": "Payment",
+      "terminal": true,
+      "success": true,
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "Choose how to pay" },
+          { "type": "TextBody", "text": "Neo will create a temporary provider account and send the verified details in this WhatsApp chat after you confirm the order." },
+          {
+            "type": "RadioButtonsGroup",
+            "name": "payment_method",
+            "label": "Payment method",
+            "required": true,
+            "data-source": [
+              { "id": "bank_transfer", "title": "Pay with bank transfer" }
+            ]
+          },
+          { "type": "TextCaption", "text": "Do not enter card, bank-login, PIN, or OTP details. The payment provider confirms settlement to Neo." },
+          {
+            "type": "Footer",
+            "label": "Continue to order review",
+            "on-click-action": {
+              "name": "complete",
+              "payload": {
+                "flow_type": "payment_method",
+                "flow_key": "payment_method",
+                "flow_version": "1",
+                "screen": "PAYMENT_METHOD",
+                "payment_method": "${form.payment_method}"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

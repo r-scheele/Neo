@@ -1,4 +1,4 @@
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 import { createSortableId } from "./domain";
 import { parseNigerianPriceConstraint } from "./commerce-language";
@@ -28,6 +28,13 @@ import {
   type UserRecord,
 } from "./commerce";
 import { buyerOrderVerifyPath, createBuyerOrderAuthChallenge } from "./buyer-auth";
+import {
+  createReorderCart,
+  requestOrderSupportSubject,
+  type BuyerOrderSummary,
+  type ReorderCandidate,
+  type SupportCaseSubjectType,
+} from "./buyer-retention";
 import { sellerCustomerForMerchant, sellerCustomersForMerchant, type SellerCustomerRecord, type SellerFollowUpTemplate } from "./customers";
 import type { AppDatabase } from "./db";
 import type { DeliveryMode } from "./durable-queue";
@@ -114,6 +121,32 @@ import {
 } from "./conversation-response";
 import { groupDealPageByCode, type GroupDealPage } from "./group-deals";
 import { BuyerGroupDealActionError, confirmGroupDealParticipation, stageGroupDealParticipation } from "./buyer-conversation-actions";
+import {
+  DELIVERY_ADDRESS_FLOW_CONTRACT,
+  DELIVERY_ADDRESS_FLOW_KEY,
+  DELIVERY_ADDRESS_FLOW_START_SCREEN,
+  isDeliveryAddressFlowKey,
+  isPaymentMethodFlowKey,
+  isSellerIdentityFlowKey,
+  PAYMENT_METHOD_FLOW_CONTRACT,
+  PAYMENT_METHOD_FLOW_KEY,
+  PAYMENT_METHOD_FLOW_START_SCREEN,
+  SELLER_IDENTITY_FLOW_CONTRACT,
+  SELLER_IDENTITY_FLOW_KEY,
+  SELLER_IDENTITY_FLOW_START_SCREEN,
+  validateDeliveryAddressFlowResponse,
+  validatePaymentMethodFlowResponse,
+  WhatsAppFlowContractError,
+  type ValidatedDeliveryAddressFlowResponse,
+  type ValidatedPaymentMethodFlowResponse,
+  type WhatsAppFlowSubjectType,
+} from "./whatsapp-flow-contracts";
+import {
+  digestWhatsAppFlowToken,
+  issueWhatsAppFlowToken,
+  verifyWhatsAppFlowToken,
+  WhatsAppFlowTokenError,
+} from "./whatsapp-flow-token";
 import { executeSellerOrderFulfilmentAction, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction, type SellerOrderFulfilmentActionFact } from "./seller-conversation-actions";
 import {
   BuyerOrderRemedyError,
@@ -131,7 +164,7 @@ import {
   type CartRecord,
   type OrderRecord,
 } from "./orders";
-import { getPayment, initiatePayment, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "./payments";
+import { getPayment, initiatePayment, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, submitPaymentReceipt, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "./payments";
 import {
   PendingActionError,
   beginPendingActionExecution,
@@ -140,6 +173,7 @@ import {
   createPendingCancelOrderAction,
   createPendingPlaceOrderAction,
   createPendingRefundRequestAction,
+  getPendingAction,
   invalidatePendingAction,
   latestOpenPendingAction,
   parsePendingActionCancellation,
@@ -162,12 +196,15 @@ import { merchantPayoutReadSnapshot } from "./payouts";
 import { payoutEligibilityForOwner } from "./payout-verification";
 import { createPrivacyDeletionRequest, type PrivacyRequestRecord } from "./privacy";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
+import { rankPersonalisedDiscovery } from "./retention-personalization";
 import { createOrderReview, reviewForOrder, type ReviewRecord } from "./reviews";
 import { creatorForUser, type CreatorRecord } from "./creators";
 import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy, type SellerOrderActionIntent } from "./seller-orders";
 import { latestPendingShipmentQuote, quotePendingOrderDelivery, shipmentForOrder, type LogisticsProvider, type ShipmentRecord } from "./shipments";
 import { isHumanSupportRequest, openSupportCase, openSupportCaseForSession, type SupportCaseRecord } from "./support";
 import { productVariantIdForRetailerId, syncedMetaCatalogItems } from "./meta-commerce";
+import type { MerchantNinVerificationOutcome } from "./nin-verification";
+import { createPrivateUpload, privateUploadPath, removePrivateUpload, type UploadStorage } from "./uploads";
 import {
   CONVERSATION_INTENT_TYPES,
   CONVERSATION_STATE_PATHS,
@@ -201,7 +238,7 @@ export type ChatIntent =
   | "privacy_request"
   | "unknown";
 export type MessageDirection = "inbound" | "outbound";
-export type MessageType = "text" | "image" | "audio" | "interactive" | "template" | "flow" | "order";
+export type MessageType = "text" | "image" | "audio" | "document" | "location" | "interactive" | "template" | "flow" | "order";
 
 type ChatSessionRow = {
   id: string;
@@ -215,6 +252,7 @@ type ChatSessionRow = {
   started_at: string;
   last_message_at: string;
   conversation_identity: string | null;
+  platform_conversation_id: string | null;
   state_version: number;
   state_schema_version: number;
   automation_status: "active" | "paused";
@@ -267,7 +305,7 @@ type ProductCreationMetadata = {
 };
 
 type BuyerDiscoveryMetadata = {
-  step: "results" | "selected" | "address" | "confirm" | "ordered" | "paid";
+  step: "results" | "selected" | "address" | "payment" | "confirm" | "ordered" | "paid";
   query?: string;
   recommendations?: BuyerRecommendation[];
   selectedProductId?: string;
@@ -277,6 +315,7 @@ type BuyerDiscoveryMetadata = {
   paymentId?: string;
   paymentReference?: string;
   paymentExpiresAt?: string;
+  paymentMethod?: "bank_transfer";
   pendingCatalogOrder?: {
     cartId: string;
     cartVersion: number;
@@ -288,6 +327,7 @@ type BuyerDiscoveryMetadata = {
   };
   pendingActionId?: string;
   pendingGroupDealCode?: string;
+  pendingLocation?: { latitude: number; longitude: number; name?: string; address?: string };
 };
 
 type OrderTrackingMetadata = {
@@ -309,6 +349,12 @@ type SellerCustomersMetadata = {
   lastTemplate?: SellerFollowUpTemplate;
 };
 
+type BuyerRetentionMetadata = {
+  latestOrderId?: string;
+  latestOrderNumber?: string;
+  reorderCandidateToken?: string;
+};
+
 type ChatMetadata = {
   sellerRegistration?: SellerRegistrationMetadata;
   productCreation?: ProductCreationMetadata;
@@ -316,6 +362,7 @@ type ChatMetadata = {
   sellerCustomers?: SellerCustomersMetadata;
   buyerDiscovery?: BuyerDiscoveryMetadata;
   orderTracking?: OrderTrackingMetadata;
+  buyerRetention?: BuyerRetentionMetadata;
   commerceState?: CommerceSessionState;
 };
 
@@ -343,6 +390,8 @@ export type BuyerRecommendation = {
   merchantName: string;
   merchantVerificationStatus: CatalogueSearchResult["merchantVerificationStatus"];
   imageUrl?: string;
+  whySuggested?: string;
+  forgettableSavedIntentIds?: string[];
 };
 
 export type ChatSessionRecord = {
@@ -357,6 +406,7 @@ export type ChatSessionRecord = {
   startedAt: string;
   lastMessageAt: string;
   conversationIdentity: string;
+  platformConversationId: string;
   stateVersion: number;
   stateSchemaVersion: number;
   automationStatus: "active" | "paused";
@@ -394,6 +444,10 @@ export type WhatsAppInboundWebhookEvent = {
   referredProduct?: { catalogId: string; retailerId: string };
   catalogOrder?: { catalogId: string; items: { retailerId: string; quantity: number; itemPrice?: number; currency?: string }[] };
   flowResponse?: Record<string, string>;
+  location?: { latitude: number; longitude: number; name?: string; address?: string };
+  media?: { id: string; kind: "image" | "audio" | "document"; mimeType?: string; fileName?: string; sha256?: string };
+  identityVerificationRequestId?: string;
+  identityVerification?: MerchantNinVerificationOutcome;
   closedBetaInviteFingerprint?: string;
 };
 
@@ -451,7 +505,14 @@ export type WhatsAppOutboundMessage = {
   toPhoneNumber: string;
   messageType: MessageType;
   body?: string;
+  template?: {
+    name: string;
+    languageCode: string;
+    components?: Array<Record<string, unknown>>;
+  };
   mediaUrl?: string;
+  fileName?: string;
+  location?: { latitude: number; longitude: number; name?: string; address?: string };
   interactive?: WhatsAppInteractiveMessage;
   commandContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string };
 };
@@ -460,6 +521,8 @@ export type WhatsAppOutboundDelivery = {
   providerMessageId: string;
   rawPayload?: unknown;
 };
+
+export type WhatsAppDownloadedMedia = { data: Buffer; contentType: string; fileName: string; sha256?: string };
 
 type WhatsAppOutboundMessageContent = string | Omit<WhatsAppOutboundMessage, "toPhoneNumber">;
 
@@ -470,6 +533,7 @@ export type WhatsAppProvider = {
   verifyWebhookSignature(rawBody: string, signature: string | undefined): boolean;
   parseInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent;
   sendMessage(message: WhatsAppOutboundMessage): MaybePromise<WhatsAppOutboundDelivery>;
+  downloadMedia?(media: NonNullable<WhatsAppInboundWebhookEvent["media"]>): Promise<WhatsAppDownloadedMedia>;
 };
 
 export function isMetaWhatsAppNonMessageWebhook(rawBody: string): boolean {
@@ -574,7 +638,7 @@ const DEFAULT_OPENAI_REQUEST_TIMEOUT_MS = 10_000;
 export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v2" as const;
 export const CONVERSATION_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v2" as const;
 const ACTIVE_CONVERSATION_TTL_MS = 30 * 60 * 1_000;
-const MESSAGE_TYPES: MessageType[] = ["text", "image", "audio", "interactive", "template", "flow", "order"];
+const MESSAGE_TYPES: MessageType[] = ["text", "image", "audio", "document", "location", "interactive", "template", "flow", "order"];
 const CHAT_INTENTS: ChatIntent[] = ["seller_registration", "product_creation", "seller_payouts", "seller_orders", "seller_customers", "buyer_discovery", "order_tracking", "privacy_request", "unknown"];
 const CHAT_ROLE_CONTEXTS: ChatRoleContext[] = ["buyer", "seller", "unknown"];
 const CONVERSATION_REPLY_MODES: ConversationReplyMode[] = ["text", "button", "list", "cta_url"];
@@ -712,6 +776,10 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
       referredProduct: event.referredProduct,
       catalogOrder: event.catalogOrder,
       flowResponse: event.flowResponse,
+      location: event.location,
+      media: event.media,
+      identityVerificationRequestId: event.identityVerificationRequestId,
+      identityVerification: event.identityVerification,
       occurredAt: event.occurredAt,
       providerSequence: event.providerSequence,
       rawPayload: event.rawPayload ?? event,
@@ -720,7 +788,7 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
   sendMessage(message) {
     assertMessageType(message.messageType);
     required(message.toPhoneNumber, "Recipient phone number");
-    requireMessageContent(message.body, message.mediaUrl, message.interactive);
+    requireMessageContent(message.body, message.mediaUrl, message.interactive, message.location);
 
     return {
       providerMessageId: `mock_whatsapp_${randomUUID()}`,
@@ -730,6 +798,8 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
         messageType: message.messageType,
         body: outboundMessageBody(message),
         mediaUrl: message.mediaUrl,
+        fileName: message.fileName,
+        location: message.location,
         interactive: message.interactive,
       },
     };
@@ -784,6 +854,26 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
         providerMessageId: required(metaMessageId(payload), "Meta WhatsApp message id"),
         rawPayload: payload,
       };
+    },
+    async downloadMedia(media) {
+      const metadataResponse = await fetchWithTimeout(
+        `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(media.id)}`,
+        { headers: { authorization: `Bearer ${accessToken}` } },
+        requestTimeoutMs,
+      );
+      const metadata = await responseJsonOrText(metadataResponse);
+      if (!metadataResponse.ok) throw new Error(`Meta media metadata failed with HTTP ${metadataResponse.status}: ${metaErrorMessage(metadata)}`);
+      const record = recordValue(metadata);
+      const mediaUrl = assertMetaMediaUrl(required(stringValue(record?.url), "Meta media download URL"));
+      const contentType = required(stringValue(record?.mime_type) ?? media.mimeType, "Meta media content type");
+      const declaredSize = numberValue(record?.file_size);
+      if (declaredSize !== undefined && declaredSize > 5_000_000) throw new Error("WhatsApp media exceeds Neo's 5 MB private-upload limit.");
+      const mediaResponse = await fetchWithTimeout(mediaUrl, { headers: { authorization: `Bearer ${accessToken}` }, redirect: "error" }, requestTimeoutMs);
+      if (!mediaResponse.ok) throw new Error(`Meta media download failed with HTTP ${mediaResponse.status}.`);
+      const data = await readBoundedResponseBody(mediaResponse, 5_000_000);
+      const expectedHash = stringValue(record?.sha256) ?? media.sha256;
+      if (expectedHash && createHash("sha256").update(data).digest("base64") !== expectedHash) throw new Error("WhatsApp media hash did not match Meta metadata.");
+      return { data, contentType, fileName: media.fileName ?? `whatsapp-${media.id}${extensionForMediaType(contentType)}`, ...(expectedHash ? { sha256: expectedHash } : {}) };
     },
   };
 }
@@ -899,12 +989,18 @@ export async function ingestWhatsAppWebhook(
     appUrl?: string;
     metaCatalogId?: string;
     addressFlowId?: string;
+    paymentFlowId?: string;
     verificationFlowId?: string;
     identityHashSecret?: string;
+    uploadStorage?: UploadStorage;
     payoutTransfersEnabled?: boolean;
     automatedCommerceWritesEnabled?: boolean;
     assistantDialoguePolicyEnabled?: boolean;
     assistantGroundedResponseEnabled?: boolean;
+    retentionSellerAttentionEnabled?: boolean;
+    retentionPostPurchaseEnabled?: boolean;
+    retentionReorderEnabled?: boolean;
+    retentionPersonalizationEnabled?: boolean;
     conversationReadPlanExecutor?: typeof executeConversationReadPlan;
     inboxEvent?: { id: string; occurredAt: string; providerSequence?: string; receiptOrder: number };
     lateEvent?: boolean;
@@ -929,7 +1025,8 @@ export async function ingestWhatsAppWebhook(
   const aiProvider = input.aiProvider ?? mockCatalogueAiProvider;
   const conversationPlanner = input.conversationPlanner ?? mockConversationPlanner;
 
-  const event = redactSensitiveIdentityEvent(input.verifiedEvent ?? verifyAndParseWhatsAppWebhook(provider, required(input.rawBody, "WhatsApp webhook body"), input.signature));
+  const parsedEvent = input.verifiedEvent ?? verifyAndParseWhatsAppWebhook(provider, required(input.rawBody, "WhatsApp webhook body"), input.signature);
+  let event = redactSensitiveIdentityEvent(parsedEvent);
   const duplicateBeforePlanning = await db.queryOne<WebhookEventRow>(
     "SELECT message_event_id FROM whatsapp_webhook_events WHERE provider = $1 AND provider_event_id = $2",
     [provider.name, event.eventId],
@@ -944,6 +1041,32 @@ export async function ingestWhatsAppWebhook(
   const now = new Date().toISOString();
   const turnStartedAt = performance.now();
   const existingSession = await latestWhatsAppSession(db, event.fromPhoneNumber);
+  if (parsedEvent.flowResponse) {
+    const suppliedFlowKey = optional(parsedEvent.flowResponse.flow_key) ?? optional(parsedEvent.flowResponse.flow_type);
+    if (isDeliveryAddressFlowKey(suppliedFlowKey)) {
+      event = {
+        ...event,
+        flowResponse: await validateInboundDeliveryAddressFlow(db, {
+          response: parsedEvent.flowResponse,
+          session: existingSession,
+          tokenSecret: input.identityHashSecret,
+          now,
+        }),
+      };
+    } else if (isPaymentMethodFlowKey(suppliedFlowKey)) {
+      event = {
+        ...event,
+        flowResponse: await validateInboundPaymentMethodFlow(db, {
+          response: parsedEvent.flowResponse,
+          session: existingSession,
+          tokenSecret: input.identityHashSecret,
+          now,
+        }),
+      };
+    } else if (!isSellerIdentityFlowKey(suppliedFlowKey)) {
+      throw new WhatsAppFlowContractError("unknown_flow_key", `Unknown WhatsApp Flow key: ${suppliedFlowKey ?? "[missing]"}.`);
+    }
+  }
   const planningSession = existingSession ? conversationSessionForPlanning(existingSession, now) : undefined;
   const plannerInput: ConversationPlannerInput = {
     body: event.body,
@@ -951,7 +1074,10 @@ export async function ingestWhatsAppWebhook(
     mediaUrl: event.mediaUrl,
     session: planningSession,
   };
-  const lexicalSupportRequested = isHumanSupportRequest(event.body);
+  const requestedPostPurchaseOperation = input.retentionPostPurchaseEnabled
+    ? postPurchaseSupportRequestType(event.body)
+    : undefined;
+  const lexicalSupportRequested = !requestedPostPurchaseOperation && isHumanSupportRequest(event.body);
   const existingSupportCase = existingSession ? await openSupportCaseForSession(db, existingSession.id) : undefined;
   let plannerRecovery: { planner: string } | undefined;
   let planned: ConversationPlan;
@@ -974,10 +1100,14 @@ export async function ingestWhatsAppWebhook(
   const pendingGroupDealConfirmation = parsePendingGroupDealParticipationConfirmation(event.body);
   const pendingOrderRemedyConfirmation = parsePendingOrderRemedyConfirmation(event.body);
   const requestedOrderRemedy = buyerOrderRemedyRequest(event.body);
+  const nativePaymentReceipt = existingSession?.state === "buyer_order_payment_pending" && Boolean(event.media) && (event.messageType === "image" || event.messageType === "document");
+  const nativeCheckoutLocation = existingSession?.state === "buyer_order_address_pending" && event.messageType === "location" && Boolean(event.location);
   const trackedReviewOrder = existingSession && ratingFromReview(event.body)
     ? readChatMetadata(existingSession).orderTracking?.orderNumber
     : undefined;
-  let plan = pendingOrderConfirmation
+  let plan = nativePaymentReceipt || nativeCheckoutLocation
+    ? groundBuyerPaymentMethodPlan(planned)
+    : pendingOrderConfirmation
     ? groundBuyerCheckoutActionPlan(planned, "confirm")
     : pendingGroupDealConfirmation
       ? groundGroupDealParticipationActionPlan(planned)
@@ -989,8 +1119,10 @@ export async function ingestWhatsAppWebhook(
             ? groundBuyerPostPurchaseActionPlan(planned, "create_review", true)
       : event.catalogOrder
         ? groundBuyerCheckoutActionPlan(planned, "cart")
-        : event.flowResponse?.flow_type === "address" && existingSession?.state === "buyer_order_address_pending"
+      : event.flowResponse?.flow_type === "address" && existingSession?.state === "buyer_order_address_pending"
           ? groundBuyerCheckoutActionPlan(planned, "quote")
+          : event.flowResponse?.flow_type === "payment_method" && existingSession?.state === "buyer_payment_method_pending"
+            ? groundBuyerPaymentMethodPlan(planned)
           : groundConcreteBuyerDiscoveryPlan(planned, event.body);
   if (supportRequested || existingSupportCase) plan = groundHumanSupportEscalationPlan(plan, Boolean(existingSupportCase));
   if (plan.intent === "privacy_request") plan = groundPrivacyDeletionIntakePlan(plan);
@@ -1026,6 +1158,19 @@ export async function ingestWhatsAppWebhook(
 
     const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now);
     const activeMetadata = activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, now);
+    const sellerAttentionRequested = Boolean(input.retentionSellerAttentionEnabled)
+      && isSellerAttentionRequest(event.body)
+      && !supportRequested
+      && !existingSupportCase;
+    const buyerReorderRequested = Boolean(input.retentionReorderEnabled)
+      && isBuyerReorderRequest(event.body)
+      && !supportRequested
+      && !existingSupportCase;
+    const buyerOrderHistoryRequested = Boolean(input.retentionPostPurchaseEnabled)
+      && !buyerReorderRequested
+      && (isBuyerOrderHistoryRequest(event.body) || Boolean(requestedPostPurchaseOperation))
+      && !supportRequested
+      && !existingSupportCase;
     const boundedRequest = parseBuyerProductReference(event.body);
     const buyerGoalTerminalRequest = parseBuyerGoalTerminalRequest(event.body);
     const boundedWorkflowRequest = parseBuyerWorkflowReference(event.body);
@@ -1135,7 +1280,40 @@ export async function ingestWhatsAppWebhook(
         responsePlan: "Resolve only the named seller workflow from fresh session-scoped shadow state, then revalidate ownership.",
       };
     }
-    const sellerWorkspaceStatusRead = isSellerWorkspaceStatusReadRequest(event.body)
+    if (sellerAttentionRequested) {
+      plan = retentionConversationPlan(plan, {
+        intent: "seller_orders",
+        roleContext: "seller",
+        semanticIntent: "seller_attention_reads",
+        requiredTools: ["get_seller_attention_summary"],
+        responsePlan: "Read the seller attention summary from current authoritative commerce state without changing it.",
+      });
+      decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
+      route = routeFromConversationPlan(plan);
+    } else if (buyerReorderRequested) {
+      plan = retentionConversationPlan(plan, {
+        intent: "order_tracking",
+        roleContext: "buyer",
+        semanticIntent: "buyer_reorder_action",
+        requiredTools: ["get_reorder_candidate"],
+        responsePlan: "Resolve the latest eligible owned order, revalidate every item, and create only a reviewed cart.",
+      });
+      decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
+      route = routeFromConversationPlan(plan);
+    } else if (buyerOrderHistoryRequested) {
+      plan = retentionConversationPlan(plan, {
+        intent: "order_tracking",
+        roleContext: "buyer",
+        semanticIntent: "buyer_order_history_reads",
+        requiredTools: ["list_buyer_orders"],
+        responsePlan: requestedPostPurchaseOperation
+          ? "Resolve the operation only against a current buyer-owned order."
+          : "List the buyer's five most recent owned orders and offer bounded post-purchase actions.",
+      });
+      decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
+      route = routeFromConversationPlan(plan);
+    }
+    const sellerWorkspaceStatusRead = !sellerAttentionRequested && isSellerWorkspaceStatusReadRequest(event.body)
       || (sellerWorkflowReference?.request.workflow === "seller_registration" && sellerWorkflowReference.request.operation === "resume");
     if (sellerWorkspaceStatusRead) {
       plan = groundSellerWorkspaceStatusReadPlan(plan, {
@@ -1146,7 +1324,7 @@ export async function ingestWhatsAppWebhook(
     }
     const sellerRegistrationAction = plan.intent === "seller_registration"
       && !sellerWorkspaceStatusRead
-      && event.flowResponse?.flow_type !== "verification"
+      && !isSellerIdentityFlowKey(event.flowResponse?.flow_type)
       && !isSellerVerificationRequest(event.body)
       && !isSensitiveIdentityMessage(event.body);
     if (sellerRegistrationAction) {
@@ -1154,9 +1332,9 @@ export async function ingestWhatsAppWebhook(
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
       route = routeFromConversationPlan(plan);
     }
-    const verificationFlowWithoutConsent = event.flowResponse?.flow_type === "verification" && !hasExplicitVerificationConsent(event);
+    const verificationFlowWithoutConsent = isSellerIdentityFlowKey(event.flowResponse?.flow_type) && !hasExplicitVerificationConsent(event);
     const sellerProtectedHandoffAction = !sellerWorkspaceStatusRead && !verificationFlowWithoutConsent
-      && (isSellerVerificationRequest(event.body) || (event.flowResponse?.flow_type === "verification" && hasExplicitVerificationConsent(event)));
+      && (isSellerVerificationRequest(event.body) || (isSellerIdentityFlowKey(event.flowResponse?.flow_type) && hasExplicitVerificationConsent(event)));
     if (sellerProtectedHandoffAction) {
       plan = groundSellerProtectedHandoffActionPlan(plan);
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
@@ -1180,7 +1358,7 @@ export async function ingestWhatsAppWebhook(
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
       route = routeFromConversationPlan(plan);
     }
-    const sellerOrderReadMode = sellerOrderReadModeForTurn({
+    const sellerOrderReadMode = sellerAttentionRequested ? undefined : sellerOrderReadModeForTurn({
       plan,
       metadata: activeMetadata,
       body: event.body,
@@ -1358,7 +1536,7 @@ export async function ingestWhatsAppWebhook(
       && plan.action === "none"
       && !event.referredProduct
       && !event.catalogOrder
-      && event.flowResponse?.flow_type !== "address";
+      && !["address", "payment_method"].includes(event.flowResponse?.flow_type ?? "");
     if (policyEligible && plan.semanticDelta) {
       const policyResult = applyBuyerDiscoveryDialoguePolicy({
         enabled: true,
@@ -1391,7 +1569,7 @@ export async function ingestWhatsAppWebhook(
     const isGeneralHelp = isGeneralHelpRequest(event.body);
     const isBroadBuyerRequestWithoutProduct = route.intent === "buyer_discovery" && !event.referredProduct && isBroadBuyerRequest(event.body ?? "");
     const flowType = event.flowResponse?.flow_type;
-    const isSellerVerification = !sellerWorkspaceStatusRead && (flowType === "verification" || isSellerVerificationRequest(event.body) || isSensitiveIdentityMessage(event.body));
+    const isSellerVerification = !sellerWorkspaceStatusRead && (isSellerIdentityFlowKey(flowType) || isSellerVerificationRequest(event.body) || isSensitiveIdentityMessage(event.body));
     const isPrivacyRequest = route.intent === "privacy_request" && !isSellerVerification;
     const isSellerRegistration =
       !isPrivacyRequest &&
@@ -1403,14 +1581,18 @@ export async function ingestWhatsAppWebhook(
     const isPayoutRequest = !isSellerRegistration && !isProductCreation && route.intent === "seller_payouts";
     const isCreatorPayouts = isPayoutRequest && Boolean(knownCreator) && !knownPayoutUser?.roles.includes("merchant_owner");
     const isSellerPayouts = isPayoutRequest && !isCreatorPayouts;
-    const isSellerOrders = !isSellerRegistration && !isProductCreation && !isSellerPayouts && !isCreatorPayouts && (route.intent === "seller_orders" || (route.intent === "unknown" && isActiveSellerOrders(metadata)));
+    const isSellerOrders = !sellerAttentionRequested && !isSellerRegistration && !isProductCreation && !isSellerPayouts && !isCreatorPayouts && (route.intent === "seller_orders" || (route.intent === "unknown" && isActiveSellerOrders(metadata)));
     const isSellerCustomers =
       !isSellerRegistration && !isProductCreation && !isSellerPayouts && !isSellerOrders && (route.intent === "seller_customers" || (route.intent === "unknown" && isActiveSellerCustomers(metadata)));
     const isOrderTracking =
+      !buyerOrderHistoryRequested && !buyerReorderRequested &&
       !isSellerRegistration && !isProductCreation && !isSellerPayouts && !isSellerOrders && !isSellerCustomers
       && (route.intent === "order_tracking" || Boolean(requestedOrderRemedy) || Boolean(pendingOrderRemedyConfirmation)
         || (existingSession?.state === "order_remedy_confirmation_pending" && isGenericOrWrongActionConfirmation(event.body)));
     decisionTrace.requiredTools = mergeRequiredConversationTools(decisionTrace.requiredTools, [
+      ...(sellerAttentionRequested ? ["get_seller_attention_summary" as const] : []),
+      ...(buyerOrderHistoryRequested ? ["list_buyer_orders" as const] : []),
+      ...(buyerReorderRequested ? ["get_reorder_candidate" as const] : []),
       ...(isOrderTracking ? ["get_order_status" as const] : []),
       ...(sellerOrderReadMode === "list" ? ["list_seller_orders" as const] : []),
       ...(sellerOrderReadMode === "detail" ? ["get_seller_order" as const] : []),
@@ -1433,7 +1615,7 @@ export async function ingestWhatsAppWebhook(
       !isSellerOrders &&
       !isSellerCustomers &&
       !isOrderTracking &&
-      (Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || route.intent === "buyer_discovery" || (route.intent === "unknown" && isActiveBuyerDiscovery(metadata)));
+      (Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || flowType === "payment_method" || route.intent === "buyer_discovery" || (route.intent === "unknown" && isActiveBuyerDiscovery(metadata)));
     const isPublicGroupDealSearch = isBuyerDiscovery && isGroupDealSearch(event.body ?? "");
     decisionTrace.requiredTools = mergeRequiredConversationTools(decisionTrace.requiredTools, [
       ...(isPublicGroupDealSearch ? ["search_active_group_deals" as const] : []),
@@ -1444,7 +1626,7 @@ export async function ingestWhatsAppWebhook(
       && (Boolean(event.referredProduct) || Boolean(metadata.buyerDiscovery?.recommendations?.length));
     const repeatsCartContext = isCartSubmissionFollowUp(event.body)
       && ["buyer_order_address_pending", "buyer_multi_item_cart_saved", "buyer_multi_item_cart_resubmit_required"].includes(existingSession?.state ?? "");
-    const hasStructuredBuyerPayload = Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || repeatsCartContext;
+    const hasStructuredBuyerPayload = Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || flowType === "payment_method" || repeatsCartContext;
     const missingRequiredConfirmation = decisionTrace.requiresConfirmation && !decisionTrace.confirmationProvided && !requestedOrderRemedy;
     const routeNeedsClarification = !hasStructuredBuyerPayload
       && (missingRequiredConfirmation || (route.needsClarification && !buyerMessageHasCatalogueMatch && !buyerHasContextualProductMessage));
@@ -1467,12 +1649,18 @@ export async function ingestWhatsAppWebhook(
                   : isPrivacyRequest
                     ? "privacy_request"
                     : route.intent;
-    const user = await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, isBuyerDiscovery ? "buyer" : isSellerPayouts || isSellerOrders || isSellerCustomers ? "seller" : route.roleContext);
+    const user = await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested ? "buyer" : isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : route.roleContext);
     let roleContext =
-      isSellerRegistration || isProductCreation || isSellerPayouts || isSellerOrders || isSellerCustomers ? "seller" : isBuyerDiscovery ? "buyer" : route.roleContext === "unknown" ? roleContextForUser(user) : route.roleContext;
+      isSellerRegistration || isProductCreation || isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested ? "buyer" : route.roleContext === "unknown" ? roleContextForUser(user) : route.roleContext;
     let currentIntent: ChatIntent = parsedIntent;
     let state = isPrivacyRequest
       ? "privacy_request_intent"
+      : sellerAttentionRequested
+        ? "seller_attention_summary"
+      : buyerReorderRequested
+        ? "buyer_reorder_review"
+      : buyerOrderHistoryRequested
+        ? "buyer_order_history"
       : isSellerRegistration
         ? "seller_registration_collect_business_name"
         : isProductCreation
@@ -1515,10 +1703,13 @@ export async function ingestWhatsAppWebhook(
         ? orderNumberFromTrackingRequest(event.body) ?? metadata.orderTracking?.orderNumber ?? metadata.buyerDiscovery?.orderNumber
         : undefined,
       actorPhoneNumber: isOrderTracking ? event.fromPhoneNumber : undefined,
-      actorUserId: isOrderTracking || Boolean(sellerOrderReadMode) || sellerPayoutRead || Boolean(sellerCustomerReadMode) || sellerWorkspaceStatusRead || Boolean(sellerProductReadMode) || Boolean(buyerSavedCartRecoveryId) || (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) ? user.id : undefined,
+      actorUserId: isOrderTracking || sellerAttentionRequested || buyerOrderHistoryRequested || buyerReorderRequested || Boolean(sellerOrderReadMode) || sellerPayoutRead || Boolean(sellerCustomerReadMode) || sellerWorkspaceStatusRead || Boolean(sellerProductReadMode) || Boolean(buyerSavedCartRecoveryId) || (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) ? user.id : undefined,
+      buyerOrderId: buyerReorderRequested
+        ? await buyerOrderIdFromReorderRequest(transaction, user.id, event.body) ?? activeMetadata.buyerRetention?.latestOrderId
+        : undefined,
       buyerCartId: buyerSavedCartRecoveryId,
       buyerCartReferenceStatus: buyerSavedCartRecoveryId ? "resolved" : boundedWorkflowReference?.request.kind === "cart" ? "stale" : undefined,
-      buyerCheckoutChatSessionId: buyerSavedCartRecoveryId || (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) ? session.id : undefined,
+      buyerCheckoutChatSessionId: buyerOrderHistoryRequested || buyerReorderRequested || buyerSavedCartRecoveryId || (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) ? session.id : undefined,
       sellerOrderId: sellerOrderReadMode === "detail"
         ? sellerOrderSelectedId(metadata, event.body, sellerWorkflowReference)
         : undefined,
@@ -1560,6 +1751,14 @@ export async function ingestWhatsAppWebhook(
         ? sellerProductCheckpointInput(sellerWorkflowReference.checkpointData)
         : undefined,
     });
+    const plannedBuyerRecommendations = readPlan.catalogueResults === undefined
+      ? undefined
+      : await retentionAwareBuyerRecommendations(transaction, {
+          buyerId: user.id,
+          query: buyerSearchQuery(event.body, commerceState) ?? "",
+          results: readPlan.catalogueResults,
+          enabled: Boolean(input.retentionPersonalizationEnabled),
+        });
     if (buyerSavedCartRecoveryId && !readPlan.buyerSavedCartContext) boundedWorkflowRecovery = "cart";
     const completedToolExecutions: ConversationToolExecution[] = [];
     let actionReplayBinding: ConversationActionReplayBinding | undefined;
@@ -1608,8 +1807,25 @@ export async function ingestWhatsAppWebhook(
       return { session: updatedSession, message, duplicate: false, outboundMessage };
     }
 
+    const postPurchaseOrder = requestedPostPurchaseOperation
+      ? selectBuyerOrderForPostPurchase(
+          readPlan.buyerOrderHistoryContext?.orders ?? [],
+          activeMetadata.buyerRetention?.latestOrderId,
+          orderNumberFromTrackingRequest(event.body),
+        )
+      : undefined;
+    const typedPostPurchaseRequest = requestedPostPurchaseOperation && postPurchaseOrder
+      ? await requestOrderSupportSubject(transaction, {
+          chatSessionId: session.id,
+          buyerId: user.id,
+          orderId: postPurchaseOrder.orderId,
+          requestType: requestedPostPurchaseOperation,
+          idempotencyKey: `post-purchase:${user.id}:${postPurchaseOrder.orderId}:${requestedPostPurchaseOperation}`,
+          messageEventId: messageId,
+        })
+      : undefined;
     const openCase = await openSupportCaseForSession(transaction, session.id);
-    if (supportRequested || openCase) {
+    if (supportRequested || openCase || typedPostPurchaseRequest) {
       const supportAction = await executeRegisteredConversationAction({
         tool: "request_human_support",
         authorization: {
@@ -1623,7 +1839,9 @@ export async function ingestWhatsAppWebhook(
         execute: async () => await openSupportCase(transaction, {
           chatSessionId: session.id,
           requesterUserId: user.id,
-          reason: supportRequested ? "User requested a human support agent" : openCase?.reason ?? "Conversation is awaiting human support",
+          reason: typedPostPurchaseRequest
+            ? `Buyer requested ${requestedPostPurchaseOperation?.replaceAll("_", " ")} for ${postPurchaseOrder?.orderNumber}`
+            : supportRequested ? "User requested a human support agent" : openCase?.reason ?? "Conversation is awaiting human support",
           severity: openCase?.severity ?? "normal",
           source: "whatsapp",
           messageEventId: messageId,
@@ -1709,7 +1927,9 @@ export async function ingestWhatsAppWebhook(
         transaction,
         session,
         provider,
-        responseComposition?.body ?? (supportAction.value.duplicate
+        responseComposition?.body ?? (typedPostPurchaseRequest
+          ? `${postPurchaseOrder?.orderNumber} is paused for human review. Your ${postPurchaseRequestLabel(requestedPostPurchaseOperation!)} request is recorded under support case ${supportCase.reference}. Neo did not change the delivery address, shipment, or courier booking.`
+          : supportAction.value.duplicate
           ? `Your support case ${supportCase.reference} is still open. I have added your message for the support person. Automated commerce actions remain paused until support resumes the conversation.`
           : `I have paused automated commerce actions and opened support case ${supportCase.reference}. A Neo support person can now review this conversation and resume it safely.`),
         now,
@@ -1788,6 +2008,121 @@ export async function ingestWhatsAppWebhook(
         session,
         provider,
         securePageMessage(privacyBody, "View deletion policy", "/data-deletion", input.appUrl),
+        now,
+      );
+    } else if (sellerAttentionRequested) {
+      const fact = readPlan.sellerAttentionContext;
+      currentIntent = "seller_orders";
+      roleContext = "seller";
+      state = "seller_attention_summary";
+      if (fact) merchant = await getMerchant(transaction, fact.merchantId);
+      outboundMessage = await insertOutboundWhatsAppMessage(
+        transaction,
+        session,
+        provider,
+        sellerAttentionMessage(fact),
+        now,
+      );
+    } else if (buyerReorderRequested) {
+      const candidate = readPlan.buyerReorderCandidateContext?.candidate;
+      const reorderChoice = reorderChoiceFromMessage(event.body);
+      const unavailableItemIds = candidate?.items.filter((item) => item.blockers.length > 0).map((item) => item.orderItemId) ?? [];
+      const hasPriceChanges = candidate?.items.some((item) => item.priceChanged && item.blockers.length === 0) ?? false;
+      const choiceCoversBlockers = unavailableItemIds.length === 0 || reorderChoice.excludeUnavailable;
+      const choiceCoversPrices = !hasPriceChanges || reorderChoice.acceptCurrentPrices;
+      currentIntent = "order_tracking";
+      roleContext = "buyer";
+      state = "buyer_reorder_review";
+      if (candidate?.resolution === "selected" && candidate.order && candidate.candidateToken && choiceCoversBlockers && choiceCoversPrices) {
+        decisionTrace.requiredTools = mergeRequiredConversationTools(decisionTrace.requiredTools, ["create_reorder_cart"]);
+        const reordered = await executeRegisteredConversationAction({
+          tool: "create_reorder_cart",
+          authorization: { kind: "verified_buyer", actorUserId: user.id, idempotencyKey: event.providerMessageId },
+          execute: async () => await createReorderCart(transaction, {
+            buyerId: user.id,
+            orderId: candidate.order!.orderId,
+            candidateToken: candidate.candidateToken!,
+            acceptPriceChanges: reorderChoice.acceptCurrentPrices,
+            excludedOrderItemIds: reorderChoice.excludeUnavailable ? unavailableItemIds : [],
+          }),
+          summarize: (result) => ({
+            authorization: {
+              kind: "verified_buyer",
+              chatSessionId: session.id,
+              actorUserId: user.id,
+              subjectBuyerId: user.id,
+              idempotencyKey: event.providerMessageId,
+            },
+            sourceOrderId: candidate.order!.orderId,
+            cartId: result.cart.id,
+            cartVersion: result.cart.version,
+            itemCount: result.cart.items.reduce((sum, item) => sum + item.quantity, 0),
+            subtotal: result.cart.subtotal,
+            currency: result.cart.currency,
+            replayed: result.replayed,
+            orderCreated: false as const,
+            paymentInitiated: false as const,
+            inventoryReserved: false as const,
+            freshQuoteRequired: true as const,
+          }),
+        });
+        cart = reordered.value.cart;
+        completedToolExecutions.push(reordered.execution);
+        state = "buyer_multi_item_cart_saved";
+        nextMetadata = {
+          ...metadata,
+          orderTracking: { orderNumber: candidate.order.orderNumber },
+          buyerRetention: {
+            latestOrderId: candidate.order.orderId,
+            latestOrderNumber: candidate.order.orderNumber,
+            reorderCandidateToken: candidate.candidateToken,
+          },
+        };
+        outboundMessage = await insertOutboundWhatsAppMessage(
+          transaction,
+          session,
+          provider,
+          reorderCartCreatedMessage(candidate, reordered.value.cart),
+          now,
+        );
+      } else {
+        if (candidate?.order) {
+          nextMetadata = {
+            ...metadata,
+            orderTracking: { orderNumber: candidate.order.orderNumber },
+            buyerRetention: {
+              latestOrderId: candidate.order.orderId,
+              latestOrderNumber: candidate.order.orderNumber,
+              ...(candidate.candidateToken ? { reorderCandidateToken: candidate.candidateToken } : {}),
+            },
+          };
+        }
+        outboundMessage = await insertOutboundWhatsAppMessage(
+          transaction,
+          session,
+          provider,
+          reorderCandidateMessage(candidate),
+          now,
+        );
+      }
+    } else if (buyerOrderHistoryRequested) {
+      const orders = readPlan.buyerOrderHistoryContext?.orders ?? [];
+      const selected = selectBuyerOrderForPostPurchase(orders, activeMetadata.buyerRetention?.latestOrderId, orderNumberFromTrackingRequest(event.body));
+      currentIntent = "order_tracking";
+      roleContext = "buyer";
+      state = "buyer_order_history";
+      if (selected) {
+        nextMetadata = {
+          ...metadata,
+          orderTracking: { orderNumber: selected.orderNumber },
+          buyerRetention: { latestOrderId: selected.orderId, latestOrderNumber: selected.orderNumber },
+        };
+      }
+      outboundMessage = await insertOutboundWhatsAppMessage(
+        transaction,
+        session,
+        provider,
+        buyerPostPurchaseMessage(orders, selected, Boolean(requestedPostPurchaseOperation)),
         now,
       );
     } else if (isGeneralHelp) {
@@ -2087,6 +2422,9 @@ export async function ingestWhatsAppWebhook(
             verificationConsentMissing: verificationFlowWithoutConsent,
             sensitiveIdentityMessage: hasSensitiveIdentityEvent(event),
             sourceEventId: event.eventId,
+            verificationFlowId: input.verificationFlowId,
+            flowTokenSecret: input.identityHashSecret,
+            identityVerification: event.identityVerification,
             appUrl: input.appUrl,
             payoutTransfersEnabled: input.payoutTransfersEnabled,
             now,
@@ -2245,10 +2583,13 @@ export async function ingestWhatsAppWebhook(
         event,
         metaCatalogId: input.metaCatalogId,
         addressFlowId: input.addressFlowId,
+        paymentFlowId: input.paymentFlowId,
+        flowTokenSecret: input.identityHashSecret,
+        uploadStorage: input.uploadStorage,
         conversationAction: route.action,
         selectionIndex: route.selectionIndex,
         commerceState,
-        plannedRecommendations: readPlan.catalogueResults === undefined ? undefined : rankBuyerRecommendations(readPlan.catalogueResults),
+        plannedRecommendations: plannedBuyerRecommendations,
         plannedGroupDeals: readPlan.groupDealResults,
         deliveryQuoteBlocked: readPlan.results.some((result) => result.tool === "get_delivery_options" && result.status === "blocked"),
         structuredSearchRequested: conversationDecisionChangesSearch(decisionTrace),
@@ -2561,6 +2902,27 @@ export function rankBuyerRecommendations(results: CatalogueSearchResult[]): Buye
     merchantVerificationStatus: result.merchantVerificationStatus,
     imageUrl: optional(result.product.images[0]),
   }));
+}
+
+async function retentionAwareBuyerRecommendations(
+  db: AppDatabase,
+  input: { buyerId: string; query: string; results: CatalogueSearchResult[]; enabled: boolean },
+): Promise<BuyerRecommendation[]> {
+  if (!input.enabled || !input.query.trim()) return rankBuyerRecommendations(input.results);
+  const personalised = await rankPersonalisedDiscovery(db, {
+    buyerId: input.buyerId,
+    currentExplicitQuery: input.query,
+    currentResults: input.results,
+    enabled: true,
+  });
+  const reasons = new Map(personalised.map((entry) => [entry.result.variant.id, entry]));
+  return rankBuyerRecommendations(personalised.map((entry) => entry.result)).map((recommendation) => {
+    const reason = reasons.get(recommendation.variantId);
+    return {
+      ...recommendation,
+      ...(reason ? { whySuggested: reason.why, forgettableSavedIntentIds: reason.forgettableSavedIntentIds } : {}),
+    };
+  });
 }
 
 async function buyerRecommendationForVariant(db: AppDatabase, variantId: string): Promise<BuyerRecommendation | undefined> {
@@ -3355,6 +3717,9 @@ async function advanceBuyerDiscovery(
     event: WhatsAppInboundWebhookEvent;
     metaCatalogId?: string;
     addressFlowId?: string;
+    paymentFlowId?: string;
+    flowTokenSecret?: string;
+    uploadStorage?: UploadStorage;
     conversationAction?: ConversationAction;
     selectionIndex?: number;
     commerceState: CommerceSessionState;
@@ -3387,6 +3752,60 @@ async function advanceBuyerDiscovery(
   const answer = optional(input.body);
   const structuredSearchQuery = buyerSearchQuery(answer, input.commerceState);
   const existing = input.metadata.buyerDiscovery;
+
+  if (input.session.state === "buyer_order_payment_pending" && input.event.media && (input.event.messageType === "image" || input.event.messageType === "document")) {
+    if (!existing?.orderId || !existing.paymentId) throw new Error("Payment proof is not bound to an active WhatsApp order.");
+    if (!input.uploadStorage || !input.provider.downloadMedia) {
+      return {
+        buyerDiscovery: existing,
+        state: "buyer_payment_receipt_unavailable",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("I could not securely retrieve that payment document. Nothing was accepted or marked paid. Please retry after WhatsApp private media storage is available."), input.now),
+        recommendations: existing.recommendations,
+      };
+    }
+    const file = await input.provider.downloadMedia(input.event.media);
+    const upload = await createPrivateUpload(db, input.uploadStorage, {
+      file: { contentType: file.contentType, data: file.data, fileName: file.fileName },
+      orderId: existing.orderId,
+      ownerUserId: input.user.id,
+      purpose: "payment_receipt",
+    });
+    try {
+      const receipt = await submitPaymentReceipt(db, { buyerId: input.user.id, paymentId: existing.paymentId, receiptUrl: privateUploadPath(upload) });
+      return {
+        buyerDiscovery: existing,
+        state: "buyer_payment_receipt_pending_review",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`Payment proof received securely for order ${existing.orderNumber ?? ""}. Reference ${receipt.id}. It is evidence only; payment remains unconfirmed until the signed provider event or operations review.`), input.now),
+        recommendations: existing.recommendations,
+      };
+    } catch (error) {
+      await removePrivateUpload(db, input.uploadStorage, upload.id).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  if (input.session.state === "buyer_order_address_pending" && input.event.location && existing?.step === "address" && input.addressFlowId) {
+    const subject = existing.pendingGroupDealCode
+      ? { type: "group_deal" as const, id: existing.pendingGroupDealCode, legacyToken: `group-deal-address:${input.session.id}:${existing.pendingGroupDealCode}` }
+      : existing.pendingCatalogOrder?.cartId && existing.selectedVariantId
+        ? { type: "cart" as const, id: existing.pendingCatalogOrder.cartId, legacyToken: `address:${input.session.id}:${existing.selectedVariantId}` }
+        : undefined;
+    if (!subject) throw new Error("Shared delivery location has no active checkout address subject.");
+    const next = { ...existing, pendingLocation: input.event.location };
+    return {
+      buyerDiscovery: next,
+      state: "buyer_order_address_pending",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappFlowMessage(
+        "Location received. Complete the delivery-details Flow so Neo can bind these coordinates to the textual address and request an exact courier quote.",
+        "Add delivery details",
+        input.addressFlowId,
+        deliveryAddressFlowToken({ secret: input.flowTokenSecret, session: input.session, user: input.user, subjectType: subject.type, subjectId: subject.id, legacyToken: subject.legacyToken, now: input.now }),
+        DELIVERY_ADDRESS_FLOW_START_SCREEN,
+        "The rider receives both the address and the consented static coordinates.",
+      ), input.now),
+      recommendations: existing.recommendations,
+    };
+  }
 
   const groupDealConfirmation = parsePendingGroupDealParticipationConfirmation(answer);
   if (groupDealConfirmation) {
@@ -3482,6 +3901,39 @@ async function advanceBuyerDiscovery(
     }
   }
 
+  if (input.event.flowResponse?.flow_type === "payment_method" && existing?.step === "payment" && existing.pendingActionId) {
+    const action = await getPendingAction<PendingPlaceOrderPayload>(db, existing.pendingActionId);
+    if (action.status !== "awaiting_confirmation" || action.actorUserId !== input.user.id || action.chatSessionId !== input.session.id) {
+      return pendingActionRecoveryReply(db, input, existing, "That payment-method checkpoint is no longer current. Please resume checkout.");
+    }
+    await recordFlowSubmission(db, {
+      providerMessageId: input.event.providerMessageId,
+      flowId: input.paymentFlowId,
+      flowToken: input.event.flowResponse.flow_token,
+      flowType: "payment_method",
+      userId: input.user.id,
+      status: "staged_pending_confirmation",
+      payload: input.event.flowResponse,
+      now: input.now,
+    });
+    const prefix = "Bank transfer selected. Review the exact order and use the action-specific confirmation below. Neo will send the provider's temporary account here after confirmation.";
+    const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+      purpose: "checkout_confirmation",
+      groundedFacts: [pendingCheckoutResponseFact(action, "payment_method_selected")],
+      recovery: "review_confirmation",
+      nextStep: "confirm_or_cancel",
+      surface: "buttons",
+      body: pendingOrderConfirmationBody(action, prefix),
+    });
+    return {
+      buyerDiscovery: { ...existing, step: "confirm", paymentMethod: "bank_transfer", pendingActionId: action.id },
+      state: "buyer_order_confirmation_pending",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, pendingOrderConfirmationMessage(action, prefix, responseComposition?.body), input.now),
+      recommendations: existing.recommendations,
+      responseComposition,
+    };
+  }
+
   if (input.event.flowResponse?.flow_type === "address" && existing?.pendingGroupDealCode) {
     const response = input.event.flowResponse;
     const stagedAddress: StagedDeliveryAddress = {
@@ -3493,6 +3945,9 @@ async function advanceBuyerDiscovery(
       state: required(response.state, "State"),
       country: optional(response.country) ?? "Nigeria",
       landmark: optional(response.landmark),
+      ...(existing.pendingLocation ? { latitude: existing.pendingLocation.latitude, longitude: existing.pendingLocation.longitude } : {}),
+      deliveryInstructions: optional(response.delivery_instructions),
+      preferredDeliveryWindow: (optional(response.delivery_window) as StagedDeliveryAddress["preferredDeliveryWindow"]) ?? "earliest_available",
     };
     try {
       const staged = await stageGroupDealParticipation(db, {
@@ -3579,8 +4034,16 @@ async function advanceBuyerDiscovery(
         body,
         "Add address",
         input.addressFlowId,
-        `group-deal-address:${input.session.id}:${page.deal.id}`,
-        "DELIVERY_ADDRESS",
+        deliveryAddressFlowToken({
+          secret: input.flowTokenSecret,
+          session: input.session,
+          user: input.user,
+          subjectType: "group_deal",
+          subjectId: page.deal.code,
+          legacyToken: `group-deal-address:${input.session.id}:${page.deal.id}`,
+          now: input.now,
+        }),
+        DELIVERY_ADDRESS_FLOW_START_SCREEN,
         "No participation or order is created until the exact confirmation.",
       ), input.now),
       recommendations: existing?.recommendations,
@@ -3728,8 +4191,16 @@ async function advanceBuyerDiscovery(
         responseComposition?.body ?? body,
         "Add address",
         input.addressFlowId,
-        `address:${input.session.id}:${selected.variantId}`,
-        "DELIVERY_ADDRESS",
+        deliveryAddressFlowToken({
+          secret: input.flowTokenSecret,
+          session: input.session,
+          user: input.user,
+          subjectType: "cart",
+          subjectId: cart.id,
+          legacyToken: `address:${input.session.id}:${selected.variantId}`,
+          now: input.now,
+        }),
+        DELIVERY_ADDRESS_FLOW_START_SCREEN,
         "Delivery is assumed unless you ask for pickup.",
       ), input.now),
       recommendations,
@@ -3965,8 +4436,16 @@ async function advanceBuyerDiscovery(
         responseComposition?.body ?? body,
         "Add address",
         input.addressFlowId,
-        `address:${input.session.id}:${selected.variantId}`,
-        "DELIVERY_ADDRESS",
+        deliveryAddressFlowToken({
+          secret: input.flowTokenSecret,
+          session: input.session,
+          user: input.user,
+          subjectType: "cart",
+          subjectId: cart.id,
+          legacyToken: `address:${input.session.id}:${selected.variantId}`,
+          now: input.now,
+        }),
+        DELIVERY_ADDRESS_FLOW_START_SCREEN,
         "Delivery is assumed unless you ask for pickup.",
       ), input.now),
       recommendations,
@@ -4001,6 +4480,9 @@ async function advanceBuyerDiscovery(
       state: required(response.state, "State"),
       country: optional(response.country) ?? "Nigeria",
       landmark: optional(response.landmark),
+      ...(existing.pendingLocation ? { latitude: existing.pendingLocation.latitude, longitude: existing.pendingLocation.longitude } : {}),
+      deliveryInstructions: optional(response.delivery_instructions),
+      preferredDeliveryWindow: (optional(response.delivery_window) as StagedDeliveryAddress["preferredDeliveryWindow"]) ?? "earliest_available",
     };
     const merchant = await getMerchant(db, selected.merchantId);
     const canQuote = Boolean(input.logisticsProvider && merchant.pickupAddressId);
@@ -4085,6 +4567,39 @@ async function advanceBuyerDiscovery(
         payload: { ...response, phone_number: "[WHATSAPP SESSION]" },
         now: input.now,
       });
+      if (input.paymentFlowId && input.paymentProvider?.name === "paystack") {
+        const body = `Choose how to pay ${formatNaira(action.payload.total)} for this checkout. Pay with Transfer keeps the provider-issued account and payment status inside WhatsApp.`;
+        const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+          purpose: "checkout_confirmation",
+          groundedFacts: [{ source: "tool", sourceId: "accept_checkout_quote", kind: "checkout_staged", value: accepted.execution.result }],
+          recovery: "review_confirmation",
+          nextStep: "continue_checkout",
+          surface: "flow",
+          body,
+        });
+        return {
+          buyerDiscovery: { ...existing, step: "payment", paymentMethod: undefined, pendingActionId: action.id },
+          state: "buyer_payment_method_pending",
+          outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappFlowMessage(
+            responseComposition?.body ?? body,
+            "Choose payment",
+            input.paymentFlowId,
+            paymentMethodFlowToken({
+              secret: required(input.flowTokenSecret, "WhatsApp Flow token secret"),
+              session: input.session,
+              user: input.user,
+              action,
+              now: input.now,
+            }),
+            PAYMENT_METHOD_FLOW_START_SCREEN,
+            "No payment is confirmed until Neo receives the signed provider webhook.",
+          ), input.now),
+          recommendations: existing.recommendations,
+          selectedRecommendation: selected,
+          toolExecutions: [accepted.execution],
+          responseComposition,
+        };
+      }
       const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
         purpose: "checkout_confirmation",
         groundedFacts: [{ source: "tool", sourceId: "accept_checkout_quote", kind: "checkout_staged", value: accepted.execution.result }],
@@ -4156,8 +4671,16 @@ async function advanceBuyerDiscovery(
         responseComposition?.body ?? body,
         "Add address",
         input.addressFlowId,
-        `address:${input.session.id}:${selected.variantId}`,
-        "DELIVERY_ADDRESS",
+        deliveryAddressFlowToken({
+          secret: input.flowTokenSecret,
+          session: input.session,
+          user: input.user,
+          subjectType: "cart",
+          subjectId: existing.pendingCatalogOrder.cartId,
+          legacyToken: `address:${input.session.id}:${selected.variantId}`,
+          now: input.now,
+        }),
+        DELIVERY_ADDRESS_FLOW_START_SCREEN,
         "Delivery is assumed unless you ask for pickup.",
       ), input.now),
       recommendations: existing.recommendations,
@@ -4647,6 +5170,8 @@ async function advancePendingOrderConfirmation(
     provider: WhatsAppProvider;
     paymentProvider?: PaymentProvider;
     paymentDeliveryMode?: DeliveryMode;
+    paymentFlowId?: string;
+    flowTokenSecret?: string;
     logisticsProvider?: LogisticsProvider;
     automatedCommerceWritesEnabled: boolean;
     groundedResponseEnabled: boolean;
@@ -4683,6 +5208,33 @@ async function advancePendingOrderConfirmation(
         outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, pendingOrderConfirmationMessage(action, prefix, responseComposition?.body), input.now),
         recommendations: existing?.recommendations,
         responseComposition,
+      };
+    }
+
+    if (input.paymentFlowId && input.paymentProvider?.name === "paystack" && existing?.paymentMethod !== "bank_transfer") {
+      const body = `Choose how to pay ${formatNaira(action.payload.total)} before confirming this order. No order or payment was created.`;
+      return {
+        buyerDiscovery: { ...(existing ?? { recommendations: [] }), step: "payment" as const, pendingActionId: action.id },
+        state: "buyer_payment_method_pending",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappFlowMessage(
+          body,
+          "Choose payment",
+          input.paymentFlowId,
+          paymentMethodFlowToken({ secret: required(input.flowTokenSecret, "WhatsApp Flow token secret"), session: input.session, user: input.user, action, now: input.now }),
+          PAYMENT_METHOD_FLOW_START_SCREEN,
+          "No payment is confirmed until Neo receives the signed provider webhook.",
+        ), input.now),
+        recommendations: existing?.recommendations,
+      };
+    }
+
+    if (input.paymentProvider && input.paymentProvider.name !== "paystack") {
+      const body = "In-WhatsApp payment is temporarily unavailable for the configured provider. I did not create an order or payment; Neo will not redirect you to a hosted checkout.";
+      return {
+        buyerDiscovery: existing ? { ...existing, step: "confirm" as const, pendingActionId: action.id } : { step: "confirm" as const, recommendations: [], pendingActionId: action.id },
+        state: "buyer_payment_provider_unsupported",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(body), input.now),
+        recommendations: existing?.recommendations,
       };
     }
 
@@ -4862,11 +5414,10 @@ async function advancePendingOrderConfirmation(
       tool: "initiate_payment",
       authorization,
       execute: async () => input.paymentProvider
-        ? await queuePaymentInitialization(db, {
+          ? await queuePaymentInitialization(db, {
             orderId: order.id,
-            method: "payment_link",
+            method: existing?.paymentMethod ?? "bank_transfer",
             provider: input.paymentProvider,
-            callbackUrl: input.appUrl ? new URL(`/orders/${order.orderNumber}`, input.appUrl).toString() : undefined,
             actor: { actorType: "user", actorId: input.user.id },
             traceId: `whatsapp:${input.event.eventId}`,
             notification: { chatSessionId: input.session.id, phoneNumber: input.user.phoneNumber, provider: input.provider.name },
@@ -5734,13 +6285,15 @@ export async function sendWhatsAppMessage(
   const provider = input.provider ?? mockWhatsAppProvider;
 
   assertMessageType(input.messageType);
-  requireMessageContent(input.body, input.mediaUrl, input.interactive);
+  requireMessageContent(input.body, input.mediaUrl, input.interactive, input.location);
 
   const delivery = await provider.sendMessage({
     toPhoneNumber: required(input.toPhoneNumber, "Recipient phone number"),
     messageType: input.messageType,
     body: optional(input.body),
     mediaUrl: optional(input.mediaUrl),
+    fileName: optional(input.fileName),
+    location: input.location,
     interactive: input.interactive,
   });
   const now = new Date().toISOString();
@@ -5821,9 +6374,9 @@ async function getOrCreateWhatsAppSession(db: AppDatabase, phoneNumber: string, 
   await db.execute(
     `INSERT INTO chat_sessions (
       id, channel, user_id, phone_number, role_context, current_intent, state, metadata_json, started_at, last_message_at,
-      conversation_identity, state_version, state_schema_version, automation_status
-    ) VALUES ($1, 'whatsapp', NULL, $2, 'unknown', NULL, 'new', NULL, $3, $4, $5, 0, 1, 'active')`,
-    [sessionId, normalizedPhoneNumber, now, now, `whatsapp:${normalizedPhoneNumber}`],
+      conversation_identity, platform_conversation_id, state_version, state_schema_version, automation_status
+    ) VALUES ($1, 'whatsapp', NULL, $2, 'unknown', NULL, 'new', NULL, $3, $4, $5, $6, 0, 1, 'active')`,
+    [sessionId, normalizedPhoneNumber, now, now, `whatsapp:${normalizedPhoneNumber}`, sessionId],
   );
 
   return getChatSession(db, sessionId);
@@ -5855,6 +6408,9 @@ async function advanceSellerRegistration(
     verificationConsentMissing?: boolean;
     sensitiveIdentityMessage?: boolean;
     sourceEventId: string;
+    verificationFlowId?: string;
+    flowTokenSecret?: string;
+    identityVerification?: MerchantNinVerificationOutcome;
     appUrl?: string;
     payoutTransfersEnabled?: boolean;
     now: string;
@@ -5896,6 +6452,22 @@ async function advanceSellerRegistration(
   }
   if (input.verificationRequest) {
     const { merchant, store } = await ensureSellerWorkspaceViaTypedAction(db, input.user, new Date(input.now));
+    if (input.identityVerification) {
+      const updated = await getMerchant(db, merchant.id);
+      const verified = input.identityVerification.status === "verified" && updated.verificationStatus === "verified" && updated.kycLevel === "identity_verified";
+      const body = verified
+        ? `${store.name} is identity verified. Dojah matched the NIN name and registered phone to this WhatsApp seller. Neo permanently removed the submitted NIN after the check.`
+        : input.identityVerification.status === "rejected"
+          ? "The identity check did not match both the submitted legal name and this WhatsApp number. The NIN was removed. Review your NIMC details, then start a fresh verification Flow."
+          : "The identity provider could not complete the check. The NIN was removed. Start a fresh verification Flow when the provider is available.";
+      return {
+        sellerRegistration: { step: "completed", merchantId: merchant.id, storeId: store.id },
+        state: verified ? "seller_verification_complete" : "seller_verification_retry_required",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, verified ? sellerActionMenuMessage(body) : textInputPrompt(body), input.now),
+        merchant: updated,
+        store,
+      };
+    }
     const action = await openSellerProtectedHandoffAction(db, {
       actorUserId: input.user.id,
       merchantId: merchant.id,
@@ -5907,7 +6479,7 @@ async function advanceSellerRegistration(
     });
     const responseBody = action.fact.verificationStatus === "verified"
       ? `${store.name} is already verified. No identity data was accepted in chat and no provider was contacted or money moved.`
-      : "Protected verification is ready. Continue in the protected provider flow on the secure page. Never send BVN, NIN, account numbers, OTPs, provider tokens, or identity documents in chat. Bank-name resolution alone does not make payouts eligible, and this handoff did not contact a provider or move money.";
+      : "Identity verification is ready in WhatsApp. Enter the NIN only inside the signed Flow; never send it as a chat message. No BVN is required.";
     const responseComposition = composeGroundedSellerActionResponse({ purpose: "seller_protected_handoff_ready", tool: "open_seller_protected_handoff", fact: action.fact, body: responseBody });
     if (action.fact.verificationStatus === "verified") {
       return {
@@ -5926,6 +6498,17 @@ async function advanceSellerRegistration(
         toolExecution: { tool: "open_seller_protected_handoff", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
       };
     }
+    if (!input.verificationFlowId || !input.flowTokenSecret) {
+      return {
+        sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: store.id },
+        state: "seller_verification_unavailable",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("Seller identity verification is unavailable because the signed WhatsApp Flow is not configured. No identity data was collected."), input.now),
+        merchant: action.merchant,
+        store,
+        responseComposition,
+        toolExecution: { tool: "open_seller_protected_handoff", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
+      };
+    }
     return {
       sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: store.id },
       state: "seller_verification_pending",
@@ -5933,11 +6516,13 @@ async function advanceSellerRegistration(
         db,
         input.session,
         input.provider,
-        securePageMessage(
+        whatsappFlowMessage(
           responseComposition.body,
-          "Verify securely",
-          "/seller/payout-verification",
-          input.appUrl,
+          "Verify shop",
+          input.verificationFlowId,
+          sellerIdentityFlowToken({ secret: input.flowTokenSecret, session: input.session, user: input.user, merchantId: action.merchant.id, now: input.now }),
+          SELLER_IDENTITY_FLOW_START_SCREEN,
+          "Dojah checks NIN name and registered phone. No BVN is requested.",
         ),
         input.now,
       ),
@@ -6141,6 +6726,93 @@ function productCreationCheckpoint(data: Record<string, unknown> | undefined): P
   };
 }
 
+function retentionConversationPlan(
+  plan: ConversationPlan,
+  input: {
+    intent: Extract<ChatIntent, "seller_orders" | "order_tracking">;
+    roleContext: Extract<ChatRoleContext, "seller" | "buyer">;
+    semanticIntent: Extract<ConversationIntentType, "seller_attention_reads" | "buyer_order_history_reads" | "buyer_reorder_action">;
+    requiredTools: ConversationToolName[];
+    responsePlan: string;
+  },
+): ConversationPlan {
+  return {
+    ...plan,
+    intent: input.intent,
+    roleContext: input.roleContext,
+    confidence: 1,
+    action: "none",
+    selectionIndex: 0,
+    needsClarification: false,
+    clarificationQuestion: "",
+    intents: [{ type: input.semanticIntent, confidence: 1 }],
+    extractedEntities: {},
+    proposedStateChanges: [],
+    requiredTools: input.requiredTools,
+    missingInformation: [],
+    requiresConfirmation: false,
+    confirmationProvided: false,
+    responsePlan: input.responsePlan,
+  };
+}
+
+function isSellerAttentionRequest(body: string | undefined): boolean {
+  return /\b(?:attention(?:\s+(?:centre|center|list|summary))?|what\s+needs\s+(?:my\s+)?attention|what\s+should\s+i\s+do\s+(?:today|now))\b/i.test(body ?? "");
+}
+
+function isBuyerOrderHistoryRequest(body: string | undefined): boolean {
+  return /\b(?:my|recent|latest|past)\s+orders?\b|\border\s+history\b|\bpost[- ]purchase\b/i.test(body ?? "");
+}
+
+function isBuyerReorderRequest(body: string | undefined): boolean {
+  return /\b(?:reorder|order\s+again|buy\s+again|reorder\s+available\s+items|accept\s+current\s+prices|use\s+available\s+at\s+current\s+price)\b/i.test(body ?? "");
+}
+
+function reorderChoiceFromMessage(body: string | undefined): { excludeUnavailable: boolean; acceptCurrentPrices: boolean } {
+  const value = body ?? "";
+  return {
+    excludeUnavailable: /\b(?:reorder\s+available\s+items|use\s+available)\b/i.test(value),
+    acceptCurrentPrices: /\b(?:accept\s+current\s+prices|current\s+price)\b/i.test(value),
+  };
+}
+
+function postPurchaseSupportRequestType(body: string | undefined): SupportCaseSubjectType | undefined {
+  const value = body ?? "";
+  if (/\b(?:change|update)\b.*\baddress\b|\baddress\s+change\b/i.test(value)) return "change_address";
+  if (/\b(?:reschedule|change)\b.*\b(?:delivery|date|time|window)\b/i.test(value)) return "reschedule_delivery";
+  if (/\b(?:report|delivery|order)\b.*\b(?:delay|late|delayed)\b/i.test(value)) return "report_delay";
+  if (/\b(?:return|refund)\b.*\b(?:help|support|item|order)\b|\breturn\s+help\b/i.test(value)) return "return_help";
+  return undefined;
+}
+
+function postPurchaseRequestLabel(requestType: SupportCaseSubjectType): string {
+  return {
+    change_address: "address change",
+    reschedule_delivery: "delivery rescheduling",
+    report_delay: "delivery delay",
+    return_help: "return or refund help",
+  }[requestType];
+}
+
+function selectBuyerOrderForPostPurchase(orders: BuyerOrderSummary[], preferredOrderId?: string, preferredOrderNumber?: string): BuyerOrderSummary | undefined {
+  if (preferredOrderNumber) {
+    const preferred = orders.find((order) => order.orderNumber === preferredOrderNumber);
+    if (preferred) return preferred;
+  }
+  if (preferredOrderId) {
+    const preferred = orders.find((order) => order.orderId === preferredOrderId);
+    if (preferred) return preferred;
+  }
+  if (orders.length === 1) return orders[0];
+  return orders[0] && orders[0].createdAt !== orders[1]?.createdAt ? orders[0] : undefined;
+}
+
+async function buyerOrderIdFromReorderRequest(db: AppDatabase, buyerId: string, body: string | undefined): Promise<string | undefined> {
+  const reference = orderNumberFromTrackingRequest(body);
+  if (!reference) return undefined;
+  return (await db.queryOne<{ id: string }>("SELECT id FROM orders WHERE buyer_id = $1 AND order_number = $2", [buyerId, reference]))?.id;
+}
+
 function isGeneralHelpRequest(body: string | undefined): boolean {
   const value = body?.trim().replaceAll(/[’']/g, "'").replaceAll(/\s+/g, " ") ?? "";
   return isGreetingRequest(value) || [
@@ -6246,18 +6918,23 @@ function isSensitiveIdentityMessage(body: string | undefined): boolean {
   return /\b(?:nin|bvn|account\s*(?:number|no\.?|#)|otp|one[- ]time\s+(?:password|code)|provider\s+token|verification\s+token)\b/i.test(body ?? "");
 }
 
-function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): WhatsAppInboundWebhookEvent {
+export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): WhatsAppInboundWebhookEvent {
   const redact = (value: string) => value
     .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:is|:|=)?\s*)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
     .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]");
 
+  const redactedFlowResponse = event.flowResponse
+    ? redactSensitivePayload(event.flowResponse, redact) as Record<string, string>
+    : undefined;
+  if (redactedFlowResponse && event.flowResponse?.flow_token) {
+    redactedFlowResponse.flow_token = event.flowResponse.flow_token;
+  }
+
   return {
     ...event,
     body: isSensitiveIdentityMessage(event.body) && event.body ? redact(event.body) : event.body,
-    flowResponse: event.flowResponse
-      ? redactSensitivePayload(event.flowResponse, redact) as Record<string, string>
-      : event.flowResponse,
+    flowResponse: redactedFlowResponse,
     rawPayload: redactSensitivePayload(event.rawPayload, redact),
   };
 }
@@ -6273,7 +6950,7 @@ function redactSensitivePayload(value: unknown, redact: (value: string) => strin
 
 function isSensitiveStructuredKey(key: string | undefined): boolean {
   const normalized = (key ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  return /^(?:nin|bvn|accountnumber|accountno|otp|onetimepassword|onetimecode|providertoken|verificationtoken|accesstoken|refreshtoken|authorization|secret|secretkey)$/.test(normalized);
+  return /^(?:nin|bvn|accountnumber|accountno|otp|onetimepassword|onetimecode|flowtoken|providertoken|verificationtoken|accesstoken|refreshtoken|authorization|secret|secretkey)$/.test(normalized);
 }
 
 function hasSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): boolean {
@@ -6569,6 +7246,7 @@ function mapChatSession(row: ChatSessionRow): ChatSessionRecord {
     startedAt: row.started_at,
     lastMessageAt: row.last_message_at,
     conversationIdentity: row.conversation_identity ?? `${row.channel}:${row.phone_number}`,
+    platformConversationId: row.platform_conversation_id ?? row.id,
     stateVersion: row.state_version,
     stateSchemaVersion: row.state_schema_version,
     automationStatus: row.automation_status,
@@ -7412,6 +8090,25 @@ export function groundBuyerCheckoutActionPlan(plan: ConversationPlan, phase: "ca
   };
 }
 
+function groundBuyerPaymentMethodPlan(plan: ConversationPlan): ConversationPlan {
+  return {
+    ...plan,
+    intent: "buyer_discovery",
+    roleContext: "buyer",
+    action: "none",
+    selectionIndex: 0,
+    needsClarification: false,
+    clarificationQuestion: "",
+    intents: [{ type: "start_checkout", confidence: Math.max(plan.confidence, 0.95) }],
+    requiredTools: [],
+    missingInformation: [],
+    requiresConfirmation: false,
+    confirmationProvided: false,
+    responsePlan: "Stage only the signed payment-method choice, then render the existing exact order confirmation.",
+    semanticDelta: undefined,
+  };
+}
+
 export function groundBuyerPostPurchaseActionPlan(
   plan: ConversationPlan,
   action: "cancel_order" | "request_refund" | "create_review",
@@ -8093,6 +8790,8 @@ function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
     referredProduct: metaReferredProduct(message),
     catalogOrder: metaCatalogOrder(message),
     flowResponse: metaFlowResponse(message),
+    location: metaLocation(message),
+    media: metaInboundMedia(message, messageType),
     rawPayload: payload,
     occurredAt: metaOccurredAt(message),
     providerSequence: stringValue(message.timestamp),
@@ -8135,6 +8834,15 @@ function metaMessageBody(message: Record<string, unknown>): string | undefined {
 
   if (messageType === "image") {
     return stringValue(recordValue(message.image)?.caption);
+  }
+
+  if (messageType === "document") {
+    return stringValue(recordValue(message.document)?.caption) ?? stringValue(recordValue(message.document)?.filename) ?? "document shared";
+  }
+
+  if (messageType === "location") {
+    const location = recordValue(message.location);
+    return stringValue(location?.name) ?? stringValue(location?.address) ?? "location shared";
   }
 
   if (messageType === "interactive") {
@@ -8186,8 +8894,31 @@ function metaFlowResponse(message: Record<string, unknown>): Record<string, stri
   } catch { return undefined; }
 }
 
+function metaLocation(message: Record<string, unknown>): WhatsAppInboundWebhookEvent["location"] {
+  if (stringValue(message.type) !== "location") return undefined;
+  const location = recordValue(message.location);
+  const latitude = numberValue(location?.latitude);
+  const longitude = numberValue(location?.longitude);
+  if (latitude === undefined || longitude === undefined || latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) return undefined;
+  return { latitude, longitude, ...(stringValue(location?.name) ? { name: stringValue(location?.name) } : {}), ...(stringValue(location?.address) ? { address: stringValue(location?.address) } : {}) };
+}
+
+function metaInboundMedia(message: Record<string, unknown>, messageType: MessageType): WhatsAppInboundWebhookEvent["media"] {
+  if (messageType !== "image" && messageType !== "audio" && messageType !== "document") return undefined;
+  const media = recordValue(message[messageType]);
+  const id = stringValue(media?.id);
+  if (!id) return undefined;
+  return {
+    id,
+    kind: messageType,
+    ...(stringValue(media?.mime_type) ? { mimeType: stringValue(media?.mime_type) } : {}),
+    ...(stringValue(media?.filename) ? { fileName: stringValue(media?.filename) } : {}),
+    ...(stringValue(media?.sha256) ? { sha256: stringValue(media?.sha256) } : {}),
+  };
+}
+
 function metaMediaReference(message: Record<string, unknown>, messageType: MessageType): string | undefined {
-  if (messageType !== "image" && messageType !== "audio") {
+  if (messageType !== "image" && messageType !== "audio" && messageType !== "document") {
     return undefined;
   }
 
@@ -8219,7 +8950,7 @@ function metaRecipientPhoneNumber(phoneNumber: string): string {
 
 function metaOutboundPayload(message: WhatsAppOutboundMessage): Record<string, unknown> {
   assertMessageType(message.messageType);
-  requireMessageContent(message.body, message.mediaUrl, message.interactive);
+  if (message.messageType !== "template") requireMessageContent(message.body, message.mediaUrl, message.interactive, message.location);
 
   const base = {
     messaging_product: "whatsapp",
@@ -8246,6 +8977,18 @@ function metaOutboundPayload(message: WhatsAppOutboundMessage): Record<string, u
     };
   }
 
+  if (message.messageType === "template" && message.template) {
+    return {
+      ...base,
+      type: "template",
+      template: {
+        name: required(message.template.name, "WhatsApp template name"),
+        language: { code: required(message.template.languageCode, "WhatsApp template language") },
+        ...(message.template.components?.length ? { components: message.template.components } : {}),
+      },
+    };
+  }
+
   if (message.messageType === "image") {
     const mediaUrl = required(message.mediaUrl, "WhatsApp image URL");
     const media = mediaUrl.startsWith("meta:image:") ? { id: mediaUrl.slice("meta:image:".length) } : { link: mediaUrl };
@@ -8255,6 +8998,30 @@ function metaOutboundPayload(message: WhatsAppOutboundMessage): Record<string, u
       image: {
         ...media,
         ...(optional(message.body) ? { caption: optional(message.body) } : {}),
+      },
+    };
+  }
+
+
+  if (message.messageType === "document") {
+    const mediaUrl = required(message.mediaUrl, "WhatsApp document URL");
+    const media = mediaUrl.startsWith("meta:document:") ? { id: mediaUrl.slice("meta:document:".length) } : { link: mediaUrl };
+    return {
+      ...base,
+      type: "document",
+      document: { ...media, ...(optional(message.body) ? { caption: optional(message.body) } : {}), ...(optional(message.fileName) ? { filename: optional(message.fileName) } : {}) },
+    };
+  }
+
+  if (message.messageType === "location" && message.location) {
+    return {
+      ...base,
+      type: "location",
+      location: {
+        latitude: validLatitude(message.location.latitude),
+        longitude: validLongitude(message.location.longitude),
+        ...(optional(message.location.name) ? { name: optional(message.location.name) } : {}),
+        ...(optional(message.location.address) ? { address: optional(message.location.address) } : {}),
       },
     };
   }
@@ -8354,6 +9121,34 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: numbe
   }
 }
 
+function assertMetaMediaUrl(value: string): string {
+  const url = new URL(value);
+  const hostname = url.hostname.toLowerCase();
+  const trusted = ["fbsbx.com", "facebook.com", "fbcdn.net"].some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`));
+  if (url.protocol !== "https:" || !trusted || url.username || url.password) throw new Error("Meta media download URL is not an approved HTTPS host.");
+  return url.toString();
+}
+
+async function readBoundedResponseBody(response: Response, maximumBytes: number): Promise<Buffer> {
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) throw new Error("WhatsApp media exceeds Neo's 5 MB private-upload limit.");
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maximumBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error("WhatsApp media exceeds Neo's 5 MB private-upload limit.");
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
+}
+
 function isRetryableOpenAiResponse(status: number, payload: unknown): boolean {
   if (status === 429 && /(?:exceeded your current quota|billing|insufficient_quota)/i.test(openAiErrorMessage(payload))) return false;
   return status === 408 || status === 409 || status === 429 || status >= 500;
@@ -8412,6 +9207,23 @@ function numberValue(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+function validLatitude(value: number): number {
+  if (!Number.isFinite(value) || value < -90 || value > 90) throw new Error("WhatsApp location latitude is invalid.");
+  return value;
+}
+
+function validLongitude(value: number): number {
+  if (!Number.isFinite(value) || value < -180 || value > 180) throw new Error("WhatsApp location longitude is invalid.");
+  return value;
+}
+
+function extensionForMediaType(contentType: string): string {
+  const extensions: Record<string, string> = {
+    "application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "audio/mpeg": ".mp3", "audio/ogg": ".ogg",
+  };
+  return extensions[contentType.toLowerCase()] ?? ".bin";
+}
+
 function positiveInteger(value: number | undefined): number | undefined {
   if (value === undefined || value <= 0) return undefined;
   return Math.trunc(value);
@@ -8445,13 +9257,13 @@ function assertMessageType(value: string): asserts value is MessageType {
   }
 }
 
-function requireMessageContent(body: string | undefined, mediaUrl: string | undefined, interactive?: WhatsAppInteractiveMessage): void {
+function requireMessageContent(body: string | undefined, mediaUrl: string | undefined, interactive?: WhatsAppInteractiveMessage, location?: WhatsAppOutboundMessage["location"]): void {
   if (interactive) {
     validateInteractiveMessage(interactive);
   }
 
-  if (!optional(body) && !optional(mediaUrl) && !interactive) {
-    throw new Error("WhatsApp message body or media URL is required.");
+  if (!optional(body) && !optional(mediaUrl) && !interactive && !location) {
+    throw new Error("WhatsApp message body, media URL, or location is required.");
   }
 }
 
@@ -8503,7 +9315,7 @@ function normalizeOutboundMessage(session: ChatSessionRecord, message: WhatsAppO
       ? { ...defaultInteractiveMessage(session, message), toPhoneNumber: session.phoneNumber }
       : { ...message, toPhoneNumber: session.phoneNumber };
 
-  requireMessageContent(outboundMessage.body, outboundMessage.mediaUrl, outboundMessage.interactive);
+  requireMessageContent(outboundMessage.body, outboundMessage.mediaUrl, outboundMessage.interactive, outboundMessage.location);
   return outboundMessage;
 }
 
@@ -8956,11 +9768,17 @@ async function sendSelectedProductContextMessage(
 }
 
 function selectedProductContextBody(selected: BuyerRecommendation): string {
-  return `You selected ${selected.title}. Open its product card, choose an available option and quantity, add it to your cart, then send the cart here. Neo will collect delivery details after the cart arrives.`;
+  return [
+    `You selected ${selected.title}. Open its product card, choose an available option and quantity, add it to your cart, then send the cart here. Neo will collect delivery details after the cart arrives.`,
+    selected.whySuggested ? `Why this was suggested: ${selected.whySuggested}` : undefined,
+  ].filter(Boolean).join("\n");
 }
 
 function selectedProductCheckoutBody(selected: BuyerRecommendation): string {
-  return `You selected ${selected.title} at ${formatNaira(selected.price)} each. Choose the quantity and add the delivery address before Neo creates the order or asks for payment.`;
+  return [
+    `You selected ${selected.title} at ${formatNaira(selected.price)} each. Choose the quantity and add the delivery address before Neo creates the order or asks for payment.`,
+    selected.whySuggested ? `Why this was suggested: ${selected.whySuggested}` : undefined,
+  ].filter(Boolean).join("\n");
 }
 
 async function selectedProductCheckoutMessage(db: AppDatabase, selected: BuyerRecommendation, appUrl: string, body = selectedProductCheckoutBody(selected)): Promise<WhatsAppOutboundMessageContent> {
@@ -9108,6 +9926,102 @@ function orderTrackingMessage(fact: OrderStatusToolFact, secureTrackingUrl: stri
         { id: "Track order", title: "Track order" },
         { id: "Shop products", title: "Shop products" },
       ]);
+}
+
+function sellerAttentionMessage(fact: ConversationReadPlanResult["sellerAttentionContext"]): WhatsAppOutboundMessageContent {
+  if (!fact) return textInputPrompt("I could not load a verified seller attention summary. Re-open your seller workspace and try again.");
+  if (!fact.items.length) return interactiveButtons("Your attention list is clear. This read made no order, payment, stock, delivery, refund, or messaging changes.", [
+    { id: "View orders", title: "View orders" },
+    { id: "View catalogue", title: "View catalogue" },
+  ]);
+  return interactiveList(
+    `${fact.total} current item${fact.total === 1 ? "" : "s"} need attention, ordered by urgency. Opening one only navigates to its existing workflow; it does not perform the action.`,
+    "View attention",
+    [{
+      title: "Attention",
+      rows: fact.items.slice(0, 10).map((item) => ({
+        id: item.href,
+        title: shortText(`P${item.priority} · ${item.title}`, 24),
+        description: shortText(item.description, 72),
+      })),
+    }],
+  );
+}
+
+function buyerPostPurchaseMessage(
+  orders: BuyerOrderSummary[],
+  selected: BuyerOrderSummary | undefined,
+  operationRequested: boolean,
+): WhatsAppOutboundMessageContent {
+  if (!orders.length) return textInputPrompt("I could not find an order owned by this WhatsApp account. Check the number used for the purchase or send the order number.");
+  if (!selected || operationRequested) {
+    return interactiveList(
+      selected
+        ? `Choose what you need for ${selected.orderNumber}. Address and delivery-time requests pause for human review; Neo does not alter a live courier booking.`
+        : "Choose one of your five most recent orders so Neo can bind the request to the correct purchase.",
+      selected ? "Post-purchase help" : "Choose order",
+      selected
+        ? [{ title: selected.orderNumber, rows: [
+            { id: "Track order", title: "Track order", description: statusLabel(selected.status) },
+            { id: "Payment status", title: "Payment status", description: selected.paymentStatus ? statusLabel(selected.paymentStatus) : "No payment recorded" },
+            { id: "Get help", title: "Get help", description: "Open human support" },
+            { id: "Report delay", title: "Report delay", description: "Pause and record a delivery issue" },
+            { id: "Return help", title: "Return or refund", description: "Continue through evidence and refund gates" },
+            { id: "Change address", title: "Change address", description: "Request review; no courier mutation" },
+            { id: "Reschedule delivery", title: "Reschedule", description: "Request review; no courier mutation" },
+          ] }]
+        : [{ title: "Recent orders", rows: orders.slice(0, 5).map((order) => ({
+            id: `My order ${order.orderNumber}`,
+            title: shortText(order.orderNumber, 24),
+            description: shortText(`${order.itemTitles.join(", ")} · ${statusLabel(order.status)} · ${formatNaira(order.total)}`, 72),
+          })) }],
+    );
+  }
+  return buyerPostPurchaseMessage(orders, selected, true);
+}
+
+function reorderCandidateMessage(candidate: ReorderCandidate | undefined): WhatsAppOutboundMessageContent {
+  if (!candidate || candidate.resolution === "none") return textInputPrompt("I could not find a provider-confirmed purchase that can be reordered from this WhatsApp account.");
+  if (candidate.resolution === "ambiguous" || !candidate.order) {
+    return interactiveList("Choose one of your five most recent owned orders. Neo will recheck every seller, product, variant, quantity, price, and stock fact before making a cart.", "Choose order", [{
+      title: "Recent orders",
+      rows: candidate.recentOrders.slice(0, 5).map((order) => ({
+        id: `Reorder ${order.orderNumber}`,
+        title: shortText(order.orderNumber, 24),
+        description: shortText(`${order.itemTitles.join(", ")} · ${statusLabel(order.status)} · ${formatNaira(order.total)}`, 72),
+      })),
+    }]);
+  }
+  const blocked = candidate.items.filter((item) => item.blockers.length > 0);
+  const changed = candidate.items.filter((item) => item.priceChanged && item.blockers.length === 0);
+  const itemLines = candidate.items.map((item) => {
+    const blocker = item.blockers.length ? ` unavailable (${item.blockers.map((value) => value.replaceAll("_", " ")).join(", ")})` : "";
+    const price = item.priceChanged && item.currentUnitPrice !== undefined
+      ? ` price changed from ${formatNaira(item.previousUnitPrice)} to ${formatNaira(item.currentUnitPrice)}`
+      : "";
+    return `• ${item.title} ×${item.quantity}:${blocker || price || " available at the previous price"}`;
+  });
+  const body = [
+    `Review ${candidate.order.orderNumber} before Neo creates a cart:`,
+    ...itemLines,
+    "Nothing unavailable will be removed unless you explicitly choose a reduced cart. A created cart does not reserve stock, create an order, start payment, or reuse the old courier quote.",
+  ].join("\n");
+  const buttons = blocked.length && changed.length
+    ? [{ id: "Use available at current price", title: "Available + prices" }]
+    : blocked.length
+      ? [{ id: "Reorder available items", title: "Available items" }]
+      : [{ id: "Accept current prices", title: "Accept prices" }];
+  return interactiveButtons(body, [...buttons, { id: "My orders", title: "My orders" }]);
+}
+
+function reorderCartCreatedMessage(candidate: ReorderCandidate, cart: CartRecord): WhatsAppOutboundMessageContent {
+  return interactiveButtons(
+    `Cart ready from ${candidate.order?.orderNumber}: ${cart.items.reduce((sum, item) => sum + item.quantity, 0)} item${cart.items.length === 1 ? "" : "s"}, ${formatNaira(cart.subtotal)}. Stock is not reserved and no order or payment exists yet. Review the saved address, request a fresh delivery quote, then complete the normal confirmation and payment-method steps.`,
+    [
+      { id: "I sent the cart", title: "Review delivery" },
+      { id: "My orders", title: "My orders" },
+    ],
+  );
 }
 
 async function sellerOrderDetailMessage(db: AppDatabase, merchant: MerchantRecord, order: OrderRecord, prefix?: string): Promise<WhatsAppOutboundMessageContent> {
@@ -9466,7 +10380,7 @@ function paymentInstructionMessage(recommendation: BuyerRecommendation, order: O
 }
 
 function paymentInitializationQueuedMessage(order: OrderRecord): WhatsAppOutboundMessageContent {
-  return `Order ${order.orderNumber} is secured. Neo is preparing the hosted payment link through the selected provider. We will send it here when the provider confirms initialization; do not pay any unverified account details.`;
+  return `Order ${order.orderNumber} is secured. Neo is preparing a temporary bank-transfer account through the selected provider. We will send the verified account and exact amount here; do not pay any account sent elsewhere.`;
 }
 
 function repeatPaymentInstructionMessage(order: OrderRecord, payment: PaymentRecord): WhatsAppOutboundMessageContent {
@@ -9777,13 +10691,240 @@ function whatsappFlowMessage(body: string, buttonText: string, flowId: string, f
   };
 }
 
+const WHATSAPP_FLOW_TENANT_ID = "neo";
+const WHATSAPP_FLOW_DOMAIN = "commerce";
+
+function deliveryAddressFlowToken(input: {
+  secret?: string;
+  session: ChatSessionRecord;
+  user: UserRecord;
+  subjectType: WhatsAppFlowSubjectType;
+  subjectId: string;
+  legacyToken: string;
+  now: string;
+}): string {
+  if (!optional(input.secret)) return input.legacyToken;
+  const issuedAt = new Date(input.now);
+  const expiresAt = new Date(issuedAt.getTime() + DELIVERY_ADDRESS_FLOW_CONTRACT.tokenTtlSeconds * 1_000);
+  return issueWhatsAppFlowToken({
+    secret: input.secret!,
+    claims: {
+      tenantId: WHATSAPP_FLOW_TENANT_ID,
+      domain: WHATSAPP_FLOW_DOMAIN,
+      flowKey: DELIVERY_ADDRESS_FLOW_KEY,
+      flowVersion: DELIVERY_ADDRESS_FLOW_CONTRACT.version,
+      screen: DELIVERY_ADDRESS_FLOW_CONTRACT.startScreen,
+      actorUserId: input.user.id,
+      chatSessionId: input.session.id,
+      subjectType: input.subjectType,
+      subjectId: input.subjectId,
+      issuedAt: issuedAt.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+    },
+  });
+}
+
+function paymentMethodFlowToken(input: {
+  secret: string;
+  session: ChatSessionRecord;
+  user: UserRecord;
+  action: PendingActionRecord<PendingPlaceOrderPayload>;
+  now: string;
+}): string {
+  const issuedAt = new Date(input.now);
+  const expiresAt = new Date(Math.min(
+    issuedAt.getTime() + PAYMENT_METHOD_FLOW_CONTRACT.tokenTtlSeconds * 1_000,
+    Date.parse(input.action.expiresAt),
+  ));
+  return issueWhatsAppFlowToken({
+    secret: input.secret,
+    claims: {
+      tenantId: WHATSAPP_FLOW_TENANT_ID,
+      domain: WHATSAPP_FLOW_DOMAIN,
+      flowKey: PAYMENT_METHOD_FLOW_KEY,
+      flowVersion: PAYMENT_METHOD_FLOW_CONTRACT.version,
+      screen: PAYMENT_METHOD_FLOW_CONTRACT.startScreen,
+      actorUserId: input.user.id,
+      chatSessionId: input.session.id,
+      subjectType: "pending_action",
+      subjectId: input.action.id,
+      pendingActionId: input.action.id,
+      issuedAt: issuedAt.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+    },
+  });
+}
+
+function sellerIdentityFlowToken(input: { secret: string; session: ChatSessionRecord; user: UserRecord; merchantId: string; now: string }): string {
+  const issuedAt = new Date(input.now);
+  return issueWhatsAppFlowToken({
+    secret: input.secret,
+    claims: {
+      tenantId: WHATSAPP_FLOW_TENANT_ID,
+      domain: WHATSAPP_FLOW_DOMAIN,
+      flowKey: SELLER_IDENTITY_FLOW_KEY,
+      flowVersion: SELLER_IDENTITY_FLOW_CONTRACT.version,
+      screen: SELLER_IDENTITY_FLOW_CONTRACT.startScreen,
+      actorUserId: input.user.id,
+      chatSessionId: input.session.id,
+      subjectType: "merchant",
+      subjectId: input.merchantId,
+      issuedAt: issuedAt.toISOString(),
+      expiresAt: new Date(issuedAt.getTime() + SELLER_IDENTITY_FLOW_CONTRACT.tokenTtlSeconds * 1_000).toISOString(),
+    },
+  });
+}
+
+async function validateInboundDeliveryAddressFlow(
+  db: AppDatabase,
+  input: {
+    response: Record<string, string>;
+    session?: ChatSessionRecord;
+    tokenSecret?: string;
+    now: string;
+  },
+): Promise<ValidatedDeliveryAddressFlowResponse> {
+  const validated = validateDeliveryAddressFlowResponse(input.response);
+  const session = input.session;
+  if (!session) {
+    throw new WhatsAppFlowTokenError("token_binding_mismatch", "Delivery-address Flow completion has no active WhatsApp session.");
+  }
+  const currentUser = await findUserByPhoneNumber(db, session.phoneNumber);
+  if (!currentUser || (session.userId && session.userId !== currentUser.id)) {
+    throw new WhatsAppFlowTokenError("token_binding_mismatch", "Delivery-address Flow actor does not match the active WhatsApp session.");
+  }
+
+  const metadata = activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, input.now).buyerDiscovery;
+  const subject = metadata?.pendingGroupDealCode
+    ? { type: "group_deal" as const, id: metadata.pendingGroupDealCode }
+    : metadata?.pendingCatalogOrder?.cartId
+      ? { type: "cart" as const, id: metadata.pendingCatalogOrder.cartId }
+      : undefined;
+  if (!subject || metadata?.step !== "address") {
+    throw new WhatsAppFlowTokenError("token_binding_mismatch", "Delivery-address Flow subject does not match an active address checkpoint.");
+  }
+
+  const token = validated.response.flow_token;
+  if (token?.startsWith("wft1.")) {
+    verifyWhatsAppFlowToken({
+      token,
+      secret: required(input.tokenSecret, "WhatsApp Flow token secret"),
+      expected: {
+        tenantId: WHATSAPP_FLOW_TENANT_ID,
+        domain: WHATSAPP_FLOW_DOMAIN,
+        flowKey: DELIVERY_ADDRESS_FLOW_KEY,
+        flowVersion: validated.contract.version,
+        screen: validated.contract.startScreen,
+        actorUserId: currentUser.id,
+        chatSessionId: session.id,
+        subjectType: subject.type,
+        subjectId: subject.id,
+      },
+      now: new Date(input.now),
+    });
+    return validated.response;
+  }
+
+  if (!validated.legacy) {
+    throw new WhatsAppFlowTokenError("malformed_token", "Versioned delivery-address Flow completion requires an authenticated Flow token.");
+  }
+  if (!token) {
+    throw new WhatsAppFlowTokenError("malformed_token", "Legacy delivery-address Flow completion requires its original Flow token.");
+  }
+  if (Date.parse(input.now) >= Date.parse(session.lastMessageAt) + validated.contract.tokenTtlSeconds * 1_000) {
+    throw new WhatsAppFlowTokenError("expired_token", "Legacy delivery-address Flow checkpoint has expired.");
+  }
+  await validateLegacyDeliveryAddressFlowToken(db, {
+    token,
+    sessionId: session.id,
+    subject,
+    metadata,
+    now: input.now,
+  });
+  return validated.response;
+}
+
+async function validateInboundPaymentMethodFlow(
+  db: AppDatabase,
+  input: { response: Record<string, string>; session?: ChatSessionRecord; tokenSecret?: string; now: string },
+): Promise<ValidatedPaymentMethodFlowResponse> {
+  const validated = validatePaymentMethodFlowResponse(input.response);
+  const session = input.session;
+  if (!session) throw new WhatsAppFlowTokenError("token_binding_mismatch", "Payment-method Flow completion has no active WhatsApp session.");
+  const currentUser = await findUserByPhoneNumber(db, session.phoneNumber);
+  if (!currentUser || (session.userId && session.userId !== currentUser.id)) {
+    throw new WhatsAppFlowTokenError("token_binding_mismatch", "Payment-method Flow actor does not match the active WhatsApp session.");
+  }
+  const metadata = activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, input.now).buyerDiscovery;
+  if (metadata?.step !== "payment" || !metadata.pendingActionId) {
+    throw new WhatsAppFlowTokenError("token_binding_mismatch", "Payment-method Flow subject does not match an active checkout checkpoint.");
+  }
+  const action = await getPendingAction<PendingPlaceOrderPayload>(db, metadata.pendingActionId);
+  if (action.chatSessionId !== session.id
+    || action.actorUserId !== currentUser.id
+    || action.payload.buyerId !== currentUser.id
+    || action.status !== "awaiting_confirmation") {
+    throw new WhatsAppFlowTokenError("token_binding_mismatch", "Payment-method Flow pending action does not match the active buyer checkout.");
+  }
+  verifyWhatsAppFlowToken({
+    token: validated.response.flow_token,
+    secret: required(input.tokenSecret, "WhatsApp Flow token secret"),
+    expected: {
+      tenantId: WHATSAPP_FLOW_TENANT_ID,
+      domain: WHATSAPP_FLOW_DOMAIN,
+      flowKey: PAYMENT_METHOD_FLOW_KEY,
+      flowVersion: validated.contract.version,
+      screen: validated.contract.startScreen,
+      actorUserId: currentUser.id,
+      chatSessionId: session.id,
+      subjectType: "pending_action",
+      subjectId: action.id,
+      pendingActionId: action.id,
+    },
+    now: new Date(input.now),
+  });
+  return validated.response;
+}
+
+async function validateLegacyDeliveryAddressFlowToken(
+  db: AppDatabase,
+  input: {
+    token: string;
+    sessionId: string;
+    subject: { type: WhatsAppFlowSubjectType; id: string };
+    metadata: BuyerDiscoveryMetadata;
+    now: string;
+  },
+): Promise<void> {
+  const cartMatch = input.token.match(/^address:([^:]+):([^:]+)$/);
+  if (cartMatch) {
+    if (input.subject.type !== "cart" || cartMatch[1] !== input.sessionId || cartMatch[2] !== input.metadata.pendingCatalogOrder?.variantId) {
+      throw new WhatsAppFlowTokenError("token_binding_mismatch", "Legacy delivery-address Flow token does not match the active cart checkpoint.");
+    }
+    return;
+  }
+
+  const groupDealMatch = input.token.match(/^group-deal-address:([^:]+):([^:]+)$/);
+  if (groupDealMatch) {
+    const page = input.subject.type === "group_deal"
+      ? await groupDealPageByCode(db, input.subject.id, { now: new Date(input.now) })
+      : undefined;
+    if (!page || groupDealMatch[1] !== input.sessionId || groupDealMatch[2] !== page.deal.id) {
+      throw new WhatsAppFlowTokenError("token_binding_mismatch", "Legacy delivery-address Flow token does not match the active group-deal checkpoint.");
+    }
+    return;
+  }
+
+  throw new WhatsAppFlowTokenError("malformed_token", "Legacy delivery-address Flow token is malformed.");
+}
+
 async function recordFlowSubmission(
   db: AppDatabase,
   input: {
     providerMessageId: string;
     flowId?: string;
     flowToken?: string;
-    flowType: "address" | "verification";
+    flowType: "address" | "payment_method" | "verification";
     userId: string;
     merchantId?: string;
     addressId?: string;
@@ -9792,11 +10933,15 @@ async function recordFlowSubmission(
     now: string;
   },
 ): Promise<void> {
+  const redactedPayload = {
+    ...input.payload,
+    ...(input.payload.flow_token ? { flow_token: "[REDACTED FLOW TOKEN]" } : {}),
+  };
   await db.execute(
     `INSERT INTO whatsapp_flow_submissions
       (id, provider_message_id, flow_id, flow_token, flow_type, user_id, merchant_id, address_id, status, payload_redacted_json, created_at, updated_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-    [randomUUID(), input.providerMessageId, input.flowId ?? null, input.flowToken ?? null, input.flowType, input.userId, input.merchantId ?? null, input.addressId ?? null, input.status, JSON.stringify(input.payload), input.now, input.now],
+    [randomUUID(), input.providerMessageId, input.flowId ?? null, input.flowToken ? digestWhatsAppFlowToken(input.flowToken) : null, input.flowType, input.userId, input.merchantId ?? null, input.addressId ?? null, input.status, JSON.stringify(redactedPayload), input.now, input.now],
   );
 }
 
@@ -9859,7 +11004,12 @@ function formatPaymentExpiry(expiresAt: string): string {
 }
 
 function recommendationListSummary(recommendation: BuyerRecommendation): string {
-  return [formatNaira(recommendation.price), shopTrustLabel(recommendation), variantSummary(recommendation)].filter(Boolean).join(" · ");
+  return [
+    formatNaira(recommendation.price),
+    shopTrustLabel(recommendation),
+    variantSummary(recommendation),
+    recommendation.forgettableSavedIntentIds?.length ? "Saved preference match" : recommendation.whySuggested ? "Purchase-history match" : undefined,
+  ].filter(Boolean).join(" · ");
 }
 
 function shopTrustLabel(recommendation: BuyerRecommendation): string {

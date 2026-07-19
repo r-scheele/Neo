@@ -193,7 +193,7 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
           tags: ["Payouts"],
           summary: "Receive a signed payout-transfer event",
           description: "The selected payout adapter must verify and parse the callback. The disabled production adapter accepts no callbacks. Receipt does not enable payout delivery.",
-          security: [{ PayoutWebhookSignature: [] }],
+          security: [{ PayoutWebhookSignature: [] }, { PaystackWebhookSignature: [] }],
           requestBody: requestBody("Normalized payout-provider transfer event.", "PayoutWebhookEnvelope"),
           responses: callbackResponses({ rateLimited: true }),
         },
@@ -201,11 +201,11 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
       "/webhooks/paystack": {
         post: {
           operationId: "receivePaystackWebhook",
-          tags: ["Payments"],
+          tags: ["Payments", "Payouts"],
           summary: "Receive a signed Paystack event",
-          description: "Available only when Paystack is the selected payment adapter. Supports payment confirmation/failure and the refund or dispute event families implemented by the adapter.",
+          description: "Available when Paystack is selected. Supports payment confirmation/failure, Pay with Transfer rejection, refund/dispute events, and signed payout-transfer events from Paystack's single configured webhook URL.",
           security: [{ PaystackWebhookSignature: [] }],
-          requestBody: requestBody("Paystack webhook envelope. The signature is calculated over the exact raw JSON bytes.", "PaymentWebhookEnvelope"),
+          requestBody: requestBody("Paystack payment, adjustment, or payout-transfer envelope. The signature is calculated over the exact raw JSON bytes.", "PaymentWebhookEnvelope"),
           responses: callbackResponses({ rateLimited: true }),
         },
       },
@@ -391,7 +391,7 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
             data: { type: "object", additionalProperties: true },
           },
           additionalProperties: true,
-          description: "Provider-owned payment or adjustment envelope. Exact supported event families are described on each operation.",
+          description: "Provider-owned payment, adjustment, or Paystack payout-transfer envelope. Exact supported event families are described on each operation.",
         },
         LogisticsWebhookEnvelope: {
           type: "object",

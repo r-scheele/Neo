@@ -10,7 +10,7 @@
         "type": "SingleColumnLayout",
         "children": [
           { "type": "TextHeading", "text": "Optional seller verification" },
-          { "type": "TextBody", "text": "Verified shops get a badge. You can keep selling without one." },
+          { "type": "TextBody", "text": "Dojah will check your NIN name and registered phone against this verified WhatsApp number. No BVN is required." },
           { "type": "TextInput", "name": "legal_name", "label": "Full name on your NIN", "required": true },
           { "type": "TextInput", "name": "nin", "label": "11-digit NIN", "input-type": "number", "required": true },
           {
@@ -22,14 +22,17 @@
               { "id": "yes", "title": "I agree to an identity check" }
             ]
           },
-          { "type": "TextCaption", "text": "Neo does not store your NIN. We keep only a protected reference for the verification review." },
+          { "type": "TextCaption", "text": "Neo encrypts the NIN only while the check is queued, then permanently removes it. Only the verification outcome and audit reference remain." },
           {
             "type": "Footer",
             "label": "Submit securely",
             "on-click-action": {
               "name": "complete",
               "payload": {
-                "flow_type": "verification",
+                "flow_type": "seller_identity",
+                "flow_key": "seller_identity",
+                "flow_version": "1",
+                "screen": "SELLER_VERIFICATION",
                 "legal_name": "${form.legal_name}",
                 "nin": "${form.nin}",
                 "consent": "${form.consent}"

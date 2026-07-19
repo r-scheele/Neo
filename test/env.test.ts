@@ -38,6 +38,28 @@ test("keeps the grounded response composer behind an independent feature flag", 
   assert.equal(readEnv({ ASSISTANT_GROUNDED_RESPONSE_ENABLED: "true" }).ASSISTANT_GROUNDED_RESPONSE_ENABLED, true);
 });
 
+test("requires authenticated tokens whenever the delivery-address Flow is configured", () => {
+  assert.throws(
+    () => readEnv({ META_WHATSAPP_ADDRESS_FLOW_ID: "published-address-flow" }),
+    (error) => error instanceof EnvError && error.message.includes("META_WHATSAPP_ADDRESS_FLOW_ID requires AUTH_SESSION_SECRET"),
+  );
+  assert.equal(
+    readEnv({ META_WHATSAPP_ADDRESS_FLOW_ID: "published-address-flow", AUTH_SESSION_SECRET: "address-flow-signing-secret" }).META_WHATSAPP_ADDRESS_FLOW_ID,
+    "published-address-flow",
+  );
+});
+
+test("requires authenticated tokens whenever the payment-method Flow is configured", () => {
+  assert.throws(
+    () => readEnv({ META_WHATSAPP_PAYMENT_FLOW_ID: "published-payment-flow" }),
+    (error) => error instanceof EnvError && error.message.includes("META_WHATSAPP_PAYMENT_FLOW_ID requires AUTH_SESSION_SECRET"),
+  );
+  assert.equal(
+    readEnv({ META_WHATSAPP_PAYMENT_FLOW_ID: "published-payment-flow", AUTH_SESSION_SECRET: "payment-flow-signing-secret" }).META_WHATSAPP_PAYMENT_FLOW_ID,
+    "published-payment-flow",
+  );
+});
+
 test("accepts an immutable application release label for replay evidence", () => {
   assert.equal(readEnv({ APPLICATION_RELEASE: "neo-app@0.1.0-abc123" }).APPLICATION_RELEASE, "neo-app@0.1.0-abc123");
   assert.throws(
@@ -55,7 +77,7 @@ test("keeps payout transfer execution behind an independent kill switch", () => 
   assert.equal(readEnv({ APP_ENV: "test", PAYOUT_TRANSFERS_ENABLED: "true" }).PAYOUT_TRANSFERS_ENABLED, true);
   assert.throws(
     () => readEnv({ ...productionEnv(), PAYOUT_TRANSFERS_ENABLED: "true" }),
-    (error) => error instanceof EnvError && error.message.includes("PAYOUT_TRANSFERS_ENABLED cannot be enabled until a live payout transfer provider is configured and certified."),
+    (error) => error instanceof EnvError && error.message.includes("PAYOUT_TRANSFERS_ENABLED requires the closed-beta provider boundary"),
   );
 });
 
@@ -137,11 +159,31 @@ test("production closed beta permits test refunds and explicit sandbox payout an
 
   assert.throws(
     () => readEnv({ ...productionEnv(), AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: "+2348000000001", PAYOUT_TRANSFERS_ENABLED: "true", PAYOUT_CREDENTIAL_VERSION: "sandbox-payout-2026-07-a" }),
-    (error) => error instanceof EnvError && error.message.includes("CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=true"),
+    (error) => error instanceof EnvError && error.message.includes("either CLOSED_BETA_REAL_MONEY_ENABLED=true or CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=true"),
   );
   assert.throws(
     () => readEnv({ ...productionEnv(), AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: "+2348000000001", PAYSTACK_SECRET_KEY: "sk_live_not-allowed" }),
-    (error) => error instanceof EnvError && error.message.includes("requires Paystack test mode"),
+    (error) => error instanceof EnvError && error.message.includes("requires a Paystack test key"),
+  );
+});
+
+test("production closed beta allows an explicitly funded real-money Paystack payout lane", () => {
+  const env = readEnv({
+    ...productionEnv(),
+    PAYSTACK_SECRET_KEY: "sk_live_real-money-beta",
+    AUTOMATED_COMMERCE_WRITES_ENABLED: "true",
+    CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true",
+    CLOSED_BETA_REAL_MONEY_ENABLED: "true",
+    CLOSED_BETA_PHONE_NUMBERS: "+2348000000001",
+    PAYOUT_TRANSFERS_ENABLED: "true",
+    PAYOUT_PROVIDER: "paystack",
+    PAYOUT_CREDENTIAL_VERSION: "paystack-payout-2026-07-a",
+  });
+  assert.equal(env.CLOSED_BETA_REAL_MONEY_ENABLED, true);
+  assert.equal(env.PAYOUT_TRANSFERS_ENABLED, true);
+  assert.throws(
+    () => readEnv({ ...productionEnv(), PAYSTACK_SECRET_KEY: "sk_live_real-money-beta", AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true", CLOSED_BETA_REAL_MONEY_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: "+2348000000001", CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED: "true" }),
+    (error) => error instanceof EnvError && error.message.includes("Real-money beta cannot enable sandbox"),
   );
 });
 
@@ -383,6 +425,11 @@ test("accepts production config when mock providers are disabled", () => {
     META_WHATSAPP_BUSINESS_ACCOUNT_ID: "business-account",
     META_WHATSAPP_PHONE_NUMBER_ID: "phone-number",
     META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "verify-token",
+    META_WHATSAPP_ADDRESS_FLOW_ID: "address-flow",
+    META_WHATSAPP_PAYMENT_FLOW_ID: "payment-flow",
+    META_WHATSAPP_VERIFICATION_FLOW_ID: "identity-flow",
+    DOJAH_APP_ID: "dojah-app",
+    DOJAH_PRIVATE_KEY: "dojah-private-key",
     PAYSTACK_SECRET_KEY: "sk_test_live-provider",
     OPENAI_API_KEY: "openai-live-provider",
     MINIO_ENDPOINT: "https://minio.example",
@@ -393,6 +440,7 @@ test("accepts production config when mock providers are disabled", () => {
     META_CREDENTIAL_VERSION: "meta-2026-07-a",
     PAYMENT_CREDENTIAL_VERSION: "paystack-2026-07-a",
     UPLOAD_CREDENTIAL_VERSION: "minio-2026-07-a",
+    IDENTITY_CREDENTIAL_VERSION: "dojah-2026-07-a",
   });
 
   assert.equal(env.APP_URL, "https://neo.example");
@@ -437,6 +485,8 @@ test("accepts live integration test opt-in when required local secrets exist", (
     META_WHATSAPP_BUSINESS_ACCOUNT_ID: "business-account",
     META_WHATSAPP_PHONE_NUMBER_ID: "phone-number",
     META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "verify-token",
+    DOJAH_APP_ID: "dojah-app",
+    DOJAH_PRIVATE_KEY: "dojah-private-key",
     OPENAI_API_KEY: "openai-key",
   });
 
@@ -461,6 +511,11 @@ function productionEnv(): Record<string, string> {
     META_WHATSAPP_BUSINESS_ACCOUNT_ID: "business-account",
     META_WHATSAPP_PHONE_NUMBER_ID: "phone-number",
     META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "verify-token",
+    META_WHATSAPP_ADDRESS_FLOW_ID: "address-flow",
+    META_WHATSAPP_PAYMENT_FLOW_ID: "payment-flow",
+    META_WHATSAPP_VERIFICATION_FLOW_ID: "identity-flow",
+    DOJAH_APP_ID: "dojah-app",
+    DOJAH_PRIVATE_KEY: "dojah-private-key",
     PAYSTACK_SECRET_KEY: "sk_test_live-provider",
     OPENAI_API_KEY: "openai-live-provider",
     MINIO_ENDPOINT: "https://minio.example",
@@ -471,5 +526,6 @@ function productionEnv(): Record<string, string> {
     META_CREDENTIAL_VERSION: "meta-2026-07-a",
     PAYMENT_CREDENTIAL_VERSION: "paystack-2026-07-a",
     UPLOAD_CREDENTIAL_VERSION: "minio-2026-07-a",
+    IDENTITY_CREDENTIAL_VERSION: "dojah-2026-07-a",
   };
 }

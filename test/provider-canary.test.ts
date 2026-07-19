@@ -73,6 +73,7 @@ test("live canaries reject implicit local or unversioned targets before contacti
     ["refund", "PAYMENT_CREDENTIAL_VERSION"],
     ["logistics", "LOGISTICS_CREDENTIAL_VERSION"],
     ["object_storage", "UPLOAD_CREDENTIAL_VERSION"],
+    ["identity", "IDENTITY_CREDENTIAL_VERSION"],
   ] as const) {
     await assert.rejects(() => runProviderCanary({ ...env(), [credentialVersion]: undefined }, {
       capability,
@@ -80,6 +81,19 @@ test("live canaries reject implicit local or unversioned targets before contacti
     }, dependencies), /credential-version label/);
   }
   assert.equal(probes, 0);
+});
+
+test("identity canary validates Dojah credentials without persisting returned identity fields", async () => {
+  const evidence = await runProviderCanary(env(), {
+    capability: "identity",
+    confirmedEnvironment: "production-lagos-1",
+    confirmedProvider: "dojah",
+  }, { now: clock(), identityCredentialProbe: successfulProbe });
+  assert.deepEqual(evidence.checks.map((check) => check.name), requiredCertificationChecks("identity"));
+  assert.equal(check(evidence, "credential_validation").status, "passed");
+  assert.equal(check(evidence, "timeout").status, "passed");
+  assert.equal(check(evidence, "recovery").status, "passed");
+  assert.doesNotMatch(JSON.stringify(evidence), /70123456789|legal_name|registered_phone/i);
 });
 
 test("WhatsApp canary sends only to the exact configured recipient and hashes the provider reference", async () => {
@@ -473,6 +487,7 @@ function env(): RuntimeEnv {
     PAYMENT_CREDENTIAL_VERSION: "paystack-2026-07-a",
     LOGISTICS_CREDENTIAL_VERSION: "kwik-2026-07-a",
     UPLOAD_CREDENTIAL_VERSION: "minio-2026-07-a",
+    IDENTITY_CREDENTIAL_VERSION: "dojah-2026-07-a",
     META_GRAPH_API_VERSION: "v25.0",
     META_APP_SECRET: "meta-app-secret",
     META_WHATSAPP_ACCESS_TOKEN: "meta-access-token",
@@ -480,6 +495,8 @@ function env(): RuntimeEnv {
     META_WHATSAPP_TEST_RECIPIENT_PHONE: "+2348111111111",
     META_COMMERCE_CATALOG_ID: "catalog-id",
     PAYSTACK_SECRET_KEY: "sk_live_supersecret",
+    DOJAH_APP_ID: "dojah-app-id",
+    DOJAH_PRIVATE_KEY: "dojah-private-key",
     MINIO_ENDPOINT: "https://minio.neo.example",
     MINIO_ACCESS_KEY: "minio-access-key",
     MINIO_SECRET_KEY: "minio-secret-key",

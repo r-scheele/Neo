@@ -1,0 +1,418 @@
+# Neo WhatsApp Flows Plan
+
+**Status:** Production implementation complete for the image-backed checkout/identity/media slice; Meta assets and live provider targets remain unactivated
+**Date:** 18 July 2026
+**Objective:** Make short, structured buyer and seller tasks Flow-first while retaining web for persistent workspaces, shareable pages, desktop use, complex operations, and protected provider-hosted steps.
+
+This plan changes the channel mix, not Neo's commerce authority. A WhatsApp Flow may collect or display structured data, but it must not bypass backend ownership checks, live-data revalidation, pending-action confirmation, idempotency, provider gates, audit records, or the existing domain tool contracts.
+
+## Product decision
+
+Neo uses this surface order:
+
+1. Use a button or list for one bounded choice.
+2. Use a WhatsApp Flow for a short, structured, mobile task that can be completed in one sitting.
+3. Use a web page for a persistent, shareable, multi-record, desktop-oriented, or operational workspace.
+4. Keep provider verification results authoritative. A Neo Flow may collect the minimum provider-approved fields only when the exact provider API, encryption, redaction, retention, compliance, and certification contract is implemented; `seller_identity@1` is the first such bounded contract.
+5. Always provide a web or chat recovery path when a Flow is unsupported, unavailable, expired, or fails validation. Identity input itself has no web/chat fallback: it must restart in the signed Flow.
+
+WhatsApp remains the primary client experience. Web remains a deliberate capability, not a failure of the WhatsApp-first model.
+
+## Non-goals
+
+- Do not remove the buyer, seller, or admin web surfaces.
+- Do not recreate seller or admin dashboards inside WhatsApp Flows.
+- Do not collect regulated secrets in ordinary chat. A Neo-owned Flow must not collect card PAN/CVV/PIN/OTP or identity fields until the exact provider and compliance boundary is implemented and certified; method selection and provider-issued temporary payment instructions are not buyer credentials.
+- Do not let Flow completion itself authorize an order, payment, refund, payout, dispatch, publication, or dispute resolution.
+- Do not put WhatsApp transport concepts into the reusable platform Core. Core remains channel-neutral.
+- Do not contact live Meta/provider endpoints, publish Flow assets, deploy, or change production configuration without explicit approval, supplied credentials, and the existing certification gates.
+- Do not delete a web fallback based only on successful automated tests; retain it until device coverage and real completion telemetry justify a separate removal decision.
+
+## Current baseline
+
+- `META_WHATSAPP_ADDRESS_FLOW_ID` is used for buyer delivery-address capture across catalogue checkout and group-deal participation.
+- Address completion is staged, redacted, revalidated, and followed by the existing exact confirmation. It does not independently place an order.
+- `seller_identity@1` is a signed, 15-minute seller/merchant-bound Flow. It collects legal name, 11-digit NIN and explicit consent only inside WhatsApp; ordinary chat is rejected and redacted.
+- Dojah is the selected NIN provider. Neo requires the provider legal name and registered phone to match the seller's verified WhatsApp identity, never requests BVN, and purges the NIN/legal name and their temporary hashes after every terminal attempt.
+- WhatsApp checkout now opens signed `payment_method@1` after address/quote staging and before the existing exact order confirmation. It accepts only `bank_transfer`, binds buyer/session/pending action/expiry, and rejects unknown methods or binding drift before domain handling. After confirmation, Neo requests Paystack Pay with Transfer instead of a hosted checkout link; the provider returns a transaction-bound temporary account, Neo sends the verified details in WhatsApp, and the signed provider webhook remains authoritative. No Meta asset was published.
+- `whatsapp_flow_submissions` stores one redacted submission receipt per provider message, but it does not yet carry a general contract version, actor/subject binding, expiry, result digest, or media lifecycle.
+- Native Meta document and location messages are parsed and sent. Inbound payment documents/images are fetched with bearer authentication, size/hash checked, content-sniffed, and stored through the existing private-upload boundary.
+- A WhatsApp payment receipt is evidence only and never confirms settlement. Dispute evidence retains its existing web path until its dedicated Flow UX is implemented.
+- Delivery address captures bounded instructions and preferred window. A consented static location is bound to the same active checkout before address completion and quote staging.
+- A Paystack production payout adapter now creates transfer recipients from Neo's resolved/confirmed bank account and submits outbox-backed transfers. Provider acceptance remains reconciling until signed or polled terminal evidence; transfer enablement stays behind the real-money switch and certification.
+- Buyer web is order/task scoped; seller web is the merchant workspace; admin web is the human operations control plane. These roles remain valid.
+- WF-00 now registers immutable `delivery_address` contract version `1`, its response schema, `DELIVERY_ADDRESS` start screen, 30-minute token expiry, buyer-checkout web fallback, and the actor/session/cart-or-group-deal bindings carried by HMAC-authenticated Flow tokens. Unknown keys, versions, screens, fields, binding drift, and expiry fail before conversation/domain handling. The published legacy `address` response and its former plain tokens remain accepted only against the same phone's active address checkpoint during the migration window. Submission persistence stores a token digest and redacts the token from the submission payload. No Meta asset was published and no live provider was contacted.
+
+## Surface ownership matrix
+
+| Capability | Primary surface | Retained fallback | Boundary |
+|---|---|---|---|
+| Product discovery | Native catalogue, lists, buttons, chat | Public store/product web | Backend catalogue facts remain authoritative. |
+| Variant/quantity choice | Buttons or Flow | Product/checkout web | No inventory reservation on selection alone. |
+| Delivery address | Flow | Checkout web | Stage only; revalidate before confirmation. |
+| Delivery option | Flow or bounded buttons | Checkout/tracking web | Quote ID, amount, currency, provider, and expiry must be live facts. |
+| Checkout details | Flow | Checkout web | Flow prepares a pending action; final order confirmation remains separate. |
+| Payment | Flow method approval plus provider-issued transfer instructions in WhatsApp | Plain-chat retry or human support | Flow does not confirm settlement. The provider webhook is authoritative; direct card fields remain gated by PCI/provider approval. |
+| Group-deal participation | Flow | Group-deal web | Participation/order creation remains digest-bound and confirmed. |
+| Order review | Flow | Order web | Delivered/completed ownership and one-review rules remain authoritative. |
+| Dispute intake | Flow | Dispute web | Case creation requires authenticated order ownership and validated evidence. |
+| Payment receipt | Flow media upload | Order web upload | Receipt is evidence only; it cannot confirm payment. |
+| Compact order status | Chat/Flow read | Order tracking web | Detailed, revisitable timeline stays web-first. |
+| Seller onboarding fields | Flow | Seller claim/dashboard web | The WhatsApp phone remains the identity anchor; no repeated phone entry. |
+| Single product draft | Chat plus optional Flow | Seller catalogue web | Drafting is non-consequential; publication remains explicitly confirmed. |
+| Seller verification | Signed Flow only | Plain-chat restart instruction | NIN is encrypted only while queued, verified by Dojah, then purged; no BVN. |
+| Payout-account consent/handoff | Flow or button | Seller payout web | Account resolution and explicit name confirmation remain protected. |
+| Seller catalogue/order/customer/payout lists | Seller web | Concise chat summaries/deep links | Multi-record workspaces are not recreated in Flow. |
+| Admin queues and decisions | Admin web | None beyond alert links | Step-up auth, roles, CSRF, notes, evidence, and audit remain web-only. |
+
+## Target architecture
+
+### Channel adapter
+
+Create a WhatsApp-specific Flow layer outside `src/platform/`:
+
+- `src/whatsapp-flow-contracts.ts`: versioned Flow definitions, screen names, response schemas, fallback paths, and supported capabilities.
+- `src/whatsapp-flow-token.ts`: authenticated Flow tokens binding tenant, domain, flow key/version, user, session, subject, pending action, issued time, and expiry.
+- `src/whatsapp-flow-runtime.ts`: outbound Flow construction, response parsing, contract lookup, validation, deduplication, and mapping into a channel-neutral turn/result.
+- `src/whatsapp-flow-media.ts`: Meta media retrieval, cryptographic verification/decryption where required, MIME/content checks, bounded download, private storage, and cleanup.
+- `src/commerce-whatsapp-flows/`: Commerce-owned per-Flow field schemas, copy, staging rules, facts, blockers, and fallback decisions. Its `index.ts` composes registrations; each feature slice owns a separate module.
+
+`src/whatsapp.ts` remains the integration facade initially, but new Flow business behavior belongs in the Commerce registration rather than new Flow-specific branches in the monolith.
+
+### Platform Core boundary
+
+The platform Core receives only validated structured-interaction facts or action inputs through the existing composition root and registered Commerce tools. It must not import Meta types, Flow JSON, Flow IDs, screen names, media references, or WhatsApp copy.
+
+### Durable state
+
+Evolve Flow persistence with a forward-only migration:
+
+- tenant and domain
+- stable conversation/session ID
+- flow key and immutable contract version
+- actor and subject type/ID
+- authenticated token digest, never the reusable raw token
+- provider message ID and provider timestamp
+- response schema version and redacted payload digest
+- lifecycle status: `received`, `validated`, `media_pending`, `staged`, `awaiting_confirmation`, `completed`, `rejected`, `expired`, `superseded`, or `failed`
+- linked pending-action ID, private-upload IDs, and terminal result reference where applicable
+- failure code safe for operations and metrics
+
+The provider message ID remains the delivery deduplication key. A separate domain idempotency key protects the staged business result.
+
+### Confirmation rule
+
+Flow completion is strong transport evidence, not business authorization. Consequential tasks follow:
+
+`Flow completion -> validate/bind -> stage -> show canonical summary -> explicit action-specific confirmation -> revalidate live state -> execute once`
+
+This applies to checkout, group participation, address changes, product publication, refunds, payouts, fulfilment, and any later consequential Flow.
+
+Read-only tasks and evidence submission may complete without an additional confirmation only when they do not change commerce state beyond creating the explicitly requested evidence/review record and all ownership/precondition checks pass.
+
+### Fallback rule
+
+Every Flow registration declares a web fallback and a plain-chat recovery message. Use the fallback when:
+
+- no published Flow ID is configured;
+- the client/device does not support Flows;
+- the customer-service window prevents the intended interactive send and no approved template applies;
+- the token or underlying subject expires;
+- the Flow contract version is unsupported;
+- live product, cart, quote, order, or ownership state changed;
+- media cannot be downloaded, decrypted, validated, or stored;
+- Meta reports unhealthy Flow delivery; or
+- the user explicitly asks for a link or desktop experience.
+
+Fallback is not allowed to weaken the original authorization or confirmation requirement.
+
+## Worker execution contract
+
+The following applies to every WF implementation ticket unless that ticket explicitly narrows it further.
+
+### Workdir
+
+`/Users/Abdul/Desktop/code/neo-app`
+
+### Ownership
+
+- A worker owns only the files listed in its slice plus new tests named for that slice.
+- The worker is not alone in the codebase and must not revert, overwrite, stage, or clean another worker's edits.
+- `src/whatsapp.ts`, `src/env.ts`, `src/dev-server.ts`, `src/commerce-whatsapp-flows/index.ts`, shared documentation, and migration ordering are integrator-owned collision points. Feature workers propose the smallest integration patch and leave final composition to the primary integrator.
+- New Flow features live in separate files under `src/commerce-whatsapp-flows/` so WF-03 through WF-06 can be reviewed independently.
+
+### Constraints
+
+- Preserve every global non-goal and safety boundary in this plan.
+- Characterize current behavior before changing it; do not rewrite unrelated WhatsApp, web, provider, or domain code.
+- Do not publish assets, call live providers, deploy, remove a fallback, or broaden public claims.
+- Do not bypass registered Core/Commerce contracts with a direct database or provider shortcut.
+
+### Verification and report
+
+Each worker runs the focused tests named by its slice and reports:
+
+- `Status: DONE | DONE_WITH_CONCERNS | BLOCKED | NEEDS_CONTEXT`
+- files changed
+- requirements satisfied
+- exact tests/checks run and results
+- risks, assumptions, and follow-up
+
+The primary integrator owns the complete PostgreSQL suite, benchmark, typecheck, docs, diff, cross-slice integration, and final handoff update.
+
+### Required review prompts
+
+Run both reviews against the actual files and diff for every slice:
+
+1. **Spec-compliance review:** “Review WF-NN against `docs/NEO_WHATSAPP_FLOWS_PLAN.md`. Inspect the actual diff and tests. Report every unmet requirement, boundary violation, missing failure case, or out-of-scope change. Do not modify files.”
+2. **Diff/code-quality review after fixes:** “Review the final WF-NN diff for correctness, security, ownership, confirmation, idempotency, redaction, media safety, fallback parity, maintainability, and unintended behavior changes. Inspect actual files and tests. Do not modify files.”
+
+## Implementation slices
+
+### WF-00 — Contract registry and characterization
+
+**Status:** Complete on 18 July 2026. `src/whatsapp-flow-contracts.ts` owns the first typed registry and `src/whatsapp-flow-token.ts` owns authenticated, expiring bindings. Existing address/cart/group-deal tests preserve staging, quote, confirmation, replay, redaction, and no-write behavior; focused contract/token/integration tests cover the rejection boundary and legacy migration path.
+
+**Goal:** Establish one typed Flow registry and preserve the existing address behavior before adding features.
+
+**Owned files:**
+
+- new `src/whatsapp-flow-contracts.ts`
+- new `src/whatsapp-flow-token.ts`
+- focused integration changes in `src/whatsapp.ts` and `src/env.ts`
+- new focused tests plus existing WhatsApp tests
+
+**Requirements:**
+
+- Register `delivery_address` as the first Commerce Flow with a version, response schema, start screen, token bindings, expiry, and web fallback.
+- Reject unknown Flow keys, versions, screens, response fields, cross-session tokens, actor/subject drift, and expired tokens before domain handling.
+- Preserve the current address staging, quote, confirmation, replay, redaction, and no-write-on-revalidation-failure behavior exactly.
+- Keep compatibility with the currently published address Flow during the migration window.
+
+**Verification:** focused unit tests, existing address/cart/group-deal PostgreSQL tests, provider payload tests, typecheck, benchmark, docs check, and diff check.
+
+### WF-01 — Generic submission lifecycle and observability
+
+**Goal:** Make every Flow completion durable, versioned, deduplicated, inspectable, and safe to retry.
+
+**Owned files:**
+
+- new `src/whatsapp-flow-runtime.ts`
+- next forward-only Flow-contract migration
+- `src/commerce-whatsapp-flows/index.ts` plus the address registration module
+- focused runtime and migration tests
+
+**Requirements:**
+
+- Parse structured JSON without silently dropping arrays/objects, then validate against the registered schema.
+- Persist receipt before processing and converge duplicate webhook delivery on one result.
+- Record redacted lifecycle transitions and correlated telemetry without storing secrets.
+- Support supersession when a newer cart, quote, order, workflow checkpoint, or Flow version invalidates the submission.
+- Map the validated completion into the existing channel-neutral composition root and registered Commerce handler.
+
+**Verification:** duplicate, late, malformed, cross-domain, cross-session, unsupported-version, and two-connection race tests against PostgreSQL.
+
+### WF-02 — Safe Flow media pipeline
+
+**Status:** Complete for native Meta image/document transport used by payment receipts, including authenticated bounded download, digest/content validation, private storage, ownership binding and rollback. PhotoPicker/DocumentPicker arrays embedded inside a Flow response remain outside this image-backed slice.
+
+**Goal:** Reuse Neo private-upload guarantees for Meta `PhotoPicker` and `DocumentPicker` responses.
+
+**Owned files:**
+
+- new `src/whatsapp-flow-media.ts`
+- focused extensions to `src/uploads.ts`
+- Flow runtime integration and tests
+
+**Requirements:**
+
+- Download with strict time, redirect, host, and byte bounds.
+- Verify Meta-provided encrypted/plaintext hashes and HMAC, decrypt with the documented algorithm where the endpoint path requires it, and reject any mismatch.
+- Sniff content independently of declared MIME type and apply Neo's existing purpose-specific extension/type/size policy.
+- Store only through private upload storage and bind every object to owner, order, purpose, Flow submission, and retention policy.
+- Remove objects after metadata failure, rejected staging, expiry, or explicit deletion using the existing best-effort cleanup rules.
+- Persist no CDN URL, encryption key, HMAC key, raw media payload, or unredacted filename in ordinary messages or traces.
+
+**Verification:** cryptographic fixtures, malicious/mismatched file tests, oversized/timeout tests, duplicate media completion, storage rollback, ownership isolation, retention/deletion, and PostgreSQL lifecycle tests.
+
+### WF-03 — Buyer checkout, payment-method, and review Flows
+
+**Status:** Complete for the image-backed buyer path: signed delivery details, optional location, instructions/window, payment-method approval, exact quick-reply order review, Paystack transfer instructions inside WhatsApp and provider-authoritative settlement. A separate all-in-one checkout/review Flow is not required because the current bounded surfaces preserve the same state and confirmation contract.
+
+**Goal:** Complete the highest-value non-media buyer tasks inside WhatsApp.
+
+**Owned files:**
+
+- Commerce Flow definitions for `buyer_checkout`, `payment_method`, and `order_review`
+- buyer action/read adapters and narrow WhatsApp integration
+- focused Flow and existing checkout/review tests
+
+**Requirements:**
+
+- Checkout Flow captures only missing structured fields; it reuses known cart, phone, and valid address facts instead of asking again.
+- Dynamic options come from current variants, inventory, delivery quotes, and policies, never static Flow copy or model knowledge.
+- Completion stages the exact cart/address/quote snapshot and renders the canonical pending-action confirmation; it creates no order/payment before confirmation.
+- Before order confirmation, the signed payment-method Flow binds buyer, session, pending order action, amount, currency, provider capability, and expiry. Its explicit submission stages only that exact method choice; it cannot create the order, contact the provider, or confirm settlement.
+- The first supported method is Paystack Pay with Transfer. Neo creates the charge server-side, sends the temporary provider account in WhatsApp, and never redirects the buyer to Neo web or a hosted checkout for this method.
+- Card entry remains unavailable until current PCI evidence and provider enablement are recorded. Unsupported provider/method combinations fail closed rather than silently falling back to a hosted URL.
+- Review Flow is available only to the verified buyer of a delivered/completed order and preserves the one-review and comment-length rules.
+- Web checkout and web review remain equivalent fallbacks.
+
+**Verification:** stale cart/price/stock/quote, duplicate completion, wrong buyer, expired token, Flow-to-web and web-to-Flow resume, no-write-before-confirmation, and parity tests.
+
+### WF-04 — Dispute and payment-evidence Flows
+
+**Status:** Payment evidence is complete through native WhatsApp image/document messages. Dispute-intake Flow UX remains a later extension; the existing authenticated web dispute path remains production-capable.
+
+**Goal:** Let buyers submit evidence without leaving WhatsApp after the media foundation is proven.
+
+**Dependencies:** WF-02 and the existing buyer order-auth/ownership contracts.
+
+**Owned files:**
+
+- Commerce Flow definitions for `dispute_intake` and `payment_receipt`
+- dispute/payment receipt adapters
+- focused integration tests
+
+**Requirements:**
+
+- Bind the Flow to one verified buyer and order; never trust an order number entered into the form.
+- Dispute reasons and evidence requirements come from the current backend policy.
+- Receipt upload creates evidence only and never marks payment confirmed.
+- Dispute creation preserves legal order transitions, atomic audit state, and one current case behavior.
+- Web upload remains available and both channels create the same private-upload and domain records.
+
+**Verification:** wrong-order/wrong-owner media, invalid purpose, duplicate receipt/case, upload rollback, case-state drift, admin protected retrieval, privacy deletion, and channel-parity tests.
+
+### WF-05 — Seller onboarding and single-product draft Flows
+
+**Goal:** Use Flows for bounded seller input while keeping operational work in the dashboard.
+
+**Owned files:**
+
+- Commerce Flow definitions for `seller_onboarding` and `product_draft`
+- seller workflow/checkpoint adapters
+- focused seller Flow tests
+
+**Requirements:**
+
+- Reuse the WhatsApp phone and silently created merchant/store; never ask the seller to register or repeat the phone.
+- Onboarding captures only missing safe business fields.
+- Product Flow captures one product's structured fields and optional media, then creates or updates a durable draft checkpoint only.
+- Publication remains a separate explicit command with current ownership, media, price, stock, and checkpoint revalidation.
+- Multi-product catalogue management, inventory tables, order inbox, customers, analytics, and payouts remain seller-web responsibilities.
+
+**Verification:** incomplete/resumed Flow, duplicate completion, ownership mismatch, stale checkpoint, invalid media, no implicit publish, support interruption/resume, and dashboard parity tests.
+
+### WF-06 — Protected verification and compact status hybrids
+
+**Status:** Seller NIN verification is code-complete with Dojah, no BVN, signed Flow-only input, exact seller/session/merchant binding, immediate terminal purge, minimal outcome persistence, certification gating and focused Postgres tests. Live use awaits the production provider/account/compliance inputs in `docs/NEO_PRODUCTION_BETA_ACTIVATION.md`.
+
+**Goal:** Use Flow for the minimum provider-approved identity input and bounded read experiences without replacing persistent workspaces.
+
+**Owned files:**
+
+- Commerce Flow definitions for `seller_identity` and optional `order_status_summary`
+- protected-handoff and authenticated-read adapters
+- focused tests
+
+**Requirements:**
+
+- Seller identity Flow collects legal name, NIN and explicit consent only after signing and binding the seller, session and merchant. It never redirects identity input to Neo web or accepts identity input from chat.
+- It never requests BVN, OTP, bank login or provider credentials. The NIN and legal name are encrypted while the request is queued and purged after success, rejection or provider failure.
+- The provider result must match both legal name and the NIN-registered phone to the seller's verified WhatsApp phone before `identity_verified` is granted.
+- Order status Flow may show a compact current summary from authorized typed facts; the full timeline remains web.
+- Payout-account or recipient Flows may collect consent/intent only; resolved-name confirmation and hosted verification preserve their current protected contracts.
+
+**Verification:** consent absence, injected/unknown fields, wrong merchant/order, expired or cross-session token, provider-disabled state, terminal purge, name/phone mismatch, stale read facts, and zero-effect replay tests.
+
+### WF-07 — Fallback parity, device policy, and web positioning
+
+**Goal:** Make the channel choice deterministic and prevent unsupported clients from becoming dead ends.
+
+**Owned files:**
+
+- surface-selection policy in Commerce response composition
+- buyer/seller web fallback links and recovery copy
+- documentation and parity tests
+
+**Requirements:**
+
+- Select button/list, Flow, web CTA, or plain text from the actual next step and current capability state.
+- Retain public shareable pages, detailed tracking, seller workspaces, and all admin pages.
+- Provide a direct web link when Flow availability is unknown or the user requests desktop/web.
+- A Flow failure resumes the same goal and checkpoint; it does not reset discovery, cart, seller draft, or support state.
+- Record channel selection and fallback reason without fingerprinting the user's device beyond data Meta already supplies and Neo needs operationally.
+
+**Verification:** Flow unavailable/disabled/unhealthy, expired assets, companion-device recovery, user-requested link, resume parity, accessibility copy, and no-loop tests.
+
+### WF-08 — Meta assets, certification, and controlled rollout
+
+**Status:** The setup command can create/update and explicitly publish all three assets with `--publish`; identity has an automated safe credential canary and exact certification target. Live evidence and asset IDs cannot be produced until operations supplies the required production accounts and credentials.
+
+**Goal:** Publish and promote each Flow independently with evidence rather than treating code completion as live readiness.
+
+**Owned files:**
+
+- Flow JSON assets and validation scripts in a dedicated directory
+- environment schema/example entries for versioned Flow IDs
+- provider-certification extensions and operations documentation
+
+**Requirements:**
+
+- Keep one immutable published Flow asset per contract version; changes create a new version/ID.
+- Validate Flow JSON, screen names, endpoint/data-exchange schema, fallback URL, and app environment before provider contact.
+- Test draft assets on designated devices, then run allowlisted closed-beta canaries before promotion.
+- Record exact environment, WABA/phone, Flow ID/version, app release, credential rotation label, callback, completion evidence, fallback evidence, and rollback path.
+- Roll out per Flow behind independent flags; one unhealthy Flow must not disable unrelated WhatsApp commerce.
+- Do not remove web fallbacks during this programme.
+
+**Verification:** static asset validation, mock provider contract, draft-device run, duplicate/late callback drill, fallback drill, health/metrics check, and an explicitly approved exact-target live canary.
+
+## Integration and review gates
+
+For every slice:
+
+1. Review the implementation against that slice's requirements and non-goals using the actual diff.
+2. Run a second code-quality/security review after fixes, concentrating on ownership, confirmation, token binding, redaction, idempotency, media safety, and fallback behavior.
+3. Run focused PostgreSQL tests first, then the complete PostgreSQL suite with zero skips.
+4. Run `npm run ai:benchmark:baseline`, `npm run typecheck`, `npm run docs:check`, and `git diff --check`.
+5. When a public route, provider callback, schema, environment variable, Flow asset, or capability boundary changes, update architecture, OpenAPI/public documentation where applicable, traceability, deployment guidance, and `AGENTS.md` together.
+6. Do not claim Flow availability until the exact published asset and deployed target pass the provider-certification gate.
+
+## Success metrics
+
+Measure per Flow contract version and environment:
+
+- send-to-open rate
+- open-to-completion rate
+- median completion time
+- validation rejection rate by safe error code
+- duplicate and late completion rate
+- fallback selection and fallback completion rate
+- post-Flow clarification/recovery rate
+- task completion rate
+- no-write-before-confirmation violations, target zero
+- cross-actor/subject authorization failures, with no disclosed data
+- media download/decrypt/validation/storage failure rate
+- Flow health errors and version drift
+- support contacts caused by the Flow
+
+Product promotion requires improved or equal task completion without higher unsafe-write, ownership, support, or abandonment rates than the retained web path.
+
+## Recommended execution order
+
+The image-backed production slice is complete in code: WF-00, native document/location transport from WF-02, the bounded buyer path in WF-03, and seller identity in WF-06. WF-08 can proceed only after the production accounts, contracts, credentials, funded balances and tester inventory in `docs/NEO_PRODUCTION_BETA_ACTIVATION.md` are supplied. WF-01, dispute-specific Flow UX in WF-04, seller onboarding/product-form UX in WF-05 and generalized fallback policy in WF-07 remain broader channel-platform work; they are not substitutes for, or blockers to, the implemented image-backed order/payment/delivery/identity path. Publishing or production rollout remains an explicitly approved operational action.
+
+## References
+
+- [Meta WhatsApp Flows reference](https://developers.facebook.com/docs/whatsapp/flows/reference)
+- [Meta Flow guides](https://developers.facebook.com/docs/whatsapp/flows/guides)
+- [Meta Flow response handling](https://developers.facebook.com/docs/whatsapp/flows/guides/receiveflowresponse)
+- [Meta media upload components](https://developers.facebook.com/docs/whatsapp/flows/reference/media_upload)
+- `docs/NEO_SPEC.md`
+- `docs/ARCHITECTURE.md`
+- `docs/PROVIDER_CERTIFICATION.md`
+- `src/whatsapp.ts`
+- `src/uploads.ts`
+- `src/web.ts`

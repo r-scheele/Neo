@@ -4,6 +4,7 @@ import { type AuditActor, insertAuditLogAsync } from "./audit";
 import { getUser } from "./commerce";
 import type { AppDatabase } from "./db";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
+import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
 
 export type PrivacyRequestStatus = "pending" | "in_review" | "completed" | "rejected";
 export type PrivacyReviewStatus = Exclude<PrivacyRequestStatus, "pending">;
@@ -118,6 +119,9 @@ export async function reviewPrivacyRequest(
     }
 
     const resolvedAt = input.status === "completed" || input.status === "rejected" ? new Date().toISOString() : undefined;
+    if (input.status === "completed") {
+      await fulfilRetentionPrivacyDeletion(transaction, before.userId, resolvedAt);
+    }
     const updated = await transaction.execute(
       "UPDATE privacy_requests SET status = $1, resolved_at = $2, resolution_notes = $3 WHERE id = $4 AND status = $5",
       [input.status, resolvedAt ?? null, notes, before.id, before.status],

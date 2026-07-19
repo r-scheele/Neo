@@ -193,7 +193,7 @@ async function deliverPayoutTransferCommandLocked(
     ownerId: command.payload.ownerId,
     recipientId: command.payload.recipientId,
   });
-  let providerResult: { providerReference: string; status: "succeeded" };
+  let providerResult: { providerReference: string; status: "pending" | "succeeded" };
   try {
     providerResult = await input.provider.createTransfer({
       amount: command.payload.amount,
@@ -215,13 +215,19 @@ async function deliverPayoutTransferCommandLocked(
     throw error;
   }
 
-  try {
-    await persistPayoutTransferSuccess(db, command, providerResult, { actorType: "provider", actorId: attempt.provider }, "Provider confirmed the payout transfer.", false);
-  } catch (error) {
-    await markPayoutTransferReconciling(db, attempt.id, error instanceof Error ? error.message : "Provider succeeded but payout persistence failed.", providerResult.providerReference);
-    throw new AmbiguousProviderError(error instanceof Error ? error.message : "Provider succeeded but payout persistence failed.", providerResult.providerReference, providerResult);
+  if (providerResult.status === "pending") {
+    await markPayoutTransferReconciling(db, attempt.id, "Provider accepted the payout transfer; awaiting a signed terminal callback or status reconciliation.", providerResult.providerReference);
+    return { providerReference: providerResult.providerReference, response: providerResult };
   }
-  return { providerReference: providerResult.providerReference, response: providerResult };
+  const succeededResult = { providerReference: providerResult.providerReference, status: "succeeded" as const };
+
+  try {
+    await persistPayoutTransferSuccess(db, command, succeededResult, { actorType: "provider", actorId: attempt.provider }, "Provider confirmed the payout transfer.", false);
+  } catch (error) {
+    await markPayoutTransferReconciling(db, attempt.id, error instanceof Error ? error.message : "Provider succeeded but payout persistence failed.", succeededResult.providerReference);
+    throw new AmbiguousProviderError(error instanceof Error ? error.message : "Provider succeeded but payout persistence failed.", succeededResult.providerReference, succeededResult);
+  }
+  return { providerReference: succeededResult.providerReference, response: succeededResult };
 }
 
 export async function getPayoutTransferAttempt(db: AppDatabase, id: string): Promise<PayoutTransferAttempt> {

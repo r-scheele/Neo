@@ -10,7 +10,7 @@ export type OutboxStatus = "pending" | "processing" | "retry" | "reconciling" | 
 export type DeliveryMode = "direct" | "outbox";
 
 type InboxRow = {
-  id: string; provider: string; event_type: InboxEventType; provider_event_id: string; conversation_key: string;
+  id: string; tenant_id: string; domain: string; event_contract_version: string; provider: string; event_type: string; provider_event_id: string; conversation_key: string;
   occurred_at: string; provider_sequence: string | null; receipt_order: number; payload_json: string; payload_hash: string;
   status: InboxStatus; attempts: number; max_attempts: number; next_attempt_at: string; lease_owner: string | null;
   lease_expires_at: string | null; error_type: string | null; error_message: string | null; result_json: string | null;
@@ -18,23 +18,23 @@ type InboxRow = {
 };
 
 type OutboxRow = {
-  id: string; command_type: OutboxCommandType; aggregate_type: string; aggregate_id: string; action_id: string | null;
+  id: string; tenant_id: string; domain: string; command_contract_version: string; command_type: string; aggregate_type: string; aggregate_id: string; action_id: string | null;
   canonical_payload_json: string; idempotency_key: string; ordering_sequence: number; provider: string; status: OutboxStatus;
   attempts: number; max_attempts: number; next_attempt_at: string; lease_owner: string | null; lease_expires_at: string | null;
   provider_reference: string | null; response_json: string | null; reconciliation_status: "none" | "pending" | "succeeded" | "failed";
   error_type: string | null; error_message: string | null; trace_id: string; completed_at: string | null; created_at: string; updated_at: string;
 };
 
-export type InboxEvent<T = unknown> = {
-  id: string; provider: string; eventType: InboxEventType; providerEventId: string; conversationKey: string;
+export type InboxEvent<T = unknown, TEventType extends string = InboxEventType> = {
+  id: string; tenantId: string; domain: string; eventContractVersion: string; provider: string; eventType: TEventType; providerEventId: string; conversationKey: string;
   occurredAt: string; providerSequence?: string; receiptOrder: number; payload: T; payloadHash: string; status: InboxStatus;
   attempts: number; maxAttempts: number; nextAttemptAt: string; leaseOwner?: string; leaseExpiresAt?: string;
   errorType?: string; errorMessage?: string; result?: unknown; outcome?: string; writeEligible: boolean;
   completedAt?: string; createdAt: string; updatedAt: string;
 };
 
-export type OutboxCommand<T = unknown> = {
-  id: string; commandType: OutboxCommandType; aggregateType: string; aggregateId: string; actionId?: string; payload: T;
+export type OutboxCommand<T = unknown, TCommandType extends string = OutboxCommandType> = {
+  id: string; tenantId: string; domain: string; commandContractVersion: string; commandType: TCommandType; aggregateType: string; aggregateId: string; actionId?: string; payload: T;
   idempotencyKey: string; orderingSequence: number; provider: string; status: OutboxStatus; attempts: number; maxAttempts: number;
   nextAttemptAt: string; leaseOwner?: string; leaseExpiresAt?: string; providerReference?: string; response?: unknown;
   reconciliationStatus: "none" | "pending" | "succeeded" | "failed"; errorType?: string; errorMessage?: string;
@@ -52,18 +52,18 @@ export class AmbiguousProviderError extends Error {
   }
 }
 
-export async function receiveInboxEvent<T>(db: AppDatabase, input: {
-  provider: string; eventType: InboxEventType; providerEventId: string; conversationKey: string; occurredAt?: string;
+export async function receiveInboxEvent<T, TEventType extends string = InboxEventType>(db: AppDatabase, input: {
+  tenantId?: string; domain?: string; eventContractVersion?: string; provider: string; eventType: TEventType; providerEventId: string; conversationKey: string; occurredAt?: string;
   providerSequence?: string; payload: T; payloadHashSource?: string; now?: string; maxAttempts?: number;
-}): Promise<{ event: InboxEvent<T>; duplicate: boolean }> {
+}): Promise<{ event: InboxEvent<T, TEventType>; duplicate: boolean }> {
   const now = input.now ?? new Date().toISOString();
   const existing = await db.queryOne<InboxRow>("SELECT * FROM inbox_events WHERE provider = $1 AND event_type = $2 AND provider_event_id = $3", [input.provider, input.eventType, input.providerEventId]);
-  if (existing) return { event: mapInbox(existing) as InboxEvent<T>, duplicate: true };
+  if (existing) return { event: mapInbox(existing) as InboxEvent<T, TEventType>, duplicate: true };
 
   try {
     return await db.transaction(async (transaction) => {
       const duplicate = await transaction.queryOne<InboxRow>("SELECT * FROM inbox_events WHERE provider = $1 AND event_type = $2 AND provider_event_id = $3", [input.provider, input.eventType, input.providerEventId]);
-      if (duplicate) return { event: mapInbox(duplicate) as InboxEvent<T>, duplicate: true };
+      if (duplicate) return { event: mapInbox(duplicate) as InboxEvent<T, TEventType>, duplicate: true };
       const payloadJson = canonicalJson(input.payload);
       const receipt = await transaction.queryOne<{ next: number }>(
         "UPDATE queue_sequences SET next_value = next_value + 1 WHERE name = 'inbox_receipt' RETURNING next_value - 1 AS next",
@@ -72,29 +72,30 @@ export async function receiveInboxEvent<T>(db: AppDatabase, input: {
       const id = randomUUID();
       await transaction.execute(
         `INSERT INTO inbox_events (
-          id, provider, event_type, provider_event_id, conversation_key, occurred_at, provider_sequence, receipt_order,
+          id, tenant_id, domain, event_contract_version, provider, event_type, provider_event_id, conversation_key, occurred_at, provider_sequence, receipt_order,
           payload_json, payload_hash, status, attempts, max_attempts, next_attempt_at, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', 0, $11, $12, $13, $14)`,
-        [id, input.provider, input.eventType, input.providerEventId, input.conversationKey, input.occurredAt ?? now,
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', 0, $14, $15, $16, $17)`,
+        [id, input.tenantId ?? "neo", input.domain ?? "commerce", input.eventContractVersion ?? "neo-commerce-provider-events-v1",
+          input.provider, input.eventType, input.providerEventId, input.conversationKey, input.occurredAt ?? now,
           input.providerSequence ?? null, receipt.next, payloadJson, sha256(input.payloadHashSource ?? payloadJson), input.maxAttempts ?? 8, now, now, now],
       );
-      return { event: await getInboxEvent<T>(transaction, id), duplicate: false };
+      return { event: await getInboxEvent<T, TEventType>(transaction, id), duplicate: false };
     });
   } catch (error) {
     if (!isUniqueViolation(error)) throw error;
     const duplicate = await db.queryOne<InboxRow>("SELECT * FROM inbox_events WHERE provider = $1 AND event_type = $2 AND provider_event_id = $3", [input.provider, input.eventType, input.providerEventId]);
     if (!duplicate) throw error;
-    return { event: mapInbox(duplicate) as InboxEvent<T>, duplicate: true };
+    return { event: mapInbox(duplicate) as InboxEvent<T, TEventType>, duplicate: true };
   }
 }
 
-export async function enqueueOutboxCommand<T>(db: AppDatabase, input: {
-  commandType: OutboxCommandType; aggregateType: string; aggregateId: string; actionId?: string; payload: T;
+export async function enqueueOutboxCommand<T, TCommandType extends string = OutboxCommandType>(db: AppDatabase, input: {
+  tenantId?: string; domain?: string; commandContractVersion?: string; commandType: TCommandType; aggregateType: string; aggregateId: string; actionId?: string; payload: T;
   idempotencyKey: string; orderingSequence: number; provider: string; traceId?: string; now?: string; maxAttempts?: number;
-}): Promise<{ command: OutboxCommand<T>; duplicate: boolean }> {
+}): Promise<{ command: OutboxCommand<T, TCommandType>; duplicate: boolean }> {
   return await db.transaction(async (transaction) => {
     const existing = await transaction.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE idempotency_key = $1", [input.idempotencyKey]);
-    if (existing) return { command: mapOutbox(existing) as OutboxCommand<T>, duplicate: true };
+    if (existing) return { command: mapOutbox(existing) as OutboxCommand<T, TCommandType>, duplicate: true };
     const now = input.now ?? new Date().toISOString();
     const id = randomUUID();
     await transaction.execute(
@@ -111,15 +112,16 @@ export async function enqueueOutboxCommand<T>(db: AppDatabase, input: {
     if (!sequenceRow) throw new Error("Outbox aggregate sequence is unavailable.");
     await transaction.execute(
       `INSERT INTO outbox_commands (
-        id, command_type, aggregate_type, aggregate_id, action_id, canonical_payload_json, idempotency_key,
+        id, tenant_id, domain, command_contract_version, command_type, aggregate_type, aggregate_id, action_id, canonical_payload_json, idempotency_key,
         ordering_sequence, provider, status, attempts, max_attempts, next_attempt_at, reconciliation_status,
         trace_id, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', 0, $10, $11, 'none', $12, $13, $14)`,
-      [id, input.commandType, input.aggregateType, input.aggregateId, input.actionId ?? null, canonicalJson(input.payload),
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending', 0, $13, $14, 'none', $15, $16, $17)`,
+      [id, input.tenantId ?? "neo", input.domain ?? "commerce", input.commandContractVersion ?? "neo-commerce-provider-commands-v1",
+        input.commandType, input.aggregateType, input.aggregateId, input.actionId ?? null, canonicalJson(input.payload),
         required(input.idempotencyKey, "Outbox idempotency key"), sequenceRow.next, input.provider, input.maxAttempts ?? 8,
         now, input.traceId ?? randomUUID(), now, now],
     );
-    return { command: await getOutboxCommand<T>(transaction, id), duplicate: false };
+    return { command: await getOutboxCommand<T, TCommandType>(transaction, id), duplicate: false };
   });
 }
 
@@ -343,7 +345,14 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
 export async function resolveOutboxReconciliation(
   db: AppDatabase,
   id: string,
-  input: { outcome: "succeeded" | "failed"; providerReference?: string; actor: AuditActor; note: string; now?: string },
+  input: {
+    outcome: "succeeded" | "failed";
+    providerReference?: string;
+    evidence?: { verified: true; contractVersion: string; providerReference: string };
+    actor: AuditActor;
+    note: string;
+    now?: string;
+  },
 ): Promise<OutboxCommand> {
   const before = await getOutboxCommand(db, id);
   if (before.commandType === "payout_transfer") throw new Error("Payout transfers require the evidence-backed payout reconciliation flow.");
@@ -353,7 +362,10 @@ export async function resolveOutboxReconciliation(
   const now = input.now ?? new Date().toISOString();
   if (input.outcome === "succeeded") {
     const providerReference = input.providerReference ?? before.providerReference;
-    if (!providerReference || !await hasLocalProviderEvidence(db, before, providerReference)) {
+    const registeredEvidence = Boolean(input.evidence?.verified
+      && input.evidence.providerReference === providerReference
+      && input.evidence.contractVersion === before.commandContractVersion);
+    if (!providerReference || (!registeredEvidence && !await hasLocalProviderEvidence(db, before, providerReference))) {
       throw new Error("Cannot mark reconciliation succeeded without matching local payment, shipment, or message evidence.");
     }
     await db.execute(
@@ -385,20 +397,21 @@ export async function queueSnapshot(db: AppDatabase): Promise<{ inbox: Record<st
   return { inbox, outbox, oldestInboxAt: oldestInbox?.value ?? undefined, oldestOutboxAt: oldestOutbox?.value ?? undefined };
 }
 
-export async function getInboxEvent<T = unknown>(db: AppDatabase, id: string): Promise<InboxEvent<T>> {
+export async function getInboxEvent<T = unknown, TEventType extends string = InboxEventType>(db: AppDatabase, id: string): Promise<InboxEvent<T, TEventType>> {
   const row = await db.queryOne<InboxRow>("SELECT * FROM inbox_events WHERE id = $1", [id]);
   if (!row) throw new Error(`Inbox event not found: ${id}`);
-  return mapInbox(row) as InboxEvent<T>;
+  return mapInbox(row) as InboxEvent<T, TEventType>;
 }
 
-export async function getOutboxCommand<T = unknown>(db: AppDatabase, id: string): Promise<OutboxCommand<T>> {
+export async function getOutboxCommand<T = unknown, TCommandType extends string = OutboxCommandType>(db: AppDatabase, id: string): Promise<OutboxCommand<T, TCommandType>> {
   const row = await db.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE id = $1", [id]);
   if (!row) throw new Error(`Outbox command not found: ${id}`);
-  return mapOutbox(row) as OutboxCommand<T>;
+  return mapOutbox(row) as OutboxCommand<T, TCommandType>;
 }
 
 function mapInbox(row: InboxRow): InboxEvent {
-  return { id: row.id, provider: row.provider, eventType: row.event_type, providerEventId: row.provider_event_id,
+  return { id: row.id, tenantId: row.tenant_id, domain: row.domain, eventContractVersion: row.event_contract_version,
+    provider: row.provider, eventType: row.event_type as InboxEventType, providerEventId: row.provider_event_id,
     conversationKey: row.conversation_key, occurredAt: row.occurred_at, providerSequence: row.provider_sequence ?? undefined,
     receiptOrder: row.receipt_order, payload: JSON.parse(row.payload_json), payloadHash: row.payload_hash, status: row.status,
     attempts: row.attempts, maxAttempts: row.max_attempts, nextAttemptAt: row.next_attempt_at, leaseOwner: row.lease_owner ?? undefined,
@@ -409,7 +422,8 @@ function mapInbox(row: InboxRow): InboxEvent {
 }
 
 function mapOutbox(row: OutboxRow): OutboxCommand {
-  return { id: row.id, commandType: row.command_type, aggregateType: row.aggregate_type, aggregateId: row.aggregate_id,
+  return { id: row.id, tenantId: row.tenant_id, domain: row.domain, commandContractVersion: row.command_contract_version,
+    commandType: row.command_type as OutboxCommandType, aggregateType: row.aggregate_type, aggregateId: row.aggregate_id,
     actionId: row.action_id ?? undefined, payload: JSON.parse(row.canonical_payload_json), idempotencyKey: row.idempotency_key,
     orderingSequence: row.ordering_sequence, provider: row.provider, status: row.status, attempts: row.attempts,
     maxAttempts: row.max_attempts, nextAttemptAt: row.next_attempt_at, leaseOwner: row.lease_owner ?? undefined,

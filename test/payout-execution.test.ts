@@ -52,6 +52,23 @@ test("queues one outbox-only merchant transfer, posts the paid journal, and queu
   });
 });
 
+test("provider acceptance alone leaves a payout reconciling with no paid journal", async () => {
+  await withExecutablePayout(async (db, fixture) => {
+    const provider = createMockPayoutProvider({ transfer: async () => ({ providerReference: "paystack-queued-reference", status: "pending" }) });
+    // Preserve the recipient/provider binding created by the fixture while changing
+    // only the delivery outcome contract.
+    Object.assign(provider, { name: fixture.provider.name });
+    const queued = await queuePayoutTransfer(db, { actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider, transfersEnabled: true });
+    await runDurableWorkerOnce(db, handlers(db, provider), { workerId: "payout-pending-worker" });
+    const attempt = await getPayoutTransferAttempt(db, queued.attempt.id);
+    assert.equal(attempt.status, "reconciling");
+    assert.equal(attempt.providerReference, "paystack-queued-reference");
+    assert.equal((await getPayout(db, fixture.payoutId)).status, "processing");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM financial_journal_transactions WHERE transaction_type = 'payout_transfer'"))?.count, 0);
+    assert.equal((await getOutboxCommand(db, queued.command.id)).status, "completed");
+  });
+});
+
 test("blocks payout queuing while a critical financial reconciliation case is unresolved", async () => {
   await withExecutablePayout(async (db, fixture) => {
     const clearing = await platformClearingBalance(db, "NGN");

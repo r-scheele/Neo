@@ -300,6 +300,12 @@ export async function resumeSupportCase(
       [notes, now, now, before.id, input.adminUserId],
     );
     if (changed.changes !== 1) throw new Error("Support case changed; reload and try again.");
+    await transaction.execute(
+      `UPDATE support_case_subjects
+       SET status = 'resolved', resolved_at = $1, updated_at = $2
+       WHERE support_case_id = $3 AND status = 'pending'`,
+      [now, now, before.id],
+    );
     const stillOpen = await transaction.queryOne<{ id: string }>(
       "SELECT id FROM support_cases WHERE chat_session_id = $1 AND status IN ('open', 'assigned') LIMIT 1",
       [before.chatSessionId],

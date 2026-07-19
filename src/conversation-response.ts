@@ -1,6 +1,7 @@
 import type { SemanticTurnDelta } from "./conversation-policy";
 import type { HumanSupportActionFact, OrderStatusToolFact, PrivacyDeletionActionFact, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerPayoutSummaryToolFact, SellerProductDraftToolFact, SellerWorkspaceStatusToolFact } from "./conversation-plan";
 import type { SellerCustomerFollowUpActionFact, SellerOrderFulfilmentActionFact, SellerProductPublicationActionFact, SellerProtectedHandoffActionFact, SellerRegistrationActionFact } from "./seller-conversation-actions";
+import { composeDomainResponse, defineDomainResponseRegistration } from "./platform/domain-response";
 
 export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v3" as const;
 
@@ -68,6 +69,18 @@ export type GroundedResponsePurpose =
   | "seller_customer_follow_up_failed"
   | "seller_customer_follow_up_delivered"
   | "seller_protected_handoff_ready"
+  | "seller_attention_list"
+  | "seller_attention_empty"
+  | "buyer_order_history_list"
+  | "buyer_order_history_empty"
+  | "buyer_reorder_candidate"
+  | "buyer_reorder_selection_required"
+  | "buyer_reorder_cart_created"
+  | "buyer_saved_intents_list"
+  | "buyer_saved_intents_empty"
+  | "buyer_saved_intent_updated"
+  | "buyer_notification_consent_updated"
+  | "buyer_post_purchase_menu"
   | "goal_completed"
   | "goal_abandoned"
   | "goal_terminal_unavailable"
@@ -108,7 +121,11 @@ export type GroundedResponseRecovery =
   | "review_privacy_deletion_policy"
   | "wait_for_human_support"
   | "wait_for_provider_confirmation"
-  | "refresh_seller_order";
+  | "refresh_seller_order"
+  | "choose_recent_order"
+  | "review_reorder"
+  | "review_saved_intents"
+  | "review_seller_attention";
 
 export type GroundedResponseNextStep =
   | "none"
@@ -149,7 +166,11 @@ export type GroundedResponseNextStep =
   | "request_dispatch"
   | "confirm_dispatch"
   | "wait_for_delivery"
-  | "refresh_seller_order";
+  | "refresh_seller_order"
+  | "choose_recent_order"
+  | "review_reorder"
+  | "review_saved_intents"
+  | "review_seller_attention";
 
 export type GroundedResponseSurface = "text" | "category_list" | "option_list" | "product_list" | "image" | "cta_url" | "flow" | "buttons";
 
@@ -217,7 +238,7 @@ export type GroundedWorkflowResponseInput = {
   acknowledgment?: string;
 };
 
-export function composeGroundedWorkflowResponse(input: GroundedWorkflowResponseInput): GroundedBuyerDiscoveryResponse {
+function composeGroundedWorkflowResponseImpl(input: GroundedWorkflowResponseInput): GroundedBuyerDiscoveryResponse {
   if (input.groundedFacts.length === 0) throw new Error("Grounded workflow response requires at least one fact.");
   const body = normalizedBody(input.body);
   const acknowledgment = normalizedAcknowledgment(input.acknowledgment);
@@ -233,7 +254,7 @@ export function composeGroundedWorkflowResponse(input: GroundedWorkflowResponseI
   };
 }
 
-export function composeGroundedPrivacyDeletionResponse(input: { fact: PrivacyDeletionActionFact }): GroundedBuyerDiscoveryResponse {
+function composeGroundedPrivacyDeletionResponseImpl(input: { fact: PrivacyDeletionActionFact }): GroundedBuyerDiscoveryResponse {
   const { fact } = input;
   const authorization = fact.authorization;
   if (authorization.kind !== "verified_identity"
@@ -261,7 +282,7 @@ export function composeGroundedPrivacyDeletionResponse(input: { fact: PrivacyDel
   };
 }
 
-export function composeGroundedHumanSupportResponse(input: { fact: HumanSupportActionFact }): GroundedBuyerDiscoveryResponse {
+function composeGroundedHumanSupportResponseImpl(input: { fact: HumanSupportActionFact }): GroundedBuyerDiscoveryResponse {
   const { fact } = input;
   const authorization = fact.authorization;
   if (authorization.kind !== "verified_requester"
@@ -298,7 +319,7 @@ export function composeGroundedHumanSupportResponse(input: { fact: HumanSupportA
   };
 }
 
-export function composeGroundedSellerActionResponse(input:
+function composeGroundedSellerActionResponseImpl(input:
   | { purpose: "seller_registration_completed"; tool: "create_seller_workspace"; fact: SellerRegistrationActionFact; body: string }
   | { purpose: "seller_product_published"; tool: "publish_seller_product"; fact: SellerProductPublicationActionFact; body: string }
   | { purpose: "seller_order_action_completed"; tool: `seller_order_${SellerOrderFulfilmentActionFact["action"]}`; fact: SellerOrderFulfilmentActionFact; body: string }
@@ -384,7 +405,7 @@ function sellerOrderActionResponseMetadata(fact: SellerOrderFulfilmentActionFact
   return { recovery: "none", nextStep, surface: nextStep === "none" || nextStep === "wait_for_delivery" ? "text" : "buttons" };
 }
 
-export function composeGroundedOrderTrackingResponse(input:
+function composeGroundedOrderTrackingResponseImpl(input:
   | { purpose: "order_tracking_result"; fact: OrderStatusToolFact; body: string; surface: "cta_url" | "buttons" }
   | { purpose: "order_tracking_reference_required"; blocker: "order_reference_required"; body: string }
   | { purpose: "order_tracking_access_denied"; blocker: string; body: string }
@@ -421,7 +442,7 @@ export function composeGroundedOrderTrackingResponse(input:
   };
 }
 
-export function composeGroundedSellerOrderResponse(input:
+function composeGroundedSellerOrderResponseImpl(input:
   | { purpose: "seller_order_list"; fact: SellerOrderListToolFact; body: string }
   | { purpose: "seller_orders_empty"; fact: SellerOrderListToolFact; body: string }
   | { purpose: "seller_order_detail"; fact: SellerOrderDetailToolFact; body: string }
@@ -484,7 +505,7 @@ function assertSellerAuthorization(authorization: SellerOrderListToolFact["autho
   }
 }
 
-export function composeGroundedSellerCustomerResponse(input:
+function composeGroundedSellerCustomerResponseImpl(input:
   | { purpose: "seller_customer_list"; fact: SellerCustomerListToolFact; body: string }
   | { purpose: "seller_customers_empty"; fact: SellerCustomerListToolFact; body: string }
   | { purpose: "seller_customer_detail"; fact: SellerCustomerDetailToolFact; body: string }
@@ -538,7 +559,7 @@ export function composeGroundedSellerCustomerResponse(input:
   };
 }
 
-export function composeGroundedSellerPayoutResponse(input:
+function composeGroundedSellerPayoutResponseImpl(input:
   | { purpose: "seller_payout_summary"; fact: SellerPayoutSummaryToolFact; body: string }
   | { purpose: "seller_payouts_empty"; fact: SellerPayoutSummaryToolFact; body: string }
   | { purpose: "seller_payout_stale"; blocker: string; body: string }
@@ -592,7 +613,7 @@ function assertSellerPayoutFact(fact: SellerPayoutSummaryToolFact): void {
   }
 }
 
-export function composeGroundedSellerWorkspaceStatusResponse(input:
+function composeGroundedSellerWorkspaceStatusResponseImpl(input:
   | { purpose: "seller_workspace_status"; fact: SellerWorkspaceStatusToolFact; body: string }
   | { purpose: "seller_workspace_stale"; blocker: string; body: string }
   | { purpose: "seller_workspace_access_denied"; blocker: string; body: string }
@@ -640,7 +661,7 @@ export function composeGroundedSellerWorkspaceStatusResponse(input:
   };
 }
 
-export function composeGroundedSellerProductResponse(input:
+function composeGroundedSellerProductResponseImpl(input:
   | { purpose: "seller_catalogue_list" | "seller_catalogue_empty"; fact: SellerCatalogueListToolFact; body: string }
   | { purpose: "seller_product_draft"; fact: SellerProductDraftToolFact; body: string }
   | { purpose: "seller_product_stale" | "seller_product_access_denied"; tool: "list_seller_catalogue" | "get_seller_product_draft"; blocker: string; body: string }
@@ -692,7 +713,7 @@ export function composeGroundedSellerProductResponse(input:
   };
 }
 
-export function composeGroundedBuyerDiscoveryResponse(input:
+function composeGroundedBuyerDiscoveryResponseImpl(input:
   | {
       purpose: "clarification";
       question: string;
@@ -885,6 +906,132 @@ export function composeGroundedBuyerDiscoveryResponse(input:
       ? "I couldn't interpret that reliably just now, so I made no commerce changes. Please send the product search again."
       : "I couldn't interpret that reliably just now, so I made no commerce changes. Please send your request again.",
   };
+}
+
+export const COMMERCE_GROUNDED_RESPONSE_PURPOSES = [
+  "clarification", "catalogue_results", "catalogue_no_results", "selection_unavailable", "selection_required",
+  "product_selected", "product_context", "product_image", "group_deal_result", "group_deal_no_results",
+  "group_deal_participation_confirmation", "group_deal_participation_result", "group_deal_participation_recovery",
+  "order_tracking_result", "order_tracking_reference_required", "order_tracking_access_denied",
+  "order_remedy_reference_required", "order_remedy_access_denied", "order_remedy_ineligible", "order_remedy_invalid",
+  "order_cancellation_confirmation", "order_cancellation_result", "refund_request_confirmation", "refund_request_result",
+  "order_review_result", "order_review_ineligible", "order_review_access_denied",
+  "seller_order_list", "seller_order_detail", "seller_orders_empty", "seller_order_selection_required", "seller_order_stale", "seller_order_access_denied",
+  "seller_payout_summary", "seller_payouts_empty", "seller_payout_stale", "seller_payout_access_denied",
+  "seller_customer_list", "seller_customer_detail", "seller_customers_empty", "seller_customer_selection_required", "seller_customer_stale", "seller_customer_access_denied",
+  "seller_workspace_status", "seller_workspace_stale", "seller_workspace_access_denied",
+  "seller_catalogue_list", "seller_catalogue_empty", "seller_product_draft", "seller_product_stale", "seller_product_access_denied",
+  "privacy_deletion_intake_recorded", "privacy_deletion_intake_duplicate", "human_support_opened", "human_support_already_open",
+  "seller_registration_completed", "seller_product_published", "seller_order_action_completed",
+  "seller_customer_follow_up_queued", "seller_customer_follow_up_reconciling", "seller_customer_follow_up_failed", "seller_customer_follow_up_delivered",
+  "seller_protected_handoff_ready", "goal_completed", "goal_abandoned", "goal_terminal_unavailable",
+  "seller_attention_list", "seller_attention_empty", "buyer_order_history_list", "buyer_order_history_empty",
+  "buyer_reorder_candidate", "buyer_reorder_selection_required", "buyer_reorder_cart_created",
+  "buyer_saved_intents_list", "buyer_saved_intents_empty", "buyer_saved_intent_updated",
+  "buyer_notification_consent_updated", "buyer_post_purchase_menu",
+  "checkout_cancelled", "checkout_recovery", "checkout_address_required", "checkout_confirmation", "checkout_reconfirmation", "checkout_payment_pending",
+  "stale_reference", "tool_unavailable", "model_unavailable",
+] as const satisfies readonly GroundedResponsePurpose[];
+
+type CommerceResponsePurposeCoverage = Exclude<GroundedResponsePurpose, typeof COMMERCE_GROUNDED_RESPONSE_PURPOSES[number]>;
+const COMMERCE_RESPONSE_PURPOSES_ARE_EXHAUSTIVE: CommerceResponsePurposeCoverage extends never ? true : never = true;
+void COMMERCE_RESPONSE_PURPOSES_ARE_EXHAUSTIVE;
+
+export type CommerceGroundedResponseRequest =
+  | { renderer: "workflow"; input: Parameters<typeof composeGroundedWorkflowResponseImpl>[0] }
+  | { renderer: "privacy"; input: Parameters<typeof composeGroundedPrivacyDeletionResponseImpl>[0] }
+  | { renderer: "support"; input: Parameters<typeof composeGroundedHumanSupportResponseImpl>[0] }
+  | { renderer: "seller_action"; input: Parameters<typeof composeGroundedSellerActionResponseImpl>[0] }
+  | { renderer: "order_tracking"; input: Parameters<typeof composeGroundedOrderTrackingResponseImpl>[0] }
+  | { renderer: "seller_order"; input: Parameters<typeof composeGroundedSellerOrderResponseImpl>[0] }
+  | { renderer: "seller_customer"; input: Parameters<typeof composeGroundedSellerCustomerResponseImpl>[0] }
+  | { renderer: "seller_payout"; input: Parameters<typeof composeGroundedSellerPayoutResponseImpl>[0] }
+  | { renderer: "seller_workspace"; input: Parameters<typeof composeGroundedSellerWorkspaceStatusResponseImpl>[0] }
+  | { renderer: "seller_product"; input: Parameters<typeof composeGroundedSellerProductResponseImpl>[0] }
+  | { renderer: "buyer_discovery"; input: Parameters<typeof composeGroundedBuyerDiscoveryResponseImpl>[0] };
+
+type CommerceResponseRequests = { grounded: CommerceGroundedResponseRequest };
+
+export const COMMERCE_GROUNDED_RESPONSE_REGISTRATION = defineDomainResponseRegistration<
+  "commerce",
+  GroundedResponsePurpose,
+  CommerceResponseRequests,
+  GroundedResponseFact,
+  GroundedBuyerDiscoveryResponse
+>({
+  schemaVersion: "neo-domain-response-registration-v1",
+  domain: "commerce",
+  responseVersion: GROUNDED_RESPONSE_COMPOSER_VERSION,
+  renderers: {
+    grounded: {
+      purposes: COMMERCE_GROUNDED_RESPONSE_PURPOSES,
+      render: renderCommerceGroundedResponse,
+    },
+  },
+});
+
+export function composeCommerceGroundedResponse(request: CommerceGroundedResponseRequest) {
+  return composeDomainResponse(COMMERCE_GROUNDED_RESPONSE_REGISTRATION, "commerce", "grounded", request);
+}
+
+export function composeGroundedWorkflowResponse(input: GroundedWorkflowResponseInput): GroundedBuyerDiscoveryResponse {
+  return composeCommerceGroundedResponse({ renderer: "workflow", input }).response;
+}
+
+export function composeGroundedPrivacyDeletionResponse(input: Parameters<typeof composeGroundedPrivacyDeletionResponseImpl>[0]): GroundedBuyerDiscoveryResponse {
+  return composeCommerceGroundedResponse({ renderer: "privacy", input }).response;
+}
+
+export function composeGroundedHumanSupportResponse(input: Parameters<typeof composeGroundedHumanSupportResponseImpl>[0]): GroundedBuyerDiscoveryResponse {
+  return composeCommerceGroundedResponse({ renderer: "support", input }).response;
+}
+
+export function composeGroundedSellerActionResponse(input: Parameters<typeof composeGroundedSellerActionResponseImpl>[0]): GroundedBuyerDiscoveryResponse {
+  return composeCommerceGroundedResponse({ renderer: "seller_action", input }).response;
+}
+
+export function composeGroundedOrderTrackingResponse(input: Parameters<typeof composeGroundedOrderTrackingResponseImpl>[0]): GroundedBuyerDiscoveryResponse {
+  return composeCommerceGroundedResponse({ renderer: "order_tracking", input }).response;
+}
+
+export function composeGroundedSellerOrderResponse(input: Parameters<typeof composeGroundedSellerOrderResponseImpl>[0]): GroundedBuyerDiscoveryResponse {
+  return composeCommerceGroundedResponse({ renderer: "seller_order", input }).response;
+}
+
+export function composeGroundedSellerCustomerResponse(input: Parameters<typeof composeGroundedSellerCustomerResponseImpl>[0]): GroundedBuyerDiscoveryResponse {
+  return composeCommerceGroundedResponse({ renderer: "seller_customer", input }).response;
+}
+
+export function composeGroundedSellerPayoutResponse(input: Parameters<typeof composeGroundedSellerPayoutResponseImpl>[0]): GroundedBuyerDiscoveryResponse {
+  return composeCommerceGroundedResponse({ renderer: "seller_payout", input }).response;
+}
+
+export function composeGroundedSellerWorkspaceStatusResponse(input: Parameters<typeof composeGroundedSellerWorkspaceStatusResponseImpl>[0]): GroundedBuyerDiscoveryResponse {
+  return composeCommerceGroundedResponse({ renderer: "seller_workspace", input }).response;
+}
+
+export function composeGroundedSellerProductResponse(input: Parameters<typeof composeGroundedSellerProductResponseImpl>[0]): GroundedBuyerDiscoveryResponse {
+  return composeCommerceGroundedResponse({ renderer: "seller_product", input }).response;
+}
+
+export function composeGroundedBuyerDiscoveryResponse(input: Parameters<typeof composeGroundedBuyerDiscoveryResponseImpl>[0]): GroundedBuyerDiscoveryResponse {
+  return composeCommerceGroundedResponse({ renderer: "buyer_discovery", input }).response;
+}
+
+function renderCommerceGroundedResponse(request: CommerceGroundedResponseRequest): GroundedBuyerDiscoveryResponse {
+  switch (request.renderer) {
+    case "workflow": return composeGroundedWorkflowResponseImpl(request.input);
+    case "privacy": return composeGroundedPrivacyDeletionResponseImpl(request.input);
+    case "support": return composeGroundedHumanSupportResponseImpl(request.input);
+    case "seller_action": return composeGroundedSellerActionResponseImpl(request.input);
+    case "order_tracking": return composeGroundedOrderTrackingResponseImpl(request.input);
+    case "seller_order": return composeGroundedSellerOrderResponseImpl(request.input);
+    case "seller_customer": return composeGroundedSellerCustomerResponseImpl(request.input);
+    case "seller_payout": return composeGroundedSellerPayoutResponseImpl(request.input);
+    case "seller_workspace": return composeGroundedSellerWorkspaceStatusResponseImpl(request.input);
+    case "seller_product": return composeGroundedSellerProductResponseImpl(request.input);
+    case "buyer_discovery": return composeGroundedBuyerDiscoveryResponseImpl(request.input);
+  }
 }
 
 function normalizedQuery(value: string): string {

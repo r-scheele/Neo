@@ -144,7 +144,7 @@ export async function confirmMerchantPayoutAccount(db: AppDatabase, input: { mer
         );
         if (result.changes !== 1) throw new Error("This payout account is no longer awaiting confirmation.");
         const beforeMerchant = await getMerchant(transaction, input.merchantId);
-        await transaction.execute("UPDATE merchants SET kyc_level = 'bank_verified', updated_at = $1 WHERE id = $2", [now, input.merchantId]);
+        await transaction.execute("UPDATE merchants SET kyc_level = CASE WHEN kyc_level = 'identity_verified' THEN kyc_level ELSE 'bank_verified' END, updated_at = $1 WHERE id = $2", [now, input.merchantId]);
         const afterMerchant = await getMerchant(transaction, input.merchantId);
         if (beforeMerchant.kycLevel !== afterMerchant.kycLevel) {
           await insertAuditLogAsync(transaction, { actor: input.actor, action: "merchant.kyc_level_changed", entityType: "merchant", entityId: input.merchantId, before: beforeMerchant, after: afterMerchant });

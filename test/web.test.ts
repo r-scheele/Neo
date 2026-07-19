@@ -730,6 +730,30 @@ test("Paystack webhook confirms payment and sends Meta WhatsApp updates when moc
       );
       assert.match(outbound[0]?.body ?? "", /Payment confirmed/);
       assert.match(outbound[1]?.body ?? "", /Prepare the order for dispatch/);
+
+      const transferBody = JSON.stringify({
+        event: "transfer.pending",
+        data: {
+          reference: "neo-test-transfer-webhook",
+          transfer_code: "TRF_test_transfer_webhook",
+          status: "pending",
+          amount: 10_000,
+          currency: "NGN",
+          createdAt: "2026-07-05T12:05:00.000Z",
+          updatedAt: "2026-07-05T12:05:00.000Z",
+        },
+      });
+      const transferSignature = createHmac("sha512", "sk_test_paystack").update(transferBody).digest("hex");
+      const transferWebhook = await fetch(`${baseUrl}/webhooks/paystack`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-paystack-signature": transferSignature },
+        body: transferBody,
+      });
+      assert.equal(transferWebhook.status, 200);
+      assert.equal((await db.queryOne<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM inbox_events WHERE event_type = 'payout_callback' AND provider_event_id = $1",
+        ["transfer.pending:neo-test-transfer-webhook:2026-07-05T12:05:00.000Z"],
+      ))?.count, 1);
     } finally {
       globalThis.fetch = originalFetch;
       await close(server);
@@ -1609,7 +1633,7 @@ test("seller dashboard claim flow sends a WhatsApp magic link and shows only own
   await withWebDbAsync(async (db) => {
     const fixture = await createStoreFixture(db);
     await createOtherSellerFixture(db);
-    const server = createAppServer({ db, env: testEnv });
+    const server = createAppServer({ db, env: { ...testEnv, RETENTION_SELLER_ATTENTION_ENABLED: true } });
 
     try {
       const baseUrl = await listen(server);
@@ -1648,6 +1672,14 @@ test("seller dashboard claim flow sends a WhatsApp magic link and shows only own
       assert.match(dashboardBody, /WhatsApp connection/);
       assert.match(dashboardBody, /Payout setup/);
       assert.doesNotMatch(dashboardBody, /Bola Gadgets/);
+
+      const attentionResponse = await fetch(`${baseUrl}/seller/attention`, {
+        headers: { cookie: cookie?.split(";")[0] ?? "" },
+      });
+      const attentionBody = await attentionResponse.text();
+      assert.equal(attentionResponse.status, 200);
+      assert.match(attentionBody, /attention centre/i);
+      assert.doesNotMatch(attentionBody, /Bola Gadgets/);
     } finally {
       await close(server);
     }
@@ -1886,9 +1918,9 @@ test("seller queues an eligible payout through the protected web outbox and ops 
       assert.equal(refreshedBalance.status, 303);
       assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_provider_balance_snapshots"))?.count, 1);
       const payoutEvent = JSON.stringify({ eventId: "web-payout-callback-unknown", status: "pending", providerReference: "TRF_web_unknown", idempotencyKey: "payout:web:unknown", amount: payout.amount, currency: "NGN", occurredAt: "2026-07-15T12:00:00.000Z" });
-      const rejectedCallback = await fetch(`${baseUrl}/webhooks/payout`, { method: "POST", headers: { "content-type": "application/json", "x-neo-payout-signature": "invalid" }, body: payoutEvent });
+      const rejectedCallback = await fetch(`${baseUrl}/webhooks/payout`, { method: "POST", headers: { "content-type": "application/json", "x-paystack-signature": "invalid" }, body: payoutEvent });
       assert.equal(rejectedCallback.status, 401);
-      const callbackHeaders = { "content-type": "application/json", "x-neo-payout-signature": payoutProvider.callbackSignature(payoutEvent) };
+      const callbackHeaders = { "content-type": "application/json", "x-paystack-signature": payoutProvider.callbackSignature(payoutEvent) };
       const acceptedCallback = await fetch(`${baseUrl}/webhooks/payout`, { method: "POST", headers: callbackHeaders, body: payoutEvent });
       const duplicateCallback = await fetch(`${baseUrl}/webhooks/payout`, { method: "POST", headers: callbackHeaders, body: payoutEvent });
       assert.equal(acceptedCallback.status, 200);
@@ -2081,7 +2113,7 @@ test("creator without a merchant uses a creator-scoped magic link for hosted pay
   });
 });
 
-test("seller customer follow-up sends through the HTTP server with mock WhatsApp", async () => {
+test("seller customer follow-up queues the same durable action path used by WhatsApp", async () => {
   await withWebDbAsync(async (db) => {
     const fixture = await createStoreFixture(db);
     const productPage = await getPublicProductPage(db, fixture.storeSlug, fixture.productId);
@@ -2120,20 +2152,21 @@ test("seller customer follow-up sends through the HTTP server with mock WhatsApp
         body: new URLSearchParams({ buyerId: buyer.id, csrfToken, template: "payment_reminder" }),
         redirect: "manual",
       });
-      const outbound = await db.queryOne<{ provider: string; body: string }>("SELECT provider, body FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
+      const command = await db.queryOne<{ provider: string; status: string; canonical_payload_json: string }>("SELECT provider, status, canonical_payload_json FROM outbox_commands WHERE aggregate_type = 'seller_customer'");
 
       assert.equal(sendResponse.status, 303);
       assert.equal(sendResponse.headers.get("location"), "/seller/customers");
-      assert.equal(outbound?.provider, "mock");
-      assert.match(outbound?.body ?? "", new RegExp(checkout.order.orderNumber));
-      assert.match(outbound?.body ?? "", /still waiting for payment/);
+      assert.equal(command?.provider, "mock");
+      assert.equal(command?.status, "pending");
+      assert.match(command?.canonical_payload_json ?? "", new RegExp(checkout.order.orderNumber));
+      assert.match(command?.canonical_payload_json ?? "", /still waiting for payment/);
     } finally {
       await close(server);
     }
   });
 });
 
-test("seller customer follow-up sends through Meta WhatsApp when mock mode is disabled", async () => {
+test("seller customer follow-up queues Meta delivery without a direct provider call", async () => {
   await withWebDbAsync(async (db) => {
     const fixture = await createStoreFixture(db);
     const productPage = await getPublicProductPage(db, fixture.storeSlug, fixture.productId);
@@ -2187,14 +2220,15 @@ test("seller customer follow-up sends through Meta WhatsApp when mock mode is di
         body: new URLSearchParams({ buyerId: buyer.id, csrfToken, template: "payment_reminder" }),
         redirect: "manual",
       });
-      const outbound = await db.queryOne<{ provider: string; body: string }>("SELECT provider, body FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
+      const command = await db.queryOne<{ provider: string; status: string; canonical_payload_json: string }>("SELECT provider, status, canonical_payload_json FROM outbox_commands WHERE aggregate_type = 'seller_customer'");
 
       assert.equal(sendResponse.status, 303);
       assert.equal(sendResponse.headers.get("location"), "/seller/customers");
-      assert.equal(metaMessages.length, 2);
-      assert.equal(outbound?.provider, "meta");
-      assert.match(outbound?.body ?? "", new RegExp(checkout.order.orderNumber));
-      assert.match(outbound?.body ?? "", /still waiting for payment/);
+      assert.equal(metaMessages.length, 1);
+      assert.equal(command?.provider, "meta");
+      assert.equal(command?.status, "pending");
+      assert.match(command?.canonical_payload_json ?? "", new RegExp(checkout.order.orderNumber));
+      assert.match(command?.canonical_payload_json ?? "", /still waiting for payment/);
     } finally {
       globalThis.fetch = originalFetch;
       await close(server);

@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 
 import type { PayoutRecipientType } from "./domain";
 import type { RuntimeEnv } from "./env";
@@ -58,6 +58,7 @@ export type PayoutProvider = {
     idempotencyKey: string;
     ownerId: string;
     ownerType: PayoutRecipientType;
+    destination?: { accountName: string; accountNumber: string; bankCode: string; bankName: string };
   }): Promise<HostedPayoutVerificationStart>;
   getHostedVerification(input: {
     ownerId: string;
@@ -72,7 +73,7 @@ export type PayoutProvider = {
     ownerType: PayoutRecipientType;
     recipientReference: string;
     traceId: string;
-  }): Promise<{ providerReference: string; status: "succeeded" }>;
+  }): Promise<{ providerReference: string; status: "pending" | "succeeded" }>;
   verifyTransferCallback(rawBody: string, signature?: string): boolean;
   parseTransferCallback(rawBody: string): PayoutTransferProviderEvent;
   getTransferStatus(input: { idempotencyKey: string; providerReference?: string }): Promise<PayoutTransferStatusResult>;
@@ -86,7 +87,7 @@ export class PayoutTransferRejectedError extends Error {
 export function createMockPayoutProvider(
   options: {
     result?: HostedPayoutVerificationResult | ((input: { ownerId: string; ownerType: PayoutRecipientType; providerReference: string }) => HostedPayoutVerificationResult);
-    transfer?: (input: { amount: number; currency: "NGN"; idempotencyKey: string; ownerId: string; ownerType: PayoutRecipientType; recipientReference: string; traceId: string }) => Promise<{ providerReference: string; status: "succeeded" }> | { providerReference: string; status: "succeeded" };
+    transfer?: (input: { amount: number; currency: "NGN"; idempotencyKey: string; ownerId: string; ownerType: PayoutRecipientType; recipientReference: string; traceId: string }) => Promise<{ providerReference: string; status: "pending" | "succeeded" }> | { providerReference: string; status: "pending" | "succeeded" };
     callbackSecret?: string;
     status?: PayoutTransferStatusResult | ((input: { idempotencyKey: string; providerReference?: string }) => Promise<PayoutTransferStatusResult> | PayoutTransferStatusResult);
     balance?: PayoutProviderBalance;
@@ -96,7 +97,7 @@ export function createMockPayoutProvider(
   const starts: string[] = [];
   const checks: string[] = [];
   const transfers: string[] = [];
-  const transferResults = new Map<string, { providerReference: string; status: "succeeded" }>();
+  const transferResults = new Map<string, { providerReference: string; status: "pending" | "succeeded" }>();
   const references = new Map<string, { ownerId: string; ownerType: PayoutRecipientType }>();
   const callbackSecret = options.callbackSecret ?? "mock-payout-callback-secret";
 
@@ -197,5 +198,143 @@ export function createPayoutProviderFromEnv(env: RuntimeEnv): PayoutProvider {
       },
     });
   }
+  if ((env.PAYOUT_PROVIDER ?? "paystack") === "paystack" && env.PAYSTACK_SECRET_KEY) {
+    return createPaystackPayoutProvider({ secretKey: env.PAYSTACK_SECRET_KEY });
+  }
   return env.APP_ENV !== "production" && env.MOCK_IDENTITY_PROVIDER ? createMockPayoutProvider() : disabledPayoutProvider;
+}
+
+export function createPaystackPayoutProvider(config: { secretKey: string; baseUrl?: string; timeoutMs?: number }): PayoutProvider {
+  const secretKey = required(config.secretKey, "Paystack secret key");
+  const baseUrl = (config.baseUrl?.trim() || "https://api.paystack.co").replace(/\/$/, "");
+  const timeoutMs = config.timeoutMs ?? 10_000;
+  const request = async <T>(path: string, init: RequestInit = {}): Promise<T> => {
+    const response = await fetch(`${baseUrl}${path}`, {
+      ...init,
+      headers: { Authorization: `Bearer ${secretKey}`, ...(init.body ? { "Content-Type": "application/json" } : {}), ...init.headers },
+      signal: init.signal ?? AbortSignal.timeout(timeoutMs),
+    });
+    const payload = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: T } | undefined;
+    if (!response.ok || !payload?.status || payload.data === undefined) {
+      const error = new Error(payload?.message ?? `Paystack payout request failed (${response.status}).`);
+      if (response.status >= 400 && response.status < 500) throw new PayoutTransferRejectedError(error.message);
+      throw error;
+    }
+    return payload.data;
+  };
+  const recipient = async (reference: string) => await request<{
+    recipient_code?: string; name?: string; type?: string; currency?: string; active?: boolean;
+    details?: { account_name?: string; account_number?: string; bank_name?: string; bank_code?: string };
+  }>(`/transferrecipient/${encodeURIComponent(reference)}`);
+
+  return {
+    name: "paystack",
+    transferLimits: { currency: "NGN", minimum: 100_00, maximum: 10_000_000_00 },
+    async startHostedVerification(input) {
+      const destination = input.destination;
+      if (!destination) throw new Error("A confirmed Nigerian payout account is required before Paystack recipient creation.");
+      const data = await request<{
+        recipient_code?: string; name?: string; details?: { account_name?: string; account_number?: string; bank_name?: string };
+      }>("/transferrecipient", {
+        method: "POST",
+        body: JSON.stringify({
+          type: "nuban",
+          name: destination.accountName,
+          account_number: destination.accountNumber,
+          bank_code: destination.bankCode,
+          currency: "NGN",
+          metadata: { neo_owner_type: input.ownerType, neo_owner_id_hash: createHash("sha256").update(input.ownerId).digest("hex") },
+        }),
+      });
+      const providerReference = required(data.recipient_code, "Paystack recipient code");
+      const callback = new URL(input.callbackUrl);
+      callback.searchParams.set("provider", "paystack");
+      callback.searchParams.set("reference", providerReference);
+      return { providerReference, hostedUrl: callback.toString(), hostedUrlExpiresAt: new Date(Date.now() + 30 * 60_000).toISOString() };
+    },
+    async getHostedVerification(input) {
+      const data = await recipient(input.providerReference);
+      const details = data.details;
+      if (!data.active || data.currency !== "NGN" || data.type !== "nuban" || !details?.account_name || !details.account_number || !details.bank_name) {
+        return { status: "rejected", reason: "Paystack did not return an active Nigerian bank recipient." };
+      }
+      return {
+        status: "approved",
+        accountName: details.account_name,
+        accountNumberLast4: details.account_number.slice(-4),
+        bankName: details.bank_name,
+        recipientReference: required(data.recipient_code, "Paystack recipient code"),
+      };
+    },
+    async createTransfer(input) {
+      const reference = paystackTransferReference(input.idempotencyKey);
+      const data = await request<{ reference?: string; status?: string; transfer_code?: string }>("/transfer", {
+        method: "POST",
+        body: JSON.stringify({ source: "balance", amount: input.amount, recipient: input.recipientReference, reference, reason: `Neo ${input.ownerType} payout`, currency: input.currency }),
+      });
+      const status = paystackTransferStatus(data.status);
+      if (status === "failed") throw new PayoutTransferRejectedError("Paystack rejected the payout transfer.");
+      // Paystack's initiate endpoint can report `success` while the transfer is
+      // merely queued. Only a signed terminal callback or verify read may settle it.
+      return { providerReference: required(data.reference ?? reference, "Paystack transfer reference"), status: "pending" };
+    },
+    verifyTransferCallback(rawBody, signature) {
+      return Boolean(signature) && signature === createHmac("sha512", secretKey).update(rawBody).digest("hex");
+    },
+    parseTransferCallback(rawBody) {
+      const payload = JSON.parse(rawBody) as { event?: string; data?: { reference?: string; transfer_code?: string; amount?: number; currency?: string; status?: string; createdAt?: string; updatedAt?: string } };
+      const data = payload.data;
+      if (!data?.reference || !Number.isSafeInteger(data.amount) || Number(data.amount) <= 0 || data.currency !== "NGN") throw new Error("Malformed Paystack payout callback.");
+      const callbackStatus = payload.event === "transfer.success" ? "succeeded" : payload.event === "transfer.failed" || payload.event === "transfer.reversed" ? "failed" : payload.event === "transfer.pending" ? "pending" : undefined;
+      if (!callbackStatus) throw new Error("Unsupported Paystack payout callback event.");
+      return {
+        eventId: `${payload.event}:${data.reference}:${data.updatedAt ?? data.createdAt ?? "unknown"}`,
+        status: callbackStatus,
+        providerReference: data.reference,
+        idempotencyKey: undefined,
+        amount: Number(data.amount),
+        currency: "NGN",
+        occurredAt: validTimestamp(data.updatedAt ?? data.createdAt),
+        rawPayload: payload,
+      };
+    },
+    async getTransferStatus(input) {
+      const reference = input.providerReference ?? paystackTransferReference(input.idempotencyKey);
+      try {
+        const data = await request<{ reference?: string; amount?: number; currency?: string; status?: string; updatedAt?: string; createdAt?: string }>(`/transfer/verify/${encodeURIComponent(reference)}`);
+        const status = paystackTransferStatus(data.status);
+        return { status, providerReference: data.reference ?? reference, amount: data.amount, currency: data.currency === "NGN" ? "NGN" : undefined, observedAt: validTimestamp(data.updatedAt ?? data.createdAt) };
+      } catch (error) {
+        if (error instanceof PayoutTransferRejectedError && /not found/i.test(error.message)) return { status: "not_found", observedAt: new Date().toISOString() };
+        throw error;
+      }
+    },
+    async getBalance() {
+      const balances = await request<Array<{ currency?: string; balance?: number }>>("/balance");
+      const ngn = balances.find((item) => item.currency === "NGN");
+      if (!ngn || !Number.isSafeInteger(ngn.balance) || Number(ngn.balance) < 0) throw new Error("Paystack did not return a valid NGN payout balance.");
+      return { currency: "NGN", available: Number(ngn.balance), pending: 0, observedAt: new Date().toISOString() };
+    },
+  };
+}
+
+function paystackTransferReference(idempotencyKey: string): string {
+  return `neo-${createHash("sha256").update(required(idempotencyKey, "Payout idempotency key")).digest("hex").slice(0, 40)}`;
+}
+
+function paystackTransferStatus(value: string | undefined): PayoutTransferProviderStatus {
+  if (["success", "successful", "succeeded"].includes(value ?? "")) return "succeeded";
+  if (["failed", "reversed"].includes(value ?? "")) return "failed";
+  if (["pending", "processing", "otp", "received"].includes(value ?? "")) return "pending";
+  return "unknown";
+}
+
+function validTimestamp(value: string | undefined): string {
+  return value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : new Date().toISOString();
+}
+
+function required(value: string | undefined, label: string): string {
+  const result = value?.trim();
+  if (!result) throw new Error(`${label} is required.`);
+  return result;
 }

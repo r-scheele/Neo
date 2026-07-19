@@ -2,7 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { AuditActor } from "./audit";
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
+import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "./commerce-conversation-domain";
 import type { AppDatabase } from "./db";
+import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
+import type { UploadStorage } from "./uploads";
 import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "./payment-adjustments";
@@ -12,10 +15,18 @@ import { processPayoutCallbackEvent } from "./payout-reconciliation";
 import { disabledPayoutProvider, type PayoutProvider, type PayoutTransferProviderEvent } from "./payout-provider";
 import { deliverShipmentBookingCommand, deliverShipmentQuoteCommand, processTrackingWebhookEvent, recoverShipmentBookingCommand, type LogisticsBookCommandPayload, type LogisticsProvider, type LogisticsQuoteCommandPayload, type LogisticsShipmentBooking, type LogisticsTrackingWebhookEvent } from "./shipments";
 import {
+  createDomainQueueDirectory,
+  defineDomainQueueRegistration,
+  dispatchDomainInbox,
+  dispatchDomainOutbox,
+  type DomainQueueRegistration,
+} from "./platform/domain-queue";
+import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn } from "./platform/domain-module";
+import {
   ingestWhatsAppWebhook,
   isMetaWhatsAppNonMessageWebhook,
   processWhatsAppPaymentEvent,
-  verifyAndParseWhatsAppWebhook,
+  redactSensitiveIdentityEvent,
   type CatalogueAiProvider,
   type ConversationPlanner,
   type WhatsAppInboundWebhookEvent,
@@ -47,8 +58,11 @@ export type RuntimeWorkerDependencies = {
   appUrl?: string;
   metaCatalogId?: string;
   addressFlowId?: string;
+  paymentFlowId?: string;
   verificationFlowId?: string;
   identityHashSecret?: string;
+  ninVerificationProvider?: NinVerificationProvider;
+  uploadStorage?: UploadStorage;
   payoutProvider?: PayoutProvider;
   payoutTransfersEnabled?: boolean;
   paymentRefundsEnabled?: boolean;
@@ -56,7 +70,12 @@ export type RuntimeWorkerDependencies = {
   automatedCommerceWritesEnabled: boolean;
   assistantDialoguePolicyEnabled?: boolean;
   assistantGroundedResponseEnabled?: boolean;
+  retentionSellerAttentionEnabled?: boolean;
+  retentionPostPurchaseEnabled?: boolean;
+  retentionReorderEnabled?: boolean;
+  retentionPersonalizationEnabled?: boolean;
   closedBeta?: ClosedBetaPolicy;
+  domainQueueRegistrations?: DomainQueueRegistration[];
 };
 
 export function createOutboxWhatsAppProvider(
@@ -69,6 +88,7 @@ export function createOutboxWhatsAppProvider(
     name: provider.name,
     verifyWebhookSignature: provider.verifyWebhookSignature.bind(provider),
     parseInboundWebhook: provider.parseInboundWebhook.bind(provider),
+    downloadMedia: provider.downloadMedia ? provider.downloadMedia.bind(provider) : undefined,
     async sendMessage(message) {
       const orderingSequence = sequence++;
       const { command } = await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
@@ -214,7 +234,7 @@ export function inboxTraceId(event: InboxEvent): string {
   return `inbox:${event.id}`;
 }
 
-export async function receiveWhatsAppCallback(db: AppDatabase, input: { provider: WhatsAppProvider; rawBody: string; signature?: string; now?: string; closedBeta?: ClosedBetaPolicy }) {
+export async function receiveWhatsAppCallback(db: AppDatabase, input: { provider: WhatsAppProvider; rawBody: string; signature?: string; now?: string; closedBeta?: ClosedBetaPolicy; prepareSensitiveEvent?: (event: WhatsAppInboundWebhookEvent) => Promise<WhatsAppInboundWebhookEvent> }) {
   if (!input.provider.verifyWebhookSignature(input.rawBody, input.signature)) throw new WebhookReceiptError(401, "Invalid WhatsApp webhook signature.");
   if (input.provider.name === "meta" && isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
     const eventId = `status:${sha256(input.rawBody)}`;
@@ -230,7 +250,9 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: { provider
   }
   let event: WhatsAppInboundWebhookEvent;
   try {
-    event = verifyAndParseWhatsAppWebhook(input.provider, input.rawBody, input.signature);
+    event = input.provider.parseInboundWebhook(input.rawBody);
+    if (input.prepareSensitiveEvent) event = await input.prepareSensitiveEvent(event);
+    event = redactSensitiveIdentityEvent(event);
   } catch (error) {
     throw new WebhookReceiptError(400, safeMalformedMessage(error, "Malformed signed WhatsApp event."));
   }
@@ -312,85 +334,124 @@ export async function receivePayoutCallback(db: AppDatabase, input: { provider: 
 }
 
 export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: RuntimeWorkerDependencies) {
-  return {
-    async inbox(event: InboxEvent) {
-      if (event.eventType === "whatsapp_status") return { ignored: true };
-      if (event.eventType === "whatsapp_message") {
-        const inbound = event.payload as WhatsAppInboundWebhookEvent;
-        const betaAuthorization = await authorizeClosedBetaInbound(db, dependencies.closedBeta, inbound, event.id, event.createdAt);
-        if (!betaAuthorization.authorized) {
-          return { outcome: "closed_beta_not_invited", ignored: true };
-        }
-        const provider = dependencies.whatsappDeliveryMode === "outbox"
-          ? createOutboxWhatsAppProvider(db, dependencies.whatsappProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event) })
-          : dependencies.whatsappProvider;
-        const lateEvent = await isLateConversationEvent(db, event);
-        if (lateEvent) await db.execute("UPDATE inbox_events SET write_eligible = 0 WHERE id = $1", [event.id]);
-        const result = await ingestWhatsAppWebhook(db, {
-          verifiedEvent: inbound,
-          provider,
-          aiProvider: dependencies.aiProvider,
-          conversationPlanner: dependencies.conversationPlanner,
-          applicationRelease: dependencies.applicationRelease,
-          paymentProvider: dependencies.paymentProvider,
-          paymentDeliveryMode: dependencies.paymentDeliveryMode,
-          logisticsProvider: dependencies.logisticsProvider,
-          logisticsDeliveryMode: dependencies.logisticsDeliveryMode,
-          appUrl: dependencies.appUrl,
-          metaCatalogId: dependencies.metaCatalogId,
-          addressFlowId: dependencies.addressFlowId,
-          verificationFlowId: dependencies.verificationFlowId,
-          identityHashSecret: dependencies.identityHashSecret,
-          payoutTransfersEnabled: dependencies.payoutTransfersEnabled,
-          automatedCommerceWritesEnabled: dependencies.automatedCommerceWritesEnabled,
-          assistantDialoguePolicyEnabled: dependencies.assistantDialoguePolicyEnabled,
-          assistantGroundedResponseEnabled: dependencies.assistantGroundedResponseEnabled,
-          inboxEvent: { id: event.id, occurredAt: event.occurredAt, providerSequence: event.providerSequence, receiptOrder: event.receiptOrder },
-          lateEvent,
+  const commerceTurnModule = defineDomainModule<InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">, unknown>({
+    schemaVersion: "neo-domain-module-registration-v1",
+    domain: "commerce",
+    adapterVersion: COMMERCE_CONVERSATION_DOMAIN_REGISTRATION.adapterVersion,
+    turnContractVersion: "neo-commerce-whatsapp-turn-v1",
+    runtime: COMMERCE_CONVERSATION_DOMAIN_REGISTRATION,
+    handleTurn: async (turn) => {
+      const event = turn.payload;
+      let inbound = event.payload;
+      const betaAuthorization = await authorizeClosedBetaInbound(db, dependencies.closedBeta, inbound, event.id, event.createdAt);
+      if (!betaAuthorization.authorized) {
+        return { version: "neo-platform-turn-result-v1", domain: "commerce", contractVersion: "neo-commerce-whatsapp-turn-v1", outcome: "closed_beta_not_invited", payload: { outcome: "closed_beta_not_invited", ignored: true } };
+      }
+      if (inbound.identityVerificationRequestId) {
+        if (!dependencies.ninVerificationProvider || !dependencies.identityHashSecret) throw new Error("NIN verification runtime is not configured.");
+        const identityVerification = await completeMerchantNinVerification(db, {
+          requestId: inbound.identityVerificationRequestId,
+          encryptionSecret: dependencies.identityHashSecret,
+          provider: dependencies.ninVerificationProvider,
         });
-        return { outcome: betaAuthorization.enrolled ? "closed_beta_enrolled" : lateEvent ? "late_read_only" : "processed", duplicate: result.duplicate, chatSessionId: result.session.id, messageEventId: result.message.id };
+        inbound = { ...inbound, identityVerification };
       }
-      if (event.eventType === "payment_callback") {
-        const provider = dependencies.whatsappDeliveryMode === "outbox"
-          ? createOutboxWhatsAppProvider(db, dependencies.whatsappProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event) })
-          : dependencies.whatsappProvider;
-        const result = await processWhatsAppPaymentEvent(db, {
-          provider: dependencies.paymentProvider.name,
-          event: event.payload as PaymentWebhookEvent,
-          whatsappProvider: provider,
-        });
-        return { duplicate: result.duplicate, orderNumber: result.order.orderNumber, paymentId: result.payment.id };
-      }
-      if (event.eventType === "payment_adjustment_callback") {
-        return await processPaymentAdjustmentInboxEvent(db, event as InboxEvent<PaymentAdjustmentWebhookEvent>, dependencies.whatsappProvider.name);
-      }
-      if (event.eventType === "logistics_callback") {
-        const result = await processTrackingWebhookEvent(db, {
-          provider: dependencies.logisticsProvider.name,
-          event: event.payload as LogisticsTrackingWebhookEvent,
-        });
-        return { duplicate: result.duplicate, orderNumber: result.order.orderNumber, shipmentId: result.shipment.id };
-      }
-      if (event.eventType === "payout_callback") {
-        return await processPayoutCallbackEvent(db, event as InboxEvent<PayoutTransferProviderEvent>);
-      }
-      throw new Error(`Unsupported inbox event type: ${event.eventType}.`);
+      const provider = dependencies.whatsappDeliveryMode === "outbox"
+        ? createOutboxWhatsAppProvider(db, dependencies.whatsappProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event) })
+        : dependencies.whatsappProvider;
+      const lateEvent = await isLateConversationEvent(db, event);
+      if (lateEvent) await db.execute("UPDATE inbox_events SET write_eligible = 0 WHERE id = $1", [event.id]);
+      const result = await ingestWhatsAppWebhook(db, {
+        verifiedEvent: inbound,
+        provider,
+        aiProvider: dependencies.aiProvider,
+        conversationPlanner: dependencies.conversationPlanner,
+        applicationRelease: dependencies.applicationRelease,
+        paymentProvider: dependencies.paymentProvider,
+        paymentDeliveryMode: dependencies.paymentDeliveryMode,
+        logisticsProvider: dependencies.logisticsProvider,
+        logisticsDeliveryMode: dependencies.logisticsDeliveryMode,
+        appUrl: dependencies.appUrl,
+        metaCatalogId: dependencies.metaCatalogId,
+        addressFlowId: dependencies.addressFlowId,
+        paymentFlowId: dependencies.paymentFlowId,
+        verificationFlowId: dependencies.verificationFlowId,
+        identityHashSecret: dependencies.identityHashSecret,
+        uploadStorage: dependencies.uploadStorage,
+        payoutTransfersEnabled: dependencies.payoutTransfersEnabled,
+        automatedCommerceWritesEnabled: dependencies.automatedCommerceWritesEnabled,
+        assistantDialoguePolicyEnabled: dependencies.assistantDialoguePolicyEnabled,
+        assistantGroundedResponseEnabled: dependencies.assistantGroundedResponseEnabled,
+        retentionSellerAttentionEnabled: dependencies.retentionSellerAttentionEnabled,
+        retentionPostPurchaseEnabled: dependencies.retentionPostPurchaseEnabled,
+        retentionReorderEnabled: dependencies.retentionReorderEnabled,
+        retentionPersonalizationEnabled: dependencies.retentionPersonalizationEnabled,
+        inboxEvent: { id: event.id, occurredAt: event.occurredAt, providerSequence: event.providerSequence, receiptOrder: event.receiptOrder },
+        lateEvent,
+      });
+      const outcome = betaAuthorization.enrolled ? "closed_beta_enrolled" : lateEvent ? "late_read_only" : "processed";
+      return {
+        version: "neo-platform-turn-result-v1", domain: "commerce", contractVersion: "neo-commerce-whatsapp-turn-v1", outcome,
+        payload: { outcome, duplicate: result.duplicate, chatSessionId: result.session.id, messageEventId: result.message.id },
+      };
     },
-    async outbox(command: OutboxCommand) {
-      if (command.commandType === "whatsapp_send") return deliverWhatsAppOutboxCommand(db, command as OutboxCommand<WhatsAppSendCommandPayload>, dependencies.whatsappProvider);
-      if (command.commandType === "payment_initialize") return deliverPaymentInitializationCommand(db, command as OutboxCommand<PaymentInitializeCommandPayload>, dependencies.paymentProvider);
-      if (command.commandType === "payment_refund") return deliverPaymentRefundCommand(db, command as OutboxCommand<PaymentRefundCommandPayload>, dependencies.paymentProvider, dependencies.paymentRefundsEnabled ?? false);
-      if (command.commandType === "logistics_quote") return deliverShipmentQuoteCommand(db, command as OutboxCommand<LogisticsQuoteCommandPayload>, dependencies.logisticsProvider);
-      if (command.commandType === "logistics_book") return deliverShipmentBookingCommand(db, command as OutboxCommand<LogisticsBookCommandPayload>, dependencies.logisticsProvider);
-      if (command.commandType === "payout_transfer") {
+  });
+  const platformRoot = createPlatformCompositionRoot(commerceTurnModule);
+  const commerceQueue = defineDomainQueueRegistration({
+    schemaVersion: "neo-domain-queue-registration-v1",
+    domain: "commerce",
+    eventContractVersion: "neo-commerce-provider-events-v1",
+    commandContractVersion: "neo-commerce-provider-commands-v1",
+    inbox: {
+      whatsapp_status: async () => ({ ignored: true }),
+      whatsapp_message: async (_database, queuedEvent) => {
+        const event = queuedEvent as InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">;
+        const result = await executePlatformTurn<InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">, unknown>(platformRoot, {
+          version: "neo-platform-turn-envelope-v1", tenantId: event.tenantId, domain: event.domain, channel: "whatsapp",
+          actorId: event.payload.fromPhoneNumber, eventId: event.id, occurredAt: event.occurredAt,
+          contractVersion: "neo-commerce-whatsapp-turn-v1", payload: event,
+        });
+        return result.payload;
+      },
+      payment_callback: async (_database, queuedEvent) => {
+        const event = queuedEvent as InboxEvent<PaymentWebhookEvent, "payment_callback">;
+        const provider = dependencies.whatsappDeliveryMode === "outbox"
+          ? createOutboxWhatsAppProvider(db, dependencies.whatsappProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event) })
+          : dependencies.whatsappProvider;
+        const result = await processWhatsAppPaymentEvent(db, { provider: dependencies.paymentProvider.name, event: event.payload, whatsappProvider: provider });
+        return { duplicate: result.duplicate, orderNumber: result.order.orderNumber, paymentId: result.payment.id };
+      },
+      payment_adjustment_callback: async (_database, event) => await processPaymentAdjustmentInboxEvent(db, event as InboxEvent<PaymentAdjustmentWebhookEvent>, dependencies.whatsappProvider.name),
+      logistics_callback: async (_database, queuedEvent) => {
+        const event = queuedEvent as InboxEvent<LogisticsTrackingWebhookEvent, "logistics_callback">;
+        const result = await processTrackingWebhookEvent(db, { provider: dependencies.logisticsProvider.name, event: event.payload });
+        return { duplicate: result.duplicate, orderNumber: result.order.orderNumber, shipmentId: result.shipment.id };
+      },
+      payout_callback: async (_database, event) => await processPayoutCallbackEvent(db, event as InboxEvent<PayoutTransferProviderEvent>),
+    },
+    outbox: {
+      whatsapp_send: async (_database, command) => await deliverWhatsAppOutboxCommand(db, command as OutboxCommand<WhatsAppSendCommandPayload>, dependencies.whatsappProvider),
+      payment_initialize: async (_database, command) => await deliverPaymentInitializationCommand(db, command as OutboxCommand<PaymentInitializeCommandPayload>, dependencies.paymentProvider),
+      payment_refund: async (_database, command) => await deliverPaymentRefundCommand(db, command as OutboxCommand<PaymentRefundCommandPayload>, dependencies.paymentProvider, dependencies.paymentRefundsEnabled ?? false),
+      logistics_quote: async (_database, command) => await deliverShipmentQuoteCommand(db, command as OutboxCommand<LogisticsQuoteCommandPayload>, dependencies.logisticsProvider),
+      logistics_book: async (_database, command) => await deliverShipmentBookingCommand(db, command as OutboxCommand<LogisticsBookCommandPayload>, dependencies.logisticsProvider),
+      payout_transfer: async (_database, command) => {
         if (!dependencies.payoutEncryptionSecret) throw new Error("Payout recipient encryption is not configured.");
-        return deliverPayoutTransferCommand(db, command as OutboxCommand<PayoutTransferCommandPayload>, {
+        return await deliverPayoutTransferCommand(db, command as OutboxCommand<PayoutTransferCommandPayload>, {
           provider: dependencies.payoutProvider ?? disabledPayoutProvider,
           transfersEnabled: dependencies.payoutTransfersEnabled ?? false,
           encryptionSecret: dependencies.payoutEncryptionSecret,
         });
-      }
-      throw new Error(`Unsupported outbox command type: ${command.commandType}.`);
+      },
+    },
+  });
+  const queueDirectory = createDomainQueueDirectory(commerceQueue, ...(dependencies.domainQueueRegistrations ?? []));
+  return {
+    async inbox(event: InboxEvent) {
+      return await dispatchDomainInbox(db, queueDirectory, event);
+    },
+    async outbox(command: OutboxCommand) {
+      return await dispatchDomainOutbox(db, queueDirectory, command) as { providerReference?: string; response?: unknown } | void;
     },
   };
 }

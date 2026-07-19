@@ -13,7 +13,7 @@ import { createLogisticsProviderFromEnv, type LogisticsProvider } from "./shipme
 import { createMinioCanaryStorageFromEnv, type MinioCanaryStorage } from "./uploads";
 import { createMetaWhatsAppProviderFromEnv, type WhatsAppProvider } from "./whatsapp";
 
-export const AUTOMATED_CANARY_CAPABILITIES = ["whatsapp", "meta_catalogue", "payment", "refund", "logistics", "object_storage"] as const;
+export const AUTOMATED_CANARY_CAPABILITIES = ["whatsapp", "meta_catalogue", "payment", "refund", "logistics", "object_storage", "identity"] as const;
 export type AutomatedCanaryCapability = (typeof AUTOMATED_CANARY_CAPABILITIES)[number];
 
 export type ProviderCanaryLogisticsAddress = {
@@ -106,6 +106,7 @@ export type ProviderCanaryDependencies = {
   logisticsProvider?: LogisticsProvider;
   objectStorage?: MinioCanaryStorage;
   objectStorageCredentialProbe?: (input: CredentialProbeInput) => Promise<unknown>;
+  identityCredentialProbe?: (input: CredentialProbeInput) => Promise<unknown>;
   whatsappProvider?: WhatsAppProvider;
 };
 
@@ -175,7 +176,7 @@ export function parseProviderCanaryCommand(argv: string[]): ProviderCanaryComman
 export function providerCanaryUsage(): string {
   return [
     "Usage:",
-    "  npm run providers:canary -- <whatsapp|meta_catalogue|payment|refund|logistics|object_storage> --confirm-live=<environment> --output=<path>",
+    "  npm run providers:canary -- <whatsapp|meta_catalogue|payment|refund|logistics|object_storage|identity> --confirm-live=<environment> --output=<path>",
     "  WhatsApp action: --send-message --confirm-recipient=<phone>",
     "  Payment action: --initialize-payment --confirm-provider=<provider> --customer-email=<email> [--amount=10000]",
     "  Refund action: --execute-refund --confirm-provider=<provider> --provider-reference=<reference> --provider-transaction-id=<id> --reason=<reason> [--amount=10000]",
@@ -358,7 +359,7 @@ export async function runProviderCanary(
         }
       }
     }
-  } else {
+  } else if (options.capability === "object_storage") {
     const probe = dependencies.objectStorageCredentialProbe ?? objectStorageCredentialProbeFromEnv(env);
     const credentialsReady = await runCredentialProbes(checks, now, probe, { attemptTimeout: false });
     if (options.exerciseObjectStorage) {
@@ -370,6 +371,10 @@ export async function runProviderCanary(
         await runObjectStorageLifecycle(checks, externalActions, storage, target, now);
       }
     }
+  } else {
+    if (target.provider !== "dojah") throw new Error(`Unsupported identity canary provider: ${target.provider}.`);
+    const probe = dependencies.identityCredentialProbe ?? identityCredentialProbeFromEnv(env);
+    await runCredentialProbes(checks, now, probe);
   }
 
   mergeOperatorObservations(checks, target, options.operatorObservations, now);
@@ -395,6 +400,7 @@ function canaryTargets(env: RuntimeEnv) {
     whatsapp: env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta",
     payment: env.MOCK_PAYMENT_PROVIDER ? "mock" : env.PAYMENT_PROVIDER ?? "paystack",
     logistics: env.MOCK_LOGISTICS_PROVIDER ? "mock" : env.LOGISTICS_PROVIDER ?? "kwik",
+    identity: env.MOCK_NIN_PROVIDER ? "mock" : env.NIN_PROVIDER ?? "dojah",
     payout: env.APP_ENV === "production" ? "disabled" : "mock-hosted",
   });
 }
@@ -409,7 +415,9 @@ function assertExplicitCanaryTarget(env: RuntimeEnv, capability: AutomatedCanary
       ? env.PAYMENT_CREDENTIAL_VERSION
       : capability === "logistics"
         ? env.LOGISTICS_CREDENTIAL_VERSION
-        : env.UPLOAD_CREDENTIAL_VERSION;
+        : capability === "identity"
+          ? env.IDENTITY_CREDENTIAL_VERSION
+          : env.UPLOAD_CREDENTIAL_VERSION;
   if (!credentialVersion?.trim() || credentialVersion.trim() === "unversioned") {
     throw new Error(`Live ${capability} canaries require an explicit non-secret credential-version label.`);
   }
@@ -496,6 +504,27 @@ function paymentCredentialProbeFromEnv(env: RuntimeEnv) {
     };
   }
   throw new Error(`Unsupported payment canary provider: ${provider}.`);
+}
+
+function identityCredentialProbeFromEnv(env: RuntimeEnv) {
+  const appId = requiredText(env.DOJAH_APP_ID, "Dojah app id", 1_000);
+  const privateKey = requiredText(env.DOJAH_PRIVATE_KEY, "Dojah private key", 4_000);
+  const baseUrl = env.DOJAH_API_BASE_URL?.trim() || "https://api.dojah.io";
+  return async (input: CredentialProbeInput) => {
+    // Dojah publishes this synthetic NIN for integration tests. No returned identity
+    // fields are logged or persisted by the canary.
+    const query = new URLSearchParams({ nin: "70123456789" });
+    const response = await fetch(new URL(`/api/v1/kyc/nin?${query}`, baseUrl), {
+      headers: {
+        AppId: appId,
+        Authorization: input.credential === "current" ? privateKey : "invalid-provider-canary-credential",
+      },
+      signal: AbortSignal.timeout(input.timeoutMs),
+    });
+    const payload = await response.json().catch(() => undefined) as { entity?: unknown; error?: string; message?: string } | undefined;
+    if (!response.ok || !payload?.entity) throw providerProbeError("Dojah", response.status, payload?.error ?? payload?.message);
+    return { identityContractPresent: true, httpStatus: response.status };
+  };
 }
 
 function logisticsCredentialProbeFromEnv(env: RuntimeEnv) {

@@ -27,6 +27,7 @@ if (!catalogOnly) {
   const wabaId = required(env.META_WHATSAPP_BUSINESS_ACCOUNT_ID, "META_WHATSAPP_BUSINESS_ACCOUNT_ID");
   const flows = [
     { envKey: "META_WHATSAPP_ADDRESS_FLOW_ID", name: "Neo delivery address", category: "OTHER", path: "assets/whatsapp-flows/address-capture.json" },
+    { envKey: "META_WHATSAPP_PAYMENT_FLOW_ID", name: "Neo payment method", category: "OTHER", path: "assets/whatsapp-flows/payment-method.json" },
     { envKey: "META_WHATSAPP_VERIFICATION_FLOW_ID", name: "Neo seller verification", category: "SIGN_UP", path: "assets/whatsapp-flows/seller-verification.json" },
   ] as const;
 

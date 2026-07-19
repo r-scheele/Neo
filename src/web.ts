@@ -150,6 +150,8 @@ import { createSellerAuthChallenge, sellerSessionContext, sellerSessionCookie, s
 import { createCreatorAuthChallenge, creatorSessionContext, creatorSessionCookie, creatorVerifyPath, verifyCreatorAuthChallenge } from "./creator-auth";
 import type { CreatorRecord } from "./creators";
 import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy } from "./seller-orders";
+import { queueSellerCustomerFollowUpAction } from "./seller-conversation-actions";
+import { getSellerAttentionSummary, type SellerAttentionSummary } from "./seller-attention";
 import { createLogisticsProviderFromEnv, latestPendingShipmentQuote, shipmentForOrder, trackingEventsForShipment, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord, type TrackingEventRecord } from "./shipments";
 import { assignSupportCase, resumeSupportCase, supportQueueItems, type SupportQueueItem } from "./support";
 import { conversationShadowTrace, type ConversationShadowTrace } from "./conversation-shadow";
@@ -263,7 +265,10 @@ export type SellerDashboardPage = {
   store?: StoreRecord;
   user: UserRecord;
   payoutAccount?: MerchantPayoutAccount;
+  attention?: SellerAttentionSummary;
 };
+
+export type SellerAttentionPage = SellerDashboardPage & { attention: SellerAttentionSummary };
 
 export type SellerPayoutAccountPage = SellerDashboardPage & {
   accounts: MerchantPayoutAccount[];
@@ -1324,7 +1329,7 @@ async function sellerWebResponse(
   const csrfToken = session ? csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET) : undefined;
 
   if (parts.length === 1 && method === "GET") {
-    return session ? htmlResponse(renderSellerDashboardPage(await getSellerDashboardPage(db, session))) : htmlResponse(renderSellerClaimPage());
+    return session ? htmlResponse(renderSellerDashboardPage(await getSellerDashboardPage(db, session, { includeAttention: env.RETENTION_SELLER_ATTENTION_ENABLED === true }))) : htmlResponse(renderSellerClaimPage());
   }
 
   if (parts.length === 2 && parts[1] === "claim") {
@@ -1525,6 +1530,13 @@ async function sellerWebResponse(
     }
   }
 
+  if (parts.length === 2 && parts[1] === "attention" && method === "GET") {
+    if (!session) return htmlResponse(renderSellerClaimPage());
+    if (env.RETENTION_SELLER_ATTENTION_ENABLED !== true) return notFoundResponse("Seller attention is not enabled for this rollout.");
+    const dashboard = await getSellerDashboardPage(db, session, { includeAttention: true });
+    return htmlResponse(renderSellerAttentionPage({ ...dashboard, attention: dashboard.attention! }));
+  }
+
   if (parts.length === 2 && parts[1] === "catalogue") {
     if (!session) {
       return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as a seller to manage catalogue.");
@@ -1635,7 +1647,11 @@ async function creatorWebResponse(db: AppDatabase, env: RuntimeEnv, method: stri
   return notFoundResponse("That creator page does not exist yet.");
 }
 
-export async function getSellerDashboardPage(db: AppDatabase, session: { merchant: MerchantRecord; user: UserRecord }): Promise<SellerDashboardPage> {
+export async function getSellerDashboardPage(
+  db: AppDatabase,
+  session: { merchant: MerchantRecord; user: UserRecord },
+  options: { includeAttention?: boolean } = {},
+): Promise<SellerDashboardPage> {
   const store = await storeForMerchant(db, session.merchant.id);
 
   return {
@@ -1644,6 +1660,7 @@ export async function getSellerDashboardPage(db: AppDatabase, session: { merchan
     user: session.user,
     payoutAccount: await activePayoutAccountForMerchant(db, session.merchant.id),
     catalogue: store ? await catalogueSummaryForStore(db, store.id) : { totalProducts: 0, publishedProducts: 0, activeVariants: 0, availableForSale: 0 },
+    ...(options.includeAttention ? { attention: await getSellerAttentionSummary(db, { merchantId: session.merchant.id, actorUserId: session.user.id }) } : {}),
   };
 }
 
@@ -2193,11 +2210,34 @@ export function renderSellerDashboardPage(page: SellerDashboardPage): string {
               <article><strong>Catalogue</strong><p>${page.catalogue.totalProducts} total products · ${page.catalogue.activeVariants} active variants</p></article>
               <article><strong>Orders</strong><p><a href="/seller/orders">Open orders inbox</a></p></article>
               <article><strong>Payouts</strong><p><a href="/seller/payouts">Open payout ledger</a></p></article>
+              ${page.attention ? `<article><strong>Attention</strong><p><a href="/seller/attention">${page.attention.total} current item${page.attention.total === 1 ? "" : "s"}</a></p></article>` : ""}
             </div>
           </section>
         </section>
       </main>
     `,
+  );
+}
+
+export function renderSellerAttentionPage(page: SellerAttentionPage): string {
+  return pageShell(
+    `${page.merchant.businessName} attention centre`,
+    `<main class="seller-shell">
+      ${sellerSidebar("attention")}
+      <section class="seller-main">
+        <div class="seller-topline"><div><p class="eyebrow">Seller attention</p><h1>What needs attention</h1><p class="lede">A live read-only view of authoritative orders, support, delivery, customer permissions, and inventory. Opening an item never performs its action.</p></div></div>
+        <section class="seller-metrics" aria-label="Attention summary">
+          ${sellerMetric("Urgent exceptions", String(page.attention.countsByPriority[1]))}
+          ${sellerMetric("Paid orders", String(page.attention.countsByPriority[2]))}
+          ${sellerMetric("Total", String(page.attention.total))}
+        </section>
+        <section class="seller-panel"><div class="section-head"><div><h2>Prioritised list</h2><p>Exceptions first, followed by fulfilment, consented follow-up, and low stock.</p></div></div>
+          <div class="seller-order-list">${page.attention.items.length ? page.attention.items.map((item) => `
+            <article class="seller-order-card"><div class="section-head"><div><h2>${escapeHtml(item.title)}</h2><p>${escapeHtml(item.description)}</p></div><span class="order-status">Priority ${item.priority}</span></div>
+            <a class="secondary order-detail-link" href="${escapeAttr(item.href)}">Open source workflow</a></article>`).join("") : `<p class="empty">Nothing needs seller attention right now.</p>`}</div>
+        </section>
+      </section>
+    </main>`,
   );
 }
 
@@ -2559,10 +2599,14 @@ export async function submitSellerCustomerFollowUp(db: AppDatabase, page: Seller
     throw new Error("Customer is not linked to this seller.");
   }
 
-  await sendWhatsAppMessage(db, {
-    toPhoneNumber: customer.buyer.phoneNumber,
-    ...buyerWhatsAppActions(followUpBody(page, customer, template)),
-    provider,
+  await queueSellerCustomerFollowUpAction(db, {
+    actorUserId: page.user.id,
+    merchantId: page.merchant.id,
+    buyerId: customer.buyer.id,
+    template,
+    provider: provider?.name ?? "mock",
+    idempotencyKey: `seller-follow-up:${page.merchant.id}:${customer.buyer.id}:${template}`,
+    traceId: `seller-web-follow-up:${page.merchant.id}:${customer.buyer.id}:${template}`,
   });
 }
 
@@ -3765,14 +3809,15 @@ function sellerMetric(label: string, value: string): string {
   return `<article><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></article>`;
 }
 
-function sellerSidebar(active: "overview" | "catalogue" | "orders" | "payouts" | "payout-account" | "payout-verification" | "customers"): string {
-  const link = (href: string, key: "overview" | "catalogue" | "orders" | "payouts" | "payout-account" | "payout-verification" | "customers", label: string) =>
+function sellerSidebar(active: "overview" | "attention" | "catalogue" | "orders" | "payouts" | "payout-account" | "payout-verification" | "customers"): string {
+  const link = (href: string, key: "overview" | "attention" | "catalogue" | "orders" | "payouts" | "payout-account" | "payout-verification" | "customers", label: string) =>
     `<a href="${href}"${active === key ? ` aria-current="page"` : ""}>${label}</a>`;
 
   return `
     <aside class="seller-sidebar" aria-label="Seller dashboard navigation">
       <strong>Neo Seller</strong>
       ${link("/seller", "overview", "Overview")}
+      ${link("/seller/attention", "attention", "Attention")}
       ${link("/seller/catalogue", "catalogue", "Catalogue")}
       ${link("/seller/orders", "orders", "Orders")}
       ${link("/seller/payouts", "payouts", "Payouts")}

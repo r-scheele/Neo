@@ -17,17 +17,35 @@
           { "type": "TextInput", "name": "state", "label": "State", "required": true },
           { "type": "TextInput", "name": "landmark", "label": "Landmark (optional)" },
           {
+            "type": "Dropdown",
+            "name": "delivery_window",
+            "label": "Preferred delivery time",
+            "required": true,
+            "data-source": [
+              { "id": "earliest_available", "title": "Earliest available" },
+              { "id": "morning", "title": "Morning (8am-12pm)" },
+              { "id": "afternoon", "title": "Afternoon (12pm-5pm)" },
+              { "id": "evening", "title": "Evening (5pm-8pm)" }
+            ]
+          },
+          { "type": "TextArea", "name": "delivery_instructions", "label": "Delivery instructions (optional)" },
+          {
             "type": "Footer",
             "label": "Use this address",
             "on-click-action": {
               "name": "complete",
               "payload": {
-                "flow_type": "address",
+                "flow_type": "delivery_address",
+                "flow_key": "delivery_address",
+                "flow_version": "1",
+                "screen": "DELIVERY_ADDRESS",
                 "recipient_name": "${form.recipient_name}",
                 "line1": "${form.line1}",
                 "city": "${form.city}",
                 "state": "${form.state}",
-                "landmark": "${form.landmark}"
+                "landmark": "${form.landmark}",
+                "delivery_window": "${form.delivery_window}",
+                "delivery_instructions": "${form.delivery_instructions}"
               }
             }
           }

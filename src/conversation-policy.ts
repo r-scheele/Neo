@@ -8,6 +8,7 @@ import type {
   ConversationStatePath,
   ConversationToolName,
 } from "./conversation-state";
+import { defineDomainPolicyRegistration, evaluateDomainPolicy } from "./platform/domain-policy";
 
 export const SEMANTIC_TURN_DELTA_VERSION = "neo-semantic-turn-delta-v2" as const;
 export const DIALOGUE_POLICY_VERSION = "neo-dialogue-policy-v2" as const;
@@ -84,7 +85,7 @@ export type DialoguePolicyResult = {
   rejections: string[];
 };
 
-export function applyBuyerDiscoveryDialoguePolicy(input: {
+function applyCommerceBuyerDiscoveryDialoguePolicy(input: {
   enabled: boolean;
   message: string;
   currentState: CommerceSessionState;
@@ -333,6 +334,24 @@ export function applyBuyerDiscoveryDialoguePolicy(input: {
     notice: policyNotice(delta),
     rejections: [],
   };
+}
+
+export const COMMERCE_DIALOGUE_POLICY_REGISTRATION = defineDomainPolicyRegistration<
+  "commerce",
+  "buyer_discovery",
+  Parameters<typeof applyCommerceBuyerDiscoveryDialoguePolicy>[0],
+  DialoguePolicyResult
+>({
+  schemaVersion: "neo-domain-policy-registration-v1",
+  domain: "commerce",
+  policyVersion: DIALOGUE_POLICY_VERSION,
+  policies: { buyer_discovery: applyCommerceBuyerDiscoveryDialoguePolicy },
+});
+
+export function applyBuyerDiscoveryDialoguePolicy(
+  input: Parameters<typeof applyCommerceBuyerDiscoveryDialoguePolicy>[0],
+): DialoguePolicyResult {
+  return evaluateDomainPolicy(COMMERCE_DIALOGUE_POLICY_REGISTRATION, "commerce", "buyer_discovery", input);
 }
 
 export const POLICY_CONSTRAINT_KINDS = [

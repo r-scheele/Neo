@@ -138,6 +138,55 @@ test("Paystack provider initializes hosted checkout payments", async () => {
   });
 });
 
+test("Paystack provider creates a temporary transfer account without a hosted checkout", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    const originalFetch = globalThis.fetch;
+    const provider = createPaystackPaymentProvider({ secretKey: "sk_test_paystack", baseUrl: "https://paystack.test" });
+    let requestBody: Record<string, unknown> | undefined;
+
+    try {
+      globalThis.fetch = (async (url, init) => {
+        assert.equal(url, "https://paystack.test/charge");
+        requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            status: true,
+            data: {
+              reference: requestBody.reference,
+              status: "pending_bank_transfer",
+              account_name: "NEO-COLLECTIONS",
+              account_number: "1260257501",
+              bank: { name: "Paystack-Titan" },
+              account_expires_at: (requestBody.bank_transfer as { account_expires_at: string }).account_expires_at,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const payment = await initiatePaymentAsync(db, {
+        orderId: fixture.orderId,
+        method: "bank_transfer",
+        provider,
+        actor: { actorType: "user", actorId: fixture.buyerId },
+      });
+
+      assert.equal(payment.provider, "paystack");
+      assert.equal(payment.method, "bank_transfer");
+      assert.equal(payment.checkoutUrl, undefined);
+      assert.equal(payment.virtualAccountNumber, "1260257501");
+      assert.equal(payment.bankName, "Paystack-Titan");
+      assert.equal(payment.accountName, "NEO-COLLECTIONS");
+      assert.equal(requestBody?.amount, 26_000_00);
+      assert.equal(requestBody?.currency, "NGN");
+      assert.equal(typeof (requestBody?.bank_transfer as { account_expires_at?: unknown })?.account_expires_at, "string");
+      assert.equal(requestBody && "callback_url" in requestBody, false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
 test("Paystack webhook verifies the raw-body signature before confirming payment", async () => {
   await withPaymentFixtureAsync(async (db, fixture) => {
     const provider = createPaystackPaymentProvider({ secretKey: "sk_test_paystack", baseUrl: "https://paystack.test" });
@@ -250,6 +299,21 @@ test("Paystack rejects missing or mismatched amount, currency, reference, status
   });
 });
 
+test("Paystack accepts a signed Pay with Transfer rejection without treating it as settlement", () => {
+  const secret = "sk_test_transfer_rejection";
+  const provider = createPaystackPaymentProvider({ secretKey: secret });
+  const rawBody = JSON.stringify({
+    event: "bank.transfer.rejected",
+    data: { id: 991, reference: "NEO-PWT-REJECTED", amount: 50_000, currency: "NGN", reason: "incorrect amount" },
+  });
+  const event = provider.parseWebhook({ rawBody, signature: createHmac("sha512", secret).update(rawBody).digest("hex") });
+  assert.equal(event.kind, undefined);
+  assert.equal(event.status, "failed");
+  assert.equal(event.providerReference, "NEO-PWT-REJECTED");
+  assert.equal(event.orderId, undefined);
+  assert.equal(event.orderNumber, undefined);
+});
+
 test("Paystack parses signed refund and chargeback evidence without treating it as a payment capture", () => {
   const provider = createPaystackPaymentProvider({ secretKey: "sk_test_adjustments", baseUrl: "https://paystack.test" });
   const parse = (payload: unknown) => {
@@ -333,6 +397,46 @@ test("queued payment initialization uses one stable provider key and persists su
     assert.equal((await paymentForOrder(db, fixture.orderId))?.checkoutUrl, "https://pay.test/stable");
     await deliverPaymentInitializationCommand(db, command, provider);
     assert.equal(calls, 1);
+  });
+});
+
+test("queued transfer initialization sends verified account details inside WhatsApp", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    const provider: PaymentProvider = {
+      name: "paystack",
+      initiatePayment() {
+        return {
+          providerReference: "paystack-transfer-1",
+          method: "bank_transfer",
+          status: "pending",
+          virtualAccountNumber: "1260257501",
+          bankName: "Paystack-Titan",
+          accountName: "NEO-COLLECTIONS",
+        };
+      },
+      parseWebhook: mockPaymentProvider.parseWebhook,
+    };
+    const payment = await queuePaymentInitialization(db, {
+      orderId: fixture.orderId,
+      method: "bank_transfer",
+      provider,
+      actor: { actorType: "user", actorId: fixture.buyerId },
+      traceId: "trace-payment-transfer",
+      notification: { chatSessionId: "chat-transfer-1", phoneNumber: "+2348090001111", provider: "meta" },
+    });
+    const commandRow = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE action_id = $1", [payment.id]);
+    assert.ok(commandRow);
+    await deliverPaymentInitializationCommand(db, await getOutboxCommand<PaymentInitializeCommandPayload>(db, commandRow.id), provider);
+
+    const notification = await db.queryOne<{ canonical_payload_json: string }>(
+      "SELECT canonical_payload_json FROM outbox_commands WHERE command_type = 'whatsapp_send' AND aggregate_id = $1",
+      ["chat-transfer-1"],
+    );
+    const payload = JSON.parse(notification?.canonical_payload_json ?? "{}") as { message?: { body?: string } };
+    assert.match(payload.message?.body ?? "", /Paystack-Titan 1260257501/);
+    assert.match(payload.message?.body ?? "", /NEO-COLLECTIONS/);
+    assert.match(payload.message?.body ?? "", /Neo will confirm here/);
+    assert.doesNotMatch(payload.message?.body ?? "", /open|link|tracking/i);
   });
 });
 

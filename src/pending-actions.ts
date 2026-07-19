@@ -25,6 +25,10 @@ export type StagedDeliveryAddress = {
   state: string;
   country: string;
   landmark?: string;
+  latitude?: number;
+  longitude?: number;
+  deliveryInstructions?: string;
+  preferredDeliveryWindow?: "earliest_available" | "morning" | "afternoon" | "evening";
 };
 
 export type PendingDeliveryQuote = {

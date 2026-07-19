@@ -23,6 +23,8 @@
     "ai:backfill:shadow": "node --import tsx scripts/backfill-conversation-shadow.ts",
     "ai:review:conversations": "node --import tsx scripts/review-conversations.ts",
     "ai:quality:ops": "node --import tsx scripts/conversation-quality-ops.ts",
+    "persona:e2e": "node --import tsx scripts/persona-e2e.ts",
+    "persona:e2e:list": "node --import tsx scripts/persona-e2e.ts --list",
     "queue:ops": "node --import tsx scripts/queue-ops.ts",
     "beta:invite-link": "node --import tsx scripts/closed-beta-invite-link.ts",
     "providers:certify": "node --import tsx scripts/provider-certification.ts",

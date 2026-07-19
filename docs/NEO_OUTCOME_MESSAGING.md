@@ -19,7 +19,7 @@ A public claim is ready only when its complete path is implemented, reachable, a
 | --- | --- |
 | Find available products from multiple sellers | WhatsApp buyer discovery searches published, active, in-stock catalogue variants. |
 | Shop with clearer seller trust | Merchant verification, KYC state, verified buyer reviews, return terms, and support paths appear on public buyer pages. |
-| Know when payment is confirmed | Hosted checkout/payment webhooks update the order and notify buyer and seller through WhatsApp. |
+| Know when payment is confirmed | Provider payment initiation and signed webhooks update the order and notify buyer and seller through WhatsApp; Paystack WhatsApp transfer instructions stay in the chat. |
 | Stop losing customer orders | The protected seller order inbox shows order, payment, shipment, and next fulfilment actions. |
 | Know what is in stock | Inventory changes use the append-only ledger and public discovery excludes unavailable products. |
 | Know where an order stands | Protected buyer tracking shows payment, shipment, and milestone state; WhatsApp tracking uses the same backend state. |
@@ -37,4 +37,12 @@ Roadmap placement does not make a claim marketable. Payout/refund execution is i
 
 Closed-beta sandbox payout and courier journeys are testing surfaces only. Label them clearly as simulations, and do not use their successful execution to claim that money moved or a courier was booked. Paystack test checkout/refund activity is likewise not a live-money claim.
 
+The designated private beta may use the real Sendbox adapter for explicitly authorized tester phones after an accepted quote is confirmed. That narrow operational test is not a public live-delivery claim: non-testers remain blocked until the exact logistics certification is recorded, and marketing must continue to list live logistics dispatch as unavailable until the public gate passes.
+
 The seller acquisition page at `/` and `/waitlist` uses only claims from the ready list above.
+
+### Retention programme claim boundary
+
+The guarded implementation in `docs/NEO_RETENTION_PLAN.md` does not add a marketable public outcome by itself. Seller attention, post-purchase controls, and cart-only reorder are default-off closed-beta features. Saved-intent alerts and personalisation remain blocked by Phase 4 privacy fulfilment plus exact consent, template, provider-target, opt-out, and delivery-reconciliation evidence.
+
+Do not claim that Neo automatically brings buyers back, changes courier bookings, guarantees repeat purchases, knows a buyer's preferences, or sends restock/price alerts. If a retention slice is later promoted, describe only the verified user outcome and preserve these truths: a reorder is only a revalidated cart until the normal confirmation path completes; address/rescheduling is a human-reviewed request; current buyer instructions override history; and non-transactional outreach requires purpose-specific consent.

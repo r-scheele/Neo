@@ -1,16 +1,18 @@
 import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
-import { closedBetaPolicy, closedBetaTesterCount } from "./closed-beta";
+import { closedBetaPolicy, closedBetaTesterCount, isClosedBetaPhoneAuthorized } from "./closed-beta";
 import { documentationResponseForPath } from "./documentation";
 import { queueSnapshot, runDurableWorkerOnce } from "./durable-queue";
 import { apiUrl, applicationUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "./env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "./identity";
+import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "./nin-verification";
 import { createObservability, type Observability } from "./observability";
 import { createPaymentProviderFromEnv, type PaymentProvider } from "./payments";
 import { createPayoutProviderFromEnv, type PayoutProvider } from "./payout-provider";
 import {
   createCertifiedLogisticsProvider,
+  createCertifiedNinProvider,
   createCertifiedPaymentProvider,
   createCertifiedPayoutProvider,
   createCertifiedUploadStorage,
@@ -36,12 +38,13 @@ const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider }) {
   const env = input.env ?? readEnv();
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
   const rawUploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
   const identityProvider = input.identityProvider ?? createIdentityProviderFromEnv(env);
+  const rawNinVerificationProvider = input.ninVerificationProvider ?? createNinVerificationProviderFromEnv(env);
   const rawPayoutProvider = input.payoutProvider ?? createPayoutProviderFromEnv(env);
   const rawLogisticsProvider = input.logisticsProvider ?? createLogisticsProviderFromEnv(env);
   const rawWhatsAppProvider = input.whatsappProvider ?? whatsappProviderForEnv(env) ?? mockWhatsAppProvider;
@@ -50,6 +53,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsapp: rawWhatsAppProvider.name,
     payment: rawPaymentProvider.name,
     logistics: rawLogisticsProvider.name,
+    identity: rawNinVerificationProvider.name,
     payout: rawPayoutProvider.name,
   });
   const betaPolicy = closedBetaPolicy(env);
@@ -61,6 +65,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     payment: providerCertificationGate(env, certificationTargets.payment),
     refund: providerCertificationGate(env, certificationTargets.refund),
   }, betaPolicy);
+  const ninVerificationProvider = createCertifiedNinProvider(db, rawNinVerificationProvider, providerCertificationGate(env, certificationTargets.identity), betaPolicy);
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     whatsappProvider,
     paymentProvider,
@@ -73,8 +78,11 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     appUrl: applicationUrl(env),
     metaCatalogId: env.META_COMMERCE_CATALOG_ID,
     addressFlowId: env.META_WHATSAPP_ADDRESS_FLOW_ID,
+    paymentFlowId: env.META_WHATSAPP_PAYMENT_FLOW_ID,
     verificationFlowId: env.META_WHATSAPP_VERIFICATION_FLOW_ID,
     identityHashSecret: env.AUTH_SESSION_SECRET,
+    ninVerificationProvider,
+    uploadStorage,
     payoutProvider,
     payoutTransfersEnabled: env.PAYOUT_TRANSFERS_ENABLED,
     paymentRefundsEnabled: env.PAYMENT_REFUNDS_ENABLED,
@@ -82,6 +90,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? env.APP_ENV !== "production",
     assistantDialoguePolicyEnabled: env.ASSISTANT_DIALOGUE_POLICY_ENABLED ?? false,
     assistantGroundedResponseEnabled: env.ASSISTANT_GROUNDED_RESPONSE_ENABLED ?? false,
+    retentionSellerAttentionEnabled: env.RETENTION_SELLER_ATTENTION_ENABLED ?? false,
+    retentionPostPurchaseEnabled: env.RETENTION_POST_PURCHASE_ENABLED ?? false,
+    retentionReorderEnabled: env.RETENTION_REORDER_ENABLED ?? false,
+    retentionPersonalizationEnabled: env.RETENTION_PERSONALIZATION_ENABLED ?? false,
     closedBeta: betaPolicy,
   });
   let workerRunning = false;
@@ -227,7 +239,18 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         const signature = headerValue(request.headers["x-hub-signature-256"]) ?? headerValue(request.headers["x-neo-whatsapp-signature"]);
 
         try {
-          const result = await receiveWhatsAppCallback(db, { provider: whatsappProvider, rawBody, signature, closedBeta: betaPolicy });
+          const result = await receiveWhatsAppCallback(db, {
+            provider: whatsappProvider,
+            rawBody,
+            signature,
+            closedBeta: betaPolicy,
+            prepareSensitiveEvent: async (event) => {
+              const isIdentityFlow = event.flowResponse && /^(?:seller_identity|verification)$/.test(event.flowResponse.flow_key ?? event.flowResponse.flow_type ?? "");
+              if (!isIdentityFlow) return event;
+              if (betaPolicy.enabled && !await isClosedBetaPhoneAuthorized(db, betaPolicy, event.fromPhoneNumber)) return event;
+              return await stageMerchantNinFlowSubmission(db, event, { encryptionSecret: requiredSecret(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"), provider: ninVerificationProvider });
+            },
+          });
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200 });
           send(200, "application/json", JSON.stringify(result.event.eventType === "whatsapp_status"
             ? { ok: true, ignored: true }
@@ -243,7 +266,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
 
       if (request.method === "POST" && url.pathname === "/webhooks/payout") {
         const rawBody = await readBody(request);
-        const signature = headerValue(request.headers["x-neo-payout-signature"]);
+        const signature = headerValue(request.headers["x-paystack-signature"])
+          ?? headerValue(request.headers["x-neo-payout-signature"]);
         try {
           const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature });
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "payout", status: 200 });
@@ -262,6 +286,14 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         const signature = headerValue(request.headers["x-paystack-signature"]);
 
         try {
+          const eventType = paystackEventType(rawBody);
+          if (eventType.startsWith("transfer.")) {
+            const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature });
+            observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack-payout", status: 200 });
+            send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+            queueMicrotask(() => void runWorker());
+            return;
+          }
           const provider = paymentProvider;
 
           if (provider.name !== "paystack") {
@@ -519,6 +551,12 @@ function headerValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
+function paystackEventType(rawBody: string): string {
+  const parsed = JSON.parse(rawBody) as { event?: unknown };
+  if (typeof parsed.event !== "string" || !parsed.event.trim()) throw new Error("Paystack webhook event type is required.");
+  return parsed.event.trim();
+}
+
 function whatsappProviderForEnv(env: RuntimeEnv) {
   return env.MOCK_WHATSAPP_PROVIDER ? undefined : createMetaWhatsAppProviderFromEnv(env);
 }
@@ -531,4 +569,9 @@ function providerConfiguration(env: RuntimeEnv) {
     payment: env.MOCK_PAYMENT_PROVIDER ? "mock" : (env.PAYMENT_PROVIDER ?? "paystack"),
     whatsapp: env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta",
   };
+}
+
+function requiredSecret(value: string | undefined, label: string): string {
+  if (!value?.trim()) throw new Error(`${label} is required.`);
+  return value.trim();
 }

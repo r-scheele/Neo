@@ -14,7 +14,7 @@ Neo can run as one container on a VPS while managed services provide durable inf
 
 Runtime validation requires a Postgres `DATABASE_URL`. The async-only database cutover is complete; separate `web` and `worker` roles are implemented, while broader scale-out remains subject to the later operational and production-readiness gates in the architecture audit.
 
-Meta, OpenAI, Paystack, Flutterwave, MinIO, Paystack bank resolution, Kwik, and Sendbox have real runtime adapters. Payout verification, transfer execution, signed callback parsing, status polling, and provider-balance lookup have protected provider contracts, stable outbox/inbox records, and controlled test doubles, but no live payout provider is selected or certified in production; the independent payout kill switch therefore fails closed. Use `LOGISTICS_PROVIDER=manual` when live courier credentials are unavailable; it rejects automated dispatch instead of falling back to a test courier.
+Meta, OpenAI, Paystack, Flutterwave, MinIO, Paystack bank resolution/transfers, Dojah NIN verification, Kwik, and Sendbox have real runtime adapters. Payout verification, recipient creation, transfer execution, signed callback parsing, status polling, and provider-balance lookup use protected contracts and stable outbox/inbox records. None of the new identity/payout targets is certified in production yet; their gates and kill switch therefore fail closed. Use `LOGISTICS_PROVIDER=manual` when live courier credentials are unavailable; it rejects automated dispatch instead of falling back to a test courier.
 
 ## Coolify application settings
 
@@ -47,6 +47,7 @@ CLOSED_BETA_INVITE_TOKEN=
 PUBLIC_WHATSAPP_PHONE_NUMBER=
 CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED=false
 CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=false
+CLOSED_BETA_REAL_MONEY_ENABLED=false
 PAYOUT_TRANSFERS_ENABLED=false
 PAYMENT_REFUNDS_ENABLED=false
 PROVIDER_CERTIFICATION_ENVIRONMENT=production-lagos-1
@@ -55,16 +56,22 @@ PAYMENT_CREDENTIAL_VERSION=paystack-2026-07-a
 LOGISTICS_CREDENTIAL_VERSION=kwik-2026-07-a
 UPLOAD_CREDENTIAL_VERSION=minio-2026-07-a
 PAYOUT_CREDENTIAL_VERSION=disabled
+IDENTITY_CREDENTIAL_VERSION=dojah-2026-07-a
 
 MOCK_WHATSAPP_PROVIDER=false
 MOCK_PAYMENT_PROVIDER=false
 MOCK_LOGISTICS_PROVIDER=false
 MOCK_AI_PROVIDER=false
 MOCK_IDENTITY_PROVIDER=false
+MOCK_NIN_PROVIDER=false
 MOCK_UPLOAD_PROVIDER=false
+NIN_PROVIDER=dojah
+PAYOUT_PROVIDER=paystack
 ```
 
-Keep one `PROCESS_ROLE=all` instance. After the Postgres parity plus live callback drills pass in the deployed environment, web and worker replicas may be separated. Outside the explicit invite-only beta below, set the commerce-write kill switch to `true` only after live callback, provider-idempotency, and reconciliation drills pass. Keep `PAYOUT_TRANSFERS_ENABLED=false` until a live payout provider exists; the only production exception is the explicitly labelled sandbox beta path, which moves no money. Live refunds still require exact environment/provider/adapter/credential/callback certification.
+Keep one `PROCESS_ROLE=all` instance. After the Postgres parity plus live callback drills pass in the deployed environment, web and worker replicas may be separated. Outside the explicit invite-only beta below, set the commerce-write kill switch to `true` only after live callback, provider-idempotency, and reconciliation drills pass. Keep `PAYOUT_TRANSFERS_ENABLED=false` until the Paystack payout target is certified and the funded real-money lane is explicitly enabled. Live refunds still require exact environment/provider/adapter/credential/callback certification.
+
+`AUTH_SESSION_SECRET` authenticates delivery-address, payment-method and seller-identity Flow tokens. Production requires all three published Flow IDs. Rotate the secret only with an explicit session/Flow migration plan because in-flight tokens expire after 15-30 minutes; no Flow ID or asset is published by application startup.
 
 ### Invite-only closed beta
 
@@ -72,7 +79,13 @@ An invite-only beta may exercise the implemented product before public-launch ce
 
 Rotate `CLOSED_BETA_INVITE_TOKEN` to stop new enrollments through an older shared link. Existing enrolled testers remain active; revoke their database enrollment explicitly when access must end. Health output reports only whether link enrollment is configured and the combined tester count, never the token, link, or phone list.
 
-When courier credentials are not yet available, `CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED=true` with `LOGISTICS_PROVIDER=manual` exercises quote, confirmation, booking, tracking, order synchronization, audit, and recovery without contacting a rider. When no payout adapter exists, `CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=true` may be combined with `PAYOUT_TRANSFERS_ENABLED=true` to exercise hosted verification, operations review, recipient cooling, outbox transfer, reconciliation, ledger posting, and notifications without moving money. These sandbox paths are beta verification tools, not evidence that live courier dispatch or live payout transfers are available. Disable both sandbox flags when real adapters and credentials are introduced.
+When courier credentials are not yet available, `CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED=true` with `LOGISTICS_PROVIDER=manual` exercises quote, confirmation, booking, tracking, order synchronization, audit, and recovery without contacting a rider. `CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=true` may be combined with `PAYOUT_TRANSFERS_ENABLED=true` to exercise payout verification, operations review, recipient cooling, outbox transfer, reconciliation, ledger posting, and notifications without moving money. These sandbox paths are beta verification tools, not evidence that live courier dispatch or live payout transfers are available. Disable both sandbox flags when real adapters and credentials are introduced.
+
+For a funded real-money beta, follow `docs/NEO_PRODUCTION_BETA_ACTIVATION.md`. Set `CLOSED_BETA_REAL_MONEY_ENABLED=true`, use a Paystack `sk_live_` key and `PAYOUT_PROVIDER=paystack`, keep both sandbox flags false, cap the phone allowlist and monetary exposure, and record exact Meta/payment/identity/logistics/storage/payout certifications before enabling the associated kill switches.
+
+For a private beta using a real courier, keep `CLOSED_BETA_PROVIDER_WRITES_ENABLED=true`, select the real adapter such as `LOGISTICS_PROVIDER=sendbox`, set `CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED=false`, keep `LOGISTICS_DELIVERY_MODE=outbox`, and authorize only designated tester phones. The certification wrapper then permits those phones to quote and book through the real adapter while every non-tester remains blocked by exact-target certification. The normal accepted-quote confirmation remains mandatory before booking; beta authorization is not permission to dispatch without that confirmation.
+
+Promoting the same deployment to public beta requires no application-code change. Complete and record every exact-target certification required by the selected Meta, payment, refund, logistics, catalogue, and object-storage providers; confirm `/health/providers` reports the required capabilities as certified; replace test-only payment credentials with the approved live credentials and matching rotation labels where applicable; then set `CLOSED_BETA_PROVIDER_WRITES_ENABLED=false`, remove or rotate the private invite material, keep automated writes and all provider delivery modes on `outbox`, and redeploy. Do not remove the certification wrapper or reuse private-beta bypass evidence as public certification.
 
 ## SQLite cutover and rollback
 
@@ -98,7 +111,7 @@ The docs host serves a complete public engineering portal from the same containe
 - Flutterwave callback: `https://api.shopwithneo.com/webhooks/flutterwave`
 - Kwik callback: `https://api.shopwithneo.com/webhooks/kwik`
 - Sendbox callback: generated from `API_URL` at `/webhooks/sendbox`
-- Payout callback: `https://api.shopwithneo.com/webhooks/payout` after a live payout adapter and its signature contract are certified
+- Paystack payout events share `https://api.shopwithneo.com/webhooks/paystack`; `/webhooks/payout` remains the transfer-only endpoint for providers that support a separate callback URL
 - Meta privacy policy: `https://shopwithneo.com/privacy`
 - Meta terms of service: `https://shopwithneo.com/terms`
 - Meta user-data deletion instructions: `https://shopwithneo.com/data-deletion`

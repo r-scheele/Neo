@@ -6,6 +6,7 @@ import { getCreatorProfile } from "./creators";
 import type { AppDatabase } from "./db";
 import { createSortableId, type PayoutRecipientType } from "./domain";
 import type { PayoutProvider } from "./payout-provider";
+import { activePayoutAccountForMerchant, decryptMerchantPayoutAccountNumber } from "./identity";
 import { payoutHoldReasonForMerchant } from "./risk";
 
 export const PAYOUT_VERIFICATION_POLICY_VERSION = "payout-verification-consent-v1";
@@ -102,9 +103,12 @@ export async function startPayoutVerification(db: AppDatabase, input: {
     }
 
     try {
+      const destination = input.provider.name === "paystack" && input.ownerType === "merchant"
+        ? await merchantPayoutDestination(db, input.ownerId, input.encryptionSecret)
+        : undefined;
       const started = await input.provider.startHostedVerification({
         callbackUrl: required(input.callbackUrl, "Verification callback URL"), idempotencyKey: attempt.id,
-        ownerId: input.ownerId, ownerType: input.ownerType,
+        ownerId: input.ownerId, ownerType: input.ownerType, destination,
       });
       const now = new Date().toISOString();
       await db.transaction(async (transaction) => {
@@ -126,6 +130,17 @@ export async function startPayoutVerification(db: AppDatabase, input: {
       throw error;
     }
   });
+}
+
+async function merchantPayoutDestination(db: AppDatabase, merchantId: string, encryptionSecret: string) {
+  const account = await activePayoutAccountForMerchant(db, merchantId);
+  if (!account) throw new Error("Confirm a resolved Nigerian bank account before starting payout verification.");
+  return {
+    accountName: account.resolvedAccountName,
+    accountNumber: await decryptMerchantPayoutAccountNumber(db, merchantId, account.id, encryptionSecret),
+    bankCode: account.bankCode,
+    bankName: account.bankName,
+  };
 }
 
 export async function refreshPayoutVerification(db: AppDatabase, input: {

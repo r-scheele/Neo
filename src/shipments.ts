@@ -17,7 +17,7 @@ import { getOrder, type OrderRecord } from "./orders";
 import { apiUrl, type RuntimeEnv } from "./env";
 import type { PendingDeliveryQuote, StagedDeliveryAddress } from "./pending-actions";
 
-type LogisticsAddress = { id: string; recipientName: string; phoneNumber: string; line1: string; line2?: string; city: string; state: string; country: string; landmark?: string; latitude?: number; longitude?: number };
+type LogisticsAddress = { id: string; recipientName: string; phoneNumber: string; line1: string; line2?: string; city: string; state: string; country: string; landmark?: string; latitude?: number; longitude?: number; deliveryInstructions?: string; preferredDeliveryWindow?: string };
 
 type ShipmentRow = {
   id: string;
@@ -714,7 +714,7 @@ export function createSendboxLogisticsProviderFromEnv(env: RuntimeEnv): Logistic
       phone: value.phoneNumber,
       email: "",
       street: value.line1,
-      street_line_2: value.line2 ?? "",
+      street_line_2: [value.line2, value.landmark, value.deliveryInstructions].filter(Boolean).join(" · "),
       city: value.city,
       state: value.state,
       country: "NG",
@@ -833,7 +833,7 @@ export function createKwikLogisticsProviderFromEnv(env: RuntimeEnv): LogisticsPr
     return payload.data;
   };
   const login = () => session ??= api<{ access_token: string; vendor_details: { vendor_id: number; user_id: number } }>("vendor_login", { method: "POST", body: JSON.stringify({ domain_name: new URL(baseUrl).hostname, email: env.KWIK_CLIENT_ID, password: env.KWIK_CLIENT_SECRET, api_login: 1 }) }).then((data) => ({ accessToken: requireText(data.access_token, "Kwik access token"), vendorId: data.vendor_details.vendor_id, userId: data.vendor_details.user_id }));
-  const taskPoint = (address: LogisticsAddress, orderNumber: string) => ({ address: [address.line1, address.line2, address.city, address.state, address.country].filter(Boolean).join(", "), name: address.recipientName, phone: address.phoneNumber, latitude: address.latitude, longitude: address.longitude, time: new Date().toISOString().replace("T", " ").replace(/\.\d{3}Z$/, ""), unique_order_id: orderNumber });
+  const taskPoint = (address: LogisticsAddress, orderNumber: string) => ({ address: [address.line1, address.line2, address.landmark, address.deliveryInstructions, address.city, address.state, address.country].filter(Boolean).join(", "), name: address.recipientName, phone: address.phoneNumber, latitude: address.latitude, longitude: address.longitude, time: new Date().toISOString().replace("T", " ").replace(/\.\d{3}Z$/, ""), unique_order_id: orderNumber });
 
   return {
     name: "kwik",
@@ -1025,9 +1025,9 @@ function assertShippableOrder(order: OrderRecord): void {
 }
 
 async function getLogisticsAddress(db: AppDatabase, addressId: string): Promise<LogisticsAddress> {
-  const row = await db.queryOne<{ id: string; recipient_name: string; phone_number: string; line_1: string; line_2: string | null; city: string; state: string; country: string; landmark: string | null; latitude: number | null; longitude: number | null }>("SELECT * FROM addresses WHERE id = $1", [addressId]);
+  const row = await db.queryOne<{ id: string; recipient_name: string; phone_number: string; line_1: string; line_2: string | null; city: string; state: string; country: string; landmark: string | null; latitude: number | null; longitude: number | null; delivery_instructions: string | null; preferred_delivery_window: string | null }>("SELECT * FROM addresses WHERE id = $1", [addressId]);
   if (!row) throw new Error(`Address not found: ${addressId}`);
-  return { id: row.id, recipientName: row.recipient_name, phoneNumber: row.phone_number, line1: row.line_1, line2: row.line_2 ?? undefined, city: row.city, state: row.state, country: row.country, landmark: row.landmark ?? undefined, latitude: row.latitude ?? undefined, longitude: row.longitude ?? undefined };
+  return { id: row.id, recipientName: row.recipient_name, phoneNumber: row.phone_number, line1: row.line_1, line2: row.line_2 ?? undefined, city: row.city, state: row.state, country: row.country, landmark: row.landmark ?? undefined, latitude: row.latitude ?? undefined, longitude: row.longitude ?? undefined, deliveryInstructions: row.delivery_instructions ?? undefined, preferredDeliveryWindow: row.preferred_delivery_window ?? undefined };
 }
 
 async function shipmentWeightKg(db: AppDatabase, order: OrderRecord, requireCatalogueWeight = false): Promise<number> {

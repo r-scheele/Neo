@@ -143,12 +143,15 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
         body: new URLSearchParams({ buyerId: order.buyerId, csrfToken, template: "thank_you" }),
         redirect: "manual",
       });
-      const outbound = await db.queryOne<{ provider: string; body: string }>("SELECT provider, body FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
+      const outbound = await db.queryOne<{ provider: string; status: string; canonical_payload_json: string }>(
+        "SELECT provider, status, canonical_payload_json FROM outbox_commands WHERE command_type = 'whatsapp_send' AND aggregate_type = 'seller_customer' ORDER BY created_at DESC, id DESC LIMIT 1",
+      );
 
       assert.equal(followUpResponse.status, 303);
       assert.equal(followUpResponse.headers.get("location"), "/seller/customers");
       assert.equal(outbound?.provider, "mock");
-      assert.match(outbound?.body ?? "", /thank you for shopping with Phase Four Store/);
+      assert.equal(outbound?.status, "pending");
+      assert.match(outbound?.canonical_payload_json ?? "", /thank you for shopping with Phase Four Store/i);
     } finally {
       await close(server);
     }

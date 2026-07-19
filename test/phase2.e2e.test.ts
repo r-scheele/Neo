@@ -65,8 +65,10 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     };
 
     const search = await ingestBuyer({ eventId: "phase2-buyer-1", providerMessageId: "phase2-buyer-1", fromPhoneNumber: buyerPhone, messageType: "text", body: "Show me affordable wigs" });
-    await ingestBuyer({ eventId: "phase2-buyer-cart", providerMessageId: "phase2-buyer-cart", fromPhoneNumber: buyerPhone, messageType: "order", body: "catalog order", catalogOrder: { catalogId: "phase2-catalog", items: [{ retailerId: published.variant!.sku, quantity: 1 }] } });
-    const staged = await ingestBuyer({ eventId: "phase2-buyer-address", providerMessageId: "phase2-buyer-address", fromPhoneNumber: buyerPhone, messageType: "interactive", body: "flow completed", flowResponse: { flow_type: "address", recipient_name: "Ada Buyer", line1: "4 Buyer Street", city: "Yaba", state: "Lagos" } });
+    const cart = await ingestBuyer({ eventId: "phase2-buyer-cart", providerMessageId: "phase2-buyer-cart", fromPhoneNumber: buyerPhone, messageType: "order", body: "catalog order", catalogOrder: { catalogId: "phase2-catalog", items: [{ retailerId: published.variant!.sku, quantity: 1 }] } });
+    const addressFlowToken = (cart.outboundMessage?.rawPayload as { interactive?: { flowToken?: string } } | undefined)?.interactive?.flowToken;
+    assert.ok(addressFlowToken);
+    const staged = await ingestBuyer({ eventId: "phase2-buyer-address", providerMessageId: "phase2-buyer-address", fromPhoneNumber: buyerPhone, messageType: "interactive", body: "flow completed", flowResponse: { flow_type: "address", flow_token: addressFlowToken, recipient_name: "Ada Buyer", line1: "4 Buyer Street", city: "Yaba", state: "Lagos" } });
     assert.equal(staged.order, undefined);
     const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'");
     assert.ok(action);

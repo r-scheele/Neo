@@ -6,6 +6,7 @@ import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
 import { createRuntimeWorkerHandlers, receiveWhatsAppCallback, WebhookReceiptError } from "../src/provider-runtime";
 import { mockLogisticsProvider } from "../src/shipments";
 import { mockPaymentProvider } from "../src/payments";
+import type { NinVerificationProvider } from "../src/nin-verification";
 import {
   createMockWhatsAppSignature,
   mockConversationPlanner,
@@ -119,6 +120,48 @@ test("closed beta durably ignores inbound messages from phones outside the invit
     assert.equal((await getInboxEvent(db, receipt.event.id)).status, "completed");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test("closed beta rejects an outsider identity event before any NIN provider call", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  let providerCalls = 0;
+  const ninProvider: NinVerificationProvider = {
+    name: "dojah",
+    async verifyNin() {
+      providerCalls += 1;
+      throw new Error("NIN provider must not be called for an unauthorized beta phone.");
+    },
+  };
+  const rawBody = JSON.stringify({
+    eventId: "closed-beta-outsider-identity",
+    providerMessageId: "wamid-outsider-identity",
+    fromPhoneNumber: "+2348000000099",
+    messageType: "flow",
+    body: "flow completed",
+    identityVerificationRequestId: "untrusted-request-id",
+  });
+  try {
+    const receipt = await receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody, signature: createMockWhatsAppSignature(rawBody) });
+    const result = await runDurableWorkerOnce(db, createRuntimeWorkerHandlers(db, {
+      whatsappProvider: mockWhatsAppProvider,
+      paymentProvider: mockPaymentProvider,
+      logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner,
+      whatsappDeliveryMode: "outbox",
+      paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox",
+      automatedCommerceWritesEnabled: true,
+      ninVerificationProvider: ninProvider,
+      identityHashSecret: "test-identity-secret",
+      closedBeta: { enabled: true, phoneNumbers: new Set(["+2348000000001"]), sandboxLogisticsEnabled: true, sandboxPayoutsEnabled: true },
+    }));
+    assert.equal(result.inbox?.outcome, "closed_beta_not_invited");
+    assert.equal(providerCalls, 0);
+    assert.equal((await getInboxEvent(db, receipt.event.id)).status, "completed");
   } finally {
     await db.close();
   }

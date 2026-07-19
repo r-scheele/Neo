@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { parseNigerianPriceConstraint } from "./commerce-language";
+import { COMMERCE_GOAL_OWNERSHIP } from "./commerce-conversation-workflow";
 import type { SellerWorkflow } from "./conversation-reference";
 import type { AppDatabase } from "./db";
 import type { ConversationToolExecution } from "./conversation-plan";
@@ -12,7 +13,8 @@ import type {
 } from "./conversation-state";
 import type { BuyerDiscoveryOutcomeContext, PolicyConstraintKind } from "./conversation-policy";
 
-export const CONVERSATION_SHADOW_SCHEMA_VERSION = "neo-conversation-shadow-v1";
+export const CONVERSATION_SHADOW_SCHEMA_VERSION = "neo-conversation-shadow-v1" as const;
+export const CONVERSATION_SHADOW_ROLE = COMMERCE_GOAL_OWNERSHIP.checkpointMemory;
 const SHADOW_GOAL_TTL_MS = 24 * 60 * 60 * 1_000;
 
 export async function completeSupportHandoffShadowGoal(

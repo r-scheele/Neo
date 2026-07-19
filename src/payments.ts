@@ -286,36 +286,82 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
   return {
     name: "paystack",
     async initiatePayment(request) {
-      const response = await fetch(`${baseUrl}/transaction/initialize`, {
+      const payWithTransfer = request.method === "bank_transfer" || request.method === "virtual_account";
+      const response = await fetch(`${baseUrl}${payWithTransfer ? "/charge" : "/transaction/initialize"}`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify({
-          amount: request.amount,
-          callback_url: request.callbackUrl,
-          currency: request.currency,
-          email: request.customerEmail ?? fallbackPaymentEmail(request),
-          metadata: {
-            orderId: request.orderId,
-            orderNumber: request.orderNumber,
-            phoneNumber: request.customerPhone,
-          },
-          reference: request.idempotencyKey ?? request.orderNumber,
-        }),
+        body: JSON.stringify(payWithTransfer
+          ? {
+              amount: request.amount,
+              currency: request.currency,
+              email: request.customerEmail ?? fallbackPaymentEmail(request),
+              metadata: {
+                orderId: request.orderId,
+                orderNumber: request.orderNumber,
+                phoneNumber: request.customerPhone,
+              },
+              reference: request.idempotencyKey ?? request.orderNumber,
+              bank_transfer: { account_expires_at: new Date(Date.now() + 30 * 60 * 1_000).toISOString() },
+            }
+          : {
+              amount: request.amount,
+              callback_url: request.callbackUrl,
+              currency: request.currency,
+              email: request.customerEmail ?? fallbackPaymentEmail(request),
+              metadata: {
+                orderId: request.orderId,
+                orderNumber: request.orderNumber,
+                phoneNumber: request.customerPhone,
+              },
+              reference: request.idempotencyKey ?? request.orderNumber,
+            }),
         signal: AbortSignal.timeout(request.timeoutMs ?? 10_000),
       });
       const body = (await response.json().catch(() => undefined)) as
-        | { status?: boolean; message?: string; data?: { authorization_url?: string; reference?: string } }
+        | {
+            status?: boolean;
+            message?: string;
+            data?: {
+              authorization_url?: string;
+              reference?: string;
+              status?: string;
+              account_name?: string;
+              account_number?: string;
+              bank?: { name?: string };
+            };
+          }
         | undefined;
 
-      if (!response.ok || !body?.status || !body.data?.authorization_url) {
+      if (!response.ok || !body?.status || !body.data?.reference) {
         throw new Error(`Paystack payment initialization failed: ${body?.message ?? response.statusText}`);
       }
 
+      if (payWithTransfer) {
+        if (body.data.status !== "pending_bank_transfer"
+          || !body.data.account_number
+          || !body.data.account_name
+          || !body.data.bank?.name) {
+          throw new Error("Paystack payment initialization failed: a temporary transfer account was not returned.");
+        }
+        return {
+          providerReference: body.data.reference,
+          method: "bank_transfer",
+          status: "pending",
+          virtualAccountNumber: body.data.account_number,
+          bankName: body.data.bank.name,
+          accountName: body.data.account_name,
+        };
+      }
+
+      if (!body.data.authorization_url) {
+        throw new Error("Paystack payment initialization failed: a hosted checkout URL was not returned.");
+      }
+
       return {
-        providerReference: body.data.reference ?? request.orderNumber,
+        providerReference: body.data.reference,
         method: "payment_link",
         status: "pending",
         checkoutUrl: body.data.authorization_url,
@@ -399,18 +445,18 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
         return { kind: "adjustment", eventId: `${eventType}:${providerCaseReference}`, providerReference, providerCaseReference,
           adjustmentType: "chargeback", status, amount, currency: currencyValue, occurredAt: new Date().toISOString(), rawPayload: event };
       }
-      if (!["charge.success", "charge.failed"].includes(eventType)) throw new Error(`Unsupported Paystack webhook event: ${eventType}.`);
+      if (!["charge.success", "charge.failed", "bank.transfer.rejected"].includes(eventType)) throw new Error(`Unsupported Paystack webhook event: ${eventType}.`);
       const reference = required(event.data?.reference, "Paystack reference");
-      const paystackStatus = required(event.data?.status, "Paystack transaction status");
+      const paystackStatus = eventType === "bank.transfer.rejected" ? "failed" : required(event.data?.status, "Paystack transaction status");
       if (!["success", "failed", "abandoned"].includes(paystackStatus)) throw new Error(`Unsupported Paystack transaction status: ${paystackStatus}.`);
       if (eventType === "charge.success" && paystackStatus !== "success") throw new Error("Paystack success event has a non-success transaction status.");
-      if (eventType === "charge.failed" && paystackStatus === "success") throw new Error("Paystack failed event has a success transaction status.");
+      if ((eventType === "charge.failed" || eventType === "bank.transfer.rejected") && paystackStatus === "success") throw new Error("Paystack failed event has a success transaction status.");
       const amount = event.data?.amount;
       if (!Number.isSafeInteger(amount) || amount! < 0) throw new Error("Paystack webhook amount must be a non-negative integer in minor units.");
       const currencyValue = required(event.data?.currency, "Paystack currency").toUpperCase();
       if (!isCurrency(currencyValue)) throw new Error(`Unsupported Paystack currency: ${currencyValue}.`);
-      const orderId = required(event.data?.metadata?.orderId, "Paystack order metadata id");
-      const orderNumber = required(event.data?.metadata?.orderNumber, "Paystack order metadata number");
+      const orderId = eventType === "charge.success" ? required(event.data?.metadata?.orderId, "Paystack order metadata id") : event.data?.metadata?.orderId;
+      const orderNumber = eventType === "charge.success" ? required(event.data?.metadata?.orderNumber, "Paystack order metadata number") : event.data?.metadata?.orderNumber;
       const status: Extract<PaymentStatus, "confirmed" | "failed" | "expired"> =
         eventType === "charge.success" ? "confirmed" : paystackStatus === "abandoned" ? "expired" : "failed";
       const customerName = [event.data?.customer?.first_name, event.data?.customer?.last_name].filter(Boolean).join(" ").trim();
@@ -1011,7 +1057,14 @@ async function persistQueuedPaymentInitialization(
     if (command.payload.notification) {
       const paymentBody = providerPayment.checkoutUrl
         ? `Your hosted payment link for ${order.orderNumber} is ready: ${providerPayment.checkoutUrl}`
-        : `Payment instructions for ${order.orderNumber} are ready. Open Neo order tracking for the verified provider details.`;
+        : providerPayment.virtualAccountNumber && providerPayment.bankName && providerPayment.accountName
+          ? [
+              `Payment instructions for ${order.orderNumber}.`,
+              `Pay exactly ${formatPaymentAmount(order.total, order.currency)} to ${providerPayment.bankName} ${providerPayment.virtualAccountNumber}.`,
+              `Account name: ${providerPayment.accountName}. Reference: ${order.orderNumber}.`,
+              "Neo will confirm here after the provider webhook verifies the transfer. Do not pay a different account or amount.",
+            ].join("\n")
+          : `Payment instructions for ${order.orderNumber} are not ready. Do not pay until Neo sends verified provider details here.`;
       await enqueueOutboxCommand(transaction, {
         commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: command.payload.notification.chatSessionId,
         payload: { chatSessionId: command.payload.notification.chatSessionId,
@@ -1022,6 +1075,10 @@ async function persistQueuedPaymentInitialization(
     }
     return after;
   });
+}
+
+function formatPaymentAmount(amount: number, currency: Currency): string {
+  return new Intl.NumberFormat("en-NG", { style: "currency", currency }).format(amount / 100);
 }
 
 async function persistInitiatedPayment(
@@ -1124,7 +1181,7 @@ export async function processPaymentWebhookEvent(
     const beforePayment = await paymentByProviderReference(transaction, providerName, event.providerReference);
     const beforeOrder = await getOrder(transaction, beforePayment.orderId);
 
-    if (providerName === "paystack" && (event.amount === undefined || event.currency === undefined || !event.orderId || !event.orderNumber)) {
+    if (providerName === "paystack" && (event.amount === undefined || event.currency === undefined || (event.status === "confirmed" && (!event.orderId || !event.orderNumber)))) {
       throw new Error("Paystack webhook is missing required amount, currency, or order metadata.");
     }
     if (event.orderId !== undefined && event.orderId !== beforeOrder.id) {

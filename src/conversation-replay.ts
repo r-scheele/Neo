@@ -2,6 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 
 import type { AppDatabase } from "./db";
 import { redactConversationText } from "./conversation-shadow";
+import { defineDomainReplayRegistration, replayDomainArtifact } from "./platform/domain-replay";
 
 export const CONVERSATION_REPLAY_SCHEMA_VERSION = "neo-conversation-replay-v1" as const;
 export const CONVERSATION_CONTEXT_SCHEMA_VERSION = "neo-conversation-context-v1" as const;
@@ -36,6 +37,10 @@ const BUYER_ACTION_REPLAY_TOOLS = new Set([
   "cancel_order",
   "request_refund",
   "create_review",
+  "create_reorder_cart",
+  "save_buyer_intent",
+  "remove_buyer_saved_intent",
+  "set_buyer_notification_consent",
 ]);
 
 export function conversationBuyerActionReplayEvidence(
@@ -277,7 +282,7 @@ export async function loadConversationReplayTrace(
   return { schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId, turns, ...(receiptIds.length ? { actionReceipts } : {}) };
 }
 
-export function replayConversationTrace(trace: ConversationReplayTrace): ConversationReplayTrace {
+function replayConversationTraceImpl(trace: ConversationReplayTrace): ConversationReplayTrace {
   if (trace.schemaVersion !== CONVERSATION_REPLAY_SCHEMA_VERSION) {
     throw new Error(`Unsupported conversation replay schema: ${String(trace.schemaVersion)}`);
   }
@@ -286,6 +291,44 @@ export function replayConversationTrace(trace: ConversationReplayTrace): Convers
     throw new Error("Conversation replay trace contains a cross-session envelope.");
   }
   return { schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION, chatSessionId: trace.chatSessionId, turns, ...(trace.actionReceipts ? { actionReceipts: structuredClone(trace.actionReceipts) } : {}) };
+}
+
+export const COMMERCE_CONVERSATION_REPLAY_REGISTRATION = defineDomainReplayRegistration<
+  "commerce",
+  typeof CONVERSATION_REPLAY_SCHEMA_VERSION,
+  ConversationReplayTrace,
+  ConversationReplayTrace
+>({
+  schemaVersion: "neo-domain-replay-registration-v1",
+  domain: "commerce",
+  adapterVersion: "neo-conversation-tools-v21",
+  codecs: {
+    [CONVERSATION_REPLAY_SCHEMA_VERSION]: {
+      validate: (trace) => {
+        if (trace.schemaVersion !== CONVERSATION_REPLAY_SCHEMA_VERSION
+          || !trace.chatSessionId.trim()
+          || trace.turns.some((turn) => turn.chatSessionId !== trace.chatSessionId)) {
+          throw new Error("Conversation replay trace has an invalid schema or cross-session binding.");
+        }
+      },
+      replay: replayConversationTraceImpl,
+    },
+  },
+});
+
+export function replayConversationTrace(trace: ConversationReplayTrace): ConversationReplayTrace {
+  const historicalActor = `commerce-session:${trace.chatSessionId}`;
+  return replayDomainArtifact(COMMERCE_CONVERSATION_REPLAY_REGISTRATION, {
+    version: "neo-platform-replay-artifact-v1",
+    tenantId: "neo",
+    domain: "commerce",
+    adapterVersion: "neo-conversation-tools-v21",
+    actorId: historicalActor,
+    subjectId: historicalActor,
+    sessionId: trace.chatSessionId,
+    schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION,
+    payload: trace,
+  });
 }
 
 export function diffConversationReplayTraces(

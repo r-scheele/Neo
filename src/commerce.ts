@@ -163,6 +163,8 @@ export async function createAddress(
     landmark?: string;
     latitude?: number;
     longitude?: number;
+    deliveryInstructions?: string;
+    preferredDeliveryWindow?: string;
   },
 ): Promise<{ id: string; userId: string; createdAt: string; updatedAt: string }> {
   const now = new Date().toISOString();
@@ -170,11 +172,13 @@ export async function createAddress(
 
   await db.execute(
     `INSERT INTO addresses (
-      id, user_id, label, recipient_name, phone_number, line_1, line_2, city, state, country, landmark, latitude, longitude, created_at, updated_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+      id, user_id, label, recipient_name, phone_number, line_1, line_2, city, state, country, landmark, latitude, longitude,
+      delivery_instructions, preferred_delivery_window, created_at, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
     [id, input.userId, optional(input.label), required(input.recipientName, "Recipient name"), required(input.phoneNumber, "Address phone number"),
     required(input.line1, "Address line 1"), optional(input.line2), required(input.city, "City"), required(input.state, "State"),
-    input.country ?? "Nigeria", optional(input.landmark), input.latitude ?? null, input.longitude ?? null, now, now],
+    input.country ?? "Nigeria", optional(input.landmark), input.latitude ?? null, input.longitude ?? null,
+    optional(input.deliveryInstructions), optional(input.preferredDeliveryWindow), now, now],
   );
 
   return { id, userId: input.userId, createdAt: now, updatedAt: now };

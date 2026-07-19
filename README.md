@@ -108,6 +108,7 @@ Use `npm run db:copy:postgres` for a no-write SQLite cutover report, then repeat
 - [Product specification](docs/NEO_SPEC.md)
 - [Current architecture](docs/ARCHITECTURE.md)
 - [Assistant architecture plan](docs/NEO_ASSISTANT_ARCHITECTURE_PLAN.md)
+- [Buyer and seller persona E2E matrix](docs/NEO_PERSONA_E2E_TEST_MATRIX.md)
 - [Architecture audit and implementation priorities](docs/audits/neo-conversational-commerce-architecture-audit.md)
 - [Outcome and claim guidance](docs/NEO_OUTCOME_MESSAGING.md)
 - [Coolify deployment guide](docs/DEPLOY_COOLIFY.md)

@@ -1,5 +1,11 @@
 import { randomUUID } from "node:crypto";
 
+import {
+  COMMERCE_BUYER_GOAL_TYPES,
+  commerceGoalRequiredTools,
+  deriveCommerceGoalProgress,
+  type CommerceDurableGoalType,
+} from "./commerce-conversation-workflow";
 import { compileConversationToolPlan, type ConversationToolExecution } from "./conversation-plan";
 import type { AppDatabase } from "./db";
 import type { ConversationDecisionTrace, ConversationIntentType, ConversationToolName } from "./conversation-state";
@@ -33,61 +39,18 @@ export type ConversationGoalRecord = {
   requiredTools: ConversationToolName[];
   completedTools: ConversationToolName[];
   blocker?: string;
-  context: Record<string, unknown>;
+  context: CommerceGoalContext;
   lastMessageEventId: string;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
 };
 
-const GOAL_TOOL_REQUIREMENTS: Partial<Record<ConversationIntentType, ConversationToolName[]>> = {
-  search_products: ["search_products", "check_inventory"],
-  search_group_deals: ["search_active_group_deals"],
-  join_group_deal: ["join_group_deal"],
-  select_product: ["get_product_details", "check_inventory"],
-  modify_cart: ["update_buyer_cart"],
-  ask_product_question: ["get_product_details"],
-  ask_delivery_question: ["get_delivery_options"],
-  ask_trust_question: ["get_seller_reputation"],
-  read_buyer_pre_action: ["get_buyer_saved_cart", "get_buyer_pending_checkout"],
-  start_checkout: ["accept_checkout_quote", "create_order", "initiate_payment"],
-  track_order: ["get_order_status"],
-  cancel_order: ["get_order_status", "cancel_order"],
-  request_refund: ["get_order_status", "request_refund"],
-  create_review: ["get_order_status", "create_review"],
-  read_seller_orders: ["list_seller_orders", "get_seller_order"],
-  read_seller_payouts: ["get_seller_payout_summary"],
-  read_seller_customers: ["list_seller_customers", "get_seller_customer"],
-  read_seller_workspace_status: ["get_seller_workspace_status"],
-  read_seller_products: ["list_seller_catalogue", "get_seller_product_draft"],
-  seller_registration_action: ["create_seller_workspace"],
-  seller_product_publication_action: ["publish_seller_product"],
-  seller_order_fulfilment_action: [
-    "seller_order_confirm_stock",
-    "seller_order_mark_preparing",
-    "seller_order_mark_ready",
-    "seller_order_request_dispatch",
-    "seller_order_confirm_dispatch",
-    "seller_order_complete_order",
-  ],
-  seller_customer_follow_up_action: ["queue_seller_customer_follow_up"],
-  seller_protected_handoff_action: ["open_seller_protected_handoff"],
-  privacy_request: ["record_privacy_request"],
-  human_support_request: ["request_human_support"],
+export type CommerceGoalContext = {
+  cartId?: string;
+  orderId?: string;
+  paymentId?: string;
 };
-
-const BUYER_COMMERCE_GOAL_TYPES: ConversationIntentType[] = [
-  "search_products",
-  "search_group_deals",
-  "join_group_deal",
-  "select_product",
-  "modify_cart",
-  "ask_product_question",
-  "ask_delivery_question",
-  "ask_trust_question",
-  "read_buyer_pre_action",
-  "start_checkout",
-];
 
 export async function closeBuyerCommerceConversationGoals(
   db: AppDatabase,
@@ -99,14 +62,14 @@ export async function closeBuyerCommerceConversationGoals(
   },
 ): Promise<void> {
   const status: ConversationGoalStatus = input.operation === "complete" ? "completed" : "cancelled";
-  const placeholders = BUYER_COMMERCE_GOAL_TYPES.map((_, index) => `$${index + 6}`).join(", ");
+  const placeholders = COMMERCE_BUYER_GOAL_TYPES.map((_, index) => `$${index + 6}`).join(", ");
   await db.execute(
     `UPDATE conversation_goals
      SET status = $1, checkpoint = $2, last_message_event_id = $3, updated_at = $4, completed_at = $4
      WHERE chat_session_id = $5 AND status IN ('pending', 'suspended')
        AND goal_type IN (${placeholders})`,
     [status, input.operation === "complete" ? "completed_by_buyer" : "abandoned_by_buyer",
-    input.messageEventId, input.now, input.chatSessionId, ...BUYER_COMMERCE_GOAL_TYPES],
+    input.messageEventId, input.now, input.chatSessionId, ...COMMERCE_BUYER_GOAL_TYPES],
   );
 }
 
@@ -128,23 +91,26 @@ export async function syncConversationGoals(
     messageEventId: string;
     trace: ConversationDecisionTrace;
     toolExecutions: ConversationToolExecution[];
-    context?: Record<string, unknown>;
+    context?: CommerceGoalContext;
     now: string;
   },
 ): Promise<ConversationGoalRecord[]> {
   const goalTypes = unique(input.trace.intents.map((intent) => intent.type))
-    .filter((type) => type !== "general_conversation" && type !== "unknown");
+    .filter((type): type is CommerceDurableGoalType => type !== "general_conversation" && type !== "unknown");
   for (const type of goalTypes) {
-    const requiredTools = (GOAL_TOOL_REQUIREMENTS[type] ?? []).filter((tool) => input.trace.requiredTools.includes(tool));
-    const relevant = input.toolExecutions.filter((execution) => requiredTools.includes(execution.tool));
-    const completedTools = unique(relevant.filter((execution) => execution.status === "executed").map((execution) => execution.tool));
-    const blocked = relevant.find((execution) => execution.status === "blocked");
-    const missing = requiredTools.filter((tool) => !completedTools.includes(tool));
     const cartCompleted = (type === "modify_cart" || type === "select_product") && typeof input.context?.cartId === "string";
-    const completed = requiredTools.length > 0 ? missing.length === 0 : cartCompleted;
-    const status: ConversationGoalStatus = completed ? "completed" : blocked ? "suspended" : "pending";
-    const checkpoint = completed ? "completed" : blocked ? `blocked:${blocked.tool}` : missing[0] ? `awaiting_tool:${missing[0]}` : "awaiting_backend_support";
-    const blocker = blocked?.blocker;
+    const progress = deriveCommerceGoalProgress({
+      goalType: type,
+      requestedTools: input.trace.requiredTools,
+      outcomes: input.toolExecutions.map((execution) => ({
+        tool: execution.tool,
+        status: execution.status,
+        ...(execution.result !== undefined ? { fact: execution.result } : {}),
+        ...(execution.blocker ? { blocker: execution.blocker } : {}),
+      })),
+      completedWithoutTools: cartCompleted,
+    });
+    const { status, checkpoint, requiredTools, completedTools, blocker } = progress;
     const existing = await db.queryOne<ConversationGoalRow>(
       `SELECT * FROM conversation_goals
        WHERE chat_session_id = $1 AND goal_type = $2 AND status IN ('pending', 'suspended')
@@ -159,7 +125,7 @@ export async function syncConversationGoals(
            blocker = $5, context_json = $6, last_message_event_id = $7, updated_at = $8, completed_at = $9
          WHERE id = $10`,
         [status, checkpoint, JSON.stringify(requiredTools), JSON.stringify(completedTools), blocker ?? null,
-        JSON.stringify(input.context ?? {}), input.messageEventId, input.now, completed ? input.now : null, id],
+        JSON.stringify(input.context ?? {}), input.messageEventId, input.now, status === "completed" ? input.now : null, id],
       );
     } else {
       await db.execute(
@@ -169,7 +135,7 @@ export async function syncConversationGoals(
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
         [id, input.chatSessionId, input.actorUserId, type, status, checkpoint, JSON.stringify(requiredTools),
         JSON.stringify(completedTools), blocker ?? null, JSON.stringify(input.context ?? {}), input.messageEventId,
-        input.now, input.now, completed ? input.now : null],
+        input.now, input.now, status === "completed" ? input.now : null],
       );
     }
   }
@@ -194,7 +160,9 @@ export async function recordConversationToolRuns(
     [input.chatSessionId, ...input.intents],
   );
   for (const execution of input.toolExecutions) {
-    const goal = goals.find((candidate) => (GOAL_TOOL_REQUIREMENTS[candidate.goal_type] ?? []).includes(execution.tool));
+    const goal = goals.find((candidate) => candidate.goal_type !== "general_conversation"
+      && candidate.goal_type !== "unknown"
+      && commerceGoalRequiredTools(candidate.goal_type).includes(execution.tool));
     const dependencies = compileConversationToolPlan([execution.tool]).find((step) => step.tool === execution.tool)?.dependencies ?? [];
     await db.execute(
       `INSERT INTO conversation_tool_runs (
@@ -221,7 +189,7 @@ function mapConversationGoal(row: ConversationGoalRow): ConversationGoalRecord {
     requiredTools: JSON.parse(row.required_tools_json) as ConversationToolName[],
     completedTools: JSON.parse(row.completed_tools_json) as ConversationToolName[],
     blocker: row.blocker ?? undefined,
-    context: JSON.parse(row.context_json) as Record<string, unknown>,
+    context: JSON.parse(row.context_json) as CommerceGoalContext,
     lastMessageEventId: row.last_message_event_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at,

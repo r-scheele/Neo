@@ -79,7 +79,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "what-neo-is",
         title: "What Neo is",
-        body: `<p>Neo is a WhatsApp-first commerce service for Nigeria. Buyers use one conversation to discover products, review seller trust signals, confirm an order, pay through hosted checkout, track fulfilment, and ask for support. Sellers use the same channel plus protected web pages to manage their shop, catalogue, orders, customers, verification, and financial status.</p><p>WhatsApp is the primary interaction surface. The web application is a task-specific fallback for work that needs more space or stronger authentication. Neo does not currently ship a native buyer or seller mobile application.</p>`,
+        body: `<p>Neo is a WhatsApp-first commerce service for Nigeria. Buyers use one conversation to discover products, review seller trust signals, confirm an order, receive Paystack transfer instructions, track fulfilment, and ask for support. Sellers use the same channel plus protected web pages to manage their shop, catalogue, orders, customers, verification, and financial status.</p><p>WhatsApp is the primary interaction surface. The web application is a task-specific fallback for work that needs more space or stronger authentication; WhatsApp payment does not redirect to Neo web. Neo does not currently ship a native buyer or seller mobile application.</p>`,
       },
       {
         id: "people-and-surfaces",
@@ -239,7 +239,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "reply-surfaces",
         title: "Reply surfaces",
-        body: `<p>Buttons and lists are used only when the next step has bounded choices that the response actually presents. Targeted questions, no-stock outcomes, informational notices, errors, and cart/order recovery instructions are plain text. Structured address and verification tasks use WhatsApp Flows.</p><p>Outbound messages are persisted with a stable relationship to the inbound event and response sequence. In outbox mode the provider call happens after the command is durable.</p>`,
+        body: `<p>Buttons and lists are used only when the next step has bounded choices that the response actually presents. Targeted questions, no-stock outcomes, informational notices, errors, and cart/order recovery instructions are plain text. Structured delivery, payment-method, and seller-identity tasks use signed WhatsApp Flows.</p><p>Outbound messages are persisted with a stable relationship to the inbound event and response sequence. In outbox mode the provider call happens after the command is durable.</p>`,
       },
       {
         id: "evidence",
@@ -396,6 +396,11 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
         title: "Concurrency and recovery",
         body: `<p>Advisory locks and guarded updates prevent overselling and duplicate conversion. Revalidation catches changed price, stock, ownership, address, quote, or cart version before consequential writes. A stale summary is invalidated and must be replaced with current facts.</p>${sourceList(["src/orders.ts", "src/catalog.ts", "src/pending-actions.ts", "db/migrations/030_goals_tools_cart.sql", "test/orders.test.ts", "test/phase3.e2e.test.ts"])}`,
       },
+      {
+        id: "retention",
+        title: "Guarded post-purchase and retention paths",
+        body: `<p>Six default-off flags independently guard seller attention, buyer post-purchase controls, reorder, saved intents, alerts, and personalisation. Seller attention is a zero-write projection of current support, dispute, shipment, order, consent, and inventory records. Address and delivery-window requests create order-bound support subjects and never modify a courier booking.</p><p>Reorder revalidates every original seller, store, product, variant, quantity, price, and stock fact. Unavailable items and changed prices require explicit buyer choices. Success creates only one active cart; it reserves no inventory, creates no order or payment, and requires a fresh quote plus the normal confirmation path.</p><p>Saved-intent alert delivery remains blocked until privacy fulfilment, purpose consent, exact template approval, exact provider-target certification, opt-out, and reconciliation drills pass.</p>${sourceList(["docs/NEO_RETENTION_PLAN.md", "src/seller-attention.ts", "src/buyer-retention.ts", "src/saved-intents.ts", "src/retention-notifications.ts", "db/migrations/066_retention_foundations.sql", "db/migrations/067_saved_intents_notifications.sql", "test/retention.test.ts"])}`,
+      },
     ],
   },
   {
@@ -483,7 +488,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "privacy",
         title: "Privacy boundary",
-        body: `<p>Ordinary WhatsApp chat must not request or store BVN/NIN. Payout-grade checks belong in a provider-hosted protected flow. Privacy intake creates one open audited request per canonical phone and supports controlled review transitions.</p><p>Automated field-level deletion/anonymization, retention enforcement, legal holds, and provider fulfilment are not complete. Public documentation therefore describes request intake, not completed erasure.</p>`,
+        body: `<p>Ordinary WhatsApp chat must not request or store BVN/NIN. Neo does not collect BVN. Seller NIN enters only through the signed, expiring seller-identity Flow; it is encrypted while the Dojah request is queued, matched on legal name and the NIN-registered phone, then purged with the submitted legal name after every terminal attempt. Live identity verification remains unavailable until the exact Dojah account and deployment target are certified.</p><p>Privacy intake creates one open audited request per canonical phone and supports controlled review transitions. Automated field-level deletion/anonymization, retention enforcement, legal holds, and provider fulfilment are not complete. Public documentation therefore describes request intake, not completed erasure.</p>${sourceList(["src/nin-verification.ts", "src/whatsapp-flow-contracts.ts", "assets/whatsapp-flows/seller-verification.json", "test/nin-verification.test.ts"])}`,
       },
       {
         id: "evidence",
@@ -605,7 +610,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "availability",
         title: "Production availability",
-        body: `<p>${status("Implemented and tested", "good")} Recipient, transfer, callback, refund, reserve, negative-balance, and protected operations machinery.</p><p>${status("Disabled or uncertified", "warn")} General live payout transfers and live refunds. The payout provider has no selected certified live adapter. Closed-beta sandbox payout moves no money; test-mode refunds are not live-money evidence.</p>${sourceList(["src/payout-verification.ts", "src/payout-execution.ts", "src/payout-reconciliation.ts", "src/payment-adjustments.ts", "test/payout-execution.test.ts", "test/payment-adjustments.test.ts"])}`,
+        body: `<p>${status("Implemented and tested", "good")} Recipient, Paystack transfer, signed callback, reconciliation, refund, reserve, negative-balance, and protected operations machinery.</p><p>${status("Disabled or uncertified", "warn")} General live payout transfers and live refunds. Paystack is the selected live payout adapter, but the exact production target is not yet certified and both money-movement switches remain fail-closed. Closed-beta sandbox payout moves no money; test-mode refunds are not live-money evidence.</p>${sourceList(["src/payout-provider.ts", "src/payout-verification.ts", "src/payout-execution.ts", "src/payout-reconciliation.ts", "src/payment-adjustments.ts", "test/payout-provider.test.ts", "test/payout-execution.test.ts", "test/payment-adjustments.test.ts"])}`,
       },
     ],
   },
@@ -618,7 +623,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "adapters",
         title: "Adapter inventory",
-        body: `<table><thead><tr><th>Concern</th><th>Runtime adapters</th><th>Safe fallback</th></tr></thead><tbody><tr><td>WhatsApp</td><td>Meta Cloud API</td><td>Signed deterministic provider double</td></tr><tr><td>Planning</td><td>OpenAI Responses API</td><td>Deterministic planner</td></tr><tr><td>Payment</td><td>Paystack, Flutterwave</td><td>Hosted-checkout double</td></tr><tr><td>Logistics</td><td>Kwik, Sendbox</td><td>Explicit manual disablement or sandbox beta</td></tr><tr><td>Uploads</td><td>MinIO-compatible storage</td><td>Private local test storage</td></tr><tr><td>Payout</td><td>Provider contract only</td><td>Disabled production adapter or sandbox double</td></tr></tbody></table>`,
+        body: `<table><thead><tr><th>Concern</th><th>Runtime adapters</th><th>Safe fallback</th></tr></thead><tbody><tr><td>WhatsApp</td><td>Meta Cloud API</td><td>Signed deterministic provider double</td></tr><tr><td>Planning</td><td>OpenAI Responses API</td><td>Deterministic planner</td></tr><tr><td>Payment</td><td>Paystack direct transfer, Paystack/Flutterwave hosted web checkout</td><td>Provider double; WhatsApp hosted fallback is disabled</td></tr><tr><td>Seller identity</td><td>Dojah NIN lookup</td><td>Disabled until exact certification; no BVN/chat fallback</td></tr><tr><td>Logistics</td><td>Kwik, Sendbox</td><td>Explicit manual disablement or sandbox beta</td></tr><tr><td>Uploads</td><td>MinIO-compatible storage</td><td>Private local test storage</td></tr><tr><td>Payout</td><td>Paystack recipients and transfers</td><td>Disabled production switch or sandbox double</td></tr></tbody></table>`,
       },
       {
         id: "certification-model",
@@ -769,6 +774,11 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
         id: "beta",
         title: "Closed-beta boundary",
         body: `<p>Invite-only testers may be enrolled through an emergency phone allowlist or private signed share link. The secret-bearing first message is redacted before conversation storage. Access is phone scoped.</p><p>Sandbox logistics exercises state without a rider. Sandbox payouts exercise verification, review, transfer attempts, reconciliation, journals, and notifications without moving money. Test-mode checkout/refund does not prove live-money readiness.</p>`,
+      },
+      {
+        id: "retention-status",
+        title: "Retention capability boundary",
+        body: `<table><thead><tr><th>Capability</th><th>Status</th><th>Boundary</th></tr></thead><tbody><tr><td>Seller attention</td><td>${status("Implemented / default off", "warn")}</td><td>Authoritative read only; closed-beta promotion is separate.</td></tr><tr><td>Post-purchase controls</td><td>${status("Implemented / default off", "warn")}</td><td>Typed support requests cannot mutate a courier.</td></tr><tr><td>One-message reorder</td><td>${status("Implemented / default off", "warn")}</td><td>Cart only; current price/stock and explicit reduced-cart choices.</td></tr><tr><td>Saved intents</td><td>${status("Implemented / blocked", "warn")}</td><td>Cannot activate before complete privacy fulfilment.</td></tr><tr><td>Restock, price, and checkout alerts</td><td>${status("Implemented / uncertified", "warn")}</td><td>Consent, template, target, opt-out, and reconciliation gates remain.</td></tr><tr><td>Personalisation</td><td>${status("Implemented / default off", "warn")}</td><td>Current request dominates; no sensitive inference or model-created preference.</td></tr></tbody></table><p>These implementation states are not public acquisition claims. Loyalty, broad broadcasts, automatic recurring purchase, inferred refills, and automatic courier changes are excluded.</p>`,
       },
       {
         id: "known-limitations",
