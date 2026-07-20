@@ -4733,7 +4733,7 @@ async function advanceBuyerDiscovery(
     const merchantIds = new Set(resolved.map((item) => item.selected.merchantId));
     if (merchantIds.size !== 1) {
       const recommendations = resolved.map((item) => item.selected);
-      const body = "That cart contains products from different sellers. Nothing was saved. Open Shop products and choose which seller to continue with.";
+      const body = "That cart contains products from different sellers. Nothing was saved. Choose which seller to continue with.";
       const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
         purpose: "checkout_recovery",
         groundedFacts: [{ source: "session", sourceId: "catalogue_cart", kind: "cross_seller_cart", value: { merchantCount: merchantIds.size, commerceWritesCreated: false } }],
@@ -4765,7 +4765,7 @@ async function advanceBuyerDiscovery(
     const storeIds = new Set(resolved.map((item) => item.selected.storeId));
     if (storeIds.size !== 1) {
       const recommendations = resolved.map((item) => item.selected);
-      const body = "That cart contains products from different shops. Nothing was saved. Open Shop products and choose which shop to continue with.";
+      const body = "That cart contains products from different shops. Nothing was saved. Choose which shop to continue with.";
       const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
         purpose: "checkout_recovery",
         groundedFacts: [{ source: "session", sourceId: "catalogue_cart", kind: "cross_shop_cart", value: { storeCount: storeIds.size, commerceWritesCreated: false } }],
@@ -10390,14 +10390,14 @@ async function sendBuyerCheckoutFlowLaunch(
     ...(recoveryItems?.length ? { recoveryItems } : {}),
     now: input.now,
   });
-  const message = body ?? `I found ${recommendations.length} in-stock ${recommendations.length === 1 ? "option" : "options"}. Open Shop products, choose one shop, and review the complete checkout inside WhatsApp.`;
+  const message = body ?? `I found ${launch.matchCount} in-stock ${launch.matchCount === 1 ? "match" : "matches"} for “${query}” from ${launch.sellerCount} Neo ${launch.sellerCount === 1 ? "seller" : "sellers"}.`;
   return await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappDataExchangeFlowMessage(
     message,
-    "Shop products",
+    "View options",
     input.buyerCheckoutFlowId,
     launch.flowToken,
     launch.startScreen,
-    "One checkout contains products from one shop only.",
+    "Compare sellers first. One checkout contains products from one shop only.",
   ), input.now);
 }
 

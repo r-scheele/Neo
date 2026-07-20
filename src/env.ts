@@ -28,6 +28,7 @@ export type RuntimeEnv = {
   ASSISTANT_DIALOGUE_POLICY_ENABLED?: boolean;
   ASSISTANT_GROUNDED_RESPONSE_ENABLED?: boolean;
   WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED?: boolean;
+  WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS?: string[];
   RETENTION_SELLER_ATTENTION_ENABLED?: boolean;
   RETENTION_POST_PURCHASE_ENABLED?: boolean;
   RETENTION_REORDER_ENABLED?: boolean;
@@ -233,6 +234,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const assistantDialoguePolicyEnabled = readBoolean(source.ASSISTANT_DIALOGUE_POLICY_ENABLED, true, "ASSISTANT_DIALOGUE_POLICY_ENABLED", issues);
   const assistantGroundedResponseEnabled = readBoolean(source.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false, "ASSISTANT_GROUNDED_RESPONSE_ENABLED", issues);
   const whatsappBuyerCheckoutFlowEnabled = readBoolean(source.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, false, "WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED", issues);
+  const whatsappFlowImageAllowedHosts = readAllowedHostnames(source.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS, "WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS", issues);
   const retentionSellerAttentionEnabled = readBoolean(source.RETENTION_SELLER_ATTENTION_ENABLED, false, "RETENTION_SELLER_ATTENTION_ENABLED", issues);
   const retentionPostPurchaseEnabled = readBoolean(source.RETENTION_POST_PURCHASE_ENABLED, false, "RETENTION_POST_PURCHASE_ENABLED", issues);
   const retentionReorderEnabled = readBoolean(source.RETENTION_REORDER_ENABLED, false, "RETENTION_REORDER_ENABLED", issues);
@@ -266,6 +268,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     ASSISTANT_DIALOGUE_POLICY_ENABLED: assistantDialoguePolicyEnabled,
     ASSISTANT_GROUNDED_RESPONSE_ENABLED: assistantGroundedResponseEnabled,
     WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED: whatsappBuyerCheckoutFlowEnabled,
+    WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: whatsappFlowImageAllowedHosts,
     RETENTION_SELLER_ATTENTION_ENABLED: retentionSellerAttentionEnabled,
     RETENTION_POST_PURCHASE_ENABLED: retentionPostPurchaseEnabled,
     RETENTION_REORDER_ENABLED: retentionReorderEnabled,
@@ -493,6 +496,19 @@ function readClosedBetaPhoneNumbers(value: string | undefined, issues: string[])
   for (const phoneNumber of values) {
     if (!/^\+234[789]\d{9}$/.test(phoneNumber)) {
       issues.push("CLOSED_BETA_PHONE_NUMBERS must contain canonical Nigerian WhatsApp numbers such as +2348012345678.");
+      break;
+    }
+  }
+  return values;
+}
+
+function readAllowedHostnames(value: string | undefined, label: string, issues: string[]): string[] {
+  if (!value?.trim()) return [];
+  const values = Array.from(new Set(value.split(",").map((item) => item.trim().toLowerCase()).filter(Boolean)));
+  if (values.length > 20) issues.push(`${label} supports at most 20 hosts.`);
+  for (const hostname of values) {
+    if (hostname.length > 253 || !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(hostname)) {
+      issues.push(`${label} must contain hostnames only, without schemes, paths, ports, or wildcards.`);
       break;
     }
   }

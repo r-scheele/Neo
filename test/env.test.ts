@@ -28,6 +28,7 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.ASSISTANT_DIALOGUE_POLICY_ENABLED, true);
   assert.equal(env.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false);
   assert.equal(env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, false);
+  assert.deepEqual(env.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS, []);
   assert.equal(isFullyMocked(env), true);
 });
 
@@ -80,6 +81,15 @@ test("keeps buyer checkout Flow disabled by default and requires its signed encr
   });
   assert.equal(env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, true);
   assert.equal(env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID, "published-buyer-checkout-flow");
+});
+
+test("buyer checkout Flow image hosts accept bounded hostnames and reject URLs or wildcards", () => {
+  assert.deepEqual(
+    readEnv({ WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: "cdn.shopwithneo.com, images.example.com,cdn.shopwithneo.com" }).WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS,
+    ["cdn.shopwithneo.com", "images.example.com"],
+  );
+  assert.throws(() => readEnv({ WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: "https://cdn.shopwithneo.com" }), /hostnames only/i);
+  assert.throws(() => readEnv({ WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: "*.shopwithneo.com" }), /hostnames only/i);
 });
 
 test("accepts an immutable application release label for replay evidence", () => {

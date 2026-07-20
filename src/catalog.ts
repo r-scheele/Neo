@@ -152,6 +152,14 @@ export type CatalogueSearchResult = {
   availableForSale: number;
 };
 
+export type CatalogueSearchFilterOverrides = {
+  colors?: string[];
+  sizes?: string[];
+  minimumPrice?: number;
+  maximumPrice?: number;
+  verifiedOnly?: boolean;
+};
+
 export type PublicStorefront = {
   store: {
     id: string;
@@ -319,7 +327,15 @@ export async function getProductVariant(db: AppDatabase, id: string): Promise<Pr
 }
 
 export async function searchPublishedProducts(db: AppDatabase, query: string, limit = 3): Promise<CatalogueSearchResult[]> {
-  const intent = searchIntent(query);
+  return await searchPublishedProductsWithOptions(db, query, { limit });
+}
+
+export async function searchPublishedProductsWithOptions(
+  db: AppDatabase,
+  query: string,
+  options: { filters?: CatalogueSearchFilterOverrides; limit?: number } = {},
+): Promise<CatalogueSearchResult[]> {
+  const intent = searchIntent(query, options.filters);
 
   if (intent.terms.length === 0 && !intent.hasConstraints) {
     return [];
@@ -366,7 +382,9 @@ export async function searchPublishedProducts(db: AppDatabase, query: string, li
         b.relevance.productMatches - a.relevance.productMatches ||
         b.relevance.rankingMatches - a.relevance.rankingMatches ||
         a.row.variant_price - b.row.variant_price ||
-        b.row.variant_quantity_available - b.row.variant_reserved_quantity - (a.row.variant_quantity_available - a.row.variant_reserved_quantity),
+        b.row.variant_quantity_available - b.row.variant_reserved_quantity - (a.row.variant_quantity_available - a.row.variant_reserved_quantity) ||
+        a.row.id.localeCompare(b.row.id) ||
+        a.row.variant_id.localeCompare(b.row.variant_id),
     );
   const byProduct = new Map<string, ProductSearchRow>();
 
@@ -376,7 +394,8 @@ export async function searchPublishedProducts(db: AppDatabase, query: string, li
     }
   }
 
-  return [...byProduct.values()].slice(0, limit).map(mapSearchResult);
+  const results = [...byProduct.values()].map(mapSearchResult);
+  return options.limit === undefined ? results : results.slice(0, Math.max(0, options.limit));
 }
 
 export async function publishedCatalogueVariant(db: AppDatabase, variantId: string): Promise<CatalogueSearchResult | undefined> {
@@ -1061,28 +1080,36 @@ function searchTerms(query: string): string[] {
     .slice(0, 12);
 }
 
-function searchIntent(query: string): SearchIntent {
+function searchIntent(query: string, overrides?: CatalogueSearchFilterOverrides): SearchIntent {
   const parsedTerms = searchTerms(query);
   const colors = parsedTerms.filter((term) => COLOR_TERMS.has(term));
   const sizes = [...query.toLowerCase().matchAll(/\bsizes?\s+([a-z0-9.-]+)/g)].map((match) => match[1] ?? "").filter(Boolean);
   const priceConstraint = parseNigerianPriceConstraint(query);
-  const minPrice = priceConstraint?.minimumPriceNaira === undefined ? undefined : priceConstraint.minimumPriceNaira * 100;
-  const maxPrice = priceConstraint?.maximumPriceNaira === undefined ? undefined : priceConstraint.maximumPriceNaira * 100;
+  const parsedMinPrice = priceConstraint?.minimumPriceNaira === undefined ? undefined : priceConstraint.minimumPriceNaira * 100;
+  const parsedMaxPrice = priceConstraint?.maximumPriceNaira === undefined ? undefined : priceConstraint.maximumPriceNaira * 100;
+  const minPrice = overrides && "minimumPrice" in overrides ? overrides.minimumPrice : parsedMinPrice;
+  const maxPrice = overrides && "maximumPrice" in overrides ? overrides.maximumPrice : parsedMaxPrice;
   const locationTerms = locationSearchTerms(query);
   const rankingTerms = parsedTerms.filter((term) => SEARCH_RANKING_TERMS.has(term) || locationTerms.includes(term));
   const terms = parsedTerms.filter((term) => !colors.includes(term) && !sizes.includes(term) && !rankingTerms.includes(term));
-  const verifiedOnly = /\bverified\b/i.test(query);
+  const verifiedOnly = overrides && "verifiedOnly" in overrides ? Boolean(overrides.verifiedOnly) : /\bverified\b/i.test(query);
+  const acceptedColors = overrides && "colors" in overrides ? normalizedSearchValues(overrides.colors) : colors;
+  const acceptedSizes = overrides && "sizes" in overrides ? normalizedSearchValues(overrides.sizes) : sizes;
 
   return {
-    colors,
-    hasConstraints: colors.length > 0 || sizes.length > 0 || minPrice !== undefined || maxPrice !== undefined || verifiedOnly,
+    colors: acceptedColors,
+    hasConstraints: acceptedColors.length > 0 || acceptedSizes.length > 0 || minPrice !== undefined || maxPrice !== undefined || verifiedOnly,
     minPrice,
     maxPrice,
     rankingTerms,
-    sizes,
+    sizes: acceptedSizes,
     terms,
     verifiedOnly,
   };
+}
+
+function normalizedSearchValues(values: string[] | undefined): string[] {
+  return [...new Set((values ?? []).map((value) => value.trim().toLowerCase()).filter(Boolean))].slice(0, 20);
 }
 
 function locationSearchTerms(query: string): string[] {

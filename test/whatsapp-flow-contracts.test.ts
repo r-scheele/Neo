@@ -26,6 +26,7 @@ import {
   whatsappFlowContract,
   WhatsAppFlowContractError,
 } from "../src/whatsapp-flow-contracts";
+import { buyerCheckoutFlowImage } from "../src/buyer-checkout-flow-image";
 
 const address = {
   flow_type: "delivery_address",
@@ -110,16 +111,31 @@ test("buyer-checkout Meta asset matches the signed dynamic runtime contract", ()
     screens: Array<{ id: string; terminal?: boolean; layout: { children: Array<Record<string, unknown>> } }>;
   };
   assert.equal(BUYER_CHECKOUT_FLOW_CONTRACT.version, BUYER_CHECKOUT_FLOW_VERSION);
+  assert.equal(BUYER_CHECKOUT_FLOW_CONTRACT.startScreen, "OFFERS");
   assert.equal(BUYER_CHECKOUT_FLOW_CONTRACT.tokenTtlSeconds, 1_800);
   assert.equal(asset.version, "7.2");
   assert.equal(asset.data_api_version, "3.0");
   assert.deepEqual(asset.screens.map((screen) => screen.id), [...BUYER_CHECKOUT_FLOW_SCREENS]);
+  assert.deepEqual(BUYER_CHECKOUT_FLOW_SCREENS, ["FILTERS", "OFFERS", "COMPARE", "DETAIL", "SHOP", "PRODUCTS", "CART", "ADDRESS", "DELIVERY", "PAYMENT", "REVIEW"]);
   assert.deepEqual(Object.keys(asset.routing_model), [...BUYER_CHECKOUT_FLOW_SCREENS]);
+  const screenIndex = new Map(asset.screens.map((screen, index) => [screen.id, index]));
+  for (const [source, targets] of Object.entries(asset.routing_model)) {
+    for (const target of targets) {
+      assert.ok(screenIndex.get(target)! > screenIndex.get(source)!, `${source}->${target} must be a forward-only Meta Flow route`);
+    }
+  }
   assert.equal(asset.screens.at(-1)?.terminal, true);
   const reviewFooter = asset.screens.at(-1)?.layout.children.find((child) => child.type === "Footer") as { "on-click-action"?: { name?: string; payload?: Record<string, unknown> } } | undefined;
   assert.equal(reviewFooter?.["on-click-action"]?.name, "complete");
   assert.equal(reviewFooter?.["on-click-action"]?.payload?.flow_type, BUYER_CHECKOUT_FLOW_KEY);
   assert.equal(reviewFooter?.["on-click-action"]?.payload?.payment_method, "bank_transfer");
+  const offers = asset.screens.find((screen) => screen.id === "OFFERS");
+  const offerSelector = offers?.layout.children.find((child) => child.type === "CheckboxGroup");
+  assert.equal(offerSelector?.name, "offer_ids");
+  assert.equal(offerSelector?.["max-selected-items"], 3);
+  const detail = asset.screens.find((screen) => screen.id === "DETAIL");
+  assert.equal(detail?.layout.children.some((child) => child.type === "Image"), true);
+  assert.equal((detail?.layout.children.find((child) => child.type === "Footer") as { label?: string } | undefined)?.label, "Select this offer");
   const fieldNames = asset.screens.flatMap((screen) => screen.layout.children.map((child) => String(child.name ?? ""))).filter(Boolean);
   assert.doesNotMatch(fieldNames.join(" "), /card.?number|cvv|bank.?login|\botp\b/i);
 });
@@ -155,6 +171,13 @@ test("buyer-checkout completion contract rejects unsupported methods and injecte
   ]) {
     assert.throws(() => validateBuyerCheckoutFlowResponse(response), WhatsAppFlowContractError);
   }
+});
+
+test("buyer-checkout product imagery fails closed to the Neo placeholder", async () => {
+  const placeholder = await buyerCheckoutFlowImage(undefined);
+  assert.match(placeholder, /^[A-Za-z0-9+/]+=*$/);
+  assert.equal(await buyerCheckoutFlowImage("https://unapproved.example/product.png", []), placeholder);
+  assert.equal(await buyerCheckoutFlowImage("data:image/png;base64,not-an-image"), placeholder);
 });
 
 test("delivery-address Flow response validation normalizes the versioned contract and the published legacy key", () => {

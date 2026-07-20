@@ -299,6 +299,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             request: decrypted.request,
             tokenSecret: env.AUTH_SESSION_SECRET,
             logisticsProvider,
+            imageAllowedHosts: env.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS,
           });
           send(200, "text/plain; charset=utf-8", encryptWhatsAppFlowResponse(flowResponse, decrypted.aesKey, decrypted.initialVector));
         } catch (error) {

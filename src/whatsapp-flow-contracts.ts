@@ -15,9 +15,9 @@ export const SELLER_IDENTITY_FLOW_START_SCREEN = "SELLER_VERIFICATION" as const;
 export const SELLER_IDENTITY_FLOW_TOKEN_TTL_SECONDS = 15 * 60;
 export const BUYER_CHECKOUT_FLOW_KEY = "buyer_checkout" as const;
 export const BUYER_CHECKOUT_FLOW_VERSION = "1" as const;
-export const BUYER_CHECKOUT_FLOW_START_SCREEN = "SHOP" as const;
+export const BUYER_CHECKOUT_FLOW_START_SCREEN = "OFFERS" as const;
 export const BUYER_CHECKOUT_FLOW_TOKEN_TTL_SECONDS = 30 * 60;
-export const BUYER_CHECKOUT_FLOW_SCREENS = ["SHOP", "PRODUCTS", "CART", "ADDRESS", "DELIVERY", "PAYMENT", "REVIEW"] as const;
+export const BUYER_CHECKOUT_FLOW_SCREENS = ["FILTERS", "OFFERS", "COMPARE", "DETAIL", "SHOP", "PRODUCTS", "CART", "ADDRESS", "DELIVERY", "PAYMENT", "REVIEW"] as const;
 
 export type BuyerCheckoutFlowScreen = (typeof BUYER_CHECKOUT_FLOW_SCREENS)[number];
 export type WhatsAppFlowKey = typeof DELIVERY_ADDRESS_FLOW_KEY | typeof PAYMENT_METHOD_FLOW_KEY | typeof SELLER_IDENTITY_FLOW_KEY | typeof BUYER_CHECKOUT_FLOW_KEY;
@@ -90,8 +90,28 @@ export type BuyerCheckoutFlowCartItem = {
   quantity: number;
 };
 
+export type BuyerCheckoutOfferSort = "relevance" | "price_low_to_high" | "rating_high_to_low";
+export type BuyerCheckoutDeliveryPreference = "earliest_available" | "lowest_cost";
+
+export type BuyerCheckoutDiscoveryFilters = {
+  minimumPriceNaira?: number;
+  maximumPriceNaira?: number;
+  color?: string;
+  size?: string;
+  brand?: string;
+  location?: string;
+  verifiedOnly: boolean;
+  sort: BuyerCheckoutOfferSort;
+  deliveryPreference: BuyerCheckoutDeliveryPreference;
+};
+
 export type BuyerCheckoutFlowState = {
   query: string;
+  filters: BuyerCheckoutDiscoveryFilters;
+  selectedOfferIds?: string[];
+  selectedOfferId?: string;
+  selectedOfferPrice?: number;
+  selectedOfferAvailableForSale?: number;
   selectedStoreId?: string;
   items: BuyerCheckoutFlowCartItem[];
   recoveryItems?: BuyerCheckoutFlowCartItem[];

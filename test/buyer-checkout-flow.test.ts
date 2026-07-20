@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 
 import {
@@ -9,7 +10,7 @@ import {
   validateBuyerCheckoutFlowCompletion,
   BuyerCheckoutFlowError,
 } from "../src/buyer-checkout-flow";
-import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
+import { createProduct, createProductVariant, publishProduct, updateProductVariantForStore } from "../src/catalog";
 import { createAddress, createMerchant, createStore, createUser } from "../src/commerce";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { mockLogisticsProvider } from "../src/shipments";
@@ -18,17 +19,189 @@ import { createMockWhatsAppSignature, ingestWhatsAppWebhook, type ConversationPl
 
 const TOKEN_SECRET = "buyer-checkout-flow-test-secret";
 
+test("buyer_checkout opens twelve cross-seller offers, compares up to three, shows grounded detail, and locks one seller without commerce writes", async () => {
+  await withCheckoutDb(async (db) => {
+    const fixtures = await createMultiShopFixtures(db, {
+      shopNames: ["UrbanKicks", "StepHub", "SoleMate"],
+      productsPerShop: 4,
+      productTitle: (shopIndex, itemIndex) => `Black Sneakers ${shopIndex * 4 + itemIndex + 1}`,
+      category: "fashion",
+      variantAttributes: { color: "black", size: "42", brand: "Neo Street" },
+      verified: true,
+    });
+    const buyer = await createBuyerSession(db, "black sneakers size 42");
+    const launch = await createBuyerCheckoutFlowSession(db, {
+      actorUserId: buyer.session.userId!,
+      chatSessionId: buyer.session.id,
+      query: "black sneakers size 42",
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(launch.startScreen, "OFFERS");
+    assert.equal(launch.matchCount, 12);
+    assert.equal(launch.sellerCount, 3);
+
+    const initial = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "INIT", flow_token: launch.flowToken, data: {} },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(initial.screen, "OFFERS");
+    let offers = initial.data.offers as Array<{ id: string; description: string }>;
+    assert.equal(offers.length, 12);
+    assert.doesNotMatch(offers.map((offer) => offer.description).join(" "), /free delivery|7-day return|tomorrow/i);
+    const filters = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "BACK", screen: "OFFERS", flow_token: launch.flowToken, data: {} },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(filters.screen, "FILTERS");
+    const returnedOffers = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "FILTERS", flow_token: launch.flowToken, data: {} },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(returnedOffers.screen, "OFFERS");
+    offers = returnedOffers.data.offers as Array<{ id: string; description: string }>;
+    await assert.rejects(
+      () => processBuyerCheckoutFlowRequest(db, {
+        request: { version: "3.0", action: "data_exchange", screen: "OFFERS", flow_token: launch.flowToken, data: { offer_ids: offers.slice(0, 4).map((offer) => offer.id) } },
+        tokenSecret: TOKEN_SECRET,
+      }),
+      (error) => error instanceof BuyerCheckoutFlowError && error.code === "invalid_data",
+    );
+
+    const comparison = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "OFFERS", flow_token: launch.flowToken, data: { offer_ids: [offers[0]!.id, offers[4]!.id] } },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(comparison.screen, "COMPARE");
+    assert.match(String(comparison.data.comparison_summary), /Delivery calculated after address/i);
+    assert.match(String(comparison.data.comparison_summary), /Return help available/i);
+
+    const detail = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "COMPARE", flow_token: launch.flowToken, data: { offer_id: offers[0]!.id } },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(detail.screen, "DETAIL");
+    assert.match(String(detail.data.product_title), /Black Sneakers/);
+    assert.equal(detail.data.verified_status, "Verified by Neo");
+    assert.equal(detail.data.rating_summary, "No published seller reviews yet");
+    assert.equal(detail.data.location_summary, "Ikeja, Lagos");
+    assert.equal(detail.data.stock_summary, "5 available now");
+    assert.equal(detail.data.delivery_status, "Delivery calculated after address");
+    assert.equal(detail.data.return_status, "Return help available");
+    assert.match(String(detail.data.product_image), /^[A-Za-z0-9+/]+=*$/);
+
+    const reviewedVariant = fixtures.flatMap((fixture) => fixture.variants.map((variant) => ({ fixture, variant })))
+      .find(({ variant }) => variant.id === offers[0]!.id)!;
+    await updateProductVariantForStore(db, reviewedVariant.fixture.store.id, reviewedVariant.variant.id, {
+      sku: reviewedVariant.variant.sku,
+      name: reviewedVariant.variant.name,
+      attributes: reviewedVariant.variant.attributes,
+      price: reviewedVariant.variant.price + 100_000,
+    });
+    const changed = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "DETAIL", flow_token: launch.flowToken, data: { offer_id: offers[0]!.id } },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(changed.screen, "DETAIL");
+    assert.match(String(changed.data.detail_notice), /Price changed.*Review the current offer/i);
+    assert.deepEqual((await getBuyerCheckoutFlowSession(db, launch.session.id)).state.items, []);
+
+    const products = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "DETAIL", flow_token: launch.flowToken, data: { offer_id: offers[0]!.id } },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(products.screen, "PRODUCTS");
+    const session = await getBuyerCheckoutFlowSession(db, launch.session.id);
+    assert.equal(session.state.selectedStoreId, fixtures[0]!.store.id);
+    assert.deepEqual(session.state.items, [{ productVariantId: offers[0]!.id, quantity: 1 }]);
+    assert.equal((products.data.products as Array<{ id: string }>).some((product) => product.id === "continue_to_cart"), true);
+
+    const unrelated = await createProduct(db, { storeId: fixtures[0]!.store.id, title: "Red Sandals", category: "fashion", basePrice: 9_000 * 100 });
+    const unrelatedVariant = await createProductVariant(db, { productId: unrelated.id, sku: "FLOW-UNRELATED", name: "Size 39", attributes: { color: "red", size: "39" }, price: unrelated.basePrice, initialStock: 5 });
+    await publishProduct(db, unrelated.id);
+    await assert.rejects(
+      () => processBuyerCheckoutFlowRequest(db, {
+        request: { version: "3.0", action: "data_exchange", screen: "PRODUCTS", flow_token: launch.flowToken, data: { product_variant_id: unrelatedVariant.id, quantity: 1 } },
+        tokenSecret: TOKEN_SECRET,
+      }),
+      (error) => error instanceof BuyerCheckoutFlowError && error.code === "stale_catalogue",
+    );
+
+    const cart = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "PRODUCTS", flow_token: launch.flowToken, data: { product_variant_id: "continue_to_cart" } },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(cart.screen, "CART");
+    assert.deepEqual(await commerceWriteCounts(db), { carts: 0, orders: 0, payments: 0, pendingActions: 0, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
+  });
+});
+
+test("buyer_checkout broad discovery applies explicit Flow filters before exposing authoritative offers", async () => {
+  await withCheckoutDb(async (db) => {
+    await createMultiShopFixtures(db, {
+      shopNames: ["UrbanKicks", "StepHub", "SoleMate"],
+      productsPerShop: 4,
+      productTitle: (shopIndex, itemIndex) => `Black Sneakers ${shopIndex * 4 + itemIndex + 1}`,
+      category: "fashion",
+      variantAttributes: { color: "black", size: "42", brand: "Neo Street" },
+      verified: true,
+    });
+    const buyer = await createBuyerSession(db, "fashion");
+    const launch = await createBuyerCheckoutFlowSession(db, {
+      actorUserId: buyer.session.userId!,
+      chatSessionId: buyer.session.id,
+      query: "fashion",
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(launch.startScreen, "FILTERS");
+
+    const filtered = await processBuyerCheckoutFlowRequest(db, {
+      request: {
+        version: "3.0",
+        action: "data_exchange",
+        screen: "FILTERS",
+        flow_token: launch.flowToken,
+        data: { maximum_price: "11000", color: "black", size: "42", brand: "Neo Street", verified: ["verified"], sort: "price_low_to_high", delivery_preference: "earliest_available" },
+      },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(filtered.screen, "OFFERS");
+    assert.equal(filtered.data.result_count, "2");
+    assert.deepEqual(
+      (filtered.data.offers as Array<{ metadata: string }>).map((offer) => offer.metadata),
+      ["₦10,000", "₦11,000"],
+    );
+    const session = await getBuyerCheckoutFlowSession(db, launch.session.id);
+    assert.equal(session.state.filters.maximumPriceNaira, 11_000);
+    assert.equal(session.state.filters.verifiedOnly, true);
+    assert.deepEqual(await commerceWriteCounts(db), { carts: 0, orders: 0, payments: 0, pendingActions: 0, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
+  });
+});
+
 test("buyer_checkout Flow chooses a shop before building a multi-item cart and stages no commerce writes", async () => {
   await withCheckoutDb(async (db) => {
     const fixtures = await createMultiShopFixtures(db);
     const buyer = await createBuyerSession(db, "gadgets");
-    const launch = await createBuyerCheckoutFlowSession(db, {
+    const discoveryLaunch = await createBuyerCheckoutFlowSession(db, {
       actorUserId: buyer.session.userId!,
       chatSessionId: buyer.session.id,
       query: "gadgets",
       tokenSecret: TOKEN_SECRET,
     });
+    const filters = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "INIT", flow_token: discoveryLaunch.flowToken, data: {} },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(filters.screen, "FILTERS");
+    assert.equal(filters.data.show_brand_filter, false);
+    const launch = await createBuyerCheckoutFlowSession(db, {
+      actorUserId: buyer.session.userId!,
+      chatSessionId: buyer.session.id,
+      query: "gadgets",
+      tokenSecret: TOKEN_SECRET,
+      recoveryItems: fixtures.flatMap((fixture) => fixture.variants.map((variant) => ({ productVariantId: variant.id, quantity: 1 }))),
+    });
     assert.equal(launch.startScreen, "SHOP");
+    assert.equal((await getBuyerCheckoutFlowSession(db, discoveryLaunch.session.id)).status, "superseded");
 
     const initial = await processBuyerCheckoutFlowRequest(db, {
       request: { version: "3.0", action: "INIT", flow_token: launch.flowToken, data: {} },
@@ -136,6 +309,22 @@ test("buyer_checkout Flow chooses a shop before building a multi-item cart and s
     ]);
     assert.equal(concurrent.filter((result) => result.status === "fulfilled").length, 1);
     assert.equal(concurrent.filter((result) => result.status === "rejected").length, 1);
+
+    const preRedesign = await createBuyerCheckoutFlowSession(db, {
+      actorUserId: buyer.session.userId!, chatSessionId: buyer.session.id, query: "gadgets", tokenSecret: TOKEN_SECRET,
+    });
+    const legacyState = JSON.stringify({ query: "gadgets", items: [] });
+    await db.execute(
+      "UPDATE whatsapp_flow_sessions SET state_redacted_json = $1, state_digest = $2 WHERE id = $3",
+      [legacyState, `sha256:${createHash("sha256").update(legacyState).digest("hex")}`, preRedesign.session.id],
+    );
+    await assert.rejects(
+      () => processBuyerCheckoutFlowRequest(db, {
+        request: { version: "3.0", action: "INIT", flow_token: preRedesign.flowToken, data: {} }, tokenSecret: TOKEN_SECRET,
+      }),
+      (error) => error instanceof BuyerCheckoutFlowError && error.code === "not_open" && /updated/i.test(error.message),
+    );
+    assert.equal((await getBuyerCheckoutFlowSession(db, preRedesign.session.id)).status, "superseded");
   });
 });
 
@@ -146,6 +335,7 @@ test("buyer_checkout enforces active screens, warns before shop switching, clear
     const launchedAt = "2026-07-20T10:00:00.000Z";
     const launch = await createBuyerCheckoutFlowSession(db, {
       actorUserId: buyer.session.userId!, chatSessionId: buyer.session.id, query: "gadgets", tokenSecret: TOKEN_SECRET, now: launchedAt,
+      recoveryItems: fixtures.flatMap((fixture) => fixture.variants.map((variant) => ({ productVariantId: variant.id, quantity: 1 }))),
     });
     await assert.rejects(
       () => processBuyerCheckoutFlowRequest(db, {
@@ -239,12 +429,12 @@ test("WhatsApp recommendations and old mixed catalogue carts open buyer_checkout
     assert.deepEqual(searchPayload.interactive, {
       type: "flow",
       body: search.outboundMessage?.body,
-      buttonText: "Shop products",
+      buttonText: "View options",
       flowId: "buyer-checkout-flow-id",
       flowToken: (search.outboundMessage?.rawPayload as { interactive: { flowToken: string } }).interactive.flowToken,
-      screen: "SHOP",
+      screen: "FILTERS",
       flowAction: "data_exchange",
-      footerText: "One checkout contains products from one shop only.",
+      footerText: "Compare sellers first. One checkout contains products from one shop only.",
     });
 
     const mixed = await ingest({
@@ -294,7 +484,15 @@ test("buyer_checkout completion stages confirmation and creates one order and pa
     const flowToken = launchPayload.interactive?.flowToken;
     assert.ok(flowToken);
     const initial = await processBuyerCheckoutFlowRequest(db, { request: { version: "3.0", action: "INIT", flow_token: flowToken, data: {} }, tokenSecret: TOKEN_SECRET });
-    assert.equal(initial.screen, "PRODUCTS");
+    assert.equal(initial.screen, "OFFERS");
+    await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "OFFERS", flow_token: flowToken, data: { offer_ids: [target.variants[0]!.id] } },
+      tokenSecret: TOKEN_SECRET,
+    });
+    await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "DETAIL", flow_token: flowToken, data: { offer_id: target.variants[0]!.id } },
+      tokenSecret: TOKEN_SECRET,
+    });
     await processBuyerCheckoutFlowRequest(db, {
       request: { version: "3.0", action: "data_exchange", screen: "PRODUCTS", flow_token: flowToken, data: { product_variant_id: target.variants[0]!.id, quantity: 2 } },
       tokenSecret: TOKEN_SECRET,
@@ -341,19 +539,27 @@ test("buyer_checkout completion stages confirmation and creates one order and pa
   });
 });
 
-async function createMultiShopFixtures(db: AppDatabase) {
+async function createMultiShopFixtures(db: AppDatabase, options: {
+  shopNames?: string[];
+  productsPerShop?: number;
+  productTitle?: (shopIndex: number, itemIndex: number) => string;
+  category?: string;
+  variantAttributes?: Record<string, string>;
+  verified?: boolean;
+} = {}) {
   const fixtures = [];
-  for (const [index, shopName] of ["Alpha Gadgets", "Beta Gadgets"].entries()) {
+  const shopNames = options.shopNames ?? ["Alpha Gadgets", "Beta Gadgets"];
+  for (const [index, shopName] of shopNames.entries()) {
     const owner = await createUser(db, { phoneNumber: `+23480444445${index}0`, roles: ["merchant_owner"] });
     const pickup = await createAddress(db, { userId: owner.id, recipientName: shopName, phoneNumber: owner.phoneNumber, line1: `${index + 1} Warehouse Road`, city: "Ikeja", state: "Lagos" });
-    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: shopName, category: "gadgets", whatsappNumber: owner.phoneNumber, pickupAddressId: pickup.id, status: "active" });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: shopName, category: options.category ?? "gadgets", whatsappNumber: owner.phoneNumber, pickupAddressId: pickup.id, status: "active", verificationStatus: options.verified ? "verified" : "unverified" });
     const store = await createStore(db, { merchantId: merchant.id, name: shopName, slug: `checkout-${index}`, status: "active" });
     const products = [];
     const variants = [];
-    for (const item of [0, 1]) {
-      const title = `${shopName} Gadget ${item + 1}`;
-      const product = await createProduct(db, { storeId: store.id, title, category: "gadgets", basePrice: (10_000 + index * 2_000 + item * 1_000) * 100 });
-      const variant = await createProductVariant(db, { productId: product.id, sku: `FLOW-${index}-${item}`, name: "Default", price: product.basePrice, initialStock: 5 });
+    for (let item = 0; item < (options.productsPerShop ?? 2); item += 1) {
+      const title = options.productTitle?.(index, item) ?? `${shopName} Gadget ${item + 1}`;
+      const product = await createProduct(db, { storeId: store.id, title, description: `${title} from ${shopName}`, category: options.category ?? "gadgets", basePrice: (10_000 + index * 2_000 + item * 1_000) * 100 });
+      const variant = await createProductVariant(db, { productId: product.id, sku: `FLOW-${index}-${item}`, name: "Default", attributes: options.variantAttributes, price: product.basePrice, initialStock: 5 });
       await publishProduct(db, product.id);
       products.push(product);
       variants.push(variant);

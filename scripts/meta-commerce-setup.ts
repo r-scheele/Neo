@@ -10,6 +10,20 @@ const env = readEnv();
 const args = new Set(process.argv.slice(2));
 const catalogOnly = args.has("--catalog-only");
 const publish = args.has("--publish");
+const validateBuyerCheckoutOnly = args.has("--validate-buyer-checkout");
+
+if (catalogOnly && validateBuyerCheckoutOnly) {
+  throw new Error("--catalog-only and --validate-buyer-checkout cannot be combined.");
+}
+
+if (publish && validateBuyerCheckoutOnly) {
+  throw new Error("--validate-buyer-checkout never publishes a Flow; remove --publish.");
+}
+
+if (validateBuyerCheckoutOnly && !env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID) {
+  throw new Error("META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID is required for draft validation; this command never creates a Flow.");
+}
+
 const version = env.META_GRAPH_API_VERSION ?? "v25.0";
 const token = required(env.META_WHATSAPP_ACCESS_TOKEN, "META_WHATSAPP_ACCESS_TOKEN");
 const db = openDatabase(env.DATABASE_URL);
@@ -25,18 +39,24 @@ try {
 if (!catalogOnly) {
   await assertProviderCertification(db, providerCertificationGate(env, certificationTargets.whatsapp));
   const wabaId = required(env.META_WHATSAPP_BUSINESS_ACCOUNT_ID, "META_WHATSAPP_BUSINESS_ACCOUNT_ID");
-  const flows = [
+  const allFlows = [
     { envKey: "META_WHATSAPP_ADDRESS_FLOW_ID", name: "Neo delivery address", category: "OTHER", path: "assets/whatsapp-flows/address-capture.json" },
     { envKey: "META_WHATSAPP_PAYMENT_FLOW_ID", name: "Neo payment method", category: "OTHER", path: "assets/whatsapp-flows/payment-method.json" },
     { envKey: "META_WHATSAPP_VERIFICATION_FLOW_ID", name: "Neo seller verification", category: "SIGN_UP", path: "assets/whatsapp-flows/seller-verification.json" },
     { envKey: "META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID", name: "Neo buyer checkout", category: "OTHER", path: "assets/whatsapp-flows/buyer-checkout.json", endpointPath: "/webhooks/whatsapp/flows" },
   ] as const;
+  const flows = validateBuyerCheckoutOnly ? [allFlows[3]] : allFlows;
 
   for (const flow of flows) {
     const configuredId = env[flow.envKey];
     const existing = configuredId ? { id: configuredId } : await findFlow(wabaId, flow.name);
     const flowId = existing?.id ?? (await graph(`/${wabaId}/flows`, { method: "POST", form: { name: flow.name, categories: JSON.stringify([flow.category]) } })).id;
-    if ("endpointPath" in flow) {
+    if (validateBuyerCheckoutOnly) {
+      const current = await graph(`/${flowId}?fields=id,name,status,validation_errors,health_status`);
+      if (current.status !== "DRAFT") {
+        throw new Error(`Buyer checkout Flow ${flowId} must be DRAFT for validation; received ${String(current.status ?? "unknown")}.`);
+      }
+    } else if ("endpointPath" in flow) {
       await graph(`/${flowId}`, { method: "POST", form: { endpoint_uri: new URL(flow.endpointPath, apiUrl(env)).toString() } });
     }
     const json = await readFile(resolve(process.cwd(), flow.path));
@@ -55,7 +75,7 @@ if (!catalogOnly) {
   }
 }
 
-if (env.META_COMMERCE_CATALOG_ID) {
+if (!validateBuyerCheckoutOnly && env.META_COMMERCE_CATALOG_ID) {
     await assertProviderCertification(db, providerCertificationGate(env, certificationTargets.meta_catalogue));
     const result = await syncMetaCommerceCatalog(db, {
       appUrl: env.APP_URL,

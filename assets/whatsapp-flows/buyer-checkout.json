@@ -2,15 +2,118 @@
   "version": "7.2",
   "data_api_version": "3.0",
   "routing_model": {
+    "FILTERS": ["OFFERS"],
+    "OFFERS": ["COMPARE", "DETAIL"],
+    "COMPARE": ["DETAIL"],
+    "DETAIL": ["PRODUCTS"],
     "SHOP": ["PRODUCTS"],
     "PRODUCTS": ["CART"],
-    "CART": ["PRODUCTS", "ADDRESS"],
+    "CART": ["ADDRESS"],
     "ADDRESS": ["DELIVERY"],
     "DELIVERY": ["PAYMENT"],
     "PAYMENT": ["REVIEW"],
     "REVIEW": []
   },
   "screens": [
+    {
+      "id": "FILTERS",
+      "title": "Refine results",
+      "data": {
+        "query": { "type": "string", "__example__": "black sneakers size 42" },
+        "filter_error": { "type": "string", "__example__": "" },
+        "minimum_price": { "type": "string", "__example__": "30000" },
+        "maximum_price": { "type": "string", "__example__": "50000" },
+        "selected_color": { "type": "string", "__example__": "black" },
+        "selected_size": { "type": "string", "__example__": "42" },
+        "selected_brand": { "type": "string", "__example__": "any" },
+        "selected_location": { "type": "string", "__example__": "Lagos, Lagos" },
+        "selected_verified": { "type": "array", "items": { "type": "string" }, "__example__": ["verified"] },
+        "selected_sort": { "type": "string", "__example__": "relevance" },
+        "selected_delivery_preference": { "type": "string", "__example__": "earliest_available" },
+        "show_brand_filter": { "type": "boolean", "__example__": true },
+        "colors": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" } } }, "__example__": [{ "id": "any", "title": "Any" }, { "id": "black", "title": "Black" }] },
+        "sizes": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" } } }, "__example__": [{ "id": "any", "title": "Any" }, { "id": "42", "title": "42" }] },
+        "brands": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" } } }, "__example__": [{ "id": "any", "title": "Any" }, { "id": "Neo Street", "title": "Neo Street" }] },
+        "locations": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" } } }, "__example__": [{ "id": "any", "title": "Any" }, { "id": "Lagos, Lagos", "title": "Lagos, Lagos" }] }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "Refine ${data.query}" },
+          { "type": "TextCaption", "text": "${data.filter_error}" },
+          { "type": "TextInput", "name": "minimum_price", "label": "Minimum price", "input-type": "number", "init-value": "${data.minimum_price}" },
+          { "type": "TextInput", "name": "maximum_price", "label": "Maximum price", "input-type": "number", "init-value": "${data.maximum_price}" },
+          { "type": "Dropdown", "name": "color", "label": "Colour", "data-source": "${data.colors}", "init-value": "${data.selected_color}" },
+          { "type": "Dropdown", "name": "size", "label": "Size", "data-source": "${data.sizes}", "init-value": "${data.selected_size}" },
+          { "type": "If", "condition": "${data.show_brand_filter}", "then": [{ "type": "Dropdown", "name": "brand", "label": "Brand", "data-source": "${data.brands}", "init-value": "${data.selected_brand}" }] },
+          { "type": "Dropdown", "name": "location", "label": "Seller location", "data-source": "${data.locations}", "init-value": "${data.selected_location}" },
+          { "type": "CheckboxGroup", "name": "verified", "label": "Seller trust", "init-value": "${data.selected_verified}", "data-source": [{ "id": "verified", "title": "Verified sellers only" }] },
+          { "type": "Dropdown", "name": "sort", "label": "Sort offers", "init-value": "${data.selected_sort}", "data-source": [{ "id": "relevance", "title": "Best match" }, { "id": "price_low_to_high", "title": "Lowest price" }, { "id": "rating_high_to_low", "title": "Highest rated" }] },
+          { "type": "Dropdown", "name": "delivery_preference", "label": "Delivery preference", "init-value": "${data.selected_delivery_preference}", "data-source": [{ "id": "earliest_available", "title": "Earliest available" }, { "id": "lowest_cost", "title": "Lowest delivery cost" }] },
+          { "type": "TextCaption", "text": "Delivery preference is applied only after your address produces a current courier quote." },
+          { "type": "Footer", "label": "Show offers", "on-click-action": { "name": "data_exchange", "payload": { "minimum_price": "${form.minimum_price}", "maximum_price": "${form.maximum_price}", "color": "${form.color}", "size": "${form.size}", "brand": "${form.brand}", "location": "${form.location}", "verified": "${form.verified}", "sort": "${form.sort}", "delivery_preference": "${form.delivery_preference}" } } }
+        ]
+      }
+    },
+    {
+      "id": "OFFERS",
+      "title": "Available offers",
+      "data": {
+        "flow_session_id": { "type": "string", "__example__": "session-1" },
+        "query": { "type": "string", "__example__": "black sneakers size 42" },
+        "result_count": { "type": "string", "__example__": "12" },
+        "result_note": { "type": "string", "__example__": "12 in-stock offers" },
+        "offers": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "description": { "type": "string" }, "metadata": { "type": "string" } } }, "__example__": [{ "id": "variant-1", "title": "Black sneakers", "description": "UrbanKicks · Size 42 · Verified", "metadata": "₦45,000" }] }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "${data.query}" },
+          { "type": "TextCaption", "text": "${data.result_note}" },
+          { "type": "CheckboxGroup", "name": "offer_ids", "label": "Choose one or up to 3", "min-selected-items": 0, "max-selected-items": 3, "data-source": "${data.offers}" },
+          { "type": "TextCaption", "text": "Use the back arrow to refine your filters." },
+          { "type": "Footer", "label": "Continue", "on-click-action": { "name": "data_exchange", "payload": { "offer_ids": "${form.offer_ids}" } } }
+        ]
+      }
+    },
+    {
+      "id": "COMPARE",
+      "title": "Compare offers",
+      "data": {
+        "flow_session_id": { "type": "string", "__example__": "session-1" },
+        "comparison_summary": { "type": "string", "__example__": "1. Black sneakers — UrbanKicks\n₦45,000 · Verified" },
+        "compared_offers": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "description": { "type": "string" }, "metadata": { "type": "string" } } }, "__example__": [{ "id": "variant-1", "title": "Black sneakers", "description": "UrbanKicks · Verified", "metadata": "₦45,000" }] }
+      },
+      "layout": { "type": "SingleColumnLayout", "children": [
+        { "type": "TextHeading", "text": "Compare your shortlist" },
+        { "type": "TextBody", "text": "${data.comparison_summary}" },
+        { "type": "RadioButtonsGroup", "name": "offer_id", "label": "Choose an offer", "required": true, "data-source": "${data.compared_offers}" },
+        { "type": "Footer", "label": "View details", "on-click-action": { "name": "data_exchange", "payload": { "offer_id": "${form.offer_id}" } } }
+      ] }
+    },
+    {
+      "id": "DETAIL",
+      "title": "Offer details",
+      "data": {
+        "flow_session_id": { "type": "string", "__example__": "session-1" }, "offer_id": { "type": "string", "__example__": "variant-1" },
+        "detail_notice": { "type": "string", "__example__": "" },
+        "product_image": { "type": "string", "__example__": "iVBORw0KGgo=" }, "product_title": { "type": "string", "__example__": "Black sneakers" },
+        "product_description": { "type": "string", "__example__": "Lightweight everyday sneakers." }, "variant_summary": { "type": "string", "__example__": "Size 42 · black" },
+        "seller_name": { "type": "string", "__example__": "UrbanKicks" }, "price_summary": { "type": "string", "__example__": "₦45,000" },
+        "verified_status": { "type": "string", "__example__": "Verified by Neo" }, "rating_summary": { "type": "string", "__example__": "4.8 out of 5 from 20 published reviews" },
+        "location_summary": { "type": "string", "__example__": "Ikeja, Lagos" }, "stock_summary": { "type": "string", "__example__": "4 available now" },
+        "delivery_status": { "type": "string", "__example__": "Delivery calculated after address" }, "return_status": { "type": "string", "__example__": "Return help available" }
+      },
+      "layout": { "type": "SingleColumnLayout", "children": [
+        { "type": "Image", "src": "${data.product_image}", "alt-text": "${data.product_title}", "scale-type": "contain" },
+        { "type": "TextCaption", "text": "${data.detail_notice}" },
+        { "type": "TextHeading", "text": "${data.product_title}" }, { "type": "TextSubheading", "text": "${data.price_summary}" }, { "type": "TextCaption", "text": "${data.seller_name}" },
+        { "type": "TextBody", "text": "${data.product_description}" }, { "type": "TextCaption", "text": "${data.variant_summary}" },
+        { "type": "TextBody", "text": "${data.verified_status}\n${data.rating_summary}\n${data.location_summary}\n${data.stock_summary}" },
+        { "type": "TextCaption", "text": "${data.delivery_status}" }, { "type": "TextCaption", "text": "${data.return_status}" },
+        { "type": "Footer", "label": "Select this offer", "on-click-action": { "name": "data_exchange", "payload": { "offer_id": "${data.offer_id}" } } }
+      ] }
+    },
     {
       "id": "SHOP",
       "title": "Choose a shop",
@@ -55,7 +158,7 @@
         "children": [
           { "type": "TextHeading", "text": "Products from this shop" },
           { "type": "RadioButtonsGroup", "name": "product_variant_id", "label": "In-stock products", "required": true, "data-source": "${data.products}" },
-          { "type": "TextInput", "name": "quantity", "label": "Quantity", "input-type": "number", "required": true },
+          { "type": "TextInput", "name": "quantity", "label": "Quantity", "input-type": "number" },
           {
             "type": "Footer",
             "label": "Add to cart",
@@ -160,7 +263,8 @@
         "type": "SingleColumnLayout",
         "children": [
           { "type": "TextHeading", "text": "Current delivery quote" },
-          { "type": "TextBody", "text": "${data.delivery_summary} · ${data.quote_delivery_window}" },
+          { "type": "TextBody", "text": "${data.delivery_summary}" },
+          { "type": "TextCaption", "text": "${data.quote_delivery_window}" },
           { "type": "TextCaption", "text": "Quote expires at ${data.quote_expiry_summary}. No rider is booked by continuing." },
           {
             "type": "Footer", "label": "Use this quote",

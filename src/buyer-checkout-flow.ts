@@ -1,6 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import { publishedCatalogueVariant, searchPublishedProducts, type CatalogueSearchResult } from "./catalog";
+import { publishedCatalogueVariant, type CatalogueSearchResult } from "./catalog";
+import { buyerCheckoutFlowImage } from "./buyer-checkout-flow-image";
+import {
+  initialBuyerCheckoutFilters,
+  isBroadBuyerCheckoutQuery,
+  readBuyerCheckoutOffers,
+  type BuyerCheckoutOffer,
+  type BuyerCheckoutOfferFacets,
+} from "./buyer-checkout-offers";
 import { getMerchant } from "./commerce";
 import type { AppDatabase } from "./db";
 import type { PendingDeliveryQuote, StagedDeliveryAddress } from "./pending-actions";
@@ -24,6 +32,7 @@ const FLOW_TENANT_ID = "neo";
 const FLOW_DOMAIN = "commerce";
 const MAX_FLOW_SHOPS = 10;
 const MAX_FLOW_PRODUCTS = 10;
+const MAX_FLOW_OFFERS = 20;
 
 type BuyerCheckoutFlowSessionRow = {
   id: string;
@@ -71,6 +80,8 @@ export type BuyerCheckoutFlowLaunch = {
   session: BuyerCheckoutFlowSession;
   flowToken: string;
   startScreen: BuyerCheckoutFlowScreen;
+  matchCount: number;
+  sellerCount: number;
 };
 
 export type BuyerCheckoutFlowEndpointResponse = {
@@ -101,14 +112,26 @@ export async function createBuyerCheckoutFlowSession(
   const id = randomUUID();
   const state: BuyerCheckoutFlowState = {
     query: normalizedText(input.query, 240),
+    filters: initialBuyerCheckoutFilters(input.query),
     items: [],
     ...(input.recoveryItems?.length ? { recoveryItems: normalizeItems(input.recoveryItems) } : {}),
   };
-  const options = await currentCheckoutResults(db, state);
-  if (options.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "No current in-stock products are available for this checkout Flow.");
-  const storeIds = unique(options.map((result) => result.storeId));
-  const startScreen: BuyerCheckoutFlowScreen = storeIds.length === 1 ? "PRODUCTS" : BUYER_CHECKOUT_FLOW_START_SCREEN;
-  if (storeIds.length === 1) state.selectedStoreId = storeIds[0];
+  const offerRead = await currentOffers(db, state);
+  if (offerRead.offers.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "No current in-stock products are available for this checkout Flow.");
+  const storeIds = unique(offerRead.offers.map((offer) => offer.storeId));
+  let startScreen: BuyerCheckoutFlowScreen;
+  if (state.recoveryItems?.length) {
+    startScreen = storeIds.length === 1 ? "PRODUCTS" : "SHOP";
+    if (storeIds.length === 1) state.selectedStoreId = storeIds[0];
+  } else if (offerRead.offers.length === 1) {
+    startScreen = "DETAIL";
+    state.selectedOfferIds = [offerRead.offers[0]!.id];
+    state.selectedOfferId = offerRead.offers[0]!.id;
+    state.selectedOfferPrice = offerRead.offers[0]!.price;
+    state.selectedOfferAvailableForSale = offerRead.offers[0]!.availableForSale;
+  } else {
+    startScreen = isBroadBuyerCheckoutQuery(state.query, offerRead.offers) ? "FILTERS" : BUYER_CHECKOUT_FLOW_START_SCREEN;
+  }
   const flowToken = issueWhatsAppFlowToken({
     secret: required(input.tokenSecret, "WhatsApp Flow token secret"),
     claims: {
@@ -141,7 +164,7 @@ export async function createBuyerCheckoutFlowSession(
         input.chatSessionId, id, startScreen, stateJson, stateDigest, expiresAt, now, now],
     );
   });
-  return { session: await getBuyerCheckoutFlowSession(db, id), flowToken, startScreen };
+  return { session: await getBuyerCheckoutFlowSession(db, id), flowToken, startScreen, matchCount: offerRead.offers.length, sellerCount: unique(offerRead.offers.map((offer) => offer.merchantId)).length };
 }
 
 export async function processBuyerCheckoutFlowRequest(
@@ -150,6 +173,7 @@ export async function processBuyerCheckoutFlowRequest(
     request: WhatsAppFlowEndpointRequest;
     tokenSecret: string;
     logisticsProvider?: LogisticsProvider;
+    imageAllowedHosts?: string[];
     now?: string;
   },
 ): Promise<BuyerCheckoutFlowEndpointResponse> {
@@ -157,28 +181,110 @@ export async function processBuyerCheckoutFlowRequest(
   if (input.request.version !== "3.0") throw new BuyerCheckoutFlowError("invalid_data", "Unsupported WhatsApp Flow endpoint version.");
   const flowToken = required(input.request.flow_token, "buyer_checkout flow token");
   let session = await buyerCheckoutFlowSessionByToken(db, flowToken);
+  session = await requireCurrentDiscoveryState(db, session, input.now);
   session = await requireOpenSession(db, session, input.now);
   verifySessionToken(session, flowToken, input.tokenSecret, input.now);
 
   if (input.request.data?.error) return { data: { acknowledged: true } };
-  if (input.request.action === "INIT") return await initialResponse(db, session);
+  if (input.request.action === "INIT") return await initialResponse(db, session, input.imageAllowedHosts);
   if (input.request.action === "BACK") {
     const screen = requireCurrentScreen(session, input.request.screen);
-    return await backResponse(db, session, screen);
+    return await backResponse(db, session, screen, input.imageAllowedHosts);
   }
   if (input.request.action !== "data_exchange") throw new BuyerCheckoutFlowError("invalid_data", "Unsupported buyer checkout Flow action.");
 
   const screen = requireCurrentScreen(session, input.request.screen);
   const data = input.request.data ?? {};
+  if (screen === "FILTERS") {
+    const filters = filtersFromData(data);
+    const nextState: BuyerCheckoutFlowState = {
+      ...session.state,
+      filters,
+      selectedOfferIds: undefined,
+      selectedOfferId: undefined,
+      selectedOfferPrice: undefined,
+      selectedOfferAvailableForSale: undefined,
+      selectedStoreId: undefined,
+      items: [],
+      quote: undefined,
+      addressDigest: undefined,
+    };
+    const offerRead = await currentOffers(db, nextState);
+    if (offerRead.offers.length === 0) {
+      session = await updateSession(db, session, nextState, "FILTERS", "open", undefined, input.now);
+      return filtersResponse(nextState, offerRead.facets, "No in-stock offers match those filters. Adjust one or more filters and try again.");
+    }
+    session = await updateSession(db, session, nextState, "OFFERS", "open", undefined, input.now);
+    return offersResponse(offerRead.offers, session);
+  }
+  if (screen === "OFFERS") {
+    const offerIds = unique(stringArray(data.offer_ids));
+    if (offerIds.length < 1 || offerIds.length > 3) throw new BuyerCheckoutFlowError("invalid_data", "Choose one offer or up to three offers to compare.");
+    const offerRead = await currentOffers(db, session.state);
+    if (offerIds.some((id) => !offerRead.offers.some((offer) => offer.id === id))) throw new BuyerCheckoutFlowError("stale_catalogue", "At least one selected offer is no longer available.");
+    const selectedOffer = offerIds.length === 1 ? offerRead.offers.find((offer) => offer.id === offerIds[0]) : undefined;
+    const nextState = {
+      ...session.state,
+      selectedOfferIds: offerIds,
+      selectedOfferId: selectedOffer?.id,
+      selectedOfferPrice: selectedOffer?.price,
+      selectedOfferAvailableForSale: selectedOffer?.availableForSale,
+    };
+    if (offerIds.length === 1) {
+      session = await updateSession(db, session, nextState, "DETAIL", "open", undefined, input.now);
+      return await detailResponse(offerRead.offers.find((offer) => offer.id === offerIds[0])!, session, input.imageAllowedHosts);
+    }
+    session = await updateSession(db, session, nextState, "COMPARE", "open", undefined, input.now);
+    return comparisonResponse(offerRead.offers.filter((offer) => offerIds.includes(offer.id)), session);
+  }
+  if (screen === "COMPARE") {
+    const offerId = requiredString(data.offer_id, "offer_id");
+    if (!session.state.selectedOfferIds?.includes(offerId)) throw new BuyerCheckoutFlowError("tampered", "The selected offer was not part of this comparison.");
+    const offer = await currentOffer(db, session.state, offerId);
+    session = await updateSession(db, session, {
+      ...session.state,
+      selectedOfferId: offerId,
+      selectedOfferPrice: offer.price,
+      selectedOfferAvailableForSale: offer.availableForSale,
+    }, "DETAIL", "open", undefined, input.now);
+    return await detailResponse(offer, session, input.imageAllowedHosts);
+  }
+  if (screen === "DETAIL") {
+    const offerId = requiredString(data.offer_id, "offer_id");
+    if (offerId !== session.state.selectedOfferId) throw new BuyerCheckoutFlowError("tampered", "The selected offer does not match the reviewed detail.");
+    const offer = await currentOffer(db, session.state, offerId);
+    if (offer.price !== session.state.selectedOfferPrice || offer.availableForSale !== session.state.selectedOfferAvailableForSale) {
+      const formerPrice = session.state.selectedOfferPrice;
+      const formerStock = session.state.selectedOfferAvailableForSale;
+      const changes = [
+        ...(formerPrice === undefined || formerPrice === offer.price ? [] : [`Price changed from ${money(formerPrice)} to ${money(offer.price)}.`]),
+        ...(formerStock === undefined || formerStock === offer.availableForSale ? [] : [`Stock changed from ${formerStock} to ${offer.availableForSale}.`]),
+      ];
+      session = await updateSession(db, session, {
+        ...session.state,
+        selectedOfferPrice: offer.price,
+        selectedOfferAvailableForSale: offer.availableForSale,
+      }, "DETAIL", "open", undefined, input.now);
+      return await detailResponse(offer, session, input.imageAllowedHosts, `${changes.join(" ")} Review the current offer before selecting it again.`);
+    }
+    const nextState = { ...session.state, selectedStoreId: offer.storeId, items: [{ productVariantId: offer.id, quantity: 1 }], quote: undefined, addressDigest: undefined };
+    session = await updateSession(db, session, nextState, "PRODUCTS", "open", undefined, input.now);
+    return productsResponse((await currentCheckoutResults(db, nextState)).filter((result) => result.storeId === offer.storeId), session, true);
+  }
   if (screen === "SHOP") {
     const storeId = requiredString(data.shop_id, "shop_id");
     const results = await currentCheckoutResults(db, session.state);
     if (!results.some((result) => result.storeId === storeId)) throw new BuyerCheckoutFlowError("stale_catalogue", "The selected shop no longer has a matching in-stock product.");
     session = await updateSession(db, session, { ...session.state, selectedStoreId: storeId, items: [], quote: undefined, addressDigest: undefined }, "PRODUCTS", "open", undefined, input.now);
-    return productsResponse(results.filter((result) => result.storeId === storeId), session);
+    return productsResponse(results.filter((result) => result.storeId === storeId), session, session.state.items.length > 0);
   }
   if (screen === "PRODUCTS") {
     const variantId = requiredString(data.product_variant_id, "product_variant_id");
+    if (variantId === "continue_to_cart") {
+      if (session.state.items.length === 0) throw new BuyerCheckoutFlowError("invalid_data", "Choose at least one product before continuing.");
+      session = await updateSession(db, session, session.state, "CART", "open", undefined, input.now);
+      return await cartResponse(db, session);
+    }
     const quantity = positiveInteger(data.quantity, "quantity");
     const result = await currentVariantForSession(db, session, variantId);
     if (!session.state.selectedStoreId || result.storeId !== session.state.selectedStoreId) throw new BuyerCheckoutFlowError("tampered", "The selected product does not belong to the active shop.");
@@ -191,13 +297,13 @@ export async function processBuyerCheckoutFlowRequest(
     const action = requiredString(data.cart_action, "cart_action");
     if (action === "add_more") {
       const results = await currentCheckoutResults(db, session.state);
-      return await moveSession(db, session, "PRODUCTS", productsResponse(results.filter((result) => result.storeId === session.state.selectedStoreId), session), input.now);
+      return await moveSession(db, session, "PRODUCTS", productsResponse(results.filter((result) => result.storeId === session.state.selectedStoreId), session, true), input.now);
     }
     if (action.startsWith("remove:")) {
       const variantId = action.slice("remove:".length);
       const items = session.state.items.filter((item) => item.productVariantId !== variantId);
       session = await updateSession(db, session, { ...session.state, items, quote: undefined, addressDigest: undefined }, items.length ? "CART" : "PRODUCTS", "open", undefined, input.now);
-      return items.length ? await cartResponse(db, session) : productsResponse((await currentCheckoutResults(db, session.state)).filter((result) => result.storeId === session.state.selectedStoreId), session);
+      return items.length ? await cartResponse(db, session) : productsResponse((await currentCheckoutResults(db, session.state)).filter((result) => result.storeId === session.state.selectedStoreId), session, false);
     }
     if (action !== "checkout" || session.state.items.length === 0) throw new BuyerCheckoutFlowError("invalid_data", "Choose at least one product before checkout.");
     session = await updateSession(db, session, session.state, "ADDRESS", "open", undefined, input.now);
@@ -256,6 +362,7 @@ export async function validateBuyerCheckoutFlowCompletion(
 ): Promise<{ response: ValidatedBuyerCheckoutFlowResponse; session: BuyerCheckoutFlowSession }> {
   const validated = validateBuyerCheckoutFlowResponse(input.response).response;
   let session = await buyerCheckoutFlowSessionByToken(db, validated.flow_token);
+  session = await requireCurrentDiscoveryState(db, session, input.now);
   session = await requireOpenSession(db, session, input.now, true);
   verifySessionToken(session, validated.flow_token, input.tokenSecret, input.now);
   if (session.actorUserId !== input.actorUserId || session.chatSessionId !== input.chatSessionId || session.id !== validated.flow_session_id) {
@@ -323,19 +430,45 @@ async function requireOpenSession(db: AppDatabase, session: BuyerCheckoutFlowSes
   return session;
 }
 
-async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSession): Promise<BuyerCheckoutFlowEndpointResponse> {
+async function requireCurrentDiscoveryState(db: AppDatabase, session: BuyerCheckoutFlowSession, now?: string): Promise<BuyerCheckoutFlowSession> {
+  if (session.state.filters && Array.isArray(session.state.items)) return session;
+  const changedAt = now ?? new Date().toISOString();
+  await db.execute(
+    "UPDATE whatsapp_flow_sessions SET status = 'superseded', last_error_code = 'flow_contract_updated', updated_at = $1 WHERE id = $2 AND status IN ('open', 'review_ready')",
+    [changedAt, session.id],
+  );
+  throw new BuyerCheckoutFlowError("not_open", "Buyer checkout Flow was updated. Start the search again.");
+}
+
+async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, imageAllowedHosts?: string[]): Promise<BuyerCheckoutFlowEndpointResponse> {
+  const offerRead = await currentOffers(db, session.state);
+  if (session.currentScreen === "FILTERS") return filtersResponse(session.state, offerRead.facets);
+  if (session.currentScreen === "OFFERS") return offersResponse(offerRead.offers, session);
+  if (session.currentScreen === "DETAIL") return await detailResponse(await currentOffer(db, session.state, required(session.state.selectedOfferId, "Selected offer id")), session, imageAllowedHosts);
   const results = await currentCheckoutResults(db, session.state);
   const shops = shopOptions(results);
   if (shops.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "No matching products remain in stock.");
   if (shops.length === 1) {
     const selectedStoreId = shops[0]!.id;
     const next = session.state.selectedStoreId === selectedStoreId ? session : await updateSession(db, session, { ...session.state, selectedStoreId, items: [] }, "PRODUCTS", "open");
-    return productsResponse(results.filter((result) => result.storeId === selectedStoreId), next);
+    return productsResponse(results.filter((result) => result.storeId === selectedStoreId), next, next.state.items.length > 0);
   }
   return { screen: "SHOP", data: { query: session.state.query, shops, shop_warning: "" } };
 }
 
-async function backResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, current: BuyerCheckoutFlowScreen): Promise<BuyerCheckoutFlowEndpointResponse> {
+async function backResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, current: BuyerCheckoutFlowScreen, imageAllowedHosts?: string[]): Promise<BuyerCheckoutFlowEndpointResponse> {
+  if (current === "OFFERS") {
+    const offerRead = await currentOffers(db, session.state);
+    return await moveSession(db, session, "FILTERS", filtersResponse(session.state, offerRead.facets));
+  }
+  if (current === "COMPARE" || current === "DETAIL") {
+    const offerRead = await currentOffers(db, session.state);
+    return await moveSession(db, session, "OFFERS", offersResponse(offerRead.offers, session));
+  }
+  if (current === "PRODUCTS" && session.state.selectedOfferId) {
+    const offer = await currentOffer(db, session.state, session.state.selectedOfferId);
+    return await moveSession(db, session, "DETAIL", await detailResponse(offer, session, imageAllowedHosts));
+  }
   if (current === "PRODUCTS") return await moveSession(db, session, "SHOP", {
     screen: "SHOP",
     data: {
@@ -344,17 +477,20 @@ async function backResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, 
       shop_warning: session.state.items.length ? "Changing shops clears the products currently selected in this Flow." : "",
     },
   });
-  if (current === "CART") return await moveSession(db, session, "PRODUCTS", productsResponse((await currentCheckoutResults(db, session.state)).filter((result) => result.storeId === session.state.selectedStoreId), session));
+  if (current === "CART") return await moveSession(db, session, "PRODUCTS", productsResponse((await currentCheckoutResults(db, session.state)).filter((result) => result.storeId === session.state.selectedStoreId), session, true));
   if (current === "ADDRESS") return await moveSession(db, session, "CART", await cartResponse(db, session));
   throw new BuyerCheckoutFlowError("invalid_screen", "This checkout step cannot move back through the endpoint.");
 }
 
-function productsResponse(results: CatalogueSearchResult[], session: BuyerCheckoutFlowSession): BuyerCheckoutFlowEndpointResponse {
-  const products = results.slice(0, MAX_FLOW_PRODUCTS).map((result) => ({
+function productsResponse(results: CatalogueSearchResult[], session: BuyerCheckoutFlowSession, canContinue: boolean): BuyerCheckoutFlowEndpointResponse {
+  const products = [
+    ...(canContinue ? [{ id: "continue_to_cart", title: "Review selected products", description: "Continue to the one-shop cart" }] : []),
+    ...results.slice(0, MAX_FLOW_PRODUCTS - (canContinue ? 1 : 0)).map((result) => ({
     id: result.variant.id,
     title: result.product.title,
     description: `${money(result.variant.price)} · ${result.variant.name} · ${result.availableForSale} available`,
-  }));
+    })),
+  ];
   if (products.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "The selected shop has no matching in-stock products.");
   return { screen: "PRODUCTS", data: { flow_session_id: session.id, shop_id: session.state.selectedStoreId, products } };
 }
@@ -378,6 +514,139 @@ async function cartResponse(db: AppDatabase, session: BuyerCheckoutFlowSession):
   };
 }
 
+function filtersResponse(state: BuyerCheckoutFlowState, facets: BuyerCheckoutOfferFacets, error = ""): BuyerCheckoutFlowEndpointResponse {
+  return {
+    screen: "FILTERS",
+    data: {
+      query: state.query,
+      filter_error: error,
+      minimum_price: state.filters.minimumPriceNaira === undefined ? "" : String(state.filters.minimumPriceNaira),
+      maximum_price: state.filters.maximumPriceNaira === undefined ? "" : String(state.filters.maximumPriceNaira),
+      selected_color: state.filters.color ?? "any",
+      selected_size: state.filters.size ?? "any",
+      selected_brand: state.filters.brand ?? "any",
+      selected_location: state.filters.location ?? "any",
+      selected_verified: state.filters.verifiedOnly ? ["verified"] : [],
+      selected_sort: state.filters.sort,
+      selected_delivery_preference: state.filters.deliveryPreference,
+      colors: facetOptions(facets.colors),
+      sizes: facetOptions(facets.sizes),
+      brands: facetOptions(facets.brands),
+      locations: facetOptions(facets.locations),
+      show_brand_filter: facets.brands.length > 0,
+    },
+  };
+}
+
+function offersResponse(offers: BuyerCheckoutOffer[], session: BuyerCheckoutFlowSession): BuyerCheckoutFlowEndpointResponse {
+  const visible = offers.slice(0, MAX_FLOW_OFFERS);
+  if (visible.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "No matching products remain in stock.");
+  return {
+    screen: "OFFERS",
+    data: {
+      flow_session_id: session.id,
+      query: session.state.query,
+      result_count: String(offers.length),
+      result_note: offers.length > MAX_FLOW_OFFERS ? `Showing the top ${MAX_FLOW_OFFERS} of ${offers.length} offers. Refine the filters to narrow the list.` : `${offers.length} in-stock ${offers.length === 1 ? "offer" : "offers"}`,
+      offers: visible.map(offerOption),
+    },
+  };
+}
+
+function comparisonResponse(offers: BuyerCheckoutOffer[], session: BuyerCheckoutFlowSession): BuyerCheckoutFlowEndpointResponse {
+  if (offers.length < 2 || offers.length > 3) throw new BuyerCheckoutFlowError("invalid_data", "Comparison requires two or three current offers.");
+  return {
+    screen: "COMPARE",
+    data: {
+      flow_session_id: session.id,
+      comparison_summary: offers.map((offer, index) => [
+        `${index + 1}. ${offer.productTitle} — ${offer.storeName}`,
+        `${money(offer.price)} · ${offer.variantName} · ${offer.availableForSale} available`,
+        `${offer.verified ? "Verified by Neo" : "Seller not verified"}${offer.rating === undefined ? "" : ` · ${offer.rating}★ (${offer.reviewCount})`}`,
+        `${offer.location ?? "Seller location unavailable"} · Delivery calculated after address · Return help available`,
+      ].join("\n")).join("\n\n"),
+      compared_offers: offers.map(offerOption),
+    },
+  };
+}
+
+async function detailResponse(offer: BuyerCheckoutOffer, session: BuyerCheckoutFlowSession, imageAllowedHosts?: string[], notice = ""): Promise<BuyerCheckoutFlowEndpointResponse> {
+  const variantAttributes = Object.entries(offer.variantAttributes).map(([key, value]) => `${key}: ${value}`).join(" · ");
+  return {
+    screen: "DETAIL",
+    data: {
+      flow_session_id: session.id,
+      offer_id: offer.id,
+      detail_notice: notice,
+      product_image: await buyerCheckoutFlowImage(offer.imageUrl, imageAllowedHosts),
+      product_title: offer.productTitle,
+      product_description: offer.productDescription ?? "No additional product description was supplied.",
+      variant_summary: [offer.variantName, variantAttributes].filter(Boolean).join(" · "),
+      seller_name: offer.storeName,
+      price_summary: money(offer.price),
+      verified_status: offer.verified ? "Verified by Neo" : "Seller not verified",
+      rating_summary: offer.rating === undefined ? "No published seller reviews yet" : `${offer.rating} out of 5 from ${offer.reviewCount} published ${offer.reviewCount === 1 ? "review" : "reviews"}`,
+      location_summary: offer.location ?? "Seller location unavailable",
+      stock_summary: `${offer.availableForSale} available now`,
+      delivery_status: "Delivery calculated after address",
+      return_status: "Return help available",
+    },
+  };
+}
+
+async function currentOffers(db: AppDatabase, state: BuyerCheckoutFlowState) {
+  return await readBuyerCheckoutOffers(db, { query: state.query, filters: state.filters, recoveryItems: state.recoveryItems });
+}
+
+async function currentOffer(db: AppDatabase, state: BuyerCheckoutFlowState, offerId: string): Promise<BuyerCheckoutOffer> {
+  const offer = (await currentOffers(db, state)).offers.find((candidate) => candidate.id === offerId);
+  if (!offer) throw new BuyerCheckoutFlowError("stale_catalogue", "The selected offer is no longer published and in stock.");
+  return offer;
+}
+
+function offerOption(offer: BuyerCheckoutOffer) {
+  const trust = offer.verified ? "Verified" : "Not verified";
+  const rating = offer.rating === undefined ? "No reviews" : `${offer.rating}★ (${offer.reviewCount})`;
+  return {
+    id: offer.id,
+    title: shortText(offer.productTitle, 30),
+    description: shortText(`${offer.storeName} · ${offer.variantName} · ${money(offer.price)} · ${trust} · ${rating} · ${offer.location ?? "Location unavailable"} · ${offer.availableForSale} available · Return help available`, 300),
+    metadata: shortText(money(offer.price), 20),
+  };
+}
+
+function facetOptions(values: string[]) {
+  return [{ id: "any", title: "Any" }, ...values.map((value) => ({ id: value, title: shortText(value, 30) }))].slice(0, 20);
+}
+
+function filtersFromData(data: Record<string, unknown>): BuyerCheckoutFlowState["filters"] {
+  const minimumPriceNaira = optionalPositiveNaira(data.minimum_price, "minimum_price");
+  const maximumPriceNaira = optionalPositiveNaira(data.maximum_price, "maximum_price");
+  if (minimumPriceNaira !== undefined && maximumPriceNaira !== undefined && minimumPriceNaira > maximumPriceNaira) {
+    throw new BuyerCheckoutFlowError("invalid_data", "Minimum price cannot exceed maximum price.");
+  }
+  const sort = optionalString(data.sort, 40) ?? "relevance";
+  if (!/^(?:relevance|price_low_to_high|rating_high_to_low)$/.test(sort)) throw new BuyerCheckoutFlowError("invalid_data", "The selected offer sort is unsupported.");
+  const deliveryPreference = optionalString(data.delivery_preference, 40) ?? "earliest_available";
+  if (!/^(?:earliest_available|lowest_cost)$/.test(deliveryPreference)) throw new BuyerCheckoutFlowError("invalid_data", "The selected delivery preference is unsupported.");
+  return {
+    ...(minimumPriceNaira === undefined ? {} : { minimumPriceNaira }),
+    ...(maximumPriceNaira === undefined ? {} : { maximumPriceNaira }),
+    ...optionalFacet(data.color, "color"),
+    ...optionalFacet(data.size, "size"),
+    ...optionalFacet(data.brand, "brand"),
+    ...optionalFacet(data.location, "location"),
+    verifiedOnly: stringArray(data.verified).includes("verified"),
+    sort: sort as BuyerCheckoutFlowState["filters"]["sort"],
+    deliveryPreference: deliveryPreference as BuyerCheckoutFlowState["filters"]["deliveryPreference"],
+  };
+}
+
+function optionalFacet(value: unknown, name: "color" | "size" | "brand" | "location") {
+  const selected = optionalString(value, 120);
+  return !selected || selected === "any" ? {} : { [name]: selected };
+}
+
 function shopOptions(results: CatalogueSearchResult[]) {
   const groups = new Map<string, CatalogueSearchResult[]>();
   for (const result of results) groups.set(result.storeId, [...(groups.get(result.storeId) ?? []), result]);
@@ -394,13 +663,15 @@ async function currentCheckoutResults(db: AppDatabase, state: BuyerCheckoutFlowS
     const current = await Promise.all(state.recoveryItems.map((item) => publishedCatalogueVariant(db, item.productVariantId)));
     return current.filter((result): result is CatalogueSearchResult => Boolean(result));
   }
-  return await searchPublishedProducts(db, state.query, 100);
+  const offerRead = await currentOffers(db, state);
+  const current = await Promise.all(offerRead.offers.map((offer) => publishedCatalogueVariant(db, offer.id)));
+  return current.filter((result): result is CatalogueSearchResult => Boolean(result));
 }
 
 async function currentVariantForSession(db: AppDatabase, session: BuyerCheckoutFlowSession, variantId: string): Promise<CatalogueSearchResult> {
-  const results = await currentCheckoutResults(db, session.state);
-  const result = results.find((candidate) => candidate.variant.id === variantId);
+  const result = (await currentCheckoutResults(db, session.state)).find((candidate) => candidate.variant.id === variantId);
   if (!result) throw new BuyerCheckoutFlowError("stale_catalogue", "The selected product is no longer available in this checkout.");
+  if (session.state.selectedStoreId && result.storeId !== session.state.selectedStoreId) throw new BuyerCheckoutFlowError("tampered", "The selected product does not belong to the active shop.");
   return result;
 }
 
@@ -600,6 +871,25 @@ function optionalString(value: unknown, maximumLength = 160): string | undefined
   if (!normalized) return undefined;
   if (normalized.length > maximumLength) throw new BuyerCheckoutFlowError("invalid_data", "Buyer checkout Flow field is too long.");
   return normalized;
+}
+
+function stringArray(value: unknown): string[] {
+  if (value === undefined || value === null || value === "") return [];
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) throw new BuyerCheckoutFlowError("invalid_data", "Buyer checkout Flow selection must be a text array.");
+  return value.map((entry) => entry.trim()).filter(Boolean);
+}
+
+function optionalPositiveNaira(value: unknown, label: string): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const normalized = typeof value === "string" ? value.replaceAll(",", "").trim() : value;
+  const number = typeof normalized === "string" && /^\d+$/.test(normalized) ? Number(normalized) : normalized;
+  if (!Number.isSafeInteger(number) || Number(number) <= 0 || Number(number) > 10_000_000_000) throw new BuyerCheckoutFlowError("invalid_data", `${label} must be a positive naira amount.`);
+  return Number(number);
+}
+
+function shortText(value: string, maximumLength: number): string {
+  const normalized = value.replace(/\s+/g, " ").trim();
+  return normalized.length <= maximumLength ? normalized : `${normalized.slice(0, Math.max(1, maximumLength - 1)).trimEnd()}…`;
 }
 
 function required(value: string | undefined, label: string): string {
