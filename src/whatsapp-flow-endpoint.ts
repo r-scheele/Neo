@@ -52,7 +52,9 @@ export function decryptWhatsAppFlowRequest(
   const encryptedAesKey = decodeBase64(envelope.encrypted_aes_key, "encrypted AES key");
   const encryptedFlowData = decodeBase64(envelope.encrypted_flow_data, "encrypted Flow data");
   const initialVector = decodeBase64(envelope.initial_vector, "initial vector");
-  if (initialVector.length !== 12) throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow initial vector must be 12 bytes.");
+  if (initialVector.length !== 12 && initialVector.length !== 16) {
+    throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow initial vector must be 12 or 16 bytes.");
+  }
   if (encryptedFlowData.length <= 16) throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow data is too short.");
 
   let aesKey: Buffer;
@@ -81,7 +83,9 @@ export function decryptWhatsAppFlowRequest(
 }
 
 export function encryptWhatsAppFlowResponse(response: Record<string, unknown>, aesKey: Buffer, initialVector: Buffer): string {
-  if (aesKey.length !== 16 || initialVector.length !== 12) throw new WhatsAppFlowEndpointError(500, "WhatsApp Flow response encryption inputs are invalid.");
+  if (aesKey.length !== 16 || (initialVector.length !== 12 && initialVector.length !== 16)) {
+    throw new WhatsAppFlowEndpointError(500, "WhatsApp Flow response encryption inputs are invalid.");
+  }
   const responseVector = Buffer.from(initialVector.map((byte) => byte ^ 0xff));
   const cipher = createCipheriv("aes-128-gcm", aesKey, responseVector);
   return Buffer.concat([

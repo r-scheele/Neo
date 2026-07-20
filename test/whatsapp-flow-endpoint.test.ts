@@ -21,7 +21,7 @@ import {
 test("WhatsApp Flow endpoint verifies, decrypts, and encrypts Meta data-exchange payloads", () => {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const aesKey = randomBytes(16);
-  const initialVector = randomBytes(12);
+  const initialVector = randomBytes(16);
   const request = { version: "3.0", action: "INIT", flow_token: "wft1.test.token", data: {} };
   const cipher = createCipheriv("aes-128-gcm", aesKey, initialVector);
   const encryptedFlowData = Buffer.concat([cipher.update(JSON.stringify(request), "utf8"), cipher.final(), cipher.getAuthTag()]);
