@@ -300,14 +300,17 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             logisticsProvider,
             imageAllowedHosts: env.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS,
           });
+          observability.recordProviderEvent({ ok: true, operation: "flow.endpoint", provider: "meta", status: 200 });
           send(200, "text/plain; charset=utf-8", encryptWhatsAppFlowResponse(flowResponse, decrypted.aesKey, decrypted.initialVector));
         } catch (error) {
           if (error instanceof WhatsAppFlowEndpointError) {
+            observability.recordProviderEvent({ ok: false, operation: "flow.endpoint", provider: "meta", status: error.status, error });
             send(error.status, "text/plain; charset=utf-8", "");
             return;
           }
           if (decrypted && error instanceof BuyerCheckoutFlowError) {
             const status = ["expired", "not_found", "not_open", "tampered"].includes(error.code) ? 427 : 400;
+            observability.recordProviderEvent({ ok: false, operation: "flow.endpoint", provider: "meta", status, error });
             send(status, "text/plain; charset=utf-8", encryptWhatsAppFlowResponse({ error_msg: error.message }, decrypted.aesKey, decrypted.initialVector));
             return;
           }
