@@ -26,6 +26,14 @@ import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCa
 import { consumeRateLimit, type RateLimitRule } from "./rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "./uploads";
 import { webResponseForRequest } from "./web";
+import { processBuyerCheckoutFlowRequest, BuyerCheckoutFlowError } from "./buyer-checkout-flow";
+import {
+  decryptWhatsAppFlowRequest,
+  encryptWhatsAppFlowResponse,
+  parseEncryptedWhatsAppFlowRequest,
+  verifyWhatsAppFlowEndpointSignature,
+  WhatsAppFlowEndpointError,
+} from "./whatsapp-flow-endpoint";
 import {
   createConversationPlannerFromEnv,
   createMetaWhatsAppProviderFromEnv,
@@ -79,6 +87,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     metaCatalogId: env.META_COMMERCE_CATALOG_ID,
     addressFlowId: env.META_WHATSAPP_ADDRESS_FLOW_ID,
     paymentFlowId: env.META_WHATSAPP_PAYMENT_FLOW_ID,
+    buyerCheckoutFlowId: env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID,
+    buyerCheckoutFlowEnabled: env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED,
     verificationFlowId: env.META_WHATSAPP_VERIFICATION_FLOW_ID,
     identityHashSecret: env.AUTH_SESSION_SECRET,
     ninVerificationProvider,
@@ -260,6 +270,48 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const status = error instanceof WebhookReceiptError ? error.status : 400;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status, error });
           send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed WhatsApp event." }));
+        }
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/webhooks/whatsapp/flows") {
+        if (!env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED
+          || !env.META_WHATSAPP_FLOW_PRIVATE_KEY
+          || !env.META_APP_SECRET
+          || !env.AUTH_SESSION_SECRET) {
+          send(404, "application/json", JSON.stringify({ ok: false, error: "Not found." }));
+          return;
+        }
+        const rawBody = await readBody(request);
+        const signature = headerValue(request.headers["x-hub-signature-256"]);
+        if (!verifyWhatsAppFlowEndpointSignature(rawBody, signature, env.META_APP_SECRET)) {
+          send(432, "text/plain; charset=utf-8", "");
+          return;
+        }
+        let decrypted: ReturnType<typeof decryptWhatsAppFlowRequest> | undefined;
+        try {
+          decrypted = decryptWhatsAppFlowRequest(
+            parseEncryptedWhatsAppFlowRequest(rawBody),
+            env.META_WHATSAPP_FLOW_PRIVATE_KEY,
+            env.META_WHATSAPP_FLOW_PRIVATE_KEY_PASSPHRASE,
+          );
+          const flowResponse = await processBuyerCheckoutFlowRequest(db, {
+            request: decrypted.request,
+            tokenSecret: env.AUTH_SESSION_SECRET,
+            logisticsProvider,
+          });
+          send(200, "text/plain; charset=utf-8", encryptWhatsAppFlowResponse(flowResponse, decrypted.aesKey, decrypted.initialVector));
+        } catch (error) {
+          if (error instanceof WhatsAppFlowEndpointError) {
+            send(error.status, "text/plain; charset=utf-8", "");
+            return;
+          }
+          if (decrypted && error instanceof BuyerCheckoutFlowError) {
+            const status = ["expired", "not_found", "not_open", "tampered"].includes(error.code) ? 427 : 400;
+            send(status, "text/plain; charset=utf-8", encryptWhatsAppFlowResponse({ error_msg: error.message }, decrypted.aesKey, decrypted.initialVector));
+            return;
+          }
+          throw error;
         }
         return;
       }
@@ -532,6 +584,8 @@ function rateLimitRule(method: string | undefined, pathname: string): RateLimitR
   if (method === "GET" && pathname === "/webhooks/whatsapp") {
     return WEBHOOK_RATE_LIMIT;
   }
+
+  if (method === "POST" && pathname === "/webhooks/whatsapp/flows") return WEBHOOK_RATE_LIMIT;
 
   if (method === "POST" && pathname === "/webhooks/paystack") {
     return WEBHOOK_RATE_LIMIT;

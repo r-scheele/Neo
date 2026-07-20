@@ -1,0 +1,257 @@
+{
+  "version": "7.2",
+  "data_api_version": "3.0",
+  "routing_model": {
+    "SHOP": ["PRODUCTS"],
+    "PRODUCTS": ["CART"],
+    "CART": ["PRODUCTS", "ADDRESS"],
+    "ADDRESS": ["DELIVERY"],
+    "DELIVERY": ["PAYMENT"],
+    "PAYMENT": ["REVIEW"],
+    "REVIEW": []
+  },
+  "screens": [
+    {
+      "id": "SHOP",
+      "title": "Choose a shop",
+      "data": {
+        "query": { "type": "string", "__example__": "gadgets" },
+        "shop_warning": { "type": "string", "__example__": "Changing shops clears the products currently selected in this Flow." },
+        "shops": {
+          "type": "array",
+          "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "description": { "type": "string" } } },
+          "__example__": [{ "id": "store-1", "title": "Example Shop", "description": "Verified · 2 matching items" }]
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "Choose one shop" },
+          { "type": "TextBody", "text": "Your checkout can contain several products, but they must come from one shop." },
+          { "type": "TextCaption", "text": "${data.shop_warning}" },
+          { "type": "RadioButtonsGroup", "name": "shop_id", "label": "Shops matching ${data.query}", "required": true, "data-source": "${data.shops}" },
+          {
+            "type": "Footer",
+            "label": "View products",
+            "on-click-action": { "name": "data_exchange", "payload": { "shop_id": "${form.shop_id}" } }
+          }
+        ]
+      }
+    },
+    {
+      "id": "PRODUCTS",
+      "title": "Choose a product",
+      "data": {
+        "flow_session_id": { "type": "string", "__example__": "session-1" },
+        "shop_id": { "type": "string", "__example__": "store-1" },
+        "products": {
+          "type": "array",
+          "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "description": { "type": "string" } } },
+          "__example__": [{ "id": "variant-1", "title": "Example product", "description": "₦10,000 · 4 available" }]
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "Products from this shop" },
+          { "type": "RadioButtonsGroup", "name": "product_variant_id", "label": "In-stock products", "required": true, "data-source": "${data.products}" },
+          { "type": "TextInput", "name": "quantity", "label": "Quantity", "input-type": "number", "required": true },
+          {
+            "type": "Footer",
+            "label": "Add to cart",
+            "on-click-action": { "name": "data_exchange", "payload": { "product_variant_id": "${form.product_variant_id}", "quantity": "${form.quantity}" } }
+          }
+        ]
+      }
+    },
+    {
+      "id": "CART",
+      "title": "Your cart",
+      "data": {
+        "flow_session_id": { "type": "string", "__example__": "session-1" },
+        "shop_id": { "type": "string", "__example__": "store-1" },
+        "subtotal": { "type": "string", "__example__": "₦20,000" },
+        "cart_items": {
+          "type": "array",
+          "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "description": { "type": "string" } } },
+          "__example__": [{ "id": "variant-1", "title": "2 × Example product", "description": "₦20,000" }]
+        },
+        "cart_actions": {
+          "type": "array",
+          "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" } } },
+          "__example__": [{ "id": "checkout", "title": "Checkout · ₦20,000" }, { "id": "add_more", "title": "Add another product" }]
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "One-shop cart" },
+          { "type": "RadioButtonsGroup", "name": "cart_action", "label": "${data.subtotal}", "required": true, "data-source": "${data.cart_actions}" },
+          {
+            "type": "Footer",
+            "label": "Continue",
+            "on-click-action": { "name": "data_exchange", "payload": { "cart_action": "${form.cart_action}" } }
+          }
+        ]
+      }
+    },
+    {
+      "id": "ADDRESS",
+      "title": "Delivery address",
+      "data": { "flow_session_id": { "type": "string", "__example__": "session-1" } },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "Where should we deliver?" },
+          { "type": "TextInput", "name": "recipient_name", "label": "Recipient name", "required": true },
+          { "type": "TextInput", "name": "line1", "label": "Street address", "required": true },
+          { "type": "TextInput", "name": "line2", "label": "Address line 2 (optional)" },
+          { "type": "TextInput", "name": "city", "label": "City or area", "required": true },
+          { "type": "TextInput", "name": "state", "label": "State", "required": true },
+          { "type": "TextInput", "name": "landmark", "label": "Landmark (optional)" },
+          {
+            "type": "Dropdown",
+            "name": "delivery_window",
+            "label": "Preferred delivery time",
+            "required": true,
+            "data-source": [
+              { "id": "earliest_available", "title": "Earliest available" },
+              { "id": "morning", "title": "Morning (8am-12pm)" },
+              { "id": "afternoon", "title": "Afternoon (12pm-5pm)" },
+              { "id": "evening", "title": "Evening (5pm-8pm)" }
+            ]
+          },
+          { "type": "TextArea", "name": "delivery_instructions", "label": "Delivery instructions (optional)" },
+          {
+            "type": "Footer",
+            "label": "Get delivery quote",
+            "on-click-action": {
+              "name": "data_exchange",
+              "payload": {
+                "recipient_name": "${form.recipient_name}", "line1": "${form.line1}", "line2": "${form.line2}",
+                "city": "${form.city}", "state": "${form.state}", "country": "Nigeria", "landmark": "${form.landmark}",
+                "delivery_window": "${form.delivery_window}", "delivery_instructions": "${form.delivery_instructions}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "DELIVERY",
+      "title": "Delivery",
+      "data": {
+        "flow_type": { "type": "string", "__example__": "buyer_checkout" }, "flow_key": { "type": "string", "__example__": "buyer_checkout" },
+        "flow_version": { "type": "string", "__example__": "1" }, "screen": { "type": "string", "__example__": "REVIEW" },
+        "flow_session_id": { "type": "string", "__example__": "session-1" }, "store_id": { "type": "string", "__example__": "store-1" },
+        "items_json": { "type": "string", "__example__": "[{\"productVariantId\":\"variant-1\",\"quantity\":1}]" },
+        "recipient_name": { "type": "string", "__example__": "Ada Buyer" }, "line1": { "type": "string", "__example__": "1 Buyer Street" },
+        "line2": { "type": "string", "__example__": "" }, "city": { "type": "string", "__example__": "Lekki" }, "state": { "type": "string", "__example__": "Lagos" },
+        "country": { "type": "string", "__example__": "Nigeria" }, "landmark": { "type": "string", "__example__": "" },
+        "delivery_instructions": { "type": "string", "__example__": "" }, "delivery_window": { "type": "string", "__example__": "afternoon" },
+        "payment_method": { "type": "string", "__example__": "bank_transfer" },
+        "quote_provider": { "type": "string", "__example__": "sendbox" }, "quote_provider_reference": { "type": "string", "__example__": "quote-1" },
+        "quote_service": { "type": "string", "__example__": "Standard" }, "quote_fee": { "type": "string", "__example__": "250000" },
+        "quote_currency": { "type": "string", "__example__": "NGN" }, "quote_delivery_window": { "type": "string", "__example__": "2-4 business days" },
+        "quote_pickup_address_id": { "type": "string", "__example__": "address-1" }, "quote_expires_at": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
+        "delivery_summary": { "type": "string", "__example__": "₦2,500" }, "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "Current delivery quote" },
+          { "type": "TextBody", "text": "${data.delivery_summary} · ${data.quote_delivery_window}" },
+          { "type": "TextCaption", "text": "Quote expires at ${data.quote_expiry_summary}. No rider is booked by continuing." },
+          {
+            "type": "Footer", "label": "Use this quote",
+            "on-click-action": { "name": "data_exchange", "payload": {
+              "recipient_name": "${data.recipient_name}", "line1": "${data.line1}", "line2": "${data.line2}", "city": "${data.city}", "state": "${data.state}",
+              "country": "${data.country}", "landmark": "${data.landmark}", "delivery_instructions": "${data.delivery_instructions}", "delivery_window": "${data.delivery_window}"
+            } }
+          }
+        ]
+      }
+    },
+    {
+      "id": "PAYMENT",
+      "title": "Payment",
+      "data": {
+        "flow_type": { "type": "string", "__example__": "buyer_checkout" }, "flow_key": { "type": "string", "__example__": "buyer_checkout" },
+        "flow_version": { "type": "string", "__example__": "1" }, "screen": { "type": "string", "__example__": "REVIEW" },
+        "flow_session_id": { "type": "string", "__example__": "session-1" }, "store_id": { "type": "string", "__example__": "store-1" },
+        "items_json": { "type": "string", "__example__": "[{\"productVariantId\":\"variant-1\",\"quantity\":1}]" },
+        "recipient_name": { "type": "string", "__example__": "Ada Buyer" }, "line1": { "type": "string", "__example__": "1 Buyer Street" },
+        "line2": { "type": "string", "__example__": "" }, "city": { "type": "string", "__example__": "Lekki" }, "state": { "type": "string", "__example__": "Lagos" },
+        "country": { "type": "string", "__example__": "Nigeria" }, "landmark": { "type": "string", "__example__": "" },
+        "delivery_instructions": { "type": "string", "__example__": "" }, "delivery_window": { "type": "string", "__example__": "afternoon" },
+        "payment_method": { "type": "string", "__example__": "bank_transfer" },
+        "quote_provider": { "type": "string", "__example__": "sendbox" }, "quote_provider_reference": { "type": "string", "__example__": "quote-1" },
+        "quote_service": { "type": "string", "__example__": "Standard" }, "quote_fee": { "type": "string", "__example__": "250000" },
+        "quote_currency": { "type": "string", "__example__": "NGN" }, "quote_delivery_window": { "type": "string", "__example__": "2-4 business days" },
+        "quote_pickup_address_id": { "type": "string", "__example__": "address-1" }, "quote_expires_at": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "Choose how to pay" },
+          { "type": "RadioButtonsGroup", "name": "payment_method", "label": "Payment method", "required": true, "data-source": [{ "id": "bank_transfer", "title": "Pay with bank transfer" }] },
+          { "type": "TextCaption", "text": "Never enter card, bank-login, PIN, or OTP details. Neo sends the temporary provider account after order confirmation." },
+          {
+            "type": "Footer", "label": "Review checkout",
+            "on-click-action": { "name": "data_exchange", "payload": {
+              "recipient_name": "${data.recipient_name}", "line1": "${data.line1}", "line2": "${data.line2}", "city": "${data.city}", "state": "${data.state}",
+              "country": "${data.country}", "landmark": "${data.landmark}", "delivery_instructions": "${data.delivery_instructions}", "delivery_window": "${data.delivery_window}",
+              "payment_method": "${form.payment_method}"
+            } }
+          }
+        ]
+      }
+    },
+    {
+      "id": "REVIEW",
+      "title": "Review checkout",
+      "terminal": true,
+      "success": true,
+      "data": {
+        "flow_token": { "type": "string", "__example__": "wft1.token" }, "flow_type": { "type": "string", "__example__": "buyer_checkout" },
+        "flow_key": { "type": "string", "__example__": "buyer_checkout" }, "flow_version": { "type": "string", "__example__": "1" },
+        "screen": { "type": "string", "__example__": "REVIEW" }, "flow_session_id": { "type": "string", "__example__": "session-1" },
+        "store_id": { "type": "string", "__example__": "store-1" }, "items_json": { "type": "string", "__example__": "[{\"productVariantId\":\"variant-1\",\"quantity\":1}]" },
+        "recipient_name": { "type": "string", "__example__": "Ada Buyer" }, "line1": { "type": "string", "__example__": "1 Buyer Street" },
+        "line2": { "type": "string", "__example__": "" }, "city": { "type": "string", "__example__": "Lekki" }, "state": { "type": "string", "__example__": "Lagos" },
+        "country": { "type": "string", "__example__": "Nigeria" }, "landmark": { "type": "string", "__example__": "" },
+        "delivery_instructions": { "type": "string", "__example__": "" }, "delivery_window": { "type": "string", "__example__": "afternoon" },
+        "payment_method": { "type": "string", "__example__": "bank_transfer" }, "quote_provider": { "type": "string", "__example__": "sendbox" },
+        "quote_provider_reference": { "type": "string", "__example__": "quote-1" }, "quote_service": { "type": "string", "__example__": "Standard" },
+        "quote_fee": { "type": "string", "__example__": "250000" }, "quote_currency": { "type": "string", "__example__": "NGN" },
+        "quote_delivery_window": { "type": "string", "__example__": "2-4 business days" }, "quote_pickup_address_id": { "type": "string", "__example__": "address-1" },
+        "quote_expires_at": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }, "shop_summary": { "type": "string", "__example__": "Example Shop" },
+        "cart_summary": { "type": "string", "__example__": "1 × Example product" }, "subtotal_summary": { "type": "string", "__example__": "₦10,000" },
+        "delivery_summary": { "type": "string", "__example__": "₦2,500" }, "total_summary": { "type": "string", "__example__": "₦12,500" },
+        "address_summary": { "type": "string", "__example__": "1 Buyer Street, Lekki, Lagos" }, "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "${data.shop_summary}" },
+          { "type": "TextBody", "text": "${data.cart_summary}" },
+          { "type": "TextBody", "text": "Items ${data.subtotal_summary}\nDelivery ${data.delivery_summary}\nTotal ${data.total_summary}" },
+          { "type": "TextBody", "text": "Deliver to ${data.address_summary}" },
+          { "type": "TextCaption", "text": "This review creates no order or payment. Confirm the exact order in chat after closing this Flow." },
+          {
+            "type": "Footer", "label": "Continue to confirmation",
+            "on-click-action": { "name": "complete", "payload": {
+              "flow_token": "${data.flow_token}", "flow_type": "buyer_checkout", "flow_key": "buyer_checkout", "flow_version": "1", "screen": "REVIEW",
+              "flow_session_id": "${data.flow_session_id}", "store_id": "${data.store_id}", "items_json": "${data.items_json}",
+              "recipient_name": "${data.recipient_name}", "line1": "${data.line1}", "line2": "${data.line2}", "city": "${data.city}", "state": "${data.state}",
+              "country": "${data.country}", "landmark": "${data.landmark}", "delivery_instructions": "${data.delivery_instructions}", "delivery_window": "${data.delivery_window}",
+              "payment_method": "bank_transfer", "quote_provider": "${data.quote_provider}", "quote_provider_reference": "${data.quote_provider_reference}",
+              "quote_service": "${data.quote_service}", "quote_fee": "${data.quote_fee}", "quote_currency": "${data.quote_currency}",
+              "quote_delivery_window": "${data.quote_delivery_window}", "quote_pickup_address_id": "${data.quote_pickup_address_id}", "quote_expires_at": "${data.quote_expires_at}"
+            } }
+          }
+        ]
+      }
+    }
+  ]
+}

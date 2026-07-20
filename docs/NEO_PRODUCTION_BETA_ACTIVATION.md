@@ -12,8 +12,9 @@ Do not paste secrets into chat, tickets, screenshots or this repository. Put the
 
 - A Meta Business portfolio and WABA that have completed the business/phone review needed for production messaging.
 - `META_APP_ID`, `META_APP_SECRET`, a long-lived system-user `META_WHATSAPP_ACCESS_TOKEN`, `META_WHATSAPP_BUSINESS_ACCOUNT_ID`, `META_WHATSAPP_PHONE_NUMBER_ID` and `META_WHATSAPP_WEBHOOK_VERIFY_TOKEN`.
-- Permission for Neo to create/update and publish the three assets with `npm run meta:commerce:setup -- --publish`.
-- The resulting published IDs for `META_WHATSAPP_ADDRESS_FLOW_ID`, `META_WHATSAPP_PAYMENT_FLOW_ID` and `META_WHATSAPP_VERIFICATION_FLOW_ID`.
+- Permission for Neo to create/update and publish the four assets with `npm run meta:commerce:setup -- --publish`.
+- The resulting published IDs for `META_WHATSAPP_ADDRESS_FLOW_ID`, `META_WHATSAPP_PAYMENT_FLOW_ID`, `META_WHATSAPP_VERIFICATION_FLOW_ID`, and `META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID`.
+- A generated Flow endpoint RSA key pair: register only its public key with Meta, store `META_WHATSAPP_FLOW_PRIVATE_KEY` and any `META_WHATSAPP_FLOW_PRIVATE_KEY_PASSPHRASE` in the production secret manager, and certify encrypted exchange plus key rotation against `https://api.shopwithneo.com/webhooks/whatsapp/flows`.
 - One approved canary recipient in `META_WHATSAPP_TEST_RECIPIENT_PHONE`, the exact tester phone allowlist, and any approved templates required outside the 24-hour customer-service window.
 - A non-secret `META_CREDENTIAL_VERSION` rotation label.
 
@@ -100,6 +101,9 @@ LOGISTICS_PROVIDER=sendbox
 META_WHATSAPP_ADDRESS_FLOW_ID=<published-id>
 META_WHATSAPP_PAYMENT_FLOW_ID=<published-id>
 META_WHATSAPP_VERIFICATION_FLOW_ID=<published-id>
+META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID=<published-id>
+META_WHATSAPP_FLOW_PRIVATE_KEY=<secret-pem>
+WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED=false
 ```
 
 Keep `PAYOUT_TRANSFERS_ENABLED=false` and `PAYMENT_REFUNDS_ENABLED=false` until their exact live certification records are present. Enable each only for its scheduled drill and leave the closed-beta phone boundary in place.
@@ -108,7 +112,7 @@ Keep `PAYOUT_TRANSFERS_ENABLED=false` and `PAYMENT_REFUNDS_ENABLED=false` until 
 
 1. Load secrets, run `npm run env:check`, deploy migrations and verify `/health/providers` is fail-closed for every uncertified live target.
 2. Run the safe provider canaries for Meta, payment, identity, logistics and object storage. Merge reviewed callback/timeout/rotation/outage/recovery evidence and record exact certifications.
-3. Create/update/publish the three Meta assets, store their IDs, redeploy and complete each Flow on the named physical devices.
+3. Create/update/publish the four Meta assets, register the buyer-checkout endpoint/public key, store their IDs, redeploy with the checkout flag still off, and complete each Flow on the named physical devices. Enable buyer checkout only after its encrypted endpoint, fallback, expiry, replay, and no-write-before-confirmation drills pass.
 4. Seller creates a workspace/product, completes NIN verification in Flow, resolves and explicitly confirms the payout account, and passes operations payout-recipient review.
 5. Buyer discovers the real product, sends static location if desired, completes delivery details and payment method, reviews the exact order and confirms once.
 6. Buyer pays the exact Paystack temporary account. Verify the signed webhook, captured ledger allocation and order state before booking delivery.

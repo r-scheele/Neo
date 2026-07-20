@@ -27,6 +27,7 @@ export type RuntimeEnv = {
   PAYMENT_REFUNDS_ENABLED?: boolean;
   ASSISTANT_DIALOGUE_POLICY_ENABLED?: boolean;
   ASSISTANT_GROUNDED_RESPONSE_ENABLED?: boolean;
+  WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED?: boolean;
   RETENTION_SELLER_ATTENTION_ENABLED?: boolean;
   RETENTION_POST_PURCHASE_ENABLED?: boolean;
   RETENTION_REORDER_ENABLED?: boolean;
@@ -71,6 +72,9 @@ export type RuntimeEnv = {
   META_WHATSAPP_ADDRESS_FLOW_ID?: string;
   META_WHATSAPP_PAYMENT_FLOW_ID?: string;
   META_WHATSAPP_VERIFICATION_FLOW_ID?: string;
+  META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID?: string;
+  META_WHATSAPP_FLOW_PRIVATE_KEY?: string;
+  META_WHATSAPP_FLOW_PRIVATE_KEY_PASSPHRASE?: string;
   DOJAH_APP_ID?: string;
   DOJAH_PRIVATE_KEY?: string;
   DOJAH_API_BASE_URL?: string;
@@ -144,6 +148,9 @@ const OPTIONAL_STRING_FIELDS = [
   "META_WHATSAPP_ADDRESS_FLOW_ID",
   "META_WHATSAPP_PAYMENT_FLOW_ID",
   "META_WHATSAPP_VERIFICATION_FLOW_ID",
+  "META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID",
+  "META_WHATSAPP_FLOW_PRIVATE_KEY",
+  "META_WHATSAPP_FLOW_PRIVATE_KEY_PASSPHRASE",
   "DOJAH_APP_ID",
   "DOJAH_PRIVATE_KEY",
   "PAYSTACK_SECRET_KEY",
@@ -225,6 +232,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const paymentRefundsEnabled = readBoolean(source.PAYMENT_REFUNDS_ENABLED, false, "PAYMENT_REFUNDS_ENABLED", issues);
   const assistantDialoguePolicyEnabled = readBoolean(source.ASSISTANT_DIALOGUE_POLICY_ENABLED, true, "ASSISTANT_DIALOGUE_POLICY_ENABLED", issues);
   const assistantGroundedResponseEnabled = readBoolean(source.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false, "ASSISTANT_GROUNDED_RESPONSE_ENABLED", issues);
+  const whatsappBuyerCheckoutFlowEnabled = readBoolean(source.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, false, "WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED", issues);
   const retentionSellerAttentionEnabled = readBoolean(source.RETENTION_SELLER_ATTENTION_ENABLED, false, "RETENTION_SELLER_ATTENTION_ENABLED", issues);
   const retentionPostPurchaseEnabled = readBoolean(source.RETENTION_POST_PURCHASE_ENABLED, false, "RETENTION_POST_PURCHASE_ENABLED", issues);
   const retentionReorderEnabled = readBoolean(source.RETENTION_REORDER_ENABLED, false, "RETENTION_REORDER_ENABLED", issues);
@@ -257,6 +265,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     PAYMENT_REFUNDS_ENABLED: paymentRefundsEnabled,
     ASSISTANT_DIALOGUE_POLICY_ENABLED: assistantDialoguePolicyEnabled,
     ASSISTANT_GROUNDED_RESPONSE_ENABLED: assistantGroundedResponseEnabled,
+    WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED: whatsappBuyerCheckoutFlowEnabled,
     RETENTION_SELLER_ATTENTION_ENABLED: retentionSellerAttentionEnabled,
     RETENTION_POST_PURCHASE_ENABLED: retentionPostPurchaseEnabled,
     RETENTION_REORDER_ENABLED: retentionReorderEnabled,
@@ -293,6 +302,15 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   }
   if (env.META_WHATSAPP_VERIFICATION_FLOW_ID && !env.AUTH_SESSION_SECRET) {
     issues.push("META_WHATSAPP_VERIFICATION_FLOW_ID requires AUTH_SESSION_SECRET so seller-identity Flow tokens are authenticated.");
+  }
+  if (env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID && !env.AUTH_SESSION_SECRET) {
+    issues.push("META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID requires AUTH_SESSION_SECRET so buyer-checkout Flow tokens are authenticated.");
+  }
+  if (env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED) {
+    if (!env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID) issues.push("WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED requires META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID.");
+    if (!env.META_WHATSAPP_FLOW_PRIVATE_KEY) issues.push("WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED requires META_WHATSAPP_FLOW_PRIVATE_KEY.");
+    if (!env.META_APP_SECRET) issues.push("WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED requires META_APP_SECRET for endpoint signature verification.");
+    if (!env.AUTH_SESSION_SECRET) issues.push("WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED requires AUTH_SESSION_SECRET.");
   }
 
   if (appEnv === "production" && env.AUTOMATED_COMMERCE_WRITES_ENABLED

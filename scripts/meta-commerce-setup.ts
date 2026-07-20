@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import { openDatabase, runMigrations } from "../src/db";
-import { readEnv } from "../src/env";
+import { apiUrl, readEnv } from "../src/env";
 import { createMetaCatalogProviderFromEnv, syncMetaCommerceCatalog } from "../src/meta-commerce";
 import { assertProviderCertification, providerCertificationGate, providerCertificationTargetsFromEnv } from "../src/provider-certification";
 
@@ -29,12 +29,16 @@ if (!catalogOnly) {
     { envKey: "META_WHATSAPP_ADDRESS_FLOW_ID", name: "Neo delivery address", category: "OTHER", path: "assets/whatsapp-flows/address-capture.json" },
     { envKey: "META_WHATSAPP_PAYMENT_FLOW_ID", name: "Neo payment method", category: "OTHER", path: "assets/whatsapp-flows/payment-method.json" },
     { envKey: "META_WHATSAPP_VERIFICATION_FLOW_ID", name: "Neo seller verification", category: "SIGN_UP", path: "assets/whatsapp-flows/seller-verification.json" },
+    { envKey: "META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID", name: "Neo buyer checkout", category: "OTHER", path: "assets/whatsapp-flows/buyer-checkout.json", endpointPath: "/webhooks/whatsapp/flows" },
   ] as const;
 
   for (const flow of flows) {
     const configuredId = env[flow.envKey];
     const existing = configuredId ? { id: configuredId } : await findFlow(wabaId, flow.name);
     const flowId = existing?.id ?? (await graph(`/${wabaId}/flows`, { method: "POST", form: { name: flow.name, categories: JSON.stringify([flow.category]) } })).id;
+    if ("endpointPath" in flow) {
+      await graph(`/${flowId}`, { method: "POST", form: { endpoint_uri: new URL(flow.endpointPath, apiUrl(env)).toString() } });
+    }
     const json = await readFile(resolve(process.cwd(), flow.path));
     const form = new FormData();
     form.set("name", "flow.json");

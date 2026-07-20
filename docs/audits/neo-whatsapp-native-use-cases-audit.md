@@ -53,6 +53,6 @@ The durable record keeps consent time, provider, opaque provider reference, HMAC
 
 1. Supply the named live credentials, contracts, tester identities, products, routes and funded balances in `docs/NEO_PRODUCTION_BETA_ACTIVATION.md`.
 2. Run migrations and deploy with every provider delivery mode set to `outbox`.
-3. Generate, validate and publish the three Meta Flow assets; record their IDs.
+3. Generate, validate and publish the four Meta Flow assets; register the buyer-checkout endpoint/public key and record all IDs.
 4. Run and record the exact Meta, payment, identity, logistics, object-storage and payout certification evidence.
 5. Execute one capped real-money buyer-to-seller canary, including delivery completion and seller payout, then reconcile every provider/internal balance before adding more testers.

@@ -3,6 +3,10 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
+  BUYER_CHECKOUT_FLOW_CONTRACT,
+  BUYER_CHECKOUT_FLOW_KEY,
+  BUYER_CHECKOUT_FLOW_SCREENS,
+  BUYER_CHECKOUT_FLOW_VERSION,
   DELIVERY_ADDRESS_FLOW_CONTRACT,
   DELIVERY_ADDRESS_FLOW_KEY,
   DELIVERY_ADDRESS_FLOW_START_SCREEN,
@@ -16,6 +20,7 @@ import {
   SELLER_IDENTITY_FLOW_START_SCREEN,
   SELLER_IDENTITY_FLOW_VERSION,
   validateDeliveryAddressFlowResponse,
+  validateBuyerCheckoutFlowResponse,
   validatePaymentMethodFlowResponse,
   validateSellerIdentityFlowResponse,
   whatsappFlowContract,
@@ -94,6 +99,62 @@ test("payment-method Meta asset matches the immutable runtime contract", () => {
     screen: PAYMENT_METHOD_FLOW_START_SCREEN,
     payment_method: "${form.payment_method}",
   });
+});
+
+test("buyer-checkout Meta asset matches the signed dynamic runtime contract", () => {
+  const assetText = readFileSync(new URL("../assets/whatsapp-flows/buyer-checkout.json", import.meta.url), "utf8");
+  const asset = JSON.parse(assetText) as {
+    version: string;
+    data_api_version: string;
+    routing_model: Record<string, string[]>;
+    screens: Array<{ id: string; terminal?: boolean; layout: { children: Array<Record<string, unknown>> } }>;
+  };
+  assert.equal(BUYER_CHECKOUT_FLOW_CONTRACT.version, BUYER_CHECKOUT_FLOW_VERSION);
+  assert.equal(BUYER_CHECKOUT_FLOW_CONTRACT.tokenTtlSeconds, 1_800);
+  assert.equal(asset.version, "7.2");
+  assert.equal(asset.data_api_version, "3.0");
+  assert.deepEqual(asset.screens.map((screen) => screen.id), [...BUYER_CHECKOUT_FLOW_SCREENS]);
+  assert.deepEqual(Object.keys(asset.routing_model), [...BUYER_CHECKOUT_FLOW_SCREENS]);
+  assert.equal(asset.screens.at(-1)?.terminal, true);
+  const reviewFooter = asset.screens.at(-1)?.layout.children.find((child) => child.type === "Footer") as { "on-click-action"?: { name?: string; payload?: Record<string, unknown> } } | undefined;
+  assert.equal(reviewFooter?.["on-click-action"]?.name, "complete");
+  assert.equal(reviewFooter?.["on-click-action"]?.payload?.flow_type, BUYER_CHECKOUT_FLOW_KEY);
+  assert.equal(reviewFooter?.["on-click-action"]?.payload?.payment_method, "bank_transfer");
+  const fieldNames = asset.screens.flatMap((screen) => screen.layout.children.map((child) => String(child.name ?? ""))).filter(Boolean);
+  assert.doesNotMatch(fieldNames.join(" "), /card.?number|cvv|bank.?login|\botp\b/i);
+});
+
+test("buyer-checkout completion contract rejects unsupported methods and injected authority fields", () => {
+  const valid = {
+    flow_type: BUYER_CHECKOUT_FLOW_KEY,
+    flow_token: "signed-checkout-token",
+    flow_session_id: "flow-session",
+    store_id: "store-one",
+    items_json: JSON.stringify([{ productVariantId: "variant-one", quantity: 1 }]),
+    recipient_name: "Ada Buyer",
+    line1: "1 Buyer Street",
+    city: "Lekki",
+    state: "Lagos",
+    country: "Nigeria",
+    delivery_window: "earliest_available",
+    payment_method: "bank_transfer",
+    quote_provider: "mock",
+    quote_provider_reference: "quote-one",
+    quote_service: "Standard",
+    quote_fee: "250000",
+    quote_currency: "NGN",
+    quote_delivery_window: "Tomorrow",
+    quote_pickup_address_id: "pickup-one",
+    quote_expires_at: "2026-07-20T18:00:00.000Z",
+  };
+  assert.equal(validateBuyerCheckoutFlowResponse(valid).response.payment_method, "bank_transfer");
+  for (const response of [
+    { ...valid, payment_method: "card" },
+    { ...valid, order_id: "order-other" },
+    { ...valid, items_json: JSON.stringify([{ productVariantId: "variant-one", quantity: 0 }]) },
+  ]) {
+    assert.throws(() => validateBuyerCheckoutFlowResponse(response), WhatsAppFlowContractError);
+  }
 });
 
 test("delivery-address Flow response validation normalizes the versioned contract and the published legacy key", () => {

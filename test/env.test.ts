@@ -27,6 +27,7 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.PAYMENT_REFUNDS_ENABLED, false);
   assert.equal(env.ASSISTANT_DIALOGUE_POLICY_ENABLED, true);
   assert.equal(env.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false);
+  assert.equal(env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, false);
   assert.equal(isFullyMocked(env), true);
 });
 
@@ -59,6 +60,26 @@ test("requires authenticated tokens whenever the payment-method Flow is configur
     readEnv({ META_WHATSAPP_PAYMENT_FLOW_ID: "published-payment-flow", AUTH_SESSION_SECRET: "payment-flow-signing-secret" }).META_WHATSAPP_PAYMENT_FLOW_ID,
     "published-payment-flow",
   );
+});
+
+test("keeps buyer checkout Flow disabled by default and requires its signed encrypted endpoint configuration", () => {
+  assert.throws(
+    () => readEnv({ WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED: "true" }),
+    (error) => error instanceof EnvError
+      && error.message.includes("META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID")
+      && error.message.includes("META_WHATSAPP_FLOW_PRIVATE_KEY")
+      && error.message.includes("META_APP_SECRET")
+      && error.message.includes("AUTH_SESSION_SECRET"),
+  );
+  const env = readEnv({
+    WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED: "true",
+    META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID: "published-buyer-checkout-flow",
+    META_WHATSAPP_FLOW_PRIVATE_KEY: "test-private-key",
+    META_APP_SECRET: "test-meta-secret",
+    AUTH_SESSION_SECRET: "buyer-checkout-signing-secret",
+  });
+  assert.equal(env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, true);
+  assert.equal(env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID, "published-buyer-checkout-flow");
 });
 
 test("accepts an immutable application release label for replay evidence", () => {

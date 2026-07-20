@@ -18,14 +18,15 @@ test("OpenAPI contract covers the public HTTP boundary with stable operation IDs
   const document = createOpenApiDocument(env);
   const result = validateOpenApiDocument(document);
 
-  assert.equal(result.paths, 11);
-  assert.equal(result.operations, 12);
+  assert.equal(result.paths, 12);
+  assert.equal(result.operations, 13);
   assert.ok(result.schemas >= 10);
   assert.equal(document.jsonSchemaDialect, "https://spec.openapis.org/oas/3.1/dialect/base");
   assert.deepEqual(document.servers, [{ url: "https://api.shopwithneo.com", description: "test API origin" }]);
   assert.equal(document.paths["/health"]?.get?.operationId, "getHealth");
   assert.equal(document.paths["/webhooks/whatsapp"]?.get?.operationId, "verifyWhatsAppWebhook");
   assert.equal(document.paths["/webhooks/whatsapp"]?.post?.operationId, "receiveWhatsAppWebhook");
+  assert.equal(document.paths["/webhooks/whatsapp/flows"]?.post?.operationId, "exchangeWhatsAppFlowData");
   assert.equal(document.paths["/webhooks/paystack"]?.post?.operationId, "receivePaystackWebhook");
   assert.match(JSON.stringify(document.components.schemas.ProviderHealthResponse), /"certification":\{"type":"array"/);
 });

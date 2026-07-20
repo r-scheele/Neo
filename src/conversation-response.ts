@@ -3,7 +3,7 @@ import type { HumanSupportActionFact, OrderStatusToolFact, PrivacyDeletionAction
 import type { SellerCustomerFollowUpActionFact, SellerOrderFulfilmentActionFact, SellerProductPublicationActionFact, SellerProtectedHandoffActionFact, SellerRegistrationActionFact } from "./seller-conversation-actions";
 import { composeDomainResponse, defineDomainResponseRegistration } from "./platform/domain-response";
 
-export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v3" as const;
+export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v4" as const;
 
 export type GroundedResponsePurpose =
   | "clarification"
@@ -132,6 +132,7 @@ export type GroundedResponseNextStep =
   | "provide_product_or_browse"
   | "compare_and_select"
   | "add_catalogue_cart"
+  | "open_buyer_checkout_flow"
   | "change_search_or_browse"
   | "choose_option_or_new_search"
   | "choose_exact_product"
@@ -726,6 +727,7 @@ function composeGroundedBuyerDiscoveryResponseImpl(input:
       semanticDelta?: SemanticTurnDelta;
       policyNotice?: string;
       nativeCatalogue: boolean;
+      buyerCheckoutFlowAvailable?: boolean;
       deliveryQuoteBlocked?: boolean;
     }
   | {
@@ -815,19 +817,21 @@ function composeGroundedBuyerDiscoveryResponseImpl(input:
     const deliveryBoundary = input.deliveryQuoteBlocked
       ? " I need the exact delivery address before a courier can confirm the fee or arrival time."
       : "";
+    const flowNextStep = "Open Shop products, choose one shop, and complete the checkout review inside WhatsApp.";
     const nativeNextStep = "Open the cards to compare, add the products you want from one shop to your cart, and send the cart here.";
     const optionNextStep = "Tap below to compare and choose.";
+    const surface = input.buyerCheckoutFlowAvailable ? "flow" : input.nativeCatalogue ? "product_list" : "option_list";
     return {
       version: GROUNDED_RESPONSE_COMPOSER_VERSION,
       purpose: input.purpose,
       ...(acknowledgment ? { acknowledgment } : {}),
       groundedFacts,
       recovery: "none",
-      nextStep: input.nativeCatalogue ? "add_catalogue_cart" : "compare_and_select",
-      surface: input.nativeCatalogue ? "product_list" : "option_list",
+      nextStep: input.buyerCheckoutFlowAvailable ? "open_buyer_checkout_flow" : input.nativeCatalogue ? "add_catalogue_cart" : "compare_and_select",
+      surface,
       body: joinAcknowledgment(
         acknowledgment,
-        `I found ${resultCount} in-stock ${resultCount === 1 ? "option" : "options"}.${deliveryBoundary} ${input.nativeCatalogue ? nativeNextStep : optionNextStep}`,
+        `I found ${resultCount} in-stock ${resultCount === 1 ? "option" : "options"}.${deliveryBoundary} ${input.buyerCheckoutFlowAvailable ? flowNextStep : input.nativeCatalogue ? nativeNextStep : optionNextStep}`,
       ),
     };
   }

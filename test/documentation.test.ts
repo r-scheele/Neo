@@ -20,8 +20,8 @@ test("documentation inventory, links, anchors, diagrams, and disclosure checks p
   assert.equal(result.topics, 38);
   assert.ok(result.diagrams >= 13);
   assert.ok(result.internalLinks > 100);
-  assert.equal(result.openApiOperations, 12);
-  assert.equal(result.openApiPaths, 11);
+  assert.equal(result.openApiOperations, 13);
+  assert.equal(result.openApiPaths, 12);
 });
 
 test("documentation renders home, every deep page, and a branded 404", () => {

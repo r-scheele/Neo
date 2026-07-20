@@ -1,6 +1,6 @@
 import { apiUrl, docsUrl, publicSiteUrl, type RuntimeEnv } from "./env";
 
-export const OPENAPI_VERSION = "2026-07-16";
+export const OPENAPI_VERSION = "2026-07-20";
 
 type HttpMethod = "get" | "post";
 
@@ -43,6 +43,7 @@ const REQUIRED_PATHS = [
   "/health/providers",
   "/health/queues",
   "/webhooks/whatsapp",
+  "/webhooks/whatsapp/flows",
   "/webhooks/payout",
   "/webhooks/paystack",
   "/webhooks/flutterwave",
@@ -185,6 +186,27 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
           security: [{ MetaWebhookSignature: [] }, { NeoWhatsAppSignature: [] }],
           requestBody: requestBody("Provider-owned Meta webhook envelope. The signature is calculated over the exact raw JSON bytes.", "MetaWebhookEnvelope"),
           responses: callbackResponses(),
+        },
+      },
+      "/webhooks/whatsapp/flows": {
+        post: {
+          operationId: "exchangeWhatsAppFlowData",
+          tags: ["WhatsApp"],
+          summary: "Exchange encrypted buyer-checkout Flow data",
+          description: "Accepts Meta's signed encrypted data-exchange envelope for the default-off buyer_checkout@1 Flow. Neo decrypts and validates the request, performs authoritative read or quote work, and encrypts the response. Flow completion can stage a cart and pending confirmation only; it cannot create an order, payment, inventory reservation, or shipment.",
+          security: [{ MetaWebhookSignature: [] }],
+          requestBody: requestBody("Meta encrypted WhatsApp Flow data-exchange envelope. The signature covers the exact raw JSON bytes.", "MetaFlowDataExchangeEnvelope"),
+          responses: {
+            "200": { description: "Encrypted Flow data-exchange response.", content: { "text/plain": { schema: { type: "string", description: "Base64-encoded AES-GCM ciphertext." } } } },
+            "400": sharedError("BadRequest"),
+            "401": sharedError("Unauthorized"),
+            "421": sharedError("BadRequest"),
+            "427": sharedError("BadRequest"),
+            "432": sharedError("Unauthorized"),
+            "413": sharedError("PayloadTooLarge"),
+            "429": sharedError("RateLimited"),
+            "500": sharedError("InternalError"),
+          },
         },
       },
       "/webhooks/payout": {
@@ -382,6 +404,16 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
           additionalProperties: true,
           description: "Provider-owned Meta envelope. Neo accepts supported message and status change shapes and keeps the raw payload private.",
         },
+        MetaFlowDataExchangeEnvelope: {
+          type: "object",
+          additionalProperties: false,
+          required: ["encrypted_flow_data", "encrypted_aes_key", "initial_vector"],
+          properties: {
+            encrypted_flow_data: { type: "string", description: "Base64-encoded AES-GCM encrypted Flow request." },
+            encrypted_aes_key: { type: "string", description: "Base64-encoded RSA-OAEP encrypted session key." },
+            initial_vector: { type: "string", description: "Base64-encoded AES-GCM initialization vector." },
+          },
+        },
         PaymentWebhookEnvelope: {
           type: "object",
           properties: {
@@ -472,7 +504,7 @@ export function validateOpenApiDocument(document: OpenApiDocument): OpenApiValid
     }
   }
 
-  if (operations !== 12) issues.push(`Expected 12 documented operations, found ${operations}.`);
+  if (operations !== 13) issues.push(`Expected 13 documented operations, found ${operations}.`);
   const serialized = JSON.stringify(document);
   for (const forbidden of ["sk_live_", "sk_test_", "BEGIN PRIVATE KEY", "CLOSED_BETA_INVITE_TOKEN=", "postgres.internal"]) {
     if (serialized.includes(forbidden)) issues.push(`Potential secret-bearing OpenAPI text: ${forbidden}`);

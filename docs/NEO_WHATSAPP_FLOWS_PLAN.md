@@ -35,6 +35,7 @@ WhatsApp remains the primary client experience. Web remains a deliberate capabil
 - `seller_identity@1` is a signed, 15-minute seller/merchant-bound Flow. It collects legal name, 11-digit NIN and explicit consent only inside WhatsApp; ordinary chat is rejected and redacted.
 - Dojah is the selected NIN provider. Neo requires the provider legal name and registered phone to match the seller's verified WhatsApp identity, never requests BVN, and purges the NIN/legal name and their temporary hashes after every terminal attempt.
 - WhatsApp checkout now opens signed `payment_method@1` after address/quote staging and before the existing exact order confirmation. It accepts only `bank_transfer`, binds buyer/session/pending action/expiry, and rejects unknown methods or binding drift before domain handling. After confirmation, Neo requests Paystack Pay with Transfer instead of a hosted checkout link; the provider returns a transaction-bound temporary account, Neo sends the verified details in WhatsApp, and the signed provider webhook remains authoritative. No Meta asset was published.
+- The default-off `buyer_checkout@1` dynamic Flow is code-complete through migration `068_whatsapp_flow_runtime.sql`. It uses signed 30-minute actor/session/query bindings and the encrypted `POST /webhooks/whatsapp/flows` data-exchange endpoint for shop selection, store-scoped products and quantities, cart review, address, live quote, bank-transfer selection, and exact review. Completion stages the existing cart, accepted quote, and digest-bound pending order action only; the separate `Confirm order` action remains the sole order/payment/inventory authority. The asset is not published or enabled in production.
 - `whatsapp_flow_submissions` stores one redacted submission receipt per provider message, but it does not yet carry a general contract version, actor/subject binding, expiry, result digest, or media lifecycle.
 - Native Meta document and location messages are parsed and sent. Inbound payment documents/images are fetched with bearer authentication, size/hash checked, content-sniffed, and stored through the existing private-upload boundary.
 - A WhatsApp payment receipt is evidence only and never confirms settlement. Dispute evidence retains its existing web path until its dedicated Flow UX is implemented.
@@ -47,8 +48,8 @@ WhatsApp remains the primary client experience. Web remains a deliberate capabil
 
 | Capability | Primary surface | Retained fallback | Boundary |
 |---|---|---|---|
-| Product discovery | Native catalogue, lists, buttons, chat | Public store/product web | Backend catalogue facts remain authoritative. |
-| Variant/quantity choice | Buttons or Flow | Product/checkout web | No inventory reservation on selection alone. |
+| Product discovery | Dynamic buyer-checkout Flow, then lists/buttons/chat fallback | Native store-scoped catalogue and public store/product web | Backend catalogue facts remain authoritative; a multi-shop result chooses a shop first. |
+| Variant/quantity choice | Dynamic Flow | Store-scoped native catalogue or product/checkout web | One Flow cart contains one shop only; no inventory reservation on selection alone. |
 | Delivery address | Flow | Checkout web | Stage only; revalidate before confirmation. |
 | Delivery option | Flow or bounded buttons | Checkout/tracking web | Quote ID, amount, currency, provider, and expiry must be live facts. |
 | Checkout details | Flow | Checkout web | Flow prepares a pending action; final order confirmation remains separate. |
@@ -237,7 +238,7 @@ Run both reviews against the actual files and diff for every slice:
 
 ### WF-03 — Buyer checkout, payment-method, and review Flows
 
-**Status:** Complete for the image-backed buyer path: signed delivery details, optional location, instructions/window, payment-method approval, exact quick-reply order review, Paystack transfer instructions inside WhatsApp and provider-authoritative settlement. A separate all-in-one checkout/review Flow is not required because the current bounded surfaces preserve the same state and confirmation contract.
+**Status:** Code-complete behind `WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED=false`. Signed `buyer_checkout@1` provides a shop-first dynamic checkout with screens `SHOP`, `PRODUCTS`, `CART`, `ADDRESS`, `DELIVERY`, `PAYMENT`, and `REVIEW`; its encrypted endpoint and durable sessions are implemented, while existing address/payment Flows and store-scoped native lists remain fallbacks. Flow completion stages only the cart, quote, and pending action. The separate digest-bound `Confirm order` action preserves order/payment authority. Meta publication, exact endpoint certification, and production enablement remain blocked operational gates.
 
 **Goal:** Complete the highest-value non-media buyer tasks inside WhatsApp.
 
@@ -348,7 +349,7 @@ Run both reviews against the actual files and diff for every slice:
 
 ### WF-08 — Meta assets, certification, and controlled rollout
 
-**Status:** The setup command can create/update and explicitly publish all three assets with `--publish`; identity has an automated safe credential canary and exact certification target. Live evidence and asset IDs cannot be produced until operations supplies the required production accounts and credentials.
+**Status:** The setup command can create/update and explicitly publish all four assets with `--publish`, including the dynamic buyer-checkout endpoint URI; identity has an automated safe credential canary and exact certification target. Live evidence, Flow endpoint key registration, and asset IDs cannot be produced until operations supplies the required production accounts and credentials.
 
 **Goal:** Publish and promote each Flow independently with evidence rather than treating code completion as live readiness.
 
@@ -402,7 +403,7 @@ Product promotion requires improved or equal task completion without higher unsa
 
 ## Recommended execution order
 
-The image-backed production slice is complete in code: WF-00, native document/location transport from WF-02, the bounded buyer path in WF-03, and seller identity in WF-06. WF-08 can proceed only after the production accounts, contracts, credentials, funded balances and tester inventory in `docs/NEO_PRODUCTION_BETA_ACTIVATION.md` are supplied. WF-01, dispute-specific Flow UX in WF-04, seller onboarding/product-form UX in WF-05 and generalized fallback policy in WF-07 remain broader channel-platform work; they are not substitutes for, or blockers to, the implemented image-backed order/payment/delivery/identity path. Publishing or production rollout remains an explicitly approved operational action.
+The image-backed production slice and the default-off dynamic buyer checkout are complete in code: WF-00, native document/location transport from WF-02, `buyer_checkout@1` plus the bounded fallback path in WF-03, and seller identity in WF-06. WF-08 can proceed only after the production accounts, contracts, credentials, encryption-key registration, funded balances and tester inventory in `docs/NEO_PRODUCTION_BETA_ACTIVATION.md` are supplied. WF-01, dispute-specific Flow UX in WF-04, seller onboarding/product-form UX in WF-05 and generalized fallback policy in WF-07 remain broader channel-platform work. Publishing, endpoint registration, or production rollout remains an explicitly approved operational action.
 
 ## References
 
@@ -410,6 +411,7 @@ The image-backed production slice is complete in code: WF-00, native document/lo
 - [Meta Flow guides](https://developers.facebook.com/docs/whatsapp/flows/guides)
 - [Meta Flow response handling](https://developers.facebook.com/docs/whatsapp/flows/guides/receiveflowresponse)
 - [Meta media upload components](https://developers.facebook.com/docs/whatsapp/flows/reference/media_upload)
+- [WhatsApp Flows Tools](https://github.com/WhatsApp/WhatsApp-Flows-Tools)
 - `docs/NEO_SPEC.md`
 - `docs/ARCHITECTURE.md`
 - `docs/PROVIDER_CERTIFICATION.md`

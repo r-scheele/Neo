@@ -142,6 +142,20 @@ test("grounded composer selects the native catalogue only when that is the actua
   assert.match(response.body, /add the products you want from one shop to your cart/i);
 });
 
+test("grounded composer selects buyer checkout Flow when the dynamic surface is available", () => {
+  const response = composeGroundedBuyerDiscoveryResponse({
+    purpose: "catalogue_results",
+    query: "gadgets",
+    matches: [{ productId: "product-1", variantId: "variant-1", title: "Speaker", price: 10_000_00, availableForSale: 2 }],
+    nativeCatalogue: true,
+    buyerCheckoutFlowAvailable: true,
+  });
+
+  assert.equal(response.surface, "flow");
+  assert.equal(response.nextStep, "open_buyer_checkout_flow");
+  assert.match(response.body, /choose one shop/i);
+});
+
 test("grounded composer gives no-result recovery through one relevant browse button", () => {
   const response = composeGroundedBuyerDiscoveryResponse({
     purpose: "catalogue_no_results",

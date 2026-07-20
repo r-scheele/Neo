@@ -1,0 +1,613 @@
+import { createHash, randomUUID } from "node:crypto";
+
+import { publishedCatalogueVariant, searchPublishedProducts, type CatalogueSearchResult } from "./catalog";
+import { getMerchant } from "./commerce";
+import type { AppDatabase } from "./db";
+import type { PendingDeliveryQuote, StagedDeliveryAddress } from "./pending-actions";
+import { quotePendingOrderDelivery, type LogisticsProvider } from "./shipments";
+import {
+  BUYER_CHECKOUT_FLOW_CONTRACT,
+  BUYER_CHECKOUT_FLOW_KEY,
+  BUYER_CHECKOUT_FLOW_SCREENS,
+  BUYER_CHECKOUT_FLOW_START_SCREEN,
+  type BuyerCheckoutFlowCartItem,
+  type BuyerCheckoutFlowScreen,
+  type BuyerCheckoutFlowState,
+  type ValidatedBuyerCheckoutFlowResponse,
+  validateBuyerCheckoutFlowResponse,
+  WhatsAppFlowContractError,
+} from "./whatsapp-flow-contracts";
+import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken } from "./whatsapp-flow-token";
+import type { WhatsAppFlowEndpointRequest } from "./whatsapp-flow-endpoint";
+
+const FLOW_TENANT_ID = "neo";
+const FLOW_DOMAIN = "commerce";
+const MAX_FLOW_SHOPS = 10;
+const MAX_FLOW_PRODUCTS = 10;
+
+type BuyerCheckoutFlowSessionRow = {
+  id: string;
+  flow_key: string;
+  flow_version: string;
+  flow_token_digest: string;
+  actor_user_id: string;
+  chat_session_id: string;
+  subject_type: string;
+  subject_id: string;
+  current_screen: string;
+  state_version: number;
+  state_redacted_json: string;
+  state_digest: string;
+  result_digest: string | null;
+  status: BuyerCheckoutFlowSessionStatus;
+  last_error_code: string | null;
+  expires_at: string;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type BuyerCheckoutFlowSessionStatus = "open" | "review_ready" | "completed" | "superseded" | "expired" | "failed";
+
+export type BuyerCheckoutFlowSession = {
+  id: string;
+  flowTokenDigest: string;
+  actorUserId: string;
+  chatSessionId: string;
+  currentScreen: BuyerCheckoutFlowScreen;
+  stateVersion: number;
+  state: BuyerCheckoutFlowState;
+  stateDigest: string;
+  resultDigest?: string;
+  status: BuyerCheckoutFlowSessionStatus;
+  lastErrorCode?: string;
+  expiresAt: string;
+  completedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type BuyerCheckoutFlowLaunch = {
+  session: BuyerCheckoutFlowSession;
+  flowToken: string;
+  startScreen: BuyerCheckoutFlowScreen;
+};
+
+export type BuyerCheckoutFlowEndpointResponse = {
+  screen?: BuyerCheckoutFlowScreen;
+  data: Record<string, unknown>;
+};
+
+export class BuyerCheckoutFlowError extends Error {
+  constructor(readonly code: "not_found" | "expired" | "not_open" | "invalid_screen" | "invalid_data" | "stale_catalogue" | "quote_unavailable" | "tampered", message: string) {
+    super(message);
+    this.name = "BuyerCheckoutFlowError";
+  }
+}
+
+export async function createBuyerCheckoutFlowSession(
+  db: AppDatabase,
+  input: {
+    actorUserId: string;
+    chatSessionId: string;
+    query: string;
+    tokenSecret: string;
+    recoveryItems?: BuyerCheckoutFlowCartItem[];
+    now?: string;
+  },
+): Promise<BuyerCheckoutFlowLaunch> {
+  const now = input.now ?? new Date().toISOString();
+  const expiresAt = new Date(Date.parse(now) + BUYER_CHECKOUT_FLOW_CONTRACT.tokenTtlSeconds * 1_000).toISOString();
+  const id = randomUUID();
+  const state: BuyerCheckoutFlowState = {
+    query: normalizedText(input.query, 240),
+    items: [],
+    ...(input.recoveryItems?.length ? { recoveryItems: normalizeItems(input.recoveryItems) } : {}),
+  };
+  const options = await currentCheckoutResults(db, state);
+  if (options.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "No current in-stock products are available for this checkout Flow.");
+  const storeIds = unique(options.map((result) => result.storeId));
+  const startScreen: BuyerCheckoutFlowScreen = storeIds.length === 1 ? "PRODUCTS" : BUYER_CHECKOUT_FLOW_START_SCREEN;
+  if (storeIds.length === 1) state.selectedStoreId = storeIds[0];
+  const flowToken = issueWhatsAppFlowToken({
+    secret: required(input.tokenSecret, "WhatsApp Flow token secret"),
+    claims: {
+      tenantId: FLOW_TENANT_ID,
+      domain: FLOW_DOMAIN,
+      flowKey: BUYER_CHECKOUT_FLOW_KEY,
+      flowVersion: BUYER_CHECKOUT_FLOW_CONTRACT.version,
+      screen: BUYER_CHECKOUT_FLOW_START_SCREEN,
+      actorUserId: input.actorUserId,
+      chatSessionId: input.chatSessionId,
+      subjectType: "flow_session",
+      subjectId: id,
+      issuedAt: now,
+      expiresAt,
+    },
+  });
+  const stateJson = JSON.stringify(state);
+  const stateDigest = digest(stateJson);
+  await db.transaction(async (transaction) => {
+    await transaction.execute(
+      "UPDATE whatsapp_flow_sessions SET status = 'superseded', updated_at = $1 WHERE chat_session_id = $2 AND flow_key = $3 AND status IN ('open', 'review_ready')",
+      [now, input.chatSessionId, BUYER_CHECKOUT_FLOW_KEY],
+    );
+    await transaction.execute(
+      `INSERT INTO whatsapp_flow_sessions
+        (id, flow_key, flow_version, flow_token_digest, actor_user_id, chat_session_id, subject_type, subject_id,
+         current_screen, state_version, state_redacted_json, state_digest, status, expires_at, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 'flow_session', $7, $8, 1, $9, $10, 'open', $11, $12, $13)`,
+      [id, BUYER_CHECKOUT_FLOW_KEY, BUYER_CHECKOUT_FLOW_CONTRACT.version, digestWhatsAppFlowToken(flowToken), input.actorUserId,
+        input.chatSessionId, id, startScreen, stateJson, stateDigest, expiresAt, now, now],
+    );
+  });
+  return { session: await getBuyerCheckoutFlowSession(db, id), flowToken, startScreen };
+}
+
+export async function processBuyerCheckoutFlowRequest(
+  db: AppDatabase,
+  input: {
+    request: WhatsAppFlowEndpointRequest;
+    tokenSecret: string;
+    logisticsProvider?: LogisticsProvider;
+    now?: string;
+  },
+): Promise<BuyerCheckoutFlowEndpointResponse> {
+  if (input.request.action === "ping") return { data: { status: "active" } };
+  if (input.request.version !== "3.0") throw new BuyerCheckoutFlowError("invalid_data", "Unsupported WhatsApp Flow endpoint version.");
+  const flowToken = required(input.request.flow_token, "buyer_checkout flow token");
+  let session = await buyerCheckoutFlowSessionByToken(db, flowToken);
+  session = await requireOpenSession(db, session, input.now);
+  verifySessionToken(session, flowToken, input.tokenSecret, input.now);
+
+  if (input.request.data?.error) return { data: { acknowledged: true } };
+  if (input.request.action === "INIT") return await initialResponse(db, session);
+  if (input.request.action === "BACK") {
+    const screen = requireCurrentScreen(session, input.request.screen);
+    return await backResponse(db, session, screen);
+  }
+  if (input.request.action !== "data_exchange") throw new BuyerCheckoutFlowError("invalid_data", "Unsupported buyer checkout Flow action.");
+
+  const screen = requireCurrentScreen(session, input.request.screen);
+  const data = input.request.data ?? {};
+  if (screen === "SHOP") {
+    const storeId = requiredString(data.shop_id, "shop_id");
+    const results = await currentCheckoutResults(db, session.state);
+    if (!results.some((result) => result.storeId === storeId)) throw new BuyerCheckoutFlowError("stale_catalogue", "The selected shop no longer has a matching in-stock product.");
+    session = await updateSession(db, session, { ...session.state, selectedStoreId: storeId, items: [], quote: undefined, addressDigest: undefined }, "PRODUCTS", "open", undefined, input.now);
+    return productsResponse(results.filter((result) => result.storeId === storeId), session);
+  }
+  if (screen === "PRODUCTS") {
+    const variantId = requiredString(data.product_variant_id, "product_variant_id");
+    const quantity = positiveInteger(data.quantity, "quantity");
+    const result = await currentVariantForSession(db, session, variantId);
+    if (!session.state.selectedStoreId || result.storeId !== session.state.selectedStoreId) throw new BuyerCheckoutFlowError("tampered", "The selected product does not belong to the active shop.");
+    if (result.availableForSale < quantity) throw new BuyerCheckoutFlowError("stale_catalogue", `${result.product.title} no longer has that quantity in stock.`);
+    const items = normalizeItems([...session.state.items.filter((item) => item.productVariantId !== variantId), { productVariantId: variantId, quantity }]);
+    session = await updateSession(db, session, { ...session.state, items, quote: undefined, addressDigest: undefined }, "CART", "open", undefined, input.now);
+    return await cartResponse(db, session);
+  }
+  if (screen === "CART") {
+    const action = requiredString(data.cart_action, "cart_action");
+    if (action === "add_more") {
+      const results = await currentCheckoutResults(db, session.state);
+      return await moveSession(db, session, "PRODUCTS", productsResponse(results.filter((result) => result.storeId === session.state.selectedStoreId), session), input.now);
+    }
+    if (action.startsWith("remove:")) {
+      const variantId = action.slice("remove:".length);
+      const items = session.state.items.filter((item) => item.productVariantId !== variantId);
+      session = await updateSession(db, session, { ...session.state, items, quote: undefined, addressDigest: undefined }, items.length ? "CART" : "PRODUCTS", "open", undefined, input.now);
+      return items.length ? await cartResponse(db, session) : productsResponse((await currentCheckoutResults(db, session.state)).filter((result) => result.storeId === session.state.selectedStoreId), session);
+    }
+    if (action !== "checkout" || session.state.items.length === 0) throw new BuyerCheckoutFlowError("invalid_data", "Choose at least one product before checkout.");
+    session = await updateSession(db, session, session.state, "ADDRESS", "open", undefined, input.now);
+    return { screen: "ADDRESS", data: { flow_session_id: session.id } };
+  }
+  if (screen === "ADDRESS") {
+    if (!input.logisticsProvider) throw new BuyerCheckoutFlowError("quote_unavailable", "A current courier quote is unavailable.");
+    const address = stagedAddress(data);
+    const items = await currentSessionItems(db, session);
+    const first = items[0];
+    if (!first) throw new BuyerCheckoutFlowError("invalid_data", "The checkout cart is empty.");
+    const merchant = await getMerchant(db, first.merchantId);
+    if (!merchant.pickupAddressId) throw new BuyerCheckoutFlowError("quote_unavailable", "The selected shop has no certified pickup address.");
+    const quote = await quotePendingOrderDelivery(db, {
+      provider: input.logisticsProvider,
+      actionReference: `buyer-checkout-flow:${session.id}:${session.stateVersion}`,
+      pickupAddressId: merchant.pickupAddressId,
+      delivery: address,
+      productVariantId: first.variant.id,
+      quantity: session.state.items[0]!.quantity,
+      items: items.map((item) => ({ productVariantId: item.variant.id, quantity: item.quantity })),
+      subtotal: items.reduce((total, item) => total + item.variant.price * item.quantity, 0),
+      currency: "NGN",
+      now: input.now,
+    });
+    const addressDigest = digestAddress(address);
+    session = await updateSession(db, session, { ...session.state, quote, addressDigest }, "DELIVERY", "open", undefined, input.now);
+    return { screen: "DELIVERY", data: completionData(session, address, quote, items) };
+  }
+  if (screen === "DELIVERY") {
+    const address = stagedAddress(data);
+    requireBoundAddress(session, address);
+    const quote = session.state.quote;
+    if (!quote || Date.parse(quote.expiresAt) <= Date.parse(input.now ?? new Date().toISOString())) throw new BuyerCheckoutFlowError("quote_unavailable", "The delivery quote expired. Return to the address screen for a new quote.");
+    session = await updateSession(db, session, session.state, "PAYMENT", "open", undefined, input.now);
+    return { screen: "PAYMENT", data: completionData(session, address, quote, await currentSessionItems(db, session)) };
+  }
+  if (screen === "PAYMENT") {
+    if (requiredString(data.payment_method, "payment_method") !== "bank_transfer") throw new BuyerCheckoutFlowError("invalid_data", "Only bank transfer is supported.");
+    const address = stagedAddress(data);
+    requireBoundAddress(session, address);
+    const quote = session.state.quote;
+    if (!quote || Date.parse(quote.expiresAt) <= Date.parse(input.now ?? new Date().toISOString())) throw new BuyerCheckoutFlowError("quote_unavailable", "The delivery quote expired. Return to the address screen for a new quote.");
+    const items = await currentSessionItems(db, session);
+    const reviewData = completionData(session, address, quote, items);
+    const resultDigest = digestReview(reviewData);
+    session = await updateSession(db, session, session.state, "REVIEW", "review_ready", resultDigest, input.now);
+    return { screen: "REVIEW", data: { ...reviewData, result_digest: resultDigest, flow_token: flowToken } };
+  }
+  throw new BuyerCheckoutFlowError("invalid_screen", "The buyer checkout Flow is already at review.");
+}
+
+export async function validateBuyerCheckoutFlowCompletion(
+  db: AppDatabase,
+  input: { response: Record<string, string>; tokenSecret: string; actorUserId: string; chatSessionId: string; now?: string },
+): Promise<{ response: ValidatedBuyerCheckoutFlowResponse; session: BuyerCheckoutFlowSession }> {
+  const validated = validateBuyerCheckoutFlowResponse(input.response).response;
+  let session = await buyerCheckoutFlowSessionByToken(db, validated.flow_token);
+  session = await requireOpenSession(db, session, input.now, true);
+  verifySessionToken(session, validated.flow_token, input.tokenSecret, input.now);
+  if (session.actorUserId !== input.actorUserId || session.chatSessionId !== input.chatSessionId || session.id !== validated.flow_session_id) {
+    throw new BuyerCheckoutFlowError("tampered", "Buyer checkout Flow ownership does not match the active conversation.");
+  }
+  if (session.status !== "review_ready" || session.currentScreen !== "REVIEW" || !session.resultDigest) throw new BuyerCheckoutFlowError("not_open", "Buyer checkout Flow is not ready for completion.");
+  if (validated.store_id !== session.state.selectedStoreId) throw new BuyerCheckoutFlowError("tampered", "Buyer checkout Flow shop changed after review.");
+  if (JSON.stringify(normalizeItems(validated.items)) !== JSON.stringify(normalizeItems(session.state.items))) throw new BuyerCheckoutFlowError("tampered", "Buyer checkout Flow items changed after review.");
+  const address = stagedAddress(validated as unknown as Record<string, unknown>);
+  requireBoundAddress(session, address);
+  const quote = session.state.quote;
+  if (!quote || !sameQuote(quote, validated)) throw new BuyerCheckoutFlowError("tampered", "Buyer checkout Flow delivery quote changed after review.");
+  const items = await currentSessionItems(db, session);
+  const reviewData = completionData(session, address, quote, items);
+  if (digestReview(reviewData) !== session.resultDigest) throw new BuyerCheckoutFlowError("tampered", "Buyer checkout Flow review no longer matches the signed session.");
+  return { response: validated, session };
+}
+
+export async function completeBuyerCheckoutFlowSession(db: AppDatabase, sessionId: string, resultDigest: string, now = new Date().toISOString()): Promise<void> {
+  const result = await db.execute(
+    "UPDATE whatsapp_flow_sessions SET status = 'completed', completed_at = $1, updated_at = $2 WHERE id = $3 AND status = 'review_ready' AND result_digest = $4",
+    [now, now, sessionId, resultDigest],
+  );
+  if (Number(result.changes) !== 1) throw new BuyerCheckoutFlowError("not_open", "Buyer checkout Flow completion was already consumed or changed.");
+}
+
+export async function getBuyerCheckoutFlowSession(db: AppDatabase, id: string): Promise<BuyerCheckoutFlowSession> {
+  const row = await db.queryOne<BuyerCheckoutFlowSessionRow>("SELECT * FROM whatsapp_flow_sessions WHERE id = $1", [id]);
+  if (!row) throw new BuyerCheckoutFlowError("not_found", "Buyer checkout Flow session was not found.");
+  return mapSession(row);
+}
+
+async function buyerCheckoutFlowSessionByToken(db: AppDatabase, token: string): Promise<BuyerCheckoutFlowSession> {
+  const row = await db.queryOne<BuyerCheckoutFlowSessionRow>("SELECT * FROM whatsapp_flow_sessions WHERE flow_token_digest = $1", [digestWhatsAppFlowToken(token)]);
+  if (!row) throw new BuyerCheckoutFlowError("not_found", "Buyer checkout Flow session was not found.");
+  return mapSession(row);
+}
+
+function verifySessionToken(session: BuyerCheckoutFlowSession, token: string, secret: string, now?: string): void {
+  verifyWhatsAppFlowToken({
+    token,
+    secret: required(secret, "WhatsApp Flow token secret"),
+    expected: {
+      tenantId: FLOW_TENANT_ID,
+      domain: FLOW_DOMAIN,
+      flowKey: BUYER_CHECKOUT_FLOW_KEY,
+      flowVersion: BUYER_CHECKOUT_FLOW_CONTRACT.version,
+      screen: BUYER_CHECKOUT_FLOW_START_SCREEN,
+      actorUserId: session.actorUserId,
+      chatSessionId: session.chatSessionId,
+      subjectType: "flow_session",
+      subjectId: session.id,
+    },
+    now: now ? new Date(now) : undefined,
+  });
+}
+
+async function requireOpenSession(db: AppDatabase, session: BuyerCheckoutFlowSession, now?: string, allowReview = false): Promise<BuyerCheckoutFlowSession> {
+  const currentTime = Date.parse(now ?? new Date().toISOString());
+  if (Date.parse(session.expiresAt) <= currentTime) {
+    await db.execute("UPDATE whatsapp_flow_sessions SET status = 'expired', updated_at = $1 WHERE id = $2 AND status IN ('open', 'review_ready')", [new Date(currentTime).toISOString(), session.id]);
+    throw new BuyerCheckoutFlowError("expired", "Buyer checkout Flow expired. Start the search again.");
+  }
+  if (session.status !== "open" && !(allowReview && session.status === "review_ready")) throw new BuyerCheckoutFlowError("not_open", "Buyer checkout Flow is no longer active.");
+  return session;
+}
+
+async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSession): Promise<BuyerCheckoutFlowEndpointResponse> {
+  const results = await currentCheckoutResults(db, session.state);
+  const shops = shopOptions(results);
+  if (shops.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "No matching products remain in stock.");
+  if (shops.length === 1) {
+    const selectedStoreId = shops[0]!.id;
+    const next = session.state.selectedStoreId === selectedStoreId ? session : await updateSession(db, session, { ...session.state, selectedStoreId, items: [] }, "PRODUCTS", "open");
+    return productsResponse(results.filter((result) => result.storeId === selectedStoreId), next);
+  }
+  return { screen: "SHOP", data: { query: session.state.query, shops, shop_warning: "" } };
+}
+
+async function backResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, current: BuyerCheckoutFlowScreen): Promise<BuyerCheckoutFlowEndpointResponse> {
+  if (current === "PRODUCTS") return await moveSession(db, session, "SHOP", {
+    screen: "SHOP",
+    data: {
+      query: session.state.query,
+      shops: shopOptions(await currentCheckoutResults(db, session.state)),
+      shop_warning: session.state.items.length ? "Changing shops clears the products currently selected in this Flow." : "",
+    },
+  });
+  if (current === "CART") return await moveSession(db, session, "PRODUCTS", productsResponse((await currentCheckoutResults(db, session.state)).filter((result) => result.storeId === session.state.selectedStoreId), session));
+  if (current === "ADDRESS") return await moveSession(db, session, "CART", await cartResponse(db, session));
+  throw new BuyerCheckoutFlowError("invalid_screen", "This checkout step cannot move back through the endpoint.");
+}
+
+function productsResponse(results: CatalogueSearchResult[], session: BuyerCheckoutFlowSession): BuyerCheckoutFlowEndpointResponse {
+  const products = results.slice(0, MAX_FLOW_PRODUCTS).map((result) => ({
+    id: result.variant.id,
+    title: result.product.title,
+    description: `${money(result.variant.price)} · ${result.variant.name} · ${result.availableForSale} available`,
+  }));
+  if (products.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "The selected shop has no matching in-stock products.");
+  return { screen: "PRODUCTS", data: { flow_session_id: session.id, shop_id: session.state.selectedStoreId, products } };
+}
+
+async function cartResponse(db: AppDatabase, session: BuyerCheckoutFlowSession): Promise<BuyerCheckoutFlowEndpointResponse> {
+  const items = await currentSessionItems(db, session);
+  const subtotal = items.reduce((total, item) => total + item.variant.price * item.quantity, 0);
+  return {
+    screen: "CART",
+    data: {
+      flow_session_id: session.id,
+      shop_id: session.state.selectedStoreId,
+      cart_items: items.map((item) => ({ id: item.variant.id, title: `${item.quantity} × ${item.product.title}`, description: money(item.variant.price * item.quantity) })),
+      cart_actions: [
+        { id: "checkout", title: `Checkout · ${money(subtotal)}` },
+        { id: "add_more", title: "Add another product" },
+        ...items.map((item) => ({ id: `remove:${item.variant.id}`, title: `Remove ${item.product.title}` })),
+      ].slice(0, 10),
+      subtotal: money(subtotal),
+    },
+  };
+}
+
+function shopOptions(results: CatalogueSearchResult[]) {
+  const groups = new Map<string, CatalogueSearchResult[]>();
+  for (const result of results) groups.set(result.storeId, [...(groups.get(result.storeId) ?? []), result]);
+  return [...groups.entries()].slice(0, MAX_FLOW_SHOPS).map(([storeId, matches]) => {
+    const first = matches[0]!;
+    const startingPrice = Math.min(...matches.map((match) => match.variant.price));
+    const verified = first.merchantVerificationStatus === "verified" ? "Verified · " : "";
+    return { id: storeId, title: first.storeName, description: `${verified}${matches.length} matching ${matches.length === 1 ? "item" : "items"} · from ${money(startingPrice)}` };
+  });
+}
+
+async function currentCheckoutResults(db: AppDatabase, state: BuyerCheckoutFlowState): Promise<CatalogueSearchResult[]> {
+  if (state.recoveryItems?.length) {
+    const current = await Promise.all(state.recoveryItems.map((item) => publishedCatalogueVariant(db, item.productVariantId)));
+    return current.filter((result): result is CatalogueSearchResult => Boolean(result));
+  }
+  return await searchPublishedProducts(db, state.query, 100);
+}
+
+async function currentVariantForSession(db: AppDatabase, session: BuyerCheckoutFlowSession, variantId: string): Promise<CatalogueSearchResult> {
+  const results = await currentCheckoutResults(db, session.state);
+  const result = results.find((candidate) => candidate.variant.id === variantId);
+  if (!result) throw new BuyerCheckoutFlowError("stale_catalogue", "The selected product is no longer available in this checkout.");
+  return result;
+}
+
+async function currentSessionItems(db: AppDatabase, session: BuyerCheckoutFlowSession) {
+  const items = [];
+  for (const selected of session.state.items) {
+    const result = await currentVariantForSession(db, session, selected.productVariantId);
+    if (result.storeId !== session.state.selectedStoreId) throw new BuyerCheckoutFlowError("tampered", "Every checkout item must belong to one shop.");
+    if (result.availableForSale < selected.quantity) throw new BuyerCheckoutFlowError("stale_catalogue", `${result.product.title} no longer has the requested quantity in stock.`);
+    items.push({ ...result, quantity: selected.quantity });
+  }
+  return items;
+}
+
+async function updateSession(
+  db: AppDatabase,
+  session: BuyerCheckoutFlowSession,
+  state: BuyerCheckoutFlowState,
+  screen: BuyerCheckoutFlowScreen,
+  status: BuyerCheckoutFlowSessionStatus,
+  resultDigest?: string,
+  now = new Date().toISOString(),
+): Promise<BuyerCheckoutFlowSession> {
+  const stateJson = JSON.stringify(state);
+  const result = await db.execute(
+    `UPDATE whatsapp_flow_sessions
+     SET current_screen = $1, state_version = state_version + 1, state_redacted_json = $2, state_digest = $3,
+       status = $4, result_digest = $5, last_error_code = NULL, updated_at = $6
+     WHERE id = $7 AND state_version = $8 AND status IN ('open', 'review_ready')`,
+    [screen, stateJson, digest(stateJson), status, resultDigest ?? null, now, session.id, session.stateVersion],
+  );
+  if (Number(result.changes) !== 1) throw new BuyerCheckoutFlowError("not_open", "Buyer checkout Flow state changed; reopen the current step.");
+  return await getBuyerCheckoutFlowSession(db, session.id);
+}
+
+async function moveSession(db: AppDatabase, session: BuyerCheckoutFlowSession, screen: BuyerCheckoutFlowScreen, response: BuyerCheckoutFlowEndpointResponse, now?: string) {
+  const updated = await updateSession(db, session, session.state, screen, "open", undefined, now);
+  return { ...response, screen, data: { ...response.data, flow_session_id: updated.id } };
+}
+
+function completionData(session: BuyerCheckoutFlowSession, address: StagedDeliveryAddress, quote: PendingDeliveryQuote, items: Awaited<ReturnType<typeof currentSessionItems>>) {
+  const itemValues = items.map((item) => ({ productVariantId: item.variant.id, quantity: item.quantity }));
+  const subtotal = items.reduce((total, item) => total + item.variant.price * item.quantity, 0);
+  return {
+    flow_type: BUYER_CHECKOUT_FLOW_KEY,
+    flow_key: BUYER_CHECKOUT_FLOW_KEY,
+    flow_version: BUYER_CHECKOUT_FLOW_CONTRACT.version,
+    screen: "REVIEW",
+    flow_session_id: session.id,
+    store_id: session.state.selectedStoreId,
+    items_json: JSON.stringify(itemValues),
+    recipient_name: address.recipientName,
+    line1: address.line1,
+    line2: address.line2 ?? "",
+    city: address.city,
+    state: address.state,
+    country: address.country,
+    landmark: address.landmark ?? "",
+    delivery_instructions: address.deliveryInstructions ?? "",
+    delivery_window: address.preferredDeliveryWindow ?? "earliest_available",
+    payment_method: "bank_transfer",
+    quote_provider: quote.provider,
+    quote_provider_reference: quote.providerReference,
+    quote_service: quote.service,
+    quote_fee: String(quote.fee),
+    quote_currency: quote.currency,
+    quote_delivery_window: quote.promisedDeliveryWindow,
+    quote_pickup_address_id: quote.pickupAddressId,
+    quote_expires_at: quote.expiresAt,
+    shop_summary: items[0]?.storeName ?? "Selected shop",
+    cart_summary: items.map((item) => `${item.quantity} × ${item.product.title}`).join("\n"),
+    subtotal_summary: money(subtotal),
+    delivery_summary: money(quote.fee),
+    total_summary: money(subtotal + quote.fee),
+    address_summary: `${address.line1}, ${address.city}, ${address.state}`,
+    quote_expiry_summary: quote.expiresAt,
+  };
+}
+
+function stagedAddress(data: Record<string, unknown>): StagedDeliveryAddress {
+  const deliveryWindow = optionalString(data.delivery_window) ?? "earliest_available";
+  if (!/^(?:earliest_available|morning|afternoon|evening)$/.test(deliveryWindow)) throw new BuyerCheckoutFlowError("invalid_data", "The selected delivery window is unsupported.");
+  return {
+    recipientName: requiredString(data.recipient_name, "recipient_name", 120),
+    phoneNumber: "[BOUND WHATSAPP PHONE]",
+    line1: requiredString(data.line1, "line1", 240),
+    ...(optionalString(data.line2, 240) ? { line2: optionalString(data.line2, 240) } : {}),
+    city: requiredString(data.city, "city", 120),
+    state: requiredString(data.state, "state", 120),
+    country: optionalString(data.country, 120) ?? "Nigeria",
+    ...(optionalString(data.landmark, 240) ? { landmark: optionalString(data.landmark, 240) } : {}),
+    ...(optionalString(data.delivery_instructions, 300) ? { deliveryInstructions: optionalString(data.delivery_instructions, 300) } : {}),
+    preferredDeliveryWindow: deliveryWindow as StagedDeliveryAddress["preferredDeliveryWindow"],
+  };
+}
+
+function requireBoundAddress(session: BuyerCheckoutFlowSession, address: StagedDeliveryAddress): void {
+  if (!session.state.addressDigest || session.state.addressDigest !== digestAddress(address)) throw new BuyerCheckoutFlowError("tampered", "The delivery address changed after the courier quote.");
+}
+
+function digestAddress(address: StagedDeliveryAddress): string {
+  const { phoneNumber: _phoneNumber, ...safeAddress } = address;
+  return digest(JSON.stringify(safeAddress));
+}
+
+function digestReview(data: Record<string, unknown>): string {
+  const allowed = Object.fromEntries(Object.entries(data).filter(([key]) => !key.endsWith("_summary") && key !== "flow_type" && key !== "flow_key" && key !== "flow_version" && key !== "screen"));
+  return digest(JSON.stringify(allowed));
+}
+
+function sameQuote(quote: PendingDeliveryQuote, response: ValidatedBuyerCheckoutFlowResponse): boolean {
+  return quote.provider === response.quote_provider
+    && quote.providerReference === response.quote_provider_reference
+    && quote.service === response.quote_service
+    && quote.fee === response.quote_fee
+    && quote.currency === response.quote_currency
+    && quote.promisedDeliveryWindow === response.quote_delivery_window
+    && quote.pickupAddressId === response.quote_pickup_address_id
+    && quote.expiresAt === response.quote_expires_at;
+}
+
+function requireScreen(value: string | undefined): BuyerCheckoutFlowScreen {
+  if (!value || !BUYER_CHECKOUT_FLOW_SCREENS.includes(value as BuyerCheckoutFlowScreen)) throw new BuyerCheckoutFlowError("invalid_screen", "Buyer checkout Flow screen is unsupported.");
+  return value as BuyerCheckoutFlowScreen;
+}
+
+function requireCurrentScreen(session: BuyerCheckoutFlowSession, value: string | undefined): BuyerCheckoutFlowScreen {
+  const screen = requireScreen(value);
+  if (screen !== session.currentScreen) throw new BuyerCheckoutFlowError("tampered", "Buyer checkout Flow step does not match the active session.");
+  return screen;
+}
+
+function normalizeItems(items: BuyerCheckoutFlowCartItem[]): BuyerCheckoutFlowCartItem[] {
+  if (items.length < 1 || items.length > MAX_FLOW_PRODUCTS) throw new BuyerCheckoutFlowError("invalid_data", "Buyer checkout Flow requires one to ten products.");
+  const normalized = new Map<string, number>();
+  for (const item of items) normalized.set(required(item.productVariantId, "Product variant id"), positiveInteger(item.quantity, "Product quantity"));
+  return [...normalized.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([productVariantId, quantity]) => ({ productVariantId, quantity }));
+}
+
+function mapSession(row: BuyerCheckoutFlowSessionRow): BuyerCheckoutFlowSession {
+  if (row.flow_key !== BUYER_CHECKOUT_FLOW_KEY || row.flow_version !== BUYER_CHECKOUT_FLOW_CONTRACT.version) throw new BuyerCheckoutFlowError("tampered", "Buyer checkout Flow contract binding is invalid.");
+  const state = JSON.parse(row.state_redacted_json) as BuyerCheckoutFlowState;
+  if (digest(row.state_redacted_json) !== row.state_digest) throw new BuyerCheckoutFlowError("tampered", "Buyer checkout Flow state digest is invalid.");
+  return {
+    id: row.id,
+    flowTokenDigest: row.flow_token_digest,
+    actorUserId: row.actor_user_id,
+    chatSessionId: row.chat_session_id,
+    currentScreen: requireScreen(row.current_screen),
+    stateVersion: Number(row.state_version),
+    state,
+    stateDigest: row.state_digest,
+    ...(row.result_digest ? { resultDigest: row.result_digest } : {}),
+    status: row.status,
+    ...(row.last_error_code ? { lastErrorCode: row.last_error_code } : {}),
+    expiresAt: row.expires_at,
+    ...(row.completed_at ? { completedAt: row.completed_at } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function digest(value: string): string {
+  return `sha256:${createHash("sha256").update(value).digest("hex")}`;
+}
+
+function unique(values: string[]): string[] {
+  return [...new Set(values)];
+}
+
+function money(minorUnits: number): string {
+  return new Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN", minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(minorUnits / 100);
+}
+
+function normalizedText(value: string, maximumLength: number): string {
+  const normalized = required(value, "Buyer checkout query").replace(/\s+/g, " ");
+  if (normalized.length > maximumLength) throw new BuyerCheckoutFlowError("invalid_data", "Buyer checkout query is too long.");
+  return normalized;
+}
+
+function positiveInteger(value: unknown, label: string): number {
+  const number = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  if (!Number.isSafeInteger(number) || Number(number) <= 0) throw new BuyerCheckoutFlowError("invalid_data", `${label} must be a positive integer.`);
+  return Number(number);
+}
+
+function requiredString(value: unknown, label: string, maximumLength = 160): string {
+  const normalized = optionalString(value, maximumLength);
+  if (!normalized) throw new BuyerCheckoutFlowError("invalid_data", `${label} is required.`);
+  return normalized;
+}
+
+function optionalString(value: unknown, maximumLength = 160): string | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string") throw new BuyerCheckoutFlowError("invalid_data", "Buyer checkout Flow field must be text.");
+  const normalized = value.trim();
+  if (!normalized) return undefined;
+  if (normalized.length > maximumLength) throw new BuyerCheckoutFlowError("invalid_data", "Buyer checkout Flow field is too long.");
+  return normalized;
+}
+
+function required(value: string | undefined, label: string): string {
+  const normalized = value?.trim();
+  if (!normalized) throw new BuyerCheckoutFlowError("invalid_data", `${label} is required.`);
+  return normalized;
+}
+
+export function isBuyerCheckoutFlowContractError(error: unknown): error is BuyerCheckoutFlowError | WhatsAppFlowContractError {
+  return error instanceof BuyerCheckoutFlowError || error instanceof WhatsAppFlowContractError;
+}

@@ -122,10 +122,13 @@ import {
 import { groupDealPageByCode, type GroupDealPage } from "./group-deals";
 import { BuyerGroupDealActionError, confirmGroupDealParticipation, stageGroupDealParticipation } from "./buyer-conversation-actions";
 import {
+  BUYER_CHECKOUT_FLOW_KEY,
+  BUYER_CHECKOUT_FLOW_START_SCREEN,
   DELIVERY_ADDRESS_FLOW_CONTRACT,
   DELIVERY_ADDRESS_FLOW_KEY,
   DELIVERY_ADDRESS_FLOW_START_SCREEN,
   isDeliveryAddressFlowKey,
+  isBuyerCheckoutFlowKey,
   isPaymentMethodFlowKey,
   isSellerIdentityFlowKey,
   PAYMENT_METHOD_FLOW_CONTRACT,
@@ -135,12 +138,18 @@ import {
   SELLER_IDENTITY_FLOW_KEY,
   SELLER_IDENTITY_FLOW_START_SCREEN,
   validateDeliveryAddressFlowResponse,
+  validateBuyerCheckoutFlowResponse,
   validatePaymentMethodFlowResponse,
   WhatsAppFlowContractError,
   type ValidatedDeliveryAddressFlowResponse,
   type ValidatedPaymentMethodFlowResponse,
   type WhatsAppFlowSubjectType,
 } from "./whatsapp-flow-contracts";
+import {
+  completeBuyerCheckoutFlowSession,
+  createBuyerCheckoutFlowSession,
+  validateBuyerCheckoutFlowCompletion,
+} from "./buyer-checkout-flow";
 import {
   digestWhatsAppFlowToken,
   issueWhatsAppFlowToken,
@@ -328,6 +337,13 @@ type BuyerDiscoveryMetadata = {
   pendingActionId?: string;
   pendingGroupDealCode?: string;
   pendingLocation?: { latitude: number; longitude: number; name?: string; address?: string };
+  mixedCartRecovery?: {
+    groups: Array<{
+      storeId: string;
+      merchantId: string;
+      items: Array<{ variantId: string; quantity: number }>;
+    }>;
+  };
 };
 
 type OrderTrackingMetadata = {
@@ -454,6 +470,8 @@ export type WhatsAppInboundWebhookEvent = {
   identityVerificationRequestId?: string;
   identityVerification?: MerchantNinVerificationOutcome;
   closedBetaInviteFingerprint?: string;
+  buyerCheckoutFlowSessionId?: string;
+  buyerCheckoutFlowResultDigest?: string;
 };
 
 export type WhatsAppInteractiveMessage =
@@ -504,6 +522,7 @@ export type WhatsAppInteractiveMessage =
       flowId: string;
       flowToken: string;
       screen: string;
+      flowAction?: "navigate" | "data_exchange";
     };
 
 export type WhatsAppOutboundMessage = {
@@ -1049,6 +1068,8 @@ export async function ingestWhatsAppWebhook(
     metaCatalogId?: string;
     addressFlowId?: string;
     paymentFlowId?: string;
+    buyerCheckoutFlowId?: string;
+    buyerCheckoutFlowEnabled?: boolean;
     verificationFlowId?: string;
     identityHashSecret?: string;
     uploadStorage?: UploadStorage;
@@ -1122,6 +1143,21 @@ export async function ingestWhatsAppWebhook(
           now,
         }),
       };
+    } else if (isBuyerCheckoutFlowKey(suppliedFlowKey)) {
+      if (!existingSession?.userId || !input.identityHashSecret) throw new WhatsAppFlowContractError("invalid_response_field", "buyer_checkout WhatsApp Flow is not bound to an active buyer session.");
+      const validated = await validateBuyerCheckoutFlowCompletion(db, {
+        response: parsedEvent.flowResponse,
+        tokenSecret: input.identityHashSecret,
+        actorUserId: existingSession.userId,
+        chatSessionId: existingSession.id,
+        now,
+      });
+      event = {
+        ...event,
+        flowResponse: parsedEvent.flowResponse,
+        buyerCheckoutFlowSessionId: validated.session.id,
+        buyerCheckoutFlowResultDigest: validated.session.resultDigest,
+      };
     } else if (!isSellerIdentityFlowKey(suppliedFlowKey)) {
       throw new WhatsAppFlowContractError("unknown_flow_key", `Unknown WhatsApp Flow key: ${suppliedFlowKey ?? "[missing]"}.`);
     }
@@ -1182,6 +1218,8 @@ export async function ingestWhatsAppWebhook(
           ? groundBuyerPostPurchaseActionPlan(planned, requestedOrderRemedy, false)
           : trackedReviewOrder
             ? groundBuyerPostPurchaseActionPlan(planned, "create_review", true)
+      : isBuyerCheckoutFlowKey(event.flowResponse?.flow_type)
+        ? groundBuyerCheckoutCompletionPlan(planned)
       : event.catalogOrder
         ? groundBuyerCheckoutActionPlan(planned, "cart")
       : event.flowResponse?.flow_type === "address" && existingSession?.state === "buyer_order_address_pending"
@@ -1604,7 +1642,7 @@ export async function ingestWhatsAppWebhook(
       && plan.action === "none"
       && !event.referredProduct
       && !event.catalogOrder
-      && !["address", "payment_method"].includes(event.flowResponse?.flow_type ?? "");
+      && !["address", "payment_method", BUYER_CHECKOUT_FLOW_KEY].includes(event.flowResponse?.flow_type ?? "");
     if (policyEligible && plan.semanticDelta) {
       const policyResult = applyBuyerDiscoveryDialoguePolicy({
         enabled: true,
@@ -1683,7 +1721,7 @@ export async function ingestWhatsAppWebhook(
       !isSellerOrders &&
       !isSellerCustomers &&
       !isOrderTracking &&
-      (Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || flowType === "payment_method" || route.intent === "buyer_discovery" || (route.intent === "unknown" && isActiveBuyerDiscovery(metadata)));
+      (Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || flowType === "payment_method" || flowType === BUYER_CHECKOUT_FLOW_KEY || route.intent === "buyer_discovery" || (route.intent === "unknown" && isActiveBuyerDiscovery(metadata)));
     const isPublicGroupDealSearch = isBuyerDiscovery && isGroupDealSearch(event.body ?? "");
     decisionTrace.requiredTools = mergeRequiredConversationTools(decisionTrace.requiredTools, [
       ...(isPublicGroupDealSearch ? ["search_active_group_deals" as const] : []),
@@ -1694,7 +1732,7 @@ export async function ingestWhatsAppWebhook(
       && (Boolean(event.referredProduct) || Boolean(metadata.buyerDiscovery?.recommendations?.length));
     const repeatsCartContext = isCartSubmissionFollowUp(event.body)
       && ["buyer_order_address_pending", "buyer_multi_item_cart_saved", "buyer_multi_item_cart_resubmit_required"].includes(existingSession?.state ?? "");
-    const hasStructuredBuyerPayload = Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || flowType === "payment_method" || repeatsCartContext;
+    const hasStructuredBuyerPayload = Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || flowType === "payment_method" || flowType === BUYER_CHECKOUT_FLOW_KEY || repeatsCartContext;
     const missingRequiredConfirmation = decisionTrace.requiresConfirmation && !decisionTrace.confirmationProvided && !requestedOrderRemedy;
     const routeNeedsClarification = !hasStructuredBuyerPayload
       && (missingRequiredConfirmation || (route.needsClarification && !buyerMessageHasCatalogueMatch && !buyerHasContextualProductMessage));
@@ -2690,6 +2728,8 @@ export async function ingestWhatsAppWebhook(
         metaCatalogId: input.metaCatalogId,
         addressFlowId: input.addressFlowId,
         paymentFlowId: input.paymentFlowId,
+        buyerCheckoutFlowId: input.buyerCheckoutFlowId,
+        buyerCheckoutFlowEnabled: input.buyerCheckoutFlowEnabled,
         flowTokenSecret: input.identityHashSecret,
         uploadStorage: input.uploadStorage,
         conversationAction: route.action,
@@ -3824,6 +3864,8 @@ async function advanceBuyerDiscovery(
     metaCatalogId?: string;
     addressFlowId?: string;
     paymentFlowId?: string;
+    buyerCheckoutFlowId?: string;
+    buyerCheckoutFlowEnabled?: boolean;
     flowTokenSecret?: string;
     uploadStorage?: UploadStorage;
     conversationAction?: ConversationAction;
@@ -4316,6 +4358,102 @@ async function advanceBuyerDiscovery(
     };
   }
 
+  const mixedCartShopId = answer?.match(/^continue_shop:(.+)$/)?.[1];
+  if (mixedCartShopId && existing?.mixedCartRecovery) {
+    const group = existing.mixedCartRecovery.groups.find((candidate) => candidate.storeId === mixedCartShopId);
+    if (!group) {
+      return {
+        buyerDiscovery: existing,
+        state: "buyer_catalog_cart_split_required",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("That shop is no longer part of this cart recovery. Reopen the products and choose again."), input.now),
+        recommendations: existing.recommendations,
+      };
+    }
+    const selectedItems: Array<{ selected: BuyerRecommendation; quantity: number }> = [];
+    for (const item of group.items) {
+      const selected = await buyerRecommendationForVariant(db, item.variantId);
+      if (!selected || selected.storeId !== group.storeId || selected.merchantId !== group.merchantId) {
+        return {
+          buyerDiscovery: existing,
+          state: "buyer_catalog_item_expired",
+          outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("At least one product from that shop is no longer available. Nothing was saved; search again for current options."), input.now),
+          recommendations: existing.recommendations,
+        };
+      }
+      selectedItems.push({ selected, quantity: item.quantity });
+    }
+    const mutated = await executeRegisteredConversationAction({
+      tool: "update_buyer_cart",
+      authorization: { kind: "verified_buyer", actorUserId: input.user.id, idempotencyKey: input.event.providerMessageId },
+      execute: async () => await replaceActiveBuyerCart(db, {
+        buyerId: input.user.id,
+        merchantId: group.merchantId,
+        sourceChannel: "whatsapp",
+        items: selectedItems.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
+      }),
+      summarize: (cart) => ({
+        authorization: { kind: "verified_buyer", chatSessionId: input.session.id, actorUserId: input.user.id, subjectBuyerId: input.user.id, idempotencyKey: input.event.providerMessageId },
+        cartId: cart.id,
+        cartVersion: cart.version,
+        merchantId: cart.merchantId,
+        status: cart.status,
+        itemCount: cart.items.reduce((sum, item) => sum + item.quantity, 0),
+        productCount: cart.items.length,
+        subtotal: cart.subtotal,
+        currency: cart.currency,
+        items: cart.items.map((item) => ({ productId: item.productId, variantId: item.productVariantId, quantity: item.quantity, unitPrice: item.unitPrice })),
+      }),
+    });
+    const cart = mutated.value;
+    if (!input.addressFlowId) {
+      return {
+        buyerDiscovery: { ...existing, mixedCartRecovery: undefined },
+        state: "buyer_address_flow_unavailable",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("Your one-shop cart is saved, but delivery address capture is temporarily unavailable. Try again shortly."), input.now),
+        recommendations: selectedItems.map((item) => item.selected),
+        cart,
+        toolExecutions: [mutated.execution],
+      };
+    }
+    const selected = selectedItems[0]!.selected;
+    const pendingCatalogOrder = {
+      cartId: cart.id,
+      cartVersion: cart.version,
+      catalogId: input.metaCatalogId ?? "seller-first-recovery",
+      retailerId: selected.variantId,
+      variantId: selected.variantId,
+      quantity: selectedItems[0]!.quantity,
+      items: selectedItems.map((item) => ({ retailerId: item.selected.variantId, variantId: item.selected.variantId, quantity: item.quantity })),
+    };
+    const recommendations = selectedItems.map((item) => item.selected);
+    const itemCount = selectedItems.reduce((total, item) => total + item.quantity, 0);
+    const body = `Continuing with ${selected.storeName}: ${itemCount} ${itemCount === 1 ? "item" : "items"}. Add the delivery address to continue.`;
+    return {
+      buyerDiscovery: { ...existing, step: "address", recommendations, selectedProductId: selected.productId, selectedVariantId: selected.variantId, pendingCatalogOrder, mixedCartRecovery: undefined },
+      state: "buyer_order_address_pending",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappFlowMessage(
+        body,
+        "Add address",
+        input.addressFlowId,
+        deliveryAddressFlowToken({
+          secret: input.flowTokenSecret,
+          session: input.session,
+          user: input.user,
+          subjectType: "cart",
+          subjectId: cart.id,
+          legacyToken: `address:${input.session.id}:${selected.variantId}`,
+          now: input.now,
+        }),
+        DELIVERY_ADDRESS_FLOW_START_SCREEN,
+        "One checkout contains products from one shop only.",
+      ), input.now),
+      recommendations,
+      selectedRecommendation: selected,
+      cart,
+      toolExecutions: [mutated.execution],
+    };
+  }
+
   if (input.event.referredProduct) {
     const referred = input.event.referredProduct;
     const variantId = (!input.metaCatalogId || referred.catalogId === input.metaCatalogId)
@@ -4368,6 +4506,167 @@ async function advanceBuyerDiscovery(
       outboundMessage: await sendSelectedProductContextMessage(db, input, selected, responseComposition?.body),
       recommendations: buyerDiscovery.recommendations,
       selectedRecommendation: selected,
+      responseComposition,
+    };
+  }
+
+  if (isBuyerCheckoutFlowKey(input.event.flowResponse?.flow_type)) {
+    const completion = validateBuyerCheckoutFlowResponse(input.event.flowResponse!).response;
+    const selectedItems: Array<{ selected: BuyerRecommendation; quantity: number }> = [];
+    for (const item of completion.items) {
+      const selected = await buyerRecommendationForVariant(db, item.productVariantId);
+      if (!selected) {
+        const body = "At least one reviewed product is no longer published and in stock. Nothing was saved; reopen the shopping Flow to review the current options.";
+        return {
+          buyerDiscovery: existing ?? { step: "results", recommendations: [] },
+          state: "buyer_checkout_flow_stale",
+          outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(body), input.now),
+        };
+      }
+      selectedItems.push({ selected, quantity: item.quantity });
+    }
+    if (new Set(selectedItems.map((item) => item.selected.storeId)).size !== 1
+      || selectedItems[0]?.selected.storeId !== completion.store_id
+      || new Set(selectedItems.map((item) => item.selected.merchantId)).size !== 1) {
+      throw new Error("Every buyer checkout Flow item must still belong to the reviewed shop.");
+    }
+    const selected = selectedItems[0]!.selected;
+    const merchant = await getMerchant(db, selected.merchantId);
+    if (!merchant.pickupAddressId || merchant.pickupAddressId !== completion.quote_pickup_address_id) {
+      throw new Error("The seller pickup address changed after the buyer checkout Flow review.");
+    }
+    const mutated = await executeRegisteredConversationAction({
+      tool: "update_buyer_cart",
+      authorization: { kind: "verified_buyer", actorUserId: input.user.id, idempotencyKey: `${input.event.providerMessageId}:cart` },
+      execute: async () => await replaceActiveBuyerCart(db, {
+        buyerId: input.user.id,
+        merchantId: selected.merchantId,
+        sourceChannel: "whatsapp",
+        items: selectedItems.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
+      }),
+      summarize: (cart) => ({
+        authorization: { kind: "verified_buyer", chatSessionId: input.session.id, actorUserId: input.user.id, subjectBuyerId: input.user.id, idempotencyKey: `${input.event.providerMessageId}:cart` },
+        cartId: cart.id,
+        cartVersion: cart.version,
+        merchantId: cart.merchantId,
+        status: cart.status,
+        itemCount: cart.items.reduce((sum, item) => sum + item.quantity, 0),
+        productCount: cart.items.length,
+        subtotal: cart.subtotal,
+        currency: cart.currency,
+        items: cart.items.map((item) => ({ productId: item.productId, variantId: item.productVariantId, quantity: item.quantity, unitPrice: item.unitPrice })),
+      }),
+    });
+    const cart = mutated.value;
+    const stagedAddress: StagedDeliveryAddress = {
+      recipientName: completion.recipient_name,
+      phoneNumber: input.user.phoneNumber,
+      line1: completion.line1,
+      ...(completion.line2 ? { line2: completion.line2 } : {}),
+      city: completion.city,
+      state: completion.state,
+      country: completion.country,
+      ...(completion.landmark ? { landmark: completion.landmark } : {}),
+      ...(completion.delivery_instructions ? { deliveryInstructions: completion.delivery_instructions } : {}),
+      preferredDeliveryWindow: completion.delivery_window,
+    };
+    const accepted = await executeRegisteredConversationAction({
+      tool: "accept_checkout_quote",
+      authorization: { kind: "verified_buyer", actorUserId: input.user.id, idempotencyKey: `${input.event.providerMessageId}:quote` },
+      execute: async () => await stagePendingPlaceOrderAction(db, {
+        session: input.session,
+        user: input.user,
+        selected,
+        quantity: selectedItems[0]!.quantity,
+        items: selectedItems,
+        cartId: cart.id,
+        cartVersion: cart.version,
+        stagedAddress,
+        pickupAddressId: completion.quote_pickup_address_id,
+        actionReference: input.event.providerMessageId,
+        now: input.now,
+        deliveryQuote: {
+          provider: completion.quote_provider,
+          providerReference: completion.quote_provider_reference,
+          service: completion.quote_service,
+          fee: completion.quote_fee,
+          currency: completion.quote_currency,
+          promisedDeliveryWindow: completion.quote_delivery_window,
+          pickupAddressId: completion.quote_pickup_address_id,
+          expiresAt: completion.quote_expires_at,
+        },
+      }),
+      summarize: (action) => ({
+        authorization: { kind: "verified_buyer", chatSessionId: input.session.id, actorUserId: input.user.id, subjectBuyerId: input.user.id, idempotencyKey: `${input.event.providerMessageId}:quote` },
+        actionId: action.id,
+        payloadDigest: action.payloadDigest,
+        cartId: cart.id,
+        cartVersion: cart.version,
+        addressPresent: true as const,
+        deliveryArea: { city: action.payload.stagedAddress.city, state: action.payload.stagedAddress.state, country: action.payload.stagedAddress.country },
+        quote: {
+          provider: action.payload.deliveryQuote.provider,
+          service: action.payload.deliveryQuote.service,
+          fee: action.payload.deliveryQuote.fee,
+          currency: action.payload.deliveryQuote.currency,
+          promisedDeliveryWindow: action.payload.deliveryQuote.promisedDeliveryWindow,
+          expiresAt: action.payload.deliveryQuote.expiresAt,
+        },
+        total: action.payload.total,
+        currency: action.payload.currency,
+        readyForConfirmation: true as const,
+      }),
+    });
+    const action = accepted.value;
+    const flowSessionId = required(input.event.buyerCheckoutFlowSessionId, "Buyer checkout Flow session id");
+    const resultDigest = required(input.event.buyerCheckoutFlowResultDigest, "Buyer checkout Flow result digest");
+    await recordFlowSubmission(db, {
+      providerMessageId: input.event.providerMessageId,
+      flowId: input.buyerCheckoutFlowId,
+      flowToken: completion.flow_token,
+      flowType: "buyer_checkout",
+      flowSessionId,
+      contractVersion: "buyer_checkout@1",
+      screen: "REVIEW",
+      subjectType: "flow_session",
+      subjectId: flowSessionId,
+      resultDigest,
+      expiresAt: completion.quote_expires_at,
+      userId: input.user.id,
+      merchantId: selected.merchantId,
+      status: "staged_pending_confirmation",
+      payload: { flow_type: BUYER_CHECKOUT_FLOW_KEY, flow_session_id: flowSessionId, store_id: completion.store_id, item_count: String(completion.items.length), address: "[REDACTED BUYER ADDRESS]" },
+      now: input.now,
+    });
+    await completeBuyerCheckoutFlowSession(db, flowSessionId, resultDigest, input.now);
+    const recommendations = selectedItems.map((item) => item.selected);
+    const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+      purpose: "checkout_confirmation",
+      groundedFacts: [
+        { source: "tool", sourceId: "update_buyer_cart", kind: "buyer_cart", value: mutated.execution.result },
+        { source: "tool", sourceId: "accept_checkout_quote", kind: "checkout_staged", value: accepted.execution.result },
+      ],
+      recovery: "review_confirmation",
+      nextStep: "confirm_or_cancel",
+      surface: "buttons",
+      body: pendingOrderConfirmationBody(action),
+    });
+    return {
+      buyerDiscovery: {
+        step: "confirm",
+        query: existing?.query,
+        recommendations,
+        selectedProductId: selected.productId,
+        selectedVariantId: selected.variantId,
+        pendingActionId: action.id,
+        paymentMethod: "bank_transfer",
+      },
+      state: "buyer_order_confirmation_pending",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, pendingOrderConfirmationMessage(action, undefined, responseComposition?.body), input.now),
+      recommendations,
+      selectedRecommendation: selected,
+      cart,
+      toolExecutions: [mutated.execution, accepted.execution],
       responseComposition,
     };
   }
@@ -4433,37 +4732,65 @@ async function advanceBuyerDiscovery(
     }
     const merchantIds = new Set(resolved.map((item) => item.selected.merchantId));
     if (merchantIds.size !== 1) {
-      const body = "That cart contains products from different sellers. Nothing was saved; send one seller's products at a time so ownership, stock, delivery, and payment stay exact.";
+      const recommendations = resolved.map((item) => item.selected);
+      const body = "That cart contains products from different sellers. Nothing was saved. Open Shop products and choose which seller to continue with.";
       const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
         purpose: "checkout_recovery",
         groundedFacts: [{ source: "session", sourceId: "catalogue_cart", kind: "cross_seller_cart", value: { merchantCount: merchantIds.size, commerceWritesCreated: false } }],
         recovery: "correct_cart",
-        nextStep: "send_single_shop_cart",
-        surface: "text",
+        nextStep: input.buyerCheckoutFlowEnabled ? "open_buyer_checkout_flow" : "send_single_shop_cart",
+        surface: input.buyerCheckoutFlowEnabled ? "flow" : "text",
         body,
       });
+      const flow = await sendBuyerCheckoutFlowLaunch(
+        db,
+        input,
+        existing?.query ?? "Mixed cart recovery",
+        recommendations,
+        responseComposition?.body ?? body,
+        resolved.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
+      );
       return {
-        buyerDiscovery: existing ?? { step: "results", recommendations: [] },
+        buyerDiscovery: {
+          ...(existing ?? { step: "results" as const }),
+          recommendations,
+          mixedCartRecovery: mixedCartRecoveryGroups(resolved),
+        },
         state: "buyer_catalog_cart_split_required",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
+        outboundMessage: flow ?? await insertOutboundWhatsAppMessage(db, input.session, input.provider, sellerFirstCartRecoveryMessage(resolved), input.now),
+        recommendations,
         responseComposition,
       };
     }
     const storeIds = new Set(resolved.map((item) => item.selected.storeId));
     if (storeIds.size !== 1) {
-      const body = "That cart contains products from different shops. Nothing was saved; send one shop's products at a time so stock, delivery, and fulfilment stay exact.";
+      const recommendations = resolved.map((item) => item.selected);
+      const body = "That cart contains products from different shops. Nothing was saved. Open Shop products and choose which shop to continue with.";
       const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
         purpose: "checkout_recovery",
         groundedFacts: [{ source: "session", sourceId: "catalogue_cart", kind: "cross_shop_cart", value: { storeCount: storeIds.size, commerceWritesCreated: false } }],
         recovery: "correct_cart",
-        nextStep: "send_single_shop_cart",
-        surface: "text",
+        nextStep: input.buyerCheckoutFlowEnabled ? "open_buyer_checkout_flow" : "send_single_shop_cart",
+        surface: input.buyerCheckoutFlowEnabled ? "flow" : "option_list",
         body,
       });
+      const flow = await sendBuyerCheckoutFlowLaunch(
+        db,
+        input,
+        existing?.query ?? "Mixed cart recovery",
+        recommendations,
+        responseComposition?.body ?? body,
+        resolved.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
+      );
       return {
-        buyerDiscovery: existing ?? { step: "results", recommendations: [] },
+        buyerDiscovery: {
+          ...(existing ?? { step: "results" as const }),
+          recommendations,
+          mixedCartRecovery: mixedCartRecoveryGroups(resolved),
+        },
         state: "buyer_catalog_cart_split_required",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
+        outboundMessage: flow ?? await insertOutboundWhatsAppMessage(db, input.session, input.provider, sellerFirstCartRecoveryMessage(resolved), input.now),
+        recommendations,
         responseComposition,
       };
     }
@@ -5153,6 +5480,7 @@ async function advanceBuyerDiscovery(
       semanticDelta: input.acceptedSemanticDelta,
       policyNotice: input.dialoguePolicyNotice,
       nativeCatalogue,
+      buyerCheckoutFlowAvailable: Boolean(input.buyerCheckoutFlowEnabled && input.buyerCheckoutFlowId && input.flowTokenSecret),
       deliveryQuoteBlocked: input.deliveryQuoteBlocked,
     });
     return {
@@ -5164,6 +5492,7 @@ async function advanceBuyerDiscovery(
         recommendations,
         responseComposition,
         nativeCatalogue ? nativeMappings.map((mapping) => mapping.productRetailerId) : undefined,
+        groundedSearch?.query ?? searchQuery,
       ),
       recommendations,
       responseComposition,
@@ -5173,7 +5502,7 @@ async function advanceBuyerDiscovery(
   return {
     buyerDiscovery: { step: "results", query: searchQuery, recommendations },
     state: "buyer_discovery_results",
-    outboundMessage: await sendBuyerRecommendationMessages(db, input, recommendations, input.deliveryQuoteBlocked, input.dialoguePolicyNotice),
+    outboundMessage: await sendBuyerRecommendationMessages(db, input, recommendations, input.deliveryQuoteBlocked, input.dialoguePolicyNotice, searchQuery),
     recommendations,
   };
 }
@@ -5198,7 +5527,7 @@ async function stagePendingPlaceOrderAction(
     cartId?: string;
     cartVersion?: number;
     stagedAddress: StagedDeliveryAddress;
-    logisticsProvider: LogisticsProvider;
+    logisticsProvider?: LogisticsProvider;
     pickupAddressId: string;
     actionReference: string;
     now: string;
@@ -5218,8 +5547,9 @@ async function stagePendingPlaceOrderAction(
   }
   const variant = stagedItems[0]!.variant;
   const subtotal = stagedItems.reduce((sum, item) => sum + item.variant.price * item.quantity, 0);
+  if (!input.deliveryQuote && !input.logisticsProvider) throw new Error("A current logistics provider is required before staging checkout.");
   const deliveryQuote = input.deliveryQuote ?? await quotePendingOrderDelivery(db, {
-    provider: input.logisticsProvider,
+    provider: input.logisticsProvider!,
     actionReference: input.actionReference,
     pickupAddressId: input.pickupAddressId,
     delivery: input.stagedAddress,
@@ -7158,8 +7488,15 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
     .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]");
 
+  const buyerCheckoutFlowResponse = isBuyerCheckoutFlowKey(event.flowResponse?.flow_type)
+    || isBuyerCheckoutFlowKey(event.flowResponse?.flow_key);
   const redactedFlowResponse = event.flowResponse
-    ? redactSensitivePayload(event.flowResponse, redact) as Record<string, string>
+    ? buyerCheckoutFlowResponse
+      ? Object.fromEntries(Object.entries(event.flowResponse).map(([key, value]) => [
+        key,
+        isSensitiveStructuredKey(key) ? "[REDACTED SECRET]" : value,
+      ])) as Record<string, string>
+      : redactSensitivePayload(event.flowResponse, redact) as Record<string, string>
     : undefined;
   if (redactedFlowResponse && event.flowResponse?.flow_token) {
     redactedFlowResponse.flow_token = event.flowResponse.flow_token;
@@ -8324,6 +8661,15 @@ export function groundBuyerCheckoutActionPlan(plan: ConversationPlan, phase: "ca
   };
 }
 
+export function groundBuyerCheckoutCompletionPlan(plan: ConversationPlan): ConversationPlan {
+  const grounded = groundBuyerCheckoutActionPlan(plan, "quote");
+  return {
+    ...grounded,
+    requiredTools: ["update_buyer_cart", "accept_checkout_quote"],
+    responsePlan: "Persist the exact signed one-shop Flow cart and stage its reviewed address, quote, and payment method for later digest-bound confirmation.",
+  };
+}
+
 function groundBuyerPaymentMethodPlan(plan: ConversationPlan): ConversationPlan {
   return {
     ...plan,
@@ -9337,8 +9683,8 @@ function metaInteractivePayload(interactive: WhatsAppInteractiveMessage): Record
         flow_token: required(interactive.flowToken, "WhatsApp Flow token"),
         flow_id: required(interactive.flowId, "WhatsApp Flow id"),
         flow_cta: required(interactive.buttonText, "WhatsApp Flow button text"),
-        flow_action: "navigate",
-        flow_action_payload: { screen: required(interactive.screen, "WhatsApp Flow screen") },
+        flow_action: interactive.flowAction ?? "navigate",
+        ...(interactive.flowAction === "data_exchange" ? {} : { flow_action_payload: { screen: required(interactive.screen, "WhatsApp Flow screen") } }),
       },
     };
     return payload;
@@ -9898,13 +10244,53 @@ function buyerRecommendationsMessage(recommendations: BuyerRecommendation[], del
   ]);
 }
 
+function mixedCartRecoveryGroups(items: Array<{ quantity: number; selected: BuyerRecommendation }>): NonNullable<BuyerDiscoveryMetadata["mixedCartRecovery"]> {
+  const groups = new Map<string, { storeId: string; merchantId: string; items: Array<{ variantId: string; quantity: number }> }>();
+  for (const item of items) {
+    const current = groups.get(item.selected.storeId) ?? { storeId: item.selected.storeId, merchantId: item.selected.merchantId, items: [] };
+    current.items.push({ variantId: item.selected.variantId, quantity: item.quantity });
+    groups.set(item.selected.storeId, current);
+  }
+  return { groups: [...groups.values()] };
+}
+
+function sellerFirstCartRecoveryMessage(items: Array<{ quantity: number; selected: BuyerRecommendation }>): WhatsAppOutboundMessageContent {
+  const groups = mixedCartRecoveryGroups(items).groups;
+  return interactiveList("Choose one shop to continue. Neo will create nothing until you choose.", "Choose shop", [{
+    title: "Selected shops",
+    rows: groups.slice(0, 10).map((group) => {
+      const selected = items.filter((item) => item.selected.storeId === group.storeId);
+      const units = selected.reduce((total, item) => total + item.quantity, 0);
+      const total = selected.reduce((sum, item) => sum + item.selected.price * item.quantity, 0);
+      return {
+        id: `continue_shop:${group.storeId}`,
+        title: shortText(`Continue with ${selected[0]!.selected.storeName}`, 24),
+        description: shortText(`${units} ${units === 1 ? "item" : "items"} · ${formatNaira(total)}`, 72),
+      };
+    }),
+  }]);
+}
+
 async function sendBuyerRecommendationMessages(
   db: AppDatabase,
-  input: { session: ChatSessionRecord; provider: WhatsAppProvider; appUrl?: string; metaCatalogId?: string; now: string },
+  input: {
+    session: ChatSessionRecord;
+    user: UserRecord;
+    provider: WhatsAppProvider;
+    appUrl?: string;
+    metaCatalogId?: string;
+    buyerCheckoutFlowId?: string;
+    buyerCheckoutFlowEnabled?: boolean;
+    flowTokenSecret?: string;
+    now: string;
+  },
   recommendations: BuyerRecommendation[],
   deliveryQuoteBlocked = false,
   dialoguePolicyNotice?: string,
+  query = "",
 ): Promise<MessageEventRecord> {
+  const flow = await sendBuyerCheckoutFlowLaunch(db, input, query, recommendations);
+  if (flow) return flow;
   await sendBuyerRecommendationPreviews(db, input, recommendations);
 
   if (input.metaCatalogId) {
@@ -9932,11 +10318,26 @@ async function sendBuyerRecommendationMessages(
 
 async function sendGroundedBuyerRecommendationMessages(
   db: AppDatabase,
-  input: { session: ChatSessionRecord; provider: WhatsAppProvider; appUrl?: string; metaCatalogId?: string; now: string },
+  input: {
+    session: ChatSessionRecord;
+    user: UserRecord;
+    provider: WhatsAppProvider;
+    appUrl?: string;
+    metaCatalogId?: string;
+    buyerCheckoutFlowId?: string;
+    buyerCheckoutFlowEnabled?: boolean;
+    flowTokenSecret?: string;
+    now: string;
+  },
   recommendations: BuyerRecommendation[],
   response: GroundedBuyerDiscoveryResponse,
   nativeProductRetailerIds?: string[],
+  query = "",
 ): Promise<MessageEventRecord> {
+  if (response.surface === "flow") {
+    const flow = await sendBuyerCheckoutFlowLaunch(db, input, query, recommendations, response.body);
+    if (flow) return flow;
+  }
   await sendBuyerRecommendationPreviews(db, input, recommendations);
   if (response.surface === "product_list" && input.metaCatalogId && nativeProductRetailerIds?.length === recommendations.length) {
     return insertOutboundWhatsAppMessage(db, input.session, input.provider, {
@@ -9962,6 +10363,42 @@ async function sendGroundedBuyerRecommendationMessages(
       })),
     },
   ]), input.now);
+}
+
+async function sendBuyerCheckoutFlowLaunch(
+  db: AppDatabase,
+  input: {
+    session: ChatSessionRecord;
+    user: UserRecord;
+    provider: WhatsAppProvider;
+    buyerCheckoutFlowId?: string;
+    buyerCheckoutFlowEnabled?: boolean;
+    flowTokenSecret?: string;
+    now: string;
+  },
+  query: string,
+  recommendations: BuyerRecommendation[],
+  body?: string,
+  recoveryItems?: Array<{ productVariantId: string; quantity: number }>,
+): Promise<MessageEventRecord | undefined> {
+  if (!input.buyerCheckoutFlowEnabled || !input.buyerCheckoutFlowId || !input.flowTokenSecret || recommendations.length === 0) return undefined;
+  const launch = await createBuyerCheckoutFlowSession(db, {
+    actorUserId: input.user.id,
+    chatSessionId: input.session.id,
+    query: query || "Selected products",
+    tokenSecret: input.flowTokenSecret,
+    ...(recoveryItems?.length ? { recoveryItems } : {}),
+    now: input.now,
+  });
+  const message = body ?? `I found ${recommendations.length} in-stock ${recommendations.length === 1 ? "option" : "options"}. Open Shop products, choose one shop, and review the complete checkout inside WhatsApp.`;
+  return await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappDataExchangeFlowMessage(
+    message,
+    "Shop products",
+    input.buyerCheckoutFlowId,
+    launch.flowToken,
+    launch.startScreen,
+    "One checkout contains products from one shop only.",
+  ), input.now);
 }
 
 async function sendBuyerRecommendationPreviews(
@@ -10935,6 +11372,14 @@ function whatsappFlowMessage(body: string, buttonText: string, flowId: string, f
   };
 }
 
+function whatsappDataExchangeFlowMessage(body: string, buttonText: string, flowId: string, flowToken: string, screen: string, footerText?: string): WhatsAppOutboundMessageContent {
+  return {
+    messageType: "interactive",
+    body,
+    interactive: { type: "flow", body, buttonText, flowId, flowToken, screen, flowAction: "data_exchange", footerText },
+  };
+}
+
 const WHATSAPP_FLOW_TENANT_ID = "neo";
 const WHATSAPP_FLOW_DOMAIN = "commerce";
 
@@ -11168,7 +11613,14 @@ async function recordFlowSubmission(
     providerMessageId: string;
     flowId?: string;
     flowToken?: string;
-    flowType: "address" | "payment_method" | "verification";
+    flowType: "address" | "payment_method" | "verification" | "buyer_checkout";
+    flowSessionId?: string;
+    contractVersion?: string;
+    screen?: string;
+    subjectType?: string;
+    subjectId?: string;
+    resultDigest?: string;
+    expiresAt?: string;
     userId: string;
     merchantId?: string;
     addressId?: string;
@@ -11183,9 +11635,13 @@ async function recordFlowSubmission(
   };
   await db.execute(
     `INSERT INTO whatsapp_flow_submissions
-      (id, provider_message_id, flow_id, flow_token, flow_type, user_id, merchant_id, address_id, status, payload_redacted_json, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-    [randomUUID(), input.providerMessageId, input.flowId ?? null, input.flowToken ? digestWhatsAppFlowToken(input.flowToken) : null, input.flowType, input.userId, input.merchantId ?? null, input.addressId ?? null, input.status, JSON.stringify(redactedPayload), input.now, input.now],
+      (id, provider_message_id, flow_id, flow_token, flow_type, user_id, merchant_id, address_id, status, payload_redacted_json,
+       flow_session_id, contract_version, screen, subject_type, subject_id, result_digest, expires_at, completed_at, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
+    [randomUUID(), input.providerMessageId, input.flowId ?? null, input.flowToken ? digestWhatsAppFlowToken(input.flowToken) : null, input.flowType,
+      input.userId, input.merchantId ?? null, input.addressId ?? null, input.status, JSON.stringify(redactedPayload), input.flowSessionId ?? null,
+      input.contractVersion ?? null, input.screen ?? null, input.subjectType ?? null, input.subjectId ?? null, input.resultDigest ?? null,
+      input.expiresAt ?? null, input.flowType === "buyer_checkout" ? input.now : null, input.now, input.now],
   );
 }
 

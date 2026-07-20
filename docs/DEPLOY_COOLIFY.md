@@ -109,6 +109,7 @@ The docs host serves a complete public engineering portal from the same containe
 ## External callbacks
 
 - Meta callback: `https://api.shopwithneo.com/webhooks/whatsapp`
+- Meta Flow data exchange: `https://api.shopwithneo.com/webhooks/whatsapp/flows`
 - Paystack callback: `https://api.shopwithneo.com/webhooks/paystack`
 - Flutterwave callback: `https://api.shopwithneo.com/webhooks/flutterwave`
 - Kwik callback: `https://api.shopwithneo.com/webhooks/kwik`
@@ -139,7 +140,7 @@ npm run ai:smoke:openai
 npm run whatsapp:smoke:meta
 npm run providers:certify -- plan
 curl -fsS https://api.shopwithneo.com/ready
-curl -fsS https://docs.shopwithneo.com/openapi.json | jq -e '.openapi == "3.1.0" and (.paths | length == 11)'
+curl -fsS https://docs.shopwithneo.com/openapi.json | jq -e '.openapi == "3.1.0" and (.paths | length == 12)'
 curl -fsS https://docs.shopwithneo.com/api-reference | grep -q 'id="swagger-ui"'
 ```
 

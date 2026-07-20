@@ -96,6 +96,8 @@ WhatsApp should use:
 
 The approved implementation sequence and permanent Flow/web/provider-hosted boundaries are defined in [the WhatsApp Flows plan](NEO_WHATSAPP_FLOWS_PLAN.md). The plan is not an availability claim: each Flow remains unavailable until its versioned Meta asset and exact deployed target pass their stated tests and provider-certification gate.
 
+The default-off `buyer_checkout@1` contract makes product discovery shop-first when a search spans sellers. Its encrypted dynamic endpoint serves authoritative shops, products, stock, prices and delivery quotes across `SHOP`, `PRODUCTS`, `CART`, `ADDRESS`, `DELIVERY`, `PAYMENT` and `REVIEW`. A Flow cart is restricted to one store. Completion may persist a reviewed address and stage the cart, quote and pending order action, but only the separate digest-bound `Confirm order` action may create the order, reserve inventory or initiate payment. Native referred-product and store-scoped catalogue handling remain compatibility fallbacks.
+
 ### 4.2 Web buyer surfaces
 
 Buyer web surfaces are not a full consumer app. They are task-specific pages opened from WhatsApp.

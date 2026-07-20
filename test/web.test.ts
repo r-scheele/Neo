@@ -2803,10 +2803,10 @@ test("operations admins inspect exact redacted conversation shadow traces", asyn
       ) VALUES (
         'trace-decision-1', 'trace-session-1', 'trace-message-1', 'trace-planner', NULL, 'search_products',
         0.98, '[]', '{}', '[]', '["search_products"]', '[]', 0, 0, 'Show grounded results.',
-        '{}', '{}', '{}', '[]', $1, 'neo-grounded-response-v3', $2
+        '{}', '{}', '{}', '[]', $1, 'neo-grounded-response-v4', $2
       )`,
       [now, JSON.stringify({
-        version: "neo-grounded-response-v3",
+        version: "neo-grounded-response-v4",
         purpose: "catalogue_results",
         groundedFacts: [{
           source: "tool",
@@ -2858,7 +2858,7 @@ test("operations admins inspect exact redacted conversation shadow traces", asyn
     assert.match(body, /Conversation traces/);
     assert.match(body, /neo-conversation-shadow-v1/);
     assert.match(body, /Response compositions/);
-    assert.match(body, /neo-grounded-response-v3/);
+    assert.match(body, /neo-grounded-response-v4/);
     assert.match(body, /\*\*\*4401/);
     assert.match(body, /\[redacted-email\]/);
     assert.match(body, /\[redacted-phone\]/);
