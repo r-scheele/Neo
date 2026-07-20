@@ -25,13 +25,14 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.RUN_LIVE_INTEGRATION_TESTS, false);
   assert.equal(env.PAYOUT_TRANSFERS_ENABLED, false);
   assert.equal(env.PAYMENT_REFUNDS_ENABLED, false);
-  assert.equal(env.ASSISTANT_DIALOGUE_POLICY_ENABLED, false);
+  assert.equal(env.ASSISTANT_DIALOGUE_POLICY_ENABLED, true);
   assert.equal(env.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false);
   assert.equal(isFullyMocked(env), true);
 });
 
-test("keeps the semantic dialogue policy behind an independent feature flag", () => {
+test("keeps the semantic dialogue policy behind an independent rollback flag", () => {
   assert.equal(readEnv({ ASSISTANT_DIALOGUE_POLICY_ENABLED: "true" }).ASSISTANT_DIALOGUE_POLICY_ENABLED, true);
+  assert.equal(readEnv({ ASSISTANT_DIALOGUE_POLICY_ENABLED: "false" }).ASSISTANT_DIALOGUE_POLICY_ENABLED, false);
 });
 
 test("keeps the grounded response composer behind an independent feature flag", () => {

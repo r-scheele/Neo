@@ -121,7 +121,7 @@ test("Commerce registers every grounded response purpose and historical composer
     input: { purpose: "catalogue_no_results", query: "Fitbit Air", matches: [], nativeCatalogue: true },
   });
   assert.equal(composition.response.purpose, "catalogue_no_results");
-  assert.equal(composition.response.surface, "text");
+  assert.equal(composition.response.surface, "buttons");
   assert.equal(composition.grounding.facts.length, 1);
 });
 

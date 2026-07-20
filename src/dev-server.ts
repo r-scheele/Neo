@@ -88,7 +88,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     paymentRefundsEnabled: env.PAYMENT_REFUNDS_ENABLED,
     payoutEncryptionSecret: env.AUTH_SESSION_SECRET,
     automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? env.APP_ENV !== "production",
-    assistantDialoguePolicyEnabled: env.ASSISTANT_DIALOGUE_POLICY_ENABLED ?? false,
+    assistantDialoguePolicyEnabled: env.ASSISTANT_DIALOGUE_POLICY_ENABLED ?? true,
     assistantGroundedResponseEnabled: env.ASSISTANT_GROUNDED_RESPONSE_ENABLED ?? false,
     retentionSellerAttentionEnabled: env.RETENTION_SELLER_ATTENTION_ENABLED ?? false,
     retentionPostPurchaseEnabled: env.RETENTION_POST_PURCHASE_ENABLED ?? false,

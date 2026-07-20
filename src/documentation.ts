@@ -239,7 +239,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "reply-surfaces",
         title: "Reply surfaces",
-        body: `<p>Buttons and lists are used only when the next step has bounded choices that the response actually presents. Targeted questions, no-stock outcomes, informational notices, errors, and cart/order recovery instructions are plain text. Structured delivery, payment-method, and seller-identity tasks use signed WhatsApp Flows.</p><p>Outbound messages are persisted with a stable relationship to the inbound event and response sequence. In outbox mode the provider call happens after the command is durable.</p>`,
+        body: `<p>Buttons and lists are used only when the next step has bounded choices that the response actually presents. Product no-stock outcomes show the exact executed query with one relevant <code>Browse categories</code> recovery button; targeted questions, informational notices, errors, and cart/order recovery instructions remain plain text. Structured delivery, payment-method, and seller-identity tasks use signed WhatsApp Flows.</p><p>Pure greetings use reviewed deterministic wording and preserve active workflow state and controls. Outbound messages are persisted with a stable relationship to the inbound event and response sequence. In outbox mode the provider call happens after the command is durable.</p>`,
       },
       {
         id: "evidence",

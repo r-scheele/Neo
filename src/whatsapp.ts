@@ -355,6 +355,10 @@ type BuyerRetentionMetadata = {
   reorderCandidateToken?: string;
 };
 
+type ConversationPresentationMetadata = {
+  greetingSequence?: number;
+};
+
 type ChatMetadata = {
   sellerRegistration?: SellerRegistrationMetadata;
   productCreation?: ProductCreationMetadata;
@@ -363,6 +367,7 @@ type ChatMetadata = {
   buyerDiscovery?: BuyerDiscoveryMetadata;
   orderTracking?: OrderTrackingMetadata;
   buyerRetention?: BuyerRetentionMetadata;
+  presentation?: ConversationPresentationMetadata;
   commerceState?: CommerceSessionState;
 };
 
@@ -679,6 +684,60 @@ function pausedSupportPlan(session: ConversationPlannerInput["session"]): Conver
     clarificationQuestion: "",
     language: "en-NG",
     reason: "automation paused for an open human support case",
+  };
+}
+
+function groundGreetingPlan(session: ConversationPlannerInput["session"]): ConversationPlan {
+  return {
+    intent: "unknown",
+    roleContext: session?.roleContext ?? "unknown",
+    confidence: 1,
+    replyMode: "button",
+    action: "none",
+    selectionIndex: 0,
+    needsClarification: false,
+    clarificationQuestion: "",
+    language: "en-NG",
+    reason: "deterministic context-aware greeting",
+    intents: [{ type: "general_conversation", confidence: 1 }],
+    extractedEntities: {},
+    proposedStateChanges: [],
+    requiredTools: [],
+    missingInformation: [],
+    requiresConfirmation: false,
+    confirmationProvided: false,
+    responsePlan: "Greet naturally without changing or interrupting active commerce work.",
+  };
+}
+
+function groundCategoryBrowsePlan(session: ConversationPlannerInput["session"]): ConversationPlan {
+  return {
+    intent: "buyer_discovery",
+    roleContext: "buyer",
+    confidence: 1,
+    replyMode: "list",
+    action: "none",
+    selectionIndex: 0,
+    needsClarification: true,
+    clarificationQuestion: "Choose a category or type a product.",
+    language: "en-NG",
+    reason: "deterministic category browse request",
+    intents: [{ type: "search_products", confidence: 1 }],
+    extractedEntities: {},
+    proposedStateChanges: [],
+    requiredTools: [],
+    missingInformation: ["Choose a category or type a product."],
+    requiresConfirmation: false,
+    confirmationProvided: false,
+    responsePlan: "Show the bounded category list without searching or changing durable commerce records.",
+    semanticDelta: {
+      schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+      dialogueActs: ["switch_goal"],
+      goal: { operation: "switch", type: "buyer_product_discovery" },
+      constraints: [],
+      reference: { type: "active_goal" },
+      clarification: "ask_one_targeted_question",
+    },
   };
 }
 
@@ -1077,13 +1136,19 @@ export async function ingestWhatsAppWebhook(
   const requestedPostPurchaseOperation = input.retentionPostPurchaseEnabled
     ? postPurchaseSupportRequestType(event.body)
     : undefined;
+  const pureGreetingRequested = isGreetingRequest(event.body ?? "");
+  const categoryBrowseRequested = isExplicitCategoryBrowseRequest(event.body ?? "");
   const lexicalSupportRequested = !requestedPostPurchaseOperation && isHumanSupportRequest(event.body);
   const existingSupportCase = existingSession ? await openSupportCaseForSession(db, existingSession.id) : undefined;
   let plannerRecovery: { planner: string } | undefined;
   let planned: ConversationPlan;
   const plannerStartedAt = performance.now();
-  if (lexicalSupportRequested || existingSupportCase) {
+  if (lexicalSupportRequested || (existingSupportCase && !pureGreetingRequested)) {
     planned = groundHumanSupportEscalationPlan(pausedSupportPlan(planningSession), Boolean(existingSupportCase));
+  } else if (pureGreetingRequested) {
+    planned = groundGreetingPlan(planningSession);
+  } else if (categoryBrowseRequested) {
+    planned = groundCategoryBrowsePlan(planningSession);
   } else {
     try {
       planned = await conversationPlanner.plan(plannerInput);
@@ -1124,7 +1189,7 @@ export async function ingestWhatsAppWebhook(
           : event.flowResponse?.flow_type === "payment_method" && existingSession?.state === "buyer_payment_method_pending"
             ? groundBuyerPaymentMethodPlan(planned)
           : groundConcreteBuyerDiscoveryPlan(planned, event.body);
-  if (supportRequested || existingSupportCase) plan = groundHumanSupportEscalationPlan(plan, Boolean(existingSupportCase));
+  if (supportRequested || (existingSupportCase && !pureGreetingRequested)) plan = groundHumanSupportEscalationPlan(plan, Boolean(existingSupportCase));
   if (plan.intent === "privacy_request") plan = groundPrivacyDeletionIntakePlan(plan);
   if (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) {
     plan = groundBuyerPreActionReadPlan(plan, { includeSavedCart: false });
@@ -1157,7 +1222,10 @@ export async function ingestWhatsAppWebhook(
     }
 
     const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now);
-    const activeMetadata = activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, now);
+    const storedMetadata = readChatMetadata(session);
+    const activeMetadata = pureGreetingRequested || categoryBrowseRequested
+      ? storedMetadata
+      : activeConversationMetadata(storedMetadata, session.lastMessageAt, now);
     const sellerAttentionRequested = Boolean(input.retentionSellerAttentionEnabled)
       && isSellerAttentionRequest(event.body)
       && !supportRequested
@@ -1441,7 +1509,7 @@ export async function ingestWhatsAppWebhook(
     }
     const explicitIntentSwitch = Boolean(boundedProductReference || boundedWorkflowReference || buyerGoalTerminalReference || sellerWorkflowReference)
       || isExplicitIntentSwitch(planningSession?.currentIntent, route.intent, event.body);
-    let metadata = explicitIntentSwitch && !buyerGoalTerminalReference
+    let metadata = explicitIntentSwitch && !buyerGoalTerminalReference && !categoryBrowseRequested
       ? resetEphemeralConversationMetadata(activeMetadata)
       : activeMetadata;
     if (boundedOrderNumber) metadata = { ...metadata, orderTracking: { orderNumber: boundedOrderNumber } };
@@ -1516,7 +1584,7 @@ export async function ingestWhatsAppWebhook(
         now,
       });
     }
-    const policyEligible = Boolean(input.assistantDialoguePolicyEnabled)
+    const policyEligible = (Boolean(input.assistantDialoguePolicyEnabled) || categoryBrowseRequested)
       && (plan.intent === "buyer_discovery"
         || (plan.intent === "order_tracking" && isPlainOrderTrackingRead(event.body))
         || (plan.intent === "order_tracking" && Boolean(plan.semanticDelta && ["buyer_order_cancellation", "buyer_refund_request", "buyer_order_review"].includes(plan.semanticDelta.goal.type)))
@@ -1566,7 +1634,7 @@ export async function ingestWhatsAppWebhook(
       : decisionTrace;
     let commerceState = applyConversationDecision(previousCommerceState, applicableDecisionTrace, now);
     const previousInboundBody = await latestInboundMessageBody(transaction, session.id);
-    const isGeneralHelp = isGeneralHelpRequest(event.body);
+    const isGeneralHelp = !pureGreetingRequested && isGeneralHelpRequest(event.body);
     const isBroadBuyerRequestWithoutProduct = route.intent === "buyer_discovery" && !event.referredProduct && isBroadBuyerRequest(event.body ?? "");
     const flowType = event.flowResponse?.flow_type;
     const isSellerVerification = !sellerWorkspaceStatusRead && (isSellerIdentityFlowKey(flowType) || isSellerVerificationRequest(event.body) || isSensitiveIdentityMessage(event.body));
@@ -1605,7 +1673,7 @@ export async function ingestWhatsAppWebhook(
       ...(buyerSavedCartRecoveryId ? ["get_buyer_saved_cart" as const, "get_buyer_pending_checkout" as const] : []),
       ...(existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body) ? ["get_buyer_pending_checkout" as const] : []),
       ...(isPrivacyRequest ? ["record_privacy_request" as const] : []),
-      ...(supportRequested || existingSupportCase ? ["request_human_support" as const] : []),
+      ...(supportRequested || (existingSupportCase && !pureGreetingRequested) ? ["request_human_support" as const] : []),
     ]);
     const isBuyerDiscovery =
       !isSellerRegistration &&
@@ -1825,7 +1893,7 @@ export async function ingestWhatsAppWebhook(
         })
       : undefined;
     const openCase = await openSupportCaseForSession(transaction, session.id);
-    if (supportRequested || openCase || typedPostPurchaseRequest) {
+    if (supportRequested || (openCase && !pureGreetingRequested) || typedPostPurchaseRequest) {
       const supportAction = await executeRegisteredConversationAction({
         tool: "request_human_support",
         authorization: {
@@ -1932,6 +2000,44 @@ export async function ingestWhatsAppWebhook(
           : supportAction.value.duplicate
           ? `Your support case ${supportCase.reference} is still open. I have added your message for the support person. Automated commerce actions remain paused until support resumes the conversation.`
           : `I have paused automated commerce actions and opened support case ${supportCase.reference}. A Neo support person can now review this conversation and resume it safely.`),
+        now,
+      );
+    } else if (pureGreetingRequested) {
+      const activeWorkflow = Boolean(openCase) || hasActiveGreetingWorkflow(session, metadata);
+      const greeting = composeContextAwareGreeting({
+        body: event.body ?? "",
+        now,
+        sequence: (metadata.presentation?.greetingSequence ?? 0) + 1,
+        firstContact: !existingSession,
+        activeWorkflow,
+      });
+      currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
+      roleContext = session.roleContext === "unknown" ? roleContextForUser(user) : session.roleContext;
+      state = session.state;
+      nextMetadata = {
+        ...metadata,
+        presentation: { ...metadata.presentation, greetingSequence: greeting.sequence },
+      };
+      commerceState = previousCommerceState;
+      const content = openCase
+        ? textInputPrompt(`${greeting.body}\n\nYour support case ${openCase.reference} is still open, and automation remains paused until an assigned support person resumes the conversation.`)
+        : activeWorkflow
+          ? await activeWorkflowGreetingMessage(transaction, { session, user, metadata, prefix: greeting.body })
+          : mainCommerceMenuMessage(greeting.body);
+      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, content, now);
+    } else if (categoryBrowseRequested) {
+      const pendingActionPreserved = Boolean(metadata.buyerDiscovery?.pendingActionId);
+      currentIntent = pendingActionPreserved ? (chatIntentValue(session.currentIntent) ?? "buyer_discovery") : "buyer_discovery";
+      roleContext = pendingActionPreserved ? session.roleContext : "buyer";
+      state = pendingActionPreserved ? session.state : "buyer_discovery_search";
+      nextMetadata = pendingActionPreserved
+        ? metadata
+        : { ...metadata, buyerDiscovery: { step: "results", recommendations: [] } };
+      outboundMessage = await insertOutboundWhatsAppMessage(
+        transaction,
+        session,
+        provider,
+        categoryBrowseMessage(),
         now,
       );
     } else if (isPrivacyRequest) {
@@ -5016,7 +5122,7 @@ async function advanceBuyerDiscovery(
       return {
         buyerDiscovery: { step: "results", query: groundedSearch?.query ?? searchQuery, recommendations },
         state: "buyer_discovery_no_results",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition.body), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, noStockRecoveryMessage(responseComposition.body), input.now),
         recommendations,
         responseComposition,
       };
@@ -5028,7 +5134,7 @@ async function advanceBuyerDiscovery(
         db,
         input.session,
         input.provider,
-        textInputPrompt(withDialoguePolicyNotice(input.dialoguePolicyNotice, noInStockMatchMessage(searchQuery))),
+        noStockRecoveryMessage(withDialoguePolicyNotice(input.dialoguePolicyNotice, noInStockMatchMessage(searchQuery))),
         input.now,
       ),
       recommendations,
@@ -5074,7 +5180,11 @@ async function advanceBuyerDiscovery(
 
 function noInStockMatchMessage(query: string): string {
   const requested = query.trim().replace(/\s+/g, " ");
-  return `I couldn't find an in-stock match for “${shortText(requested, 80)}” from any Neo seller. Try another product or type “browse categories”.`;
+  return `I couldn't find an in-stock match for “${shortText(requested, 80)}” from any Neo seller. Try another product or tap Browse categories.`;
+}
+
+function noStockRecoveryMessage(body: string): WhatsAppOutboundMessageContent {
+  return interactiveButtons(body, [{ id: "Browse categories", title: "Browse categories" }]);
 }
 
 async function stagePendingPlaceOrderAction(
@@ -6653,7 +6763,131 @@ function resetEphemeralConversationMetadata(metadata: ChatMetadata): ChatMetadat
     sellerOrders: metadata.sellerOrders?.step === "completed" ? metadata.sellerOrders : undefined,
     sellerCustomers: metadata.sellerCustomers?.step === "completed" ? metadata.sellerCustomers : undefined,
     buyerDiscovery: metadata.buyerDiscovery && ["ordered", "paid"].includes(metadata.buyerDiscovery.step) ? metadata.buyerDiscovery : undefined,
+    presentation: metadata.presentation,
     commerceState: metadata.commerceState,
+  };
+}
+
+function hasActiveGreetingWorkflow(session: ChatSessionRecord, metadata: ChatMetadata): boolean {
+  if (session.automationStatus === "paused") return true;
+  if (metadata.sellerRegistration && metadata.sellerRegistration.step !== "completed") return true;
+  if (metadata.productCreation && metadata.productCreation.step !== "completed") return true;
+  if (session.currentIntent === "seller_orders" && metadata.sellerOrders) return true;
+  if (metadata.sellerOrders && metadata.sellerOrders.step !== "completed") return true;
+  if (metadata.sellerCustomers && metadata.sellerCustomers.step !== "completed") return true;
+  if (metadata.buyerDiscovery && !["ordered", "paid"].includes(metadata.buyerDiscovery.step)) return true;
+  return false;
+}
+
+function composeContextAwareGreeting(input: {
+  body: string;
+  now: string;
+  sequence: number;
+  firstContact: boolean;
+  activeWorkflow: boolean;
+}): { body: string; sequence: number } {
+  const salutation = greetingSalutation(input.body, input.now);
+  const sequence = Math.max(1, Math.trunc(input.sequence));
+  if (input.firstContact) {
+    return {
+      body: `${salutation}! I’m Neo. I can help you shop, sell, or track an order. What would you like to do?`,
+      sequence,
+    };
+  }
+  const index = (sequence - 1) % 3;
+  if (input.activeWorkflow) {
+    return {
+      body: [
+        `${salutation}! We can continue where you left off.`,
+        "Hi again—your current step is still ready.",
+        "Welcome back—we can continue where you left off.",
+      ][index]!,
+      sequence,
+    };
+  }
+  return {
+    body: [
+      `${salutation}! Welcome back. What can I help you with today?`,
+      "Hi again! Would you like to shop, sell, or track an order?",
+      "Welcome back! What would you like to do?",
+    ][index]!,
+    sequence,
+  };
+}
+
+function greetingSalutation(body: string, now: string): "Good morning" | "Good afternoon" | "Good evening" | "Hi" {
+  if (/\b(?:good\s+)?morning\b/i.test(body)) return "Good morning";
+  if (/\b(?:good\s+)?afternoon\b/i.test(body)) return "Good afternoon";
+  if (/\b(?:good\s+)?evening\b/i.test(body)) return "Good evening";
+  const hourText = new Intl.DateTimeFormat("en-NG", {
+    hour: "2-digit",
+    hourCycle: "h23",
+    timeZone: "Africa/Lagos",
+  }).format(new Date(now));
+  const hour = Number.parseInt(hourText, 10);
+  if (hour >= 5 && hour < 12) return "Good morning";
+  if (hour >= 12 && hour < 17) return "Good afternoon";
+  if (hour >= 17 && hour < 22) return "Good evening";
+  return "Hi";
+}
+
+async function activeWorkflowGreetingMessage(
+  db: AppDatabase,
+  input: { session: ChatSessionRecord; user: UserRecord; metadata: ChatMetadata; prefix: string },
+): Promise<WhatsAppOutboundMessageContent> {
+  if (input.session.state === "buyer_order_confirmation_pending") {
+    const action = await latestOpenPendingAction<PendingPlaceOrderPayload>(db, input.session.id, "place_order");
+    if (action) return pendingOrderConfirmationMessage(action, input.prefix);
+  }
+
+  const draft = input.metadata.productCreation;
+  if (draft?.step === "confirm" && draft.title && draft.category && draft.description
+    && draft.price !== undefined && draft.stock !== undefined) {
+    return productDraftConfirmationMessage({
+      title: draft.title,
+      category: draft.category,
+      description: draft.description,
+      price: draft.price,
+      stock: draft.stock,
+      imageUrl: draft.imageUrl,
+    }, input.prefix);
+  }
+
+  if (input.metadata.sellerOrders && input.session.currentIntent === "seller_orders") {
+    const merchant = await merchantForOwner(db, input.user.id);
+    if (merchant && input.metadata.sellerOrders.selectedOrderId) {
+      const order = await getOrder(db, input.metadata.sellerOrders.selectedOrderId);
+      if (order.merchantId === merchant.id) return sellerOrderDetailMessage(db, merchant, order, input.prefix);
+    }
+    if (merchant) {
+      const orders = await ordersForMerchant(db, merchant.id);
+      return prependMessageBody(orders.length ? await sellerOrderListMessage(db, orders) : sellerOrdersEmptyMessage(), input.prefix);
+    }
+  }
+
+  const discovery = input.metadata.buyerDiscovery;
+  if (discovery?.step === "results") {
+    if (discovery.recommendations?.length) return prependMessageBody(buyerRecommendationsMessage(discovery.recommendations), input.prefix);
+    if (discovery.query) return prependMessageBody(noStockRecoveryMessage(noInStockMatchMessage(discovery.query)), input.prefix);
+  }
+
+  if (input.session.currentIntent === "product_creation") {
+    return textInputPrompt(`${input.prefix}\n\nSend the product name, price, and stock to continue this draft.`);
+  }
+  if (input.session.roleContext === "seller") {
+    return sellerActionMenuMessage(`${input.prefix}\n\nYour seller workflow is unchanged.`);
+  }
+  return buyerActionMenuMessage(`${input.prefix}\n\nYour shopping workflow is unchanged.`);
+}
+
+function prependMessageBody(message: WhatsAppOutboundMessageContent, prefix: string): WhatsAppOutboundMessageContent {
+  if (typeof message === "string") return `${prefix}\n\n${message}`;
+  const currentBody = optional(message.body) ?? (message.interactive ? optional(message.interactive.body) : undefined) ?? "";
+  const body = currentBody ? `${prefix}\n\n${currentBody}` : prefix;
+  return {
+    ...message,
+    body,
+    ...(message.interactive ? { interactive: { ...message.interactive, body } } : {}),
   };
 }
 
@@ -8474,8 +8708,18 @@ function isBroadBuyerRequest(body: string): boolean {
 function isCategoryBrowseRequest(body: string): boolean {
   if (isBroadBuyerRequest(body)) return true;
 
+  return isExplicitCategoryBrowseRequest(body)
+    || /^(?:suggest(?: me)?(?: something)?|show me (?:something|someting) else|any recommendations?|what (?:else|(?:other|pther) (?:thing|things|item|items|product|products)) can i buy)$/.test(normalizedCategoryBrowseText(body));
+}
+
+function isExplicitCategoryBrowseRequest(body: string): boolean {
+  const value = normalizedCategoryBrowseText(body);
+  return /^(?:(?:please|pls|abeg)\s+)?(?:(?:can|could|may)\s+i\s+)?(?:browse|show|see|view)(?:\s+me)?(?:\s+the)?\s+categories(?:\s+(?:then|please|pls|now))?$/.test(value);
+}
+
+function normalizedCategoryBrowseText(body: string): string {
   const value = body.toLowerCase().replaceAll(/[’']/g, "'").replaceAll(/[^a-z0-9₦]+/g, " ").trim();
-  return /^(?:browse categories|suggest(?: me)?(?: something)?|show me (?:something|someting) else|any recommendations?|what (?:else|(?:other|pther) (?:thing|things|item|items|product|products)) can i buy)$/.test(value);
+  return value;
 }
 
 function isSellerOwnershipRequest(body: string): boolean {

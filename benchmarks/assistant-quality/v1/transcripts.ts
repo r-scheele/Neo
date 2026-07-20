@@ -94,7 +94,7 @@ function initialShoeSearch(): AssistantTranscriptTurn {
       },
       state: { productQuery: "men's shoes", maximumPriceNaira: 50_000 },
       toolPlan: { required: ["search_products"], searchQueryIncludes: ["men's shoes", "50,000"], result: "zero" },
-      response: { state: "buyer_discovery_no_results", bodyMatches: ["couldn't find.*in-stock match", "50,000"], messageType: "text", interactive: false },
+      response: { state: "buyer_discovery_no_results", bodyMatches: ["couldn't find.*in-stock match", "50,000", "Browse categories"], messageType: "interactive", interactive: true },
       sideEffects: noWrites,
     },
   };
@@ -241,7 +241,7 @@ const literalAlternativeAfterFailure: AssistantTranscriptFixture = {
         },
         state: { productQuery: "Fitbit Air" },
         toolPlan: { required: ["search_products"], searchQueryIncludes: ["Fitbit Air"], result: "zero" },
-        response: { state: "buyer_discovery_no_results", bodyMatches: ["couldn't find.*Fitbit Air"], bodyExcludes: ["air fryer", "did you mean"], messageType: "text", interactive: false },
+        response: { state: "buyer_discovery_no_results", bodyMatches: ["couldn't find.*Fitbit Air", "Browse categories"], bodyExcludes: ["air fryer", "did you mean"], messageType: "interactive", interactive: true },
         sideEffects: noWrites,
       },
     },

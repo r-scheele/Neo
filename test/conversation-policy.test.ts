@@ -107,6 +107,49 @@ test("dialogue policy switches goals without carrying stale constraints", () => 
   assert.equal(next.buyer.size, undefined);
 });
 
+test("dialogue policy drops an old budget when a new product switch has no price", () => {
+  const current = buyerState({
+    productQuery: "air fryer",
+    colour: "black",
+    size: "large",
+    location: "Abuja",
+    deliveryTiming: "today",
+    maximumPriceNaira: 30_000,
+  });
+  const delta = semanticDelta({
+    dialogueActs: ["switch_goal", "search"],
+    goalOperation: "switch",
+    constraints: [
+      { kind: "product", operation: "replace", previousValue: "air fryer", value: "Samsung S23 Ultra" },
+    ],
+    reference: { type: "active_goal" },
+  });
+  const result = applyBuyerDiscoveryDialoguePolicy({
+    enabled: true,
+    message: "Do you have a Samsung S23 Ultra?",
+    currentState: current,
+    trace: trace({ productQuery: "Samsung S23 Ultra" }),
+    semanticDelta: delta,
+    previousOutcome: {
+      id: "outcome-air-fryer",
+      type: "no_results",
+      canonicalQuery: "air fryer under ₦30,000",
+      messageEventId: "message-air-fryer",
+      constraints: { product: "air fryer", maximum_price_naira: 30_000 },
+    },
+    action: "none",
+  });
+  const next = applyConversationDecision(current, result.trace, now);
+
+  assert.equal(result.applied, true);
+  assert.equal(next.buyer.productQuery, "Samsung S23 Ultra");
+  assert.equal(next.buyer.maximumPriceNaira, undefined);
+  assert.equal(next.buyer.colour, undefined);
+  assert.equal(next.buyer.size, undefined);
+  assert.equal(next.buyer.location, undefined);
+  assert.equal(next.buyer.deliveryTiming, undefined);
+});
+
 test("dialogue policy cannot cross the read-only action boundary", () => {
   const result = applyBuyerDiscoveryDialoguePolicy({
     enabled: true,

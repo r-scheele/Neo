@@ -166,6 +166,7 @@ export async function queueDueRetentionAlert(
       idempotencyKey: `notification:${before.idempotencyKey}`,
       orderingSequence: 0,
       provider: required(input.provider, "WhatsApp provider"),
+      now,
     });
     await transaction.execute(
       "UPDATE buyer_notification_deliveries SET status = 'queued', outbox_command_id = $1, updated_at = $2 WHERE id = $3 AND status = 'scheduled'",

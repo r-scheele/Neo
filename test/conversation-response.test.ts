@@ -142,7 +142,7 @@ test("grounded composer selects the native catalogue only when that is the actua
   assert.match(response.body, /add the products you want from one shop to your cart/i);
 });
 
-test("grounded composer gives no-result recovery without an irrelevant widget", () => {
+test("grounded composer gives no-result recovery through one relevant browse button", () => {
   const response = composeGroundedBuyerDiscoveryResponse({
     purpose: "catalogue_no_results",
     query: "Fitbit Air",
@@ -150,11 +150,12 @@ test("grounded composer gives no-result recovery without an irrelevant widget", 
     nativeCatalogue: true,
   });
 
-  assert.equal(response.surface, "text");
+  assert.equal(response.surface, "buttons");
   assert.equal(response.recovery, "change_search_or_browse");
   assert.equal(response.nextStep, "change_search_or_browse");
   assert.match(response.body, /couldn't find an in-stock match/i);
   assert.match(response.body, /try another product/i);
+  assert.match(response.body, /tap browse categories/i);
 });
 
 test("grounded composer rejects result-count contradictions", () => {

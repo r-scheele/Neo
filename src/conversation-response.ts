@@ -808,8 +808,8 @@ function composeGroundedBuyerDiscoveryResponseImpl(input:
         groundedFacts,
         recovery: "change_search_or_browse",
         nextStep: "change_search_or_browse",
-        surface: "text",
-        body: joinAcknowledgment(acknowledgment, `I couldn't find an in-stock match for “${shortText(query, 80)}” from any Neo seller. Try another product or type “browse categories”.`),
+        surface: "buttons",
+        body: joinAcknowledgment(acknowledgment, `I couldn't find an in-stock match for “${shortText(query, 80)}” from any Neo seller. Try another product or tap Browse categories.`),
       };
     }
     const deliveryBoundary = input.deliveryQuoteBlocked
