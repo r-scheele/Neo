@@ -248,6 +248,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const logisticsDeliveryMode = readEnum(source.LOGISTICS_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "LOGISTICS_DELIVERY_MODE", issues);
   const databaseUrl = blankToUndefined(source.DATABASE_URL) ?? blankToUndefined(source.POSTGRES_DATABASE_URL);
   const optionalStrings = readOptionalStrings(source);
+  if (optionalStrings.META_WHATSAPP_FLOW_PRIVATE_KEY) {
+    optionalStrings.META_WHATSAPP_FLOW_PRIVATE_KEY = readFlowPrivateKey(optionalStrings.META_WHATSAPP_FLOW_PRIVATE_KEY, issues);
+  }
   const optionalUrls = readOptionalUrls(source, issues);
   const env: RuntimeEnv = {
     APP_ENV: appEnv,
@@ -652,6 +655,21 @@ function readOptionalStrings(source: EnvSource): Partial<Pick<RuntimeEnv, Option
   }
 
   return values;
+}
+
+function readFlowPrivateKey(value: string, issues: string[]): string {
+  if (!value.startsWith("base64:")) return value;
+  const encoded = value.slice("base64:".length);
+  if (!encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
+    issues.push("META_WHATSAPP_FLOW_PRIVATE_KEY base64 value is invalid.");
+    return value;
+  }
+  const decoded = Buffer.from(encoded, "base64").toString("utf8");
+  if (!/^-----BEGIN (?:RSA )?PRIVATE KEY-----\n[\s\S]+\n-----END (?:RSA )?PRIVATE KEY-----\n?$/.test(decoded)) {
+    issues.push("META_WHATSAPP_FLOW_PRIVATE_KEY base64 value must decode to a PEM private key.");
+    return value;
+  }
+  return decoded;
 }
 
 function readOptionalUrls(source: EnvSource, issues: string[]): Partial<Pick<RuntimeEnv, OptionalUrlField>> {

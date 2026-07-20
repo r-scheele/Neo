@@ -83,6 +83,18 @@ test("keeps buyer checkout Flow disabled by default and requires its signed encr
   assert.equal(env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID, "published-buyer-checkout-flow");
 });
 
+test("decodes single-line base64 Flow private keys for production secret stores", () => {
+  const pem = "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n";
+  assert.equal(
+    readEnv({ META_WHATSAPP_FLOW_PRIVATE_KEY: `base64:${Buffer.from(pem).toString("base64")}` }).META_WHATSAPP_FLOW_PRIVATE_KEY,
+    pem,
+  );
+  assert.throws(
+    () => readEnv({ META_WHATSAPP_FLOW_PRIVATE_KEY: "base64:not-a-private-key" }),
+    /base64 value is invalid/i,
+  );
+});
+
 test("buyer checkout Flow image hosts accept bounded hostnames and reject URLs or wildcards", () => {
   assert.deepEqual(
     readEnv({ WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: "cdn.shopwithneo.com, images.example.com,cdn.shopwithneo.com" }).WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS,
