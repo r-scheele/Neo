@@ -275,8 +275,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }
 
       if (request.method === "POST" && url.pathname === "/webhooks/whatsapp/flows") {
-        if (!env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED
-          || !env.META_WHATSAPP_FLOW_PRIVATE_KEY
+        if (!env.META_WHATSAPP_FLOW_PRIVATE_KEY
           || !env.META_APP_SECRET
           || !env.AUTH_SESSION_SECRET) {
           send(404, "application/json", JSON.stringify({ ok: false, error: "Not found." }));

@@ -3054,6 +3054,39 @@ test("WhatsApp webhook verification returns the Meta challenge", async () => {
   });
 });
 
+test("WhatsApp Flow endpoint remains available for Meta health checks while buyer entry is disabled", async () => {
+  await withWebDbAsync(async (db) => {
+    const appSecret = "meta-flow-health-secret";
+    const rawBody = "{}";
+    const server = createAppServer({
+      db,
+      env: {
+        ...testEnv,
+        WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED: false,
+        META_WHATSAPP_FLOW_PRIVATE_KEY: "configured-for-endpoint-health",
+        META_APP_SECRET: appSecret,
+      },
+    });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/webhooks/whatsapp/flows`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-hub-signature-256": `sha256=${createHmac("sha256", appSecret).update(rawBody).digest("hex")}`,
+        },
+        body: rawBody,
+      });
+
+      assert.equal(response.status, 400);
+      assert.equal(await response.text(), "");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
 test("signed Meta status callbacks are acknowledged without creating chat messages", async () => {
   await withWebDbAsync(async (db) => {
     const secret = "meta-status-secret";
