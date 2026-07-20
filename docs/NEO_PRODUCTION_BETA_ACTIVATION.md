@@ -26,6 +26,8 @@ Do not paste secrets into chat, tickets, screenshots or this repository. Put the
 - A non-secret `IDENTITY_CREDENTIAL_VERSION` label.
 - No BVN. Neo's contract does not accept it.
 
+Until every item above is complete, production must use `NIN_PROVIDER=disabled` and omit the seller verification Flow ID and Dojah credential fields. The disabled adapter always fails closed and is not a verification substitute.
+
 Dojah's documented lookup returns NIN identity fields including legal name and registered phone. Neo requires both the submitted legal name and the NIN registered phone to match the seller's verified WhatsApp identity. The raw NIN and legal name exist only as encrypted queued input and are removed after success, rejection or provider failure.
 
 References: [Dojah NIN lookup](https://docs.dojah.io/docs/nigeria/lookup-nin), [NIMC enterprise verification guide](https://wiki.nimc.gov.ng/docs/mws_enterprise_ug_1.0.1.pdf).

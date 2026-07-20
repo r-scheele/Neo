@@ -22,7 +22,7 @@ export type NinVerificationProviderResult = {
 };
 
 export type NinVerificationProvider = {
-  name: "mock" | "dojah";
+  name: "mock" | "dojah" | "disabled";
   verifyNin(input: { nin: string; requestId: string; subjectPhone?: string }): Promise<NinVerificationProviderResult>;
 };
 
@@ -70,9 +70,18 @@ export const mockNinVerificationProvider: NinVerificationProvider = {
   },
 };
 
+export const disabledNinVerificationProvider: NinVerificationProvider = {
+  name: "disabled",
+  async verifyNin() {
+    throw new Error("Seller NIN verification is disabled until an exact certified provider target is configured.");
+  },
+};
+
 export function createNinVerificationProviderFromEnv(env: RuntimeEnv): NinVerificationProvider {
   if (env.MOCK_NIN_PROVIDER) return mockNinVerificationProvider;
-  if ((env.NIN_PROVIDER ?? "dojah") !== "dojah") throw new Error("NIN_PROVIDER must be dojah.");
+  const provider = env.NIN_PROVIDER ?? "dojah";
+  if (provider === "disabled") return disabledNinVerificationProvider;
+  if (provider !== "dojah") throw new Error("NIN_PROVIDER must be dojah or disabled.");
   const baseUrl = (env.DOJAH_API_BASE_URL ?? DOJAH_BASE_URL).replace(/\/$/, "");
 
   return {

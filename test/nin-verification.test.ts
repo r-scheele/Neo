@@ -5,6 +5,7 @@ import { auditLogsForEntity } from "../src/audit";
 import { createMerchant, createUser, getMerchant } from "../src/commerce";
 import { openTestDatabase, runMigrations } from "../src/db";
 import {
+  createNinVerificationProviderFromEnv,
   completeMerchantNinVerification,
   stageMerchantNinFlowSubmission,
   type NinVerificationProvider,
@@ -18,6 +19,15 @@ import { issueWhatsAppFlowToken } from "../src/whatsapp-flow-token";
 
 const secret = "identity-flow-test-secret";
 const now = "2026-07-18T12:00:00.000Z";
+
+test("disabled NIN provider fails closed without contacting a provider", async () => {
+  const provider = createNinVerificationProviderFromEnv({ NIN_PROVIDER: "disabled", MOCK_NIN_PROVIDER: false } as never);
+  assert.equal(provider.name, "disabled");
+  await assert.rejects(
+    () => provider.verifyNin({ nin: "70123456789", requestId: "disabled-request" }),
+    /disabled until an exact certified provider target is configured/,
+  );
+});
 
 test("signed seller NIN Flow verifies legal name and WhatsApp phone, then immediately purges identity inputs", async () => {
   const db = openTestDatabase();

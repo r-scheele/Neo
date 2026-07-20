@@ -387,11 +387,16 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   }
 
   if (!env.MOCK_NIN_PROVIDER) {
-    if ((env.NIN_PROVIDER ?? "dojah") !== "dojah") {
-      issues.push(`NIN_PROVIDER must be dojah, received ${env.NIN_PROVIDER}.`);
-    } else {
+    const ninProvider = env.NIN_PROVIDER ?? "dojah";
+    if (ninProvider === "disabled") {
+      if (env.META_WHATSAPP_VERIFICATION_FLOW_ID) {
+        issues.push("NIN_PROVIDER=disabled cannot expose META_WHATSAPP_VERIFICATION_FLOW_ID.");
+      }
+    } else if (ninProvider === "dojah") {
       if (!env.DOJAH_APP_ID) issues.push("NIN_PROVIDER=dojah requires DOJAH_APP_ID.");
       if (!env.DOJAH_PRIVATE_KEY) issues.push("NIN_PROVIDER=dojah requires DOJAH_PRIVATE_KEY.");
+    } else {
+      issues.push(`NIN_PROVIDER must be dojah or disabled, received ${env.NIN_PROVIDER}.`);
     }
   }
 
@@ -437,12 +442,16 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
       requireCredentialVersion(env.LOGISTICS_CREDENTIAL_VERSION, "LOGISTICS_CREDENTIAL_VERSION", issues);
     }
     requireCredentialVersion(env.UPLOAD_CREDENTIAL_VERSION, "UPLOAD_CREDENTIAL_VERSION", issues);
-    requireCredentialVersion(env.IDENTITY_CREDENTIAL_VERSION, "IDENTITY_CREDENTIAL_VERSION", issues);
+    if ((env.NIN_PROVIDER ?? "dojah") !== "disabled") {
+      requireCredentialVersion(env.IDENTITY_CREDENTIAL_VERSION, "IDENTITY_CREDENTIAL_VERSION", issues);
+    }
     if (env.PAYOUT_TRANSFERS_ENABLED) requireCredentialVersion(env.PAYOUT_CREDENTIAL_VERSION, "PAYOUT_CREDENTIAL_VERSION", issues);
     if (!env.MOCK_WHATSAPP_PROVIDER) {
       if (!env.META_WHATSAPP_ADDRESS_FLOW_ID) issues.push("Production WhatsApp checkout requires META_WHATSAPP_ADDRESS_FLOW_ID.");
       if (!env.META_WHATSAPP_PAYMENT_FLOW_ID) issues.push("Production WhatsApp checkout requires META_WHATSAPP_PAYMENT_FLOW_ID.");
-      if (!env.META_WHATSAPP_VERIFICATION_FLOW_ID) issues.push("Production seller verification requires META_WHATSAPP_VERIFICATION_FLOW_ID.");
+      if ((env.NIN_PROVIDER ?? "dojah") !== "disabled" && !env.META_WHATSAPP_VERIFICATION_FLOW_ID) {
+        issues.push("Production seller verification requires META_WHATSAPP_VERIFICATION_FLOW_ID.");
+      }
     }
   }
 

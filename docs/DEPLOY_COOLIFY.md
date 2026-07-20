@@ -69,9 +69,11 @@ NIN_PROVIDER=dojah
 PAYOUT_PROVIDER=paystack
 ```
 
+When the Dojah agreement, credentials, seller consent notice, published verification Flow, or exact certification evidence is incomplete, deploy with `NIN_PROVIDER=disabled`, omit `DOJAH_APP_ID`, `DOJAH_PRIVATE_KEY`, `IDENTITY_CREDENTIAL_VERSION`, and `META_WHATSAPP_VERIFICATION_FLOW_ID`, and leave seller identity verification unavailable. This is the production fail-closed boundary; never use placeholder credentials or the mock NIN provider in production.
+
 Keep one `PROCESS_ROLE=all` instance. After the Postgres parity plus live callback drills pass in the deployed environment, web and worker replicas may be separated. Outside the explicit invite-only beta below, set the commerce-write kill switch to `true` only after live callback, provider-idempotency, and reconciliation drills pass. Keep `PAYOUT_TRANSFERS_ENABLED=false` until the Paystack payout target is certified and the funded real-money lane is explicitly enabled. Live refunds still require exact environment/provider/adapter/credential/callback certification.
 
-`AUTH_SESSION_SECRET` authenticates delivery-address, payment-method and seller-identity Flow tokens. Production requires all three published Flow IDs. Rotate the secret only with an explicit session/Flow migration plan because in-flight tokens expire after 15-30 minutes; no Flow ID or asset is published by application startup.
+`AUTH_SESSION_SECRET` authenticates delivery-address, payment-method and seller-identity Flow tokens. Production requires the published delivery-address and payment-method Flow IDs; it requires the seller-identity Flow ID only when the Dojah NIN provider is enabled. Rotate the secret only with an explicit session/Flow migration plan because in-flight tokens expire after 15-30 minutes; no Flow ID or asset is published by application startup.
 
 ### Invite-only closed beta
 

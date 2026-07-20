@@ -447,6 +447,27 @@ test("accepts production config when mock providers are disabled", () => {
   assert.equal(isFullyMocked(env), false);
 });
 
+test("accepts a fail-closed disabled NIN provider without Dojah credentials or a seller verification Flow", () => {
+  const source = productionEnv();
+  source.NIN_PROVIDER = "disabled";
+  delete source.DOJAH_APP_ID;
+  delete source.DOJAH_PRIVATE_KEY;
+  delete source.IDENTITY_CREDENTIAL_VERSION;
+  delete source.META_WHATSAPP_VERIFICATION_FLOW_ID;
+
+  const env = readEnv(source);
+
+  assert.equal(env.NIN_PROVIDER, "disabled");
+  assert.equal(env.META_WHATSAPP_VERIFICATION_FLOW_ID, undefined);
+});
+
+test("rejects a seller verification Flow while the NIN provider is disabled", () => {
+  assert.throws(
+    () => readEnv({ ...productionEnv(), NIN_PROVIDER: "disabled" }),
+    (error) => error instanceof EnvError && error.message.includes("NIN_PROVIDER=disabled cannot expose META_WHATSAPP_VERIFICATION_FLOW_ID"),
+  );
+});
+
 test("requires non-secret certification scope and credential rotation labels in production", () => {
   const source = productionEnv();
   delete source.PROVIDER_CERTIFICATION_ENVIRONMENT;
