@@ -418,7 +418,7 @@ export function buyerSearchQuery(body: string | undefined, state: CommerceSessio
     state.buyer.colour,
     state.buyer.size ? `size ${state.buyer.size}` : undefined,
     priceConstraint,
-    state.buyer.location,
+    state.buyer.location ? `in ${state.buyer.location}` : undefined,
     state.buyer.deliveryTiming,
   ].filter((value): value is string => Boolean(value?.trim()));
 

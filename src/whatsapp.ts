@@ -143,6 +143,7 @@ import {
   WhatsAppFlowContractError,
   type ValidatedDeliveryAddressFlowResponse,
   type ValidatedPaymentMethodFlowResponse,
+  type BuyerCheckoutDiscoveryFilters,
   type WhatsAppFlowSubjectType,
 } from "./whatsapp-flow-contracts";
 import {
@@ -10284,6 +10285,7 @@ async function sendBuyerRecommendationMessages(
     buyerCheckoutFlowId?: string;
     buyerCheckoutFlowEnabled?: boolean;
     flowTokenSecret?: string;
+    commerceState: CommerceSessionState;
     now: string;
   },
   recommendations: BuyerRecommendation[],
@@ -10329,6 +10331,7 @@ async function sendGroundedBuyerRecommendationMessages(
     buyerCheckoutFlowId?: string;
     buyerCheckoutFlowEnabled?: boolean;
     flowTokenSecret?: string;
+    commerceState: CommerceSessionState;
     now: string;
   },
   recommendations: BuyerRecommendation[],
@@ -10376,6 +10379,7 @@ async function sendBuyerCheckoutFlowLaunch(
     buyerCheckoutFlowId?: string;
     buyerCheckoutFlowEnabled?: boolean;
     flowTokenSecret?: string;
+    commerceState: CommerceSessionState;
     now: string;
   },
   query: string,
@@ -10384,11 +10388,13 @@ async function sendBuyerCheckoutFlowLaunch(
   recoveryItems?: Array<{ productVariantId: string; quantity: number }>,
 ): Promise<MessageEventRecord | undefined> {
   if (!input.buyerCheckoutFlowEnabled || !input.buyerCheckoutFlowId || !input.flowTokenSecret || recommendations.length === 0) return undefined;
+  const flowQuery = input.commerceState.buyer.productQuery?.trim() || query || "Selected products";
   const launch = await createBuyerCheckoutFlowSession(db, {
     actorUserId: input.user.id,
     chatSessionId: input.session.id,
-    query: query || "Selected products",
+    query: flowQuery,
     tokenSecret: input.flowTokenSecret,
+    initialFilters: buyerCheckoutFiltersFromConversation(input.commerceState),
     ...(recoveryItems?.length ? { recoveryItems } : {}),
     now: input.now,
   });
@@ -10401,6 +10407,16 @@ async function sendBuyerCheckoutFlowLaunch(
     launch.startScreen,
     "Compare sellers first. One checkout contains products from one shop only.",
   ), input.now);
+}
+
+function buyerCheckoutFiltersFromConversation(state: CommerceSessionState): Partial<BuyerCheckoutDiscoveryFilters> {
+  return {
+    ...(state.buyer.minimumPriceNaira === undefined ? {} : { minimumPriceNaira: state.buyer.minimumPriceNaira }),
+    ...(state.buyer.maximumPriceNaira === undefined ? {} : { maximumPriceNaira: state.buyer.maximumPriceNaira }),
+    ...(state.buyer.colour?.trim() ? { color: state.buyer.colour.trim() } : {}),
+    ...(state.buyer.size?.trim() ? { size: state.buyer.size.trim() } : {}),
+    ...(state.buyer.location?.trim() ? { location: state.buyer.location.trim() } : {}),
+  };
 }
 
 async function sendBuyerRecommendationPreviews(

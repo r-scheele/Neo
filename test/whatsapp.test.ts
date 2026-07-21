@@ -2549,7 +2549,7 @@ test("compound buyer turns preserve confirmed constraints and persist a validate
       [
         ["blocked", "leather loafers", 0, second.message.id],
         ["results", "leather loafers black size 43", 1, first.message.id],
-        ["results", "leather loafers brown size 43 Kaduna tomorrow", 1, second.message.id],
+        ["results", "leather loafers brown size 43 in Kaduna tomorrow", 1, second.message.id],
       ],
     );
     const shadowReferences = await db.query<{ reference_type: string; target_type: string }>(
@@ -2569,7 +2569,7 @@ test("compound buyer turns preserve confirmed constraints and persist a validate
       [second.session.id],
     );
     assert.deepEqual(backfilled.map((outcome) => outcome.shadow_goal_id), [null, null]);
-    assert.deepEqual(backfilled.map((outcome) => outcome.canonical_query), ["leather loafers black size 43", "leather loafers brown size 43 Kaduna tomorrow"]);
+    assert.deepEqual(backfilled.map((outcome) => outcome.canonical_query), ["leather loafers black size 43", "leather loafers brown size 43 in Kaduna tomorrow"]);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_references WHERE chat_session_id = $1", [second.session.id]))?.count, 2);
   });
 });

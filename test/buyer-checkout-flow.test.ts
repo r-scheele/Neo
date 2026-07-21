@@ -173,6 +173,17 @@ test("buyer_checkout broad discovery applies explicit Flow filters before exposi
     const session = await getBuyerCheckoutFlowSession(db, launch.session.id);
     assert.equal(session.state.filters.maximumPriceNaira, 11_000);
     assert.equal(session.state.filters.verifiedOnly, true);
+    await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "BACK", screen: "OFFERS", flow_token: launch.flowToken, data: {} },
+      tokenSecret: TOKEN_SECRET,
+    });
+    const empty = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "FILTERS", flow_token: launch.flowToken, data: { color: "cobalt", size: "42", sort: "relevance", delivery_preference: "earliest_available" } },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(empty.screen, "FILTERS");
+    assert.equal(empty.data.selected_color, "cobalt");
+    assert.equal((empty.data.colors as Array<{ id: string }>).some((option) => option.id === "cobalt"), true);
     assert.deepEqual(await commerceWriteCounts(db), { carts: 0, orders: 0, payments: 0, pendingActions: 0, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
   });
 });
@@ -396,7 +407,10 @@ test("mixed native-cart recovery enters buyer_checkout with shop groups and crea
 
 test("WhatsApp recommendations and old mixed catalogue carts open buyer_checkout instead of a cross-seller product list", async () => {
   await withCheckoutDb(async (db) => {
-    const fixtures = await createMultiShopFixtures(db);
+    const fixtures = await createMultiShopFixtures(db, {
+      productTitle: (shopIndex, itemIndex) => `Black gadgets size 42 ${shopIndex + 1}-${itemIndex + 1}`,
+      variantAttributes: { color: "black", size: "42" },
+    });
     const now = new Date().toISOString();
     for (const fixture of fixtures) {
       for (const variant of fixture.variants) {
@@ -409,7 +423,14 @@ test("WhatsApp recommendations and old mixed catalogue carts open buyer_checkout
     }
     const planner: ConversationPlanner = {
       name: "buyer-checkout-routing-test",
-      plan: () => ({ intent: "buyer_discovery", roleContext: "buyer", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0, needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "test" }),
+      plan: () => ({
+        intent: "buyer_discovery", roleContext: "buyer", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0,
+        needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "test",
+        extractedEntities: {
+          productQuery: "gadgets", colour: "black", size: "42", location: "Ikeja, Lagos",
+          minimumPriceNaira: 10_000, maximumPriceNaira: 20_000,
+        },
+      }),
     };
     const phone = "+2348022222568";
     const ingest = async (event: Record<string, unknown>) => {
@@ -425,7 +446,7 @@ test("WhatsApp recommendations and old mixed catalogue carts open buyer_checkout
       });
     };
     const search = await ingest({ eventId: "buyer-flow-search", providerMessageId: "buyer-flow-search", fromPhoneNumber: phone, messageType: "text", body: "gadgets" });
-    const searchPayload = search.outboundMessage?.rawPayload as { interactive?: { type?: string; flowId?: string; flowAction?: string } };
+    const searchPayload = search.outboundMessage?.rawPayload as { interactive?: { type?: string; flowId?: string; flowAction?: string; flowToken?: string } };
     assert.deepEqual(searchPayload.interactive, {
       type: "flow",
       body: search.outboundMessage?.body,
@@ -436,6 +457,31 @@ test("WhatsApp recommendations and old mixed catalogue carts open buyer_checkout
       flowAction: "data_exchange",
       footerText: "Compare sellers first. One checkout contains products from one shop only.",
     });
+    const flowState = await db.queryOne<{ state_redacted_json: string }>(
+      "SELECT state_redacted_json FROM whatsapp_flow_sessions WHERE chat_session_id = $1 AND status = 'open'",
+      [search.session.id],
+    );
+    assert.ok(flowState);
+    assert.deepEqual(JSON.parse(flowState.state_redacted_json).filters, {
+      minimumPriceNaira: 10_000,
+      maximumPriceNaira: 20_000,
+      color: "black",
+      size: "42",
+      location: "Ikeja, Lagos",
+      verifiedOnly: false,
+      sort: "relevance",
+      deliveryPreference: "earliest_available",
+    });
+    const initial = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "INIT", flow_token: searchPayload.interactive!.flowToken, data: {} },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(initial.data.heading, "Refine gadgets");
+    assert.equal(initial.data.minimum_price, "10000");
+    assert.equal(initial.data.maximum_price, "20000");
+    assert.equal(initial.data.selected_color, "black");
+    assert.equal(initial.data.selected_size, "42");
+    assert.equal(initial.data.selected_location, "Ikeja, Lagos");
 
     const mixed = await ingest({
       eventId: "buyer-flow-mixed-cart", providerMessageId: "buyer-flow-mixed-cart", fromPhoneNumber: phone, messageType: "order", body: "catalog order",

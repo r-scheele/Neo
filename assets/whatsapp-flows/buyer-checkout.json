@@ -20,6 +20,7 @@
       "title": "Refine results",
       "data": {
         "query": { "type": "string", "__example__": "black sneakers size 42" },
+        "heading": { "type": "string", "__example__": "Refine black sneakers size 42" },
         "filter_error": { "type": "string", "__example__": "" },
         "minimum_price": { "type": "string", "__example__": "30000" },
         "maximum_price": { "type": "string", "__example__": "50000" },
@@ -39,7 +40,7 @@
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextHeading", "text": "Refine ${data.query}" },
+          { "type": "TextHeading", "text": "${data.heading}" },
           { "type": "TextCaption", "text": "${data.filter_error}" },
           { "type": "TextInput", "name": "minimum_price", "label": "Minimum price", "input-type": "number", "init-value": "${data.minimum_price}" },
           { "type": "TextInput", "name": "maximum_price", "label": "Maximum price", "input-type": "number", "init-value": "${data.maximum_price}" },
@@ -102,6 +103,7 @@
         "seller_name": { "type": "string", "__example__": "UrbanKicks" }, "price_summary": { "type": "string", "__example__": "₦45,000" },
         "verified_status": { "type": "string", "__example__": "Verified by Neo" }, "rating_summary": { "type": "string", "__example__": "4.8 out of 5 from 20 published reviews" },
         "location_summary": { "type": "string", "__example__": "Ikeja, Lagos" }, "stock_summary": { "type": "string", "__example__": "4 available now" },
+        "seller_facts_summary": { "type": "string", "__example__": "Verified by Neo\n4.8 out of 5 from 20 published reviews\nIkeja, Lagos\n4 available now" },
         "delivery_status": { "type": "string", "__example__": "Delivery calculated after address" }, "return_status": { "type": "string", "__example__": "Return help available" }
       },
       "layout": { "type": "SingleColumnLayout", "children": [
@@ -109,7 +111,7 @@
         { "type": "TextCaption", "text": "${data.detail_notice}" },
         { "type": "TextHeading", "text": "${data.product_title}" }, { "type": "TextSubheading", "text": "${data.price_summary}" }, { "type": "TextCaption", "text": "${data.seller_name}" },
         { "type": "TextBody", "text": "${data.product_description}" }, { "type": "TextCaption", "text": "${data.variant_summary}" },
-        { "type": "TextBody", "text": "${data.verified_status}\n${data.rating_summary}\n${data.location_summary}\n${data.stock_summary}" },
+        { "type": "TextBody", "text": "${data.seller_facts_summary}" },
         { "type": "TextCaption", "text": "${data.delivery_status}" }, { "type": "TextCaption", "text": "${data.return_status}" },
         { "type": "Footer", "label": "Select this offer", "on-click-action": { "name": "data_exchange", "payload": { "offer_id": "${data.offer_id}" } } }
       ] }
@@ -119,6 +121,7 @@
       "title": "Choose a shop",
       "data": {
         "query": { "type": "string", "__example__": "gadgets" },
+        "shop_label": { "type": "string", "__example__": "Shops matching gadgets" },
         "shop_warning": { "type": "string", "__example__": "Changing shops clears the products currently selected in this Flow." },
         "shops": {
           "type": "array",
@@ -132,7 +135,7 @@
           { "type": "TextHeading", "text": "Choose one shop" },
           { "type": "TextBody", "text": "Your checkout can contain several products, but they must come from one shop." },
           { "type": "TextCaption", "text": "${data.shop_warning}" },
-          { "type": "RadioButtonsGroup", "name": "shop_id", "label": "Shops matching ${data.query}", "required": true, "data-source": "${data.shops}" },
+          { "type": "RadioButtonsGroup", "name": "shop_id", "label": "${data.shop_label}", "required": true, "data-source": "${data.shops}" },
           {
             "type": "Footer",
             "label": "View products",
@@ -257,7 +260,8 @@
         "quote_service": { "type": "string", "__example__": "Standard" }, "quote_fee": { "type": "string", "__example__": "250000" },
         "quote_currency": { "type": "string", "__example__": "NGN" }, "quote_delivery_window": { "type": "string", "__example__": "2-4 business days" },
         "quote_pickup_address_id": { "type": "string", "__example__": "address-1" }, "quote_expires_at": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
-        "delivery_summary": { "type": "string", "__example__": "₦2,500" }, "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }
+        "delivery_summary": { "type": "string", "__example__": "₦2,500" }, "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
+        "quote_notice_summary": { "type": "string", "__example__": "Quote expires at 2026-07-20T16:00:00.000Z. No rider is booked by continuing." }
       },
       "layout": {
         "type": "SingleColumnLayout",
@@ -265,7 +269,7 @@
           { "type": "TextHeading", "text": "Current delivery quote" },
           { "type": "TextBody", "text": "${data.delivery_summary}" },
           { "type": "TextCaption", "text": "${data.quote_delivery_window}" },
-          { "type": "TextCaption", "text": "Quote expires at ${data.quote_expiry_summary}. No rider is booked by continuing." },
+          { "type": "TextCaption", "text": "${data.quote_notice_summary}" },
           {
             "type": "Footer", "label": "Use this quote",
             "on-click-action": { "name": "data_exchange", "payload": {
@@ -332,15 +336,17 @@
         "quote_expires_at": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }, "shop_summary": { "type": "string", "__example__": "Example Shop" },
         "cart_summary": { "type": "string", "__example__": "1 × Example product" }, "subtotal_summary": { "type": "string", "__example__": "₦10,000" },
         "delivery_summary": { "type": "string", "__example__": "₦2,500" }, "total_summary": { "type": "string", "__example__": "₦12,500" },
-        "address_summary": { "type": "string", "__example__": "1 Buyer Street, Lekki, Lagos" }, "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }
+        "address_summary": { "type": "string", "__example__": "1 Buyer Street, Lekki, Lagos" }, "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
+        "total_breakdown_summary": { "type": "string", "__example__": "Items ₦10,000\nDelivery ₦2,500\nTotal ₦12,500" },
+        "address_delivery_summary": { "type": "string", "__example__": "Deliver to 1 Buyer Street, Lekki, Lagos" }
       },
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
           { "type": "TextHeading", "text": "${data.shop_summary}" },
           { "type": "TextBody", "text": "${data.cart_summary}" },
-          { "type": "TextBody", "text": "Items ${data.subtotal_summary}\nDelivery ${data.delivery_summary}\nTotal ${data.total_summary}" },
-          { "type": "TextBody", "text": "Deliver to ${data.address_summary}" },
+          { "type": "TextBody", "text": "${data.total_breakdown_summary}" },
+          { "type": "TextBody", "text": "${data.address_delivery_summary}" },
           { "type": "TextCaption", "text": "This review creates no order or payment. Confirm the exact order in chat after closing this Flow." },
           {
             "type": "Footer", "label": "Continue to confirmation",

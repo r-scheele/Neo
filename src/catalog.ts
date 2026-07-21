@@ -1113,7 +1113,7 @@ function normalizedSearchValues(values: string[] | undefined): string[] {
 }
 
 function locationSearchTerms(query: string): string[] {
-  return [...query.toLowerCase().matchAll(/\b(?:in|to|around|near|within)\s+([a-z][a-z'-]*(?:\s+[a-z][a-z'-]*)?)/g)]
+  return [...query.toLowerCase().matchAll(/\b(?:in|to|around|near|within)\s+([a-z][a-z'-]*(?:\s*,?\s+[a-z][a-z'-]*)?)/g)]
     .flatMap((match) => searchWords(match[1] ?? ""))
     .filter((term) => !SEARCH_STOP_WORDS.has(term));
 }

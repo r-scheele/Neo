@@ -136,6 +136,7 @@ test("buyer-checkout Meta asset matches the signed dynamic runtime contract", ()
   const detail = asset.screens.find((screen) => screen.id === "DETAIL");
   assert.equal(detail?.layout.children.some((child) => child.type === "Image"), true);
   assert.equal((detail?.layout.children.find((child) => child.type === "Footer") as { label?: string } | undefined)?.label, "Select this offer");
+  assert.doesNotMatch(assetText, /[^"\s] \$\{data\.[^}]+\}|\$\{data\.[^}]+\} [^"\s]/, "Flow copy must bind a complete dynamic value instead of mixing static text with a data reference");
   const fieldNames = asset.screens.flatMap((screen) => screen.layout.children.map((child) => String(child.name ?? ""))).filter(Boolean);
   assert.doesNotMatch(fieldNames.join(" "), /card.?number|cvv|bank.?login|\botp\b/i);
 });

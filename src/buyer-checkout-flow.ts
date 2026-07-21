@@ -18,6 +18,7 @@ import {
   BUYER_CHECKOUT_FLOW_KEY,
   BUYER_CHECKOUT_FLOW_SCREENS,
   BUYER_CHECKOUT_FLOW_START_SCREEN,
+  type BuyerCheckoutDiscoveryFilters,
   type BuyerCheckoutFlowCartItem,
   type BuyerCheckoutFlowScreen,
   type BuyerCheckoutFlowState,
@@ -103,6 +104,7 @@ export async function createBuyerCheckoutFlowSession(
     chatSessionId: string;
     query: string;
     tokenSecret: string;
+    initialFilters?: Partial<BuyerCheckoutDiscoveryFilters>;
     recoveryItems?: BuyerCheckoutFlowCartItem[];
     now?: string;
   },
@@ -112,7 +114,7 @@ export async function createBuyerCheckoutFlowSession(
   const id = randomUUID();
   const state: BuyerCheckoutFlowState = {
     query: normalizedText(input.query, 240),
-    filters: initialBuyerCheckoutFilters(input.query),
+    filters: mergeInitialFilters(input.query, input.initialFilters),
     items: [],
     ...(input.recoveryItems?.length ? { recoveryItems: normalizeItems(input.recoveryItems) } : {}),
   };
@@ -453,7 +455,7 @@ async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSessio
     const next = session.state.selectedStoreId === selectedStoreId ? session : await updateSession(db, session, { ...session.state, selectedStoreId, items: [] }, "PRODUCTS", "open");
     return productsResponse(results.filter((result) => result.storeId === selectedStoreId), next, next.state.items.length > 0);
   }
-  return { screen: "SHOP", data: { query: session.state.query, shops, shop_warning: "" } };
+  return { screen: "SHOP", data: { query: session.state.query, shop_label: shopLabel(session.state.query), shops, shop_warning: "" } };
 }
 
 async function backResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, current: BuyerCheckoutFlowScreen, imageAllowedHosts?: string[]): Promise<BuyerCheckoutFlowEndpointResponse> {
@@ -473,6 +475,7 @@ async function backResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, 
     screen: "SHOP",
     data: {
       query: session.state.query,
+      shop_label: shopLabel(session.state.query),
       shops: shopOptions(await currentCheckoutResults(db, session.state)),
       shop_warning: session.state.items.length ? "Changing shops clears the products currently selected in this Flow." : "",
     },
@@ -519,6 +522,7 @@ function filtersResponse(state: BuyerCheckoutFlowState, facets: BuyerCheckoutOff
     screen: "FILTERS",
     data: {
       query: state.query,
+      heading: `Refine ${state.query}`,
       filter_error: error,
       minimum_price: state.filters.minimumPriceNaira === undefined ? "" : String(state.filters.minimumPriceNaira),
       maximum_price: state.filters.maximumPriceNaira === undefined ? "" : String(state.filters.maximumPriceNaira),
@@ -529,13 +533,33 @@ function filtersResponse(state: BuyerCheckoutFlowState, facets: BuyerCheckoutOff
       selected_verified: state.filters.verifiedOnly ? ["verified"] : [],
       selected_sort: state.filters.sort,
       selected_delivery_preference: state.filters.deliveryPreference,
-      colors: facetOptions(facets.colors),
-      sizes: facetOptions(facets.sizes),
-      brands: facetOptions(facets.brands),
-      locations: facetOptions(facets.locations),
-      show_brand_filter: facets.brands.length > 0,
+      colors: facetOptions(facets.colors, state.filters.color),
+      sizes: facetOptions(facets.sizes, state.filters.size),
+      brands: facetOptions(facets.brands, state.filters.brand),
+      locations: facetOptions(facets.locations, state.filters.location),
+      show_brand_filter: facets.brands.length > 0 || Boolean(state.filters.brand),
     },
   };
+}
+
+function mergeInitialFilters(query: string, explicit: Partial<BuyerCheckoutDiscoveryFilters> | undefined): BuyerCheckoutDiscoveryFilters {
+  const parsed = initialBuyerCheckoutFilters(query);
+  if (!explicit) return parsed;
+  return {
+    ...(explicit.minimumPriceNaira === undefined ? parsed.minimumPriceNaira === undefined ? {} : { minimumPriceNaira: parsed.minimumPriceNaira } : { minimumPriceNaira: explicit.minimumPriceNaira }),
+    ...(explicit.maximumPriceNaira === undefined ? parsed.maximumPriceNaira === undefined ? {} : { maximumPriceNaira: parsed.maximumPriceNaira } : { maximumPriceNaira: explicit.maximumPriceNaira }),
+    ...(explicit.color?.trim() ? { color: explicit.color.trim() } : parsed.color ? { color: parsed.color } : {}),
+    ...(explicit.size?.trim() ? { size: explicit.size.trim() } : parsed.size ? { size: parsed.size } : {}),
+    ...(explicit.brand?.trim() ? { brand: explicit.brand.trim() } : parsed.brand ? { brand: parsed.brand } : {}),
+    ...(explicit.location?.trim() ? { location: explicit.location.trim() } : parsed.location ? { location: parsed.location } : {}),
+    verifiedOnly: explicit.verifiedOnly ?? parsed.verifiedOnly,
+    sort: explicit.sort ?? parsed.sort,
+    deliveryPreference: explicit.deliveryPreference ?? parsed.deliveryPreference,
+  };
+}
+
+function shopLabel(query: string): string {
+  return `Shops matching ${query}`;
 }
 
 function offersResponse(offers: BuyerCheckoutOffer[], session: BuyerCheckoutFlowSession): BuyerCheckoutFlowEndpointResponse {
@@ -588,6 +612,12 @@ async function detailResponse(offer: BuyerCheckoutOffer, session: BuyerCheckoutF
       rating_summary: offer.rating === undefined ? "No published seller reviews yet" : `${offer.rating} out of 5 from ${offer.reviewCount} published ${offer.reviewCount === 1 ? "review" : "reviews"}`,
       location_summary: offer.location ?? "Seller location unavailable",
       stock_summary: `${offer.availableForSale} available now`,
+      seller_facts_summary: [
+        offer.verified ? "Verified by Neo" : "Seller not verified",
+        offer.rating === undefined ? "No published seller reviews yet" : `${offer.rating} out of 5 from ${offer.reviewCount} published ${offer.reviewCount === 1 ? "review" : "reviews"}`,
+        offer.location ?? "Seller location unavailable",
+        `${offer.availableForSale} available now`,
+      ].join("\n"),
       delivery_status: "Delivery calculated after address",
       return_status: "Return help available",
     },
@@ -615,8 +645,9 @@ function offerOption(offer: BuyerCheckoutOffer) {
   };
 }
 
-function facetOptions(values: string[]) {
-  return [{ id: "any", title: "Any" }, ...values.map((value) => ({ id: value, title: shortText(value, 30) }))].slice(0, 20);
+function facetOptions(values: string[], selected?: string) {
+  const options = unique([...(selected?.trim() ? [selected.trim()] : []), ...values]);
+  return [{ id: "any", title: "Any" }, ...options.map((value) => ({ id: value, title: shortText(value, 30) }))].slice(0, 20);
 }
 
 function filtersFromData(data: Record<string, unknown>): BuyerCheckoutFlowState["filters"] {
@@ -746,8 +777,11 @@ function completionData(session: BuyerCheckoutFlowSession, address: StagedDelive
     subtotal_summary: money(subtotal),
     delivery_summary: money(quote.fee),
     total_summary: money(subtotal + quote.fee),
+    total_breakdown_summary: `Items ${money(subtotal)}\nDelivery ${money(quote.fee)}\nTotal ${money(subtotal + quote.fee)}`,
     address_summary: `${address.line1}, ${address.city}, ${address.state}`,
+    address_delivery_summary: `Deliver to ${address.line1}, ${address.city}, ${address.state}`,
     quote_expiry_summary: quote.expiresAt,
+    quote_notice_summary: `Quote expires at ${quote.expiresAt}. No rider is booked by continuing.`,
   };
 }
 
