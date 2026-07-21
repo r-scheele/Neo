@@ -119,10 +119,18 @@ function validateEndpointRequest(value: unknown): WhatsAppFlowEndpointRequest {
   const action = requiredString(value.action, "action");
   if (!["ping", "INIT", "data_exchange", "BACK"].includes(action)) throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow action is unsupported.");
   if (value.data !== undefined && !isRecord(value.data)) throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow data must be an object.");
+  const screen = typeof value.screen === "string" && !value.screen.trim()
+    ? undefined
+    : value.screen === undefined
+      ? undefined
+      : requiredString(value.screen, "screen");
+  if ((action === "data_exchange" || action === "BACK") && !screen) {
+    throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow screen is required.");
+  }
   return {
     version: requiredString(value.version, "version"),
     action: action as WhatsAppFlowEndpointRequest["action"],
-    ...(value.screen === undefined ? {} : { screen: requiredString(value.screen, "screen") }),
+    ...(screen ? { screen } : {}),
     ...(value.data === undefined ? {} : { data: value.data }),
     ...(value.flow_token === undefined ? {} : { flow_token: requiredString(value.flow_token, "flow_token") }),
   };

@@ -22,7 +22,7 @@ test("WhatsApp Flow endpoint verifies, decrypts, and encrypts Meta data-exchange
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const aesKey = randomBytes(16);
   const initialVector = randomBytes(16);
-  const request = { version: "3.0", action: "INIT", flow_token: "wft1.test.token", data: {} };
+  const request = { version: "3.0", action: "INIT", screen: "", flow_token: "wft1.test.token", data: {} };
   const cipher = createCipheriv("aes-128-gcm", aesKey, initialVector);
   const encryptedFlowData = Buffer.concat([cipher.update(JSON.stringify(request), "utf8"), cipher.final(), cipher.getAuthTag()]);
   const envelope = {
@@ -36,7 +36,7 @@ test("WhatsApp Flow endpoint verifies, decrypts, and encrypts Meta data-exchange
   assert.equal(verifyWhatsAppFlowEndpointSignature(rawBody, signature, "meta-secret"), true);
   assert.equal(verifyWhatsAppFlowEndpointSignature(rawBody, "sha256=bad", "meta-secret"), false);
   const decrypted = decryptWhatsAppFlowRequest(parseEncryptedWhatsAppFlowRequest(rawBody), privateKey.export({ type: "pkcs8", format: "pem" }).toString());
-  assert.deepEqual(decrypted.request, request);
+  assert.deepEqual(decrypted.request, { version: "3.0", action: "INIT", flow_token: "wft1.test.token", data: {} });
 
   const response = { screen: "SHOP", data: { title: "Choose a shop" } };
   const encryptedResponse = Buffer.from(encryptWhatsAppFlowResponse(response, decrypted.aesKey, decrypted.initialVector), "base64");
