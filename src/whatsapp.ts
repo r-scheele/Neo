@@ -523,6 +523,7 @@ export type WhatsAppInteractiveMessage =
       flowToken: string;
       screen: string;
       flowAction?: "navigate" | "data_exchange";
+      flowMode?: "draft";
     };
 
 export type WhatsAppOutboundMessage = {
@@ -9684,6 +9685,7 @@ function metaInteractivePayload(interactive: WhatsAppInteractiveMessage): Record
         flow_id: required(interactive.flowId, "WhatsApp Flow id"),
         flow_cta: required(interactive.buttonText, "WhatsApp Flow button text"),
         flow_action: interactive.flowAction ?? "navigate",
+        ...(interactive.flowMode ? { mode: interactive.flowMode } : {}),
         ...(interactive.flowAction === "data_exchange" ? {} : { flow_action_payload: { screen: required(interactive.screen, "WhatsApp Flow screen") } }),
       },
     };

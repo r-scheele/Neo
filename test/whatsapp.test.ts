@@ -376,6 +376,15 @@ test("Meta WhatsApp provider sends native product lists and Flows", async () => 
       body: "Add your address.",
       interactive: { type: "flow", body: "Add your address.", buttonText: "Add address", flowId: "flow-1", flowToken: "address:session", screen: "DELIVERY_ADDRESS" },
     });
+    await provider.sendMessage({
+      toPhoneNumber: "+2349074721412",
+      messageType: "interactive",
+      body: "Test buyer checkout.",
+      interactive: {
+        type: "flow", body: "Test buyer checkout.", buttonText: "View options", flowId: "flow-draft-1", flowToken: "signed-flow-token",
+        screen: "FILTERS", flowAction: "data_exchange", flowMode: "draft",
+      },
+    });
 
     assert.equal(payloads[0].interactive.type, "product_list");
     assert.equal(payloads[0].interactive.action.catalog_id, "catalog-1");
@@ -384,6 +393,11 @@ test("Meta WhatsApp provider sends native product lists and Flows", async () => 
     assert.equal(payloads[1].interactive.action.name, "flow");
     assert.equal(payloads[1].interactive.action.parameters.flow_id, "flow-1");
     assert.equal(payloads[1].interactive.action.parameters.flow_action_payload.screen, "DELIVERY_ADDRESS");
+    assert.equal(payloads[1].interactive.action.parameters.mode, undefined);
+    assert.equal(payloads[2].interactive.action.parameters.flow_id, "flow-draft-1");
+    assert.equal(payloads[2].interactive.action.parameters.flow_action, "data_exchange");
+    assert.equal(payloads[2].interactive.action.parameters.mode, "draft");
+    assert.equal(payloads[2].interactive.action.parameters.flow_action_payload, undefined);
   } finally { globalThis.fetch = originalFetch; }
 });
 
