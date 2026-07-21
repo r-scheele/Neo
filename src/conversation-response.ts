@@ -817,21 +817,20 @@ function composeGroundedBuyerDiscoveryResponseImpl(input:
     const deliveryBoundary = input.deliveryQuoteBlocked
       ? " I need the exact delivery address before a courier can confirm the fee or arrival time."
       : "";
-    const flowNextStep = "Open Shop products, choose one shop, and complete the checkout review inside WhatsApp.";
-    const nativeNextStep = "Open the cards to compare, add the products you want from one shop to your cart, and send the cart here.";
-    const optionNextStep = "Tap below to compare and choose.";
-    const surface = input.buyerCheckoutFlowAvailable ? "flow" : input.nativeCatalogue ? "product_list" : "option_list";
+    const nativeNextStep = "Open a card to inspect an offer or send “Show more”, “Compare”, or “Change filters”.";
+    const optionNextStep = "Tap View options to inspect an offer or send “Show more”, “Compare”, or “Change filters”.";
+    const surface = input.nativeCatalogue ? "product_list" : "option_list";
     return {
       version: GROUNDED_RESPONSE_COMPOSER_VERSION,
       purpose: input.purpose,
       ...(acknowledgment ? { acknowledgment } : {}),
       groundedFacts,
       recovery: "none",
-      nextStep: input.buyerCheckoutFlowAvailable ? "open_buyer_checkout_flow" : input.nativeCatalogue ? "add_catalogue_cart" : "compare_and_select",
+      nextStep: "compare_and_select",
       surface,
       body: joinAcknowledgment(
         acknowledgment,
-        `I found ${resultCount} in-stock ${resultCount === 1 ? "option" : "options"}.${deliveryBoundary} ${input.buyerCheckoutFlowAvailable ? flowNextStep : input.nativeCatalogue ? nativeNextStep : optionNextStep}`,
+        `Here are the best current matches.${deliveryBoundary} ${input.nativeCatalogue ? nativeNextStep : optionNextStep}`,
       ),
     };
   }

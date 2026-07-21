@@ -176,6 +176,27 @@ test("transient failures back off while ambiguous provider outcomes require reco
   }
 });
 
+test("an aborted provider request is retried instead of dead-lettered on its first attempt", async () => {
+  const db = await queueDb();
+  try {
+    const aborted = (await receiveInboxEvent(db, {
+      provider: "meta", eventType: "whatsapp_message", providerEventId: "retry-abort", conversationKey: "phone-abort",
+      payload: { body: "Fashion products" }, now: "2026-07-14T10:00:02.000Z", maxAttempts: 2,
+    })).event;
+    await runDurableWorkerOnce(db, {
+      inbox: () => {
+        const error = new Error("This operation was aborted");
+        error.name = "AbortError";
+        throw error;
+      },
+      outbox: () => undefined,
+    }, { now: "2026-07-14T10:00:02.000Z" });
+    assert.equal((await getInboxEvent(db, aborted.id)).status, "retry");
+  } finally {
+    await db.close();
+  }
+});
+
 test("a dead-lettered WhatsApp send does not freeze later replies while consequential commands stay ordered", async () => {
   const db = await queueDb();
   try {

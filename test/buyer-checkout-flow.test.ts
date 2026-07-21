@@ -412,7 +412,7 @@ test("mixed native-cart recovery enters buyer_checkout with shop groups and crea
   });
 });
 
-test("WhatsApp recommendations and old mixed catalogue carts open buyer_checkout instead of a cross-seller product list", async () => {
+test("WhatsApp recommendations show the product list first and open buyer_checkout only for comparison or mixed-cart recovery", async () => {
   await withCheckoutDb(async (db) => {
     const fixtures = await createMultiShopFixtures(db, {
       productTitle: (shopIndex, itemIndex) => `Black gadgets size 42 ${shopIndex + 1}-${itemIndex + 1}`,
@@ -462,18 +462,27 @@ test("WhatsApp recommendations and old mixed catalogue carts open buyer_checkout
       });
     };
     const search = await ingest({ eventId: "buyer-flow-search", providerMessageId: "buyer-flow-search", fromPhoneNumber: phone, messageType: "text", body: "gadgets" });
-    const searchPayload = search.outboundMessage?.rawPayload as { interactive?: { type?: string; flowId?: string; flowAction?: string; flowToken?: string } };
-    assert.deepEqual(searchPayload.interactive, {
+    const searchPayload = search.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ productRetailerIds?: string[] }> } };
+    assert.equal(searchPayload.interactive?.type, "product_list");
+    assert.equal(searchPayload.interactive?.sections?.[0]?.productRetailerIds?.length, 3);
+    assert.match(search.outboundMessage?.body ?? "", /best current matches/i);
+    assert.match(search.outboundMessage?.body ?? "", /Show more/i);
+    assert.equal(deliveredMessages.length, 1);
+    assert.equal(deliveredMessages[0]?.deliveryFailureFallback, undefined);
+
+    const compare = await ingest({ eventId: "buyer-flow-compare", providerMessageId: "buyer-flow-compare", fromPhoneNumber: phone, messageType: "text", body: "Compare" });
+    const comparePayload = compare.outboundMessage?.rawPayload as { interactive?: { type?: string; flowId?: string; flowAction?: string; flowToken?: string } };
+    assert.deepEqual(comparePayload.interactive, {
       type: "flow",
-      body: search.outboundMessage?.body,
+      body: "Compare up to three current offers or change the filters before choosing one.",
       buttonText: "View options",
       flowId: "buyer-checkout-flow-id",
-      flowToken: (search.outboundMessage?.rawPayload as { interactive: { flowToken: string } }).interactive.flowToken,
+      flowToken: comparePayload.interactive?.flowToken,
       screen: "FILTERS",
       flowAction: "data_exchange",
-      footerText: "Compare sellers first. One checkout contains products from one shop only.",
+      footerText: "One checkout can contain products from one shop only.",
     });
-    const failureFallback = deliveredMessages[0]?.deliveryFailureFallback;
+    const failureFallback = deliveredMessages[1]?.deliveryFailureFallback;
     assert.equal(failureFallback?.interactive?.type, "list");
     assert.deepEqual(
       failureFallback?.interactive?.type === "list" ? failureFallback.interactive.sections[0]?.rows.map((row) => row.id) : [],
@@ -495,7 +504,7 @@ test("WhatsApp recommendations and old mixed catalogue carts open buyer_checkout
       deliveryPreference: "earliest_available",
     });
     const initial = await processBuyerCheckoutFlowRequest(db, {
-      request: { version: "3.0", action: "INIT", flow_token: searchPayload.interactive!.flowToken, data: {} },
+      request: { version: "3.0", action: "INIT", flow_token: comparePayload.interactive!.flowToken, data: {} },
       tokenSecret: TOKEN_SECRET,
     });
     assert.equal(initial.data.heading, "Refine gadgets");
@@ -548,7 +557,9 @@ test("buyer_checkout completion stages confirmation and creates one order and pa
     };
     const target = fixtures[0]!;
     const search = await ingest({ eventId: "buyer-flow-complete-search", providerMessageId: "buyer-flow-complete-search", fromPhoneNumber: phone, messageType: "text", body: target.products[0]!.title });
-    const launchPayload = search.outboundMessage?.rawPayload as { interactive?: { flowToken?: string } };
+    assert.equal((search.outboundMessage?.rawPayload as { interactive?: { type?: string } }).interactive?.type, "list");
+    const compare = await ingest({ eventId: "buyer-flow-complete-compare", providerMessageId: "buyer-flow-complete-compare", fromPhoneNumber: phone, messageType: "text", body: "Compare" });
+    const launchPayload = compare.outboundMessage?.rawPayload as { interactive?: { flowToken?: string } };
     const flowToken = launchPayload.interactive?.flowToken;
     assert.ok(flowToken);
     const initial = await processBuyerCheckoutFlowRequest(db, { request: { version: "3.0", action: "INIT", flow_token: flowToken, data: {} }, tokenSecret: TOKEN_SECRET });

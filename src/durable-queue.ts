@@ -454,8 +454,9 @@ function canonicalValue(value: unknown): unknown {
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 function isTransient(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
+  if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
   const message = errorMessage(error);
-  return /timeout|timed out|temporar|rate limit|429|502|503|504|ECONNRESET|ENOTFOUND|network/i.test(message);
+  return /abort|timeout|timed out|temporar|rate limit|429|502|503|504|ECONNRESET|ENOTFOUND|network/i.test(message);
 }
 function retryAt(attempt: number, now: string, seed: string): string {
   const base = Math.min(60_000, 500 * (2 ** Math.max(0, attempt - 1)));

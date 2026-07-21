@@ -424,6 +424,7 @@ test("Meta WhatsApp provider sends native product lists and Flows", async () => 
       interactive: {
         type: "flow", body: "Test buyer checkout.", buttonText: "View options", flowId: "flow-draft-1", flowToken: "signed-flow-token",
         screen: "FILTERS", flowAction: "data_exchange", flowMode: "draft",
+        footerText: "Compare sellers first. One checkout contains products from one shop only.",
       },
     });
 
@@ -439,6 +440,8 @@ test("Meta WhatsApp provider sends native product lists and Flows", async () => 
     assert.equal(payloads[2].interactive.action.parameters.flow_action, "data_exchange");
     assert.equal(payloads[2].interactive.action.parameters.mode, "draft");
     assert.equal(payloads[2].interactive.action.parameters.flow_action_payload, undefined);
+    assert.equal(payloads[2].interactive.footer.text.length, 60);
+    assert.match(payloads[2].interactive.footer.text, /\.\.\.$/);
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -2302,7 +2305,7 @@ test("buyer recommendation ranking uses only neutral catalogue labels", () => {
   assert.equal(recommendations.find((recommendation) => recommendation.title === "Premium Wig")?.label, "Popular");
 });
 
-test("buyer recommendations include variant, trust, and media without text-derived delivery promises", async () => {
+test("buyer recommendations keep variant and trust in one list without separate image previews or delivery promises", async () => {
   await withWhatsAppDb(async (db) => {
     const owner = await createUser(db, {
       phoneNumber: "+2348044444444",
@@ -2352,11 +2355,10 @@ test("buyer recommendations include variant, trust, and media without text-deriv
     const events = await messageEventsForSession(db, result.session.id);
     const preview = events.find((event) => event.direction === "outbound" && event.messageType === "image");
 
-    assert.equal(result.outboundMessage?.body, "I found 1 in-stock option. Tap below to compare and choose.");
+    assert.match(result.outboundMessage?.body ?? "", /best current matches/i);
+    assert.match(result.outboundMessage?.body ?? "", /Show more/i);
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /https?:\/\//);
-    assert.equal(preview?.mediaUrl, "https://cdn.example/sneaker.jpg");
-    assert.match(preview?.body ?? "", /Neo Runner Sneaker/);
-    assert.match(preview?.body ?? "", /✓ Verified Kicks/);
+    assert.equal(preview, undefined);
     assert.match(rawPayload?.interactive?.sections?.[0]?.rows?.[0]?.description ?? "", /Color: Black, Size: 42/);
     assert.match(rawPayload?.interactive?.sections?.[0]?.rows?.[0]?.description ?? "", /✓ Verified Kicks/);
     assert.doesNotMatch(rawPayload?.interactive?.sections?.[0]?.rows?.[0]?.description ?? "", /tomorrow|same-day|fastest delivery/i);
@@ -2656,7 +2658,7 @@ test("native catalog cart stages address and quote until its one-time action is 
     const searchPayload = search.outboundMessage?.rawPayload as { interactive?: { type?: string } };
     const searchEvents = await messageEventsForSession(db, search.session.id);
     assert.equal(searchPayload.interactive?.type, "product_list");
-    assert.equal(searchEvents.some((event) => event.direction === "outbound" && event.messageType === "image" && event.mediaUrl === "https://shopwithneo.com/loafer.webp"), true);
+    assert.equal(searchEvents.some((event) => event.direction === "outbound" && event.messageType === "image"), false);
 
     const cart = await ingest({
       eventId: "native-cart", providerMessageId: "native-cart", fromPhoneNumber: "+2348022222299", messageType: "order", body: "catalog order",
@@ -2795,6 +2797,7 @@ test("native catalog cart stages address and quote until its one-time action is 
 
     const completed = await ingest({ eventId: "native-confirm", providerMessageId: "native-confirm", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: confirmationId });
     assert.equal(completed.session.state, "buyer_order_payment_pending");
+    assert.match(completed.outboundMessage?.body ?? "", /was created/i);
     assert.equal(completed.order?.items[0]?.quantity, 2);
     assert.ok(completed.order?.deliveryAddressId);
     assert.ok(completed.payment?.providerReference);
@@ -2837,6 +2840,16 @@ test("native catalog cart stages address and quote until its one-time action is 
     assert.ok(completedTools.executed.includes("initiate_payment"));
     assert.equal(completedTools.results.find((result) => result.tool === "create_order")?.status, "executed");
     assert.equal(completedTools.results.find((result) => result.tool === "initiate_payment")?.status, "executed");
+    const sellerOrderCreatedMessages = await db.query<{ body: string | null }>(
+      `SELECT messages.body
+       FROM message_events messages
+       JOIN chat_sessions sessions ON sessions.id = messages.chat_session_id
+       WHERE sessions.phone_number = $1 AND messages.direction = 'outbound' AND messages.body LIKE $2`,
+      [owner.phoneNumber, `New Neo order ${completed.order?.orderNumber}%`],
+    );
+    assert.equal(sellerOrderCreatedMessages.length, 1);
+    assert.match(sellerOrderCreatedMessages[0]?.body ?? "", /Payment is still pending/i);
+    assert.match(sellerOrderCreatedMessages[0]?.body ?? "", /Do not prepare or dispatch/i);
 
     const replay = await ingest({ eventId: "native-confirm-replay", providerMessageId: "native-confirm-replay", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: confirmationId });
     assert.equal(replay.order, undefined);
@@ -2844,6 +2857,13 @@ test("native catalog cart stages address and quote until its one-time action is 
     assert.match(replay.outboundMessage?.body ?? "", /already been used|no longer available/i);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>(
+      `SELECT COUNT(*) AS count
+       FROM message_events messages
+       JOIN chat_sessions sessions ON sessions.id = messages.chat_session_id
+       WHERE sessions.phone_number = $1 AND messages.direction = 'outbound' AND messages.body LIKE $2`,
+      [owner.phoneNumber, `New Neo order ${completed.order?.orderNumber}%`],
+    ))?.count, 1);
     const replayDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [replay.message.id]);
     assert.ok(replayDecision);
     assert.deepEqual((JSON.parse(replayDecision.tool_results_json) as { missing: string[] }).missing, ["create_order", "initiate_payment"]);
@@ -3770,7 +3790,7 @@ test("bounded category-browse variants bypass planning without intercepting conc
       },
     };
 
-    for (const [index, body] of ["Browse categories then", "please show categories", "can I browse categories?"].entries()) {
+    for (const [index, body] of ["Browse categories then", "please show categories", "can I browse categories?", "Shop products"].entries()) {
       const result = await ingestMockWhatsApp(db, `category-browse-variant-${index}`, body, `+23480222223${10 + index}`, {
         conversationPlanner: planner,
       });
@@ -3785,6 +3805,13 @@ test("bounded category-browse variants bypass planning without intercepting conc
       assert.deepEqual(JSON.parse(decision?.required_tools_json ?? "[]"), []);
     }
     assert.equal(plannerCalls, 0);
+
+    const selectedCategory = await ingestMockWhatsApp(db, "category-browse-selected-fashion", "Fashion products", "+2348022222318", {
+      conversationPlanner: planner,
+    });
+    assert.equal(plannerCalls, 0);
+    assert.equal(selectedCategory.session.state, "buyer_discovery_no_results");
+    assert.match(selectedCategory.outboundMessage?.body ?? "", /Fashion/i);
 
     const concrete = await ingestMockWhatsApp(db, "category-browse-concrete-product", "Show me books about product categories", "+2348022222319", {
       conversationPlanner: planner,
@@ -4451,7 +4478,12 @@ test("buyer recommendation selection never creates an order or payment", async (
         };
       },
     };
-    const selected = await ingestMockWhatsApp(db, "wa-event-buyer-discovery-2", "The first one looks good. How do I pay?", "+2348022222222", { conversationPlanner: selectionPlanner });
+    const selected = await ingestMockWhatsApp(db, "wa-event-buyer-discovery-2", "The first one looks good. How do I pay?", "+2348022222222", {
+      conversationPlanner: selectionPlanner,
+      appUrl: "https://shopwithneo.com",
+      buyerCheckoutFlowEnabled: true,
+      buyerCheckoutFlowId: "buyer-checkout-flow",
+    });
     const metadata = selected.session.metadata as {
       buyerDiscovery?: {
         selectedProductId?: string;
@@ -4464,7 +4496,7 @@ test("buyer recommendation selection never creates an order or payment", async (
     assert.equal(search.session.currentIntent, "buyer_discovery");
     assert.equal(search.session.state, "buyer_discovery_results");
     assert.equal(search.recommendations?.length, 1);
-    assert.equal(search.outboundMessage?.body, "I found 1 in-stock option. Tap below to compare and choose.");
+    assert.match(search.outboundMessage?.body ?? "", /best current matches/i);
     assert.equal(search.outboundMessage?.messageType, "interactive");
     assert.equal((search.outboundMessage?.rawPayload as { interactive?: { type?: string } } | undefined)?.interactive?.type, "list");
     assert.match(JSON.stringify(search.outboundMessage?.rawPayload), /Seller on Neo/);
@@ -4479,7 +4511,9 @@ test("buyer recommendation selection never creates an order or payment", async (
     assert.equal(metadata.buyerDiscovery?.selectedVariantId, published.variant?.id);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
-    assert.match(selected.outboundMessage?.body ?? "", /before any order is created/i);
+    assert.match(selected.outboundMessage?.body ?? "", /before Neo creates the order/i);
+    assert.equal((selected.outboundMessage?.rawPayload as { interactive?: { type?: string } } | undefined)?.interactive?.type, "flow");
+    assert.doesNotMatch(JSON.stringify(selected.outboundMessage?.rawPayload), /cta_url|Continue checkout|\/checkout/);
 
     const picture = await ingestMockWhatsApp(db, "wa-event-buyer-discovery-picture", "Can I get the picture of my order?", "+2348022222222", {
       intent: "buyer_discovery",
@@ -6254,6 +6288,38 @@ test("grounded response runtime persists a safe model-failure reply without comm
   });
 });
 
+test("planner timeouts always produce a safe WhatsApp reply instead of dead-lettering the inbound", async () => {
+  await withWhatsAppDb(async (db) => {
+    const rawBody = JSON.stringify({
+      eventId: "wa-event-model-timeout-fallback",
+      providerMessageId: "wa-message-model-timeout-fallback",
+      fromPhoneNumber: "+2348022222404",
+      messageType: "text",
+      body: "Find me a handbag",
+    });
+    const planner: ConversationPlanner = {
+      name: "timeout-planner",
+      plan() {
+        const error = new Error("This operation was aborted");
+        error.name = "AbortError";
+        throw error;
+      },
+    };
+
+    const result = await ingestWhatsAppWebhook(db, {
+      rawBody,
+      signature: createMockWhatsAppSignature(rawBody),
+      conversationPlanner: planner,
+      assistantGroundedResponseEnabled: false,
+    });
+
+    assert.equal(result.session.state, "assistant_model_unavailable");
+    assert.match(result.outboundMessage?.body ?? "", /send your request again/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+  });
+});
+
 test("grounded response runtime bounds an unavailable selection to the current recommendations", async () => {
   await withWhatsAppDb(async (db) => {
     const owner = await createUser(db, { phoneNumber: "+2348047222403", roles: ["merchant_owner"] });
@@ -6750,6 +6816,8 @@ async function ingestMockWhatsApp(
     messageType?: "text" | "image" | "audio" | "interactive" | "template" | "flow";
     logisticsProvider?: LogisticsProvider;
     logisticsDeliveryMode?: "direct" | "outbox";
+    buyerCheckoutFlowId?: string;
+    buyerCheckoutFlowEnabled?: boolean;
   } = {},
 ) {
   const rawBody = mockInboundBody({
@@ -6771,6 +6839,8 @@ async function ingestMockWhatsApp(
     verificationFlowId: "seller-identity-flow-test",
     logisticsProvider: options.logisticsProvider,
     logisticsDeliveryMode: options.logisticsDeliveryMode,
+    buyerCheckoutFlowId: options.buyerCheckoutFlowId,
+    buyerCheckoutFlowEnabled: options.buyerCheckoutFlowEnabled,
     rawBody,
     signature: createMockWhatsAppSignature(rawBody),
   });

@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { ProviderResponseError, TransientProviderError, claimNextInboxEvent, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
 import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
-import { createRuntimeWorkerHandlers, receiveWhatsAppCallback, WebhookReceiptError, type WhatsAppSendCommandPayload } from "../src/provider-runtime";
+import { createOutboxWhatsAppProvider, createRuntimeWorkerHandlers, receiveWhatsAppCallback, WebhookReceiptError, type WhatsAppSendCommandPayload } from "../src/provider-runtime";
 import { mockLogisticsProvider } from "../src/shipments";
 import { mockPaymentProvider } from "../src/payments";
 import type { NinVerificationProvider } from "../src/nin-verification";
@@ -449,6 +449,64 @@ test("a delayed WhatsApp reply is superseded after a newer buyer turn", async ()
     assert.equal(attemptedBodies.length, 3);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE status = 'completed'"))?.count, 3);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions"))?.count, 2);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a cross-conversation seller notification is not superseded by seller recency", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const attemptedBodies: string[] = [];
+  const provider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    sendMessage(message) {
+      attemptedBodies.push(message.body ?? message.interactive?.body ?? "");
+      return { providerMessageId: `provider-cross-conversation-${attemptedBodies.length}`, rawPayload: { accepted: true } };
+    },
+  };
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: provider,
+    paymentProvider: mockPaymentProvider,
+    logisticsProvider: mockLogisticsProvider,
+    conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: "outbox",
+    paymentDeliveryMode: "outbox",
+    logisticsDeliveryMode: "outbox",
+    automatedCommerceWritesEnabled: true,
+  });
+  const buyerPhone = "+2348000000045";
+  const sellerPhone = "+2348000000046";
+  try {
+    const sellerSession = await sendWhatsAppMessage(db, {
+      toPhoneNumber: sellerPhone,
+      messageType: "text",
+      body: "Existing seller reply",
+      provider,
+    });
+    await db.execute(
+      "UPDATE chat_sessions SET latest_processed_event_id = $1 WHERE id = $2",
+      ["seller-latest-source", sellerSession.session.id],
+    );
+    const queuedProvider = createOutboxWhatsAppProvider(db, provider, {
+      sourceEventId: "buyer-order-source",
+      aggregateId: buyerPhone,
+      traceId: "buyer-order-trace",
+    });
+    await sendWhatsAppMessage(db, {
+      toPhoneNumber: sellerPhone,
+      messageType: "text",
+      body: "New Neo order NEO-TEST was created.",
+      provider: queuedProvider,
+    });
+    const command = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE command_type = 'whatsapp_send'");
+    assert.ok(command);
+
+    await runDurableWorkerOnce(db, handlers, { now: "2099-07-16T10:00:02.000Z" });
+    const delivered = await getOutboxCommand(db, command.id);
+    assert.equal(delivered.status, "completed");
+    assert.equal(delivered.providerReference, "provider-cross-conversation-2");
+    assert.deepEqual(attemptedBodies, ["Existing seller reply", "New Neo order NEO-TEST was created."]);
   } finally {
     await db.close();
   }

@@ -315,7 +315,8 @@ test("product detail page renders price, stock, delivery, returns, and WhatsApp 
     assert.match(html, /5 available/);
     assert.match(html, /Delivery estimate/);
     assert.match(html, /Return terms/);
-    assert.match(html, /https:\/\/wa\.me\/2348012345678/);
+    assert.match(html, /https:\/\/wa\.me\/\?text=/);
+    assert.doesNotMatch(html, /2348012345678/);
     assert.match(html, new RegExp(`/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`));
     assert.match(html, /Order now/);
   });
@@ -1394,6 +1395,7 @@ test("product link is viewable through the HTTP server", async () => {
       assert.match(response.headers.get("content-type") ?? "", /text\/html/);
       assert.match(body, /Lagos Glow Wig/);
       assert.match(body, /Continue in WhatsApp/);
+      assert.doesNotMatch(body, /2348012345678/);
     } finally {
       await close(server);
     }
@@ -1426,7 +1428,8 @@ test("checkout can be completed through the HTTP server", async () => {
       assert.match(body, /Mock Bank/);
       assert.match(body, /Track order/);
       assert.match(body, /\/orders\/NEO-/);
-      assert.match(body, /Continue in WhatsApp/);
+      assert.match(body, /Return to Neo WhatsApp/);
+      assert.doesNotMatch(body, /2348012345678/);
       assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 1);
       assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 1);
       assert.ok((await findUserByPhoneNumber(db, "+2348090001111"))?.roles.includes("buyer"));

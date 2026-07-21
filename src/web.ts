@@ -447,12 +447,12 @@ export async function webResponseForRequest(
 
   if (parts.length === 2) {
     const storefront = await getPublicStorefront(db, parts[1] ?? "");
-    return storefront ? htmlResponse(renderStoreCataloguePage(storefront)) : notFoundResponse("We could not find that store yet.");
+    return storefront ? htmlResponse(renderStoreCataloguePage(storefront, env.PUBLIC_WHATSAPP_PHONE_NUMBER)) : notFoundResponse("We could not find that store yet.");
   }
 
   if (parts.length === 4 && parts[2] === "products") {
     const productPage = await getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "");
-    return productPage ? htmlResponse(renderProductDetailPage(productPage, url.searchParams.get("ref") ?? undefined)) : notFoundResponse("We could not find that product yet.");
+    return productPage ? htmlResponse(renderProductDetailPage(productPage, url.searchParams.get("ref") ?? undefined, env.PUBLIC_WHATSAPP_PHONE_NUMBER)) : notFoundResponse("We could not find that product yet.");
   }
 
   if (parts.length === 5 && parts[2] === "products" && parts[4] === "checkout") {
@@ -473,7 +473,7 @@ export async function webResponseForRequest(
         ...input,
         affiliateCode: input.affiliateCode ?? optionalText(url.searchParams.get("ref") ?? undefined),
       }, request?.paymentProvider);
-      return { status: 201, contentType: "text/html; charset=utf-8", body: renderCheckoutConfirmationPage(productPage, checkout) };
+      return { status: 201, contentType: "text/html; charset=utf-8", body: renderCheckoutConfirmationPage(productPage, checkout, env.PUBLIC_WHATSAPP_PHONE_NUMBER) };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Checkout failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(productPage, message, url.searchParams.get("ref") ?? undefined) };
@@ -580,7 +580,7 @@ async function buyerOrderWebResponse(
     if (session) {
       const trackingPage = await getOrderTrackingPage(db, orderNumber);
       if (trackingPage) {
-        return htmlResponse(renderOrderTrackingPage(trackingPage, undefined, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET)));
+        return htmlResponse(renderOrderTrackingPage(trackingPage, undefined, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET), env.PUBLIC_WHATSAPP_PHONE_NUMBER));
       }
     }
 
@@ -630,7 +630,7 @@ async function buyerOrderWebResponse(
       return {
         status: 400,
         contentType: "text/html; charset=utf-8",
-        body: renderOrderTrackingPage((await getOrderTrackingPage(db, orderNumber)) ?? trackingPage, message, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET)),
+        body: renderOrderTrackingPage((await getOrderTrackingPage(db, orderNumber)) ?? trackingPage, message, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET), env.PUBLIC_WHATSAPP_PHONE_NUMBER),
       };
     }
   }
@@ -656,7 +656,7 @@ async function buyerOrderWebResponse(
       const message = error instanceof Error ? error.message : "Review failed.";
       const trackingPage = await getOrderTrackingPage(db, orderNumber);
       return trackingPage
-        ? { status: 400, contentType: "text/html; charset=utf-8", body: renderOrderTrackingPage(trackingPage, message, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET)) }
+        ? { status: 400, contentType: "text/html; charset=utf-8", body: renderOrderTrackingPage(trackingPage, message, csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET), env.PUBLIC_WHATSAPP_PHONE_NUMBER) }
         : notFoundResponse("We could not find that order for review.");
     }
   }
@@ -668,7 +668,7 @@ async function buyerOrderWebResponse(
   }
 
   if (method === "GET") {
-    return htmlResponse(disputePage.returnCase ? renderReturnCaseStatusPage(disputePage) : renderDisputeIntakePage(disputePage));
+    return htmlResponse(disputePage.returnCase ? renderReturnCaseStatusPage(disputePage, env.PUBLIC_WHATSAPP_PHONE_NUMBER) : renderDisputeIntakePage(disputePage));
   }
 
   try {
@@ -690,7 +690,7 @@ async function buyerOrderWebResponse(
     return {
       status: 201,
       contentType: "text/html; charset=utf-8",
-      body: renderReturnCaseStatusPage(updatedPage ? { ...updatedPage, returnCase } : { ...disputePage, returnCase }),
+      body: renderReturnCaseStatusPage(updatedPage ? { ...updatedPage, returnCase } : { ...disputePage, returnCase }, env.PUBLIC_WHATSAPP_PHONE_NUMBER),
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Return case failed.";
@@ -1014,7 +1014,7 @@ async function adminWebResponse(
   return notFoundResponse("That admin page does not exist yet.");
 }
 
-export function renderStoreCataloguePage(storefront: PublicStorefront): string {
+export function renderStoreCataloguePage(storefront: PublicStorefront, neoWhatsAppPhoneNumber?: string): string {
   const title = `${storefront.store.name} on Neo`;
   const products = storefront.products.length
     ? storefront.products.map((product) => productCard(storefront, product)).join("")
@@ -1032,7 +1032,7 @@ export function renderStoreCataloguePage(storefront: PublicStorefront): string {
             ${trustBadges(storefront)}
           </div>
           <div class="actions">
-            <a class="primary" href="${escapeAttr(whatsappLink(storefront.merchant.whatsappNumber, `I want to shop from ${storefront.store.name} on Neo`))}">Continue in WhatsApp</a>
+            <a class="primary" href="${escapeAttr(neoWhatsAppLink(neoWhatsAppPhoneNumber, `I want to shop from ${storefront.store.name} on Neo`))}">Continue in WhatsApp</a>
           </div>
         </section>
         <section class="section-head">
@@ -1046,7 +1046,7 @@ export function renderStoreCataloguePage(storefront: PublicStorefront): string {
   );
 }
 
-export function renderProductDetailPage(page: PublicProductPage, affiliateCode?: string): string {
+export function renderProductDetailPage(page: PublicProductPage, affiliateCode?: string, neoWhatsAppPhoneNumber?: string): string {
   const product = page.selected.product;
   const variant = page.selected.variant;
   const image = safeImageUrl(product.images[0]);
@@ -1067,7 +1067,7 @@ export function renderProductDetailPage(page: PublicProductPage, affiliateCode?:
             <div class="badges">${trustBadges(page)}</div>
             <div class="actions">
               <a class="primary" href="${escapeAttr(checkoutHref)}">Order now</a>
-              <a class="secondary" href="${escapeAttr(whatsappLink(page.merchant.whatsappNumber, `I have a question about ${product.title}`))}">Continue in WhatsApp</a>
+              <a class="secondary" href="${escapeAttr(neoWhatsAppLink(neoWhatsAppPhoneNumber, `I have a question about ${product.title}`))}">Continue in WhatsApp</a>
             </div>
           </div>
         </section>
@@ -1265,7 +1265,7 @@ export function renderCheckoutPage(page: PublicProductPage, error?: string, affi
   );
 }
 
-export function renderCheckoutConfirmationPage(page: PublicProductPage, checkout: CheckoutResult): string {
+export function renderCheckoutConfirmationPage(page: PublicProductPage, checkout: CheckoutResult, neoWhatsAppPhoneNumber?: string): string {
   const trackingHref = orderTrackingPath(checkout.order);
   const paymentArticle = checkout.payment.checkoutUrl
     ? `
@@ -1304,7 +1304,7 @@ export function renderCheckoutConfirmationPage(page: PublicProductPage, checkout
         <div class="actions">
           ${paymentAction}
           <a class="${checkout.payment.checkoutUrl ? "secondary" : "primary"}" href="${escapeAttr(trackingHref)}">Track order</a>
-          <a class="secondary" href="${escapeAttr(whatsappLink(page.merchant.whatsappNumber, `I created order ${checkout.order.orderNumber} for ${page.selected.product.title}`))}">Continue in WhatsApp</a>
+          <a class="secondary" href="${escapeAttr(neoWhatsAppLink(neoWhatsAppPhoneNumber, `Track my Neo order ${checkout.order.orderNumber}`))}">Return to Neo WhatsApp</a>
           <a class="secondary" href="/stores/${escapeAttr(page.store.slug)}/products/${escapeAttr(page.selected.product.id)}">Back to product</a>
         </div>
       </main>
@@ -1329,7 +1329,7 @@ async function sellerWebResponse(
   const csrfToken = session ? csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET) : undefined;
 
   if (parts.length === 1 && method === "GET") {
-    return session ? htmlResponse(renderSellerDashboardPage(await getSellerDashboardPage(db, session, { includeAttention: env.RETENTION_SELLER_ATTENTION_ENABLED === true }))) : htmlResponse(renderSellerClaimPage());
+    return session ? htmlResponse(renderSellerDashboardPage(await getSellerDashboardPage(db, session, { includeAttention: env.RETENTION_SELLER_ATTENTION_ENABLED === true }), env.PUBLIC_WHATSAPP_PHONE_NUMBER)) : htmlResponse(renderSellerClaimPage());
   }
 
   if (parts.length === 2 && parts[1] === "claim") {
@@ -2161,7 +2161,7 @@ export function renderAdminSupportQueuePage(items: SupportQueueItem[], session: 
   );
 }
 
-export function renderSellerDashboardPage(page: SellerDashboardPage): string {
+export function renderSellerDashboardPage(page: SellerDashboardPage, neoWhatsAppPhoneNumber?: string): string {
   const checklist = sellerChecklist(page);
   const doneCount = checklist.filter((item) => item.done).length;
 
@@ -2193,7 +2193,7 @@ export function renderSellerDashboardPage(page: SellerDashboardPage): string {
                 <h2>Onboarding checklist</h2>
                 <p>${doneCount} of ${checklist.length} complete</p>
               </div>
-              <a class="secondary" href="${escapeAttr(whatsappLink(page.merchant.whatsappNumber, "I need help finishing my Neo seller setup"))}">WhatsApp support</a>
+              <a class="secondary" href="${escapeAttr(neoWhatsAppLink(neoWhatsAppPhoneNumber, "I need help finishing my Neo seller setup"))}">WhatsApp support</a>
             </div>
             <ol class="seller-checklist">
               ${checklist.map(checklistItem).join("")}
@@ -2657,9 +2657,9 @@ export function renderBuyerOrderClaimPage(orderNumber: string, error?: string, n
   );
 }
 
-export function renderOrderTrackingPage(page: OrderTrackingPage, error?: string, csrfToken?: string): string {
+export function renderOrderTrackingPage(page: OrderTrackingPage, error?: string, csrfToken?: string, neoWhatsAppPhoneNumber?: string): string {
   const order = page.order;
-  const supportHref = whatsappLink(page.merchant.whatsappNumber, `I need help with order ${order.orderNumber}`);
+  const supportHref = neoWhatsAppLink(neoWhatsAppPhoneNumber, `I need help with order ${order.orderNumber}`);
   const disputeHref = orderDisputePath(order);
   const shipment = page.shipment;
 
@@ -2762,7 +2762,7 @@ export function renderDisputeIntakePage(page: OrderDisputePage, error?: string):
   );
 }
 
-export function renderReturnCaseStatusPage(page: OrderDisputePage): string {
+export function renderReturnCaseStatusPage(page: OrderDisputePage, neoWhatsAppPhoneNumber?: string): string {
   const returnCase = page.returnCase;
 
   if (!returnCase) {
@@ -2784,7 +2784,7 @@ export function renderReturnCaseStatusPage(page: OrderDisputePage): string {
             <span>${returnCase.evidenceUrls.length} evidence ${returnCase.evidenceUrls.length === 1 ? "file" : "files"}</span>
           </div>
           <div class="actions">
-            <a class="primary" href="${escapeAttr(whatsappLink(page.merchant.whatsappNumber, `I opened case ${returnCaseReference(returnCase)} for order ${page.order.orderNumber}`))}">WhatsApp support</a>
+            <a class="primary" href="${escapeAttr(neoWhatsAppLink(neoWhatsAppPhoneNumber, `I opened case ${returnCaseReference(returnCase)} for order ${page.order.orderNumber}`))}">WhatsApp support</a>
           </div>
         </section>
         <section class="info-grid">
@@ -4791,6 +4791,10 @@ function groupDealPath(page: Pick<GroupDealPage, "deal">): string {
 
 function whatsappLink(phoneNumber: string, text: string): string {
   return `https://wa.me/${phoneNumber.replace(/\D/g, "")}?text=${encodeURIComponent(text)}`;
+}
+
+function neoWhatsAppLink(phoneNumber: string | undefined, text: string): string {
+  return phoneNumber ? whatsappLink(phoneNumber, text) : whatsappShareLink(text);
 }
 
 function whatsappShareLink(text: string): string {

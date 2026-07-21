@@ -204,19 +204,20 @@ async function isSupersededConversationReply(
 ): Promise<boolean> {
   const sourceEventId = command.payload.sourceEventId;
   if (!sourceEventId || command.aggregateType !== "conversation") return false;
-  const queuedMessageSession = await db.queryOne<{ latest_processed_event_id: string | null }>(
-    `SELECT session.latest_processed_event_id
+  const queuedMessageSession = await db.queryOne<{ latest_processed_event_id: string | null; phone_number: string; conversation_identity: string | null }>(
+    `SELECT session.latest_processed_event_id, session.phone_number, session.conversation_identity
      FROM message_events message
      JOIN chat_sessions session ON session.id = message.chat_session_id
      WHERE message.direction = 'outbound' AND message.provider_message_id = $1`,
     [queuedReference],
   );
   const row = queuedMessageSession ?? (command.payload.chatSessionId
-    ? await db.queryOne<{ latest_processed_event_id: string | null }>(
-        "SELECT latest_processed_event_id FROM chat_sessions WHERE id = $1",
+    ? await db.queryOne<{ latest_processed_event_id: string | null; phone_number: string; conversation_identity: string | null }>(
+        "SELECT latest_processed_event_id, phone_number, conversation_identity FROM chat_sessions WHERE id = $1",
         [command.payload.chatSessionId],
       )
     : undefined);
+  if (row && command.aggregateId !== row.phone_number && command.aggregateId !== row.conversation_identity) return false;
   return Boolean(row?.latest_processed_event_id && row.latest_processed_event_id !== sourceEventId);
 }
 

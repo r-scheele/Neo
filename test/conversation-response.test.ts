@@ -110,7 +110,7 @@ test("grounded composer builds result copy only from registered search facts", (
   assert.equal(response.surface, "option_list");
   assert.equal(response.nextStep, "compare_and_select");
   assert.match(response.body, /^I started a fresh search/);
-  assert.match(response.body, /1 in-stock option/);
+  assert.match(response.body, /best current matches/i);
   assert.deepEqual(response.groundedFacts[0], {
     source: "tool",
     sourceId: "search_products",
@@ -138,11 +138,12 @@ test("grounded composer selects the native catalogue only when that is the actua
   });
 
   assert.equal(response.surface, "product_list");
-  assert.equal(response.nextStep, "add_catalogue_cart");
-  assert.match(response.body, /add the products you want from one shop to your cart/i);
+  assert.equal(response.nextStep, "compare_and_select");
+  assert.match(response.body, /best current matches/i);
+  assert.match(response.body, /Show more/i);
 });
 
-test("grounded composer selects buyer checkout Flow when the dynamic surface is available", () => {
+test("grounded composer keeps the catalogue list first when the comparison Flow is available", () => {
   const response = composeGroundedBuyerDiscoveryResponse({
     purpose: "catalogue_results",
     query: "gadgets",
@@ -151,9 +152,10 @@ test("grounded composer selects buyer checkout Flow when the dynamic surface is 
     buyerCheckoutFlowAvailable: true,
   });
 
-  assert.equal(response.surface, "flow");
-  assert.equal(response.nextStep, "open_buyer_checkout_flow");
-  assert.match(response.body, /choose one shop/i);
+  assert.equal(response.surface, "product_list");
+  assert.equal(response.nextStep, "compare_and_select");
+  assert.match(response.body, /Compare/i);
+  assert.doesNotMatch(response.body, /complete the checkout review/i);
 });
 
 test("grounded composer gives no-result recovery through one relevant browse button", () => {
