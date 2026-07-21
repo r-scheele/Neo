@@ -15,7 +15,14 @@ import { createAddress, createMerchant, createStore, createUser } from "../src/c
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { mockLogisticsProvider } from "../src/shipments";
 import { mockPaymentProvider } from "../src/payments";
-import { createMockWhatsAppSignature, ingestWhatsAppWebhook, type ConversationPlanner } from "../src/whatsapp";
+import {
+  createMockWhatsAppSignature,
+  ingestWhatsAppWebhook,
+  mockWhatsAppProvider,
+  type ConversationPlanner,
+  type WhatsAppOutboundMessage,
+  type WhatsAppProvider,
+} from "../src/whatsapp";
 
 const TOKEN_SECRET = "buyer-checkout-flow-test-secret";
 
@@ -433,11 +440,20 @@ test("WhatsApp recommendations and old mixed catalogue carts open buyer_checkout
       }),
     };
     const phone = "+2348022222568";
+    const deliveredMessages: WhatsAppOutboundMessage[] = [];
+    const provider: WhatsAppProvider = {
+      ...mockWhatsAppProvider,
+      sendMessage(message) {
+        deliveredMessages.push(message);
+        return mockWhatsAppProvider.sendMessage(message);
+      },
+    };
     const ingest = async (event: Record<string, unknown>) => {
       const rawBody = JSON.stringify(event);
       return await ingestWhatsAppWebhook(db, {
         rawBody,
         signature: createMockWhatsAppSignature(rawBody),
+        provider,
         conversationPlanner: planner,
         metaCatalogId: "buyer-flow-catalog",
         buyerCheckoutFlowEnabled: true,
@@ -457,6 +473,12 @@ test("WhatsApp recommendations and old mixed catalogue carts open buyer_checkout
       flowAction: "data_exchange",
       footerText: "Compare sellers first. One checkout contains products from one shop only.",
     });
+    const failureFallback = deliveredMessages[0]?.deliveryFailureFallback;
+    assert.equal(failureFallback?.interactive?.type, "list");
+    assert.deepEqual(
+      failureFallback?.interactive?.type === "list" ? failureFallback.interactive.sections[0]?.rows.map((row) => row.id) : [],
+      ["1", "2", "3"],
+    );
     const flowState = await db.queryOne<{ state_redacted_json: string }>(
       "SELECT state_redacted_json FROM whatsapp_flow_sessions WHERE chat_session_id = $1 AND status = 'open'",
       [search.session.id],

@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { TransientProviderError, claimNextInboxEvent, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
+import { ProviderResponseError, TransientProviderError, claimNextInboxEvent, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
 import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
-import { createRuntimeWorkerHandlers, receiveWhatsAppCallback, WebhookReceiptError } from "../src/provider-runtime";
+import { createRuntimeWorkerHandlers, receiveWhatsAppCallback, WebhookReceiptError, type WhatsAppSendCommandPayload } from "../src/provider-runtime";
 import { mockLogisticsProvider } from "../src/shipments";
 import { mockPaymentProvider } from "../src/payments";
 import type { NinVerificationProvider } from "../src/nin-verification";
 import {
   createMockWhatsAppSignature,
+  createMetaWhatsAppProvider,
   mockConversationPlanner,
   mockWhatsAppProvider,
+  sendWhatsAppMessage,
   type WhatsAppOutboundMessage,
   type WhatsAppProvider,
 } from "../src/whatsapp";
@@ -243,6 +245,117 @@ test("an ambiguous WhatsApp timeout enters reconciliation instead of blind retry
     assert.equal((await getOutboxCommand(db, command.id)).status, "reconciling");
     assert.equal((await getOutboxCommand(db, command.id)).reconciliationStatus, "pending");
   } finally {
+    await db.close();
+  }
+});
+
+test("a rejected Meta Flow preserves error details and automatically delivers its list fallback", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const originalFetch = globalThis.fetch;
+  const requests: Array<Record<string, any>> = [];
+  const providerError = {
+    error: {
+      message: "(#131009) Parameter value is not valid",
+      code: 131009,
+      error_data: { details: "flow_action_payload.screen is not valid for this Flow" },
+      fbtrace_id: "trace-flow-rejection",
+    },
+  };
+  globalThis.fetch = (async (_url, init) => {
+    requests.push(JSON.parse(String(init?.body)) as Record<string, any>);
+    if (requests.length === 1) {
+      return new Response(JSON.stringify(providerError), { status: 400, headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ messages: [{ id: "wamid.flow-fallback-list" }] }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone" });
+
+  try {
+    const seeded = await sendWhatsAppMessage(db, {
+      provider: mockWhatsAppProvider,
+      toPhoneNumber: "+2348000000045",
+      messageType: "text",
+      body: "Queued Flow placeholder",
+    });
+    const flow = (await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
+      commandType: "whatsapp_send",
+      aggregateType: "conversation",
+      aggregateId: "+2348000000045",
+      payload: {
+        sourceEventId: "fashion-source-event",
+        message: {
+          toPhoneNumber: "+2348000000045",
+          messageType: "interactive",
+          body: "I found Fashion options.",
+          interactive: {
+            type: "flow", body: "I found Fashion options.", buttonText: "View options", flowId: "published-flow",
+            flowToken: "signed-flow-token", screen: "FILTERS", flowAction: "data_exchange",
+          },
+        },
+        failureFallback: {
+          toPhoneNumber: "+2348000000045",
+          messageType: "interactive",
+          body: "I found 3 in-stock Fashion options. Tap below to compare and choose.",
+          interactive: {
+            type: "list",
+            body: "I found 3 in-stock Fashion options. Tap below to compare and choose.",
+            buttonText: "View options",
+            sections: [{ title: "Top picks", rows: [
+              { id: "1", title: "1. Ankara dress" },
+              { id: "2", title: "2. Leather loafers" },
+              { id: "3", title: "3. Linen shirt" },
+            ] }],
+          },
+        },
+      },
+      idempotencyKey: "fashion-source-event:whatsapp_response:0",
+      orderingSequence: 0,
+      provider: provider.name,
+    })).command;
+    await db.execute(
+      "UPDATE message_events SET provider = $1, provider_message_id = $2 WHERE id = $3",
+      [provider.name, `outbox:${flow.id}`, seeded.message.id],
+    );
+    const handlers = createRuntimeWorkerHandlers(db, {
+      whatsappProvider: provider,
+      paymentProvider: mockPaymentProvider,
+      logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner,
+      whatsappDeliveryMode: "outbox",
+      paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox",
+      automatedCommerceWritesEnabled: true,
+    });
+
+    await runDurableWorkerOnce(db, handlers);
+    const failed = await getOutboxCommand(db, flow.id);
+    assert.equal(failed.status, "dead_letter");
+    assert.equal(failed.errorType, ProviderResponseError.name);
+    assert.match(failed.errorMessage ?? "", /flow_action_payload\.screen is not valid for this Flow/);
+    assert.deepEqual(failed.response, providerError);
+    const fallbackRow = await db.queryOne<{ id: string }>(
+      "SELECT id FROM outbox_commands WHERE idempotency_key = $1",
+      [`${flow.idempotencyKey}:flow_failure_fallback`],
+    );
+    assert.ok(fallbackRow);
+    const pendingFallback = await getOutboxCommand<WhatsAppSendCommandPayload>(db, fallbackRow.id);
+    assert.equal(pendingFallback.status, "pending");
+    assert.equal(pendingFallback.payload.chatSessionId, seeded.session.id);
+
+    await runDurableWorkerOnce(db, handlers);
+    const fallback = await getOutboxCommand<WhatsAppSendCommandPayload>(db, fallbackRow.id);
+    assert.equal(fallback.status, "completed");
+    assert.equal(fallback.providerReference, "wamid.flow-fallback-list");
+    assert.equal((await db.queryOne<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM message_events WHERE chat_session_id = $1 AND provider_message_id = $2",
+      [seeded.session.id, "wamid.flow-fallback-list"],
+    ))?.count, 1);
+    assert.equal(requests[0]?.interactive?.type, "flow");
+    assert.equal(requests[1]?.interactive?.type, "list");
+    assert.deepEqual(requests[1]?.interactive?.action?.sections?.[0]?.rows?.map((row: { id: string }) => row.id), ["1", "2", "3"]);
+  } finally {
+    globalThis.fetch = originalFetch;
     await db.close();
   }
 });

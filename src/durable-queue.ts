@@ -45,6 +45,13 @@ export class TransientProviderError extends Error {
   constructor(message: string) { super(message); this.name = "TransientProviderError"; }
 }
 
+export class ProviderResponseError extends Error {
+  constructor(message: string, readonly response: unknown, readonly status?: number) {
+    super(message);
+    this.name = "ProviderResponseError";
+  }
+}
+
 export class AmbiguousProviderError extends Error {
   constructor(message: string, readonly providerReference?: string, readonly response?: unknown) {
     super(message);
@@ -281,10 +288,12 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
   }
   const terminal = command.attempts >= command.maxAttempts || !isTransient(error);
   const status: OutboxStatus = terminal ? "dead_letter" : "retry";
+  const providerResponse = error instanceof ProviderResponseError ? canonicalJson(error.response) : null;
   await db.execute(
     `UPDATE outbox_commands SET status = $1, next_attempt_at = $2, lease_owner = NULL, lease_expires_at = NULL,
-     error_type = $3, error_message = $4, updated_at = $5 WHERE id = $6 AND status = 'processing'`,
-    [status, terminal ? now : retryAt(command.attempts, now, command.id), errorName(error), errorMessage(error), now, command.id],
+     error_type = $3, error_message = $4, response_json = COALESCE($5, response_json), updated_at = $6
+     WHERE id = $7 AND status = 'processing'`,
+    [status, terminal ? now : retryAt(command.attempts, now, command.id), errorName(error), errorMessage(error), providerResponse, now, command.id],
   );
   return await getOutboxCommand(db, command.id);
 }
@@ -292,6 +301,7 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
 export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   inbox: (event: InboxEvent) => Promise<unknown> | unknown;
   outbox: (command: OutboxCommand) => Promise<{ providerReference?: string; response?: unknown } | void> | { providerReference?: string; response?: unknown } | void;
+  afterOutboxFailure?: (command: OutboxCommand, error: unknown) => Promise<void> | void;
 }, options: { workerId?: string; now?: string; afterHandler?: (kind: "inbox" | "outbox", id: string) => void } = {}): Promise<{ inbox?: InboxEvent; outbox?: OutboxCommand }> {
   const workerId = options.workerId ?? `worker-${process.pid}`;
   const inbox = await claimNextInboxEvent(db, workerId, { now: options.now });
@@ -312,7 +322,8 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
       options.afterHandler?.("outbox", outbox.id);
       await completeOutboxCommand(db, outbox.id, { ...(result ?? {}), now: options.now });
     } catch (error) {
-      await failOutboxCommand(db, await getOutboxCommand(db, outbox.id), error, options.now);
+      const failed = await failOutboxCommand(db, await getOutboxCommand(db, outbox.id), error, options.now);
+      await handlers.afterOutboxFailure?.(failed, error);
     }
   }
   return { inbox: inbox ? await getInboxEvent(db, inbox.id) : undefined, outbox: outbox ? await getOutboxCommand(db, outbox.id) : undefined };

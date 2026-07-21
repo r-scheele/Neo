@@ -37,7 +37,7 @@ import {
 } from "./buyer-retention";
 import { sellerCustomerForMerchant, sellerCustomersForMerchant, type SellerCustomerRecord, type SellerFollowUpTemplate } from "./customers";
 import type { AppDatabase } from "./db";
-import type { DeliveryMode } from "./durable-queue";
+import { ProviderResponseError, type DeliveryMode } from "./durable-queue";
 import type { RuntimeEnv } from "./env";
 import {
   catalogueToolFact,
@@ -527,8 +527,7 @@ export type WhatsAppInteractiveMessage =
       flowMode?: "draft";
     };
 
-export type WhatsAppOutboundMessage = {
-  toPhoneNumber: string;
+export type WhatsAppOutboundMessagePayload = {
   messageType: MessageType;
   body?: string;
   template?: {
@@ -540,7 +539,12 @@ export type WhatsAppOutboundMessage = {
   fileName?: string;
   location?: { latitude: number; longitude: number; name?: string; address?: string };
   interactive?: WhatsAppInteractiveMessage;
+};
+
+export type WhatsAppOutboundMessage = WhatsAppOutboundMessagePayload & {
+  toPhoneNumber: string;
   commandContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string };
+  deliveryFailureFallback?: WhatsAppOutboundMessagePayload;
 };
 
 export type WhatsAppOutboundDelivery = {
@@ -550,7 +554,7 @@ export type WhatsAppOutboundDelivery = {
 
 export type WhatsAppDownloadedMedia = { data: Buffer; contentType: string; fileName: string; sha256?: string };
 
-type WhatsAppOutboundMessageContent = string | Omit<WhatsAppOutboundMessage, "toPhoneNumber">;
+type WhatsAppOutboundMessageContent = string | WhatsAppOutboundMessagePayload;
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -927,7 +931,11 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
       const payload = await responseJsonOrText(response);
 
       if (!response.ok) {
-        throw new Error(`Meta WhatsApp send failed with HTTP ${response.status}: ${metaErrorMessage(payload)}`);
+        throw new ProviderResponseError(
+          `Meta WhatsApp send failed with HTTP ${response.status}: ${metaErrorMessage(payload)}`,
+          payload,
+          response.status,
+        );
       }
 
       return {
@@ -4749,8 +4757,11 @@ async function advanceBuyerDiscovery(
         input,
         existing?.query ?? "Mixed cart recovery",
         recommendations,
-        responseComposition?.body ?? body,
-        resolved.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
+        {
+          body: responseComposition?.body ?? body,
+          recoveryItems: resolved.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
+          failureFallback: sellerFirstCartRecoveryMessage(resolved),
+        },
       );
       return {
         buyerDiscovery: {
@@ -4781,8 +4792,11 @@ async function advanceBuyerDiscovery(
         input,
         existing?.query ?? "Mixed cart recovery",
         recommendations,
-        responseComposition?.body ?? body,
-        resolved.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
+        {
+          body: responseComposition?.body ?? body,
+          recoveryItems: resolved.map((item) => ({ productVariantId: item.selected.variantId, quantity: item.quantity })),
+          failureFallback: sellerFirstCartRecoveryMessage(resolved),
+        },
       );
       return {
         buyerDiscovery: {
@@ -5515,7 +5529,7 @@ function noInStockMatchMessage(query: string): string {
 }
 
 function noStockRecoveryMessage(body: string): WhatsAppOutboundMessageContent {
-  return interactiveButtons(body, [{ id: "Browse categories", title: "Browse categories" }]);
+  return categoryBrowseMessage(body);
 }
 
 async function stagePendingPlaceOrderAction(
@@ -9781,7 +9795,9 @@ function metaMessageId(payload: unknown): string | undefined {
 
 function metaErrorMessage(payload: unknown): string {
   const error = recordValue(recordValue(payload)?.error);
-  return stringValue(error?.message) ?? (typeof payload === "string" ? payload : JSON.stringify(payload)).slice(0, 500);
+  const message = stringValue(error?.message) ?? (typeof payload === "string" ? payload : JSON.stringify(payload)).slice(0, 500);
+  const details = stringValue(recordValue(error?.error_data)?.details)?.trim();
+  return details && !message.includes(details) ? `${message} Details: ${details}` : message;
 }
 
 function recordValue(value: unknown): Record<string, unknown> | undefined {
@@ -10235,7 +10251,14 @@ function groundedSelectionRecoveryMessage(
 
 function buyerRecommendationsMessage(recommendations: BuyerRecommendation[], deliveryQuoteBlocked = false, dialoguePolicyNotice?: string): WhatsAppOutboundMessageContent {
   const deliveryBoundary = deliveryQuoteBlocked ? " I need the exact delivery address before a courier can confirm the fee or arrival time." : "";
-  return interactiveList(withDialoguePolicyNotice(dialoguePolicyNotice, `I found ${recommendations.length} in-stock ${recommendations.length === 1 ? "option" : "options"}.${deliveryBoundary} Tap below to compare and choose.`), "View options", [
+  return buyerRecommendationListMessage(
+    withDialoguePolicyNotice(dialoguePolicyNotice, `I found ${recommendations.length} in-stock ${recommendations.length === 1 ? "option" : "options"}.${deliveryBoundary} Tap below to compare and choose.`),
+    recommendations,
+  );
+}
+
+function buyerRecommendationListMessage(body: string, recommendations: BuyerRecommendation[]): WhatsAppOutboundMessageContent {
+  return interactiveList(body, "View options", [
     {
       title: "Top picks",
       rows: recommendations.map((recommendation, index) => ({
@@ -10293,7 +10316,8 @@ async function sendBuyerRecommendationMessages(
   dialoguePolicyNotice?: string,
   query = "",
 ): Promise<MessageEventRecord> {
-  const flow = await sendBuyerCheckoutFlowLaunch(db, input, query, recommendations);
+  const failureFallback = buyerRecommendationsMessage(recommendations, deliveryQuoteBlocked, dialoguePolicyNotice);
+  const flow = await sendBuyerCheckoutFlowLaunch(db, input, query, recommendations, { failureFallback });
   if (flow) return flow;
   await sendBuyerRecommendationPreviews(db, input, recommendations);
 
@@ -10340,7 +10364,10 @@ async function sendGroundedBuyerRecommendationMessages(
   query = "",
 ): Promise<MessageEventRecord> {
   if (response.surface === "flow") {
-    const flow = await sendBuyerCheckoutFlowLaunch(db, input, query, recommendations, response.body);
+    const flow = await sendBuyerCheckoutFlowLaunch(db, input, query, recommendations, {
+      body: response.body,
+      failureFallback: buyerRecommendationListMessage(response.body, recommendations),
+    });
     if (flow) return flow;
   }
   await sendBuyerRecommendationPreviews(db, input, recommendations);
@@ -10384,8 +10411,11 @@ async function sendBuyerCheckoutFlowLaunch(
   },
   query: string,
   recommendations: BuyerRecommendation[],
-  body?: string,
-  recoveryItems?: Array<{ productVariantId: string; quantity: number }>,
+  options: {
+    body?: string;
+    recoveryItems?: Array<{ productVariantId: string; quantity: number }>;
+    failureFallback?: WhatsAppOutboundMessageContent;
+  } = {},
 ): Promise<MessageEventRecord | undefined> {
   if (!input.buyerCheckoutFlowEnabled || !input.buyerCheckoutFlowId || !input.flowTokenSecret || recommendations.length === 0) return undefined;
   const flowQuery = input.commerceState.buyer.productQuery?.trim() || query || "Selected products";
@@ -10395,18 +10425,24 @@ async function sendBuyerCheckoutFlowLaunch(
     query: flowQuery,
     tokenSecret: input.flowTokenSecret,
     initialFilters: buyerCheckoutFiltersFromConversation(input.commerceState),
-    ...(recoveryItems?.length ? { recoveryItems } : {}),
+    ...(options.recoveryItems?.length ? { recoveryItems: options.recoveryItems } : {}),
     now: input.now,
   });
-  const message = body ?? `I found ${launch.matchCount} in-stock ${launch.matchCount === 1 ? "match" : "matches"} for “${query}” from ${launch.sellerCount} Neo ${launch.sellerCount === 1 ? "seller" : "sellers"}.`;
-  return await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappDataExchangeFlowMessage(
+  const message = options.body ?? `I found ${launch.matchCount} in-stock ${launch.matchCount === 1 ? "match" : "matches"} for “${query}” from ${launch.sellerCount} Neo ${launch.sellerCount === 1 ? "seller" : "sellers"}.`;
+  const flowMessage = whatsappDataExchangeFlowMessage(
     message,
     "View options",
     input.buyerCheckoutFlowId,
     launch.flowToken,
     launch.startScreen,
     "Compare sellers first. One checkout contains products from one shop only.",
-  ), input.now);
+  );
+  if (typeof flowMessage === "string") throw new Error("Buyer checkout Flow launch must be a structured WhatsApp message.");
+  const fallback = options.failureFallback;
+  return await insertOutboundWhatsAppMessage(db, input.session, input.provider, {
+    ...flowMessage,
+    ...(fallback ? { deliveryFailureFallback: typeof fallback === "string" ? { messageType: "text", body: fallback } : fallback } : {}),
+  }, input.now);
 }
 
 function buyerCheckoutFiltersFromConversation(state: CommerceSessionState): Partial<BuyerCheckoutDiscoveryFilters> {

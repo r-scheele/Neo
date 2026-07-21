@@ -6,7 +6,7 @@ import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "./commerce-conversati
 import type { AppDatabase } from "./db";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
-import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, ProviderResponseError, enqueueOutboxCommand, getOutboxCommand, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "./payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -39,6 +39,7 @@ export type WhatsAppSendCommandPayload = {
   chatSessionId?: string;
   sourceEventId?: string;
   message: WhatsAppOutboundMessage;
+  failureFallback?: WhatsAppOutboundMessage;
 };
 
 export class WebhookReceiptError extends Error {
@@ -93,11 +94,16 @@ export function createOutboxWhatsAppProvider(
     downloadMedia: provider.downloadMedia ? provider.downloadMedia.bind(provider) : undefined,
     async sendMessage(message) {
       const orderingSequence = sequence++;
+      const { deliveryFailureFallback, ...deliveryMessage } = message;
       const { command } = await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
         commandType: "whatsapp_send",
         aggregateType: "conversation",
         aggregateId: context.aggregateId,
-        payload: { message, sourceEventId: context.sourceEventId },
+        payload: {
+          message: deliveryMessage,
+          sourceEventId: context.sourceEventId,
+          ...(deliveryFailureFallback ? { failureFallback: { ...deliveryFailureFallback, toPhoneNumber: message.toPhoneNumber } } : {}),
+        },
         idempotencyKey: `${context.sourceEventId}:whatsapp_response:${orderingSequence}`,
         orderingSequence,
         provider: provider.name,
@@ -142,6 +148,7 @@ export async function deliverWhatsAppOutboxCommand(
       commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId },
     });
   } catch (error) {
+    if (error instanceof ProviderResponseError) throw error;
     if (isAmbiguousNetworkFailure(error)) {
       throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp delivery outcome is unknown.");
     }
@@ -155,6 +162,41 @@ export async function deliverWhatsAppOutboxCommand(
   return { providerReference: delivery.providerMessageId, response: delivery.rawPayload ?? delivery };
 }
 
+async function enqueueWhatsAppFlowFailureFallback(
+  db: AppDatabase,
+  command: OutboxCommand<WhatsAppSendCommandPayload>,
+  error: unknown,
+): Promise<void> {
+  const fallback = command.payload.failureFallback;
+  if (!(error instanceof ProviderResponseError)
+    || command.status !== "dead_letter"
+    || command.payload.message.interactive?.type !== "flow"
+    || !fallback) return;
+  const queuedMessage = command.payload.chatSessionId
+    ? { chat_session_id: command.payload.chatSessionId }
+    : await db.queryOne<{ chat_session_id: string }>(
+        "SELECT chat_session_id FROM message_events WHERE direction = 'outbound' AND provider_message_id = $1",
+        [`outbox:${command.id}`],
+      );
+  await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
+    tenantId: command.tenantId,
+    domain: command.domain,
+    commandContractVersion: command.commandContractVersion,
+    commandType: "whatsapp_send",
+    aggregateType: command.aggregateType,
+    aggregateId: command.aggregateId,
+    payload: {
+      message: fallback,
+      sourceEventId: command.payload.sourceEventId,
+      ...(queuedMessage ? { chatSessionId: queuedMessage.chat_session_id } : {}),
+    },
+    idempotencyKey: `${command.idempotencyKey}:flow_failure_fallback`,
+    orderingSequence: command.orderingSequence + 1,
+    provider: command.provider,
+    traceId: command.traceId,
+  });
+}
+
 async function isSupersededConversationReply(
   db: AppDatabase,
   command: OutboxCommand<WhatsAppSendCommandPayload>,
@@ -162,13 +204,19 @@ async function isSupersededConversationReply(
 ): Promise<boolean> {
   const sourceEventId = command.payload.sourceEventId;
   if (!sourceEventId || command.aggregateType !== "conversation") return false;
-  const row = await db.queryOne<{ latest_processed_event_id: string | null }>(
+  const queuedMessageSession = await db.queryOne<{ latest_processed_event_id: string | null }>(
     `SELECT session.latest_processed_event_id
      FROM message_events message
      JOIN chat_sessions session ON session.id = message.chat_session_id
      WHERE message.direction = 'outbound' AND message.provider_message_id = $1`,
     [queuedReference],
   );
+  const row = queuedMessageSession ?? (command.payload.chatSessionId
+    ? await db.queryOne<{ latest_processed_event_id: string | null }>(
+        "SELECT latest_processed_event_id FROM chat_sessions WHERE id = $1",
+        [command.payload.chatSessionId],
+      )
+    : undefined);
   return Boolean(row?.latest_processed_event_id && row.latest_processed_event_id !== sourceEventId);
 }
 
@@ -456,6 +504,11 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
     },
     async outbox(command: OutboxCommand) {
       return await dispatchDomainOutbox(db, queueDirectory, command) as { providerReference?: string; response?: unknown } | void;
+    },
+    async afterOutboxFailure(command: OutboxCommand, error: unknown) {
+      if (command.commandType === "whatsapp_send") {
+        await enqueueWhatsAppFlowFailureFallback(db, command as OutboxCommand<WhatsAppSendCommandPayload>, error);
+      }
     },
   };
 }

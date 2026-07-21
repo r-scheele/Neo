@@ -9,7 +9,7 @@ import { createProduct, createProductVariant, getProduct, getProductVariant, inv
 import { createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, merchantForOwner, storeForMerchant } from "../src/commerce";
 import { createCreatorProfile } from "../src/creators";
 import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
-import type { DeliveryMode } from "../src/durable-queue";
+import { ProviderResponseError, type DeliveryMode } from "../src/durable-queue";
 import { createGroupDeal } from "../src/group-deals";
 import { DELIVERY_ADDRESS_FLOW_KEY, DELIVERY_ADDRESS_FLOW_START_SCREEN, DELIVERY_ADDRESS_FLOW_VERSION, PAYMENT_METHOD_FLOW_KEY, PAYMENT_METHOD_FLOW_START_SCREEN, PAYMENT_METHOD_FLOW_VERSION, WhatsAppFlowContractError } from "../src/whatsapp-flow-contracts";
 import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken, WhatsAppFlowTokenError } from "../src/whatsapp-flow-token";
@@ -314,6 +314,47 @@ test("Meta WhatsApp provider sends outbound interactive list messages through Gr
     assert.equal(body.interactive.action.button, "View options");
     assert.equal(body.interactive.action.sections[0]?.rows[0]?.id, "1");
     assert.equal(delivery.providerMessageId, "wamid.outbound-list-1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Meta WhatsApp provider preserves structured send-error details", async () => {
+  const originalFetch = globalThis.fetch;
+  const providerError = {
+    error: {
+      message: "(#131009) Parameter value is not valid",
+      type: "OAuthException",
+      code: 131009,
+      error_data: { messaging_product: "whatsapp", details: "flow_action_payload.screen is not valid for this Flow" },
+      fbtrace_id: "trace-flow-131009",
+    },
+  };
+  globalThis.fetch = (async () => new Response(JSON.stringify(providerError), {
+    status: 400,
+    headers: { "content-type": "application/json" },
+  })) as typeof fetch;
+
+  try {
+    const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone" });
+    await assert.rejects(
+      async () => await provider.sendMessage({
+        toPhoneNumber: "+2349074721412",
+        messageType: "interactive",
+        body: "View Fashion options.",
+        interactive: {
+          type: "flow", body: "View Fashion options.", buttonText: "View options", flowId: "published-flow",
+          flowToken: "signed-flow-token", screen: "FILTERS", flowAction: "data_exchange",
+        },
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof ProviderResponseError);
+        assert.equal(error.status, 400);
+        assert.deepEqual(error.response, providerError);
+        assert.match(error.message, /flow_action_payload\.screen is not valid for this Flow/);
+        return true;
+      },
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -3588,7 +3629,9 @@ test("Nigerian price shorthand survives planning and constrains native catalogue
     assert.equal(unavailable.recommendations?.length, 0);
     assert.match(unavailable.outboundMessage?.body ?? "", /couldn't find an in-stock match.*between ₦50,000 and ₦60,000.*from any Neo seller/i);
     assert.equal(unavailable.outboundMessage?.messageType, "interactive");
-    assert.deepEqual(((unavailable.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.id), ["Browse categories"]);
+    const unavailableInteractive = (unavailable.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
+    assert.equal(unavailableInteractive?.type, "list");
+    assert.deepEqual(unavailableInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
   });
 });
 
@@ -3660,11 +3703,12 @@ test("the reported four-turn browse recovery clears stale product budgets and ne
     };
 
     const airFryer = await ingest("reported-browse-air-fryer", "Do you have air fryer for less than 30k?");
-    const airFryerButtons = (airFryer.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const airFryerInteractive = (airFryer.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
     assert.equal(airFryer.session.state, "buyer_discovery_no_results");
     assert.match(await searchQueryFor(airFryer.message.id) ?? "", /air fryer under ₦30,000/i);
     assert.equal(airFryer.outboundMessage?.messageType, "interactive");
-    assert.deepEqual(airFryerButtons.map((button) => button.id), ["Browse categories"]);
+    assert.equal(airFryerInteractive?.type, "list");
+    assert.deepEqual(airFryerInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
 
     const browse = await ingest("reported-browse-categories", "Browse categories then");
     const browsePayload = browse.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id?: string }> }> } } | undefined;
@@ -3747,7 +3791,10 @@ test("bounded category-browse variants bypass planning without intercepting conc
     });
     assert.equal(plannerCalls, 1);
     assert.equal(concrete.session.state, "buyer_discovery_no_results");
-    assert.notEqual((concrete.outboundMessage?.rawPayload as { interactive?: { type?: string } } | undefined)?.interactive?.type, "list");
+    assert.match(concrete.outboundMessage?.body ?? "", /Show me books about product categories/);
+    const concreteInteractive = (concrete.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
+    assert.equal(concreteInteractive?.type, "list");
+    assert.deepEqual(concreteInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
   });
 });
 
@@ -3782,7 +3829,9 @@ test("an unavailable branded request never presents a partial-word product as in
     assert.match(first.outboundMessage?.body ?? "", /couldn't find an in-stock match for “Fitbit air” from any Neo seller/i);
     assert.doesNotMatch(first.outboundMessage?.body ?? "", /I found 3 in-stock options/i);
     assert.equal(first.outboundMessage?.messageType, "interactive");
-    assert.deepEqual(((first.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.id), ["Browse categories"]);
+    const firstInteractive = (first.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
+    assert.equal(firstInteractive?.type, "list");
+    assert.deepEqual(firstInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
 
     const correction = await ingest("fitbit-correction", "I asked for a Fitbit air, you're showing me air fryers");
     assert.equal(correction.session.state, "buyer_discovery_no_results");
@@ -5995,7 +6044,9 @@ test("bounded-choice surfaces stay tappable while informational and typed replie
     }
 
     assert.equal(noStock.outboundMessage?.messageType, "interactive");
-    assert.deepEqual(((noStock.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.id), ["Browse categories"]);
+    const noStockInteractive = (noStock.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
+    assert.equal(noStockInteractive?.type, "list");
+    assert.deepEqual(noStockInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
     for (const response of [productInput, sellerOrdersDenied, sellerPayoutsDenied, sellerCustomersDenied]) {
       assert.equal(response.outboundMessage?.messageType, "text");
       assert.equal((response.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
