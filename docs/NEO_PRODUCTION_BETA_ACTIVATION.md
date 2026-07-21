@@ -1,7 +1,7 @@
 # Neo Production Beta Activation
 
-**Status:** Code-ready; blocked only on external accounts, credentials, published assets, funded balances and live certification evidence
-**Date:** 18 July 2026
+**Status:** Buyer checkout is published and enabled for the closed beta; the full real-money beta remains blocked on the other assets, funded balances and exact live certification evidence
+**Date:** 21 July 2026
 **Scope:** A capped real-money, real-product beta that proves seller onboarding, NIN verification, catalogue, order, payment, delivery, completion, refund controls and seller payout end to end.
 
 Do not paste secrets into chat, tickets, screenshots or this repository. Put them in the production secret manager/Coolify environment, give the operator access to the provider dashboards, and supply only non-secret account/asset IDs in the activation record.
