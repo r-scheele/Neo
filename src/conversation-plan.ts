@@ -279,6 +279,16 @@ export type BuyerOrderReviewActionToolFact = {
   alreadyApplied: boolean;
 };
 
+export type BuyerReturnCaseActionToolFact = {
+  authorization: BuyerReadAuthorization & { idempotencyKey: string };
+  returnCaseId: string;
+  orderId: string;
+  type: string;
+  status: string;
+  evidenceCount: number;
+  alreadyApplied: boolean;
+};
+
 export type ConversationToolResult =
   | { query: string; matches: CatalogueToolFact[] }
   | { query: string; deals: GroupDealToolFact[] }
@@ -295,6 +305,7 @@ export type ConversationToolResult =
   | BuyerCheckoutPaymentToolFact
   | BuyerOrderRemedyActionToolFact
   | BuyerOrderReviewActionToolFact
+  | BuyerReturnCaseActionToolFact
   | SellerOrderListToolFact
   | SellerOrderDetailToolFact
   | SellerPayoutSummaryToolFact
@@ -376,7 +387,7 @@ export async function executeConversationReadPlan(
   return dispatchDomainRead(COMMERCE_CONVERSATION_DOMAIN_REGISTRATION, "commerce", { db, input });
 }
 export async function executeRegisteredConversationAction<T>(input: {
-  tool: Extract<ConversationToolName, "join_group_deal" | "update_buyer_cart" | "accept_checkout_quote" | "create_order" | "initiate_payment" | "cancel_order" | "request_refund" | "create_review" | "record_privacy_request" | "request_human_support" | "create_reorder_cart" | "save_buyer_intent" | "remove_buyer_saved_intent" | "set_buyer_notification_consent">;
+  tool: Extract<ConversationToolName, "join_group_deal" | "update_buyer_cart" | "accept_checkout_quote" | "create_order" | "initiate_payment" | "cancel_order" | "request_refund" | "create_review" | "open_return_case" | "record_privacy_request" | "request_human_support" | "create_reorder_cart" | "save_buyer_intent" | "remove_buyer_saved_intent" | "set_buyer_notification_consent">;
   authorization: RegisteredConversationActionAuthorization;
   execute: () => Promise<T>;
   summarize: (value: T) => ConversationToolResult;

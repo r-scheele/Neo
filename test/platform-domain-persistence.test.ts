@@ -52,7 +52,7 @@ test("forward migration backfills existing conversation records with Commerce id
     assert.deepEqual(row, {
       tenant_id: "neo",
       domain: "commerce",
-      domain_adapter_version: "neo-conversation-tools-v21",
+      domain_adapter_version: "neo-conversation-tools-v22",
     });
   } finally {
     await db.close();

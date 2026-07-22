@@ -116,11 +116,11 @@
 
 ## 15. Follow delivery
 
-- **Best response display:** After order confirmation, send only meaningful seller and delivery milestones with one bound `View order` or `Track order` action. Put the detailed timeline on a protected page; do not simulate a live map.
+- **Best response display:** After order confirmation, send meaningful seller and delivery milestones. An owned-item tracking request returns the item, order/payment/delivery states, tracking number, and three latest courier events directly in WhatsApp; do not simulate a live map. The protected web timeline remains optional when the buyer explicitly asks for web or needs a persistent record.
 - **What the buyer sees:** Seller acceptance, preparation state, current delivery stage, last update, expected next event, and help action
-- **How the buyer interacts:** Say the purchased item name, such as “Where is my Lagos glow wig?”, choose it when more than one purchase matches, open the tracking timeline, return to chat, or start help. The buyer does not need to remember or type the order reference for a read-only status check.
+- **How the buyer interacts:** Say the purchased item name, such as “Where is my Lagos glow wig?”, choose it when more than one purchase matches, refresh the native timeline, or start help. The buyer does not need to remember or type the order reference for a read-only status check.
 - **Recommended writing:** **Accepted:** “{seller} accepted your order.” **Preparing:** “{seller} is preparing your order.” **Dispatched:** “Your order is on the way.” **Delayed:** “Your delivery needs attention. We’re checking it now.”
-- **Primary action:** `Track order` or `Get help`
+- **Primary action:** `Refresh status`, `Return help`, or `Get help`
 
 ## 16. Cancel an eligible order
 
@@ -140,19 +140,19 @@
 
 ## 18. Return or dispute
 
-- **Best response display:** Start with a short issue list in WhatsApp. After one choice, open a protected case form. Return the reference and status to chat.
+- **Best response display:** Keep the intake in WhatsApp: show a short issue list, ask for one concise description, request one private image/document, then return the case reference and status in chat.
 - **What the buyer sees:** Eligible issue types, evidence needed, case owner, status, and next update
-- **How the buyer interacts:** Choose an issue, complete the protected case form, upload evidence if needed, then track the case
+- **How the buyer interacts:** Choose an issue, describe what happened, attach one relevant image/document, then track the case in chat. The protected web case remains available only for explicit persistent viewing or authorised operations.
 - **Recommended writing:** “What went wrong with order {reference}?” Then: “Your case is open. We’ll update you by {time}.”
-- **Primary action:** Choose issue, `Upload evidence`, or `View case`
+- **Primary action:** Choose issue, attach evidence, `Cancel return`, or `Get help`
 
 ## 19. Upload private evidence
 
-- **Best response display:** Use one protected page with a large file picker, preview, replace/remove, upload progress, and submit. Chat receives only the receipt.
-- **What the buyer sees:** File preview, purpose, privacy note, upload progress, and submission result
-- **How the buyer interacts:** Pick a file, preview it, replace/remove if wrong, then submit once
-- **Recommended writing:** “Upload only the photo or video needed for this case. It will not be posted publicly.”
-- **Primary action:** `Upload evidence` or `Cancel`
+- **Best response display:** Accept the WhatsApp image/document into private order-bound storage, never echo it back, and return only a receipt. Authorised viewing, replace/remove controls, and decision context stay on the protected evidence page.
+- **What the buyer sees:** Evidence purpose, privacy note, submission receipt, case reference, and current status—not the sensitive file echoed into chat
+- **How the buyer interacts:** Attach one image/document, send once, then wait for the case receipt or retry if secure retrieval fails
+- **Recommended writing:** “Attach one relevant photo or document. Neo stores it privately for this case and will never echo the file into chat.”
+- **Primary action:** Attach evidence or `Cancel return`
 
 ## 20. Leave a review
 
@@ -285,9 +285,9 @@
 
 ## 1. Enter seller mode
 
-- **Best response display:** One chat summary with up to three quick actions; the dashboard deep link opens the relevant task.
+- **Best response display:** One chat summary with up to three native quick actions. Never prefer the seller dashboard merely because an application URL is configured; web is an explicit persistent-workspace choice.
 - **What the seller sees:** Store name, setup progress, urgent work, and one recommendation
-- **How the seller interacts:** Tap a quick action in chat or open the persistent dashboard at the relevant task
+- **How the seller interacts:** Tap a quick action in chat; request/open the persistent dashboard only when multi-record work needs it
 - **Recommended writing:** **Returning:** “Welcome back to {store}. You have {count} item(s) needing attention.” **New:** “Let’s set up your store. We’ll start with the basics.”
 - **Primary action:** `View attention`, `Add a product`, or `Continue setup`
 
@@ -511,7 +511,7 @@
 
 ## 7. Understand commission
 
-- **Best response display:** Use separate balance cards and an explainable commission line-item list.
+- **Best response display:** Show the creator's held/eligible/processing/paid totals and latest transfer state in WhatsApp first; use protected web for line-item detail and payout execution.
 - **What the creator sees:** Held, eligible, reversed, and paid commission with reasons
 - **How the creator interacts:** Scan balance groups, open a commission line, and follow its order/reversal explanation
 - **Recommended writing:** “You have ₦{eligible} available and ₦{held} on hold.” **Reversed:** “₦{amount} was reversed because {plain_reason}.”
@@ -535,9 +535,9 @@
 
 ## 10. Follow payout
 
-- **Best response display:** Use one persistent payout status/timeline with a concise WhatsApp deep link.
+- **Best response display:** Send the current payout totals and latest submitted/checking/paid/failed/reversed state in WhatsApp. The protected timeline remains available for persistent detail and execution evidence.
 - **What the creator sees:** Submitted/checking/paid/failed/reversed status
-- **How the creator interacts:** Monitor the existing transfer, refresh status, or get help without starting another
+- **How the creator interacts:** Monitor the existing transfer in chat, refresh status, open protected detail when needed, or get help without starting another
 - **Recommended writing:** “We’re checking this payout. Don’t request it again.”
 - **Primary action:** `View status` or `Get help`
 

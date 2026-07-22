@@ -9,9 +9,9 @@ export type ConversationToolAuthorization = "public" | "verified_buyer" | "verif
 export type ConversationToolConfirmation = "none" | "pending_action";
 export type ConversationToolIdempotency = "read_only" | "pending_action" | "unique_subject" | "unique_session_requester";
 
-export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v21" as const;
+export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v22" as const;
 export const COMMERCE_CONVERSATION_DOMAIN_ADAPTER_VERSION = "neo-commerce-conversation-domain-v1" as const;
-export const COMMERCE_CONVERSATION_TOOL_RESULT_SCHEMA_VERSION = "neo-conversation-tool-results-v21" as const;
+export const COMMERCE_CONVERSATION_TOOL_RESULT_SCHEMA_VERSION = "neo-conversation-tool-results-v22" as const;
 
 export type ConversationToolDefinition = DomainToolDefinition<
   ConversationToolName,
@@ -79,6 +79,7 @@ export const CONVERSATION_TOOL_REGISTRY: Record<ConversationToolName, Conversati
   cancel_order: tool("action", ["get_order_status"], "pending_action", "pending_action", "pending_action"),
   request_refund: tool("action", ["get_order_status"], "pending_action", "pending_action", "pending_action"),
   create_review: tool("action", ["get_order_status"], "verified_buyer", "none", "unique_subject"),
+  open_return_case: tool("action", ["get_order_status"], "verified_buyer", "none", "unique_subject"),
   record_privacy_request: tool("action", [], "verified_identity", "none", "unique_subject"),
   request_human_support: tool("action", [], "verified_requester", "none", "unique_session_requester"),
 };

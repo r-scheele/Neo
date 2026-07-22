@@ -129,7 +129,7 @@ test("the runtime directory rejects duplicate domains and unknown lookups", () =
 
 test("Commerce registers every required platform capability with explicit versions", () => {
   assert.equal(COMMERCE_CONVERSATION_DOMAIN_REGISTRATION.domain, "commerce");
-  assert.equal(Object.keys(COMMERCE_CONVERSATION_DOMAIN_REGISTRATION.tools.tools).length, 45);
+  assert.equal(Object.keys(COMMERCE_CONVERSATION_DOMAIN_REGISTRATION.tools.tools).length, 46);
   for (const capability of Object.values(COMMERCE_CONVERSATION_DOMAIN_REGISTRATION.capabilities)) {
     assert.match(capability.version, /^[a-z][a-z0-9-]*-v[1-9][0-9]*$/);
   }

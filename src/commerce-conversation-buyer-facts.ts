@@ -18,6 +18,12 @@ export type OrderStatusToolFact = {
   shipmentId?: string;
   shipmentStatus?: string;
   shipmentTrackingNumber?: string;
+  trackingEvents: Array<{
+    status: string;
+    description: string;
+    location?: string;
+    occurredAt: string;
+  }>;
 };
 
 export type BuyerReadAuthorization = {

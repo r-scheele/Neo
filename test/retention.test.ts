@@ -308,17 +308,22 @@ test("flagged WhatsApp retention routes expose attention, post-purchase controls
 
     const issueMenu = await ingest(retentionInbound("buyer-return-menu", fixture.buyerPhone, "Return help"), { postPurchase: true });
     assert.equal(issueMenu.outboundMessage?.messageType, "interactive");
-    assert.match(issueMenu.outboundMessage?.body ?? "", new RegExp(`What went wrong with order ${order.orderNumber}`));
+    assert.match(issueMenu.outboundMessage?.body ?? "", /What went wrong with/i);
     const issueRows = (issueMenu.outboundMessage?.rawPayload as { interactive?: { sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive?.sections?.[0]?.rows ?? [];
     assert.equal(issueRows.length, 7);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 0);
 
     const issueForm = await ingest(retentionInbound("buyer-return-choice", fixture.buyerPhone, "Return issue: wrong_item"), { postPurchase: true });
-    const issueInteractive = (issueForm.outboundMessage?.rawPayload as { interactive?: { type?: string; buttonText?: string; url?: string } } | undefined)?.interactive;
-    assert.equal(issueInteractive?.type, "cta_url");
-    assert.equal(issueInteractive?.buttonText, "Upload evidence");
-    assert.match(issueInteractive?.url ?? "", new RegExp(`/orders/${order.orderNumber}/dispute\\?issue=wrong_item`));
+    const issueInteractive = (issueForm.outboundMessage?.rawPayload as { interactive?: { type?: string; buttons?: Array<{ title: string }> } } | undefined)?.interactive;
+    assert.equal(issueForm.session.state, "buyer_return_claim_pending");
+    assert.equal(issueInteractive?.type, "button");
+    assert.deepEqual(issueInteractive?.buttons?.map((button) => button.title), ["Cancel return"]);
+    assert.doesNotMatch(JSON.stringify(issueForm.outboundMessage?.rawPayload), /https?:|\/dispute|Upload evidence/);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 0);
+
+    const cancelled = await ingest(retentionInbound("buyer-return-cancel", fixture.buyerPhone, "Cancel return"), {});
+    assert.equal(cancelled.session.state, "buyer_return_cancelled");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM return_cases"))?.count, 0);
 
     const support = await ingest(retentionInbound("buyer-address-request", fixture.buyerPhone, "Change address"), { postPurchase: true });
     assert.match(support.outboundMessage?.body ?? "", /did not change the delivery address, shipment, or courier booking/i);

@@ -99,6 +99,7 @@ export const CONVERSATION_TOOL_NAMES = [
   "cancel_order",
   "request_refund",
   "create_review",
+  "open_return_case",
   "record_privacy_request",
   "request_human_support",
 ] as const;

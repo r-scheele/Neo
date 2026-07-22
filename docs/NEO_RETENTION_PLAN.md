@@ -18,7 +18,7 @@ Loyalty points, automatic recurring purchases, inferred refill schedules, broad 
 
 Retention policy and vocabulary remain in Commerce modules. Nothing in `src/platform/` knows about orders, carts, saved searches, seller attention, or marketing consent.
 
-The Commerce conversation adapter is `neo-conversation-tools-v21`. It registers:
+The Commerce conversation adapter is `neo-conversation-tools-v22`. It registers:
 
 - `get_seller_attention_summary`
 - `list_buyer_orders`

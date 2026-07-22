@@ -301,7 +301,7 @@ export const COMMERCE_CONVERSATION_REPLAY_REGISTRATION = defineDomainReplayRegis
 >({
   schemaVersion: "neo-domain-replay-registration-v1",
   domain: "commerce",
-  adapterVersion: "neo-conversation-tools-v21",
+  adapterVersion: "neo-conversation-tools-v22",
   codecs: {
     [CONVERSATION_REPLAY_SCHEMA_VERSION]: {
       validate: (trace) => {
@@ -322,7 +322,7 @@ export function replayConversationTrace(trace: ConversationReplayTrace): Convers
     version: "neo-platform-replay-artifact-v1",
     tenantId: "neo",
     domain: "commerce",
-    adapterVersion: "neo-conversation-tools-v21",
+    adapterVersion: "neo-conversation-tools-v22",
     actorId: historicalActor,
     subjectId: historicalActor,
     sessionId: trace.chatSessionId,

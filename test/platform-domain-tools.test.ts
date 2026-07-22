@@ -183,6 +183,7 @@ test("Commerce registers the complete existing tool surface and keeps plan parit
     "cancel_order",
     "request_refund",
     "create_review",
+    "open_return_case",
     "record_privacy_request",
     "request_human_support",
   ]);

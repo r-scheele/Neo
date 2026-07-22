@@ -473,7 +473,7 @@ test("candidate runtime replays verified-buyer order tracking without database a
     assert.equal(candidate.coverage.frozenToolFactsReused, 1);
     assert.equal(candidate.coverage.databaseReads, 0);
     assert.equal(candidate.coverage.databaseWrites, 0);
-    assert.equal(challengeCountBeforeReplay, 1);
+    assert.equal(challengeCountBeforeReplay, 0);
     assert.equal(challengeCountAfterReplay, challengeCountBeforeReplay);
 
     const denied = await ingest("tracking-replay-denied", "+2348047002199");
@@ -481,7 +481,7 @@ test("candidate runtime replays verified-buyer order tracking without database a
     const deniedCandidate = reexecuteConversationReplayTrace(deniedProduction, { applicationRelease: "tracking-candidate-v1" });
     assert.equal((deniedCandidate.trace.turns[0]?.response.composition as { purpose?: string }).purpose, "order_tracking_access_denied");
     assert.doesNotMatch(JSON.stringify(deniedCandidate.trace), new RegExp(order.id));
-    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_order_auth_challenges WHERE order_id = $1", [order.id]))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_order_auth_challenges WHERE order_id = $1", [order.id]))?.count, 0);
 
     const missing = await ingest("tracking-replay-reference-required", "+2348047002198", "Track my order");
     const missingProduction = await loadConversationReplayTrace(db, missing.session.id);
@@ -1165,7 +1165,7 @@ test("candidate runtime reexecutes a direct result selection from the immediatel
       { turn: 2, layer: "versions" },
     ], JSON.stringify({ production: production.turns[1]?.decision, candidate: candidate.trace.turns[1]?.decision }, null, 2));
     assert.equal((candidate.trace.turns[1]?.response.composition as { purpose?: string }).purpose, "product_selected");
-    assert.match(candidate.trace.turns[1]?.response.message?.body ?? "", /Replay Running Shoe at NGN 25,000\.00/);
+    assert.match(candidate.trace.turns[1]?.response.message?.body ?? "", /You selected Replay Running Shoe.*send the cart here/i);
 
     let captureCalls = 0;
     const captured = await captureConversationCandidatePlans(production, {

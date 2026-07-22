@@ -972,7 +972,7 @@ Phase 4 now blocks a complete-commerce/general-production claim; Phase 3B money 
 
 ## 19. Retention integration boundary
 
-The [retention integration programme](NEO_RETENTION_PLAN.md) extends existing Commerce foundations without making an engagement layer authoritative over orders, payments, inventory, shipments, refunds, or support. Migrations `066` and `067` add append-only retention evidence, typed order support subjects, buyer-owned saved intents, purpose-specific WhatsApp consent, and durable notification outcomes. `neo-conversation-tools-v21` adds verified seller-attention, owned recent-order, cart-only reorder, saved-intent, and notification-consent contracts.
+The [retention integration programme](NEO_RETENTION_PLAN.md) extends existing Commerce foundations without making an engagement layer authoritative over orders, payments, inventory, shipments, refunds, or support. Migrations `066` and `067` add append-only retention evidence, typed order support subjects, buyer-owned saved intents, purpose-specific WhatsApp consent, and durable notification outcomes. `neo-conversation-tools-v22` includes verified seller-attention, owned recent-order, cart-only reorder, saved-intent, notification-consent, and native return-case contracts.
 
 Seller attention, post-purchase controls, and reorder are default-off closed-beta capabilities. Address and rescheduling requests pause in human support and never mutate a courier booking. Reorder revalidates the entire prior order, requires explicit choices for unavailable items or changed prices, and creates only an active cart before the normal address, fresh quote, confirmation, and payment steps.
 

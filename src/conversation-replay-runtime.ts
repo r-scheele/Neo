@@ -2541,11 +2541,11 @@ function reexecuteBuyerResultSelectionTurn(
       purpose: "product_selected",
       groundedFacts: [selectedProductFact(selected)],
       recovery: "resume_checkout",
-      nextStep: productionSurface === "cta_url" ? "continue_checkout" : "add_to_cart",
+      nextStep: "continue_checkout",
       surface: productionSurface,
       body: productionSurface === "cta_url"
         ? `You selected ${selected.title} at ${formatNaira(selected.price)} each. Choose the quantity and add the delivery address before Neo creates the order or asks for payment.`
-        : "Selection saved. Add this item through the catalogue cart so Neo can collect the address, obtain a current courier quote, and show the exact total before any order is created.",
+        : `You selected ${selected.title}. Open its product card, choose an available option and quantity, add it to your cart, then send the cart here. Neo will collect delivery details after the cart arrives.`,
     });
     state = "buyer_checkout_details_pending";
     nextState = syncCommerceSessionState(nextState, {
@@ -3303,6 +3303,14 @@ function orderStatusResult(execution: ConversationToolExecution | undefined): Or
   if (execution?.status !== "executed") return undefined;
   const result = record(execution.result, "order status result");
   const authorization = record(result.authorization, "order status authorization");
+  const trackingEvents = Array.isArray(result.trackingEvents)
+    ? result.trackingEvents.map((value) => record(value, "order tracking event")).map((event) => ({
+        status: string(event.status) ?? "",
+        description: string(event.description) ?? "",
+        location: string(event.location),
+        occurredAt: string(event.occurredAt) ?? "",
+      })).filter((event) => event.status && event.description && event.occurredAt)
+    : [];
   const parsed: OrderStatusToolFact = {
     authorization: {
       kind: authorization.kind as "verified_buyer",
@@ -3320,6 +3328,7 @@ function orderStatusResult(execution: ConversationToolExecution | undefined): Or
     shipmentId: string(result.shipmentId),
     shipmentStatus: string(result.shipmentStatus),
     shipmentTrackingNumber: string(result.shipmentTrackingNumber),
+    trackingEvents,
   };
   if (parsed.authorization.kind !== "verified_buyer"
     || !parsed.authorization.actorUserId
@@ -3697,9 +3706,22 @@ function sellerCustomerReplayDetailBody(fact: SellerCustomerDetailToolFact): str
 }
 
 function orderTrackingReplayBody(fact: OrderStatusToolFact): string {
-  if (fact.orderStatus === "in_transit" || fact.orderStatus === "dispatched") return "Your order is on the way.";
-  if (["exception", "failed", "returned"].includes(fact.shipmentStatus ?? "")) return "Your delivery needs attention. We’re checking it now.";
-  return `Order ${fact.orderNumber} is ${statusLabel(fact.orderStatus).toLowerCase()}.`;
+  const milestones = fact.trackingEvents.slice(-3).reverse().map((event) => {
+    const occurredAt = new Date(event.occurredAt);
+    const when = Number.isNaN(occurredAt.valueOf())
+      ? ""
+      : occurredAt.toLocaleString("en-NG", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone: "Africa/Lagos" });
+    const description = event.description.length > 100 ? `${event.description.slice(0, 99)}…` : event.description;
+    const location = event.location && event.location.length > 40 ? `${event.location.slice(0, 39)}…` : event.location;
+    return `• ${description || statusLabel(event.status)}${location ? ` · ${location}` : ""}${when ? ` · ${when}` : ""}`;
+  });
+  return [
+    `${fact.itemTitle} · ${fact.orderNumber}`,
+    `Order: ${statusLabel(fact.orderStatus)}. Payment: ${statusLabel(fact.paymentStatus ?? "not_started")}.`,
+    fact.shipmentStatus ? `Delivery: ${statusLabel(fact.shipmentStatus)}${fact.shipmentTrackingNumber ? ` · ${fact.shipmentTrackingNumber}` : ""}.` : "Delivery: not booked yet.",
+    milestones.length ? "Recent delivery updates:" : undefined,
+    ...milestones,
+  ].filter(Boolean).join("\n");
 }
 
 function statusLabel(value: string): string {

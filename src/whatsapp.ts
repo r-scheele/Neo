@@ -28,7 +28,6 @@ import {
   type StoreRecord,
   type UserRecord,
 } from "./commerce";
-import { buyerOrderVerifyPath, createBuyerOrderAuthChallenge } from "./buyer-auth";
 import {
   createReorderCart,
   requestOrderSupportSubject,
@@ -52,6 +51,7 @@ import {
   type BuyerPendingCheckoutToolFact,
   type BuyerOrderRemedyActionToolFact,
   type BuyerOrderReviewActionToolFact,
+  type BuyerReturnCaseActionToolFact,
   type PrivacyDeletionActionFact,
   type HumanSupportActionFact,
   type ConversationSellerOrderContext,
@@ -211,7 +211,7 @@ import {
   type PendingPrivacyDeletionRequestPayload,
   type StagedDeliveryAddress,
 } from "./pending-actions";
-import { merchantPayoutReadSnapshot } from "./payouts";
+import { creatorPayoutsForCreator, merchantPayoutReadSnapshot } from "./payouts";
 import { activePayoutAccountForMerchant } from "./identity";
 import { payoutTransferAttemptsForOwner } from "./payout-execution";
 import { payoutEligibilityForOwner } from "./payout-verification";
@@ -219,6 +219,7 @@ import { createPrivacyDeletionRequest, privacyDeletionRequestForPhone, type Priv
 import { normalizeNigerianWhatsAppPhone } from "./phone";
 import { rankPersonalisedDiscovery } from "./retention-personalization";
 import { createOrderReview, reviewForOrder, type ReviewRecord } from "./reviews";
+import { latestReturnCaseForOrder, openReturnCase } from "./disputes";
 import { creatorForUser, type CreatorRecord } from "./creators";
 import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy, type SellerOrderActionIntent } from "./seller-orders";
 import { getSellerAttentionSummary } from "./seller-attention";
@@ -365,6 +366,15 @@ type OrderTrackingMetadata = {
   orderNumber: string;
 };
 
+type BuyerReturnMetadata = {
+  step: "claim" | "evidence" | "submitted";
+  orderId: string;
+  orderNumber: string;
+  type: DisputeType;
+  buyerClaim?: string;
+  returnCaseId?: string;
+};
+
 type SellerOrdersMetadata = {
   step: "list" | "selected" | "completed";
   orderIds?: string[];
@@ -417,6 +427,7 @@ type ChatMetadata = {
   sellerCustomers?: SellerCustomersMetadata;
   buyerDiscovery?: BuyerDiscoveryMetadata;
   orderTracking?: OrderTrackingMetadata;
+  buyerReturn?: BuyerReturnMetadata;
   buyerRetention?: BuyerRetentionMetadata;
   presentation?: ConversationPresentationMetadata;
   commerceState?: CommerceSessionState;
@@ -1303,8 +1314,8 @@ export async function ingestWhatsAppWebhook(
     mediaUrl: event.mediaUrl,
     session: planningSession,
   };
-  const returnIssueMenuRequested = Boolean(input.retentionPostPurchaseEnabled) && isReturnIssueMenuRequest(event.body);
-  const returnIssueChoice = input.retentionPostPurchaseEnabled ? returnIssueChoiceFromMessage(event.body) : undefined;
+  const returnIssueMenuRequested = isReturnIssueMenuRequest(event.body);
+  const returnIssueChoice = returnIssueChoiceFromMessage(event.body);
   const requestedPostPurchaseOperation = input.retentionPostPurchaseEnabled && !returnIssueMenuRequested && !returnIssueChoice
     ? postPurchaseSupportRequestType(event.body)
     : undefined;
@@ -1359,6 +1370,15 @@ export async function ingestWhatsAppWebhook(
   const requestedOrderRemedy = buyerOrderRemedyRequest(event.body);
   const nativePaymentReceipt = existingSession?.state === "buyer_order_payment_pending" && Boolean(event.media) && (event.messageType === "image" || event.messageType === "document");
   const nativeCheckoutLocation = existingSession?.state === "buyer_order_address_pending" && event.messageType === "location" && Boolean(event.location);
+  const activeBuyerReturn = existingSession
+    ? activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now).buyerReturn
+    : undefined;
+  const nativeReturnContinuation = Boolean(activeBuyerReturn && activeBuyerReturn.step !== "submitted");
+  const nativeReturnEvidenceSubmission = Boolean(
+    activeBuyerReturn?.step === "evidence"
+      && event.media
+      && (event.messageType === "image" || event.messageType === "document"),
+  );
   const trackedReviewOrder = existingSession && ratingFromReview(event.body)
     ? readChatMetadata(existingSession).orderTracking?.orderNumber
     : undefined;
@@ -1394,6 +1414,17 @@ export async function ingestWhatsAppWebhook(
       clarificationQuestion: "",
     }, event.body);
   }
+  if (nativeReturnContinuation) {
+    plan = groundConcreteBuyerDiscoveryPlan({
+      ...plan,
+      intent: "order_tracking",
+      roleContext: "buyer",
+      confidence: 1,
+      action: "none",
+      needsClarification: false,
+      clarificationQuestion: "",
+    }, event.body);
+  }
   if (supportRequested || (existingSupportCase && !pureGreetingRequested)) plan = groundHumanSupportEscalationPlan(plan, Boolean(existingSupportCase));
   if (pendingPrivacyDeletionConfirmation) {
     plan = groundPrivacyDeletionIntakePlan(plan, true);
@@ -1414,6 +1445,8 @@ export async function ingestWhatsAppWebhook(
     ...(pendingOrderRemedyConfirmation?.actionType === "cancel_order" || requestedOrderRemedy === "cancel_order" ? ["get_order_status" as const, "cancel_order" as const] : []),
     ...(pendingOrderRemedyConfirmation?.actionType === "request_refund" || requestedOrderRemedy === "request_refund" ? ["get_order_status" as const, "request_refund" as const] : []),
     ...(pendingPrivacyDeletionConfirmation ? ["record_privacy_request" as const] : []),
+    ...(nativeReturnContinuation ? ["get_order_status" as const] : []),
+    ...(nativeReturnEvidenceSubmission ? ["open_return_case" as const] : []),
   ]);
   decisionTrace.requiresConfirmation = decisionTrace.requiresConfirmation || Boolean(pendingOrderConfirmation) || Boolean(pendingGroupDealConfirmation) || Boolean(pendingOrderRemedyConfirmation) || Boolean(requestedOrderRemedy) || Boolean(pendingPrivacyDeletionConfirmation);
   decisionTrace.confirmationProvided = decisionTrace.confirmationProvided || isExplicitConversationConfirmation(event);
@@ -1448,7 +1481,7 @@ export async function ingestWhatsAppWebhook(
       && route.roleContext !== "seller"
       && route.intent !== "seller_orders";
     const buyerOrderHistoryRequested = !buyerReorderRequested
-      && (buyerPurchaseHistoryRequested || (Boolean(input.retentionPostPurchaseEnabled) && (Boolean(requestedPostPurchaseOperation) || returnIssueMenuRequested || Boolean(returnIssueChoice))))
+      && (buyerPurchaseHistoryRequested || returnIssueMenuRequested || Boolean(returnIssueChoice) || (Boolean(input.retentionPostPurchaseEnabled) && Boolean(requestedPostPurchaseOperation)))
       && !supportRequested
       && !existingSupportCase;
     const boundedRequest = parseBuyerProductReference(event.body);
@@ -1813,6 +1846,11 @@ export async function ingestWhatsAppWebhook(
       plan = groundBuyerPreActionReadPlan(plan, { includeSavedCart: true });
       route = { ...routeFromConversationPlan(plan), state: "buyer_order_address_pending" };
       decisionTrace = createConversationDecisionTrace(plan, event.body);
+    }
+    if (plan.intent === "buyer_discovery" && isExplicitBuyerPriceLimitRemoval(event.body)) {
+      plan = groundExplicitBuyerPriceLimitRemovalPlan(plan, previousCommerceState);
+      decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
+      route = routeFromConversationPlan(plan);
     }
     const durableGoals = await openConversationGoals(transaction, session.id);
     if (durableGoals.length > 0) {
@@ -2583,13 +2621,26 @@ export async function ingestWhatsAppWebhook(
           buyerRetention: { latestOrderId: selected.orderId, latestOrderNumber: selected.orderNumber },
         };
       }
-      const content = buyerPurchaseHistoryRequested
+      let content = buyerPurchaseHistoryRequested
         ? buyerPurchaseHistoryMessage(orders)
         : returnIssueMenuRequested
-        ? buyerReturnIssueMenuMessage(orders, selected)
-        : returnIssueChoice
-          ? buyerReturnIssueFormMessage(orders, selected, returnIssueChoice, input.appUrl)
+          ? buyerReturnIssueMenuMessage(orders, selected)
           : buyerPostPurchaseMessage(orders, selected, Boolean(requestedPostPurchaseOperation));
+      if (returnIssueChoice && selected) {
+        const buyerReturn: BuyerReturnMetadata = {
+          step: "claim",
+          orderId: selected.orderId,
+          orderNumber: selected.orderNumber,
+          type: returnIssueChoice,
+        };
+        nextMetadata = {
+          ...nextMetadata,
+          orderTracking: { orderNumber: selected.orderNumber },
+          buyerReturn,
+        };
+        state = "buyer_return_claim_pending";
+        content = buyerReturnClaimPromptMessage(selected, returnIssueChoice);
+      }
       outboundMessage = await insertOutboundWhatsAppMessage(
         transaction,
         session,
@@ -2952,7 +3003,7 @@ export async function ingestWhatsAppWebhook(
       const productExecution = (creation as { toolExecution?: ConversationToolExecution }).toolExecution;
       if (productExecution) completedToolExecutions.push(productExecution);
     } else if (isCreatorPayouts && knownCreator && knownPayoutUser) {
-      const creatorPayouts = await advanceCreatorPayoutVerification(db, {
+      const creatorPayouts = await advanceCreatorPayoutSummary(db, {
         appUrl: input.appUrl,
         creator: knownCreator,
         now,
@@ -3036,13 +3087,21 @@ export async function ingestWhatsAppWebhook(
         provider,
         providerMessageId: event.providerMessageId,
         appUrl: input.appUrl,
+        event,
+        uploadStorage: input.uploadStorage,
         plannedOrderStatus: readPlan.orderStatusContext,
         plannedBuyerOrders: readPlan.buyerOrderHistoryContext?.orders,
         orderLookupBlocker: readPlan.results.find((result) => result.tool === "get_order_status")?.blocker,
         groundedResponseEnabled: Boolean(input.assistantGroundedResponseEnabled),
         now,
       });
-      nextMetadata = tracking.order ? { ...metadata, orderTracking: { orderNumber: tracking.order.orderNumber } } : metadata;
+      nextMetadata = tracking.buyerReturn === null
+        ? { ...metadata, buyerReturn: undefined }
+        : tracking.buyerReturn
+          ? { ...metadata, buyerReturn: tracking.buyerReturn, ...(tracking.order ? { orderTracking: { orderNumber: tracking.order.orderNumber } } : {}) }
+          : tracking.order
+            ? { ...metadata, orderTracking: { orderNumber: tracking.order.orderNumber } }
+            : metadata;
       currentIntent = "order_tracking";
       roleContext = "buyer";
       state = tracking.state;
@@ -3909,7 +3968,7 @@ async function sellerPayoutSummaryFact(
   };
 }
 
-async function advanceCreatorPayoutVerification(
+async function advanceCreatorPayoutSummary(
   db: AppDatabase,
   input: {
     appUrl?: string;
@@ -3919,11 +3978,32 @@ async function advanceCreatorPayoutVerification(
     whatsappProvider: WhatsAppProvider;
   },
 ): Promise<{ state: string; outboundMessage: MessageEventRecord }> {
+  const payouts = await creatorPayoutsForCreator(db, input.creator.id);
   const eligibility = await payoutEligibilityForOwner(db, "creator", input.creator.id);
+  const attempts = await payoutTransferAttemptsForOwner(db, "creator", input.creator.id);
   const eligible = eligibility?.status === "eligible";
-  const body = `${eligibility?.reason ?? "Creator payout verification has not started."} Open the creator-scoped protected page from your verified WhatsApp number. Never send BVN or NIN in chat. ${eligible ? "Transfer availability and provider-confirmed status are shown there." : "Verification does not move money."}`;
+  const totals = payouts.reduce<Record<string, number>>((summary, payout) => {
+    summary[payout.status] = (summary[payout.status] ?? 0) + payout.amount;
+    return summary;
+  }, {});
+  const statusSummary = Object.entries(totals)
+    .filter(([, amount]) => amount > 0)
+    .map(([status, amount]) => `${titleCase(status)} ${formatSellerNaira(amount)}`)
+    .join(" · ");
+  const latestAttempt = attempts[0];
+  const body = [
+    payouts.length
+      ? `Creator earnings: ${statusSummary}.`
+      : "Creator earnings: no recorded commission payouts yet.",
+    latestAttempt ? `Latest transfer: ${formatSellerNaira(latestAttempt.amount)} · ${statusLabel(latestAttempt.status)}.` : "No payout transfer has been requested.",
+    eligibility?.reason ?? "Creator payout verification has not started.",
+    eligible
+      ? "Open the protected review only when you are ready to confirm a payout. Neo will keep transfer and provider-confirmed status updates here in WhatsApp."
+      : "Set up the protected payout recipient before requesting a transfer. Verification does not move money.",
+    "Never send bank details, BVN, NIN, PINs or OTPs in chat.",
+  ].join("\n");
   return {
-    state: eligible ? "creator_payout_eligible" : "creator_payout_verification_required",
+    state: payouts.length ? "creator_payouts_summary" : eligible ? "creator_payouts_empty" : "creator_payout_verification_required",
     outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.whatsappProvider, securePageMessage(body, eligible ? "Open creator payouts" : "Set up creator payouts", eligible ? "/creator/payouts" : "/creator/payout-verification", input.appUrl), input.now),
   };
 }
@@ -6039,38 +6119,13 @@ async function advanceBuyerDiscovery(
       };
     }
 
-    if (input.appUrl) {
-      const responseComposition = input.groundedResponseEnabled
-        ? composeGroundedWorkflowResponse({
-            purpose: "product_selected",
-            groundedFacts: [selectedProductResponseFact(selected, "result_selection")],
-            recovery: "resume_checkout",
-            nextStep: "continue_checkout",
-            surface: "cta_url",
-            body: checkoutBody,
-          })
-        : undefined;
-      return {
-        buyerDiscovery: {
-          ...existing,
-          step: "selected",
-          selectedProductId: selected.productId,
-          selectedVariantId: selected.variantId,
-        },
-        state: "buyer_checkout_details_pending",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, await selectedProductCheckoutMessage(db, selected, input.appUrl, responseComposition?.body), input.now),
-        recommendations: existing.recommendations,
-        selectedRecommendation: selected,
-        responseComposition,
-      };
-    }
-    const selectionBody = "Selection saved. Add this item through the catalogue cart so Neo can collect the address, obtain a current courier quote, and show the exact total before any order is created.";
+    const selectionBody = selectedProductContextBody(selected);
     const responseComposition = input.groundedResponseEnabled
       ? composeGroundedWorkflowResponse({
           purpose: "product_selected",
           groundedFacts: [selectedProductResponseFact(selected, "result_selection")],
           recovery: "resume_checkout",
-          nextStep: "add_to_cart",
+          nextStep: "continue_checkout",
           surface: "text",
           body: selectionBody,
         })
@@ -6083,7 +6138,8 @@ async function advanceBuyerDiscovery(
         selectedVariantId: selected.variantId,
       },
       state: "buyer_checkout_details_pending",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? selectionBody), input.now),
+      outboundMessage: await sendSelectedProductContextMessage(db, input, selected, responseComposition?.body ?? selectionBody),
+      recommendations: existing.recommendations,
       selectedRecommendation: selected,
       responseComposition,
     };
@@ -6835,6 +6891,166 @@ function safeDeliveryQuoteError(error: unknown): string {
   return "the delivery provider did not return a usable quote";
 }
 
+async function advanceBuyerReturnIntake(
+  db: AppDatabase,
+  input: {
+    session: ChatSessionRecord;
+    metadata: ChatMetadata;
+    user: UserRecord;
+    body?: string;
+    provider: WhatsAppProvider;
+    event: WhatsAppInboundWebhookEvent;
+    uploadStorage?: UploadStorage;
+    plannedOrderStatus?: ConversationOrderStatusContext;
+    now: string;
+  },
+): Promise<{
+  state: string;
+  outboundMessage: MessageEventRecord;
+  order?: OrderRecord;
+  payment?: PaymentRecord;
+  buyerReturn?: BuyerReturnMetadata | null;
+  toolExecutions?: ConversationToolExecution[];
+}> {
+  const intake = input.metadata.buyerReturn;
+  if (!intake || intake.step === "submitted") throw new Error("Buyer return intake is not active.");
+
+  if (isCancelReturnRequest(input.body)) {
+    return {
+      state: "buyer_return_cancelled",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, interactiveButtons(
+        `Return intake for ${intake.orderNumber} was cancelled. No case was opened and no file was stored.`,
+        [{ id: `Track order ${intake.orderNumber}`, title: "View order" }],
+      ), input.now),
+      buyerReturn: null,
+    };
+  }
+
+  const context = input.plannedOrderStatus;
+  if (!context || context.order.id !== intake.orderId || context.order.orderNumber !== intake.orderNumber) {
+    return {
+      state: "buyer_return_access_denied",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(
+        "I could not verify this return against an order owned by this WhatsApp number. No case was opened and no file was stored.",
+      ), input.now),
+      buyerReturn: null,
+    };
+  }
+
+  if (intake.step === "claim") {
+    const claim = optional(input.body);
+    if (!claim || input.event.media) {
+      return {
+        state: "buyer_return_claim_pending",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerReturnClaimPromptMessageFromMetadata(intake), input.now),
+        order: context.order,
+        payment: context.payment,
+        buyerReturn: intake,
+      };
+    }
+    const next: BuyerReturnMetadata = { ...intake, step: "evidence", buyerClaim: shortText(claim, 1_000) };
+    return {
+      state: "buyer_return_evidence_pending",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerReturnEvidencePromptMessage(next), input.now),
+      order: context.order,
+      payment: context.payment,
+      buyerReturn: next,
+    };
+  }
+
+  const existing = await latestReturnCaseForOrder(db, intake.orderId);
+  if (existing) {
+    const submitted = { ...intake, step: "submitted" as const, returnCaseId: existing.id };
+    return {
+      state: "buyer_return_submitted",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerReturnCaseConfirmationMessage(submitted), input.now),
+      order: context.order,
+      payment: context.payment,
+      buyerReturn: submitted,
+    };
+  }
+
+  const media = input.event.media;
+  if (!media || (input.event.messageType !== "image" && input.event.messageType !== "document")) {
+    return {
+      state: "buyer_return_evidence_pending",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerReturnEvidencePromptMessage(intake), input.now),
+      order: context.order,
+      payment: context.payment,
+      buyerReturn: intake,
+    };
+  }
+  if (!input.uploadStorage || !input.provider.downloadMedia) {
+    return {
+      state: "buyer_return_evidence_unavailable",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(
+        "I could not securely retrieve that evidence file. No case was opened and nothing was stored. Please retry when private media storage is available.",
+      ), input.now),
+      order: context.order,
+      payment: context.payment,
+      buyerReturn: intake,
+    };
+  }
+
+  const file = await input.provider.downloadMedia(media);
+  const upload = await createPrivateUpload(db, input.uploadStorage, {
+    file: { contentType: file.contentType, data: file.data, fileName: file.fileName },
+    orderId: intake.orderId,
+    ownerUserId: input.user.id,
+    purpose: "dispute_evidence",
+  });
+  try {
+    const opened = await executeRegisteredConversationAction({
+      tool: "open_return_case",
+      authorization: { kind: "verified_buyer", actorUserId: input.user.id, idempotencyKey: `return-case:${intake.orderId}` },
+      execute: async () => await openReturnCase(db, {
+        orderId: intake.orderId,
+        buyerPhoneNumber: input.session.phoneNumber,
+        type: intake.type,
+        buyerClaim: required(intake.buyerClaim, "Return issue details"),
+        evidenceUrls: [privateUploadPath(upload)],
+      }),
+      summarize: (returnCase): BuyerReturnCaseActionToolFact => ({
+        authorization: {
+          kind: "verified_buyer",
+          chatSessionId: input.session.id,
+          actorUserId: input.user.id,
+          subjectBuyerId: returnCase.buyerId,
+          idempotencyKey: `return-case:${intake.orderId}`,
+        },
+        returnCaseId: returnCase.id,
+        orderId: returnCase.orderId,
+        type: returnCase.type,
+        status: returnCase.status,
+        evidenceCount: returnCase.evidenceUrls.length,
+        alreadyApplied: false,
+      }),
+    });
+    const returnCase = opened.value;
+    const submitted = { ...intake, step: "submitted" as const, returnCaseId: returnCase.id };
+    return {
+      state: "buyer_return_submitted",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerReturnCaseConfirmationMessage(submitted), input.now),
+      order: context.order,
+      payment: context.payment,
+      buyerReturn: submitted,
+      toolExecutions: [opened.execution],
+    };
+  } catch (error) {
+    await removePrivateUpload(db, input.uploadStorage, upload.id).catch(() => undefined);
+    if (error instanceof Error && /return-eligible|after payment|phone number|evidence|issue details/i.test(error.message)) {
+      return {
+        state: "buyer_return_not_eligible",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`${error.message} No case was opened and no evidence file was retained.`), input.now),
+        order: context.order,
+        payment: context.payment,
+        buyerReturn: null,
+      };
+    }
+    throw error;
+  }
+}
+
 async function advanceOrderTracking(
   db: AppDatabase,
   input: {
@@ -6845,6 +7061,8 @@ async function advanceOrderTracking(
     provider: WhatsAppProvider;
     providerMessageId: string;
     appUrl?: string;
+    event: WhatsAppInboundWebhookEvent;
+    uploadStorage?: UploadStorage;
     plannedOrderStatus?: ConversationOrderStatusContext;
     plannedBuyerOrders?: BuyerOrderSummary[];
     orderLookupBlocker?: string;
@@ -6856,9 +7074,13 @@ async function advanceOrderTracking(
   outboundMessage: MessageEventRecord;
   order?: OrderRecord;
   payment?: PaymentRecord;
+  buyerReturn?: BuyerReturnMetadata | null;
   toolExecutions?: ConversationToolExecution[];
   responseComposition?: GroundedBuyerDiscoveryResponse;
 }> {
+  if (input.metadata.buyerReturn && input.metadata.buyerReturn.step !== "submitted") {
+    return await advanceBuyerReturnIntake(db, input);
+  }
   const remedyConfirmation = parsePendingOrderRemedyConfirmation(input.body);
   if (remedyConfirmation) return await advancePendingOrderRemedyConfirmation(db, input, remedyConfirmation);
 
@@ -7186,22 +7408,20 @@ async function advanceOrderTracking(
     };
   }
 
-  const { order, payment, shipment } = input.plannedOrderStatus;
-  const challenge = await createBuyerOrderAuthChallenge(db, order.orderNumber, input.session.phoneNumber);
-  const secureTrackingUrl = trackingLink(input.appUrl, buyerOrderVerifyPath(challenge));
+  const { order, payment } = input.plannedOrderStatus;
   const body = orderTrackingBody(input.plannedOrderStatus.fact);
   const responseComposition = input.groundedResponseEnabled
     ? composeGroundedOrderTrackingResponse({
         purpose: "order_tracking_result",
         fact: input.plannedOrderStatus.fact,
         body,
-        surface: /^https:\/\//i.test(secureTrackingUrl) ? "cta_url" : "buttons",
+        surface: "buttons",
       })
     : undefined;
 
   return {
     state: "order_tracking_shared",
-    outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, orderTrackingMessage(input.plannedOrderStatus.fact, secureTrackingUrl, responseComposition?.body), input.now),
+    outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, orderTrackingMessage(input.plannedOrderStatus.fact, responseComposition?.body), input.now),
     order,
     payment,
     responseComposition,
@@ -8346,6 +8566,7 @@ function hasActiveGreetingWorkflow(session: ChatSessionRecord, metadata: ChatMet
   if (metadata.sellerOrders && metadata.sellerOrders.step !== "completed") return true;
   if (metadata.sellerCustomers && metadata.sellerCustomers.step !== "completed") return true;
   if (session.currentIntent === "seller_payouts") return true;
+  if (metadata.buyerReturn && metadata.buyerReturn.step !== "submitted") return true;
   if (metadata.buyerDiscovery && !["ordered", "paid"].includes(metadata.buyerDiscovery.step)) return true;
   return false;
 }
@@ -8903,6 +9124,10 @@ function postPurchaseSupportRequestType(body: string | undefined): SupportCaseSu
 
 function isReturnIssueMenuRequest(body: string | undefined): boolean {
   return /^(?:return help|return or refund)$/i.test(body?.trim() ?? "");
+}
+
+function isCancelReturnRequest(body: string | undefined): boolean {
+  return /^cancel return$/i.test(body?.trim() ?? "");
 }
 
 function returnIssueChoiceFromMessage(body: string | undefined): DisputeType | undefined {
@@ -10295,6 +10520,65 @@ export function groundConcreteBuyerDiscoveryPlan(plan: ConversationPlan, body: s
   };
 }
 
+function groundExplicitBuyerPriceLimitRemovalPlan(
+  plan: ConversationPlan,
+  currentState: CommerceSessionState,
+): ConversationPlan {
+  const currentProduct = currentState.buyer.productQuery?.trim();
+  const plannedProduct = plan.extractedEntities?.productQuery?.trim();
+  const productQuery = plannedProduct || currentProduct;
+  const priceConstraints: SemanticTurnDelta["constraints"] = [
+    ...(currentState.buyer.minimumPriceNaira === undefined
+      ? []
+      : [{ kind: "minimum_price_naira" as const, operation: "remove" as const, previousValue: currentState.buyer.minimumPriceNaira }]),
+    ...(currentState.buyer.maximumPriceNaira === undefined
+      ? []
+      : [{ kind: "maximum_price_naira" as const, operation: "remove" as const, previousValue: currentState.buyer.maximumPriceNaira }]),
+  ];
+  if (!priceConstraints.length) return plan;
+
+  const existingDelta = plan.semanticDelta;
+  const nonPriceConstraints = existingDelta?.constraints.filter(
+    (constraint) => constraint.kind !== "minimum_price_naira" && constraint.kind !== "maximum_price_naira",
+  ) ?? [];
+  if (currentProduct && !nonPriceConstraints.some((constraint) => constraint.kind === "product")) {
+    nonPriceConstraints.push({ kind: "product", operation: "keep", value: currentProduct });
+  }
+  const extractedEntities = { ...(plan.extractedEntities ?? {}) };
+  delete extractedEntities.minimumPriceNaira;
+  delete extractedEntities.maximumPriceNaira;
+  if (!extractedEntities.productQuery && productQuery) extractedEntities.productQuery = productQuery;
+
+  return {
+    ...plan,
+    roleContext: "buyer",
+    action: "none",
+    needsClarification: productQuery ? false : plan.needsClarification,
+    clarificationQuestion: productQuery ? "" : plan.clarificationQuestion,
+    extractedEntities,
+    proposedStateChanges: [
+      ...(plan.proposedStateChanges ?? []).filter(
+        (change) => change.path !== "buyer.minimumPriceNaira" && change.path !== "buyer.maximumPriceNaira",
+      ),
+      ...(currentState.buyer.minimumPriceNaira === undefined ? [] : [{ operation: "clear" as const, path: "buyer.minimumPriceNaira" as const }]),
+      ...(currentState.buyer.maximumPriceNaira === undefined ? [] : [{ operation: "clear" as const, path: "buyer.maximumPriceNaira" as const }]),
+    ],
+    requiredTools: productQuery ? mergeRequiredConversationTools(plan.requiredTools ?? [], ["search_products"]) : plan.requiredTools,
+    missingInformation: productQuery ? [] : plan.missingInformation,
+    responsePlan: productQuery
+      ? "Remove every previous price bound, keep the current product request, and report only grounded catalogue availability."
+      : plan.responsePlan,
+    semanticDelta: {
+      schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+      dialogueActs: ["relax", "search"],
+      goal: existingDelta?.goal ?? { operation: "continue", type: "buyer_product_discovery" },
+      constraints: [...nonPriceConstraints, ...priceConstraints],
+      reference: existingDelta?.reference ?? { type: "active_goal" },
+      clarification: productQuery ? "proceed" : "ask_one_targeted_question",
+    },
+  };
+}
+
 export function groundGroupDealParticipationActionPlan(plan: ConversationPlan): ConversationPlan {
   return {
     ...plan,
@@ -10754,6 +11038,15 @@ function isCategoryBrowseRequest(body: string): boolean {
 
   return isExplicitCategoryBrowseRequest(body)
     || /^(?:suggest(?: me)?(?: something)?|show me (?:something|someting) else|any recommendations?|what (?:else|(?:other|pther) (?:thing|things|item|items|product|products)) can i buy)$/.test(normalizedCategoryBrowseText(body));
+}
+
+function isExplicitBuyerPriceLimitRemoval(body: string | undefined): boolean {
+  const value = body?.toLowerCase().replaceAll(/[’']/g, "'").replaceAll(/[^a-z0-9₦]+/g, " ").trim() ?? "";
+  return /\bany price\b(?:\s+(?:is|will be))?\s*(?:cool|fine|okay|ok|good|works?)?\b/.test(value)
+    || /\b(?:no|without)(?:\s+(?:a|the|any))?\s+(?:budget|price limit|price range)\b/.test(value)
+    || /\bprice (?:doesn'?t|does not) matter\b/.test(value)
+    || /\b(?:ignore|remove|drop|forget)(?:\s+(?:the|my|that|previous|old))?\s+(?:budget|price|price limit|price range|range)\b/.test(value)
+    || /\b(?:don'?t|do not) need\b[\s\S]{0,60}\b(?:budget|price|range|limit)\b/.test(value);
 }
 
 function isExplicitCategoryBrowseRequest(body: string): boolean {
@@ -12006,8 +12299,6 @@ async function sellerWorkspaceEntryMessage(
       : completed < setupSteps.length
         ? { label: "Continue setup", id: "Verify shop", path: merchant.verificationStatus !== "verified" ? "/seller/payout-verification" : "/seller" }
         : { label: "Add product", id: "Add product", path: "/seller/catalogue" };
-  const appUrl = optional(input.appUrl);
-  if (appUrl) return ctaUrlMessage(body, next.label, new URL(next.path, appUrl).toString());
   return interactiveButtons(body, [
     { id: next.id, title: next.label },
     ...(next.id === "Add product" ? [] : [{ id: "Add product", title: "Add product" }]),
@@ -12342,12 +12633,6 @@ function buyerCheckoutRetryMessage(selected: BuyerRecommendation): WhatsAppOutbo
   );
 }
 
-async function selectedProductCheckoutMessage(db: AppDatabase, selected: BuyerRecommendation, appUrl: string, body = selectedProductCheckoutBody(selected)): Promise<WhatsAppOutboundMessageContent> {
-  const store = await getStore(db, selected.storeId);
-  const path = `/stores/${encodeURIComponent(store.slug)}/products/${encodeURIComponent(selected.productId)}/checkout`;
-  return ctaUrlMessage(body, "Continue checkout", new URL(path, appUrl).toString());
-}
-
 async function sendSelectedProductImage(
   db: AppDatabase,
   input: { session: ChatSessionRecord; provider: WhatsAppProvider; appUrl?: string; now: string },
@@ -12471,19 +12756,29 @@ function sellerCustomerFactDetailMessage(fact: SellerCustomerDetailToolFact, bod
 }
 
 function orderTrackingBody(fact: OrderStatusToolFact): string {
-  if (fact.orderStatus === "in_transit" || fact.orderStatus === "dispatched") return "Your order is on the way.";
-  if (["exception", "failed", "returned"].includes(fact.shipmentStatus ?? "")) return "Your delivery needs attention. We’re checking it now.";
-  return `Order ${fact.orderNumber} is ${statusLabel(fact.orderStatus).toLowerCase()}.`;
+  const milestones = fact.trackingEvents.slice(-3).reverse().map((event) => {
+    const occurredAt = new Date(event.occurredAt);
+    const when = Number.isNaN(occurredAt.valueOf())
+      ? ""
+      : occurredAt.toLocaleString("en-NG", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone: "Africa/Lagos" });
+    return `• ${shortText(event.description || statusLabel(event.status), 100)}${event.location ? ` · ${shortText(event.location, 40)}` : ""}${when ? ` · ${when}` : ""}`;
+  });
+  return [
+    `${fact.itemTitle} · ${fact.orderNumber}`,
+    `Order: ${statusLabel(fact.orderStatus)}. Payment: ${statusLabel(fact.paymentStatus ?? "not_started")}.`,
+    fact.shipmentStatus ? `Delivery: ${statusLabel(fact.shipmentStatus)}${fact.shipmentTrackingNumber ? ` · ${fact.shipmentTrackingNumber}` : ""}.` : "Delivery: not booked yet.",
+    milestones.length ? "Recent delivery updates:" : undefined,
+    ...milestones,
+  ].filter(Boolean).join("\n");
 }
 
-function orderTrackingMessage(fact: OrderStatusToolFact, secureTrackingUrl: string, composedBody = orderTrackingBody(fact)): WhatsAppOutboundMessageContent {
-  const body = composedBody;
-
-  return /^https:\/\//i.test(secureTrackingUrl)
-    ? ctaUrlMessage(body, "Track order", secureTrackingUrl)
-    : interactiveButtons(body, [
-        { id: "Track order", title: "Track order" },
-      ]);
+function orderTrackingMessage(fact: OrderStatusToolFact, composedBody = orderTrackingBody(fact)): WhatsAppOutboundMessageContent {
+  const returnAvailable = fact.orderStatus === "paid" || fact.orderStatus === "delivered";
+  return interactiveButtons(composedBody, [
+    { id: `Track order ${fact.orderNumber}`, title: "Refresh status" },
+    ...(returnAvailable ? [{ id: "Return help", title: "Return help" }] : []),
+    { id: "Get help", title: "Get help" },
+  ].slice(0, 3));
 }
 
 function sellerAttentionMessage(fact: ConversationReadPlanResult["sellerAttentionContext"]): WhatsAppOutboundMessageContent {
@@ -12563,26 +12858,41 @@ function buyerReturnIssueMenuMessage(orders: BuyerOrderSummary[], selected: Buye
     { type: "other", title: "Something else", description: "Describe another order issue" },
   ];
   return interactiveList(
-    `What went wrong with order ${selected.orderNumber}? Choose one issue. You’ll add any needed evidence on a protected page.`,
+    `What went wrong with ${selected.itemTitles[0] ?? `order ${selected.orderNumber}`}? Choose one issue. You’ll describe it and send one private photo or document here in WhatsApp.`,
     "Choose issue",
     [{ title: "Order issue", rows: choices.map((choice) => ({ id: `Return issue: ${choice.type}`, title: choice.title, description: choice.description })) }],
   );
 }
 
-function buyerReturnIssueFormMessage(
-  orders: BuyerOrderSummary[],
-  selected: BuyerOrderSummary | undefined,
-  issue: DisputeType,
-  appUrl: string | undefined,
-): WhatsAppOutboundMessageContent {
-  if (!orders.length) return textInputPrompt("I could not find an order owned by this WhatsApp account. Check the number used for the purchase or send the order number.");
-  if (!selected) return buyerPostPurchaseMessage(orders, selected, false);
-  const path = `/orders/${encodeURIComponent(selected.orderNumber)}/dispute?issue=${encodeURIComponent(issue)}`;
-  return securePageMessage(
-    `Open the protected case form for ${selected.orderNumber}. Upload only the evidence needed for this issue; private files will not be posted in chat or publicly.`,
-    "Upload evidence",
-    path,
-    appUrl,
+function buyerReturnClaimPromptMessage(order: BuyerOrderSummary, issue: DisputeType): WhatsAppOutboundMessageContent {
+  return interactiveButtons(
+    `Tell me briefly what happened with ${order.itemTitles[0] ?? order.orderNumber}. Issue: ${statusLabel(issue)}. Next I’ll ask for one private photo or document.`,
+    [{ id: "Cancel return", title: "Cancel return" }],
+  );
+}
+
+function buyerReturnClaimPromptMessageFromMetadata(intake: BuyerReturnMetadata): WhatsAppOutboundMessageContent {
+  return interactiveButtons(
+    `Describe what happened with order ${intake.orderNumber}. Issue: ${statusLabel(intake.type)}. Send the description as text before attaching evidence.`,
+    [{ id: "Cancel return", title: "Cancel return" }],
+  );
+}
+
+function buyerReturnEvidencePromptMessage(intake: BuyerReturnMetadata): WhatsAppOutboundMessageContent {
+  return interactiveButtons(
+    `Description saved for ${intake.orderNumber}. Attach one relevant photo or document now. Neo stores it privately for this case and will never echo the file into chat.`,
+    [{ id: "Cancel return", title: "Cancel return" }],
+  );
+}
+
+function buyerReturnCaseConfirmationMessage(intake: BuyerReturnMetadata): WhatsAppOutboundMessageContent {
+  const reference = required(intake.returnCaseId, "Return case reference").slice(0, 8).toUpperCase();
+  return interactiveButtons(
+    `Return case ${reference} is open for ${intake.orderNumber}. Your evidence was received privately. Neo will send status updates here; the next operational update is a review checkpoint, not a promised resolution time.`,
+    [
+      { id: `Track order ${intake.orderNumber}`, title: "View order" },
+      { id: "Get help", title: "Get help" },
+    ],
   );
 }
 

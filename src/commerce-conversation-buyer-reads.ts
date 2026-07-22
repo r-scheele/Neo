@@ -14,7 +14,7 @@ import {
   type PendingPlaceOrderPayload,
 } from "./pending-actions";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
-import { shipmentForOrder, type ShipmentRecord } from "./shipments";
+import { shipmentForOrder, trackingEventsForShipment, type ShipmentRecord } from "./shipments";
 import type { ConversationToolName } from "./conversation-state";
 import {
   COMMERCE_CONVERSATION_TOOL_REGISTRATION,
@@ -287,6 +287,7 @@ export const COMMERCE_BUYER_READ_RUNTIME = defineDomainReadRuntime<
       }
       const payment = await paymentForOrder(context.db, order.id);
       const shipment = await shipmentForOrder(context.db, order.id);
+      const trackingEvents = shipment ? (await trackingEventsForShipment(context.db, shipment.id)).slice(-5) : [];
       const fact: OrderStatusToolFact = {
         authorization: {
           kind: "verified_buyer",
@@ -304,6 +305,12 @@ export const COMMERCE_BUYER_READ_RUNTIME = defineDomainReadRuntime<
         shipmentId: shipment?.id,
         shipmentStatus: shipment?.status,
         shipmentTrackingNumber: shipment?.trackingNumber,
+        trackingEvents: trackingEvents.map((event) => ({
+          status: event.status,
+          description: event.description,
+          ...(event.location ? { location: event.location } : {}),
+          occurredAt: event.occurredAt,
+        })),
       };
       context.orderStatusContext = { order, payment, shipment, fact };
       return { status: "executed", fact };

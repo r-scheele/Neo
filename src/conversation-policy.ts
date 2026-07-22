@@ -441,7 +441,7 @@ function dedupeStateChanges(changes: ConversationStateChange[]): ConversationSta
 
 function policyNotice(delta: SemanticTurnDelta): string | undefined {
   if (delta.dialogueActs.includes("relax")) {
-    const priceRelaxed = delta.constraints.some((constraint) => constraint.operation === "relax" && (constraint.kind === "minimum_price_naira" || constraint.kind === "maximum_price_naira"));
+    const priceRelaxed = delta.constraints.some((constraint) => (constraint.operation === "relax" || constraint.operation === "remove") && (constraint.kind === "minimum_price_naira" || constraint.kind === "maximum_price_naira"));
     return priceRelaxed ? "I widened the search without the previous price limit." : "I widened the search without the previous limit.";
   }
   if (delta.dialogueActs.includes("switch_goal")) return "I started a fresh search for the new product.";
