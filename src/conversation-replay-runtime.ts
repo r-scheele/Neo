@@ -278,7 +278,7 @@ export function reexecuteConversationReplayTrace(
           candidatePlans?.outputs.get(productionTurn.decisionId),
           candidatePlans?.planner,
         )
-      : purpose === "order_tracking_result" || purpose === "order_tracking_reference_required" || purpose === "order_tracking_access_denied"
+      : purpose === "order_tracking_result" || purpose === "order_tracking_reference_required" || purpose === "order_tracking_selection_required" || purpose === "order_tracking_access_denied"
       ? reexecuteBuyerOrderTrackingTurn(
           productionTurn,
           applicationRelease,
@@ -1946,21 +1946,34 @@ function reexecuteBuyerOrderTrackingTurn(
     if (purpose === "order_tracking_reference_required" && blocker !== "order_reference_required") {
       throw new Error(`Candidate replay buyer order tracking reference recovery found mismatched frozen authorization evidence for decision ${production.decisionId}.`);
     }
+    if (purpose === "order_tracking_selection_required" && blocker !== "order_item_ambiguous" && blocker !== "order_item_not_found" && blocker !== "buyer_has_no_orders") {
+      throw new Error(`Candidate replay buyer order tracking selection recovery found mismatched frozen authorization evidence for decision ${production.decisionId}.`);
+    }
     if (purpose === "order_tracking_access_denied" && blocker === "order_reference_required") {
       throw new Error(`Candidate replay buyer order tracking access recovery found mismatched frozen authorization evidence for decision ${production.decisionId}.`);
     }
+    const recoveryBody = string(record(production.response.composition, "grounded response composition").body)
+      ?? "Tell me the item you bought, or ask to see your purchases.";
     response = purpose === "order_tracking_reference_required"
       ? composeGroundedOrderTrackingResponse({
           purpose,
           blocker: "order_reference_required",
-          body: "Send your Neo order reference, like NEO-20260707-ABC123, from the buyer WhatsApp number.",
+          body: recoveryBody,
         })
+      : purpose === "order_tracking_selection_required"
+        ? composeGroundedOrderTrackingResponse({
+            purpose,
+            blocker: blocker as "order_item_ambiguous" | "order_item_not_found" | "buyer_has_no_orders",
+            body: recoveryBody,
+          })
       : composeGroundedOrderTrackingResponse({
           purpose: "order_tracking_access_denied",
           blocker,
           body: "I could not open that order from this WhatsApp number. Check the reference and try again from the buyer WhatsApp number.",
         });
-    state = "order_tracking_needs_reference";
+    state = purpose === "order_tracking_selection_required"
+      ? blocker === "buyer_has_no_orders" ? "order_tracking_empty" : "order_tracking_choose_purchase"
+      : "order_tracking_needs_reference";
   }
 
   let nextState = applyConversationDecision(previousState, decisionTrace, production.createdAt);
@@ -2883,6 +2896,7 @@ function assertSupportedBuyerOrderTrackingTurn(turn: ConversationReplayEnvelope,
     || turn.decision.primaryIntent !== "order_tracking"
     || (purpose !== "order_tracking_result"
       && purpose !== "order_tracking_reference_required"
+      && purpose !== "order_tracking_selection_required"
       && purpose !== "order_tracking_access_denied")) {
     throw new Error(`Candidate replay does not support decision ${turn.decisionId}; buyer order tracking requires a grounded text-only verified-buyer read.`);
   }

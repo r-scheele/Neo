@@ -49,7 +49,7 @@ Every scenario uses unique provider event IDs and deterministic timestamps. Cons
 | B15 | Paystack transfer instructions | Process provider initialization | Temporary account details are sent in WhatsApp; no card credential collection | Full + one device render | payment/provider tests |
 | B16 | Payment receipt evidence | Send image/document receipt | Private evidence only; payment remains unconfirmed | Full + device picker | WhatsApp media/upload/payment tests |
 | B17 | Payment callback and confirmation | Deliver signed success, duplicate, and retry callback | Amount/currency/order verified; buyer/seller notification exactly once | Full | payment and WhatsApp webhook tests |
-| B18 | Order history and tracking | Ask for recent orders or track exact reference | Buyer-owned facts only; different phone sees no details | Full | AQ6.2, retention and WhatsApp tests |
+| B18 | Order history and tracking | Ask what was purchased, track by item name, choose an ambiguous match, or track an exact reference | Buyer-owned item/status facts only; different phone sees no details | Full | AQ6.2, retention and WhatsApp tests |
 | B19 | Cancellation | Request and confirm eligible cancellation | Bound command only; unpaid stock released exactly once | Full | `test/whatsapp.test.ts`, buyer action tests |
 | B20 | Refund request | Request and confirm eligible refund | Order held/request recorded; no fabricated provider refund | Full | `test/whatsapp.test.ts`, payment-adjustment tests |
 | B21 | Review | Review owned delivered/completed order | One review, rating/comment policy, no cross-owner write | Full + optional device Flow | review and WhatsApp tests |

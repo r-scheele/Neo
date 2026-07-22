@@ -22,7 +22,7 @@ A public claim is ready only when its complete path is implemented, reachable, a
 | Know when payment is confirmed | Provider payment initiation and signed webhooks update the order and notify buyer and seller through WhatsApp; Paystack WhatsApp transfer instructions stay in the chat. |
 | Stop losing customer orders | The protected seller order inbox shows order, payment, shipment, and next fulfilment actions. |
 | Know what is in stock | Inventory changes use the append-only ledger and public discovery excludes unavailable products. |
-| Know where an order stands | Protected buyer tracking shows payment, shipment, and milestone state; WhatsApp tracking uses the same backend state. |
+| Know where an order stands | Neo confirms when an order is durably processed, lists the buyer's purchased items with current statuses, and lets the buyer track a unique owned order by item name or reference from the same protected backend state. |
 | Resolve returns without an argument | Buyers submit private evidence, admins review structured cases, and decisions are audited. |
 | Bring customers back | Sellers see order-derived customer history and can send one-to-one WhatsApp follow-ups. |
 | Let real buyers build trust | Delivered/completed buyers can leave one verified review per order. |
@@ -43,6 +43,6 @@ The seller acquisition page at `/` and `/waitlist` uses only claims from the rea
 
 ### Retention programme claim boundary
 
-The guarded implementation in `docs/NEO_RETENTION_PLAN.md` does not add a marketable public outcome by itself. Seller attention, post-purchase controls, and cart-only reorder are default-off closed-beta features. Saved-intent alerts and personalisation remain blocked by Phase 4 privacy fulfilment plus exact consent, template, provider-target, opt-out, and delivery-reconciliation evidence.
+The guarded implementation in `docs/NEO_RETENTION_PLAN.md` does not add a marketable public outcome by itself. Core buyer-owned purchase history and item-name tracking are no longer retention-gated; seller attention, post-purchase support controls, and cart-only reorder remain default-off closed-beta features. Saved-intent alerts and personalisation remain blocked by Phase 4 privacy fulfilment plus exact consent, template, provider-target, opt-out, and delivery-reconciliation evidence.
 
 Do not claim that Neo automatically brings buyers back, changes courier bookings, guarantees repeat purchases, knows a buyer's preferences, or sends restock/price alerts. If a retention slice is later promoted, describe only the verified user outcome and preserve these truths: a reorder is only a revalidated cart until the normal confirmation path completes; address/rescheduling is a human-reviewed request; current buyer instructions override history; and non-transactional outreach requires purpose-specific consent.

@@ -324,7 +324,7 @@ Run both reviews against the actual files and diff for every slice:
 - Seller identity Flow collects legal name, NIN and explicit consent only after signing and binding the seller, session and merchant. It never redirects identity input to Neo web or accepts identity input from chat.
 - It never requests BVN, OTP, bank login or provider credentials. The NIN and legal name are encrypted while the request is queued and purged after success, rejection or provider failure.
 - The provider result must match both legal name and the NIN-registered phone to the seller's verified WhatsApp phone before `identity_verified` is granted.
-- Order status Flow may show a compact current summary from authorized typed facts; the full timeline remains web.
+- Order status Flow may show a compact current summary from authorized typed facts; the full timeline remains web. In ordinary chat, a buyer may name a purchased item instead of supplying its reference. Neo resolves only a unique buyer-owned order, otherwise shows that buyer's bounded purchase list, and still requires the authorized status read before disclosure.
 - Payout-account or recipient Flows may collect consent/intent only; resolved-name confirmation and hosted verification preserve their current protected contracts.
 
 **Verification:** consent absence, injected/unknown fields, wrong merchant/order, expired or cross-session token, provider-disabled state, terminal purge, name/phone mismatch, stale read facts, and zero-effect replay tests.

@@ -2,7 +2,7 @@
 
 ![Neo](assets/brand/neo-logo.svg)
 
-Neo is WhatsApp-first conversational commerce for Nigerian buyers and sellers. Buyers discover products, check out, pay, and track orders through WhatsApp-backed flows. Sellers can create a shop, publish products, manage orders, and review payouts without installing another app.
+Neo is WhatsApp-first conversational commerce for Nigerian buyers and sellers. Buyers discover products, check out, receive a processed order receipt, pay, review purchased-item statuses, and track an order by item name through WhatsApp-backed flows. Sellers can create a shop, publish products, manage orders, and review payouts without installing another app.
 
 Private production-beta testers can join from a shareable `wa.me` link. The secret-bearing first message creates an audited phone enrollment, after which the existing Paystack-test and sandbox provider boundaries apply; the link does not enable live money movement or courier booking.
 

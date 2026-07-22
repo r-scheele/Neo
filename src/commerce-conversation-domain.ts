@@ -68,6 +68,7 @@ export type CommerceConversationReadInput = {
   now?: Date;
   selectedVariantId?: string;
   orderReference?: string;
+  orderLookupText?: string;
   actorPhoneNumber?: string;
   actorUserId?: string;
   buyerCartId?: string;
@@ -253,6 +254,7 @@ async function executeCommerceConversationReadPlan(
     buyerCheckoutChatSessionId: input.buyerCheckoutChatSessionId,
     buyerOrderId: input.buyerOrderId,
     orderReference: input.orderReference,
+    orderLookupText: input.orderLookupText,
     buyerPendingCheckoutChecked: false,
   };
   const sellerReadContext: CommerceSellerReadContext = {

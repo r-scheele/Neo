@@ -74,12 +74,12 @@
 - **Recommended writing:** “Please check everything below. Completing this review will not place your order.”
 - **Primary action:** `Continue to confirmation`, `Back`, or `Cancel`
 
-## 10. Confirm order
+## 10. Confirm order and receive the receipt
 
-- **Best response display:** Return to WhatsApp with one short final summary and exactly two buttons: `Confirm order` and `Cancel`. No image or extra menu.
-- **What the buyer sees:** The same current order summary and an explicit final confirmation boundary
-- **How the buyer interacts:** Tap one explicit consequential button; free text cannot place the order
-- **Recommended writing:** “Please confirm this exact order. Neo will recheck the price, stock, address, and delivery quote before placing it.”
+- **Best response display:** Return to WhatsApp with one short final summary and exactly two buttons: `Confirm order` and `Cancel`. After a successful confirmation, replace the review with one immediate receipt stating that the order was processed and saved, its reference, and the current payment state. No image or extra menu.
+- **What the buyer sees:** The same current order summary and an explicit final confirmation boundary, followed by an unambiguous processed receipt only after the durable order exists
+- **How the buyer interacts:** Tap one explicit consequential button; free text cannot place the order. The buyer can trust the receipt without asking whether the order went through.
+- **Recommended writing:** **Before:** “Please confirm this exact order. Neo will recheck the price, stock, address, and delivery quote before placing it.” **After:** “Your order was processed successfully and saved as {reference}. Payment is still pending.”
 - **Primary action:** `Confirm order` or `Cancel`
 
 ## 11. Important detail changed
@@ -106,19 +106,19 @@
 - **Recommended writing:** “Your payment evidence was received securely. We’ll update you after it has been checked.”
 - **Primary action:** `View payment status`
 
-## 14. Follow seller preparation
+## 14. View purchases and follow seller preparation
 
-- **Best response display:** Send only meaningful milestones: accepted, preparing, ready, dispatched. Each update has one `View order` action.
-- **What the buyer sees:** Seller acceptance, preparation state, last update, and next expected event
-- **How the buyer interacts:** Read passive progress updates; open the order or request help when needed
-- **Recommended writing:** **Accepted:** “{seller} accepted your order.” **Preparing:** “{seller} is preparing your order.”
-- **Primary action:** `View order` or `Get help`
+- **Best response display:** When asked what the buyer has purchased, show a buyer-owned list with the item name first and each current order status. For passive progress, send only meaningful milestones: accepted, preparing, ready, dispatched. Each row or update opens only that owned order.
+- **What the buyer sees:** Their recent purchased items, current status, order reference, seller acceptance, preparation state, last update, and next expected event
+- **How the buyer interacts:** Ask “What items have I purchased?”, choose an item from the bounded list, read passive progress updates, or request help
+- **Recommended writing:** **History:** “Here are your purchases and their current status.” **Accepted:** “{seller} accepted your order.” **Preparing:** “{seller} is preparing your order.”
+- **Primary action:** Choose a purchased item, `View order`, or `Get help`
 
 ## 15. Follow delivery
 
 - **Best response display:** Send one status sentence and one `Track order` button. Put the detailed timeline on a protected page; do not simulate a live map.
 - **What the buyer sees:** Current delivery stage, last update, expected next event, and help action
-- **How the buyer interacts:** Open the tracking timeline, return to chat, or start help without re-entering the order
+- **How the buyer interacts:** Say the purchased item name, such as “Where is my Lagos glow wig?”, choose it when more than one purchase matches, open the tracking timeline, return to chat, or start help. The buyer does not need to remember or type the order reference for a read-only status check.
 - **Recommended writing:** **Dispatched:** “Your order is on the way.” **Delayed:** “Your delivery needs attention. We’re checking it now.”
 - **Primary action:** `Track order` or `Get help`
 

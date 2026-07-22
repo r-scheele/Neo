@@ -8,7 +8,7 @@ The retention programme is implemented as guarded Commerce capabilities. It does
 | --- | --- | --- |
 | RT-00 contracts, privacy, measurement | Migrations `066`, `067`, and `069`, append-only retention evidence, typed support subjects, flags, retention-state cleanup, fail-closed privacy completion assessments, and metric queries are implemented. | Saved intents, alerts, and personalisation remain blocked until the complete Phase 4 deletion/anonymisation path is proven. |
 | RT-01 Seller Attention Centre | Authoritative read model, verified-seller tool, WhatsApp list, protected `/seller/attention`, dashboard summary, and durable web follow-up queueing are implemented. | Closed-beta only when `RETENTION_SELLER_ATTENTION_ENABLED=true`. Opening an item never performs its action. |
-| RT-02 post-purchase and reorder | Owned recent-order reads, WhatsApp post-purchase menu, typed order support requests, reorder revalidation, and cart-only creation are implemented. | Independently guarded by post-purchase and reorder flags. No old quote, inventory reservation, order, or payment is created. |
+| RT-02 post-purchase and reorder | Core owned purchase-history and item-name tracking reads, the WhatsApp post-purchase support menu, typed order support requests, reorder revalidation, and cart-only creation are implemented. | Purchase history and read-only tracking are core buyer capabilities. Support controls and reorder remain independently guarded by their flags. No old quote, inventory reservation, order, or payment is created. |
 | RT-03 saved intent and alerts | Buyer-owned saved records, purpose consent, quiet hours, frequency limits, template/version binding, outbox delivery, opt-out, privacy removal, and delivery reconciliation are implemented. | No live delivery until privacy, template approval, exact-target certification, consent, opt-out, and reconciliation drills pass. |
 | RT-04 personalisation and recovery | Deterministic request-time ranking and exact follow-up measurement are implemented. Current explicit constraints dominate saved preferences and verified fulfilled history. | Personalisation defaults off. Abandoned-cart outreach requires an explicitly saved cart or checkout-reminder consent. Structured seller enquiries remain a later slice. |
 
@@ -50,7 +50,7 @@ The seller customer-follow-up web form now uses `queueSellerCustomerFollowUpActi
 
 ## Buyer post-purchase and reorder policy
 
-The latest owned order can be resolved when its recency is unambiguous; otherwise Neo shows at most five recent owned orders. The menu offers tracking, payment state, support, delay reporting, returns/refunds, address-change requests, and delivery-rescheduling requests.
+Purchase history is an always-available buyer-owned read and shows up to ten recent item-first status rows. Read-only tracking accepts either an exact order reference or the item words in the buyer's message; a unique match resolves to that owned order, while an ambiguous or unmatched name shows only the current buyer's bounded choices. The retention-gated support menu offers payment state, support, delay reporting, returns/refunds, address-change requests, and delivery-rescheduling requests.
 
 Address changes, reported delay, return help, and rescheduling create an idempotent `support_case_subjects` record bound to an owned order. Automation pauses until an assigned admin resumes the support case. Resuming resolves pending subjects. These requests never update an address or shipment and never contact a courier.
 
@@ -85,7 +85,7 @@ Current result order has a dominant score, so history cannot displace the buyer'
 
 ## Flags and rollout
 
-All flags default false:
+All retention flags default false. Core purchase history and read-only item-name tracking do not depend on them:
 
 - `RETENTION_SELLER_ATTENTION_ENABLED`
 - `RETENTION_POST_PURCHASE_ENABLED`

@@ -29,7 +29,7 @@ import {
   type OrderStatusToolFact,
 } from "./commerce-conversation-buyer-facts";
 import { defineDomainReadRuntime } from "./platform/domain-reads";
-import { getReorderCandidate, listBuyerOrders } from "./buyer-retention";
+import { getReorderCandidate, listBuyerOrders, resolveBuyerOrderFromText } from "./buyer-retention";
 import { listBuyerSavedIntents } from "./saved-intents";
 import type {
   BuyerOrderHistoryToolFact,
@@ -46,6 +46,7 @@ export type CommerceBuyerReadContext = {
   buyerCartReferenceStatus?: "resolved" | "missing" | "stale";
   buyerCheckoutChatSessionId?: string;
   orderReference?: string;
+  orderLookupText?: string;
   buyerOrderId?: string;
   buyerSavedCartContext?: { cart: CartRecord; fact: BuyerSavedCartToolFact };
   buyerPendingCheckoutContext?: {
@@ -107,7 +108,7 @@ export const COMMERCE_BUYER_READ_RUNTIME = defineDomainReadRuntime<
     list_buyer_orders: async ({ context }) => {
       const authorization = verifiedBuyerReadAuthorization(context);
       if (!authorization) return { status: "blocked", blocker: "verified_buyer_context_required" };
-      const fact: BuyerOrderHistoryToolFact = { authorization, orders: await listBuyerOrders(context.db, context.actorUserId!, 5) };
+      const fact: BuyerOrderHistoryToolFact = { authorization, orders: await listBuyerOrders(context.db, context.actorUserId!, 10) };
       context.buyerOrderHistoryContext = fact;
       return { status: "executed", fact };
     },
@@ -263,10 +264,22 @@ export const COMMERCE_BUYER_READ_RUNTIME = defineDomainReadRuntime<
       return { status: "executed", fact };
     },
     get_order_status: async ({ context }) => {
-      if (!context.orderReference?.trim()) return { status: "blocked", blocker: "order_reference_required" };
+      let orderReference = context.orderReference?.trim().toUpperCase();
+      if (!orderReference && !context.orderLookupText?.trim()) return { status: "blocked", blocker: "order_reference_required" };
       if (!context.actorPhoneNumber?.trim()) return { status: "blocked", blocker: "verified_buyer_identity_required" };
       if (!context.actorUserId?.trim()) return { status: "blocked", blocker: "verified_buyer_actor_required" };
-      const order = await getOrderByNumber(context.db, context.orderReference.trim().toUpperCase());
+      if (!orderReference) {
+        const authorization = verifiedBuyerReadAuthorization(context);
+        if (!authorization) return { status: "blocked", blocker: "verified_buyer_context_required" };
+        const orders = await listBuyerOrders(context.db, context.actorUserId, 10);
+        context.buyerOrderHistoryContext = { authorization, orders };
+        const resolution = resolveBuyerOrderFromText(orders, context.orderLookupText!);
+        if (resolution.status !== "selected") {
+          return { status: "blocked", blocker: resolution.status === "ambiguous" ? "order_item_ambiguous" : orders.length ? "order_item_not_found" : "buyer_has_no_orders" };
+        }
+        orderReference = resolution.order.orderNumber;
+      }
+      const order = await getOrderByNumber(context.db, orderReference);
       const buyer = order ? await getUser(context.db, order.buyerId) : undefined;
       if (!order || !buyer || buyer.id !== context.actorUserId
         || normalizeNigerianWhatsAppPhone(buyer.phoneNumber) !== normalizeNigerianWhatsAppPhone(context.actorPhoneNumber)) {

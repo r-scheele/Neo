@@ -486,7 +486,7 @@ test("candidate runtime replays verified-buyer order tracking without database a
     const missing = await ingest("tracking-replay-reference-required", "+2348047002198", "Track my order");
     const missingProduction = await loadConversationReplayTrace(db, missing.session.id);
     const missingCandidate = reexecuteConversationReplayTrace(missingProduction, { applicationRelease: "tracking-candidate-v1" });
-    assert.equal((missingCandidate.trace.turns[0]?.response.composition as { purpose?: string }).purpose, "order_tracking_reference_required");
+    assert.equal((missingCandidate.trace.turns[0]?.response.composition as { purpose?: string }).purpose, "order_tracking_selection_required");
     assert.equal(missingCandidate.trace.turns[0]?.response.message?.body, missingProduction.turns[0]?.response.message?.body);
 
     const unsafeBundle = candidatePlanBundle(production, "tracking-unsafe-candidate-v1");

@@ -21,6 +21,7 @@ export type GroundedResponsePurpose =
   | "group_deal_participation_recovery"
   | "order_tracking_result"
   | "order_tracking_reference_required"
+  | "order_tracking_selection_required"
   | "order_tracking_access_denied"
   | "order_remedy_reference_required"
   | "order_remedy_access_denied"
@@ -211,6 +212,7 @@ export type GroundedWorkflowResponseInput = {
     | "selection_unavailable"
     | "order_tracking_result"
     | "order_tracking_reference_required"
+    | "order_tracking_selection_required"
     | "order_tracking_access_denied"
     | "seller_order_list"
     | "seller_order_detail"
@@ -411,6 +413,7 @@ function sellerOrderActionResponseMetadata(fact: SellerOrderFulfilmentActionFact
 function composeGroundedOrderTrackingResponseImpl(input:
   | { purpose: "order_tracking_result"; fact: OrderStatusToolFact; body: string; surface: "cta_url" | "buttons" }
   | { purpose: "order_tracking_reference_required"; blocker: "order_reference_required"; body: string }
+  | { purpose: "order_tracking_selection_required"; blocker: "order_item_ambiguous" | "order_item_not_found" | "buyer_has_no_orders"; body: string }
   | { purpose: "order_tracking_access_denied"; blocker: string; body: string }
 ): GroundedBuyerDiscoveryResponse {
   if (input.purpose === "order_tracking_result") {
@@ -438,9 +441,17 @@ function composeGroundedOrderTrackingResponseImpl(input:
       kind: "authorized_order_status_blocked",
       value: { blocker: safeBlocker(input.blocker), factsDisclosed: false },
     }],
-    recovery: input.purpose === "order_tracking_reference_required" ? "provide_order_reference" : "retry_owned_order_reference",
-    nextStep: "provide_order_reference",
-    surface: "buttons",
+    recovery: input.purpose === "order_tracking_reference_required"
+      ? "provide_order_reference"
+      : input.purpose === "order_tracking_selection_required"
+        ? input.blocker === "buyer_has_no_orders" ? "none" : "choose_recent_order"
+        : "retry_owned_order_reference",
+    nextStep: input.purpose === "order_tracking_selection_required"
+      ? input.blocker === "buyer_has_no_orders" ? "none" : "choose_recent_order"
+      : "provide_order_reference",
+    surface: input.purpose === "order_tracking_selection_required"
+      ? input.blocker === "buyer_has_no_orders" ? "text" : "option_list"
+      : "buttons",
     body: normalizedBody(input.body),
   };
 }
@@ -918,7 +929,7 @@ export const COMMERCE_GROUNDED_RESPONSE_PURPOSES = [
   "clarification", "catalogue_results", "catalogue_no_results", "selection_unavailable", "selection_required",
   "product_selected", "product_context", "product_image", "group_deal_result", "group_deal_no_results",
   "group_deal_participation_confirmation", "group_deal_participation_result", "group_deal_participation_recovery",
-  "order_tracking_result", "order_tracking_reference_required", "order_tracking_access_denied",
+  "order_tracking_result", "order_tracking_reference_required", "order_tracking_selection_required", "order_tracking_access_denied",
   "order_remedy_reference_required", "order_remedy_access_denied", "order_remedy_ineligible", "order_remedy_invalid",
   "order_cancellation_confirmation", "order_cancellation_result", "refund_request_confirmation", "refund_request_result",
   "order_review_result", "order_review_ineligible", "order_review_access_denied",

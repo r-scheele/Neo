@@ -1321,6 +1321,7 @@ export async function ingestWhatsAppWebhook(
   const sellerEntryRequested = isSellerEntryRequest(event.body);
   const selectedCategory = selectedBuyerCategory(event.body ?? "");
   const checkoutRetryRequested = isCheckoutRetryRequest(event.body ?? "");
+  const buyerItemTrackingRequested = isBuyerItemTrackingRequest(event.body);
   const lexicalSupportRequested = !requestedPostPurchaseOperation && isHumanSupportRequest(event.body);
   const existingSupportCase = existingSession ? await openSupportCaseForSession(db, existingSession.id) : undefined;
   let plannerRecovery: { planner: string } | undefined;
@@ -1382,6 +1383,17 @@ export async function ingestWhatsAppWebhook(
           : event.flowResponse?.flow_type === "payment_method" && existingSession?.state === "buyer_payment_method_pending"
             ? groundBuyerPaymentMethodPlan(planned)
           : groundConcreteBuyerDiscoveryPlan(planned, event.body);
+  if (buyerItemTrackingRequested && isPlainOrderTrackingRead(event.body)) {
+    plan = groundConcreteBuyerDiscoveryPlan({
+      ...plan,
+      intent: "order_tracking",
+      roleContext: "buyer",
+      confidence: Math.max(plan.confidence, 1),
+      action: "none",
+      needsClarification: false,
+      clarificationQuestion: "",
+    }, event.body);
+  }
   if (supportRequested || (existingSupportCase && !pureGreetingRequested)) plan = groundHumanSupportEscalationPlan(plan, Boolean(existingSupportCase));
   if (pendingPrivacyDeletionConfirmation) {
     plan = groundPrivacyDeletionIntakePlan(plan, true);
@@ -1432,9 +1444,11 @@ export async function ingestWhatsAppWebhook(
       && isBuyerReorderRequest(event.body)
       && !supportRequested
       && !existingSupportCase;
-    const buyerOrderHistoryRequested = Boolean(input.retentionPostPurchaseEnabled)
-      && !buyerReorderRequested
-      && (isBuyerOrderHistoryRequest(event.body) || Boolean(requestedPostPurchaseOperation) || returnIssueMenuRequested || Boolean(returnIssueChoice))
+    const buyerPurchaseHistoryRequested = isBuyerOrderHistoryRequest(event.body)
+      && route.roleContext !== "seller"
+      && route.intent !== "seller_orders";
+    const buyerOrderHistoryRequested = !buyerReorderRequested
+      && (buyerPurchaseHistoryRequested || (Boolean(input.retentionPostPurchaseEnabled) && (Boolean(requestedPostPurchaseOperation) || returnIssueMenuRequested || Boolean(returnIssueChoice))))
       && !supportRequested
       && !existingSupportCase;
     const boundedRequest = parseBuyerProductReference(event.body);
@@ -1991,7 +2005,12 @@ export async function ingestWhatsAppWebhook(
       now: new Date(now),
       selectedVariantId: metadata.buyerDiscovery?.selectedVariantId,
       orderReference: isOrderTracking
-        ? orderNumberFromTrackingRequest(event.body) ?? metadata.orderTracking?.orderNumber ?? metadata.buyerDiscovery?.orderNumber
+        ? orderNumberFromTrackingRequest(event.body)
+          ?? (buyerItemTrackingRequested ? undefined : metadata.orderTracking?.orderNumber ?? metadata.buyerDiscovery?.orderNumber)
+        : undefined,
+      orderLookupText: isOrderTracking && isPlainOrderTrackingRead(event.body) && !orderNumberFromTrackingRequest(event.body)
+        && (buyerItemTrackingRequested || (!metadata.orderTracking?.orderNumber && !metadata.buyerDiscovery?.orderNumber))
+        ? event.body
         : undefined,
       actorPhoneNumber: isOrderTracking ? event.fromPhoneNumber : undefined,
       actorUserId: isOrderTracking || sellerAttentionRequested || buyerOrderHistoryRequested || buyerReorderRequested || Boolean(sellerOrderReadMode) || sellerPayoutRead || Boolean(sellerCustomerReadMode) || sellerWorkspaceStatusRead || Boolean(sellerProductReadMode) || Boolean(buyerSavedCartRecoveryId) || (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) ? user.id : undefined,
@@ -2000,7 +2019,7 @@ export async function ingestWhatsAppWebhook(
         : undefined,
       buyerCartId: buyerSavedCartRecoveryId,
       buyerCartReferenceStatus: buyerSavedCartRecoveryId ? "resolved" : boundedWorkflowReference?.request.kind === "cart" ? "stale" : undefined,
-      buyerCheckoutChatSessionId: buyerOrderHistoryRequested || buyerReorderRequested || buyerSavedCartRecoveryId || (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) ? session.id : undefined,
+      buyerCheckoutChatSessionId: isOrderTracking || buyerOrderHistoryRequested || buyerReorderRequested || buyerSavedCartRecoveryId || (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) ? session.id : undefined,
       sellerOrderId: sellerOrderReadMode === "detail"
         ? sellerOrderSelectedId(metadata, event.body, sellerWorkflowReference)
         : undefined,
@@ -2564,7 +2583,9 @@ export async function ingestWhatsAppWebhook(
           buyerRetention: { latestOrderId: selected.orderId, latestOrderNumber: selected.orderNumber },
         };
       }
-      const content = returnIssueMenuRequested
+      const content = buyerPurchaseHistoryRequested
+        ? buyerPurchaseHistoryMessage(orders)
+        : returnIssueMenuRequested
         ? buyerReturnIssueMenuMessage(orders, selected)
         : returnIssueChoice
           ? buyerReturnIssueFormMessage(orders, selected, returnIssueChoice, input.appUrl)
@@ -3016,6 +3037,8 @@ export async function ingestWhatsAppWebhook(
         providerMessageId: event.providerMessageId,
         appUrl: input.appUrl,
         plannedOrderStatus: readPlan.orderStatusContext,
+        plannedBuyerOrders: readPlan.buyerOrderHistoryContext?.orders,
+        orderLookupBlocker: readPlan.results.find((result) => result.tool === "get_order_status")?.blocker,
         groundedResponseEnabled: Boolean(input.assistantGroundedResponseEnabled),
         now,
       });
@@ -6823,6 +6846,8 @@ async function advanceOrderTracking(
     providerMessageId: string;
     appUrl?: string;
     plannedOrderStatus?: ConversationOrderStatusContext;
+    plannedBuyerOrders?: BuyerOrderSummary[];
+    orderLookupBlocker?: string;
     groundedResponseEnabled: boolean;
     now: string;
   },
@@ -7109,10 +7134,35 @@ async function advanceOrderTracking(
     };
   }
 
-  const orderNumber = orderNumberFromTrackingRequest(input.body) ?? input.metadata.orderTracking?.orderNumber ?? input.metadata.buyerDiscovery?.orderNumber;
+  const orderNumber = orderNumberFromTrackingRequest(input.body)
+    ?? input.plannedOrderStatus?.order.orderNumber
+    ?? input.metadata.orderTracking?.orderNumber
+    ?? input.metadata.buyerDiscovery?.orderNumber;
 
   if (!orderNumber) {
-    const body = "Send your Neo order reference, like NEO-20260707-ABC123, from the buyer WhatsApp number.";
+    const orders = input.plannedBuyerOrders ?? [];
+    if (input.orderLookupBlocker === "order_item_ambiguous" || input.orderLookupBlocker === "order_item_not_found" || input.orderLookupBlocker === "buyer_has_no_orders") {
+      const body = input.orderLookupBlocker === "order_item_ambiguous"
+        ? "I found more than one purchase matching that item. Choose the one you want to track."
+        : input.orderLookupBlocker === "order_item_not_found"
+          ? "I couldn’t match that item to your purchases. Choose the item you want to track."
+          : "I couldn’t find any orders purchased with this WhatsApp number.";
+      const responseComposition = input.groundedResponseEnabled
+        ? composeGroundedOrderTrackingResponse({ purpose: "order_tracking_selection_required", blocker: input.orderLookupBlocker, body })
+        : undefined;
+      return {
+        state: orders.length ? "order_tracking_choose_purchase" : "order_tracking_empty",
+        outboundMessage: await insertOutboundWhatsAppMessage(
+          db,
+          input.session,
+          input.provider,
+          orders.length ? buyerPurchaseHistoryMessage(orders, responseComposition?.body ?? body) : textInputPrompt(responseComposition?.body ?? body),
+          input.now,
+        ),
+        responseComposition,
+      };
+    }
+    const body = "Tell me the item you bought, or ask to see your purchases.";
     const responseComposition = input.groundedResponseEnabled
       ? composeGroundedOrderTrackingResponse({ purpose: "order_tracking_reference_required", blocker: "order_reference_required", body })
       : undefined;
@@ -8787,7 +8837,16 @@ function isSellerAttentionRequest(body: string | undefined): boolean {
 }
 
 function isBuyerOrderHistoryRequest(body: string | undefined): boolean {
-  return /\b(?:my|recent|latest|past)\s+orders?\b|\border\s+history\b|\bpost[- ]purchase\b/i.test(body ?? "");
+  return /\b(?:my|recent|latest|past)\s+(?:orders|purchases)\b|\bmy\s+(?:latest|recent)\s+order\b|\b(?:order|purchase)\s+history\b|\bpost[- ]purchase\b|\b(?:items?|things?|products?)\s+(?:i(?:'ve| have)|we(?:'ve| have))\s+(?:bought|purchased|ordered)\b|\bwhat\s+(?:items?|things?|products?)\s+(?:have|did)\s+(?:i|we)\s+(?:buy|bought|purchase|purchased|order|ordered)\b|\bwhat\s+(?:have|did)\s+i\s+(?:buy|bought|purchase|purchased|order|ordered)\b|\bwhat\s+have\s+we\s+(?:bought|purchased|ordered)\b/i.test(body ?? "");
+}
+
+function isBuyerItemTrackingRequest(body: string | undefined): boolean {
+  const value = body?.trim() ?? "";
+  if (orderNumberFromTrackingRequest(value)) return false;
+  const target = value.match(/\btrack\s+([\s\S]{1,80})$/i)?.[1]
+    ?? value.match(/\bwhere(?:'s|\s+is)\s+my\s+([\s\S]{1,60})$/i)?.[1];
+  const normalizedTarget = target?.replace(/^(?:my|the|this|that)\s+/i, "").replace(/[?.!]+$/, "").trim();
+  return Boolean(normalizedTarget) && !/^(?:order|delivery|package)\b/i.test(normalizedTarget!);
 }
 
 function isBuyerReorderRequest(body: string | undefined): boolean {
@@ -12471,12 +12530,24 @@ function buyerPostPurchaseMessage(
           ] }]
         : [{ title: "Recent orders", rows: orders.slice(0, 5).map((order) => ({
             id: `My order ${order.orderNumber}`,
-            title: shortText(order.orderNumber, 24),
-            description: shortText(`${order.itemTitles.join(", ")} · ${statusLabel(order.status)} · ${formatNaira(order.total)}`, 72),
+            title: shortText(order.itemTitles[0] ?? order.orderNumber, 24),
+            description: shortText(`${order.itemTitles.length > 1 ? `+${order.itemTitles.length - 1} more · ` : ""}${statusLabel(order.status)} · ${order.orderNumber}`, 72),
           })) }],
     );
   }
   return buyerPostPurchaseMessage(orders, selected, true);
+}
+
+function buyerPurchaseHistoryMessage(orders: BuyerOrderSummary[], prefix = "Here are your purchases and their current status. Choose an item to see its order details."): WhatsAppOutboundMessageContent {
+  if (!orders.length) return textInputPrompt("I couldn’t find any orders purchased with this WhatsApp number.");
+  return interactiveList(prefix, "Choose purchase", [{
+    title: "Your purchases",
+    rows: orders.slice(0, 10).map((order) => ({
+      id: `Track order ${order.orderNumber}`,
+      title: shortText(order.itemTitles[0] ?? order.orderNumber, 24),
+      description: shortText(`${order.itemTitles.length > 1 ? `+${order.itemTitles.length - 1} more · ` : ""}${statusLabel(order.status)} · ${order.orderNumber}`, 72),
+    })),
+  }]);
 }
 
 function buyerReturnIssueMenuMessage(orders: BuyerOrderSummary[], selected: BuyerOrderSummary | undefined): WhatsAppOutboundMessageContent {
@@ -13020,7 +13091,7 @@ function paymentInstructionMessage(recommendation: BuyerRecommendation, order: O
 }
 
 function paymentInitializationQueuedMessage(order: OrderRecord): WhatsAppOutboundMessageContent {
-  return `Order ${order.orderNumber} was created and secured. Neo is preparing a temporary bank-transfer account through the selected provider. We will send the verified account and exact amount here; do not pay any account sent elsewhere.`;
+  return `Your order was processed successfully and saved as ${order.orderNumber}. Payment is still pending. Neo is preparing a temporary bank-transfer account through the selected provider. We will send the verified account and exact amount here; do not pay any account sent elsewhere.`;
 }
 
 function repeatPaymentInstructionMessage(order: OrderRecord, payment: PaymentRecord): WhatsAppOutboundMessageContent {
@@ -13669,6 +13740,7 @@ function paymentExpiry(now: string): string {
 function paymentInstructionBody(recommendation: BuyerRecommendation, order: OrderRecord, payment: PaymentRecord, expiresAt: string): string {
   if (payment.checkoutUrl) {
     return [
+      `Your order was processed successfully and saved as ${order.orderNumber}.`,
       `We’re waiting for your payment of ${formatNaira(payment.amount)}.`,
       `Order: ${order.orderNumber}. ${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
       `Pay through Neo's secure checkout before ${formatPaymentExpiry(expiresAt)}.`,
@@ -13677,6 +13749,7 @@ function paymentInstructionBody(recommendation: BuyerRecommendation, order: Orde
   }
 
   return [
+    `Your order was processed successfully and saved as ${order.orderNumber}.`,
     `We’re waiting for your payment of ${formatNaira(payment.amount)}.`,
     `Order: ${order.orderNumber}. ${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
     `Pay by bank transfer before ${formatPaymentExpiry(expiresAt)}.`,

@@ -23,6 +23,44 @@ export type BuyerOrderSummary = {
   updatedAt: string;
 };
 
+export type BuyerOrderLookupResolution =
+  | { status: "selected"; order: BuyerOrderSummary; matches: BuyerOrderSummary[] }
+  | { status: "ambiguous"; matches: BuyerOrderSummary[] }
+  | { status: "none"; matches: [] };
+
+const ORDER_LOOKUP_STOP_WORDS = new Set([
+  "a", "an", "and", "are", "been", "check", "did", "do", "for", "go", "has", "have", "i", "is", "it",
+  "item", "items", "latest", "me", "my", "of", "order", "ordered", "please", "processed", "purchase", "purchased",
+  "status", "the", "through", "to", "track", "tracking", "want", "was", "we", "what", "where", "with", "you",
+]);
+
+export function resolveBuyerOrderFromText(orders: BuyerOrderSummary[], text: string): BuyerOrderLookupResolution {
+  const queryTokens = lookupTokens(text).filter((token) => !ORDER_LOOKUP_STOP_WORDS.has(token));
+  if (!queryTokens.length) {
+    const latest = orders[0];
+    if (!latest) return { status: "none", matches: [] };
+    if (orders[1]?.createdAt === latest.createdAt) return { status: "ambiguous", matches: orders.slice(0, 10) };
+    return { status: "selected", order: latest, matches: [latest] };
+  }
+
+  const scored = orders.map((order) => {
+    const itemTokens = new Set(order.itemTitles.flatMap(lookupTokens));
+    const score = queryTokens.filter((token) => itemTokens.has(token)).length;
+    return { order, score };
+  }).filter((candidate) => candidate.score > 0)
+    .sort((left, right) => right.score - left.score || Date.parse(right.order.createdAt) - Date.parse(left.order.createdAt));
+  if (!scored.length) return { status: "none", matches: [] };
+  const bestScore = scored[0]!.score;
+  const matches = scored.filter((candidate) => candidate.score === bestScore).map((candidate) => candidate.order);
+  return matches.length === 1
+    ? { status: "selected", order: matches[0]!, matches }
+    : { status: "ambiguous", matches };
+}
+
+function lookupTokens(value: string): string[] {
+  return value.toLowerCase().replaceAll(/[’']/g, "").replaceAll(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter((token) => token.length > 1);
+}
+
 export type ReorderItemBlocker =
   | "product_deleted"
   | "variant_deleted"

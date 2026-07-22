@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createProduct, createProductVariant, publishProduct, searchPublishedProducts } from "../src/catalog";
-import { getReorderCandidate, createReorderCart, requestOrderSupportSubject, supportSubjectsForCase } from "../src/buyer-retention";
+import { getReorderCandidate, createReorderCart, requestOrderSupportSubject, resolveBuyerOrderFromText, supportSubjectsForCase, type BuyerOrderSummary } from "../src/buyer-retention";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { AmbiguousProviderError, claimNextOutboxCommand, completeOutboxCommand, failOutboxCommand } from "../src/durable-queue";
@@ -51,6 +51,33 @@ test("reorder revalidates price and availability and creates only one active car
     assert.deepEqual(metrics.reorderFunnel, { cartsCreated: 1, ordersCreated: 0, qualifiedPurchases: 0 });
     assert.deepEqual(metrics.secondQualifiedPurchase.day30, { numerator: 0, denominator: 1, rate: 0 });
   });
+});
+
+test("buyer order lookup resolves a unique item and asks for a choice when item names overlap", () => {
+  const order = (orderNumber: string, title: string, createdAt: string): BuyerOrderSummary => ({
+    orderId: orderNumber,
+    orderNumber,
+    merchantId: "merchant-1",
+    storeId: "store-1",
+    merchantName: "Test Store",
+    status: "payment_pending",
+    total: 10_000,
+    currency: "NGN",
+    itemTitles: [title],
+    itemCount: 1,
+    createdAt,
+    updatedAt: createdAt,
+  });
+  const orders = [
+    order("NEO-20260722-WIG002", "Lagos glow wig", "2026-07-22T12:00:00.000Z"),
+    order("NEO-20260721-BAG001", "Brown leather bag", "2026-07-21T12:00:00.000Z"),
+  ];
+
+  const selected = resolveBuyerOrderFromText(orders, "Where is my Lagos glow wig?");
+  assert.equal(selected.status, "selected");
+  assert.equal(selected.status === "selected" ? selected.order.orderNumber : undefined, "NEO-20260722-WIG002");
+  assert.equal(resolveBuyerOrderFromText([...orders, order("NEO-20260720-WIG000", "Lagos curly wig", "2026-07-20T12:00:00.000Z")], "Track my Lagos wig").status, "ambiguous");
+  assert.equal(resolveBuyerOrderFromText(orders, "Track my air fryer").status, "none");
 });
 
 test("partial reorder requires explicit exclusions and never silently drops an unavailable item", async () => {
@@ -275,9 +302,9 @@ test("flagged WhatsApp retention routes expose attention, post-purchase controls
     const attention = await ingest(retentionInbound("seller-attention", fixture.ownerPhone, "Show my attention centre"), { seller: true });
     assert.match(attention.outboundMessage?.body ?? "", /need attention|attention list is clear/i);
 
-    const history = await ingest(retentionInbound("buyer-history", fixture.buyerPhone, "My latest order"), { postPurchase: true });
-    assert.match(history.outboundMessage?.body ?? "", new RegExp(order.orderNumber));
-    assert.match(history.outboundMessage?.body ?? "", /address|post-purchase/i);
+    const history = await ingest(retentionInbound("buyer-history", fixture.buyerPhone, "What items have I purchased so far?"), {});
+    assert.match(history.outboundMessage?.body ?? "", /purchases and their current status/i);
+    assert.match(JSON.stringify(history.outboundMessage?.rawPayload), new RegExp(order.orderNumber));
 
     const issueMenu = await ingest(retentionInbound("buyer-return-menu", fixture.buyerPhone, "Return help"), { postPurchase: true });
     assert.equal(issueMenu.outboundMessage?.messageType, "interactive");

@@ -1563,8 +1563,8 @@ test("same WhatsApp phone resumes the same identified session and user", async (
     assert.equal(second.session.id, first.session.id);
     assert.equal(second.session.userId, first.session.userId);
     assert.equal(second.session.currentIntent, "order_tracking");
-    assert.equal(second.session.state, "order_tracking_needs_reference");
-    assert.match(second.outboundMessage?.body ?? "", /Send your Neo order reference/i);
+    assert.equal(second.session.state, "order_tracking_empty");
+    assert.match(second.outboundMessage?.body ?? "", /couldn’t find any orders purchased with this WhatsApp number/i);
     assert.equal(events.length, 4);
     assert.deepEqual(
       events.map((event) => event.parsedIntent),
@@ -1585,7 +1585,7 @@ test("human handoff opens one durable case and suppresses planning and commerce 
       signature: createMockWhatsAppSignature(seedBody),
       conversationPlanner: testConversationPlanner({ intent: "order_tracking", roleContext: "buyer" }),
     });
-    assert.equal(seeded.session.state, "order_tracking_needs_reference");
+    assert.equal(seeded.session.state, "order_tracking_empty");
     let plannerCalls = 0;
     const forbiddenPlanner: ConversationPlanner = {
       name: "must-not-run",
@@ -1611,7 +1611,7 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     assert.equal(plannerCalls, 0);
     assert.equal(first.session.automationStatus, "paused");
     assert.equal(first.session.currentIntent, "order_tracking");
-    assert.equal(first.session.state, "order_tracking_needs_reference");
+    assert.equal(first.session.state, "order_tracking_empty");
     assert.ok(first.supportCase);
     assert.equal(first.supportCase?.status, "open");
     assert.match(first.outboundMessage?.body ?? "", /paused automated commerce actions/i);
@@ -3040,7 +3040,7 @@ test("native catalog cart stages address and quote until its one-time action is 
 
     const completed = await ingest({ eventId: "native-confirm", providerMessageId: "native-confirm", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: confirmationId });
     assert.equal(completed.session.state, "buyer_order_payment_pending");
-    assert.match(completed.outboundMessage?.body ?? "", /was created/i);
+    assert.match(completed.outboundMessage?.body ?? "", /was processed successfully and saved as/i);
     assert.equal(completed.order?.items[0]?.quantity, 2);
     assert.ok(completed.order?.deliveryAddressId);
     assert.ok(completed.payment?.providerReference);
@@ -3640,6 +3640,8 @@ test("confirmed checkout queues real-provider initialization even when direct de
     assert.equal(providerCalls, 0);
     assert.ok(confirmed.order && confirmed.payment);
     assert.match(confirmed.payment.providerReference, /^outbox:/);
+    assert.match(confirmed.outboundMessage?.body ?? "", /Your order was processed successfully and saved as NEO-/i);
+    assert.match(confirmed.outboundMessage?.body ?? "", /Payment is still pending/i);
     assert.match(confirmed.outboundMessage?.body ?? "", /preparing a temporary bank-transfer account/i);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [fixture.action!.id]))?.status, "completed");
     const command = await db.queryOne<{ id: string; status: string; action_id: string; canonical_payload_json: string }>("SELECT id, status, action_id, canonical_payload_json FROM outbox_commands WHERE command_type = 'payment_initialize' AND aggregate_id = $1", [confirmed.order.id]);
@@ -5001,7 +5003,7 @@ test("buyer can leave a verified review after tracking a delivered order", async
   });
 });
 
-test("buyer can track their WhatsApp order with a secure order link", async () => {
+test("buyer can track a purchased item by name with a secure order link", async () => {
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-tracking-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
@@ -5012,8 +5014,8 @@ test("buyer can track their WhatsApp order with a secure order link", async () =
     const order = await getOrder(db, ordered.order?.id ?? "");
     const payment = await paymentForOrder(db, order.id);
 
-    const tracking = await ingestMockWhatsApp(db, "wa-event-tracking-status-1", "Track my order", "+2348022222222", {
-      intent: "order_tracking",
+    const tracking = await ingestMockWhatsApp(db, "wa-event-tracking-status-1", "Where is my Lagos glow wig?", "+2348022222222", {
+      intent: "buyer_discovery",
       roleContext: "buyer",
       appUrl: "https://neo.example",
       assistantDialoguePolicyEnabled: true,
@@ -5049,6 +5051,36 @@ test("buyer can track their WhatsApp order with a secure order link", async () =
     assert.equal(composition.purpose, "order_tracking_result");
     assert.equal(composition.surface, "cta_url");
     assert.equal((composition.groundedFacts[0]?.value as { authorization?: { kind?: string } }).authorization?.kind, "verified_buyer");
+  });
+});
+
+test("buyer purchase history is available without retention flags and shows item statuses", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "wa-event-history-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    await confirmDraftPublication(db, "wa-event-history-product-2");
+    const search = await ingestMockWhatsApp(db, "wa-event-history-search-1", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
+    const ordered = await createDownstreamOrderFixture(db, search.session);
+
+    const history = await ingestMockWhatsApp(db, "wa-event-history-list-1", "What items have I purchased so far?", "+2348022222222", {
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+    });
+
+    assert.equal(history.session.state, "buyer_order_history");
+    assert.equal(history.outboundMessage?.messageType, "interactive");
+    assert.match(history.outboundMessage?.body ?? "", /purchases and their current status/i);
+    const historyPayload = JSON.stringify(history.outboundMessage?.rawPayload);
+    assert.match(historyPayload, /Lagos glow wig/i);
+    assert.match(historyPayload, /Payment pending/i);
+    assert.match(historyPayload, new RegExp(ordered.order.orderNumber));
+    assert.match(historyPayload, new RegExp(`Track order ${ordered.order.orderNumber}`));
+    const decision = await db.queryOne<{ required_tools_json: string; tool_results_json: string }>(
+      "SELECT required_tools_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
+      [history.message.id],
+    );
+    assert.deepEqual(JSON.parse(decision?.required_tools_json ?? "[]"), ["list_buyer_orders"]);
+    assert.deepEqual((JSON.parse(decision?.tool_results_json ?? "{}") as { executed?: string[] }).executed, ["list_buyer_orders"]);
   });
 });
 
@@ -6561,13 +6593,13 @@ test("bounded-choice and seller draft actions stay tappable while informational 
       roleContext: "seller",
       appUrl: "https://neo.example",
     });
-    const responses = [
-      await ingestMockWhatsApp(db, "wa-event-visual-menu", "Hello", "+2348030000001", { appUrl: "https://neo.example" }),
-      await ingestMockWhatsApp(db, "wa-event-visual-track", "Track order", "+2348030000003", {
+    const trackingEmpty = await ingestMockWhatsApp(db, "wa-event-visual-track", "Track order", "+2348030000003", {
         intent: "order_tracking",
         roleContext: "buyer",
         appUrl: "https://neo.example",
-      }),
+      });
+    const responses = [
+      await ingestMockWhatsApp(db, "wa-event-visual-menu", "Hello", "+2348030000001", { appUrl: "https://neo.example" }),
       await ingestMockWhatsApp(db, "wa-event-visual-privacy", "Delete my Neo data", "+2348030000008", {
         intent: "privacy_request",
         roleContext: "buyer",
@@ -6591,6 +6623,8 @@ test("bounded-choice and seller draft actions stay tappable while informational 
       assert.equal(response.outboundMessage?.messageType, "text");
       assert.equal((response.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
     }
+    assert.equal(trackingEmpty.outboundMessage?.messageType, "text");
+    assert.match(trackingEmpty.outboundMessage?.body ?? "", /couldn’t find any orders purchased with this WhatsApp number/i);
     assert.equal(noStock.outboundMessage?.body, "I couldn’t find ‘Show me a submarine for sale’ in stock right now.");
   });
 });

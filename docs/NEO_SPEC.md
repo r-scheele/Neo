@@ -157,7 +157,7 @@ The MVP should prove one complete loop:
 
 A seller can register through WhatsApp, create catalogue items, receive an order, accept payment, dispatch the item, and get paid.
 
-A buyer can message Neo, find a product, view trusted seller details, pay by transfer or checkout link, track the order, and raise an issue.
+A buyer can message Neo, find a product, view trusted seller details, receive a clear processed receipt after confirmation, pay by transfer or checkout link, list purchased items with their statuses, track an owned order by item name, and raise an issue.
 
 ### MVP must include
 
@@ -183,6 +183,7 @@ A buyer can message Neo, find a product, view trusted seller details, pay by tra
 - Tracking events
 - Seller order inbox
 - Buyer order tracking
+- Buyer-owned purchase history and item-name order resolution
 - Dispute/return intake
 - Basic admin dashboard
 - Audit logs
@@ -674,6 +675,7 @@ Payment options:
 Payment requirements:
 
 - Generate a unique order reference.
+- Immediately confirm that the order was processed and durably saved after successful final confirmation; distinguish that receipt from pending or confirmed payment.
 - Show bank name, account number, account name, amount, and expiry time.
 - Confirm payment through provider webhook.
 - Do not rely on screenshot proof as the primary confirmation.
