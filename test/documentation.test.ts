@@ -37,7 +37,7 @@ test("documentation renders home, every deep page, and a branded 404", () => {
     assert.equal(response.status, 200, page.slug);
     assert.match(response.body, new RegExp(escapeRegExp(page.title)));
     assert.match(response.body, /class="docs-toc"/);
-    assert.match(response.body, /Documentation release 2026-07-16/);
+    assert.match(response.body, /Documentation release 2026-07-22/);
   }
 
   const apiReference = documentationResponseForPath(env, "/docs/api-reference", { localPrefix: true });

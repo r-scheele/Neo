@@ -1,5 +1,7 @@
 # Neo User Journey
 
+Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.md).
+
 # Buyer journey
 
 ## 1. Enter Neo

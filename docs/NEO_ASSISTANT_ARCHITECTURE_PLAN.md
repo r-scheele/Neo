@@ -1,5 +1,7 @@
 # Neo Assistant Architecture Plan
 
+> **Completed programme / decision record.** AQ0 through AQ6 are complete for their declared supported WhatsApp routes. This file preserves the problem framing, delivery sequence, and exit criteria. It is not the current architecture entry point and has no next slice. Read [The conversation engine](handbook/04-conversation-engine.md) for the current design and the [systemic reliability audit](audits/neo-systemic-product-reliability-audit.md) for open cross-cutting work.
+
 ## Purpose
 
 Neo should behave like a capable commerce assistant, not a collection of phrase-specific branches. A capable assistant must understand the user's current goal, remember only the context that still matters, revise assumptions after new evidence, use backend tools for facts and actions, and explain the next useful step naturally.

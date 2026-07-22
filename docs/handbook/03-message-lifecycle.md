@@ -1,0 +1,189 @@
+# 3. How a message becomes an outcome
+
+This chapter follows one WhatsApp message through Neo.
+
+Example:
+
+> “Show me black shoes under ₦50,000.”
+
+## 1. Receive before thinking
+
+Meta sends a signed webhook to Neo.
+
+The HTTP boundary verifies the request, normalizes and redacts the payload, and writes an inbox event before returning success to Meta. Planning does not happen inside the webhook response.
+
+```mermaid
+sequenceDiagram
+    participant M as Meta
+    participant H as HTTP service
+    participant DB as PostgreSQL
+    participant W as Worker
+
+    M->>H: Signed webhook
+    H->>H: Verify, normalize, redact
+    H->>DB: Insert inbox event
+    DB-->>H: Committed or duplicate
+    H-->>M: HTTP 200
+    W->>DB: Claim event with lease
+```
+
+Why this matters: OpenAI or another downstream dependency can be slow or unavailable without losing the inbound event or making Meta wait for the whole turn.
+
+`src/provider-runtime.ts` owns verified callback receipt and provider dispatch. `src/durable-queue.ts` owns inbox/outbox status, leases, retry, reconciliation, and dead letters.
+
+## 2. Serialize the conversation
+
+The worker claims the inbox event and resolves the conversation identity from the canonical phone number.
+
+Neo processes one conversation in order. PostgreSQL advisory locks and state versions prevent two workers from safely believing they both own the same turn. Provider sequence and occurrence metadata identify late messages.
+
+A late event is retained as evidence but cannot reuse stale authority to perform a write. Neo asks for fresh review when a consequential action may no longer be current.
+
+## 3. Enter the registered domain
+
+The worker wraps the event in a versioned Platform turn envelope:
+
+- tenant;
+- domain;
+- channel;
+- actor;
+- event;
+- occurrence time;
+- contract version;
+- payload.
+
+The Platform composition root dispatches the turn to the registered `commerce` module. Unknown domains or mismatched contract versions fail before business handling.
+
+This boundary prevents a channel branch from silently choosing a different runtime contract.
+
+## 4. Restore current context
+
+Neo loads the durable chat session and relevant Commerce state:
+
+- active goal and workflow checkpoint;
+- current constraints;
+- recent grounded result references;
+- cart or pending checkout;
+- seller workflow checkpoint;
+- support pause state;
+- actor and ownership context.
+
+Context is bounded. Neo does not treat every old message as permanent truth.
+
+Example:
+
+1. User: “Show me black shoes under ₦50,000.”
+2. Neo finds no result.
+3. User: “Remove the budget.”
+
+Neo keeps `black shoes` and clears only the minimum and maximum price constraints.
+
+## 5. Understand the turn
+
+The OpenAI planner returns a strict structured proposal. It may propose:
+
+- intents;
+- extracted entities;
+- semantic goal and constraint changes;
+- required tools;
+- missing information;
+- whether confirmation appears to be present;
+- a response plan.
+
+The proposal is not authority. Neo normalizes it, applies deterministic language rules where exact enforcement matters, and rejects unknown values.
+
+For Nigerian price language, `src/commerce-language.ts` recognizes forms such as `30k to 40k`, `no pass 40k`, and `my budget na 40k`. A model-proposed stale price cannot override an explicit “any price” reset.
+
+## 6. Apply deterministic dialogue policy
+
+`src/conversation-policy.ts` decides whether the proposed semantic change is legal and consistent with current state.
+
+Examples:
+
+- A switch from shoes to phones clears shoe-specific colour, size, price, seller-location, and delivery constraints.
+- A refinement from black shoes to black size-42 shoes keeps the product and colour.
+- Order tracking cannot inherit shopping filters.
+- A complete product request is allowed to search even when planner confidence is only moderate.
+- A genuinely uncertain product identity produces one targeted question instead of a generic loop.
+
+The policy result is stored with the decision trace.
+
+## 7. Compile typed tools
+
+The required tool names are compiled through the Commerce tool registry.
+
+Each registration declares:
+
+- read or action;
+- dependencies;
+- authorization requirement;
+- confirmation requirement;
+- idempotency rule;
+- result schema version.
+
+For a search, Neo may execute `search_products`. For checkout, `create_order` depends on current product details, inventory, and delivery options.
+
+The backend may add required tools even when the model omitted them. A planner cannot remove an ownership check or a required confirmation dependency.
+
+## 8. Execute reads or stage one action
+
+Reads return current typed facts. Actions pass through registered authorization and idempotency boundaries.
+
+Consequential work is normally staged before execution. The user sees a canonical summary and receives an action-specific confirmation control.
+
+```mermaid
+flowchart LR
+    Proposal["Proposed action"] --> Stage["Stage canonical payload"]
+    Stage --> Summary["Show exact summary"]
+    Summary --> Confirm["Action-specific confirmation"]
+    Confirm --> Revalidate["Re-read ownership and current facts"]
+    Revalidate --> Execute["Execute once"]
+```
+
+Free-text “yes” does not replace an action-bound confirmation.
+
+## 9. Persist domain state and provider commands
+
+A deterministic domain service performs the state transition inside a database transaction.
+
+If an external effect is needed, the same transaction writes an outbox command with a stable idempotency key. Provider delivery happens after commit.
+
+Example: continuing to pay can create a payment-pending order, reserve inventory, and enqueue payment initialization. It must not claim that payment or the order is confirmed. Only verified payment evidence can do that later.
+
+## 10. Compose a grounded response
+
+The response composer receives goals, typed facts, blockers, policy results, and state transitions. It selects a response purpose and a surface.
+
+It does not receive permission to invent missing facts.
+
+For product results, it can use current title, price, seller, stock, trust, and variant facts. It cannot infer “fast delivery” from high stock. Delivery copy requires a current quote.
+
+Surface selection follows the next step:
+
+- bounded options: buttons or lists;
+- structured mobile task: Flow;
+- arbitrary input: text;
+- persistent or protected work: web link.
+
+## 11. Record replay and quality evidence
+
+Every normal WhatsApp decision records a redacted, integrity-hashed, versioned replay envelope.
+
+The envelope captures enough information to validate and compare the decision offline without reading the live database, calling a provider, creating an auth challenge, or sending a message.
+
+Risk-based grading selects corrections, repeated failures, low-confidence consequential turns, finance, and support. Human-approved failures can become regression fixtures.
+
+## Failure example
+
+Suppose the catalogue price changes after the buyer reviewed checkout.
+
+1. The old confirmation reaches the pending-action boundary.
+2. Neo re-reads price, stock, address, quote, and ownership.
+3. The payload no longer matches current facts.
+4. Neo invalidates the old action.
+5. The buyer sees the old and new value and must review again.
+6. No order or payment is created from the stale confirmation.
+
+This is safer than trusting a button merely because Neo originally generated it.
+
+Next: [The conversation engine](04-conversation-engine.md).

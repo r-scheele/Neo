@@ -1,5 +1,7 @@
 # Neo Conversational Commerce Architecture Audit
 
+> **Historical audit and remediation ledger.** This document preserves the 14 July 2026 findings, original runtime evidence, and phased remediation. Many “actual,” “missing,” and “incorrect” statements below intentionally describe the pre-remediation system and are not current architecture. Use the [engineering handbook](../handbook/README.md) for current behavior and the [21 July systemic reliability audit](neo-systemic-product-reliability-audit.md) for the active programme.
+
 **Audit date:** 14 July 2026  
 **Scope:** complete `neo-app` repository, with emphasis on WhatsApp ingestion, AI planning, commerce state, deterministic services, payments, delivery, observability, privacy, resilience, and evaluation.  
 **Method:** source and schema inspection, documentation reconciliation, full automated verification, and targeted failure/concurrency probes.  

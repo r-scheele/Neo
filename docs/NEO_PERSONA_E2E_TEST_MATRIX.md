@@ -141,8 +141,8 @@ For each automated group, report scenario ID, persona, inbound turns/events, fin
 The current repository already provides the building blocks:
 
 - `ingestWhatsAppWebhook` and `createMockWhatsAppSignature` drive the real conversation path without Meta or a phone.
-- `test/whatsapp.test.ts` contains 120 focused WhatsApp tests.
+- `test/whatsapp.test.ts` contains the focused WhatsApp conversation corpus.
 - Buyer/seller action, retention, support, Flow, provider, replay, and phase E2E files provide the remaining evidence.
-- `npm test` remains the complete 614-test PostgreSQL gate.
+- `npm test` remains the complete PostgreSQL gate; report its test total from the current run rather than preserving a stale count here.
 
-`npm run persona:e2e:list` validates the complete matrix/manifest and lists the selected evidence files without running tests. `npm run persona:e2e -- --role buyer`, `seller`, `system`, or `all` runs the corresponding groups against disposable PostgreSQL schemas. Add `--group <group-id>` to narrow the gate or `--report-dir <directory>` to write a redacted JSON and Markdown report. The runner reuses the real fixtures and handlers, validates that all 62 matrix IDs have executable evidence, and never calls live providers, publishes Flows, moves money, or depends on a physical WhatsApp client.
+`npm run persona:e2e:list` validates the 62-ID matrix/manifest and lists its associated evidence files without running tests. `npm run persona:e2e -- --role buyer`, `seller`, `system`, or `all` runs those broad evidence files against disposable PostgreSQL schemas. Add `--group <group-id>` to narrow the gate or `--report-dir <directory>` to write a redacted JSON and Markdown report. This proves manifest completeness and executes the linked test files; it does **not** yet prove that every ID has its own exact driver, turns, state/effect/surface/provider assertions, and result. That per-scenario outcome registry is SPR-02. The runner never calls live providers, publishes Flows, moves money, or depends on a physical WhatsApp client.

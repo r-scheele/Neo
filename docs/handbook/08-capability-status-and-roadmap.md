@@ -1,0 +1,99 @@
+# 8. Capability status and roadmap
+
+Code presence, test coverage, deployment, enablement, certification, monitoring, and public availability are different facts.
+
+This chapter defines the vocabulary and the conservative repository-level view. It does not independently prove current production configuration.
+
+## Evidence vocabulary
+
+| Term | Meaning |
+| --- | --- |
+| Implemented | The code path exists. |
+| Runtime-wired | The intended production route calls it. |
+| Deterministically verified | Focused or integrated local tests prove the contract. |
+| Deployed | The exact release exists in a running environment. |
+| Enabled | That environment’s configuration permits the capability. |
+| Certified | Reviewed evidence exists for the exact provider target. |
+| Monitored | Durable runtime signals, thresholds, ownership, and recovery are active. |
+| Closed beta | Access is limited to approved testers. |
+| Sandbox | The state machine runs without the claimed real-world effect. |
+| Planned | The capability is not available. |
+
+Missing or stale operational evidence must demote a claim to unproven. It must never promote one.
+
+## Repository-level capability map
+
+| Capability | Strongest repository evidence | Important boundary |
+| --- | --- | --- |
+| Product discovery and refinement | Runtime-wired and locally end-to-end verified | Live model and production outcome rates are separate evidence. |
+| Native cart and reviewed checkout | Runtime-wired and locally end-to-end verified | One store per checkout; stale facts require renewed review. |
+| Buyer checkout Flow | Implemented and locally verified; documented closed-beta activation | Current asset, flag, device, fallback, and exact-target state require protected live verification. |
+| Payment initiation and confirmation | Implemented with signed callback and value checks | General real-money proof and monitoring remain exact-target gates. |
+| Delivery quote, booking, and tracking | Implemented with outbox/callback recovery | Public live fulfilment needs exact provider evidence and recovery drills. |
+| Order tracking, reviews, returns, support | Runtime-wired and locally verified | Private storage and operational response need exact-target/SLO evidence. |
+| Seller workspace, catalogue, and fulfilment | Runtime-wired and locally verified | Production funnel and UI/device evidence remain separate. |
+| Settlement and immutable ledger | Implemented and locally verified | Accounting capability does not itself move money. |
+| Refund and payout execution | Implemented behind kill switches | Requires funded, enabled, certified, reconciled target; sandbox proves no real movement. |
+| Privacy intake and completion guard | Implemented and locally verified | Full deletion, anonymisation, legal hold, and provider fulfilment remain open. |
+| Retention features | Implemented behind independent flags | Alerts/personalisation need privacy, consent, template, target, opt-out, and reconciliation gates. |
+| Platform replay and quality loop | Runtime-wired for supported WhatsApp routes | Production-wide lifecycle telemetry and general outcome SLOs remain incomplete. |
+| Public engineering documentation | Generated and structurally validated | Capability truth is not yet generated from one shared registry. |
+
+## The current reliability programme
+
+The latest systemic audit identified eight cross-cutting slices. SPR-00, the fail-closed privacy terminal-state containment, is complete. The remaining direction is:
+
+1. SPR-01: execute and prove cross-domain privacy fulfilment.
+2. SPR-02: bind each journey outcome to exact executable scenarios and assertions.
+3. SPR-03: emit durable lifecycle and recovery telemetry from real journeys.
+4. SPR-04: create one capability and deployment-profile truth registry.
+5. SPR-05: close exact-target operational evidence.
+6. SPR-06: add continuous financial and provider scanners.
+7. SPR-07: extract journey adapters behind outcome and parity contracts.
+
+These slices add enforceable proof around the current architecture. They do not replace the deterministic commerce core.
+
+## Deferred product work
+
+Product roadmap placement does not make a capability marketable.
+
+### Seller operations and monetisation
+
+- richer photo/voice catalogue drafting;
+- merchant teams and permissions;
+- seller analytics and low-stock alerts;
+- broadcasts, templates, consent, and campaign measurement;
+- subscriptions, transaction fees, invoices, and statements.
+
+### Marketplace expansion
+
+- wishlists;
+- gifts;
+- negotiation;
+- supplier discovery;
+- geospatial discovery.
+
+Each item needs its own outcome, authority, failure handling, evidence, promotion, and public-claim gate.
+
+## Known documentation limitation
+
+Capability state is still represented in several places: environment flags, certification records, health responses, AGENTS handoff prose, product contracts, and the public portal.
+
+This rewrite removes the worst architectural contradictions by separating current concepts from dated history. The durable fix is a versioned registry that can generate status tables for each audience and validate forbidden promotions.
+
+Until then:
+
+- use source and tests for repository behavior;
+- use protected runtime evidence for deployment state;
+- state evidence level and date for live claims;
+- keep public wording conservative;
+- update all affected status surfaces in one change.
+
+## Where to go next
+
+- Product behavior: [Neo user journey](../NEO_USER_JOURNEY.md)
+- Product scope: [Neo specification](../NEO_SPEC.md)
+- Public wording: [Outcome messaging](../NEO_OUTCOME_MESSAGING.md)
+- Production procedure: [Deployment](../DEPLOY_COOLIFY.md)
+- Provider proof: [Certification runbook](../PROVIDER_CERTIFICATION.md)
+- Open systemic work: [Systemic reliability audit](../audits/neo-systemic-product-reliability-audit.md)

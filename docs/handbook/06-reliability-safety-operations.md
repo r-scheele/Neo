@@ -1,0 +1,221 @@
+# 6. Reliability, safety, and operations
+
+Neo assumes that messages duplicate, networks time out, users return later, prices change, providers disagree, and workers restart. Reliability is part of the product contract.
+
+## Durable inbox
+
+Provider callbacks are verified and stored before asynchronous work begins.
+
+The inbox records event type, provider identity, conversation or aggregate key, occurrence and receipt order, redacted payload, status, attempts, lease, and failure state.
+
+Duplicate provider events converge on the existing record. A worker crash does not erase the callback.
+
+## Transactional outbox
+
+When a domain transaction needs an external effect, it stores an outbox command before provider delivery.
+
+This solves the “provider succeeded, database rolled back” problem. The database contains the intent and stable key before the network call.
+
+Outbox states distinguish:
+
+- pending;
+- processing;
+- retry;
+- reconciling;
+- completed;
+- dead letter;
+- cancelled.
+
+## Retry versus reconciliation
+
+Not every failure is safe to retry.
+
+| Outcome | Response |
+| --- | --- |
+| Definitive transient failure | Retry with bounded backoff and jitter |
+| Definitive permanent failure | Dead-letter or fail with an owned recovery path |
+| Unknown outcome | Reconcile by callback, status lookup, or operator evidence |
+| Duplicate request | Return the current result |
+
+A timeout after sending a courier booking may mean the courier accepted it. Blind retry could book twice. Reconciliation asks what actually happened.
+
+## Ordering and concurrency
+
+PostgreSQL provides:
+
+- `FOR UPDATE SKIP LOCKED` worker claims;
+- leases for crash recovery;
+- per-conversation advisory locks;
+- optimistic state versions;
+- business-subject locks for inventory, privacy, payout, and other sensitive transitions;
+- unique constraints for one-time identities and active records.
+
+Late conversation events are preserved but write-ineligible. A fresh confirmation is required when old context may no longer be valid.
+
+## Idempotency layers
+
+Idempotency is not one global token. Neo binds it at the level where duplication matters:
+
+- provider event identity for callbacks;
+- event and response sequence for WhatsApp sends;
+- order/payment attempt for payment initialization;
+- accepted quote for courier booking;
+- logical payout attempt for transfers;
+- pending action and payload digest for user confirmation;
+- owned subject for carts, reviews, support, and retention actions.
+
+Each layer answers: “What real-world effect must happen at most once?”
+
+## Authentication and authorization
+
+### Identity anchors
+
+WhatsApp phone identity anchors buyer and seller conversation state. Protected web access uses Neo-owned one-time challenges and signed, HTTP-only sessions.
+
+Buyer, seller, creator, and admin sessions are scoped separately.
+
+### Ownership
+
+Authorization is derived from backend relationships:
+
+- buyer to order;
+- seller to merchant and store;
+- creator to campaign and attribution;
+- operator role to protected queue;
+- actor to pending action and subject.
+
+A URL parameter, model claim, or form field cannot establish ownership.
+
+### Web controls
+
+Authenticated state-changing web requests use session-bound CSRF tokens. Sensitive operations require the correct role and, where designed, step-up or protected provider ceremonies.
+
+## Secrets and private data
+
+- Webhook signatures use the exact raw body.
+- Credentials remain environment secrets.
+- Card PAN, CVV, PIN, OTP, and bank login are never collected by Neo chat.
+- Ordinary chat must not collect BVN or NIN.
+- Seller NIN may enter only through the signed, encrypted, specifically approved Flow and is purged after terminal processing.
+- Private evidence remains in protected object storage and is never echoed into WhatsApp.
+- Replay, logs, health, and public docs are redacted.
+
+## Provider certification
+
+An adapter proves that Neo can speak a provider’s protocol. Certification proves that one exact deployed target was deliberately tested and reviewed.
+
+Certification binds:
+
+- environment;
+- capability;
+- provider and adapter version;
+- credential rotation label;
+- callback URL;
+- evidence time;
+- required drills;
+- rollback and recovery.
+
+Expired, revoked, missing, or mismatched evidence must fail closed. A sandbox run cannot certify real money or courier movement.
+
+Use [Provider certification](../PROVIDER_CERTIFICATION.md) for the procedure.
+
+## Kill switches and deployment profiles
+
+Independent flags control dialogue policy, grounded responses, buyer Flow, retention features, automated writes, refunds, payouts, and closed-beta lanes.
+
+Flags are safety controls, but too many unowned combinations can create different products. The current reliability programme calls for a small registry of supported profiles and parity scenarios.
+
+Until that registry exists:
+
+- verify the exact environment values for an operational claim;
+- test the changed flag-on and flag-off paths;
+- keep public wording conservative;
+- treat repository defaults and production configuration as different facts.
+
+## Observability
+
+Neo has structured logs, process-local counters, queue state, quality records, audit evidence, replay envelopes, support SLAs, provider certification, and financial reconciliation records.
+
+The remaining gap is one production-wide durable lifecycle and outcome model. Platform Core defines correlated telemetry contracts, but the current runtime does not yet emit complete end-to-end journey events and SLOs across restarts.
+
+Do not interpret a green test suite as proof of production completion, abandonment, or recovery rates.
+
+## Health surfaces
+
+- `/health`: process liveness and bounded public-safe status;
+- `/ready`: database-backed readiness;
+- `/health/queues`: durable queue counts;
+- `/health/providers`: safe provider/certification view with known limitations.
+
+Health responses deliberately omit secrets, private evidence, customer data, and provider payloads.
+
+## Testing strategy
+
+### Pure tests
+
+Use for parsers, policy, allocation, state transitions, response composition, and validation.
+
+### Service integration tests
+
+Use PostgreSQL to prove ownership, constraints, transactions, idempotency, callbacks, and audits.
+
+### Concurrency tests
+
+Use multiple connections to prove one-time claims, locks, races, and convergence.
+
+### Journey tests
+
+Prove the user-visible path, domain state, effects, surface, and failure recovery together.
+
+### Assistant benchmark
+
+Recorded planner output runs through the real conversation runtime. It must produce the expected state/tool/response behavior and zero unintended writes.
+
+### Live checks
+
+Live model and provider checks are costed, side-effectful, and exact-target. They are not routine substitutes for deterministic gates.
+
+## Baseline release gate
+
+```sh
+npm run env:check
+npm run typecheck
+npm run docs:check
+npm test
+npm run ai:benchmark:baseline
+npm audit --omit=dev
+git diff --check
+```
+
+Run the smallest focused test after each meaningful change, then the complete gate before release.
+
+## Deployment and rollback
+
+Neo’s Docker image runs as a non-root Node 24 process. Coolify may route all four hostnames to one container.
+
+Database migrations are forward-only. Application rollback is safe only when the older release understands the current schema and durable queue payloads.
+
+If a release can create an external effect:
+
+1. disable the relevant kill switch;
+2. inspect ambiguous commands;
+3. reconcile provider and Neo state;
+4. roll back the application only after the queue/state boundary is understood.
+
+Never point the runtime back to the historical SQLite file after PostgreSQL has accepted writes.
+
+## Incident thinking
+
+Start from the durable boundary closest to the symptom:
+
+| Symptom | First evidence |
+| --- | --- |
+| Buyer received no reply | Inbox event, conversation lock, decision, WhatsApp outbox |
+| Duplicate message | Provider event identity and WhatsApp command key |
+| Payment not confirmed | Callback receipt, reference/amount/currency/order checks |
+| Delivery unclear | Quote/booking command, callback, tracking events, reconciliation |
+| Payout blocked | Recipient, released balance, kill switch, certification, reconciliation case |
+| Wrong response | Decision trace, typed tool facts, grounded composition, replay |
+| Privacy appears complete | Category assessment and executable fulfilment evidence |
+
+Next: [How to extend Neo](07-extending-neo.md).

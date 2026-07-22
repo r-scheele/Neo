@@ -1,10 +1,12 @@
 # Neo Conversational Execution Platform Extraction Plan
 
+> **Completed programme / decision record.** PX-00 through PX-14 are complete. This file preserves the extraction sequence and compatibility gates; it does not describe active work. Read [System architecture](handbook/02-system-architecture.md) for the current Platform Core and Commerce boundary.
+
 **Status:** Core extraction complete; non-Commerce business domains deliberately not implemented
-**Source of truth:** the completed Conversational Execution Platform architecture audit supplied with the implementation brief, revalidated against the repository before each slice
+**Historical source:** the completed Conversational Execution Platform architecture audit supplied with the implementation brief, revalidated against the repository before each slice
 **Compatibility rule:** preserve the current Commerce runtime, PostgreSQL records, replay envelopes, benchmark results, and provider isolation while ownership moves behind typed contracts
 **Current slice:** none — PX-00 through PX-14 are complete
-**Next slice:** return to the highest-priority incomplete finding in the read-first architecture audit
+**Next slice:** none; current work returns to the systemic reliability audit
 
 ## Purpose
 

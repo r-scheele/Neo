@@ -2,7 +2,7 @@
 
 Provider certification is a production safety gate, not a normal test command. It records immutable evidence from a deliberate deployed drill and enables only the exact environment, capability, adapter version, credential rotation, and callback URL that was tested. Deterministic CI tests prove the gate; they cannot certify a deployment.
 
-Phase 4.6 is not complete until every provider capability selected for production has passed its credentialed drill. Neo currently has no live payout adapter, so payout certification and `PAYOUT_TRANSFERS_ENABLED=true` remain unavailable.
+Phase 4.6 is not complete until every provider capability selected for production has passed its credentialed drill. A Paystack payout adapter is implemented, but its exact funded production target is not yet certified; `PAYOUT_TRANSFERS_ENABLED=true` therefore remains unavailable outside an explicitly approved and fully gated beta lane.
 
 ## Safety boundary
 
@@ -187,7 +187,7 @@ Payment/refund and logistics fixture values are bounded. A provider action failu
 
 Safe automated reads cannot prove deployed callback routing/signatures, duplicate delivery, command retry, ambiguous outcomes, reconciliation convergence, a controlled outage, or rollback. Those checks remain `failed` with `manualRequired=true`; a successful API response alone never changes them to passed. After the operations owner reviews provider dashboards and Neo inbox/outbox/reconciliation records, an exact-target observation file may be merged with `--observations-file=/secure/path/reviewed-observations.json`. It must declare `live: true`, repeat the canary output's complete `target`, identify `reviewedBy` and `sourceReference`, and provide unique applicable checks with timestamps. A target mismatch or duplicate check is rejected.
 
-Only an output with `summary.readyToRecord=true` is eligible to produce a passed certification that enables the exact capability. A complete failed run may be recorded for audit, but it receives no expiry and cannot enable anything. The recorder itself makes no provider calls and independently rejects missing, stale, or cross-target `capability`/`target` evidence instead of replacing those fields with current configuration. Payout remains blocked without a live adapter, and courier booking remains manual until the selected provider supplies a tested cancellation/cleanup contract.
+Only an output with `summary.readyToRecord=true` is eligible to produce a passed certification that enables the exact capability. A complete failed run may be recorded for audit, but it receives no expiry and cannot enable anything. The recorder itself makes no provider calls and independently rejects missing, stale, or cross-target `capability`/`target` evidence instead of replacing those fields with current configuration. The Paystack payout adapter is implemented, but payout remains blocked until its exact deployed target is deliberately enabled, certified, and reconciled. Courier booking remains limited to the selected closed-beta boundary until its exact target and cancellation/cleanup procedure are certified.
 
 ## Record, inspect, and revoke
 

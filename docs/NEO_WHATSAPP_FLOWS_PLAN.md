@@ -1,6 +1,6 @@
 # Neo WhatsApp Flows Plan
 
-**Status:** Production implementation complete for the image-backed checkout/identity/media slice and native return/tracking fallbacks; Meta assets and live provider targets remain separately gated
+**Status:** Implementation ledger. `buyer_checkout@1` is documented as published and closed-beta enabled; delivery, payment-method, seller-identity, and other assets remain independently gated. Repository prose does not prove current deployed state or complete exact-target certification.
 **Date:** 18 July 2026
 **Objective:** Make short, structured buyer and seller tasks Flow-first while retaining web for persistent workspaces, shareable pages, desktop use, complex operations, and protected provider-hosted steps.
 

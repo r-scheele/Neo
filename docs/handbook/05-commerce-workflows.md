@@ -1,0 +1,247 @@
+# 5. Commerce workflows
+
+Conversation helps a person move through a workflow. Domain services decide whether the workflow may change state.
+
+This chapter explains the main commerce lifecycles and why their boundaries exist.
+
+## Catalogue and inventory
+
+### Problem
+
+A product page is useful only when its seller, publication state, variant, price, and stock are current.
+
+### Neo’s solution
+
+`src/catalog.ts` owns products, variants, public search, seller catalogue reads, publication, and inventory changes.
+
+Discovery returns only published, active, currently available variants. Search facts are backend results, not model knowledge.
+
+Inventory uses an append-only ledger. Reservations, releases, dispatches, returns, and manual adjustments record deltas rather than rewriting history.
+
+### Why append-only inventory
+
+If a quantity is simply overwritten, Neo cannot explain why stock changed or compensate safely after cancellation. A ledger preserves cause and actor.
+
+### Publication boundary
+
+A seller draft is private work. Publication is a separate action.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Draft
+    Draft --> Review: Required fields and image ready
+    Review --> Draft: Edit or keep
+    Review --> PublishConfirmation: Publish
+    PublishConfirmation --> Published: Confirm current product, price, and stock
+    PublishConfirmation --> Draft: Cancel or stale checkpoint
+    Published --> Hidden: Hide
+    Hidden --> Published: Re-publish after review
+```
+
+Adding an image, saving a form, or typing “publish” outside the current confirmation cannot publish.
+
+## Discovery and offer selection
+
+A normal successful search sends one current Meta product list with the best three to five matches. An explicit request for more options, comparison, or filters may open the signed buyer checkout Flow.
+
+Before checkout, offers may span sellers. Selecting one offer locks the later cart to one store. This avoids pretending that unrelated sellers share one fulfilment and payment contract.
+
+Unsafe or unavailable product images fall back to the Neo placeholder. Image availability never changes price, stock, or selection authority.
+
+## Cart and checkout
+
+### Problem
+
+Cart review, address entry, delivery quote, order creation, and payment are distinct steps. Combining them makes a data-entry response accidentally authorize an order.
+
+### Neo’s solution
+
+Neo maintains a buyer-owned, versioned, one-store cart. The buyer reviews address, current delivery quote, payment method, and the full total before a separate `Continue to pay` action.
+
+```mermaid
+flowchart LR
+    Search --> Offer["Select offer"]
+    Offer --> Cart["One-store cart"]
+    Cart --> Address["Delivery details"]
+    Address --> Quote["Current quote"]
+    Quote --> Method["Payment method"]
+    Method --> Review["Review only"]
+    Review --> Confirm["Continue to pay"]
+    Confirm --> Pending["Payment-pending order"]
+```
+
+Completing a Flow stages reviewed data. It does not confirm payment or the order.
+
+### Final revalidation
+
+Before creating the pending checkout, Neo re-reads:
+
+- buyer and cart ownership;
+- store and merchant status;
+- product publication;
+- variant price and stock;
+- cart version and quantities;
+- address integrity;
+- delivery provider, fee, service, expiry, and quote binding;
+- payment method support.
+
+A changed fact invalidates the old review and produces a fresh one.
+
+## Order state
+
+The order lifecycle is explicit because payment, seller fulfilment, delivery, cancellation, and refunds have different legal transitions.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PaymentPending
+    PaymentPending --> Paid: Verified provider payment
+    PaymentPending --> Cancelled: Eligible buyer cancellation or expiry
+    Paid --> Accepted: Seller confirmation
+    Accepted --> Preparing
+    Preparing --> ReadyForDispatch
+    ReadyForDispatch --> Dispatched: Confirmed handoff
+    Dispatched --> InTransit: Courier evidence
+    InTransit --> Delivered: Courier evidence
+    Delivered --> Completed: Completion policy
+    Paid --> RefundRequested: Eligible request
+    Delivered --> Disputed: Return or dispute
+    RefundRequested --> Refunded: Verified provider and ledger evidence
+```
+
+Exact statuses in code remain the authority. The diagram emphasizes the main safe path rather than every recovery edge.
+
+## Payment
+
+### Problem
+
+A screenshot, user statement, or provider “success” string is not enough to prove payment.
+
+### Neo’s solution
+
+`src/payments.ts` owns payment initiation, receipt evidence, signed callback processing, manual reconciliation, and refund provider contracts.
+
+Provider confirmation must match:
+
+- provider reference;
+- allowed status;
+- integer minor-unit amount;
+- currency;
+- order ID;
+- order reference.
+
+Uploaded payment evidence is private review material. It never confirms payment by itself.
+
+The buyer receives `Payment confirmed` only after the provider evidence passes. The order is then confirmed and an order-bound tracking action is shown.
+
+### Idempotency
+
+Payment initialization uses a stable key tied to the order and attempt. Duplicate callbacks converge on one event and one legal state.
+
+## Delivery
+
+`src/shipments.ts` owns current quotes, booking commands, shipment state, and tracking events.
+
+Neo never derives delivery speed from catalogue copy or stock. A delivery claim requires a current provider quote with service, fee, window, and expiry.
+
+Courier booking happens after the relevant confirmation and through the provider command boundary. Unknown outcomes reconcile rather than blindly booking again.
+
+Address-change and rescheduling requests in post-purchase support are human-reviewed support subjects. They do not directly mutate a live courier booking.
+
+## Seller fulfilment
+
+Seller order work is intentionally two-stage for consequential transitions.
+
+1. The list is read-only.
+2. Order detail shows the current valid action.
+3. Neo displays the exact order and effect.
+4. The seller confirms the current action.
+5. The service rechecks merchant ownership and order state.
+6. The transition and audit evidence are written once.
+
+Examples include accepting a paid order, dispatching, and completing fulfilment.
+
+## Reviews, returns, and disputes
+
+A review requires a verified buyer, an owned delivered or completed order, and the one-review rule.
+
+A return or dispute binds one owned order, current eligibility, issue, claim, and private evidence. WhatsApp can collect a bounded issue, description, and file. The protected web surface remains the authorized viewer and operations workspace.
+
+Sensitive media is never echoed into chat. The database stores protected metadata and ownership; the bytes remain in private storage.
+
+## Human support
+
+`src/support.ts` owns support cases, events, assignment, SLA metadata, transcript checkpoint, and resume state.
+
+When a case opens:
+
+- automation pauses for the conversation;
+- new messages append to the case;
+- an operator owns assignment and resolution;
+- only an authorized resume reactivates automation;
+- the relevant workflow checkpoint is preserved.
+
+Support is a workflow boundary, not a message tag.
+
+## Privacy
+
+Privacy intake is confirmation-bound and idempotent. `src/privacy.ts` records requests and append-only category assessments.
+
+The default-on fulfilment guard prevents an incomplete request from becoming `completed`. It can remain `fulfilment_blocked` with safe category reasons.
+
+This containment is not full deletion. Cross-domain anonymisation, legal holds, provider fulfilment, and executable postconditions remain open work.
+
+## Settlement and financial ledger
+
+### Problem
+
+The buyer’s total is not automatically the seller’s payout. Money may belong to the merchant, creator, courier, Neo, or provider, and later refunds can reverse the original allocation.
+
+### Neo’s solution
+
+`src/finance/settlement-policy.ts` owns immutable policy `platform-collected-ngn-v1`. `src/finance/ledger.ts` records balanced journal transactions.
+
+```mermaid
+flowchart LR
+    Capture["Provider-confirmed capture"] --> Allocation["Versioned allocation"]
+    Allocation --> Merchant["Merchant payable"]
+    Allocation --> Creator["Creator payable"]
+    Allocation --> Courier["Courier payable"]
+    Allocation --> Neo["Neo revenue and PSP cost"]
+    Merchant --> Hold["Held until completion and risk checks"]
+    Creator --> Hold
+    Hold --> Available["Released balance"]
+    Available --> Transfer["Certified payout attempt"]
+```
+
+Every journal balances. Corrections use reversals or compensating entries rather than mutation.
+
+### Refunds and chargebacks
+
+Refunds, reversals, and chargebacks trace back to the original allocation. Neo can place holds, create reserves, freeze payouts, record negative balances, and offset future settlements without rewriting old journals.
+
+### Payouts
+
+A payout requires:
+
+- consented, provider-backed recipient verification;
+- operations review and any cooling period;
+- funded and released owner balance;
+- no blocking reconciliation case;
+- exact policy and provider bounds;
+- enabled kill switch and certified target;
+- terminal provider evidence before the ledger records completion.
+
+An implemented adapter does not mean payouts are enabled or certified.
+
+## Retention and post-purchase
+
+Retention capabilities remain Commerce features behind independent flags.
+
+- Purchase history and item-name tracking are core buyer reads.
+- Reorder revalidates the old order and creates only a new cart.
+- Seller attention is an authoritative projection, not a second work database.
+- Saved intents do not authorize purchases.
+- Alerts require purpose-specific consent, quiet hours, frequency limits, approved templates, exact-target certification, opt-out, and reconciliation.
+- Personalisation cannot override the current explicit request or infer sensitive traits.
+
+Next: [Reliability, safety, and operations](06-reliability-safety-operations.md).
