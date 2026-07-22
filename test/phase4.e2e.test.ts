@@ -37,7 +37,7 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
         },
         body: new URLSearchParams({
           csrfToken,
-          intent: "create_publish",
+          intent: "create_draft",
           title: "Phase Four Dress",
           category: "fashion",
           description: "Ready-to-wear dress for weekend events.",
@@ -50,11 +50,28 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
       });
 
       assert.equal(createProductResponse.status, 303);
-      assert.equal(createProductResponse.headers.get("location"), "/seller/catalogue");
+      assert.equal(createProductResponse.headers.get("location"), "/seller/catalogue?notice=draft_saved");
 
       const product = await db.queryOne<{ id: string; status: string }>("SELECT id, status FROM products WHERE title = $1", ["Phase Four Dress"]);
       assert.ok(product);
-      assert.equal(product.status, "published");
+      assert.equal(product.status, "draft");
+      const publicationReview = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "review_publish", productId: product.id }),
+      });
+      const publicationBody = await publicationReview.text();
+      const publicationToken = publicationBody.match(/name="publicationToken" value="([^"]+)"/)?.[1];
+      assert.equal(publicationReview.status, 200);
+      assert.ok(publicationToken);
+      const publishResponse = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "publish", productId: product.id, publicationToken }),
+        redirect: "manual",
+      });
+      assert.equal(publishResponse.status, 303);
+      assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM products WHERE id = $1", [product.id]))?.status, "published");
 
       const refreshedDashboardResponse = await fetch(`${baseUrl}/seller`, { headers: { cookie } });
       const refreshedDashboardBody = await refreshedDashboardResponse.text();
@@ -97,9 +114,29 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
 
       assert.equal(ordersResponse.status, 200);
       assert.match(ordersBody, new RegExp(order.orderNumber));
-      assert.match(ordersBody, /Confirm stock/);
+      assert.match(ordersBody, /View detail/);
 
-      for (const intent of ["confirm_stock", "mark_preparing", "mark_ready", "request_dispatch", "confirm_dispatch"]) {
+      const orderDetailResponse = await fetch(`${baseUrl}/seller/orders/${order.orderNumber}`, { headers: { cookie } });
+      const orderDetailBody = await orderDetailResponse.text();
+      assert.match(orderDetailBody, /Accept order/);
+      const acceptanceReview = await fetch(`${baseUrl}/seller/orders/${order.orderNumber}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "accept_order" }),
+      });
+      const acceptanceBody = await acceptanceReview.text();
+      const acceptanceToken = acceptanceBody.match(/name="acceptanceToken" value="([^"]+)"/)?.[1];
+      assert.equal(acceptanceReview.status, 200);
+      assert.ok(acceptanceToken);
+      const acceptanceResponse = await fetch(`${baseUrl}/seller/orders/${order.orderNumber}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "confirm_stock", acceptanceToken }),
+        redirect: "manual",
+      });
+      assert.equal(acceptanceResponse.status, 303);
+
+      for (const intent of ["mark_preparing", "mark_ready", "request_dispatch"]) {
         const actionResponse = await fetch(`${baseUrl}/seller/orders/${order.orderNumber}`, {
           method: "POST",
           headers: {
@@ -113,6 +150,21 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
         assert.equal(actionResponse.status, 303);
         assert.equal(actionResponse.headers.get("location"), `/seller/orders/${order.orderNumber}`);
       }
+
+      const dispatchReviewResponse = await fetch(`${baseUrl}/seller/orders/${order.orderNumber}`, { headers: { cookie } });
+      const dispatchReviewBody = await dispatchReviewResponse.text();
+      const dispatchToken = dispatchReviewBody.match(/name="dispatchToken" value="([^"]+)"/)?.[1];
+      assert.equal(dispatchReviewResponse.status, 200);
+      assert.ok(dispatchToken);
+      assert.match(dispatchReviewBody, new RegExp(`Review the delivery details before dispatching order ${order.orderNumber}`));
+      const dispatchResponse = await fetch(`${baseUrl}/seller/orders/${order.orderNumber}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "confirm_dispatch", dispatchToken }),
+        redirect: "manual",
+      });
+      assert.equal(dispatchResponse.status, 303);
+      assert.equal(dispatchResponse.headers.get("location"), `/seller/orders/${order.orderNumber}`);
 
       const processedOrder = await getOrder(db, order.id);
       const shipment = await shipmentForOrder(db, order.id);
@@ -131,8 +183,23 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
       const customersBody = await customersResponse.text();
 
       assert.equal(customersResponse.status, 200);
-      assert.match(customersBody, /Follow-ups/);
+      assert.match(customersBody, /Customers/);
       assert.match(customersBody, new RegExp(order.orderNumber));
+
+      const followUpReview = await fetch(`${baseUrl}/seller/customers`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie,
+        },
+        body: new URLSearchParams({ intent: "review_follow_up", buyerId: order.buyerId, csrfToken, template: "thank_you" }),
+      });
+      const followUpReviewBody = await followUpReview.text();
+      const followUpToken = followUpReviewBody.match(/name="followUpToken" value="([^"]+)"/)?.[1];
+      assert.equal(followUpReview.status, 200);
+      assert.ok(followUpToken);
+      assert.match(followUpReviewBody, /Review the recipient and message before sending/);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'"))?.count, 0);
 
       const followUpResponse = await fetch(`${baseUrl}/seller/customers`, {
         method: "POST",
@@ -140,7 +207,7 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
           "content-type": "application/x-www-form-urlencoded",
           cookie,
         },
-        body: new URLSearchParams({ buyerId: order.buyerId, csrfToken, template: "thank_you" }),
+        body: new URLSearchParams({ intent: "confirm_follow_up", buyerId: order.buyerId, csrfToken, template: "thank_you", followUpToken }),
         redirect: "manual",
       });
       const outbound = await db.queryOne<{ provider: string; status: string; canonical_payload_json: string }>(

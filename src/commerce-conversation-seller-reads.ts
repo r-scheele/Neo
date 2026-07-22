@@ -186,6 +186,9 @@ export const COMMERCE_SELLER_READ_RUNTIME = defineDomainReadRuntime<
         || !Number.isInteger(draft.price) || draft.price! <= 0 || !Number.isInteger(draft.stock) || draft.stock! < 0)) {
         return { status: "blocked", blocker: "seller_product_checkpoint_invalid" };
       }
+      if (draft.publishConfirmationFor !== undefined && !draft.publishConfirmationFor.trim()) {
+        return { status: "blocked", blocker: "seller_product_checkpoint_invalid" };
+      }
       const fact: SellerProductDraftToolFact = {
         authorization: seller.authorization,
         merchantId: seller.merchant.id,
@@ -196,12 +199,14 @@ export const COMMERCE_SELLER_READ_RUNTIME = defineDomainReadRuntime<
         draft: {
           step: draft.step,
           ...(draft.checkpointId ? { checkpointId: draft.checkpointId } : {}),
+          ...(draft.publishConfirmationFor ? { publishConfirmationFor: draft.publishConfirmationFor } : {}),
           ...(draft.title ? { title: draft.title } : {}),
           ...(draft.category ? { category: draft.category } : {}),
           ...(draft.description ? { description: draft.description } : {}),
           ...(draft.price !== undefined ? { price: draft.price } : {}),
           ...(draft.stock !== undefined ? { stock: draft.stock } : {}),
           ...(draft.imageUrl ? { imageUrl: draft.imageUrl } : {}),
+          ...(draft.pendingImageUrl ? { pendingImageUrl: draft.pendingImageUrl } : {}),
         },
       };
       context.sellerProductContext = { merchant: seller.merchant, store, draft: fact };

@@ -18,6 +18,7 @@ import {
   createMockWhatsAppSignature,
   createMetaWhatsAppProvider,
   createOpenAiConversationPlanner,
+  ensureWhatsAppShipmentMilestone,
   getChatSession,
   ingestWhatsAppWebhook,
   isMetaWhatsAppNonMessageWebhook,
@@ -267,7 +268,8 @@ test("buyer can attach a WhatsApp payment document without the receipt being tre
     });
     const result = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), provider, uploadStorage, identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY });
     assert.equal(result.session.state, "buyer_payment_receipt_pending_review");
-    assert.match(result.outboundMessage?.body ?? "", /evidence only.*remains unconfirmed/i);
+    assert.equal(result.outboundMessage?.body, "Your payment evidence was received securely. We’ll update you after it has been checked.");
+    assert.equal((result.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } }).interactive?.buttons?.[0]?.title, "View payment status");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payment_receipts WHERE payment_id = $1", [payment.id]))?.count, 1);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM payments WHERE id = $1", [payment.id]))?.status, "pending");
     assert.equal(stored.size, 1);
@@ -1146,7 +1148,7 @@ test("inbound WhatsApp webhook is persisted", async () => {
     assert.equal(result.message.providerMessageId, "wa-message-1");
     assert.equal(result.message.body, "Hello");
     assert.equal(result.message.parsedIntent, "unknown");
-    assert.match(result.outboundMessage?.body ?? "", /I’m Neo\. I can help you shop, sell, or track an order\. What would you like to do\?/);
+    assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
     assert.equal(events.length, 2);
     assert.equal(await webhookEventCount(db), 1);
   });
@@ -1180,14 +1182,38 @@ test("natural greeting variants receive the friendly commerce introduction", asy
 
       assert.equal(result.session.currentIntent, "unknown");
       assert.equal(result.session.state, "new");
-      assert.match(result.outboundMessage?.body ?? "", /I’m Neo\. I can help you shop, sell, or track an order\. What would you like to do\?/);
+      assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
       assert.equal(result.outboundMessage?.messageType, "interactive");
-      assert.deepEqual(interactive?.interactive?.buttons?.map((button) => button.id), ["Shop products", "Sell a product", "Track order"]);
+      assert.deepEqual(interactive?.interactive?.buttons?.map((button) => button.id), ["Find a product", "Sell on Neo"]);
     });
   }
 });
 
-test("idle greetings rotate deterministically while keeping the main commerce menu", async () => {
+test("buyer entry buttons route deterministically without planner help", async () => {
+  await withWhatsAppDb(async (db) => {
+    const planner: ConversationPlanner = {
+      name: "entry-buttons-must-bypass-planner",
+      plan() {
+        throw new Error("entry buttons must not invoke the planner");
+      },
+    };
+    const find = await ingestMockWhatsApp(db, "buyer-entry-find", "Find a product", "+2348011111123", {
+      conversationPlanner: planner,
+    });
+    const sell = await ingestMockWhatsApp(db, "buyer-entry-sell", "Sell on Neo", "+2348011111124", {
+      conversationPlanner: planner,
+    });
+    const seller = await findUserByPhoneNumber(db, "+2348011111124");
+
+    assert.equal(find.session.state, "buyer_discovery_search");
+    assert.equal((find.outboundMessage?.rawPayload as { interactive?: { type?: string } } | undefined)?.interactive?.type, "list");
+    assert.equal(sell.session.state, "seller_workspace_ready");
+    assert.ok(seller);
+    assert.ok(await merchantForOwner(db, seller.id));
+  });
+});
+
+test("idle greetings repeat the short buyer entry without a menu dump", async () => {
   await withWhatsAppDb(async (db) => {
     const phone = "+2348011111122";
     const first = await ingestMockWhatsApp(db, "idle-greeting-1", "Good afternoon, Neo", phone);
@@ -1195,17 +1221,17 @@ test("idle greetings rotate deterministically while keeping the main commerce me
     const third = await ingestMockWhatsApp(db, "idle-greeting-3", "How you dey, Neo?", phone);
     const buttonIds = (result: typeof first) => ((result.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.id);
 
-    assert.match(first.outboundMessage?.body ?? "", /^Good afternoon!/);
-    assert.notEqual(first.outboundMessage?.body, second.outboundMessage?.body);
-    assert.notEqual(second.outboundMessage?.body, third.outboundMessage?.body);
-    assert.deepEqual(buttonIds(first), ["Shop products", "Sell a product", "Track order"]);
-    assert.deepEqual(buttonIds(second), ["Shop products", "Sell a product", "Track order"]);
-    assert.deepEqual(buttonIds(third), ["Shop products", "Sell a product", "Track order"]);
+    assert.equal(first.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
+    assert.equal(second.outboundMessage?.body, first.outboundMessage?.body);
+    assert.equal(third.outboundMessage?.body, first.outboundMessage?.body);
+    assert.deepEqual(buttonIds(first), ["Find a product", "Sell on Neo"]);
+    assert.deepEqual(buttonIds(second), ["Find a product", "Sell on Neo"]);
+    assert.deepEqual(buttonIds(third), ["Find a product", "Sell on Neo"]);
     assert.equal((third.session.metadata as { presentation?: { greetingSequence?: number } }).presentation?.greetingSequence, 3);
   });
 });
 
-test("context-aware greetings vary while preserving an active checkout confirmation", async () => {
+test("returning to an active checkout shows one refreshed recap with continue and task cancellation", async () => {
   await withWhatsAppDb(async (db) => {
     const fixture = await stageNativeCheckout(db);
     const originalMetadata = fixture.staged.session.metadata as { buyerDiscovery?: { pendingActionId?: string } };
@@ -1231,7 +1257,7 @@ test("context-aware greetings vary while preserving an active checkout confirmat
       body: "How far?",
     });
     const duplicate = await fixture.ingest(firstEvent);
-    const firstButtons = (first.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const firstButtons = (first.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
     const secondMetadata = second.session.metadata as {
       presentation?: { greetingSequence?: number };
       buyerDiscovery?: { pendingActionId?: string };
@@ -1246,13 +1272,12 @@ test("context-aware greetings vary while preserving an active checkout confirmat
     assert.equal(second.session.currentIntent, fixture.staged.session.currentIntent);
     assert.equal(secondMetadata.buyerDiscovery?.pendingActionId, originalMetadata.buyerDiscovery?.pendingActionId);
     assert.equal(secondMetadata.presentation?.greetingSequence, 2);
-    assert.match(first.outboundMessage?.body ?? "", /good morning/i);
-    assert.match(first.outboundMessage?.body ?? "", /continue where you left off/i);
-    assert.notEqual(first.outboundMessage?.body, second.outboundMessage?.body);
-    assert.deepEqual(firstButtons.map((button) => button.id), [
-      `confirm_order:${fixture.action?.id}:${fixture.action?.payload_digest}`,
-      `dismiss_checkout:${fixture.action?.id}`,
-    ]);
+    assert.match(first.outboundMessage?.body ?? "", /Welcome back/i);
+    assert.match(first.outboundMessage?.body ?? "", /reviewing an order from/i);
+    assert.match(first.outboundMessage?.body ?? "", /Price, stock, and the delivery quote still match/i);
+    assert.equal(first.outboundMessage?.body, second.outboundMessage?.body);
+    assert.deepEqual(firstButtons.map((button) => button.id), ["Continue current task", "Cancel this task"]);
+    assert.deepEqual(firstButtons.map((button) => button.title), ["Continue", "Cancel this task"]);
     assert.deepEqual(JSON.parse(firstDecision?.required_tools_json ?? "[]"), []);
     assert.deepEqual((JSON.parse(firstDecision?.tool_results_json ?? "{}") as { executed?: string[] }).executed, []);
     assert.deepEqual({
@@ -1279,6 +1304,31 @@ test("context-aware greetings vary while preserving an active checkout confirmat
       orders: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count,
       payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
     }, countsBefore);
+
+    const continued = await fixture.ingest({
+      eventId: "active-checkout-continue",
+      providerMessageId: "active-checkout-continue",
+      fromPhoneNumber: fixture.buyerPhone,
+      messageType: "interactive",
+      body: firstButtons[0]!.id,
+    });
+    const continuedButtons = (continued.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.equal(continued.session.state, "buyer_order_confirmation_pending");
+    assert.deepEqual(continuedButtons.map((button) => button.title), ["Confirm order", "Cancel"]);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, countsBefore.orders);
+
+    const cancelled = await fixture.ingest({
+      eventId: "active-checkout-cancel-task",
+      providerMessageId: "active-checkout-cancel-task",
+      fromPhoneNumber: fixture.buyerPhone,
+      messageType: "interactive",
+      body: firstButtons[1]!.id,
+    });
+    assert.equal(cancelled.session.state, "buyer_goal_abandoned");
+    assert.match(cancelled.outboundMessage?.body ?? "", /Cancelled this unfinished checkout and stopped only this shopping task/i);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [fixture.action!.id]))?.status, "cancelled");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, countsBefore.orders);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, countsBefore.payments);
   });
 });
 
@@ -1302,11 +1352,11 @@ test("greetings preserve seller draft, seller order, and paused support workflow
 
     assert.equal(draft.session.state, "product_creation_confirm");
     assert.equal(draftGreeting.session.state, "product_creation_confirm");
-    assert.deepEqual(draftButtons.map((button) => button.id), ["publish", "edit details"]);
+    assert.deepEqual(draftButtons.map((button) => button.id), ["publish", "edit details", "keep as draft"]);
     assert.match(draftGreeting.outboundMessage?.body ?? "", /continue where you left off|current step is still ready/i);
     assert.match(draftGreeting.outboundMessage?.body ?? "", /Indigo Ankara Dress/i);
 
-    const published = await ingestMockWhatsApp(db, "greeting-workflow-product-publish", "publish", sellerPhone, {
+    const published = await confirmDraftPublication(db, "greeting-workflow-product-publish", sellerPhone, {
       intent: "product_creation",
       roleContext: "seller",
     });
@@ -1342,7 +1392,7 @@ test("greetings preserve seller draft, seller order, and paused support workflow
   });
 });
 
-test("WhatsApp data deletion requests are durable, audited, and idempotent", async () => {
+test("WhatsApp data deletion is explicitly confirmed, durable, status-trackable, and idempotent", async () => {
   await withWhatsAppDb(async (db) => {
     const phoneNumber = "+2348011111111";
     const first = await ingestMockWhatsApp(db, "wa-event-privacy-1", "Delete my Neo data", phoneNumber, {
@@ -1351,36 +1401,67 @@ test("WhatsApp data deletion requests are durable, audited, and idempotent", asy
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
     });
-    const stored = await privacyDeletionRequestForPhone(db, phoneNumber);
-
-    assert.ok(stored);
+    assert.equal(await privacyDeletionRequestForPhone(db, phoneNumber), undefined);
     assert.equal(first.session.currentIntent, "privacy_request");
-    assert.equal(first.session.state, "privacy_request_recorded");
-    assert.equal(first.privacyRequest?.id, stored.id);
-    assert.match(first.outboundMessage?.body ?? "", new RegExp(stored.confirmationCode));
+    assert.equal(first.session.state, "privacy_request_confirmation_pending");
+    assert.equal(first.privacyRequest, undefined);
+    assert.match(first.outboundMessage?.body ?? "", /Nothing is submitted until you tap Confirm request/i);
+    const reviewButtons = (first.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.deepEqual(reviewButtons.map((button) => button.title), ["Confirm request", "Cancel"]);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_type = 'privacy_request' AND action = 'privacy_request.opened'"))?.count, 0);
+    const reviewDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string }>(
+      "SELECT required_tools_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
+      [first.message.id],
+    );
+    assert.deepEqual(JSON.parse(reviewDecision?.required_tools_json ?? "[]"), []);
+    assert.deepEqual((JSON.parse(reviewDecision?.tool_results_json ?? "{}") as { executed?: string[] }).executed, []);
+    const repeatedReview = await ingestMockWhatsApp(db, "wa-event-privacy-review-repeat", "Delete my Neo data", phoneNumber, {
+      intent: "privacy_request",
+      roleContext: "buyer",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const repeatedButtons = (repeatedReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.equal(repeatedButtons[0]?.id, reviewButtons[0]?.id);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 0);
+
+    const confirmed = await ingestMockWhatsApp(db, "wa-event-privacy-confirm", reviewButtons[0]!.id, phoneNumber, {
+      intent: "unknown",
+      roleContext: "buyer",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const stored = await privacyDeletionRequestForPhone(db, phoneNumber);
+    assert.ok(stored);
+    assert.equal(confirmed.session.state, "privacy_request_recorded");
+    assert.equal(confirmed.privacyRequest?.id, stored.id);
+    assert.match(confirmed.outboundMessage?.body ?? "", new RegExp(stored.confirmationCode));
+    const statusButtons = (confirmed.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.deepEqual(statusButtons.map((button) => button.title), ["View status"]);
     const firstDecision = await db.queryOne<{ id: string; semantic_delta_json: string | null; dialogue_policy_applied: number; required_tools_json: string; tool_results_json: string; response_composition_json: string | null }>(
       "SELECT id, semantic_delta_json, dialogue_policy_applied, required_tools_json, tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
-      [first.message.id],
+      [confirmed.message.id],
     );
     assert.ok(firstDecision);
     assert.deepEqual(JSON.parse(firstDecision.required_tools_json), ["record_privacy_request"]);
     assert.deepEqual((JSON.parse(firstDecision.tool_results_json) as { executed: string[]; missing: string[] }).executed, ["record_privacy_request"]);
     assert.deepEqual((JSON.parse(firstDecision.tool_results_json) as { missing: string[] }).missing, []);
     assert.equal(JSON.parse(firstDecision.semantic_delta_json ?? "{}").goal.type, "privacy_deletion_intake");
-    assert.equal(firstDecision.dialogue_policy_applied, 1);
+    assert.equal(firstDecision.dialogue_policy_applied, 0);
     const privacyFact = (JSON.parse(firstDecision.tool_results_json) as { results: Array<{ result?: { authorization?: { chatSessionId?: string; actorUserId?: string; subjectUserId?: string }; confirmationReference?: string; expectedHandling?: string } }> }).results[0]?.result;
     assert.deepEqual(privacyFact?.authorization, {
       kind: "verified_identity",
-      chatSessionId: first.session.id,
-      sessionUserId: first.session.userId,
-      actorUserId: first.session.userId,
-      subjectUserId: first.session.userId,
+      chatSessionId: confirmed.session.id,
+      sessionUserId: confirmed.session.userId,
+      actorUserId: confirmed.session.userId,
+      subjectUserId: confirmed.session.userId,
     });
     assert.equal(privacyFact?.confirmationReference, stored.confirmationCode);
     assert.equal(privacyFact?.expectedHandling, "admin_review_required");
     const composition = JSON.parse(firstDecision.response_composition_json ?? "{}") as { purpose?: string; surface?: string; body?: string };
     assert.equal(composition.purpose, "privacy_deletion_intake_recorded");
-    assert.equal(composition.surface, "cta_url");
+    assert.equal(composition.surface, "buttons");
     assert.match(composition.body ?? "", /does not mean your data has already been deleted/i);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_type = 'privacy_request' AND action = 'privacy_request.opened'"))?.count, 1);
@@ -1393,7 +1474,18 @@ test("WhatsApp data deletion requests are durable, audited, and idempotent", asy
     });
 
     assert.equal(repeated.privacyRequest?.id, stored.id);
-    assert.match(repeated.outboundMessage?.body ?? "", /already open/);
+    assert.match(repeated.outboundMessage?.body ?? "", /received|in progress|done|review is closed/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 1);
+
+    const status = await ingestMockWhatsApp(db, "wa-event-privacy-status", statusButtons[0]!.id, phoneNumber, {
+      intent: "unknown",
+      roleContext: "buyer",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(status.session.state, "privacy_request_status");
+    assert.equal(status.privacyRequest?.id, stored.id);
+    assert.match(status.outboundMessage?.body ?? "", new RegExp(stored.confirmationCode));
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 1);
 
     const trace = await loadConversationReplayTrace(db, first.session.id);
@@ -1432,6 +1524,26 @@ test("WhatsApp data deletion requests are durable, audited, and idempotent", asy
       () => reexecuteConversationReplayTrace(tampered, { applicationRelease: "privacy-intake-candidate-v2", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY }),
       /independently attested action binding/i,
     );
+  });
+});
+
+test("WhatsApp deletion review can be cancelled without creating a privacy request", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phoneNumber = "+2348011111199";
+    const review = await ingestMockWhatsApp(db, "wa-event-privacy-cancel-review", "Delete my Neo data", phoneNumber, {
+      intent: "privacy_request",
+      roleContext: "buyer",
+    });
+    const buttons = (review.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const cancel = buttons.find((button) => button.title === "Cancel");
+    assert.ok(cancel);
+    const cancelled = await ingestMockWhatsApp(db, "wa-event-privacy-cancel", cancel.id, phoneNumber, {
+      intent: "unknown",
+      roleContext: "buyer",
+    });
+    assert.equal(cancelled.session.state, "privacy_request_cancelled");
+    assert.match(cancelled.outboundMessage?.body ?? "", /was not submitted/i);
+    assert.equal(await privacyDeletionRequestForPhone(db, phoneNumber), undefined);
   });
 });
 
@@ -1753,7 +1865,11 @@ test("seller setup ignores planner chatter and never asks for repeated or sensit
     });
 
     assert.equal(result.session.state, "seller_workspace_ready");
-    assert.equal(result.outboundMessage?.body, "Send your first product with its price and stock. You can also attach a photo.");
+    assert.equal(result.outboundMessage?.body, [
+      "Let’s set up your store. We’ll start with the basics.",
+      "Store: WhatsApp Shop 1111. Setup progress: 1 of 5 complete.",
+      "Your seller workspace is ready. Next, add your first product.",
+    ].join("\n"));
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /wuna|wetin|register|phone|email|language|nin|bvn/i);
   });
 });
@@ -1771,7 +1887,11 @@ test("idle seller greetings preserve the completed workspace without exposing pa
     assert.equal(result.session.currentIntent, "seller_registration");
     assert.equal(result.session.state, "seller_workspace_ready");
     assert.deepEqual((metadata.sellerRegistration as { step?: string } | undefined)?.step, "completed");
-    assert.match(result.outboundMessage?.body ?? "", /Hi again|Welcome back|What can I help you with today/i);
+    assert.equal(result.outboundMessage?.body, [
+      "Welcome back to WhatsApp Shop 1111. You have 0 items needing attention.",
+      "Setup progress: 1 of 5 complete.",
+      "Recommendation: Add your first product.",
+    ].join("\n"));
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /payout|bank/i);
   });
 });
@@ -1832,7 +1952,20 @@ test("seller can publish a product through mock WhatsApp", async () => {
     await registerSeller(db);
 
     const drafted = await ingestMockWhatsApp(db, "wa-event-product-1", "Add product: Linen Co-ord Set — Black, ₦25,000, 3 pieces available.", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    const published = await ingestMockWhatsApp(db, "wa-event-product-2", "publish");
+    const publicationReview = await ingestMockWhatsApp(db, "wa-event-product-2", "publish");
+    const publicationButtons = (publicationReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const confirmation = publicationButtons.find((button) => button.title === "Confirm publish");
+    assert.ok(confirmation);
+    assert.deepEqual(publicationButtons.map((button) => button.title), ["Confirm publish", "Cancel"]);
+    assert.match(publicationReview.outboundMessage?.body ?? "", /Publish Linen Co-ord Set — Black at ₦25,000 with 3 available\?/i);
+    assert.equal(await productCount(db), 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger"))?.count, 0);
+
+    const freeText = await ingestMockWhatsApp(db, "wa-event-product-free-text-confirm", "confirm publish");
+    assert.equal(await productCount(db), 0);
+    assert.match(freeText.outboundMessage?.body ?? "", /Use Confirm publish or Cancel below\. Nothing has been published\./i);
+
+    const published = await ingestMockWhatsApp(db, "wa-event-product-2-confirm", confirmation.id, "+2348011111111", { messageType: "interactive" });
     const product = await getProduct(db, published.product?.id ?? "");
     const variant = await getProductVariant(db, published.variant?.id ?? "");
     const ledger = await inventoryLedgerForVariant(db, variant.id);
@@ -1861,7 +1994,7 @@ test("seller can publish a product through mock WhatsApp", async () => {
     assert.equal(variant.availableForSale, 3);
     assert.equal(ledger.length, 1);
     assert.equal(ledger[0]?.type, "initial_stock");
-    assert.match(published.outboundMessage?.body ?? "", /Published: Linen Co-ord Set — Black/i);
+    assert.match(published.outboundMessage?.body ?? "", /Linen Co-ord Set — Black is now published\./i);
     assert.match(published.outboundMessage?.body ?? "", /without a verification badge/i);
     assert.equal((published.outboundMessage?.rawPayload as { interactive?: { buttons?: { id: string }[] } } | undefined)?.interactive?.buttons?.[0]?.id, "Verify shop");
     assert.deepEqual(JSON.parse(decision!.required_tools_json), ["publish_seller_product"]);
@@ -1871,6 +2004,48 @@ test("seller can publish a product through mock WhatsApp", async () => {
     assert.deepEqual(goal && { status: goal.status, checkpoint: goal.checkpoint, required: JSON.parse(goal.required_tools_json), completed: JSON.parse(goal.completed_tools_json) }, { status: "completed", checkpoint: "completed", required: ["publish_seller_product"], completed: ["publish_seller_product"] });
     assert.equal(toolRun?.conversation_goal_id, goal?.id);
     assert.equal(toolRun?.status, "executed");
+  });
+});
+
+test("seller publication cancellation, stale buttons, and draft saving cannot publish", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+
+    const drafted = await ingestMockWhatsApp(db, "wa-event-product-safe-draft", "Add product: Coral handbag, ₦30,000, 4 available", "+2348011111111", {
+      intent: "product_creation",
+      roleContext: "seller",
+    });
+    const draftButtons = (drafted.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.deepEqual(draftButtons.map((button) => button.title), ["Publish", "Edit details", "Keep as draft"]);
+
+    const saved = await ingestMockWhatsApp(db, "wa-event-product-safe-save", "keep as draft");
+    assert.equal(saved.session.state, "product_creation_draft_saved");
+    assert.match(saved.outboundMessage?.body ?? "", /Coral Handbag is saved as a draft\. Nothing was published\./i);
+    assert.equal(await productCount(db), 0);
+
+    const review = await ingestMockWhatsApp(db, "wa-event-product-safe-review", "publish");
+    const reviewButtons = (review.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const staleConfirmation = reviewButtons.find((button) => button.title === "Confirm publish");
+    const cancellation = reviewButtons.find((button) => button.title === "Cancel");
+    assert.ok(staleConfirmation);
+    assert.ok(cancellation);
+    assert.equal(await productCount(db), 0);
+
+    const cancelled = await ingestMockWhatsApp(db, "wa-event-product-safe-cancel", cancellation.id, "+2348011111111", { messageType: "interactive" });
+    assert.equal(cancelled.session.state, "product_creation_confirm");
+    assert.match(cancelled.outboundMessage?.body ?? "", /Publication cancelled\. Nothing was published\./i);
+    assert.equal(await productCount(db), 0);
+
+    const stale = await ingestMockWhatsApp(db, "wa-event-product-safe-stale", staleConfirmation.id, "+2348011111111", { messageType: "interactive" });
+    assert.equal(stale.session.state, "product_creation_confirm");
+    assert.match(stale.outboundMessage?.body ?? "", /confirmation is no longer active\. Nothing was published/i);
+    assert.equal(await productCount(db), 0);
+
+    const freshReview = await ingestMockWhatsApp(db, "wa-event-product-safe-review-again", "publish");
+    const freshButtons = (freshReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const freshConfirmation = freshButtons.find((button) => button.title === "Confirm publish");
+    assert.ok(freshConfirmation);
+    assert.notEqual(freshConfirmation.id, staleConfirmation.id);
   });
 });
 
@@ -2145,7 +2320,7 @@ test("product creation preserves a complete descriptive marketplace title", asyn
       "+2348011111111",
       { intent: "product_creation", roleContext: "seller" },
     );
-    const published = await ingestMockWhatsApp(db, "wa-event-product-long-title-2", "publish");
+    const published = await confirmDraftPublication(db, "wa-event-product-long-title-2");
 
     assert.match(drafted.outboundMessage?.body ?? "", new RegExp(title));
     assert.equal(published.product?.title, title);
@@ -2164,25 +2339,36 @@ test("product creation does not mistake a product-name n before a measurement fo
       "+2348011111111",
       { intent: "product_creation", roleContext: "seller" },
     );
-    const published = await ingestMockWhatsApp(db, "wa-event-product-measurement-2", "publish");
+    const published = await confirmDraftPublication(db, "wa-event-product-measurement-2");
 
-    assert.match(drafted.outboundMessage?.body ?? "", /NGN 18,500\.00/);
+    assert.match(drafted.outboundMessage?.body ?? "", /₦18,500/);
     assert.equal(published.product?.title, title);
     assert.equal(published.product?.basePrice, 18_500_00);
   });
 });
 
-test("product creation keeps asking until price and stock are present", async () => {
+test("product creation saves valid fields and asks for one missing detail at a time", async () => {
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
 
-    await ingestMockWhatsApp(db, "wa-event-product-missing-1", "Add this product", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    const missing = await ingestMockWhatsApp(db, "wa-event-product-missing-2", "Nice dress");
-
-    assert.equal(missing.session.state, "product_creation_collect_details");
-    assert.match(missing.outboundMessage?.body ?? "", /price and stock quantity/i);
-    assert.equal(missing.outboundMessage?.messageType, "text");
-    assert.doesNotMatch(JSON.stringify(missing.outboundMessage?.rawPayload), /Shop products|Group deals|Track order/);
+    const started = await ingestMockWhatsApp(db, "wa-event-product-missing-1", "Add this product", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    assert.equal(started.outboundMessage?.body, "Let’s add your product. First, what should buyers call it?");
+    const category = await ingestMockWhatsApp(db, "wa-event-product-missing-2", "Nice dress");
+    assert.equal(category.outboundMessage?.body, "Draft saved. Next, add the product category.");
+    const description = await ingestMockWhatsApp(db, "wa-event-product-missing-3", "fashion");
+    assert.equal(description.outboundMessage?.body, "Draft saved. Next, add a short, truthful description.");
+    const price = await ingestMockWhatsApp(db, "wa-event-product-missing-4", "A bright cotton dress for weekends.");
+    assert.equal(price.outboundMessage?.body, "Draft saved. Next, enter the price in naira, for example ₦25,000.");
+    const invalidPrice = await ingestMockWhatsApp(db, "wa-event-product-missing-5", "twenty");
+    assert.match(invalidPrice.outboundMessage?.body ?? "", /^Please enter the price in naira, for example ₦25,000\./);
+    const stock = await ingestMockWhatsApp(db, "wa-event-product-missing-6", "₦25,000");
+    assert.equal(stock.outboundMessage?.body, "Draft saved. Next, how many are available?");
+    const completed = await ingestMockWhatsApp(db, "wa-event-product-missing-7", "3");
+    assert.equal(completed.session.state, "product_creation_confirm");
+    assert.match(completed.outboundMessage?.body ?? "", /Nice Dress/);
+    assert.match(completed.outboundMessage?.body ?? "", /₦25,000/);
+    assert.equal(invalidPrice.outboundMessage?.messageType, "interactive");
+    assert.doesNotMatch(JSON.stringify(invalidPrice.outboundMessage?.rawPayload), /Shop products|Group deals|Track order/);
     assert.equal(await productCount(db), 0);
   });
 });
@@ -2195,15 +2381,15 @@ test("product creation accepts common Nigerian price notation and stock units", 
     const shorthand = await ingestMockWhatsApp(db, "wa-event-naira-format-2", "My eye, 2k, 2 pieces.", phoneNumber);
     assert.equal(shorthand.session.state, "product_creation_confirm");
     assert.match(shorthand.outboundMessage?.body ?? "", /My Eye/);
-    assert.match(shorthand.outboundMessage?.body ?? "", /NGN 2,000\.00/);
-    assert.match(shorthand.outboundMessage?.body ?? "", /stock 2/i);
+    assert.match(shorthand.outboundMessage?.body ?? "", /₦2,000/);
+    assert.match(shorthand.outboundMessage?.body ?? "", /stock:? 2/i);
 
     await ingestMockWhatsApp(db, "wa-event-naira-format-3", "edit details", phoneNumber);
     const hashNaira = await ingestMockWhatsApp(db, "wa-event-naira-format-4", "Amala powder, #45,000, 10 packs.", phoneNumber);
     assert.equal(hashNaira.session.state, "product_creation_confirm");
     assert.match(hashNaira.outboundMessage?.body ?? "", /Amala Powder/);
-    assert.match(hashNaira.outboundMessage?.body ?? "", /NGN 45,000\.00/);
-    assert.match(hashNaira.outboundMessage?.body ?? "", /stock 10/i);
+    assert.match(hashNaira.outboundMessage?.body ?? "", /₦45,000/);
+    assert.match(hashNaira.outboundMessage?.body ?? "", /stock:? 10/i);
   });
 });
 
@@ -2225,8 +2411,8 @@ test("product creation accepts name, price, and stock in any order or readable f
 
       assert.equal(drafted.session.state, "product_creation_confirm", item.body);
       assert.match(drafted.outboundMessage?.body ?? "", new RegExp(item.title), item.body);
-      assert.match(drafted.outboundMessage?.body ?? "", new RegExp(`NGN ${item.price.replace(".", "\\.")}`), item.body);
-      assert.match(drafted.outboundMessage?.body ?? "", new RegExp(`stock ${item.stock}`, "i"), item.body);
+      assert.match(drafted.outboundMessage?.body ?? "", new RegExp(`₦${item.price.replace(".00", "")}`), item.body);
+      assert.match(drafted.outboundMessage?.body ?? "", new RegExp(`stock:? ${item.stock}`, "i"), item.body);
     });
   }
 });
@@ -2242,8 +2428,8 @@ test("product detail collection uses text while bounded product decisions use bu
     });
 
     assert.equal(collecting.session.state, "product_creation_collect_details");
-    assert.equal(collecting.outboundMessage?.messageType, "text");
-    assert.equal((collecting.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    assert.equal(collecting.outboundMessage?.messageType, "interactive");
+    assert.deepEqual((collecting.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons?.map((button) => button.id), ["Add photo", "Save and exit"]);
 
     const confirming = await ingestMockWhatsApp(db, "wa-event-product-mode-2", "Ankara dress ₦25,000, 3 pieces", phoneNumber);
     const confirmingPayload = confirming.outboundMessage?.rawPayload as
@@ -2253,13 +2439,14 @@ test("product detail collection uses text while bounded product decisions use bu
     assert.equal(confirming.session.state, "product_creation_confirm");
     assert.equal(confirming.outboundMessage?.messageType, "interactive");
     assert.equal(confirmingPayload?.interactive?.type, "button");
-    assert.deepEqual(confirmingPayload?.interactive?.buttons?.map((button) => button.id), ["publish", "edit details"]);
+    assert.deepEqual(confirmingPayload?.interactive?.buttons?.map((button) => button.id), ["publish", "edit details", "keep as draft"]);
 
     const editing = await ingestMockWhatsApp(db, "wa-event-product-mode-3", "edit details", phoneNumber);
 
     assert.equal(editing.session.state, "product_creation_collect_details");
-    assert.equal(editing.outboundMessage?.messageType, "text");
-    assert.equal((editing.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    assert.equal(editing.outboundMessage?.messageType, "interactive");
+    assert.match(editing.outboundMessage?.body ?? "", /saved fields stay unchanged until the correction is valid/);
+    assert.deepEqual((editing.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons?.map((button) => button.id), ["Review draft", "Add photo", "Save and exit"]);
   });
 });
 
@@ -2288,12 +2475,67 @@ test("product creation can use a mock AI draft from media metadata", async () =>
       mediaUrl: "https://cdn.example/bag.jpg",
       messageType: "image",
     });
-    const published = await ingestMockWhatsApp(db, "wa-event-product-media-3", "publish");
+    const published = await confirmDraftPublication(db, "wa-event-product-media-3");
     const product = await getProduct(db, published.product?.id ?? "");
 
     assert.equal(drafted.session.state, "product_creation_confirm");
     assert.match(drafted.outboundMessage?.body ?? "", /Blue Bag/);
     assert.deepEqual(product.images, ["https://cdn.example/bag.jpg"]);
+  });
+});
+
+test("seller product photos are privately stored, explicitly chosen, removable, and published once", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "wa-event-product-private-photo-1", "Add product: Blue tote bag, ₦12,000, 2 available", "+2348011111111", {
+      intent: "product_creation",
+      roleContext: "seller",
+    });
+    const stored = new Map<string, Buffer>();
+    const uploadStorage: UploadStorage = {
+      async get(key) { const value = stored.get(key); if (!value) throw new Error("missing object"); return value; },
+      async put(key, file) { stored.set(key, file.data); },
+      async remove(key) { stored.delete(key); },
+    };
+    const provider: WhatsAppProvider = {
+      ...mockWhatsAppProvider,
+      async downloadMedia(media) {
+        assert.equal(media.kind, "image");
+        return { data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), contentType: "image/jpeg", fileName: "blue-tote.jpg" };
+      },
+    };
+    const media = { id: "meta-product-photo-1", kind: "image" as const, mimeType: "image/jpeg", fileName: "blue-tote.jpg" };
+    const pending = await ingestMockWhatsApp(db, "wa-event-product-private-photo-2", "", "+2348011111111", {
+      messageType: "image",
+      media,
+      provider,
+      uploadStorage,
+    });
+    const pendingButtons = (pending.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.equal(pending.session.state, "product_creation_photo_review");
+    assert.deepEqual(pendingButtons.map((button) => button.title), ["Use this photo", "Remove", "Save and exit"]);
+    assert.equal(stored.size, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
+
+    const blockedPublish = await ingestMockWhatsApp(db, "wa-event-product-private-photo-3", "publish", "+2348011111111", { provider, uploadStorage });
+    assert.equal(blockedPublish.session.state, "product_creation_photo_review");
+    assert.match(blockedPublish.outboundMessage?.body ?? "", /Use this photo or remove it before continuing/);
+    assert.equal(await productCount(db), 0);
+
+    const removed = await ingestMockWhatsApp(db, "wa-event-product-private-photo-4", "Remove", "+2348011111111", { messageType: "interactive", provider, uploadStorage });
+    assert.equal(removed.session.state, "product_creation_confirm");
+    assert.equal(stored.size, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM private_uploads WHERE purpose = 'seller_product_image'"))?.count, 0);
+
+    await ingestMockWhatsApp(db, "wa-event-product-private-photo-5", "", "+2348011111111", { messageType: "image", media, provider, uploadStorage });
+    const chosen = await ingestMockWhatsApp(db, "wa-event-product-private-photo-6", "Use this photo", "+2348011111111", { messageType: "interactive", provider, uploadStorage });
+    assert.equal(chosen.session.state, "product_creation_confirm");
+    assert.match(chosen.outboundMessage?.body ?? "", /Primary photo: Added/);
+    const published = await confirmDraftPublication(db, "wa-event-product-private-photo-7", "+2348011111111", { provider, uploadStorage });
+    const product = await getProduct(db, published.product?.id ?? "");
+    assert.equal(product.status, "published");
+    assert.match(product.images[0] ?? "", /^\/product-images\/[0-9a-f-]{36}$/i);
+    assert.equal(stored.size, 1);
   });
 });
 
@@ -2533,7 +2775,8 @@ test("compound buyer turns preserve confirmed constraints and persist a validate
     const casualState = (casual.session.metadata as typeof metadata).commerceState;
     assert.equal(casual.session.state, second.session.state);
     assert.equal(casual.outboundMessage?.messageType, "interactive");
-    assert.match(JSON.stringify(casual.outboundMessage?.rawPayload ?? {}), /Brown Leather Loaf/i);
+    assert.match(casual.outboundMessage?.body ?? "", /Welcome back\. You were looking for leather loafers brown size 43 in Kaduna tomorrow/i);
+    assert.deepEqual(((casual.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.title), ["Continue", "Cancel this task"]);
     assert.equal(casualState?.buyer.colour, "brown");
     assert.equal(casualState?.buyer.size, "43");
     assert.equal(casualState?.buyer.quantity, 1);
@@ -3647,7 +3890,7 @@ test("Nigerian price shorthand survives planning and constrains native catalogue
 
     assert.equal(unavailable.session.state, "buyer_discovery_no_results");
     assert.equal(unavailable.recommendations?.length, 0);
-    assert.match(unavailable.outboundMessage?.body ?? "", /couldn't find an in-stock match.*between ₦50,000 and ₦60,000.*from any Neo seller/i);
+    assert.equal(unavailable.outboundMessage?.body, "I couldn’t find ‘air fryer between ₦50,000 and ₦60,000’ in stock right now.");
     assert.equal(unavailable.outboundMessage?.messageType, "interactive");
     const unavailableInteractive = (unavailable.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
     assert.equal(unavailableInteractive?.type, "list");
@@ -3853,7 +4096,7 @@ test("an unavailable branded request never presents a partial-word product as in
     const first = await ingest("fitbit-missing", "Fitbit air");
     assert.equal(first.session.state, "buyer_discovery_no_results");
     assert.equal(first.recommendations?.length, 0);
-    assert.match(first.outboundMessage?.body ?? "", /couldn't find an in-stock match for “Fitbit air” from any Neo seller/i);
+    assert.equal(first.outboundMessage?.body, "I couldn’t find ‘Fitbit air’ in stock right now.");
     assert.doesNotMatch(first.outboundMessage?.body ?? "", /I found 3 in-stock options/i);
     assert.equal(first.outboundMessage?.messageType, "interactive");
     const firstInteractive = (first.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
@@ -3863,7 +4106,7 @@ test("an unavailable branded request never presents a partial-word product as in
     const correction = await ingest("fitbit-correction", "I asked for a Fitbit air, you're showing me air fryers");
     assert.equal(correction.session.state, "buyer_discovery_no_results");
     assert.equal(correction.recommendations?.length, 0);
-    assert.match(correction.outboundMessage?.body ?? "", /couldn't find an in-stock match for “Fitbit air” from any Neo seller/i);
+    assert.equal(correction.outboundMessage?.body, "I couldn’t find ‘Fitbit air’ in stock right now.");
 
     const exactProductionPlan: ConversationPlanner = {
       name: "production-regression-planner",
@@ -3900,7 +4143,7 @@ test("an unavailable branded request never presents a partial-word product as in
 
     assert.equal(followUp.session.state, "buyer_discovery_no_results");
     assert.equal(followUp.recommendations?.length, 0);
-    assert.match(followUp.outboundMessage?.body ?? "", /couldn't find an in-stock match for “Fitbit Air” from any Neo seller/i);
+    assert.equal(followUp.outboundMessage?.body, "I couldn’t find ‘Fitbit Air’ in stock right now.");
     assert.doesNotMatch(followUp.outboundMessage?.body ?? "", /air fryer|did you mean/i);
     assert.deepEqual(JSON.parse(decision?.required_tools_json ?? "[]"), ["search_products"]);
     assert.deepEqual(JSON.parse(decision?.missing_information_json ?? "[]"), []);
@@ -4099,7 +4342,7 @@ test("a concrete buyer clarification answer advances instead of repeating the sa
     });
 
     assert.equal(result.session.state, "buyer_discovery_no_results");
-    assert.match(result.outboundMessage?.body ?? "", /couldn't find an in-stock match/i);
+    assert.equal(result.outboundMessage?.body, "I couldn’t find ‘Shoes’ in stock right now.");
     assert.notEqual(result.outboundMessage?.body, "What product should I look for?");
   });
 });
@@ -4207,6 +4450,37 @@ test("an uncertain product correction asks one targeted question", async () => {
 
     assert.equal(result.session.state, "buyer_discovery_clarification");
     assert.equal(result.outboundMessage?.body, "Did you mean an Onyx speaker or a different speaker brand?");
+
+    const guarded = await ingestMockWhatsApp(db, "wa-event-uncertain-product-2", "I want the speaker, I think it is called Onyx or Onix", "+2348022222294", {
+      conversationPlanner: {
+        name: "uncertainty-misclassified-as-search",
+        plan() {
+          return {
+            intent: "buyer_discovery",
+            roleContext: "buyer",
+            confidence: 0.92,
+            replyMode: "text",
+            action: "none",
+            selectionIndex: 0,
+            needsClarification: false,
+            clarificationQuestion: "",
+            language: "en-NG",
+            reason: "search the extracted phrase",
+            intents: [{ type: "search_products", confidence: 0.92 }],
+            extractedEntities: { productQuery: "Onyx or Onix speaker" },
+            proposedStateChanges: [{ operation: "set", path: "buyer.productQuery", value: "Onyx or Onix speaker" }],
+            requiredTools: ["search_products"],
+            missingInformation: [],
+            requiresConfirmation: false,
+            responsePlan: "Search the catalogue.",
+          };
+        },
+      },
+    });
+
+    assert.equal(guarded.session.state, "buyer_discovery_clarification");
+    assert.equal(guarded.outboundMessage?.body, "Did you mean Onyx or Onix?");
+    assert.equal(guarded.recommendations, undefined);
   });
 });
 
@@ -4245,7 +4519,7 @@ test("an explicit buyer request interrupts incomplete seller registration", asyn
     assert.equal(result.session.currentIntent, "buyer_discovery");
     assert.equal(result.session.roleContext, "buyer");
     assert.equal(result.session.state, "buyer_discovery_no_results");
-    assert.match(result.outboundMessage?.body ?? "", /couldn't find an in-stock match/i);
+    assert.equal(result.outboundMessage?.body, "I couldn’t find ‘Actually find me black shoes under ₦40,000’ in stock right now.");
   });
 });
 
@@ -4295,7 +4569,7 @@ test("capability questions return a concise overview and reset clarification sta
 
     assert.equal(result.session.currentIntent, "unknown");
     assert.equal(result.session.state, "identified");
-    assert.equal(result.outboundMessage?.body, "Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?");
+    assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
   });
 });
 
@@ -4362,8 +4636,8 @@ test("varied capability questions never join the overview to a repetitive planne
         clarificationQuestion: "Sure—what do you want to buy or are you trying to start selling?",
       });
 
-      assert.equal(result.outboundMessage?.body, "Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?");
-      assert.equal((result.outboundMessage?.body?.match(/\?/g) ?? []).length, 1);
+      assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
+      assert.equal((result.outboundMessage?.body?.match(/\?/g) ?? []).length, 0);
     });
   }
 });
@@ -4398,7 +4672,7 @@ test("specific commerce requests are not mistaken for general capability questio
 
       assert.equal(result.session.currentIntent, "buyer_discovery");
       assert.equal(result.session.state, "buyer_discovery_no_results");
-      assert.notEqual(result.outboundMessage?.body, "Hi! I’m Neo. I can help you find and buy products, sell through your shop, or track an order. What would you like to do?");
+      assert.notEqual(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
     });
   }
 });
@@ -4431,10 +4705,10 @@ test("the reported shoe conversation does not repeat clarification after a concr
       roleContext: "buyer",
     });
 
-    assert.match(greeting.outboundMessage?.body ?? "", /I’m Neo\. I can help you shop, sell, or track an order\. What would you like to do\?/);
+    assert.equal(greeting.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
     for (const result of [shoes, brand, concrete]) {
       assert.equal(result.session.state, "buyer_discovery_no_results");
-      assert.match(result.outboundMessage?.body ?? "", /couldn't find an in-stock match/i);
+      assert.match(result.outboundMessage?.body ?? "", /^I couldn’t find ‘.+’ in stock right now\.$/i);
       assert.notEqual(result.outboundMessage?.body, "What product should I look for?");
     }
     assert.equal(vague.session.state, "buyer_discovery_clarification");
@@ -4446,7 +4720,7 @@ test("buyer recommendation selection never creates an order or payment", async (
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-discovery-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    const published = await ingestMockWhatsApp(db, "wa-event-discovery-product-2", "publish");
+    const published = await confirmDraftPublication(db, "wa-event-discovery-product-2");
     assert.ok(published.product);
     await db.execute("UPDATE products SET images_json = $1 WHERE id = $2", [JSON.stringify(["/assets/lagos-glow-wig.webp"]), published.product.id]);
     const corporateShoe = await createProduct(db, {
@@ -4541,7 +4815,7 @@ test("buyer can discover an active group deal through WhatsApp", async () => {
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-group-product-1", "Add product: 6 litre air fryer ₦78,000, 10 available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    const published = await ingestMockWhatsApp(db, "wa-event-group-product-2", "publish");
+    const published = await confirmDraftPublication(db, "wa-event-group-product-2");
     assert.ok(published.merchant && published.variant);
     await db.execute("UPDATE merchants SET status = 'active', verification_status = 'verified' WHERE id = $1", [published.merchant.id]);
     await db.execute("UPDATE stores SET status = 'active' WHERE merchant_id = $1", [published.merchant.id]);
@@ -4639,7 +4913,7 @@ test("buyer can leave a verified review after tracking a delivered order", async
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-review-product-1", "Add product: ergonomic mesh chair ₦90,000, 5 available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "wa-event-review-product-2", "publish");
+    await confirmDraftPublication(db, "wa-event-review-product-2");
     const search = await ingestMockWhatsApp(db, "wa-event-review-search-1", "Find an ergonomic mesh chair", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
     assert.ok(ordered.order);
@@ -4731,7 +5005,7 @@ test("buyer can track their WhatsApp order with a secure order link", async () =
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-tracking-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "wa-event-tracking-product-2", "publish");
+    await confirmDraftPublication(db, "wa-event-tracking-product-2");
 
     const search = await ingestMockWhatsApp(db, "wa-event-tracking-search-1", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
@@ -4752,9 +5026,7 @@ test("buyer can track their WhatsApp order with a secure order link", async () =
     assert.equal(tracking.order?.id, order.id);
     assert.equal(tracking.payment?.id, payment?.id);
     assert.match(tracking.outboundMessage?.body ?? "", new RegExp(order.orderNumber));
-    assert.match(tracking.outboundMessage?.body ?? "", /Order: Payment Pending/);
-    assert.match(tracking.outboundMessage?.body ?? "", /Payment: Pending/);
-    assert.match(tracking.outboundMessage?.body ?? "", /Shipment: Not dispatched yet/);
+    assert.equal(tracking.outboundMessage?.body, `Order ${order.orderNumber} is payment pending.`);
     assert.equal(tracking.outboundMessage?.messageType, "interactive");
     assert.match(JSON.stringify(tracking.outboundMessage?.rawPayload), new RegExp(`https://neo\\.example/orders/${order.orderNumber}/verify\\?token=`));
     assert.equal(challengeCount, 1);
@@ -4784,7 +5056,7 @@ test("order tracking does not reveal order details to a different WhatsApp phone
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-tracking-private-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "wa-event-tracking-private-product-2", "publish");
+    await confirmDraftPublication(db, "wa-event-tracking-private-product-2");
 
     const search = await ingestMockWhatsApp(db, "wa-event-tracking-private-search-1", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
@@ -4824,7 +5096,7 @@ test("confirmed mock payment webhook sends WhatsApp confirmation", async () => {
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-payment-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "wa-event-payment-product-2", "publish");
+    await confirmDraftPublication(db, "wa-event-payment-product-2");
 
     const search = await ingestMockWhatsApp(db, "wa-event-payment-search-1", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
@@ -4876,7 +5148,7 @@ test("duplicate payment webhook retries missing WhatsApp confirmations", async (
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-payment-retry-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "wa-event-payment-retry-product-2", "publish");
+    await confirmDraftPublication(db, "wa-event-payment-retry-product-2");
 
     const search = await ingestMockWhatsApp(db, "wa-event-payment-retry-search-1", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
@@ -4925,7 +5197,7 @@ test("payment webhook retry does not resend confirmations already recorded befor
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-payment-partial-retry-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "wa-event-payment-partial-retry-product-2", "publish");
+    await confirmDraftPublication(db, "wa-event-payment-partial-retry-product-2");
 
     const search = await ingestMockWhatsApp(db, "wa-event-payment-partial-retry-search-1", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
@@ -4974,7 +5246,7 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-seller-orders-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "wa-event-seller-orders-product-2", "publish");
+    await confirmDraftPublication(db, "wa-event-seller-orders-product-2");
 
     const search = await ingestMockWhatsApp(db, "wa-event-seller-orders-search-1", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
@@ -5000,24 +5272,65 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.equal(listed.outboundMessage?.messageType, "interactive");
     assert.equal(listRawPayload?.interactive?.type, "list");
     assert.match(JSON.stringify(listRawPayload?.interactive), new RegExp(confirmed.order.orderNumber));
-    assert.match(JSON.stringify(listRawPayload?.interactive), /Confirm stock/);
+    assert.match(JSON.stringify(listRawPayload?.interactive), /Accept order/);
 
     const selected = await ingestMockWhatsApp(db, "wa-event-seller-orders-2", "1");
     assert.equal(selected.session.state, "seller_orders_selected");
     assert.equal(selected.outboundMessage?.messageType, "interactive");
     assert.match(selected.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
-    assert.match(selected.outboundMessage?.body ?? "", /Next action: Confirm stock/);
+    assert.match(selected.outboundMessage?.body ?? "", new RegExp(`Review order ${confirmed.order.orderNumber} before accepting it\\.`));
+    assert.match(selected.outboundMessage?.body ?? "", /Next action: Accept order/);
 
-    const stockConfirmed = await ingestMockWhatsApp(db, "wa-event-seller-orders-3", "Confirm stock");
+    const acceptanceReview = await ingestMockWhatsApp(db, "wa-event-seller-orders-3", "Accept order");
+    const acceptanceButtons = (acceptanceReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const acceptanceConfirmation = acceptanceButtons.find((button) => button.title === "Confirm acceptance");
+    const acceptanceCancellation = acceptanceButtons.find((button) => button.title === "Not now");
+    assert.ok(acceptanceConfirmation);
+    assert.ok(acceptanceCancellation);
+    assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
+    assert.match(acceptanceReview.outboundMessage?.body ?? "", new RegExp(`Accept order ${confirmed.order.orderNumber} and start preparing it\\?`));
+    assert.deepEqual(acceptanceButtons.map((button) => button.title), ["Confirm acceptance", "Not now"]);
+
+    const acceptanceGreeting = await ingestMockWhatsApp(db, "wa-event-seller-orders-3-greeting", "Hello Neo");
+    const greetingButtons = (acceptanceGreeting.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.equal(acceptanceGreeting.session.state, "seller_order_acceptance_confirmation");
+    assert.deepEqual(greetingButtons.map((button) => button.title), ["Confirm acceptance", "Not now"]);
+    assert.equal(greetingButtons[0]?.id, acceptanceConfirmation.id);
+    assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
+
+    const freeTextAcceptance = await ingestMockWhatsApp(db, "wa-event-seller-orders-3-free-text", "confirm acceptance");
+    assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
+    assert.match(freeTextAcceptance.outboundMessage?.body ?? "", new RegExp(`Accept order ${confirmed.order.orderNumber} and start preparing it\\?`));
+
+    const notNow = await ingestMockWhatsApp(db, "wa-event-seller-orders-3-not-now", acceptanceCancellation.id, "+2348011111111", { messageType: "interactive" });
+    assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
+    assert.match(notNow.outboundMessage?.body ?? "", /Not accepted\. The order is still waiting for your decision\./i);
+
+    const staleAcceptance = await ingestMockWhatsApp(db, "wa-event-seller-orders-3-stale", acceptanceConfirmation.id, "+2348011111111", { messageType: "interactive" });
+    assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
+    assert.match(staleAcceptance.outboundMessage?.body ?? "", /Next action: Accept order/);
+
+    const freshAcceptanceReview = await ingestMockWhatsApp(db, "wa-event-seller-orders-3-review-again", "Accept order");
+    const freshAcceptanceButtons = (freshAcceptanceReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const freshAcceptanceConfirmation = freshAcceptanceButtons.find((button) => button.title === "Confirm acceptance");
+    assert.ok(freshAcceptanceConfirmation);
+    assert.notEqual(freshAcceptanceConfirmation.id, acceptanceConfirmation.id);
+
+    const stockConfirmed = await ingestMockWhatsApp(db, "wa-event-seller-orders-3-confirm", freshAcceptanceConfirmation.id, "+2348011111111", { messageType: "interactive" });
     const stockDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; response_composition_json: string }>("SELECT required_tools_json, tool_results_json, semantic_delta_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [stockConfirmed.message.id]);
     assert.equal((await getOrder(db, confirmed.order.id)).status, "accepted");
     assert.equal(stockConfirmed.session.state, "seller_orders_selected");
-    assert.match(stockConfirmed.outboundMessage?.body ?? "", /Stock confirmed done/);
+    assert.match(stockConfirmed.outboundMessage?.body ?? "", new RegExp(`Order ${confirmed.order.orderNumber} is accepted`));
     assert.match(stockConfirmed.outboundMessage?.body ?? "", /Next action: Mark preparing/);
     assert.deepEqual(JSON.parse(stockDecision!.required_tools_json), ["seller_order_confirm_stock"]);
     assert.equal((JSON.parse(stockDecision!.semantic_delta_json) as { goal: { type: string } }).goal.type, "seller_order_fulfilment_action");
     assert.deepEqual((JSON.parse(stockDecision!.tool_results_json) as { executed: string[] }).executed, ["seller_order_confirm_stock"]);
     assert.equal((JSON.parse(stockDecision!.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_order_action_completed");
+    const acceptedMilestone = await db.queryOne<{ body: string; raw_payload: string }>(
+      "SELECT body, raw_payload FROM message_events WHERE direction = 'outbound' AND body LIKE '% accepted your order.' ORDER BY created_at DESC LIMIT 1",
+    );
+    assert.match(acceptedMilestone?.body ?? "", /accepted your order\.$/);
+    assert.deepEqual((JSON.parse(acceptedMilestone?.raw_payload ?? "{}") as { interactive?: { buttons?: Array<{ title: string }> } }).interactive?.buttons?.map((button) => button.title), ["View order"]);
     const loadedReplay = await loadConversationReplayTrace(db, stockConfirmed.session.id);
     const stockTurn = loadedReplay.turns.find((turn) => turn.messageEventId === stockConfirmed.message.id);
     assert.ok(stockTurn);
@@ -5032,6 +5345,10 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.equal(preparing.session.state, "seller_orders_selected");
     assert.match(preparing.outboundMessage?.body ?? "", /Marked preparing done/);
     assert.match(preparing.outboundMessage?.body ?? "", /Next action: Mark ready/);
+    const preparingMilestone = await db.queryOne<{ raw_payload: string }>(
+      "SELECT raw_payload FROM message_events WHERE direction = 'outbound' AND body LIKE '% is preparing your order.' ORDER BY created_at DESC LIMIT 1",
+    );
+    assert.deepEqual((JSON.parse(preparingMilestone?.raw_payload ?? "{}") as { interactive?: { buttons?: Array<{ title: string }> } }).interactive?.buttons?.map((button) => button.title), ["View order"]);
 
     const ready = await ingestMockWhatsApp(db, "wa-event-seller-orders-5", "Mark ready");
     assert.equal((await getOrder(db, confirmed.order.id)).status, "ready_for_dispatch");
@@ -5039,6 +5356,25 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.equal(ready.outboundMessage?.messageType, "interactive");
     assert.match(ready.outboundMessage?.body ?? "", /Marked ready done/);
     assert.match(ready.outboundMessage?.body ?? "", /merchant pickup address/);
+    const readyMilestone = await db.queryOne<{ raw_payload: string }>(
+      "SELECT raw_payload FROM message_events WHERE direction = 'outbound' AND body = $1 ORDER BY created_at DESC LIMIT 1",
+      ["Your order is ready for dispatch."],
+    );
+    assert.deepEqual((JSON.parse(readyMilestone?.raw_payload ?? "{}") as { interactive?: { buttons?: Array<{ title: string }> } }).interactive?.buttons?.map((button) => button.title), ["View order"]);
+    const deliveryMilestone = await ensureWhatsAppShipmentMilestone(db, {
+      order: await getOrder(db, confirmed.order.id),
+      shipmentStatus: "picked_up",
+      provider: mockWhatsAppProvider,
+      now: "2026-07-22T15:00:00.000Z",
+    });
+    assert.equal(deliveryMilestone?.body, "Your order is on the way.");
+    assert.deepEqual(((deliveryMilestone?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.title), ["Track order"]);
+    assert.equal(await ensureWhatsAppShipmentMilestone(db, {
+      order: await getOrder(db, confirmed.order.id),
+      shipmentStatus: "in_transit",
+      provider: mockWhatsAppProvider,
+      now: "2026-07-22T15:01:00.000Z",
+    }), undefined);
 
     const seller = await findUserByPhoneNumber(db, "+2348011111111");
     assert.ok(seller);
@@ -5051,11 +5387,52 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.match(quoted.outboundMessage?.body ?? "", /Delivery quote:/);
     assert.match(quoted.outboundMessage?.body ?? "", /Next action: Confirm dispatch/);
 
-    const dispatched = await ingestMockWhatsApp(db, "wa-event-seller-orders-7", "Confirm dispatch", "+2348011111111", { logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    const dispatchReview = await ingestMockWhatsApp(db, "wa-event-seller-orders-7-review", "Confirm dispatch", "+2348011111111", { logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    const dispatchButtons = (dispatchReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const dispatchConfirmation = dispatchButtons.find((button) => button.title === "Confirm dispatch");
+    assert.ok(dispatchConfirmation);
+    assert.equal(dispatchReview.session.state, "seller_order_dispatch_confirmation");
+    assert.match(dispatchReview.outboundMessage?.body ?? "", new RegExp(`Review the delivery details before dispatching order ${confirmed.order.orderNumber}`));
+    assert.match(dispatchReview.outboundMessage?.body ?? "", /Pickup: 1 Seller Street, Ikeja, Lagos/);
+    assert.match(dispatchReview.outboundMessage?.body ?? "", /Delivery:/);
+    assert.match(JSON.stringify(dispatchReview.outboundMessage?.rawPayload), /Get help/);
+    assert.equal(await shipmentForOrder(db, confirmed.order.id), undefined);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type = 'logistics_book'"))?.count, 0);
+
+    const stagedQuote = await latestPendingShipmentQuote(db, confirmed.order.id);
+    assert.ok(stagedQuote);
+    await db.execute("UPDATE shipment_quotes SET updated_at = $1 WHERE id = $2", ["2026-07-22T14:00:00.000Z", stagedQuote.id]);
+    const staleDispatch = await ingestMockWhatsApp(db, "wa-event-seller-orders-7-stale", dispatchConfirmation.id, "+2348011111111", { messageType: "interactive", logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    assert.match(staleDispatch.outboundMessage?.body ?? "", /dispatch confirmation is stale/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type = 'logistics_book'"))?.count, 0);
+
+    const refreshedDispatchReview = await ingestMockWhatsApp(db, "wa-event-seller-orders-7-review-refreshed", "Confirm dispatch", "+2348011111111", { logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    const refreshedDispatchButtons = (refreshedDispatchReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const refreshedDispatchConfirmation = refreshedDispatchButtons.find((button) => button.title === "Confirm dispatch");
+    assert.ok(refreshedDispatchConfirmation);
+    assert.notEqual(refreshedDispatchConfirmation.id, dispatchConfirmation.id);
+
+    const freeTextDispatch = await ingestMockWhatsApp(db, "wa-event-seller-orders-7-free-text", "Confirm dispatch", "+2348011111111", { logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    assert.equal(freeTextDispatch.session.state, "seller_order_dispatch_confirmation");
+    assert.equal((freeTextDispatch.session.metadata as { sellerOrders?: { dispatchConfirmation?: { token?: string } } } | undefined)?.sellerOrders?.dispatchConfirmation?.token, refreshedDispatchConfirmation.id.replace(/^confirm_dispatch:/, ""));
+    assert.equal(await shipmentForOrder(db, confirmed.order.id), undefined);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type = 'logistics_book'"))?.count, 0);
+
+    const dispatched = await ingestMockWhatsApp(db, "wa-event-seller-orders-7", refreshedDispatchConfirmation.id, "+2348011111111", { messageType: "interactive", logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    assert.equal(dispatched.message.body, refreshedDispatchConfirmation.id);
+    const dispatchDecision = await db.queryOne<{ required_tools_json: string }>("SELECT required_tools_json FROM conversation_decisions WHERE message_event_id = $1", [dispatched.message.id]);
+    assert.deepEqual(JSON.parse(dispatchDecision!.required_tools_json), ["seller_order_confirm_dispatch"]);
     assert.equal(await shipmentForOrder(db, confirmed.order.id), undefined);
     assert.match(dispatched.outboundMessage?.body ?? "", /booking.*queued/i);
     assert.match(dispatched.outboundMessage?.body ?? "", /not available yet/i);
     assert.doesNotMatch(dispatched.outboundMessage?.body ?? "", /dispatch is confirmed|tracking:/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type = 'logistics_book'"))?.count, 1);
+
+    const checking = await ingestMockWhatsApp(db, "wa-event-seller-orders-8-checking", "Confirm dispatch", "+2348011111111", { intent: "seller_orders", roleContext: "seller", logisticsProvider: mockLogisticsProvider, logisticsDeliveryMode: "outbox" });
+    assert.match(checking.outboundMessage?.body ?? "", /We’re checking this delivery\. Don’t book it again\./);
+    assert.match(JSON.stringify(checking.outboundMessage?.rawPayload), /View tracking/);
+    assert.match(JSON.stringify(checking.outboundMessage?.rawPayload), /Get help/);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type = 'logistics_book'"))?.count, 1);
   });
 });
 
@@ -5063,7 +5440,7 @@ test("AQ6 seller order reads are merchant-scoped, grounded, resumable, and actio
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "aq6-seller-orders-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "aq6-seller-orders-product-2", "publish");
+    await confirmDraftPublication(db, "aq6-seller-orders-product-2");
     const search = await ingestMockWhatsApp(db, "aq6-seller-orders-search", "Show me affordable wigs", "+2348022222299", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
     const payment = ordered.payment ?? await paymentForOrder(db, ordered.order?.id ?? "");
@@ -5199,7 +5576,7 @@ test("seller can check payout ledger through WhatsApp", async () => {
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-seller-payout-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "wa-event-seller-payout-product-2", "publish");
+    await confirmDraftPublication(db, "wa-event-seller-payout-product-2");
 
     const search = await ingestMockWhatsApp(db, "wa-event-seller-payout-search-1", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
@@ -5250,7 +5627,7 @@ test("seller can check payout ledger through WhatsApp", async () => {
     assert.equal(summary.session.currentIntent, "seller_payouts");
     assert.equal(summary.session.state, "seller_payouts_summary");
     assert.equal(summary.outboundMessage?.messageType, "interactive");
-    assert.match(summary.outboundMessage?.body ?? "", /Estimated net payout summary/);
+    assert.match(summary.outboundMessage?.body ?? "", /You have .* available for payout and .* on hold/);
     assert.match(summary.outboundMessage?.body ?? "", /did not.*queue a transfer/i);
     assert.match(summary.outboundMessage?.body ?? "", /Payout verification has not started/);
     assert.match(summary.outboundMessage?.body ?? "", /protected flow/);
@@ -5278,6 +5655,18 @@ test("seller can check payout ledger through WhatsApp", async () => {
       recipients: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_recipients"))?.count,
       transfers: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts"))?.count,
     }, financialRowsBefore);
+
+    const payoutRecap = await ingestMockWhatsApp(db, "wa-event-seller-payout-recap", "Hello", "+2348011111111", { appUrl: "https://app.example.test" });
+    assert.equal(payoutRecap.session.state, "seller_payouts_summary");
+    assert.match(payoutRecap.outboundMessage?.body ?? "", /Welcome back\. You were checking your payout\./);
+    assert.match(payoutRecap.outboundMessage?.body ?? "", /available for payout and .* on hold/);
+    assert.match(payoutRecap.outboundMessage?.body ?? "", /https:\/\/app\.example\.test\/seller\/payouts/);
+    assert.match(JSON.stringify(payoutRecap.outboundMessage?.rawPayload), /Continue/);
+    assert.match(JSON.stringify(payoutRecap.outboundMessage?.rawPayload), /Close this task/);
+    const closedPayoutTask = await ingestMockWhatsApp(db, "wa-event-seller-payout-close", "Close this task", "+2348011111111", { intent: "unknown", roleContext: "unknown" });
+    assert.equal(closedPayoutTask.session.state, "seller_payouts_abandoned");
+    assert.match(closedPayoutTask.outboundMessage?.body ?? "", /Closed only this seller payouts/);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts"))?.count, financialRowsBefore.transfers);
 
     const emptyOwner = await createUser(db, { phoneNumber: "+2348091111191", roles: ["merchant_owner"] });
     const emptyMerchant = await createMerchant(db, { ownerUserId: emptyOwner.id, businessName: "Empty Payout Shop", category: "general", whatsappNumber: emptyOwner.phoneNumber, status: "active" });
@@ -5325,7 +5714,7 @@ test("seller can follow up with customers through WhatsApp", async () => {
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "wa-event-seller-customers-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "wa-event-seller-customers-product-2", "publish");
+    await confirmDraftPublication(db, "wa-event-seller-customers-product-2");
 
     const search = await ingestMockWhatsApp(db, "wa-event-seller-customers-search-1", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
@@ -5348,7 +5737,62 @@ test("seller can follow up with customers through WhatsApp", async () => {
 
     const buyerEventsBefore = await messageEventsForSession(db, ordered.session.id);
     const buyerSessionsBefore = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions WHERE user_id = $1", [ordered.session.userId]))?.count;
-    const queued = await ingestMockWhatsApp(db, "wa-event-seller-customers-3", "payment_reminder", "+2348011111111", {
+    const review = await ingestMockWhatsApp(db, "wa-event-seller-customers-3", "payment_reminder", "+2348011111111", {
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const reviewButtons = (review.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const firstConfirmation = reviewButtons.find((button) => button.title === "Confirm send");
+    const edit = reviewButtons.find((button) => button.title === "Edit");
+    const cancel = reviewButtons.find((button) => button.title === "Cancel");
+    assert.ok(firstConfirmation);
+    assert.ok(edit);
+    assert.ok(cancel);
+    assert.equal(review.session.state, "seller_customer_follow_up_confirmation");
+    assert.deepEqual(reviewButtons.map((button) => button.title), ["Confirm send", "Edit", "Cancel"]);
+    assert.match(review.outboundMessage?.body ?? "", /Review the recipient and message before sending/);
+    assert.match(review.outboundMessage?.body ?? "", /Recipient: \+2348022222222/);
+    assert.match(review.outboundMessage?.body ?? "", new RegExp(order.orderNumber));
+    assert.match(review.outboundMessage?.body ?? "", /Reason: Allowed because/);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'"))?.count, 0);
+
+    const greeting = await ingestMockWhatsApp(db, "wa-event-seller-customers-3-greeting", "Hello Neo", "+2348011111111");
+    const greetingButtons = (greeting.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.equal(greeting.session.state, "seller_customer_follow_up_confirmation");
+    assert.deepEqual(greetingButtons.map((button) => button.title), ["Confirm send", "Edit", "Cancel"]);
+    assert.equal(greetingButtons[0]?.id, firstConfirmation.id);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'"))?.count, 0);
+
+    const typed = await ingestMockWhatsApp(db, "wa-event-seller-customers-3-typed", "confirm send", "+2348011111111");
+    assert.equal(typed.session.state, "seller_customer_follow_up_confirmation");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'"))?.count, 0);
+
+    const edited = await ingestMockWhatsApp(db, "wa-event-seller-customers-3-edit", edit.id, "+2348011111111", { messageType: "interactive" });
+    assert.equal(edited.session.state, "seller_customers_selected");
+    assert.match(edited.outboundMessage?.body ?? "", /Nothing has been sent/);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'"))?.count, 0);
+
+    const secondReview = await ingestMockWhatsApp(db, "wa-event-seller-customers-3-review-again", "payment_reminder", "+2348011111111");
+    const secondButtons = (secondReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const secondConfirmation = secondButtons.find((button) => button.title === "Confirm send");
+    const secondCancel = secondButtons.find((button) => button.title === "Cancel");
+    assert.ok(secondConfirmation);
+    assert.ok(secondCancel);
+    const cancelled = await ingestMockWhatsApp(db, "wa-event-seller-customers-3-cancel", secondCancel.id, "+2348011111111", { messageType: "interactive" });
+    assert.equal(cancelled.session.state, "seller_customers_selected");
+    assert.match(cancelled.outboundMessage?.body ?? "", /Cancelled\. No follow-up message was sent/);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'"))?.count, 0);
+
+    const stale = await ingestMockWhatsApp(db, "wa-event-seller-customers-3-stale", secondConfirmation.id, "+2348011111111", { messageType: "interactive" });
+    assert.equal(stale.session.state, "seller_customers_selected");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'"))?.count, 0);
+
+    const finalReview = await ingestMockWhatsApp(db, "wa-event-seller-customers-3-final-review", "payment_reminder", "+2348011111111");
+    const finalConfirmation = ((finalReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [])
+      .find((button) => button.title === "Confirm send");
+    assert.ok(finalConfirmation);
+    const queued = await ingestMockWhatsApp(db, "wa-event-seller-customers-3-confirm", finalConfirmation.id, "+2348011111111", {
+      messageType: "interactive",
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
     });
@@ -5397,7 +5841,7 @@ test("AQ6 seller customer reads are merchant-scoped, grounded, empty-safe, and d
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "aq6-customer-product-1", "Add product: Customer read wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "aq6-customer-product-2", "publish");
+    await confirmDraftPublication(db, "aq6-customer-product-2");
     const search = await ingestMockWhatsApp(db, "aq6-customer-search", "Show me customer read wigs", "+2348022222288", { intent: "buyer_discovery", roleContext: "buyer" });
     await createDownstreamOrderFixture(db, search.session);
     const buyerMessagesBefore = await messageEventsForSession(db, search.session.id);
@@ -5479,7 +5923,7 @@ test("seller order and customer goals resume safely and close without accidental
     const sellerPhone = "+2348011111111";
     await registerSeller(db);
     await ingestMockWhatsApp(db, "seller-resume-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", sellerPhone, { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "seller-resume-product-2", "publish");
+    await confirmDraftPublication(db, "seller-resume-product-2");
 
     const search = await ingestMockWhatsApp(db, "seller-resume-buyer-search", "Show me affordable wigs", "+2348022222490", { intent: "buyer_discovery", roleContext: "buyer" });
     const ordered = await createDownstreamOrderFixture(db, search.session);
@@ -5507,6 +5951,19 @@ test("seller order and customer goals resume safely and close without accidental
     );
     assert.equal(firstOrderGoal?.status, "active");
 
+    const returnLaterRecap = await ingestMockWhatsApp(db, "seller-return-later-orders-recap", "Hello", sellerPhone, { appUrl: "https://app.example.test" });
+    assert.equal(returnLaterRecap.session.state, "seller_orders_selected");
+    assert.match(returnLaterRecap.outboundMessage?.body ?? "", new RegExp(`Welcome back\\. You were reviewing order ${confirmed.order.orderNumber}\\. It is now Paid\\.`));
+    assert.match(returnLaterRecap.outboundMessage?.body ?? "", new RegExp(`https://app\\.example\\.test/seller/orders/${confirmed.order.orderNumber}`));
+    assert.match(JSON.stringify(returnLaterRecap.outboundMessage?.rawPayload), /Continue/);
+    assert.match(JSON.stringify(returnLaterRecap.outboundMessage?.rawPayload), /Close this task/);
+    assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
+
+    const continuedFromRecap = await ingestMockWhatsApp(db, "seller-return-later-orders-continue", "Continue current task", sellerPhone, { intent: "unknown", roleContext: "unknown" });
+    assert.equal(continuedFromRecap.session.state, "seller_orders_selected");
+    assert.match(continuedFromRecap.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
+    assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
+
     const buyerMessagesBeforeResume = await messageEventsForSession(db, ordered.session.id);
     const interrupted = await ingestMockWhatsApp(db, "seller-resume-buyer-interrupt", "Find me a Lagos glow wig", sellerPhone, { intent: "buyer_discovery", roleContext: "buyer" });
     assert.equal(interrupted.session.currentIntent, "buyer_discovery");
@@ -5527,8 +5984,9 @@ test("seller order and customer goals resume safely and close without accidental
 
     await ingestMockWhatsApp(db, "seller-resume-orders-new", "View orders", sellerPhone, { intent: "seller_orders", roleContext: "seller" });
     await ingestMockWhatsApp(db, "seller-resume-orders-new-select", "1");
-    const stopped = await ingestMockWhatsApp(db, "seller-resume-orders-stop", "Stop this order workflow", sellerPhone, { intent: "unknown", roleContext: "unknown" });
+    const stopped = await ingestMockWhatsApp(db, "seller-resume-orders-stop", "Close this task", sellerPhone, { intent: "unknown", roleContext: "unknown" });
     assert.equal(stopped.session.state, "seller_orders_abandoned");
+    assert.match(stopped.outboundMessage?.body ?? "", /Closed only this seller order work/);
     assert.equal((await db.queryOne<{ status: string }>(
       "SELECT status FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'seller_orders' ORDER BY created_at DESC, id DESC LIMIT 1",
       [stopped.session.id],
@@ -5574,7 +6032,7 @@ test("AQ6 seller catalogue reads are owner-scoped, grounded, empty-aware, denied
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
     await ingestMockWhatsApp(db, "aq6-seller-catalogue-draft", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
-    await ingestMockWhatsApp(db, "aq6-seller-catalogue-publish", "publish", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    await confirmDraftPublication(db, "aq6-seller-catalogue-publish", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
     const before = {
       products: await db.query<{ id: string; title: string; status: string; base_price: number }>("SELECT id, title, status, base_price FROM products ORDER BY id"),
       variants: await db.query<{ id: string; status: string; quantity_available: number; reserved_quantity: number }>("SELECT id, status, quantity_available, reserved_quantity FROM product_variants ORDER BY id"),
@@ -5728,7 +6186,7 @@ test("seller product drafts resume from durable typed checkpoints without publis
       intent: "product_creation",
       roleContext: "seller",
     });
-    const published = await ingestMockWhatsApp(db, "seller-product-resume-publish", "publish", phone, {
+    const published = await confirmDraftPublication(db, "seller-product-resume-publish", phone, {
       intent: "product_creation",
       roleContext: "seller",
     });
@@ -5739,6 +6197,50 @@ test("seller product drafts resume from durable typed checkpoints without publis
       "SELECT status FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'product_creation' ORDER BY created_at DESC, id DESC LIMIT 1",
       [published.session.id],
     ))?.status, "completed");
+  });
+});
+
+test("seller final publication confirmation resumes at the exact zero-write checkpoint", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348022222511";
+    await ingestMockWhatsApp(db, "seller-publish-resume-register", "Register my shop", phone, {
+      intent: "seller_registration",
+      roleContext: "seller",
+    });
+    await ingestMockWhatsApp(db, "seller-publish-resume-draft", "Add product: Teal tote bag ₦22,000 stock 4", phone, {
+      intent: "product_creation",
+      roleContext: "seller",
+    });
+    const review = await ingestMockWhatsApp(db, "seller-publish-resume-review", "publish", phone);
+    const originalButtons = (review.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const originalConfirmation = originalButtons.find((button) => button.title === "Confirm publish");
+    assert.ok(originalConfirmation);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
+
+    await ingestMockWhatsApp(db, "seller-publish-resume-interrupt", "Find me running shoes", phone, {
+      intent: "buyer_discovery",
+      roleContext: "buyer",
+    });
+    await db.execute("UPDATE chat_sessions SET last_message_at = $1 WHERE phone_number = $2", ["2000-01-01T00:00:00.000Z", phone]);
+
+    const resumed = await ingestMockWhatsApp(db, "seller-publish-resume-return", "Resume my product draft", phone, {
+      intent: "unknown",
+      roleContext: "unknown",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const resumedButtons = (resumed.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const resumedConfirmation = resumedButtons.find((button) => button.title === "Confirm publish");
+    assert.equal(resumed.session.state, "product_creation_confirm");
+    assert.match(resumed.outboundMessage?.body ?? "", /Publish Teal Tote Bag at ₦22,000 with 4 available\?/i);
+    assert.deepEqual(resumedButtons.map((button) => button.title), ["Confirm publish", "Cancel"]);
+    assert.equal(resumedConfirmation?.id, originalConfirmation.id);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
+
+    const published = await ingestMockWhatsApp(db, "seller-publish-resume-confirm", resumedConfirmation!.id, phone, { messageType: "interactive" });
+    assert.equal(published.session.state, "product_creation_published");
+    assert.match(published.outboundMessage?.body ?? "", /Teal Tote Bag is now published\./i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 1);
   });
 });
 
@@ -5877,6 +6379,7 @@ test("buyer shopping goals complete only after support resumes and clear stale d
   assert.deepEqual(parseBuyerGoalTerminalRequest("I'm done with this shopping search"), { operation: "complete" });
   assert.deepEqual(parseBuyerGoalTerminalRequest("Mark my shopping goal complete"), { operation: "complete" });
   assert.deepEqual(parseBuyerGoalTerminalRequest("Stop this shopping search"), { operation: "abandon" });
+  assert.deepEqual(parseBuyerGoalTerminalRequest("Cancel this task"), { operation: "abandon" });
   assert.equal(parseBuyerGoalTerminalRequest("Cancel my order"), undefined);
   assert.equal(parseBuyerGoalTerminalRequest("Cancel checkout"), undefined);
   assert.equal(parseBuyerGoalTerminalRequest("Cancel my cart"), undefined);
@@ -6031,7 +6534,7 @@ test("buyer goal abandonment waits for the bound checkout cancellation and prese
   });
 });
 
-test("bounded-choice surfaces stay tappable while informational and typed replies stay text", async () => {
+test("bounded-choice and seller draft actions stay tappable while informational replies stay text", async () => {
   await withWhatsAppDb(async (db) => {
     const productInput = await ingestMockWhatsApp(db, "wa-event-visual-product", "Add product", "+2348030000004", {
       intent: "product_creation",
@@ -6081,11 +6584,14 @@ test("bounded-choice surfaces stay tappable while informational and typed replie
     const noStockInteractive = (noStock.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
     assert.equal(noStockInteractive?.type, "list");
     assert.deepEqual(noStockInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
-    for (const response of [productInput, sellerOrdersDenied, sellerPayoutsDenied, sellerCustomersDenied]) {
+    assert.equal(productInput.outboundMessage?.messageType, "interactive");
+    const productButtons = (productInput.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.deepEqual(productButtons.map((button) => button.id), ["Add photo", "Save and exit"]);
+    for (const response of [sellerOrdersDenied, sellerPayoutsDenied, sellerCustomersDenied]) {
       assert.equal(response.outboundMessage?.messageType, "text");
       assert.equal((response.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
     }
-    assert.match(noStock.outboundMessage?.body ?? "", /couldn't find an in-stock match/i);
+    assert.equal(noStock.outboundMessage?.body, "I couldn’t find ‘Show me a submarine for sale’ in stock right now.");
   });
 });
 
@@ -6810,6 +7316,9 @@ async function ingestMockWhatsApp(
     needsClarification?: boolean;
     clarificationQuestion?: string;
     mediaUrl?: string;
+    media?: { id: string; kind: "image" | "audio"; mimeType?: string; fileName?: string; sha256?: string };
+    provider?: WhatsAppProvider;
+    uploadStorage?: UploadStorage;
     appUrl?: string;
     assistantDialoguePolicyEnabled?: boolean;
     assistantGroundedResponseEnabled?: boolean;
@@ -6826,11 +7335,14 @@ async function ingestMockWhatsApp(
     fromPhoneNumber,
     body,
     mediaUrl: options.mediaUrl,
+    media: options.media,
     messageType: options.messageType,
   });
 
   return ingestWhatsAppWebhook(db, {
     aiProvider: options.aiProvider,
+    provider: options.provider,
+    uploadStorage: options.uploadStorage,
     conversationPlanner: options.conversationPlanner ?? testConversationPlanner(options),
     appUrl: options.appUrl,
     assistantDialoguePolicyEnabled: options.assistantDialoguePolicyEnabled,
@@ -6844,6 +7356,19 @@ async function ingestMockWhatsApp(
     rawBody,
     signature: createMockWhatsAppSignature(rawBody),
   });
+}
+
+async function confirmDraftPublication(
+  db: AppDatabase,
+  eventId: string,
+  fromPhoneNumber = "+2348011111111",
+  options: Parameters<typeof ingestMockWhatsApp>[4] = {},
+) {
+  const review = await ingestMockWhatsApp(db, eventId, "publish", fromPhoneNumber, options);
+  const buttons = (review.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+  const confirmation = buttons.find((button) => button.title === "Confirm publish");
+  assert.ok(confirmation, "Product publication must present an explicit Confirm publish button.");
+  return ingestMockWhatsApp(db, `${eventId}-confirm`, confirmation.id, fromPhoneNumber, { ...options, messageType: "interactive" });
 }
 
 function testConversationPlanner(options: {
@@ -7000,6 +7525,7 @@ function mockInboundBody(input: {
   body: string;
   fromPhoneNumber?: string;
   mediaUrl?: string;
+  media?: { id: string; kind: "image" | "audio"; mimeType?: string; fileName?: string; sha256?: string };
   messageType?: "text" | "image" | "audio" | "interactive" | "template" | "flow";
 }): string {
   return JSON.stringify({
@@ -7009,6 +7535,7 @@ function mockInboundBody(input: {
     messageType: input.messageType ?? "text",
     body: input.body,
     mediaUrl: input.mediaUrl,
+    media: input.media,
   });
 }
 

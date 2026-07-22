@@ -6,6 +6,12 @@ import { ordersForMerchant, type OrderRecord } from "./orders";
 export type SellerCustomerSegment = "unpaid" | "repeat" | "inactive";
 export type SellerFollowUpTemplate = "payment_reminder" | "thank_you" | "fresh_stock";
 
+export type SellerFollowUpPermission = {
+  allowed: boolean;
+  optedOut: boolean;
+  reason: string;
+};
+
 export type SellerCustomerRecord = {
   buyer: UserRecord;
   confirmedOrders: number;
@@ -73,6 +79,40 @@ export function sellerFollowUpBody(merchant: Pick<MerchantRecord, "businessName"
   }
 
   return `Hi, ${merchant.businessName} has fresh stock on Neo. Reply here and we can help you pick the right item fast.`;
+}
+
+export async function sellerFollowUpPermission(
+  db: AppDatabase,
+  customer: SellerCustomerRecord,
+  template: SellerFollowUpTemplate,
+): Promise<SellerFollowUpPermission> {
+  const purposes = template === "payment_reminder"
+    ? ["checkout_reminder"]
+    : template === "fresh_stock"
+      ? ["restock_alert", "saved_search_match"]
+      : ["restock_alert", "price_alert", "checkout_reminder", "saved_search_match"];
+  const consents = await db.query<{ status: "granted" | "withdrawn" }>(
+    `SELECT status FROM buyer_notification_consents
+     WHERE buyer_id = $1 AND purpose = ANY($2::text[]) AND channel = 'whatsapp'`,
+    [customer.buyer.id, purposes],
+  );
+  const optedOut = consents.some((consent) => consent.status === "withdrawn")
+    && !consents.some((consent) => consent.status === "granted");
+  if (optedOut) {
+    return { allowed: false, optedOut: true, reason: "This customer has opted out of follow-up messages." };
+  }
+  if (template === "payment_reminder" && customer.unpaidOrders === 0) {
+    return { allowed: false, optedOut: false, reason: "A payment follow-up is available only while this customer has an unpaid order." };
+  }
+  return {
+    allowed: true,
+    optedOut: false,
+    reason: template === "payment_reminder"
+      ? "Allowed because this customer has an unpaid order with your shop and has not opted out of payment follow-ups."
+      : template === "fresh_stock"
+        ? "Allowed because this customer has purchase history with your shop and has not opted out of stock follow-ups."
+        : "Allowed because this customer has purchase history with your shop and has not opted out of follow-up messages.",
+  };
 }
 
 async function customerFromOrders(db: AppDatabase, buyerId: string, orders: OrderRecord[], now: Date): Promise<SellerCustomerRecord> {

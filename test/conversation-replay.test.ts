@@ -879,7 +879,11 @@ test("candidate runtime replays confirmed seller product publication without cat
       return await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: { name: "seller-product-replay", plan: () => structuredClone(plan) }, applicationRelease: "seller-product-production-v1", assistantGroundedResponseEnabled: true, assistantDialoguePolicyEnabled: true, automatedCommerceWritesEnabled: false });
     };
     await ingest("seller-product-replay-draft", "Add product: Indigo linen shirt, ₦24,000, 3 pieces");
-    const published = await ingest("seller-product-replay-publish", "Publish");
+    const publicationReview = await ingest("seller-product-replay-publish", "Publish");
+    const confirmation = ((publicationReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [])
+      .find((button) => button.title === "Confirm publish");
+    assert.ok(confirmation);
+    const published = await ingest("seller-product-replay-confirm", confirmation.id);
     const loaded = await loadConversationReplayTrace(db, published.session.id);
     const publishTurn = loaded.turns.find((turn) => (turn.response.composition as { purpose?: string } | undefined)?.purpose === "seller_product_published");
     assert.ok(publishTurn);

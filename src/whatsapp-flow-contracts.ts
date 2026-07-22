@@ -108,6 +108,7 @@ export type BuyerCheckoutDiscoveryFilters = {
 export type BuyerCheckoutFlowState = {
   query: string;
   filters: BuyerCheckoutDiscoveryFilters;
+  visibleOfferCount?: number;
   selectedOfferIds?: string[];
   selectedOfferId?: string;
   selectedOfferPrice?: number;

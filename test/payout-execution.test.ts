@@ -46,6 +46,8 @@ test("queues one outbox-only merchant transfer, posts the paid journal, and queu
     assert.deepEqual(await recipientSettlementBalance(db, { paymentId: fixture.paymentId, recipientType: "merchant", recipientId: fixture.merchantId, currency: "NGN" }), { held: 0, available: 0, total: 0 });
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM financial_journal_transactions WHERE transaction_type = 'payout_transfer'"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type = 'whatsapp_send' AND aggregate_type = 'payout_owner'"))?.count, 1);
+    const notification = await getOutboxCommand<{ message: { body: string } }>(db, paidAttempt.notificationCommandId!);
+    assert.match(notification.payload.message.body, /^Payout completed\. ₦/);
     await runDurableWorkerOnce(db, handlers(db, fixture.provider), { workerId: "notification-worker" });
     assert.equal((await getOutboxCommand(db, paidAttempt.notificationCommandId!)).status, "completed");
     await assert.rejects(() => queuePayoutTransfer(db, { actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider: fixture.provider, transfersEnabled: true }), /already been paid/);

@@ -25,6 +25,7 @@ import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn 
 import {
   ingestWhatsAppWebhook,
   isMetaWhatsAppNonMessageWebhook,
+  ensureWhatsAppShipmentMilestone,
   processWhatsAppPaymentEvent,
   redactSensitiveIdentityEvent,
   type CatalogueAiProvider,
@@ -76,6 +77,8 @@ export type RuntimeWorkerDependencies = {
   retentionSellerAttentionEnabled?: boolean;
   retentionPostPurchaseEnabled?: boolean;
   retentionReorderEnabled?: boolean;
+  retentionSavedIntentsEnabled?: boolean;
+  retentionAlertsEnabled?: boolean;
   retentionPersonalizationEnabled?: boolean;
   closedBeta?: ClosedBetaPolicy;
   domainQueueRegistrations?: DomainQueueRegistration[];
@@ -438,6 +441,8 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         retentionSellerAttentionEnabled: dependencies.retentionSellerAttentionEnabled,
         retentionPostPurchaseEnabled: dependencies.retentionPostPurchaseEnabled,
         retentionReorderEnabled: dependencies.retentionReorderEnabled,
+        retentionSavedIntentsEnabled: dependencies.retentionSavedIntentsEnabled,
+        retentionAlertsEnabled: dependencies.retentionAlertsEnabled,
         retentionPersonalizationEnabled: dependencies.retentionPersonalizationEnabled,
         inboxEvent: { id: event.id, occurredAt: event.occurredAt, providerSequence: event.providerSequence, receiptOrder: event.receiptOrder },
         lateEvent,
@@ -478,6 +483,10 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       logistics_callback: async (_database, queuedEvent) => {
         const event = queuedEvent as InboxEvent<LogisticsTrackingWebhookEvent, "logistics_callback">;
         const result = await processTrackingWebhookEvent(db, { provider: dependencies.logisticsProvider.name, event: event.payload });
+        const provider = dependencies.whatsappDeliveryMode === "outbox"
+          ? createOutboxWhatsAppProvider(db, dependencies.whatsappProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event) })
+          : dependencies.whatsappProvider;
+        await ensureWhatsAppShipmentMilestone(db, { order: result.order, shipmentStatus: result.shipment.status, provider, now: event.occurredAt });
         return { duplicate: result.duplicate, orderNumber: result.order.orderNumber, shipmentId: result.shipment.id };
       },
       payout_callback: async (_database, event) => await processPayoutCallbackEvent(db, event as InboxEvent<PayoutTransferProviderEvent>),

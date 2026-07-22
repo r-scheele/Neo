@@ -34,8 +34,8 @@ test("privacy intake composer distinguishes intake from deletion completion and 
     fact,
   });
   assert.equal(response.purpose, "privacy_deletion_intake_recorded");
-  assert.equal(response.surface, "cta_url");
-  assert.equal(response.nextStep, "review_privacy_deletion_policy");
+  assert.equal(response.surface, "buttons");
+  assert.equal(response.nextStep, "view_privacy_request_status");
   assert.match(response.body, /request is recorded/i);
   assert.match(response.body, /does not mean your data has already been deleted/i);
   assert.match(response.body, /may need to be retained/i);
@@ -140,7 +140,7 @@ test("grounded composer selects the native catalogue only when that is the actua
   assert.equal(response.surface, "product_list");
   assert.equal(response.nextStep, "compare_and_select");
   assert.match(response.body, /best current matches/i);
-  assert.match(response.body, /Show more/i);
+  assert.match(response.body, /You’re looking for speaker/i);
 });
 
 test("grounded composer keeps the catalogue list first when the comparison Flow is available", () => {
@@ -154,7 +154,7 @@ test("grounded composer keeps the catalogue list first when the comparison Flow 
 
   assert.equal(response.surface, "product_list");
   assert.equal(response.nextStep, "compare_and_select");
-  assert.match(response.body, /Compare/i);
+  assert.match(response.body, /You’re looking for gadgets/i);
   assert.doesNotMatch(response.body, /complete the checkout review/i);
 });
 
@@ -169,9 +169,7 @@ test("grounded composer gives no-result recovery through one relevant browse but
   assert.equal(response.surface, "buttons");
   assert.equal(response.recovery, "change_search_or_browse");
   assert.equal(response.nextStep, "change_search_or_browse");
-  assert.match(response.body, /couldn't find an in-stock match/i);
-  assert.match(response.body, /try another product/i);
-  assert.match(response.body, /tap browse categories/i);
+  assert.equal(response.body, "I couldn’t find ‘Fitbit Air’ in stock right now.");
 });
 
 test("grounded composer rejects result-count contradictions", () => {
@@ -301,7 +299,7 @@ test("grounded seller order composer requires merchant-bound authorization and d
     purpose: "seller_order_list",
     fact: {
       authorization,
-      orders: [{ orderId: "order-1", orderNumber: "NEO-20260717-ABC123", itemTitle: "Wig", total: 1_850_000, currency: "NGN", orderStatus: "paid", nextAction: "confirm_stock", nextActionLabel: "Confirm stock" }],
+      orders: [{ orderId: "order-1", orderNumber: "NEO-20260717-ABC123", itemTitle: "Wig", total: 1_850_000, currency: "NGN", orderStatus: "paid", nextAction: "confirm_stock", nextActionLabel: "Accept order" }],
     },
     body: "Choose an order to review.",
   });

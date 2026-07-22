@@ -9,7 +9,7 @@ export type SellerOrderActionIntent = "confirm_stock" | "mark_preparing" | "mark
 
 export function nextSellerOrderAction(order: OrderRecord, quote?: ShipmentQuoteRecord): { intent: SellerOrderActionIntent; label: string } | undefined {
   if (order.status === "paid") {
-    return { intent: "confirm_stock", label: "Confirm stock" };
+    return { intent: "confirm_stock", label: "Accept order" };
   }
 
   if (order.status === "accepted") {

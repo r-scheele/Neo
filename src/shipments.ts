@@ -2,7 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type OutboxCommand, type OutboxStatus } from "./durable-queue";
 import {
   type Currency,
   type LogisticsProviderName,
@@ -17,7 +17,7 @@ import { getOrder, type OrderRecord } from "./orders";
 import { apiUrl, type RuntimeEnv } from "./env";
 import type { PendingDeliveryQuote, StagedDeliveryAddress } from "./pending-actions";
 
-type LogisticsAddress = { id: string; recipientName: string; phoneNumber: string; line1: string; line2?: string; city: string; state: string; country: string; landmark?: string; latitude?: number; longitude?: number; deliveryInstructions?: string; preferredDeliveryWindow?: string };
+export type LogisticsAddress = { id: string; recipientName: string; phoneNumber: string; line1: string; line2?: string; city: string; state: string; country: string; landmark?: string; latitude?: number; longitude?: number; deliveryInstructions?: string; preferredDeliveryWindow?: string };
 
 type ShipmentRow = {
   id: string;
@@ -95,6 +95,13 @@ export type LogisticsQuote = {
   promisedDeliveryWindow: string;
   rawPayload?: unknown;
 };
+
+export async function shipmentQuoteAddresses(db: AppDatabase, quote: ShipmentQuoteRecord): Promise<{ pickup: LogisticsAddress; delivery: LogisticsAddress }> {
+  return {
+    pickup: await getLogisticsAddress(db, quote.pickupAddressId),
+    delivery: await getLogisticsAddress(db, quote.deliveryAddressId),
+  };
+}
 
 export type LogisticsShipmentBooking = {
   providerReference: string;
@@ -477,6 +484,17 @@ export async function latestPendingShipmentQuote(db: AppDatabase, orderId: strin
     [orderId],
   );
   return row ? mapShipmentQuote(row) : undefined;
+}
+
+export async function shipmentBookingStateForQuote(
+  db: AppDatabase,
+  quoteId: string,
+): Promise<{ status: OutboxStatus; updatedAt: string; errorMessage?: string } | undefined> {
+  const row = await db.queryOne<{ status: OutboxStatus; updated_at: string; error_message: string | null }>(
+    "SELECT status, updated_at, error_message FROM outbox_commands WHERE idempotency_key = $1",
+    [`logistics_book:${quoteId}`],
+  );
+  return row ? { status: row.status, updatedAt: row.updated_at, errorMessage: row.error_message ?? undefined } : undefined;
 }
 
 export async function queueShipmentBooking(

@@ -12,11 +12,16 @@ import {
   completePendingAction,
   createPendingCancelOrderAction,
   createPendingPlaceOrderAction,
+  createPendingPrivacyDeletionRequestAction,
   getPendingAction,
   parsePendingActionCancellation,
   parsePendingOrderRemedyConfirmation,
+  parsePendingPrivacyDeletionCancellation,
+  parsePendingPrivacyDeletionConfirmation,
   pendingActionCancellationId,
   pendingOrderRemedyConfirmationId,
+  pendingPrivacyDeletionCancellationId,
+  pendingPrivacyDeletionConfirmationId,
   type PendingPlaceOrderPayload,
 } from "../src/pending-actions";
 
@@ -118,6 +123,38 @@ test("checkout dismissal and existing-order cancellation use distinct bound comm
       payloadDigest: cancellation.payloadDigest,
     });
     assert.equal(parsePendingActionCancellation(confirmationId), undefined);
+  });
+});
+
+test("privacy-deletion confirmation is actor-bound, cancellable, and one-shot", async () => {
+  await withPendingActionDb(async (db) => {
+    const fixture = await pendingActionFixture(db);
+    const action = await createPendingPrivacyDeletionRequestAction(db, {
+      chatSessionId: fixture.sessionId,
+      actorUserId: fixture.buyerId,
+      payload: {
+        userId: fixture.buyerId,
+        scopeVersion: "neo-privacy-deletion-request-v1",
+        expiresAt: "2099-07-14T09:00:00.000Z",
+      },
+      displayedSummary: "Review privacy deletion",
+    });
+    assert.deepEqual(parsePendingPrivacyDeletionConfirmation(pendingPrivacyDeletionConfirmationId(action)), {
+      actionId: action.id,
+      payloadDigest: action.payloadDigest,
+    });
+    assert.deepEqual(parsePendingPrivacyDeletionCancellation(pendingPrivacyDeletionCancellationId(action)), { actionId: action.id });
+    await assert.rejects(
+      () => beginPendingActionExecution(db, { actionId: action.id, actionType: "request_privacy_deletion", chatSessionId: fixture.sessionId, actorUserId: fixture.otherUserId, payloadDigest: action.payloadDigest, confirmationEventId: "wrong-actor" }),
+      (error) => error instanceof PendingActionError && error.code === "wrong_actor",
+    );
+    const executing = await beginPendingActionExecution(db, { actionId: action.id, actionType: "request_privacy_deletion", chatSessionId: fixture.sessionId, actorUserId: fixture.buyerId, payloadDigest: action.payloadDigest, confirmationEventId: "privacy-confirm" });
+    assert.equal(executing.status, "executing");
+    await completePendingAction(db, action.id, { privacyRequestId: "privacy-1" });
+    await assert.rejects(
+      () => beginPendingActionExecution(db, { actionId: action.id, actionType: "request_privacy_deletion", chatSessionId: fixture.sessionId, actorUserId: fixture.buyerId, payloadDigest: action.payloadDigest, confirmationEventId: "privacy-replay" }),
+      (error) => error instanceof PendingActionError && error.code === "not_open",
+    );
   });
 });
 

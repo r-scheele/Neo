@@ -53,12 +53,14 @@ export type SellerProductDraftCheckpointInput = {
   productCreation?: {
     step: "details" | "confirm" | "completed";
     checkpointId?: string;
+    publishConfirmationFor?: string;
     title?: string;
     category?: string;
     description?: string;
     price?: number;
     stock?: number;
     imageUrl?: string;
+    pendingImageUrl?: string;
     productId?: string;
     variantId?: string;
   };
@@ -74,12 +76,14 @@ export type SellerProductDraftToolFact = {
   draft: {
     step: "details" | "confirm";
     checkpointId?: string;
+    publishConfirmationFor?: string;
     title?: string;
     category?: string;
     description?: string;
     price?: number;
     stock?: number;
     imageUrl?: string;
+    pendingImageUrl?: string;
   };
 };
 
@@ -131,6 +135,12 @@ export type SellerPayoutSummaryToolFact = {
   eligibilityStatus: "not_started" | "ineligible" | "pending_review" | "cooling" | "eligible" | "rejected" | "revoked";
   eligibilityReason: string;
   coolingUntil?: string;
+  latestTransfer?: {
+    attemptId: string;
+    amount: number;
+    status: "submitted" | "checking" | "paid" | "failed" | "reversed";
+    updatedAt: string;
+  };
   readiness: "verification_required" | "no_released_balance" | "protected_review_required";
   protectedDestination: "/seller/payout-verification" | "/seller/payouts";
   protectedBoundary?: {

@@ -1278,24 +1278,46 @@ test("privacy request intake and admin review use the async-only database contra
       }),
       /Cannot move privacy request from in_review to in_review/,
     );
-    const completed = await reviewPrivacyRequest(asyncOnly, {
-      actor: { actorType: "admin", actorId: "async-privacy-admin" },
-      requestId: opened.request.id,
-      status: "completed",
-      notes: "  Eligible profile data deleted; required audit records retained.  ",
-    });
-    assert.equal(completed.status, "completed");
-    assert.equal(completed.resolutionNotes, "Eligible profile data deleted; required audit records retained.");
-    assert.ok(completed.resolvedAt);
-    await assert.rejects(
-      () => reviewPrivacyRequest(asyncOnly, {
+    const [blocked, replayed] = await Promise.all([
+      reviewPrivacyRequest(asyncOnly, {
         actor: { actorType: "admin", actorId: "async-privacy-admin" },
         requestId: opened.request.id,
-        status: "rejected",
-        notes: "Closed requests cannot change.",
+        status: "completed",
+        notes: "  Eligible profile data deleted; required audit records retained.  ",
       }),
-      /already closed/,
+      reviewPrivacyRequest(asyncOnly, {
+        actor: { actorType: "admin", actorId: "async-privacy-admin" },
+        requestId: opened.request.id,
+        status: "completed",
+        notes: "Concurrent replay must not create another assessment.",
+      }),
+    ]);
+    assert.equal(blocked.status, "fulfilment_blocked");
+    assert.match(blocked.resolutionNotes ?? "", /full deletion and anonymisation postconditions are not yet proved/i);
+    assert.equal(blocked.resolvedAt, undefined);
+    assert.equal(blocked.fulfilmentAssessment?.outcome, "blocked");
+    assert.equal(blocked.fulfilmentAssessment?.categoryResults.find((result) => result.category === "retention_preferences")?.outcome, "fulfilled");
+    assert.equal(replayed.fulfilmentAssessment?.id, blocked.fulfilmentAssessment?.id);
+    assert.equal((await asyncOnly.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_fulfilment_assessments WHERE privacy_request_id = $1", [opened.request.id]))?.count, 1);
+    const assessmentEvidence = (await asyncOnly.queryOne<{ category_results_json: string }>("SELECT category_results_json FROM privacy_fulfilment_assessments WHERE privacy_request_id = $1", [opened.request.id]))?.category_results_json ?? "";
+    assert.doesNotMatch(assessmentEvidence, new RegExp(buyer.phoneNumber.replace("+", "\\+")));
+    assert.doesNotMatch(assessmentEvidence, new RegExp(buyer.id));
+    await assert.rejects(
+      asyncOnly.execute("UPDATE privacy_fulfilment_assessments SET outcome = 'complete' WHERE privacy_request_id = $1", [opened.request.id]),
+      /append-only/i,
     );
+    await assert.rejects(
+      asyncOnly.execute("DELETE FROM privacy_fulfilment_assessments WHERE privacy_request_id = $1", [opened.request.id]),
+      /append-only/i,
+    );
+    const rejected = await reviewPrivacyRequest(asyncOnly, {
+      actor: { actorType: "admin", actorId: "async-privacy-admin" },
+      requestId: opened.request.id,
+      status: "rejected",
+      notes: "Closed after the guarded assessment showed unimplemented categories.",
+    });
+    assert.equal(rejected.status, "rejected");
+    assert.ok(rejected.resolvedAt);
 
     const reopened = await createPrivacyDeletionRequest(asyncOnly, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
     const other = await createPrivacyDeletionRequest(asyncOnly, { userId: otherBuyer.id, phoneNumber: otherBuyer.phoneNumber });
@@ -1313,22 +1335,22 @@ test("privacy request intake and admin review use the async-only database contra
     const queue = await privacyRequestsForReview(asyncOnly);
     const tiedPendingIds = queue.filter((request) => request.status === "pending" && [reopened.request.id, third.request.id].includes(request.id)).map((request) => request.id);
     assert.deepEqual(tiedPendingIds, [...tiedPendingIds].sort());
-    assert.deepEqual(queue.map((request) => request.status), ["pending", "pending", "in_review", "completed"]);
+    assert.deepEqual(queue.map((request) => request.status), ["pending", "pending", "in_review", "rejected"]);
 
     const audits = await asyncOnly.query<{ action: string; before_snapshot: string | null; after_snapshot: string }>(
       "SELECT action, before_snapshot, after_snapshot FROM audit_logs WHERE entity_type = 'privacy_request' AND entity_id = $1",
       [opened.request.id],
     );
-    assert.deepEqual(new Set(audits.map((audit) => audit.action)), new Set(["privacy_request.opened", "privacy_request.in_review", "privacy_request.completed"]));
+    assert.deepEqual(new Set(audits.map((audit) => audit.action)), new Set(["privacy_request.opened", "privacy_request.in_review", "privacy_request.fulfilment_blocked", "privacy_request.rejected"]));
     const openedAudit = audits.find((audit) => audit.action === "privacy_request.opened");
     const reviewAudit = audits.find((audit) => audit.action === "privacy_request.in_review");
-    const completedAudit = audits.find((audit) => audit.action === "privacy_request.completed");
+    const blockedAudit = audits.find((audit) => audit.action === "privacy_request.fulfilment_blocked");
     assert.equal(openedAudit?.before_snapshot, null);
     assert.equal((JSON.parse(openedAudit?.after_snapshot ?? "{}") as { status?: string }).status, "pending");
     assert.equal((JSON.parse(reviewAudit?.before_snapshot ?? "{}") as { status?: string }).status, "pending");
     assert.equal((JSON.parse(reviewAudit?.after_snapshot ?? "{}") as { status?: string }).status, "in_review");
-    assert.equal((JSON.parse(completedAudit?.before_snapshot ?? "{}") as { status?: string }).status, "in_review");
-    assert.equal((JSON.parse(completedAudit?.after_snapshot ?? "{}") as { status?: string }).status, "completed");
+    assert.equal((JSON.parse(blockedAudit?.before_snapshot ?? "{}") as { status?: string }).status, "in_review");
+    assert.equal((JSON.parse(blockedAudit?.after_snapshot ?? "{}") as { status?: string }).status, "fulfilment_blocked");
     await assert.rejects(() => getPrivacyRequest(asyncOnly, "missing-privacy-request"), /Privacy request not found/);
   } finally {
     await db.close();

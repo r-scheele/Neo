@@ -35,6 +35,7 @@ export type RuntimeEnv = {
   RETENTION_SAVED_INTENTS_ENABLED?: boolean;
   RETENTION_ALERTS_ENABLED?: boolean;
   RETENTION_PERSONALIZATION_ENABLED?: boolean;
+  PRIVACY_FULFILMENT_V2_ENFORCED?: boolean;
   PROVIDER_CERTIFICATION_ENVIRONMENT?: string;
   META_CREDENTIAL_VERSION?: string;
   PAYMENT_CREDENTIAL_VERSION?: string;
@@ -241,6 +242,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const retentionSavedIntentsEnabled = readBoolean(source.RETENTION_SAVED_INTENTS_ENABLED, false, "RETENTION_SAVED_INTENTS_ENABLED", issues);
   const retentionAlertsEnabled = readBoolean(source.RETENTION_ALERTS_ENABLED, false, "RETENTION_ALERTS_ENABLED", issues);
   const retentionPersonalizationEnabled = readBoolean(source.RETENTION_PERSONALIZATION_ENABLED, false, "RETENTION_PERSONALIZATION_ENABLED", issues);
+  const privacyFulfilmentV2Enforced = readBoolean(source.PRIVACY_FULFILMENT_V2_ENFORCED, true, "PRIVACY_FULFILMENT_V2_ENFORCED", issues);
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
   const defaultDeliveryMode: ProviderDeliveryMode = appEnv === "production" ? "outbox" : "direct";
   const whatsappDeliveryMode = readEnum(source.WHATSAPP_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "WHATSAPP_DELIVERY_MODE", issues);
@@ -278,6 +280,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     RETENTION_SAVED_INTENTS_ENABLED: retentionSavedIntentsEnabled,
     RETENTION_ALERTS_ENABLED: retentionAlertsEnabled,
     RETENTION_PERSONALIZATION_ENABLED: retentionPersonalizationEnabled,
+    PRIVACY_FULFILMENT_V2_ENFORCED: privacyFulfilmentV2Enforced,
     PROCESS_ROLE: processRole,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,

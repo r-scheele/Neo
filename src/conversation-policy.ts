@@ -448,5 +448,6 @@ function policyNotice(delta: SemanticTurnDelta): string | undefined {
   if (delta.dialogueActs.includes("correct")) return "I corrected the product and searched again.";
   if (delta.dialogueActs.includes("replace")) return "I updated the search and checked again.";
   if (delta.dialogueActs.includes("refine")) return "I refined the search with the new detail.";
+  if (delta.goal.type === "buyer_product_discovery" && delta.goal.operation === "start") return "I’ll help you find that.";
   return undefined;
 }

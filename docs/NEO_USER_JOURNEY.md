@@ -1,0 +1,746 @@
+# Neo User Journey
+
+# Buyer journey
+
+## 1. Enter Neo
+
+- **Best response display:** Send one short sentence with two large buttons. If the buyer already asked for something clear, skip the menu and show the answer.
+- **What the buyer sees:** A short welcome or an immediate response to their request
+- **How the buyer interacts:** Type a request freely or tap one of two or three starting actions
+- **Recommended writing:** **Greeting only:** “Hi, I’m Neo. Tell me what you want to buy, or choose an option below.” **Clear request:** “I’ll help you find that.”
+- **Primary action:** `Find a product`, `Sell on Neo`, or continue typing
+
+## 2. Describe a need
+
+- **Best response display:** Reply with one sentence showing what Neo understood. If one essential detail is missing, ask only that question—never open a form.
+- **What the buyer sees:** A short recap of what Neo understood; one question only if essential
+- **How the buyer interacts:** Confirm the recap, correct it in natural language, or answer one focused question
+- **Recommended writing:** **Understood:** “You’re looking for an air fryer between ₦30,000 and ₦40,000.” **Missing detail:** “What size do you need?”
+- **Primary action:** `Show options` or answer the one question
+
+## 3. Browse results
+
+- **Best response display:** Send one Meta multi-product list containing the best 3–5 products with catalogue images. Add `Show more` for the rest. Open the buyer Flow only when filters or comparison are needed. Never send several separate images before the list.
+- **What the buyer sees:** Product options with image, price, seller, stock, location, and useful trust details
+- **How the buyer interacts:** Scroll or open the product list, select one item or up to three to compare, or edit filters
+- **Recommended writing:** **Results:** “Here are the best current matches.” **No stock:** “I couldn’t find ‘Fitbit Air’ in stock right now.”
+- **Primary action:** `View options`, `Change filters`, or `Browse categories`
+
+## 4. Inspect an offer
+
+- **Best response display:** Show one large image first, then name, price, seller, stock, variant, trust, and one large `Select this offer` button. Hide secondary information lower on the screen.
+- **What the buyer sees:** Product image, seller/trust details, variants, price, stock, delivery note, and return-help note
+- **How the buyer interacts:** Swipe/scroll through details, choose a variant, then select, compare, or return
+- **Recommended writing:** “Here’s the current offer from {seller}. Choose a variant before adding it to your cart.”
+- **Primary action:** `Select this offer`, `Compare`, or `Back to results`
+
+## 5. Build the cart
+
+- **Best response display:** Show one simple one-store cart with large quantity controls and the total fixed near the primary action. If stores are mixed, stop and show a short store-choice list.
+- **What the buyer sees:** One-store cart with items, quantity controls, subtotal, and any unavailable item
+- **How the buyer interacts:** Increase/decrease quantity, remove items, add another item, or choose which store to keep
+- **Recommended writing:** **Ready:** “Your cart is ready to review.” **Mixed stores:** “Neo checks out one store at a time. Which store would you like to continue with?”
+- **Primary action:** `Continue to delivery`, `Edit cart`, or choose a store
+
+## 6. Add delivery details
+
+- **Best response display:** Open a short address Flow with a visible progress label such as `Delivery · Step 1 of 4`. Prefill known details and put optional fields last.
+- **What the buyer sees:** Short form for recipient, address, city/state, landmark, delivery window, and instructions
+- **How the buyer interacts:** Complete the form, optionally share location, review entries, and continue or cancel
+- **Recommended writing:** “Where should this order be delivered?” Then: “Add any landmark or delivery instruction that will help the rider.”
+- **Primary action:** `Get delivery quote`, `Share location`, or `Cancel`
+
+## 7. Review delivery quote
+
+- **Best response display:** Show one quote card with the fee largest, then timing and expiry. Put `Use this quote` first and `Change address` second.
+- **What the buyer sees:** Delivery service, fee, useful timing, limitations, and expiry
+- **How the buyer interacts:** Read the quote, accept it, go back to edit the address, or request help
+- **Recommended writing:** **Quote:** “Delivery is ₦{fee}. This quote expires at {time}.” **Unavailable:** “Delivery isn’t available for this address right now. Your cart is still saved.”
+- **Primary action:** `Use this quote`, `Change address`, or `Get help`
+
+## 8. Choose payment
+
+- **Best response display:** If one method is available, show it as already selected with `Continue`. Show a choice list only when at least two real methods are available.
+- **What the buyer sees:** Only available payment methods and a concise safety note
+- **How the buyer interacts:** Select one available method with a radio choice, then continue or go back
+- **Recommended writing:** “How would you like to pay?” Then: “Never enter your PIN, OTP, card details, or bank login here.”
+- **Primary action:** Select payment method or `Back`
+
+## 9. Review checkout
+
+- **Best response display:** Show one vertical summary in this order: items, address, delivery fee, payment method, total. Put `This does not place your order` directly above the button.
+- **What the buyer sees:** Seller, products, quantities, address, delivery, payment method, and full total
+- **How the buyer interacts:** Scroll through the summary, go back to edit any section, then leave the Flow for final confirmation
+- **Recommended writing:** “Please check everything below. Completing this review will not place your order.”
+- **Primary action:** `Continue to confirmation`, `Back`, or `Cancel`
+
+## 10. Confirm order
+
+- **Best response display:** Return to WhatsApp with one short final summary and exactly two buttons: `Confirm order` and `Cancel`. No image or extra menu.
+- **What the buyer sees:** The same current order summary and an explicit final confirmation boundary
+- **How the buyer interacts:** Tap one explicit consequential button; free text cannot place the order
+- **Recommended writing:** “Please confirm this exact order. Neo will recheck the price, stock, address, and delivery quote before placing it.”
+- **Primary action:** `Confirm order` or `Cancel`
+
+## 11. Important detail changed
+
+- **Best response display:** Show a warning first, then the old and new values on consecutive lines. Disable the old confirmation and require a fresh one.
+- **What the buyer sees:** The old and new price, stock, quote, address, or cart detail
+- **How the buyer interacts:** Compare highlighted old/new values, accept the refreshed review, edit, or cancel
+- **Recommended writing:** “{fact} changed from {old} to {new}. Please review the updated order before confirming.”
+- **Primary action:** `Review changes` or `Cancel`
+
+## 12. Pay
+
+- **Best response display:** Send one message with amount, order reference, and either one secure payment button or clearly grouped transfer details. Later messages show status only.
+- **What the buyer sees:** Order reference, amount, secure instructions, expiry, and payment state
+- **How the buyer interacts:** Open the secure provider page or use transfer details, then return to WhatsApp for status
+- **Recommended writing:** **Awaiting:** “We’re waiting for your payment of ₦{amount}.” **Checking:** “We’re checking your payment. Please don’t pay again.” **Paid:** “Payment confirmed.”
+- **Primary action:** `Pay securely`, `Check payment`, or `Get help`
+
+## 13. Upload payment evidence
+
+- **Best response display:** After upload, show one receipt message and `View payment status`. Never send the private image back into chat. Provider confirmation remains authoritative; uploaded evidence starts review and never confirms payment by itself.
+- **What the buyer sees:** Acknowledgement that the file was received for review—not that payment is confirmed
+- **How the buyer interacts:** Attach an image/document, preview it in WhatsApp, send once, then monitor status
+- **Recommended writing:** “Your payment evidence was received securely. We’ll update you after it has been checked.”
+- **Primary action:** `View payment status`
+
+## 14. Follow seller preparation
+
+- **Best response display:** Send only meaningful milestones: accepted, preparing, ready, dispatched. Each update has one `View order` action.
+- **What the buyer sees:** Seller acceptance, preparation state, last update, and next expected event
+- **How the buyer interacts:** Read passive progress updates; open the order or request help when needed
+- **Recommended writing:** **Accepted:** “{seller} accepted your order.” **Preparing:** “{seller} is preparing your order.”
+- **Primary action:** `View order` or `Get help`
+
+## 15. Follow delivery
+
+- **Best response display:** Send one status sentence and one `Track order` button. Put the detailed timeline on a protected page; do not simulate a live map.
+- **What the buyer sees:** Current delivery stage, last update, expected next event, and help action
+- **How the buyer interacts:** Open the tracking timeline, return to chat, or start help without re-entering the order
+- **Recommended writing:** **Dispatched:** “Your order is on the way.” **Delayed:** “Your delivery needs attention. We’re checking it now.”
+- **Primary action:** `Track order` or `Get help`
+
+## 16. Cancel an eligible order
+
+- **Best response display:** Show one warning with exactly two choices: `Confirm cancellation` and `Keep order`.
+- **What the buyer sees:** Whether cancellation is still available and what it will affect
+- **How the buyer interacts:** Review consequences, then make a destructive confirm/keep-order choice
+- **Recommended writing:** **Before action:** “Cancel order {reference}? We’ll show any refund step after cancellation is confirmed.” **Unavailable:** “This order can’t be cancelled at its current stage.”
+- **Primary action:** `Confirm cancellation`, `Keep order`, or `Get help`
+
+## 17. Request a refund
+
+- **Best response display:** Show one refund-status card containing amount, stage, owner, and next-update time. Update the same case instead of opening another.
+- **What the buyer sees:** Refund eligibility, amount, reason, current status, and next update
+- **How the buyer interacts:** Choose/provide a reason, submit once, then monitor the same request
+- **Recommended writing:** **Opened:** “Your refund request is open.” **Pending:** “Your refund is in progress. We’ll update you by {time}.” **Done:** “Your refund of ₦{amount} is complete.”
+- **Primary action:** `Request refund` or `View status`
+
+## 18. Return or dispute
+
+- **Best response display:** Start with a short issue list in WhatsApp. After one choice, open a protected case form. Return the reference and status to chat.
+- **What the buyer sees:** Eligible issue types, evidence needed, case owner, status, and next update
+- **How the buyer interacts:** Choose an issue, complete the protected case form, upload evidence if needed, then track the case
+- **Recommended writing:** “What went wrong with order {reference}?” Then: “Your case is open. We’ll update you by {time}.”
+- **Primary action:** Choose issue, `Upload evidence`, or `View case`
+
+## 19. Upload private evidence
+
+- **Best response display:** Use one protected page with a large file picker, preview, replace/remove, upload progress, and submit. Chat receives only the receipt.
+- **What the buyer sees:** File preview, purpose, privacy note, upload progress, and submission result
+- **How the buyer interacts:** Pick a file, preview it, replace/remove if wrong, then submit once
+- **Recommended writing:** “Upload only the photo or video needed for this case. It will not be posted publicly.”
+- **Primary action:** `Upload evidence` or `Cancel`
+
+## 20. Leave a review
+
+- **Best response display:** Use five large stars, one optional comment box, and `Submit review`/`Not now`.
+- **What the buyer sees:** Rating, optional comment, product/seller, and publication note
+- **How the buyer interacts:** Select 1–5 stars, optionally type a comment, preview, and submit
+- **Recommended writing:** “How would you rate this order from 1 to 5?” Then: “Add a short comment if you’d like.”
+- **Primary action:** `Submit review` or `Not now`
+
+## 21. Reorder
+
+- **Best response display:** Show one message saying a new cart was created, then open the editable cart with changed/unavailable items clearly marked.
+- **What the buyer sees:** Current availability, current price, unavailable items, and editable new cart
+- **How the buyer interacts:** Tap reorder, inspect the newly built cart, edit quantities/items, then continue or cancel
+- **Recommended writing:** “I’ve created a new cart using today’s price and stock.”
+- **Primary action:** `Review new cart` or `Cancel`
+
+## 22. Save an unavailable request
+
+- **Best response display:** Ask one plain yes/no consent question with `Notify me` and `No thanks`.
+- **What the buyer sees:** The exact product/request Neo may remember and notification purpose
+- **How the buyer interacts:** Make a clear yes/no consent choice; no form is needed
+- **Recommended writing:** “Would you like Neo to notify you when this becomes available?”
+- **Primary action:** `Notify me` or `No thanks`
+
+## 23. Control notifications
+
+- **Best response display:** Use buttons for one simple choice. For several settings, use one page with labelled toggles and one `Save preferences` button.
+- **What the buyer sees:** Current consent, alert types, quiet hours, and opt-out
+- **How the buyer interacts:** Toggle specific alert types, adjust quiet hours, save, or turn everything off
+- **Recommended writing:** “Choose which updates you want from Neo. You can change this at any time.”
+- **Primary action:** Update preference or `Turn off all`
+
+## 24. Request privacy deletion
+
+- **Best response display:** Show one confirmation followed by a simple progress timeline. Never show `Complete` until deletion is genuinely finished.
+- **What the buyer sees:** Request scope, confirmation reference, current stage, and next update
+- **How the buyer interacts:** Review the scope, explicitly confirm, then track the same request; no repeated intake
+- **Recommended writing:** **Received:** “We’ve received your deletion request.” **In progress:** “Your request is still in progress.” **Done:** “Your deletion request is complete.”
+- **Primary action:** `Confirm request` or `View status`
+
+## 25. Return later
+
+- **Best response display:** Show one recap containing the task and anything that changed, with only `Continue` and `Cancel this task`.
+- **What the buyer sees:** The most relevant unfinished task, anything that changed, and two choices
+- **How the buyer interacts:** Read the recap, then continue the refreshed checkpoint or close only that task
+- **Recommended writing:** “Welcome back. You were reviewing an order from {seller}. {changed_fact}”
+- **Primary action:** `Continue` or `Cancel this task`
+
+# Buyer Flow screen recommendations
+
+## `FILTERS`
+
+- **Best response display:** Use one short, single-column form. Prefill known values, show only filters with real options, and put the most useful fields first.
+- **What appears:** Budget, colour, size, brand, seller location/trust, sort, and delivery preference
+- **How the buyer interacts:** Enter price bounds and choose filter values, then show offers
+- **Image guidance:** No image needed
+
+## `OFFERS`
+
+- **Best response display:** Show the best 3–5 compact text rows with price and seller visible. Add `Show more`. Do not send separate images; the large image belongs on `DETAIL`.
+- **What appears:** Up to 20 offers; choose one or up to three
+- **How the buyer interacts:** Select one offer for detail or up to three for comparison
+- **Image guidance:** Consider thumbnails only if they do not hide price, seller, stock, and variant details
+
+## `COMPARE`
+
+- **Best response display:** Show two or three offers using identical labels and ordering. Make the entire offer row selectable.
+- **What appears:** Two or three shortlisted offers
+- **How the buyer interacts:** Compare aligned facts, select one radio option, then open its detail
+- **Image guidance:** Images are optional; comparable facts come first
+
+## `DETAIL`
+
+- **Best response display:** Show one large image first, then price, seller, variant, stock, trust, and one large `Select this offer` button.
+- **What appears:** Product image, description, variant, seller, price, trust, location, stock, delivery, and return help
+- **How the buyer interacts:** Scroll the complete detail, then select the offer or go back
+- **Image guidance:** **Keep image prominent here**
+
+## `SHOP`
+
+- **Best response display:** Show a short list with shop name, trust state, location, and matching-item count. Make the entire row selectable.
+- **What appears:** Matching shops and the one-store rule
+- **How the buyer interacts:** Select exactly one shop before viewing its products
+- **Image guidance:** No image required; trust and matching-item count matter more
+
+## `PRODUCTS`
+
+- **Best response display:** Show 3–5 products with name, price, and stock. Send the buyer to product detail when an image is needed for recognition.
+- **What appears:** Products from the chosen shop and quantity
+- **How the buyer interacts:** Select a product, enter quantity, and add it to the Flow cart
+- **Image guidance:** Use compact thumbnails only when names are not enough to identify products
+
+## `CART`
+
+- **Best response display:** Show one cart summary with subtotal and only two choices: `Add another product` or `Continue`.
+- **What appears:** Cart subtotal and add-more/checkout actions
+- **How the buyer interacts:** Choose to add another product or continue to checkout
+- **Image guidance:** Images are optional; total and editability come first
+
+## `ADDRESS`
+
+- **Best response display:** Use one single-column form with a progress label, large field labels, prefilled values, and optional fields last.
+- **What appears:** Delivery form
+- **How the buyer interacts:** Complete required address fields and optional instructions, then request a quote
+- **Image guidance:** No image needed
+
+## `DELIVERY`
+
+- **Best response display:** Show one quote card with fee first, then timing and expiry. No image.
+- **What appears:** Fee, timing, expiry, and “no rider booked yet” notice
+- **How the buyer interacts:** Accept the current quote or go back before it expires
+- **Image guidance:** No image needed
+
+## `PAYMENT`
+
+- **Best response display:** With one method, show a selected-method summary and `Continue`; do not show a one-item radio list.
+- **What appears:** Available payment method and safety note
+- **How the buyer interacts:** Select the available method and continue to review
+- **Image guidance:** No decorative provider logo needed
+
+## `REVIEW`
+
+- **Best response display:** Show one grouped vertical summary with the total prominent and the separate-confirmation warning immediately above the button.
+- **What appears:** Shop, cart, total, address, and separate-confirmation warning
+- **How the buyer interacts:** Review everything, go back if needed, then leave the Flow for separate confirmation
+- **Image guidance:** No image if it pushes totals or the warning below the fold
+
+# Seller journey
+
+## 1. Enter seller mode
+
+- **Best response display:** One chat summary with up to three quick actions; the dashboard deep link opens the relevant task.
+- **What the seller sees:** Store name, setup progress, urgent work, and one recommendation
+- **How the seller interacts:** Tap a quick action in chat or open the persistent dashboard at the relevant task
+- **Recommended writing:** **Returning:** “Welcome back to {store}. You have {count} item(s) needing attention.” **New:** “Let’s set up your store. We’ll start with the basics.”
+- **Primary action:** `View attention`, `Add a product`, or `Continue setup`
+
+## 2. Complete store setup
+
+- **Best response display:** Persistent web checklist and progress; chat announces only the next incomplete step.
+- **What the seller sees:** Business/store details, completed steps, and next missing step
+- **How the seller interacts:** Complete one setup item at a time; saved progress updates the checklist
+- **Recommended writing:** “Your seller workspace is ready. Next, add your first product.”
+- **Primary action:** `Add product` or `View dashboard`
+
+## 3. Verify identity
+
+- **Best response display:** Purpose/consent page followed by a secure provider CTA; chat displays status only, never identity input.
+- **What the seller sees:** Purpose, consent, protected handoff, and submitted/checking/verified/failed state
+- **How the seller interacts:** Read purpose/consent, open the secure provider step, return, and refresh the result
+- **Recommended writing:** “We need to verify your identity before protected financial activity. Do not send your NIN in chat.”
+- **Primary action:** `Start secure verification`, `Try again`, or `Get help`
+
+## 4. Add payout account
+
+- **Best response display:** Protected form followed by a resolved-name confirmation card with two buttons.
+- **What the seller sees:** Bank, account-number entry, resolved account name, review state, and cooling period
+- **How the seller interacts:** Select bank, enter account number, resolve the name, then explicitly confirm or reject it
+- **Recommended writing:** “We found this account name: **{resolved_name}**. Is this your account?”
+- **Primary action:** `Yes, confirm`, `No, change it`, or `Cancel`
+
+## 5. Start a product draft
+
+- **Best response display:** One prompt at a time in chat or one structured web form, with visible saved progress.
+- **What the seller sees:** Saved draft progress and the next missing required field
+- **How the seller interacts:** Type product details naturally or open the form; save after each valid answer
+- **Recommended writing:** “Let’s add your product. First, what should buyers call it?”
+- **Primary action:** Answer the field, `Add photo`, or `Save and exit`
+
+## 6. Add product details
+
+- **Best response display:** Inline form validation or one concise chat correction; keep all valid fields visible.
+- **What the seller sees:** Name, category, description, price, stock, variants, and validation messages
+- **How the seller interacts:** Fill/edit fields in any safe order; inline validation keeps valid work and focuses the next error
+- **Recommended writing:** **Saved:** “Draft saved. Next, add {missing_field}.” **Invalid:** “Please enter the price in naira, for example ₦25,000.”
+- **Primary action:** Continue editing or `Save and exit`
+
+## 7. Add product images
+
+- **Best response display:** Show one image preview with replace/remove controls; avoid sending a gallery as separate chat messages.
+- **What the seller sees:** Image preview, upload progress, success/error, and current primary image
+- **How the seller interacts:** Attach/select an image, preview it, replace/remove if wrong, then choose the primary image
+- **Recommended writing:** “Add a clear photo that shows the product. You can change it before publishing.”
+- **Primary action:** `Add photo`, `Use this photo`, or `Remove`
+
+## 8. Review product
+
+- **Best response display:** Use an image-led buyer preview with grouped price, stock, variants, and visibility.
+- **What the seller sees:** Buyer-facing image, name, description, variants, price, stock, seller, and visibility
+- **How the seller interacts:** Scroll the buyer preview, jump back to edit a section, then choose publish or keep draft
+- **Recommended writing:** “This is what buyers will see. Check the price, stock, variants, and photos before publishing.”
+- **Primary action:** `Publish`, `Edit details`, or `Keep as draft`
+
+## 9. Publish product
+
+- **Best response display:** Send one final summary with `Confirm publish` and `Cancel`; follow with one publication result.
+- **What the seller sees:** Final publication confirmation and resulting live/failed state
+- **How the seller interacts:** Use one explicit publish confirmation; a form save or uploaded photo cannot publish by itself
+- **Recommended writing:** **Before:** “Publish {product} at ₦{price} with {stock} available?” **Done:** “{product} is now published.”
+- **Primary action:** `Confirm publish` or `Cancel`
+
+## 10. Maintain catalogue
+
+- **Best response display:** Use a scannable web product grid/list with thumbnail, status badge, stock, and quick actions.
+- **What the seller sees:** Product list with image, price, stock, visibility, issue, and last update
+- **How the seller interacts:** Search/filter listings, open one, edit values, preview consequential visibility/stock changes, then save
+- **Recommended writing:** **Low stock:** “{product} has only {count} left.” **Hidden:** “This product is hidden from buyers.”
+- **Primary action:** `Edit`, `Restock`, `Hide`, or `Publish`
+
+## 11. See work needing attention
+
+- **Best response display:** Use one prioritised list; each row shows the issue and opens the source workflow.
+- **What the seller sees:** Orders, delivery exceptions, disputes, verification, payout, and product problems in priority order
+- **How the seller interacts:** Scan the prioritised list and open one source task; filters can narrow by work type
+- **Recommended writing:** “Here’s what needs your attention now.”
+- **Primary action:** Open the highest-priority item
+
+## 12. Review an order
+
+- **Best response display:** Use an order list first, then one full detail view with only valid next actions.
+- **What the seller sees:** Order items, buyer-safe details, payment readiness, delivery need, timeline, and allowed actions
+- **How the seller interacts:** Choose an order from the list, inspect full detail, then select one currently allowed action
+- **Recommended writing:** “Review order {reference} before accepting it.”
+- **Primary action:** `Accept order`, permitted alternative, or `Get help`
+
+## 13. Accept order
+
+- **Best response display:** Show one exact order confirmation with accept/not-now buttons.
+- **What the seller sees:** Exact order and effect of acceptance
+- **How the seller interacts:** Tap one explicit acceptance button after review; stale/free-text actions cannot accept it
+- **Recommended writing:** “Accept order {reference} and start preparing it?”
+- **Primary action:** `Confirm acceptance` or `Not now`
+
+## 14. Prepare order
+
+- **Best response display:** Display a compact fulfilment stepper and only the next legal action.
+- **What the seller sees:** Current preparation stage and next valid action
+- **How the seller interacts:** Move forward one legal stage at a time; revisit detail or ask for help without changing state
+- **Recommended writing:** “Order {reference} is being prepared. Mark it ready only when it is packed.”
+- **Primary action:** `Mark ready` or `View order`
+
+## 15. Review dispatch
+
+- **Best response display:** Show one delivery/handoff summary with a protected confirmation action.
+- **What the seller sees:** Delivery quote/booking, address summary, courier state, and handoff effect
+- **How the seller interacts:** Review delivery facts, then explicitly confirm handoff; duplicate/stale submissions show current state
+- **Recommended writing:** “Review the delivery details before dispatching order {reference}.”
+- **Primary action:** `Confirm dispatch` or `Get help`
+
+## 16. Follow delivery
+
+- **Best response display:** Display a concise chat status and a persistent web timeline for full detail.
+- **What the seller sees:** Courier timeline, last update, next event, and exception
+- **How the seller interacts:** Read passive status, open timeline detail, or start help from the same order
+- **Recommended writing:** **On the way:** “Order {reference} is on the way.” **Unclear:** “We’re checking this delivery. Don’t book it again.”
+- **Primary action:** `View tracking` or `Get help`
+
+## 17. View customers
+
+- **Best response display:** Use a searchable customer list, then one customer detail view.
+- **What the seller sees:** Seller-owned customers, useful purchase context, and consent state
+- **How the seller interacts:** Search/select a customer, inspect permitted context, then choose an available follow-up
+- **Recommended writing:** “Choose a customer to view their purchase history and available follow-up actions.”
+- **Primary action:** Choose customer
+
+## 18. Send customer follow-up
+
+- **Best response display:** Show recipient and exact message in one preview card with confirm/edit/cancel.
+- **What the seller sees:** Exact recipient, exact message, reason it is allowed, and opt-out state
+- **How the seller interacts:** Review recipient and message, edit if allowed, then confirm one send or cancel
+- **Recommended writing:** **Allowed:** “Review the recipient and message before sending.” **Opted out:** “This customer has opted out of follow-up messages.”
+- **Primary action:** `Confirm send`, `Edit`, or `Cancel`
+
+## 19. Understand earnings
+
+- **Best response display:** Use separate balance cards for held, eligible, pending, paid, and reversed money.
+- **What the seller sees:** Separate held, eligible, pending, paid, reversed, and disputed amounts
+- **How the seller interacts:** Scan balance cards, filter/open line items, and follow the reason or next action
+- **Recommended writing:** “You have ₦{eligible} available for payout and ₦{held} on hold.”
+- **Primary action:** `View details`, `Resolve hold`, or `Request payout`
+
+## 20. Confirm payout
+
+- **Best response display:** Show one protected recipient-and-amount confirmation card; no decorative imagery.
+- **What the seller sees:** Resolved recipient, masked account, amount, fees, and balance effect
+- **How the seller interacts:** Review recipient and amount, then make one protected confirm/cancel choice
+- **Recommended writing:** “Send ₦{amount} to {resolved_name} ••••{last4}?”
+- **Primary action:** `Confirm payout` or `Cancel`
+
+## 21. Follow payout
+
+- **Best response display:** Use one persistent payout timeline/status card and concise WhatsApp updates.
+- **What the seller sees:** Submitted/checking/paid/failed/reversed status and latest update
+- **How the seller interacts:** Monitor the existing transfer; refresh/view detail or get help—never create another while checking
+- **Recommended writing:** **Checking:** “We’re checking this payout. Don’t request it again.” **Paid:** “Payout completed.”
+- **Primary action:** `View status` or `Get help`
+
+## 22. Return later
+
+- **Best response display:** Send one recap with a deep link to the exact source task and two choices.
+- **What the seller sees:** Exact unfinished product, order, customer, verification, or payout task
+- **How the seller interacts:** Read the refreshed recap, continue at the source task, or close only that checkpoint
+- **Recommended writing:** “Welcome back. You were {task}. {changed_fact}”
+- **Primary action:** `Continue` or `Close this task`
+
+# Creator and affiliate journey
+
+## 1. Request creator access
+
+- **Best response display:** Protected phone-number form followed by one WhatsApp magic-link message.
+- **What the creator sees:** Phone-number form, check-WhatsApp state, and secure sign-in link
+- **How the creator interacts:** Enter the connected phone number, submit once, then open the one-time link in WhatsApp
+- **Recommended writing:** “Enter the WhatsApp number connected to your creator profile. We’ll send you a secure link.”
+- **Primary action:** `Send secure link`
+
+## 2. Enter creator workspace
+
+- **Best response display:** Use a web dashboard with summary cards for campaigns, links, earnings, and support.
+- **What the creator sees:** Proposed home should show campaigns, links, activity, earnings, and support
+- **How the creator interacts:** Scan summary cards, then open the relevant campaign, link, earnings, or support area
+- **Recommended writing:** “Welcome back, {name}. Here’s your creator activity.”
+- **Primary action:** `View campaigns`, `View earnings`, or `Get help`
+
+## 3. Find a campaign
+
+- **Best response display:** Use visual campaign cards/list with one image, terms, dates, and status per campaign.
+- **What the creator sees:** Campaign image, products, commission terms, attribution window, dates, restrictions, and status
+- **How the creator interacts:** Browse/filter campaign cards, open one, review terms, then join or return
+- **Recommended writing:** “Review the campaign terms before creating a link.”
+- **Primary action:** `View products`, `Join campaign`, or `Back`
+
+## 4. Inspect a campaign product
+
+- **Best response display:** Use one image-led product detail page with campaign terms beside the primary CTA.
+- **What the creator sees:** Product image, current availability, seller, campaign terms, and expected commission basis
+- **How the creator interacts:** Inspect the image/facts, move between eligible products, then choose one for link creation
+- **Recommended writing:** “Share this product using your Neo link to receive eligible attribution.”
+- **Primary action:** `Create link` or `Back`
+
+## 5. Create and share a link
+
+- **Best response display:** Show one link card with copy and native-share actions plus active/expired status.
+- **What the creator sees:** Unique link, selected product/campaign, terms reminder, copy/share controls, and active/expired state
+- **How the creator interacts:** Create once, copy or open the native share sheet, and return to manage link status
+- **Recommended writing:** **Ready:** “Your link is ready to share.” **Unavailable:** “This campaign is no longer available, so a new link can’t be created.”
+- **Primary action:** `Copy link`, `Share`, or `Choose another product`
+
+## 6. See clicks and orders
+
+- **Best response display:** Use compact metric cards and a filtered attributed-order list; do not dump analytics into chat.
+- **What the creator sees:** Separate clicks, attributed orders, and qualifying-order totals
+- **How the creator interacts:** Change date/campaign filters, compare summary metrics, then drill into attributed orders
+- **Recommended writing:** “Your links received {clicks} clicks and {orders} qualifying order(s).”
+- **Primary action:** `View orders`
+
+## 7. Understand commission
+
+- **Best response display:** Use separate balance cards and an explainable commission line-item list.
+- **What the creator sees:** Held, eligible, reversed, and paid commission with reasons
+- **How the creator interacts:** Scan balance groups, open a commission line, and follow its order/reversal explanation
+- **Recommended writing:** “You have ₦{eligible} available and ₦{held} on hold.” **Reversed:** “₦{amount} was reversed because {plain_reason}.”
+- **Primary action:** `View earnings` or `Get help`
+
+## 8. Complete payout verification
+
+- **Best response display:** Protected eligibility page with one secure provider CTA and a returned-result status card.
+- **What the creator sees:** Consent, provider handoff, recipient, eligibility, and current result
+- **How the creator interacts:** Give consent, open secure verification, return, and refresh the provider result
+- **Recommended writing:** “Complete secure verification before requesting a payout. Never send your NIN, BVN, PIN, or OTP in chat.”
+- **Primary action:** `Continue securely`, `Refresh result`, or `Get help`
+
+## 9. Confirm payout
+
+- **Best response display:** Show one protected recipient-and-amount confirmation card.
+- **What the creator sees:** Recipient, masked account, amount, balance effect, and confirmation
+- **How the creator interacts:** Review recipient/amount, then make one protected confirm/cancel choice
+- **Recommended writing:** “Send ₦{amount} to {resolved_name}?”
+- **Primary action:** `Confirm payout` or `Cancel`
+
+## 10. Follow payout
+
+- **Best response display:** Use one persistent payout status/timeline with a concise WhatsApp deep link.
+- **What the creator sees:** Submitted/checking/paid/failed/reversed status
+- **How the creator interacts:** Monitor the existing transfer, refresh status, or get help without starting another
+- **Recommended writing:** “We’re checking this payout. Don’t request it again.”
+- **Primary action:** `View status` or `Get help`
+
+## 11. Resolve a problem
+
+- **Best response display:** Use one protected case timeline with evidence upload; WhatsApp shows acknowledgement and updates.
+- **What the creator sees:** Case summary, evidence needed, owner, status, and next update
+- **How the creator interacts:** Open one case, reply or upload required evidence, then monitor its timeline
+- **Recommended writing:** “Your case is open. {team} is reviewing {issue}. We’ll update you by {time}.”
+- **Primary action:** `Upload evidence`, `View case`, or `Reply`
+
+# Support and operations journey
+
+## 1. Receive a case
+
+- **Best response display:** Use a filterable queue of compact case cards; open one persistent case workspace.
+- **What the operator sees:** User, journey stage, related record, redacted summary, priority, owner, and deadline
+- **How the operator interacts:** Scan/filter queue cards, open one case, then accept or send it to triage
+- **User-facing writing:** “We’ve opened case {reference}. {team} will update you by {time}.”
+- **Operator action:** `Accept case` or `Send to triage`
+
+## 2. Triage and assign
+
+- **Best response display:** Show a compact triage panel with type, priority, team, owner, and SLA together.
+- **What the operator sees:** Case type, risk, impact, suggested team, SLA, and unassigned warning
+- **How the operator interacts:** Set type/priority/team/owner and next-update time, then assign once
+- **User-facing writing:** “Your issue is with the right team. We’ll update you by {time}.”
+- **Operator action:** `Assign owner`, `Change priority`, or `Escalate`
+
+## 3. Investigate
+
+- **Best response display:** Use one linked chronological timeline with expandable domain/provider events and notes.
+- **What the operator sees:** User timeline beside the relevant records and outside-service events
+- **How the operator interacts:** Navigate linked timelines, expand exact events, add notes, request evidence, or recheck a source
+- **User-facing writing:** “We’re checking the records linked to your {order/payment/delivery/payout}.”
+- **Operator action:** `Request evidence`, `Recheck`, or `Escalate`
+
+## 4. Resolve payment
+
+- **Best response display:** Show expected and observed payment states side by side with one governed reconciliation panel.
+- **What the operator sees:** Amount, order/provider references, attempts, callbacks, mismatch, and allowed remedy
+- **How the operator interacts:** Compare expected/observed states, recheck the provider, preview the correction, then reconcile or escalate
+- **User-facing writing:** “We’re still checking this payment. Please don’t pay again.”
+- **Operator action:** `Reconcile`, `Wait for result`, or `Escalate`
+
+## 5. Resolve refund
+
+- **Best response display:** Use one refund attempt timeline with amount, reference, provider state, and notification preview.
+- **What the operator sees:** Approved amount, reason, provider attempt, checking/final state, and user notification
+- **How the operator interacts:** Enter/verify approved refund details, submit once, then poll the same attempt until final
+- **User-facing writing:** **Pending:** “Your refund is in progress.” **Done:** “Your refund of ₦{amount} is complete.”
+- **Operator action:** `Start approved refund`, `Poll`, or `Escalate`
+
+## 6. Resolve delivery exception
+
+- **Best response display:** Use one courier/order timeline with the last valid state and allowed remedies.
+- **What the operator sees:** Proposed view should show quote, booking, courier timeline, last valid event, mismatch, and order state
+- **How the operator interacts:** Compare courier/order timelines, recheck the provider, choose a permitted remedy, then resolve or escalate
+- **User-facing writing:** “We’re checking your delivery with the courier. Your order is still recorded as {state}.”
+- **Operator action:** `Recheck courier`, `Resolve`, or `Escalate`
+
+## 7. Review identity or merchant risk
+
+- **Best response display:** Use a protected evidence panel beside reasoned decision controls and downstream-impact preview.
+- **What the operator sees:** Minimum relevant evidence, reason, timeline, permitted decisions, and downstream effect
+- **How the operator interacts:** Inspect only authorised evidence, enter a reason, preview downstream impact, then decide or escalate
+- **User-facing writing:** **More evidence:** “We need {specific_evidence} to continue reviewing your account.” **Decision:** “We’ve completed the review. {plain_outcome}”
+- **Operator action:** `Request evidence`, `Approve`, `Reject`, `Hold`, or `Escalate`
+
+## 8. Review dispute/private evidence
+
+- **Best response display:** Use a protected media viewer beside the case timeline and decision controls.
+- **What the operator sees:** Case facts, private media, provenance, timeline, conflicts, and allowed outcomes
+- **How the operator interacts:** Open protected media, compare claims/timeline, request more evidence, then record a reasoned outcome
+- **User-facing writing:** “We’re reviewing the evidence for case {reference}. We’ll update you by {time}.”
+- **Operator action:** `Request evidence`, `Resolve`, or `Escalate`
+
+## 9. Review payout recipient
+
+- **Best response display:** Show one recipient review card with masked account, evidence, cooling state, notes, and decisions.
+- **What the operator sees:** Resolved account name, masked account, provider, eligibility, cooling, notes, and decision controls
+- **How the operator interacts:** Review account/provider/risk facts, enter notes, then choose one governed decision
+- **User-facing writing:** “Your payout account is under review.”
+- **Operator action:** `Approve`, `Reject`, `Release after cooling`, or `Revoke`
+
+## 10. Resolve payout exception
+
+- **Best response display:** Use one correlated payout timeline with provider balance, attempt, ledger difference, and evidence.
+- **What the operator sees:** Recipient, amount, attempts, provider balance/reference, ledger mismatch, and recovery evidence
+- **How the operator interacts:** Poll/reconcile the existing attempt, attach evidence/notes, then resolve once or escalate
+- **User-facing writing:** “We’re checking this payout. No new request is needed.”
+- **Operator action:** `Poll`, `Reconcile`, `Resolve`, or `Escalate`
+
+## 11. Fulfil privacy deletion
+
+- **Best response display:** Use a system-by-system progress checklist; the overall completion control stays disabled until every required row is resolved.
+- **What the operator sees:** Every data location/provider, progress, proof, blocker, owner, and retry
+- **How the operator interacts:** Work the checklist target by target; retry/escalate failures; overall completion remains disabled until every required row proves done
+- **User-facing writing:** **In progress:** “Your deletion request is still in progress.” **Hold:** “Some data must be kept temporarily because {plain_lawful_reason}.”
+- **Operator action:** `Run next action`, `Retry`, `Record hold`, or `Escalate`
+
+## 12. Review a poor conversation
+
+- **Best response display:** Show the redacted conversation and journey summary first, with the full technical trace below.
+- **What the operator sees:** Redacted conversation, journey stage, interpretation, displayed response, actions, user impact, and expected experience
+- **How the operator interacts:** Replay/inspect the trace, classify the journey break, write expected behaviour, then approve a regression or assign work
+- **User-facing writing:** If user follow-up is needed: “We found an issue with your Neo experience and corrected {plain_outcome}.”
+- **Operator action:** `Approve regression`, `Assign issue`, or `Close review`
+
+## 13. Notify and resume
+
+- **Best response display:** Show the exact user-message preview and exact resume checkpoint together before the final action.
+- **What the operator sees:** Resolution summary, affected records, exact user-message preview, and safe resume point
+- **How the operator interacts:** Preview the outgoing message and checkpoint, then notify/resume together or keep the case open
+- **User-facing writing:** “{plain_resolution}. You can now continue from {resume_point}.”
+- **Operator action:** `Notify and resume`, `Keep open`, or `Escalate`
+
+# Shared failure, interruption, and return states
+
+## Duplicate action
+
+- **Best response display:** Show the current result in one status message/card; never render a second success.
+- **What the person sees:** Current result; no second success or duplicated item
+- **How the person interacts:** Open the latest status; no repeat input is required.
+- **Recommended writing:** “That’s already been received. Here’s the latest status.”
+- **Primary action:** `View status`
+
+## Old or expired action
+
+- **Best response display:** Show one expiry notice followed immediately by the refreshed action or deep link.
+- **What the person sees:** What expired and a fresh version of the step
+- **How the person interacts:** Review the refreshed option, then continue or cancel.
+- **Recommended writing:** “This option is no longer current. I’ve refreshed it for you.”
+- **Primary action:** `Review updated details`
+
+## Important fact changed
+
+- **Best response display:** Display old and new values together, then the refreshed review and confirmation controls.
+- **What the person sees:** Old and new value highlighted
+- **How the person interacts:** Compare old/new values and reconfirm, edit, or cancel.
+- **Recommended writing:** “{fact} changed from {old} to {new}. Please review before continuing.”
+- **Primary action:** `Review changes` or `Cancel`
+
+## Outside service is slow
+
+- **Best response display:** Show one persistent checking state with next-update time; update that state instead of sending repeated prompts.
+- **What the person sees:** What Neo is checking, whether the person should act, and the next update
+- **How the person interacts:** Monitor status or open help; do not repeat the original action.
+- **Recommended writing:** “We’re checking {payment/delivery/payout}. Please don’t repeat the action. We’ll update you by {time}.”
+- **Primary action:** `View status` or `Get help`
+
+## Action failed safely
+
+- **Best response display:** Place the error beside the preserved work and its retry/help actions.
+- **What the person sees:** What did not happen, what was preserved, and a retry
+- **How the person interacts:** Retry from the preserved state or open help.
+- **Recommended writing:** “That didn’t go through. Your {cart/draft/case} is still saved.”
+- **Primary action:** `Try again` or `Get help`
+
+## Cancel before confirmation
+
+- **Best response display:** Show one concise cancellation receipt stating that no consequential action occurred.
+- **What the person sees:** Clear confirmation that no final action occurred
+- **How the person interacts:** Make one cancel/return choice before any effect occurs.
+- **Recommended writing:** “Cancelled. No {order/payment/payout/message} was submitted.”
+- **Primary action:** `Return` or `Start something else`
+
+## Cancel after submission
+
+- **Best response display:** Replace cancellation controls with current status and only the remedies still available.
+- **What the person sees:** Explanation that the action was already submitted
+- **How the person interacts:** Choose among the remedies still legally available.
+- **Recommended writing:** “This has already been submitted. I can help you check it or start the available {refund/return/support} route.”
+- **Primary action:** Available remedy
+
+## Switch goal
+
+- **Best response display:** Show one short goal-change recap, then render the new results or next question.
+- **What the person sees:** New goal and any old details removed
+- **How the person interacts:** Continue typing the new goal or use its relevant bounded choices.
+- **Recommended writing:** “Okay, let’s look for {new_goal}. I’ve removed the old {irrelevant_filters}.”
+- **Primary action:** Continue new goal
+
+## Return later
+
+- **Best response display:** Show one refreshed recap card/message with `Continue` and `Cancel this task`.
+- **What the person sees:** Unfinished task, changed facts, and two choices
+- **How the person interacts:** Continue the refreshed checkpoint or close only that task.
+- **Recommended writing:** “Welcome back. You were {task}. {changed_fact}”
+- **Primary action:** `Continue` or `Cancel this task`
+
+## Human support opens
+
+- **Best response display:** Show one acknowledgement with case reference, team, next update, and secure case link.
+- **What the person sees:** Case reference, owner/team, next step, and next update
+- **How the person interacts:** View the case, add requested evidence, or wait for the promised update.
+- **Recommended writing:** “I’ve opened case {reference}. {team} will update you by {time}.”
+- **Primary action:** `View case`
+
+## Work is genuinely complete
+
+- **Best response display:** Show one final outcome card/message with the useful reference and one logical next action.
+- **What the person sees:** Plain outcome, useful reference, and logical next action
+- **How the person interacts:** Read the final result, open the reference if useful, then finish or take the next logical action.
+- **Recommended writing:** “{Outcome} is complete.” Add only the evidence or reference useful to the person.
+- **Primary action:** Contextual next step or `Done`

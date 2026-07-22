@@ -14,7 +14,7 @@ import { queueDueRetentionAlert, scheduleRetentionAlert } from "../src/retention
 import { saveBuyerIntent, setBuyerNotificationConsent } from "../src/saved-intents";
 import { getSellerAttentionSummary } from "../src/seller-attention";
 import { assignSupportCase, resumeSupportCase } from "../src/support";
-import { ingestWhatsAppWebhook, mockWhatsAppProvider, type WhatsAppInboundWebhookEvent } from "../src/whatsapp";
+import { ingestWhatsAppWebhook, mockWhatsAppProvider, type ConversationPlanner, type WhatsAppInboundWebhookEvent } from "../src/whatsapp";
 
 test("reorder revalidates price and availability and creates only one active cart", async () => {
   await withRetentionFixture(async (db, fixture) => {
@@ -248,7 +248,9 @@ test("completed privacy review deletes saved intent and notification state while
     await setBuyerNotificationConsent(db, { buyerId: fixture.buyerId, purpose: "saved_search_match", granted: true, templateName: "neo_search_v1", templateVersion: "1" });
     const request = await createPrivacyDeletionRequest(db, { userId: fixture.buyerId, phoneNumber: fixture.buyerPhone });
     const admin = await createUser(db, { phoneNumber: uniquePhone("9"), roles: ["ops_admin"] });
-    await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id }, requestId: request.request.id, status: "completed", notes: "Retention state removed; regulated commerce records retained." });
+    const review = await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id }, requestId: request.request.id, status: "completed", notes: "Retention state removed; regulated commerce records retained." });
+    assert.equal(review.status, "fulfilment_blocked");
+    assert.equal(review.fulfilmentAssessment?.outcome, "blocked");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_saved_intents WHERE buyer_id = $1", [fixture.buyerId]))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_notification_consents WHERE buyer_id = $1", [fixture.buyerId]))?.count, 0);
     assert.ok(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM commerce_retention_events WHERE actor_user_id = $1", [fixture.buyerId]))?.count) >= 2);
@@ -264,6 +266,7 @@ test("flagged WhatsApp retention routes expose attention, post-purchase controls
       verifiedEvent: event,
       provider: mockWhatsAppProvider,
       identityHashSecret: actionKey,
+      appUrl: "https://app.example.com",
       retentionSellerAttentionEnabled: flags.seller,
       retentionPostPurchaseEnabled: flags.postPurchase,
       retentionReorderEnabled: flags.reorder,
@@ -276,6 +279,20 @@ test("flagged WhatsApp retention routes expose attention, post-purchase controls
     assert.match(history.outboundMessage?.body ?? "", new RegExp(order.orderNumber));
     assert.match(history.outboundMessage?.body ?? "", /address|post-purchase/i);
 
+    const issueMenu = await ingest(retentionInbound("buyer-return-menu", fixture.buyerPhone, "Return help"), { postPurchase: true });
+    assert.equal(issueMenu.outboundMessage?.messageType, "interactive");
+    assert.match(issueMenu.outboundMessage?.body ?? "", new RegExp(`What went wrong with order ${order.orderNumber}`));
+    const issueRows = (issueMenu.outboundMessage?.rawPayload as { interactive?: { sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive?.sections?.[0]?.rows ?? [];
+    assert.equal(issueRows.length, 7);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 0);
+
+    const issueForm = await ingest(retentionInbound("buyer-return-choice", fixture.buyerPhone, "Return issue: wrong_item"), { postPurchase: true });
+    const issueInteractive = (issueForm.outboundMessage?.rawPayload as { interactive?: { type?: string; buttonText?: string; url?: string } } | undefined)?.interactive;
+    assert.equal(issueInteractive?.type, "cta_url");
+    assert.equal(issueInteractive?.buttonText, "Upload evidence");
+    assert.match(issueInteractive?.url ?? "", new RegExp(`/orders/${order.orderNumber}/dispute\\?issue=wrong_item`));
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 0);
+
     const support = await ingest(retentionInbound("buyer-address-request", fixture.buyerPhone, "Change address"), { postPurchase: true });
     assert.match(support.outboundMessage?.body ?? "", /did not change the delivery address, shipment, or courier booking/i);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_case_subjects WHERE order_id = $1 AND request_type = 'change_address'", [order.id]))?.count, 1);
@@ -284,8 +301,51 @@ test("flagged WhatsApp retention routes expose attention, post-purchase controls
     await db.execute("UPDATE support_cases SET status = 'closed', closed_at = $1, updated_at = $2 WHERE chat_session_id = $3", [new Date().toISOString(), new Date().toISOString(), support.session.id]);
     await db.execute("UPDATE chat_sessions SET automation_status = 'active' WHERE id = $1", [support.session.id]);
     const reordered = await ingest(retentionInbound("buyer-reorder", fixture.buyerPhone, `Reorder ${order.orderNumber}`), { reorder: true });
-    assert.match(reordered.outboundMessage?.body ?? "", /cart ready/i);
+    assert.match(reordered.outboundMessage?.body ?? "", /created a new cart using today’s price and stock/i);
+    const reorderButtons = ((reordered.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.title);
+    assert.deepEqual(reorderButtons, ["Review new cart", "Cancel"]);
     assert.deepEqual(await commerceCounts(db), { orders: before.orders, payments: before.payments, carts: before.carts + 1 });
+  });
+});
+
+test("flagged WhatsApp unavailable search asks plain consent and exposes notification controls", async () => {
+  await withRetentionFixture(async (db, fixture) => {
+    const planner: ConversationPlanner = {
+      name: "retention-buyer-planner",
+      async plan() {
+        return {
+          intent: "buyer_discovery", roleContext: "buyer", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0,
+          needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "explicit unavailable product test",
+        };
+      },
+    };
+    const ingest = async (id: string, body: string) => await ingestWhatsAppWebhook(db, {
+      verifiedEvent: retentionInbound(id, fixture.buyerPhone, body),
+      provider: mockWhatsAppProvider,
+      identityHashSecret: "retention-saved-intent-attestation-key",
+      conversationPlanner: planner,
+      retentionSavedIntentsEnabled: true,
+      retentionAlertsEnabled: true,
+    });
+
+    const unavailable = await ingest("saved-intent-unavailable", "Fitbit Air");
+    assert.match(unavailable.outboundMessage?.body ?? "", /I couldn’t find ‘Fitbit Air’ in stock right now/i);
+    assert.deepEqual(
+      ((unavailable.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } }).interactive?.buttons ?? []).map((button) => button.title),
+      ["Notify me", "No thanks"],
+    );
+
+    const saved = await ingest("saved-intent-notify", "Notify me");
+    assert.match(saved.outboundMessage?.body ?? "", /I’ll notify you when Fitbit Air becomes available/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_saved_intents WHERE buyer_id = $1 AND status = 'active'", [fixture.buyerId]))?.count, 1);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM buyer_notification_consents WHERE buyer_id = $1 AND purpose = 'saved_search_match'", [fixture.buyerId]))?.status, "granted");
+
+    const settings = await ingest("saved-intent-settings", "Notification settings");
+    assert.match(settings.outboundMessage?.body ?? "", /Availability updates: On/i);
+    assert.match(settings.outboundMessage?.body ?? "", /Quiet hours/i);
+    const off = await ingest("saved-intent-off", "Turn off all");
+    assert.match(off.outboundMessage?.body ?? "", /Availability updates: Off/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_notification_consents WHERE buyer_id = $1 AND status = 'granted'", [fixture.buyerId]))?.count, 0);
   });
 });
 

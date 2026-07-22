@@ -1162,7 +1162,7 @@ function reexecuteSellerCustomerFollowUpActionTurn(
   trustedReceipt?: ConversationReplayActionReceiptEvidence,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   const tool = "queue_seller_customer_follow_up" as const;
-  if (production.context.message.messageType !== "text" || production.context.message.hasMedia
+  if (!["text", "interactive"].includes(production.context.message.messageType) || production.context.message.hasMedia
     || !replayPurpose(production)?.startsWith("seller_customer_follow_up_") || production.decision.primaryIntent !== "seller_customers") {
     throw new Error(`Candidate replay does not support seller follow-up decision ${production.decisionId}.`);
   }
@@ -1230,7 +1230,7 @@ function reexecuteSellerOrderFulfilmentActionTurn(
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
   trustedReceipt?: ConversationReplayActionReceiptEvidence,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
-  if (production.context.message.messageType !== "text" || production.context.message.hasMedia
+  if (!["text", "interactive"].includes(production.context.message.messageType) || production.context.message.hasMedia
     || replayPurpose(production) !== "seller_order_action_completed" || production.decision.primaryIntent !== "seller_orders") {
     throw new Error(`Candidate replay does not support seller fulfilment decision ${production.decisionId}.`);
   }
@@ -1281,7 +1281,7 @@ function reexecuteSellerProductPublicationActionTurn(
   candidatePlanner?: ConversationCandidatePlanBundle["planner"],
   trustedReceipt?: ConversationReplayActionReceiptEvidence,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
-  if (production.context.message.messageType !== "text" || production.context.message.hasMedia
+  if (!["text", "interactive"].includes(production.context.message.messageType) || production.context.message.hasMedia
     || replayPurpose(production) !== "seller_product_published" || production.decision.primaryIntent !== "product_creation") {
     throw new Error(`Candidate replay does not support seller product publication decision ${production.decisionId}.`);
   }
@@ -3446,12 +3446,14 @@ function sellerProductDraftResult(execution: ConversationToolExecution | undefin
   const draft: SellerProductDraftToolFact["draft"] = {
     step,
     ...(string(draftValue.checkpointId) ? { checkpointId: string(draftValue.checkpointId) } : {}),
+    ...(string(draftValue.publishConfirmationFor) ? { publishConfirmationFor: string(draftValue.publishConfirmationFor) } : {}),
     ...(string(draftValue.title) ? { title: string(draftValue.title) } : {}),
     ...(string(draftValue.category) ? { category: string(draftValue.category) } : {}),
     ...(string(draftValue.description) ? { description: string(draftValue.description) } : {}),
     ...(draftValue.price !== undefined ? { price: safeNonNegativeInteger(draftValue.price, "seller product draft price") } : {}),
     ...(draftValue.stock !== undefined ? { stock: safeNonNegativeInteger(draftValue.stock, "seller product draft stock") } : {}),
     ...(string(draftValue.imageUrl) ? { imageUrl: string(draftValue.imageUrl) } : {}),
+    ...(string(draftValue.pendingImageUrl) ? { pendingImageUrl: string(draftValue.pendingImageUrl) } : {}),
   };
   const fact: SellerProductDraftToolFact = {
     authorization,
@@ -3463,7 +3465,8 @@ function sellerProductDraftResult(execution: ConversationToolExecution | undefin
     draft,
   };
   if (authorization.merchantId !== merchantId
-    || (listingState === "ready_for_confirmation" && (!draft.title?.trim() || !draft.category?.trim() || !draft.description?.trim() || draft.price === undefined || draft.stock === undefined))) {
+    || (listingState === "ready_for_confirmation" && (!draft.title?.trim() || !draft.category?.trim() || !draft.description?.trim() || draft.price === undefined || draft.stock === undefined))
+    || (draft.publishConfirmationFor !== undefined && !draft.publishConfirmationFor.trim())) {
     throw new Error("Candidate replay seller product draft rejects incomplete owner-bound checkpoint evidence.");
   }
   return fact;
@@ -3512,10 +3515,23 @@ function sellerPayoutSummaryResult(execution: ConversationToolExecution | undefi
     eligibilityStatus: eligibilityStatus as SellerPayoutSummaryToolFact["eligibilityStatus"],
     eligibilityReason: string(result.eligibilityReason) ?? "",
     ...(string(result.coolingUntil) ? { coolingUntil: string(result.coolingUntil) } : {}),
+    ...(result.latestTransfer ? {
+      latestTransfer: (() => {
+        const latest = record(result.latestTransfer, "seller latest payout transfer");
+        const status = requiredString(latest.status, "seller latest payout transfer status");
+        if (!["submitted", "checking", "paid", "failed", "reversed"].includes(status)) throw new Error("Candidate replay seller payout reads reject an invalid latest transfer status.");
+        return {
+          attemptId: requiredString(latest.attemptId, "seller latest payout transfer attempt id"),
+          amount: safeNonNegativeInteger(latest.amount, "seller latest payout transfer amount"),
+          status: status as NonNullable<SellerPayoutSummaryToolFact["latestTransfer"]>["status"],
+          updatedAt: requiredString(latest.updatedAt, "seller latest payout transfer updated at"),
+        };
+      })(),
+    } : {}),
     readiness: readiness as SellerPayoutSummaryToolFact["readiness"],
     protectedDestination: protectedDestination as SellerPayoutSummaryToolFact["protectedDestination"],
   };
-  const amounts = [fact.itemCount, fact.heldBalance, fact.availableBalance];
+  const amounts = [fact.itemCount, fact.heldBalance, fact.availableBalance, ...(fact.latestTransfer ? [fact.latestTransfer.amount] : [])];
   const eligibilityStatuses = ["not_started", "ineligible", "pending_review", "cooling", "eligible", "rejected", "revoked"];
   const readinessValues = ["verification_required", "no_released_balance", "protected_review_required"];
   if (fact.currency !== "NGN"
@@ -3667,14 +3683,9 @@ function sellerCustomerReplayDetailBody(fact: SellerCustomerDetailToolFact): str
 }
 
 function orderTrackingReplayBody(fact: OrderStatusToolFact): string {
-  const shipmentLine = fact.shipmentStatus
-    ? `Shipment: ${statusLabel(fact.shipmentStatus)}${fact.shipmentTrackingNumber ? ` (${fact.shipmentTrackingNumber})` : ""}.`
-    : "Shipment: Not dispatched yet.";
-  return [
-    `Order ${fact.orderNumber}: ${fact.itemTitle} · ${formatNaira(fact.total)}.`,
-    `Order: ${statusLabel(fact.orderStatus)}. Payment: ${fact.paymentStatus ? statusLabel(fact.paymentStatus) : "No payment yet"}.`,
-    shipmentLine,
-  ].join("\n");
+  if (fact.orderStatus === "in_transit" || fact.orderStatus === "dispatched") return "Your order is on the way.";
+  if (["exception", "failed", "returned"].includes(fact.shipmentStatus ?? "")) return "Your delivery needs attention. We’re checking it now.";
+  return `Order ${fact.orderNumber} is ${statusLabel(fact.orderStatus).toLowerCase()}.`;
 }
 
 function statusLabel(value: string): string {

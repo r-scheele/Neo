@@ -25,7 +25,7 @@ import { payoutTransferAttemptsForOwner } from "./payout-execution";
 import { activePayoutRecipientForOwner, latestPayoutVerificationAttemptForOwner, payoutEligibilityForOwner } from "./payout-verification";
 import { merchantPayoutReadSnapshot } from "./payouts";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
-import { sellerCustomerForMerchant, sellerFollowUpBody, type SellerFollowUpTemplate } from "./customers";
+import { sellerCustomerForMerchant, sellerFollowUpBody, sellerFollowUpPermission, type SellerFollowUpTemplate } from "./customers";
 import { applySellerOrderAction, type SellerOrderActionIntent } from "./seller-orders";
 import { getShipmentQuote, latestPendingShipmentQuote, queueShipmentQuote, shipmentForOrder, type LogisticsProvider } from "./shipments";
 import { recordRetentionEvent } from "./retention";
@@ -540,6 +540,8 @@ export async function queueSellerCustomerFollowUpAction(
     if (merchant.ownerUserId !== actorUserId) throw new Error("Seller follow-up requires the current merchant owner.");
     const customer = await sellerCustomerForMerchant(transaction, merchantId, buyerId);
     if (!customer || customer.buyer.id !== buyerId) throw new Error("Seller customer is not in this merchant's order history.");
+    const permission = await sellerFollowUpPermission(transaction, customer, input.template);
+    if (!permission.allowed) throw new Error(permission.reason);
     const body = sellerFollowUpBody(merchant, customer, input.template);
     if (body.length > 500) throw new Error("Seller follow-up template output is too long.");
     const authorization: SellerCustomerFollowUpActionFact["authorization"] = { kind: "verified_seller", actorUserId, merchantOwnerUserId: merchant.ownerUserId, merchantId };
@@ -912,7 +914,9 @@ function normalizedProductDraft(draft: { title: string; category: string; descri
   if (!Number.isSafeInteger(draft.price) || draft.price <= 0) throw new Error("Product price must be a positive integer in minor units.");
   if (!Number.isSafeInteger(draft.stock) || draft.stock <= 0) throw new Error("Initial stock must be a positive integer.");
   const imageUrl = draft.imageUrl?.trim();
-  if (imageUrl && !/^https:\/\//i.test(imageUrl)) throw new Error("Seller product media must use an HTTPS URL.");
+  if (imageUrl && !/^https:\/\//i.test(imageUrl) && !/^\/product-images\/[0-9a-f-]{36}$/i.test(imageUrl)) {
+    throw new Error("Seller product media must use an HTTPS URL or Neo-controlled product image path.");
+  }
   return { title, category, description, price: draft.price, stock: draft.stock, ...(imageUrl ? { imageUrl } : {}) };
 }
 

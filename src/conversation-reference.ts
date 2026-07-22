@@ -92,6 +92,7 @@ type WorkflowReferenceRow = ReferenceRow & {
 
 type ShadowGoalReferenceRow = {
   id: string;
+  goal_type?: SellerWorkflow;
   status: "active" | "suspended" | "completed" | "abandoned" | "escalated";
   checkpoint: string;
   checkpoint_data_json: string;
@@ -149,7 +150,8 @@ export function parseBuyerGoalTerminalRequest(message: string | undefined): Buye
     || /^(?:please )?mark (?:this|my) shopping (?:search|goal) complete$/.test(normalized)) {
     return { operation: "complete" };
   }
-  if (/^(?:please )?(?:stop|abandon|clear) (?:this|my) shopping (?:search|goal)$/.test(normalized)) {
+  if (normalized === "cancel this task"
+    || /^(?:please )?(?:stop|abandon|clear) (?:this|my) shopping (?:search|goal)$/.test(normalized)) {
     return { operation: "abandon" };
   }
   return undefined;
@@ -262,6 +264,49 @@ export async function resolveBoundedSellerWorkflowReference(
     || (reference.expires_at !== null && reference.expires_at <= now)
     || (goal.expires_at !== null && goal.expires_at <= now)
     || !["active", "suspended"].includes(goal.status);
+  return { ...context, status: expired ? "expired" : "resolved" };
+}
+
+export async function resolveLatestSellerWorkflowReference(
+  db: AppDatabase,
+  input: { chatSessionId: string; operation: SellerWorkflowOperation; now?: string },
+): Promise<BoundedSellerWorkflowReferenceResolution | undefined> {
+  const now = input.now ?? new Date().toISOString();
+  const goal = await db.queryOne<ShadowGoalReferenceRow>(
+    `SELECT id, goal_type, status, checkpoint, checkpoint_data_json, expires_at
+     FROM conversation_shadow_goals
+     WHERE chat_session_id = $1
+       AND goal_type IN ('seller_registration', 'product_creation', 'seller_payouts', 'seller_orders', 'seller_customers')
+       AND status IN ('active', 'suspended')
+     ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, updated_at DESC, id DESC LIMIT 1`,
+    [input.chatSessionId],
+  );
+  if (!goal?.goal_type) return undefined;
+  const request: SellerWorkflowReferenceRequest = { workflow: goal.goal_type, operation: input.operation };
+  const reference = await db.queryOne<SellerWorkflowReferenceRow>(
+    `SELECT target_id, target_type, target_index, label, status, expires_at
+     FROM conversation_references
+     WHERE chat_session_id = $1 AND shadow_goal_id = $2 AND reference_type = 'previous_response'
+       AND target_type IN ('seller_merchant', 'seller_order', 'seller_customer')
+     ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,
+       CASE target_type WHEN 'seller_order' THEN 0 WHEN 'seller_customer' THEN 0 ELSE 1 END,
+       updated_at DESC, id DESC LIMIT 1`,
+    [input.chatSessionId, goal.id],
+  );
+  const context: Omit<BoundedSellerWorkflowReferenceResolution, "status"> = {
+    request,
+    goalId: goal.id,
+    checkpoint: goal.checkpoint,
+    checkpointData: parseCheckpointData(goal.checkpoint_data_json),
+    targetType: reference?.target_type,
+    targetId: reference?.target_id,
+    label: reference?.label ?? undefined,
+    resolverVersion: BOUNDED_REFERENCE_RESOLVER_VERSION,
+  };
+  const expired = !reference
+    || reference.status !== "active"
+    || (reference.expires_at !== null && reference.expires_at <= now)
+    || (goal.expires_at !== null && goal.expires_at <= now);
   return { ...context, status: expired ? "expired" : "resolved" };
 }
 

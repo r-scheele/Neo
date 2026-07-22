@@ -14,7 +14,7 @@ export const PENDING_ACTION_STATUSES = [
 ] as const;
 
 export type PendingActionStatus = (typeof PENDING_ACTION_STATUSES)[number];
-export type PendingActionType = "place_order" | "join_group_deal" | "cancel_order" | "request_refund";
+export type PendingActionType = "place_order" | "join_group_deal" | "cancel_order" | "request_refund" | "request_privacy_deletion";
 
 export type StagedDeliveryAddress = {
   recipientName: string;
@@ -119,7 +119,13 @@ export type PendingRefundRequestPayload = PendingCancelOrderPayload & {
   expectedPaymentStatus: "confirmed";
 };
 
-export type PendingActionPayload = PendingPlaceOrderPayload | PendingGroupDealParticipationPayload | PendingCancelOrderPayload | PendingRefundRequestPayload;
+export type PendingPrivacyDeletionRequestPayload = {
+  userId: string;
+  scopeVersion: "neo-privacy-deletion-request-v1";
+  expiresAt: string;
+};
+
+export type PendingActionPayload = PendingPlaceOrderPayload | PendingGroupDealParticipationPayload | PendingCancelOrderPayload | PendingRefundRequestPayload | PendingPrivacyDeletionRequestPayload;
 
 type PendingActionRow = {
   id: string;
@@ -208,6 +214,13 @@ export async function createPendingRefundRequestAction(
   input: { chatSessionId: string; actorUserId: string; payload: PendingRefundRequestPayload; displayedSummary: string; now?: string },
 ): Promise<PendingActionRecord<PendingRefundRequestPayload>> {
   return await createPendingAction(db, { ...input, actionType: "request_refund", replacementReason: "Replaced by a newer refund-request summary." });
+}
+
+export async function createPendingPrivacyDeletionRequestAction(
+  db: AppDatabase,
+  input: { chatSessionId: string; actorUserId: string; payload: PendingPrivacyDeletionRequestPayload; displayedSummary: string; now?: string },
+): Promise<PendingActionRecord<PendingPrivacyDeletionRequestPayload>> {
+  return await createPendingAction(db, { ...input, actionType: "request_privacy_deletion", replacementReason: "Replaced by a newer privacy-deletion review." });
 }
 
 export async function getPendingAction<TPayload extends PendingActionPayload = PendingActionPayload>(db: AppDatabase, id: string): Promise<PendingActionRecord<TPayload>> {
@@ -376,6 +389,20 @@ export function pendingGroupDealParticipationConfirmationId(
   return `confirm_group_deal:${action.id}:${action.payloadDigest}`;
 }
 
+export function pendingPrivacyDeletionConfirmationId(
+  action: Pick<PendingActionRecord, "id" | "payloadDigest" | "actionType">,
+): string {
+  if (action.actionType !== "request_privacy_deletion") throw new Error("Privacy-deletion confirmation requires a privacy action.");
+  return `confirm_privacy_request:${action.id}:${action.payloadDigest}`;
+}
+
+export function pendingPrivacyDeletionCancellationId(
+  action: Pick<PendingActionRecord, "id" | "actionType">,
+): string {
+  if (action.actionType !== "request_privacy_deletion") throw new Error("Privacy-deletion cancellation requires a privacy action.");
+  return `cancel_privacy_request:${action.id}`;
+}
+
 export function parsePendingActionConfirmation(value: string | undefined): { actionId: string; payloadDigest: string } | undefined {
   const match = value?.trim().match(/^confirm_order:([0-9a-f-]{36}):([0-9a-f]{64})$/i);
   return match?.[1] && match[2] ? { actionId: match[1], payloadDigest: match[2].toLowerCase() } : undefined;
@@ -399,6 +426,16 @@ export function parsePendingOrderRemedyConfirmation(value: string | undefined): 
 export function parsePendingGroupDealParticipationConfirmation(value: string | undefined): { actionId: string; payloadDigest: string } | undefined {
   const match = value?.trim().match(/^confirm_group_deal:([0-9a-f-]{36}):([0-9a-f]{64})$/i);
   return match?.[1] && match[2] ? { actionId: match[1], payloadDigest: match[2].toLowerCase() } : undefined;
+}
+
+export function parsePendingPrivacyDeletionConfirmation(value: string | undefined): { actionId: string; payloadDigest: string } | undefined {
+  const match = value?.trim().match(/^confirm_privacy_request:([0-9a-f-]{36}):([0-9a-f]{64})$/i);
+  return match?.[1] && match[2] ? { actionId: match[1], payloadDigest: match[2].toLowerCase() } : undefined;
+}
+
+export function parsePendingPrivacyDeletionCancellation(value: string | undefined): { actionId: string } | undefined {
+  const match = value?.trim().match(/^cancel_privacy_request:([0-9a-f-]{36})$/i);
+  return match?.[1] ? { actionId: match[1] } : undefined;
 }
 
 function mapPendingAction<TPayload extends PendingActionPayload = PendingActionPayload>(row: PendingActionRow): PendingActionRecord<TPayload> {

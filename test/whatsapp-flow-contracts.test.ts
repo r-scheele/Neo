@@ -136,6 +136,13 @@ test("buyer-checkout Meta asset matches the signed dynamic runtime contract", ()
   const detail = asset.screens.find((screen) => screen.id === "DETAIL");
   assert.equal(detail?.layout.children.some((child) => child.type === "Image"), true);
   assert.equal((detail?.layout.children.find((child) => child.type === "Footer") as { label?: string } | undefined)?.label, "Select this offer");
+  const payment = asset.screens.find((screen) => screen.id === "PAYMENT");
+  assert.equal(payment?.layout.children.some((child) => child.type === "RadioButtonsGroup"), false);
+  assert.equal((payment?.layout.children.find((child) => child.type === "Footer") as { label?: string } | undefined)?.label, "Continue");
+  const address = asset.screens.find((screen) => screen.id === "ADDRESS");
+  assert.equal(address?.layout.children.some((child) => child.text === "Delivery · Step 1 of 4"), true);
+  const review = asset.screens.find((screen) => screen.id === "REVIEW");
+  assert.equal(review?.layout.children.at(-2)?.text, "This does not place your order. You’ll confirm the exact order in chat next.");
   assert.doesNotMatch(assetText, /[^"\s] \$\{data\.[^}]+\}|\$\{data\.[^}]+\} [^"\s]/, "Flow copy must bind a complete dynamic value instead of mixing static text with a data reference");
   const fieldNames = asset.screens.flatMap((screen) => screen.layout.children.map((child) => String(child.name ?? ""))).filter(Boolean);
   assert.doesNotMatch(fieldNames.join(" "), /card.?number|cvv|bank.?login|\botp\b/i);

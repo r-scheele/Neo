@@ -316,7 +316,7 @@ async function persistPayoutTransferSuccess(
     await insertAttemptEvent(transaction, beforeAttempt.id, "paid", actor, note, providerResult.providerReference, now);
     if (command.payload.notificationPhoneNumber && command.payload.notificationProvider) {
       const body = command.payload.ownerType === "merchant"
-        ? `Your Neo payout of ${formatMinorUnits(command.payload.amount, command.payload.currency)} has been confirmed by the provider.`
+        ? `Payout completed. ${formatMinorUnits(command.payload.amount, command.payload.currency)} was confirmed by the provider.`
         : `Your Neo creator payout of ${formatMinorUnits(command.payload.amount, command.payload.currency)} has been confirmed by the provider.`;
       const notification = await enqueueOutboxCommand(transaction, {
         commandType: "whatsapp_send",

@@ -28,8 +28,14 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.ASSISTANT_DIALOGUE_POLICY_ENABLED, true);
   assert.equal(env.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false);
   assert.equal(env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, false);
+  assert.equal(env.PRIVACY_FULFILMENT_V2_ENFORCED, true);
   assert.deepEqual(env.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS, []);
   assert.equal(isFullyMocked(env), true);
+});
+
+test("keeps the privacy terminal-state guard on with an explicit rollback flag", () => {
+  assert.equal(readEnv({ PRIVACY_FULFILMENT_V2_ENFORCED: "true" }).PRIVACY_FULFILMENT_V2_ENFORCED, true);
+  assert.equal(readEnv({ PRIVACY_FULFILMENT_V2_ENFORCED: "false" }).PRIVACY_FULFILMENT_V2_ENFORCED, false);
 });
 
 test("keeps the semantic dialogue policy behind an independent rollback flag", () => {

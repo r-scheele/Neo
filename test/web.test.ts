@@ -8,7 +8,7 @@ import test from "node:test";
 
 import { auditLogsForEntity } from "../src/audit";
 import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../src/admin-auth";
-import { createProduct, createProductVariant, getProductVariant, getPublicProductPage, getPublicStorefront, hideProduct, publishProduct } from "../src/catalog";
+import { createProduct, createProductVariant, getProduct, getProductVariant, getPublicProductPage, getPublicStorefront, hideProduct, publishProduct } from "../src/catalog";
 import {
   createAddress,
   createMerchant,
@@ -31,11 +31,13 @@ import { latestPaymentReceiptForPayment, mockPaymentProvider, paymentForOrder, p
 import { createMockPayoutProvider } from "../src/payout-provider";
 import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/payout-verification";
 import { riskFlagsForMerchantContext } from "../src/risk";
+import { setBuyerNotificationConsent } from "../src/saved-intents";
 import { createPrivacyDeletionRequest, privacyDeletionRequestForPhone } from "../src/privacy";
 import { createOrderReview, reviewForOrder } from "../src/reviews";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider, type WhatsAppProvider } from "../src/whatsapp";
 import { createShipment, processTrackingWebhook, shipmentForOrder, type LogisticsProvider } from "../src/shipments";
 import { getSupportCase, openSupportCase } from "../src/support";
+import { findPrivateUpload, productImageIdFromPath } from "../src/uploads";
 import {
   getOrderDisputePage,
   getSellerOrderDetailPage,
@@ -61,6 +63,10 @@ import {
   renderSellerPayoutsPage,
   renderSellerCustomersPage,
   renderStoreCataloguePage,
+  sellerProductPublicationToken,
+  sellerProductStockToken,
+  sellerOrderAcceptanceToken,
+  sellerOrderDispatchToken,
   submitSellerOrderAction,
   submitSellerCatalogueAction,
   submitCheckout,
@@ -892,6 +898,9 @@ test("dispute intake page renders issue choices and evidence upload", async () =
     assert.match(html, /Wrong item/);
     assert.match(html, /Damaged item/);
     assert.match(html, /Add evidence photo or video/);
+    assert.match(html, /will not be posted publicly/i);
+    assert.match(html, /data-upload-preview/);
+    assert.match(html, /Uploading securely/);
     assert.match(html, new RegExp(checkout.order.orderNumber));
   });
 });
@@ -911,10 +920,12 @@ test("seller dashboard page renders shell and onboarding progress", async () => 
     assert.match(html, /Onboarding checklist/);
     assert.match(html, /4 of 5 complete/);
     assert.match(html, /Payout setup/);
+    assert.equal(html.match(/class="current"/g)?.length, 1);
+    assert.match(html, /href="\/seller\/payout-account"/);
   });
 });
 
-test("seller catalogue page renders products, create form, and listing helper panel", async () => {
+test("seller catalogue page renders products, draft form, and listing helper panel", async () => {
   await withWebDbAsync(async (db) => {
     const fixture = await createStoreFixture(db);
     const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
@@ -928,11 +939,14 @@ test("seller catalogue page renders products, create form, and listing helper pa
     assert.match(html, /Lagos Glow Wig/);
     assert.match(html, /Create product/);
     assert.match(html, /Listing helper/);
-    assert.match(html, /Create and publish/);
+    assert.match(html, /Save and exit/);
+    assert.match(html, /Add photo/);
+    assert.match(html, /Use this photo/);
+    assert.doesNotMatch(html, /Create and publish/);
   });
 });
 
-test("seller catalogue action creates, publishes, and edits stock", async () => {
+test("seller catalogue action saves a draft and requires exact publication confirmation", async () => {
   await withWebDbAsync(async (db) => {
     const fixture = await createStoreFixture(db);
     const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
@@ -944,7 +958,7 @@ test("seller catalogue action creates, publishes, and edits stock", async () => 
       db,
       await getSellerCataloguePage(db, { merchant, user: owner }),
       new URLSearchParams({
-        intent: "create_publish",
+        intent: "create_draft",
         title: "Ankara Maxi Dress",
         category: "fashion",
         description: "Ready-to-wear dress for weekend events.",
@@ -958,8 +972,28 @@ test("seller catalogue action creates, publishes, and edits stock", async () => 
     const page = await getSellerCataloguePage(db, { merchant, user: owner });
     const created = page.items.find((item) => item.product.title === "Ankara Maxi Dress");
     assert.ok(created);
-    assert.equal(created.product.status, "published");
+    assert.equal(created.product.status, "draft");
     assert.deepEqual(created.product.aiGeneratedFields?.source, "seller_dashboard");
+
+    await assert.rejects(
+      submitSellerCatalogueAction(db, page, new URLSearchParams({ intent: "publish", productId: created.product.id }).toString()),
+      /Confirm publish/i,
+    );
+    assert.equal((await getProduct(db, created.product.id)).status, "draft");
+    const publicationSessionId = "seller-catalogue-session";
+    const publicationSecret = "seller-catalogue-secret";
+    const publicationToken = sellerProductPublicationToken(page, created.product.id, publicationSessionId, publicationSecret);
+    const publicationHtml = renderSellerCataloguePage(page, undefined, "csrf", { productId: created.product.id, token: publicationToken });
+    assert.match(publicationHtml, /Publish Ankara Maxi Dress at ₦25,000 with 3 available\?/);
+    assert.match(publicationHtml, /Confirm publish/);
+    assert.match(publicationHtml, /Cancel/);
+    await submitSellerCatalogueAction(
+      db,
+      page,
+      new URLSearchParams({ intent: "publish", productId: created.product.id, publicationToken }).toString(),
+      { sessionId: publicationSessionId, secret: publicationSecret },
+    );
+    assert.equal((await getProduct(db, created.product.id)).status, "published");
 
     const variant = created.variants[0];
     assert.ok(variant);
@@ -980,14 +1014,25 @@ test("seller catalogue action creates, publishes, and edits stock", async () => 
       }).toString(),
     );
 
-    const updated = (await getSellerCataloguePage(db, { merchant, user: owner })).items.find((item) => item.product.id === created.product.id);
+    let updatedPage = await getSellerCataloguePage(db, { merchant, user: owner });
+    let updated = updatedPage.items.find((item) => item.product.id === created.product.id);
     assert.ok(updated);
-    assert.equal(updated.availableForSale, 8);
+    assert.equal(updated.availableForSale, 3);
     assert.equal(updated.variants[0]?.price, 27_000_00);
+    const stockToken = sellerProductStockToken(updatedPage, created.product.id, variant.id, 8, publicationSessionId, publicationSecret);
+    await submitSellerCatalogueAction(
+      db,
+      updatedPage,
+      new URLSearchParams({ intent: "stock", productId: created.product.id, variantId: variant.id, stock: "8", stockToken }).toString(),
+      { sessionId: publicationSessionId, secret: publicationSecret },
+    );
+    updatedPage = await getSellerCataloguePage(db, { merchant, user: owner });
+    updated = updatedPage.items.find((item) => item.product.id === created.product.id);
+    assert.equal(updated?.availableForSale, 8);
   });
 });
 
-test("seller orders page renders paid orders and fulfilment actions", async () => {
+test("seller orders page requires detail review before fulfilment actions", async () => {
   await withWebDbAsync(async (db) => {
     const { fixture, checkout } = await createPaidCheckoutFixture(db);
     const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
@@ -999,7 +1044,8 @@ test("seller orders page renders paid orders and fulfilment actions", async () =
 
     assert.match(html, /Orders inbox/);
     assert.match(html, new RegExp(checkout.order.orderNumber));
-    assert.match(html, /Confirm stock/);
+    assert.match(html, /View detail/);
+    assert.doesNotMatch(html, /Accept order|Confirm acceptance|name="intent"/);
     assert.match(html, /Payment: Confirmed/);
     assert.match(html, /Shipment: Not requested/);
   });
@@ -1016,7 +1062,28 @@ test("seller order actions quote then confirm dispatch", async () => {
 
     let page = await getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
     assert.ok(page);
-    await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "confirm_stock" }).toString());
+    const acceptanceSessionId = "seller-order-session";
+    const acceptanceSecret = "seller-order-acceptance-secret";
+    await assert.rejects(
+      submitSellerOrderAction(db, page, new URLSearchParams({ intent: "confirm_stock" }).toString()),
+      /Confirm acceptance/i,
+    );
+    assert.equal((await getOrder(db, checkout.order.id)).status, "paid");
+    const acceptanceToken = sellerOrderAcceptanceToken(page, acceptanceSessionId, acceptanceSecret);
+    const acceptanceHtml = renderSellerOrderDetailPage(page, undefined, "csrf", acceptanceToken);
+    assert.match(acceptanceHtml, new RegExp(`Review order ${checkout.order.orderNumber} before accepting it\\.`));
+    assert.match(acceptanceHtml, new RegExp(`Accept order ${checkout.order.orderNumber} and start preparing it\\?`));
+    assert.match(acceptanceHtml, /Confirm acceptance/);
+    assert.match(acceptanceHtml, /Not now/);
+    await submitSellerOrderAction(
+      db,
+      page,
+      new URLSearchParams({ intent: "confirm_stock", acceptanceToken }).toString(),
+      undefined,
+      undefined,
+      undefined,
+      { sessionId: acceptanceSessionId, secret: acceptanceSecret },
+    );
 
     page = await getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
     assert.ok(page);
@@ -1036,7 +1103,47 @@ test("seller order actions quote then confirm dispatch", async () => {
     page = await getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
     assert.ok(page?.pendingQuote);
     assert.equal(await shipmentForOrder(db, checkout.order.id), undefined);
-    await submitSellerOrderAction(db, page, new URLSearchParams({ intent: "confirm_dispatch" }).toString());
+    await assert.rejects(
+      submitSellerOrderAction(db, page, new URLSearchParams({ intent: "confirm_dispatch" }).toString()),
+      /Confirm dispatch/i,
+    );
+    assert.equal(await shipmentForOrder(db, checkout.order.id), undefined);
+    const dispatchSessionId = "seller-dispatch-session";
+    const dispatchSecret = "seller-dispatch-secret";
+    const dispatchToken = sellerOrderDispatchToken(page, dispatchSessionId, dispatchSecret);
+    const dispatchHtml = renderSellerOrderDetailPage(page, undefined, "csrf", undefined, dispatchToken);
+    assert.match(dispatchHtml, new RegExp(`Review the delivery details before dispatching order ${checkout.order.orderNumber}`));
+    assert.match(dispatchHtml, /Pickup: 12 Beauty Market Road/);
+    assert.match(dispatchHtml, /Delivery:/);
+    assert.match(dispatchHtml, /Confirm dispatch/);
+    assert.match(dispatchHtml, /Get help/);
+    await db.execute("UPDATE shipment_quotes SET updated_at = $1 WHERE id = $2", ["2026-07-22T14:15:00.000Z", page.pendingQuote.id]);
+    page = await getSellerOrderDetailPage(db, session, checkout.order.orderNumber);
+    assert.ok(page?.pendingQuote);
+    await assert.rejects(
+      submitSellerOrderAction(
+        db,
+        page,
+        new URLSearchParams({ intent: "confirm_dispatch", dispatchToken }).toString(),
+        undefined,
+        undefined,
+        undefined,
+        { sessionId: dispatchSessionId, secret: dispatchSecret },
+      ),
+      /Confirm dispatch/i,
+    );
+    assert.equal(await shipmentForOrder(db, checkout.order.id), undefined);
+    const refreshedDispatchToken = sellerOrderDispatchToken(page, dispatchSessionId, dispatchSecret);
+    assert.notEqual(refreshedDispatchToken, dispatchToken);
+    await submitSellerOrderAction(
+      db,
+      page,
+      new URLSearchParams({ intent: "confirm_dispatch", dispatchToken: refreshedDispatchToken }).toString(),
+      undefined,
+      undefined,
+      undefined,
+      { sessionId: dispatchSessionId, secret: dispatchSecret },
+    );
 
     const updated = await getOrder(db, checkout.order.id);
     const shipment = await shipmentForOrder(db, checkout.order.id);
@@ -1111,7 +1218,16 @@ test("seller payout ledger shows pending, eligible, and held order-linked payout
     assert.match(html, new RegExp(pendingCheckout.order.orderNumber));
     assert.match(html, new RegExp(eligibleCheckout.order.orderNumber));
     assert.match(html, new RegExp(heldCheckout.order.orderNumber));
-    assert.match(html, /Track policy-derived pending, eligible, processing, paid, failed, and held net amounts/);
+    assert.match(html, /available for payout and .* on hold/);
+    assert.match(html, />Held</);
+    assert.match(html, />Eligible</);
+    assert.match(html, />Pending</);
+    assert.match(html, />Paid</);
+    assert.match(html, />Reversed</);
+    assert.match(html, />Disputed</);
+    assert.equal(page.balances.eligible > 0, true);
+    assert.equal(page.balances.pending > 0, true);
+    assert.equal(page.balances.disputed > 0, true);
     assert.match(html, /Transfers paused/);
     assert.match(html, /Order has a dispute or refund review/);
   });
@@ -1225,7 +1341,8 @@ test("seller customer CRM segments buyers from merchant order history", async ()
       inactivePage.customers.map((customer) => customer.buyer.phoneNumber),
       ["+2348090004444"],
     );
-    assert.match(html, /Follow-ups/);
+    assert.match(html, /Choose a customer to view their purchase history and available follow-up actions/);
+    assert.match(html, /Search customers/);
     assert.match(html, /Payment nudge/);
     assert.match(html, new RegExp(unpaidCheckout.order.orderNumber));
   });
@@ -1517,6 +1634,9 @@ test("buyer submits payment proof from authenticated order tracking", async () =
       const trackingResponse = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}`, { headers: { cookie: buyerCookie } });
       const trackingBody = await trackingResponse.text();
       const csrfToken = extractCsrfToken(trackingBody);
+      assert.match(trackingBody, /will not be posted publicly/i);
+      assert.match(trackingBody, /data-upload-preview/);
+      assert.match(trackingBody, /Uploading securely/);
 
       const blocked = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/receipt`, {
         method: "POST",
@@ -1565,6 +1685,9 @@ test("buyer submits a delivery review from authenticated order tracking", async 
       const csrfToken = extractCsrfToken(trackingBody);
 
       assert.match(trackingBody, /Review this order/);
+      assert.equal((trackingBody.match(/name="rating"/g) ?? []).length, 5);
+      assert.match(trackingBody, /How would you rate this order from 1 to 5/);
+      assert.match(trackingBody, />Not now</);
 
       const blocked = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/review`, {
         method: "POST",
@@ -1603,11 +1726,33 @@ test("buyer submits a delivery review from authenticated order tracking", async 
 test("dispute can be submitted through the HTTP server", async () => {
   await withWebDbAsync(async (db) => {
     const { checkout } = await createPaidCheckoutFixture(db);
-    const server = createAppServer({ db, env: testEnv });
+    const sent: Array<{ body?: string; buttonText?: string; url?: string }> = [];
+    const provider: WhatsAppProvider = {
+      ...mockWhatsAppProvider,
+      sendMessage(message) {
+        sent.push({ body: message.body, buttonText: message.interactive?.type === "cta_url" ? message.interactive.buttonText : undefined, url: message.interactive?.type === "cta_url" ? message.interactive.url : undefined });
+        return mockWhatsAppProvider.sendMessage(message);
+      },
+    };
+    const server = createAppServer({ db, env: testEnv, whatsappProvider: provider });
 
     try {
       const baseUrl = await listen(server);
-      const buyerCookie = await buyerOrderCookieFor(db, baseUrl, checkout.order.orderNumber, "+2348090001111");
+      const claimPage = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/dispute?issue=wrong_item`);
+      const claimBody = await claimPage.text();
+      assert.match(claimBody, /next=dispute&amp;issue=wrong_item/);
+      const claim = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}?next=dispute&issue=wrong_item`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: "+2348090001111" }),
+      });
+      assert.equal(claim.status, 202);
+      const magicLink = new URL(sent.at(-1)?.url ?? "");
+      const verified = await fetch(`${baseUrl}${magicLink.pathname}${magicLink.search}`, { redirect: "manual" });
+      const buyerCookie = verified.headers.get("set-cookie")?.split(";")[0] ?? "";
+      assert.equal(verified.headers.get("location"), `/orders/${checkout.order.orderNumber}/dispute?issue=wrong_item`);
+      const intake = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/dispute?issue=wrong_item`, { headers: { cookie: buyerCookie } });
+      assert.match(await intake.text(), /value="wrong_item" checked/);
       const response = await fetch(`${baseUrl}/orders/${checkout.order.orderNumber}/dispute`, {
         method: "POST",
         headers: { cookie: buyerCookie },
@@ -1626,6 +1771,11 @@ test("dispute can be submitted through the HTTP server", async () => {
       assert.match(body, /WhatsApp support/);
       assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM return_cases"))?.count, 1);
       assert.match(evidencePath, /^\/uploads\/[0-9a-f-]{36}$/);
+      assert.match(sent.at(-1)?.body ?? "", /Your case DP-.* is open/);
+      assert.match(sent.at(-1)?.body ?? "", /Owner: Neo trust support/);
+      assert.match(sent.at(-1)?.body ?? "", /Next update: by/);
+      assert.equal(sent.at(-1)?.buttonText, "View case");
+      assert.doesNotMatch(sent.at(-1)?.body ?? "", /evidence\.png|\/uploads\//);
     } finally {
       await close(server);
     }
@@ -1681,7 +1831,9 @@ test("seller dashboard claim flow sends a WhatsApp magic link and shows only own
       });
       const attentionBody = await attentionResponse.text();
       assert.equal(attentionResponse.status, 200);
-      assert.match(attentionBody, /attention centre/i);
+      assert.match(attentionBody, /Here’s what needs your attention now\./);
+      assert.match(attentionBody, /Filter by work type/);
+      assert.match(attentionBody, /Open source workflow|Nothing needs seller attention right now/);
       assert.doesNotMatch(attentionBody, /Bola Gadgets/);
     } finally {
       await close(server);
@@ -1725,7 +1877,7 @@ test("seller dashboard notifications use the outbox without calling Meta inline"
   });
 });
 
-test("seller catalogue can create a published product through the HTTP server", async () => {
+test("seller catalogue HTTP flow cannot publish until exact final confirmation", async () => {
   await withWebDbAsync(async (db) => {
     const fixture = await createStoreFixture(db);
     const server = createAppServer({ db, env: testEnv });
@@ -1742,7 +1894,7 @@ test("seller catalogue can create a published product through the HTTP server", 
         },
         body: new URLSearchParams({
           csrfToken,
-          intent: "create_publish",
+          intent: "create_draft",
           title: "Ankara Maxi Dress",
           category: "fashion",
           description: "Ready-to-wear dress for weekend events.",
@@ -1755,18 +1907,202 @@ test("seller catalogue can create a published product through the HTTP server", 
       });
 
       assert.equal(response.status, 303);
-      assert.equal(response.headers.get("location"), "/seller/catalogue");
+      assert.equal(response.headers.get("location"), "/seller/catalogue?notice=draft_saved");
 
-      const catalogueResponse = await fetch(`${baseUrl}/seller/catalogue`, {
+      let catalogueResponse = await fetch(`${baseUrl}/seller/catalogue`, {
         headers: { cookie },
       });
-      const body = await catalogueResponse.text();
-      const product = await db.queryOne<{ status: string }>("SELECT status FROM products WHERE title = $1", ["Ankara Maxi Dress"]);
+      let body = await catalogueResponse.text();
+      const product = await db.queryOne<{ id: string; status: string }>("SELECT id, status FROM products WHERE title = $1", ["Ankara Maxi Dress"]);
 
       assert.equal(catalogueResponse.status, 200);
-      assert.equal(product?.status, "published");
+      assert.equal(product?.status, "draft");
       assert.match(body, /Ankara Maxi Dress/);
       assert.match(body, /Listing helper/);
+
+      const reviewResponse = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "review_publish", productId: product!.id }),
+        redirect: "manual",
+      });
+      const reviewBody = await reviewResponse.text();
+      const publicationToken = reviewBody.match(/name="publicationToken" value="([^"]+)"/)?.[1];
+      assert.equal(reviewResponse.status, 200);
+      assert.ok(publicationToken);
+      assert.match(reviewBody, /Publish Ankara Maxi Dress at ₦25,000 with 3 available\?/);
+      assert.match(reviewBody, /Confirm publish/);
+      assert.equal((await getProduct(db, product!.id)).status, "draft");
+
+      const publishResponse = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "publish", productId: product!.id, publicationToken }),
+        redirect: "manual",
+      });
+      assert.equal(publishResponse.status, 303);
+      assert.equal((await getProduct(db, product!.id)).status, "published");
+
+      catalogueResponse = await fetch(`${baseUrl}/seller/catalogue`, { headers: { cookie } });
+      body = await catalogueResponse.text();
+      assert.match(body, /Published/);
+
+      const variant = await db.queryOne<{ id: string }>("SELECT id FROM product_variants WHERE product_id = $1", [product!.id]);
+      const unsafeStock = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "stock", productId: product!.id, variantId: variant!.id, stock: "7" }),
+      });
+      assert.equal(unsafeStock.status, 400);
+      assert.equal((await getProductVariant(db, variant!.id)).quantityAvailable, 3);
+      const stockReview = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "review_stock", productId: product!.id, variantId: variant!.id, stock: "7" }),
+      });
+      const stockReviewBody = await stockReview.text();
+      const stockToken = stockReviewBody.match(/name="stockToken" value="([^"]+)"/)?.[1];
+      assert.equal(stockReview.status, 200);
+      assert.ok(stockToken);
+      assert.match(stockReviewBody, /Change Ankara Maxi Dress stock from 3 to 7\?/);
+      assert.match(stockReviewBody, /Buyer availability changes only after you confirm this exact quantity/);
+      assert.equal((await getProductVariant(db, variant!.id)).quantityAvailable, 3);
+      const confirmedStock = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "stock", productId: product!.id, variantId: variant!.id, stock: "7", stockToken }),
+        redirect: "manual",
+      });
+      assert.equal(confirmedStock.status, 303);
+      assert.equal((await getProductVariant(db, variant!.id)).quantityAvailable, 7);
+
+      const unsafeHide = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "hide", productId: product!.id }),
+      });
+      assert.equal(unsafeHide.status, 400);
+      assert.equal((await getProduct(db, product!.id)).status, "published");
+      const hideReview = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "review_hide", productId: product!.id }),
+      });
+      const hideReviewBody = await hideReview.text();
+      const visibilityToken = hideReviewBody.match(/name="visibilityToken" value="([^"]+)"/)?.[1];
+      assert.equal(hideReview.status, 200);
+      assert.ok(visibilityToken);
+      assert.match(hideReviewBody, /Hide Ankara Maxi Dress from buyers\?/);
+      assert.match(hideReviewBody, /without deleting the draft or changing stock/);
+      const hidden = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "hide", productId: product!.id, visibilityToken }),
+        redirect: "manual",
+      });
+      assert.equal(hidden.status, 303);
+      assert.equal((await getProduct(db, product!.id)).status, "hidden");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller product photos preview privately and become public only with the published listing", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = await createStoreFixture(db);
+    const objects = new Map<string, Buffer>();
+    const server = createAppServer({
+      db,
+      env: testEnv,
+      uploadStorage: {
+        async get(key) { const value = objects.get(key); if (!value) throw new Error("missing object"); return value; },
+        async put(key, file) { objects.set(key, file.data); },
+        async remove(key) { objects.delete(key); },
+      },
+    });
+
+    try {
+      const baseUrl = await listen(server);
+      const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
+      const csrfToken = await csrfTokenForPath(baseUrl, "/seller/catalogue", cookie);
+      const createResponse = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { cookie },
+        body: sellerProductPhotoForm(csrfToken, "create_draft", { title: "Photo Ankara Dress", sku: "PHOTO-ANK-1", photo: PNG_BYTES }),
+        redirect: "manual",
+      });
+      const created = await db.queryOne<{ id: string; images_json: string }>("SELECT id, images_json FROM products WHERE title = $1", ["Photo Ankara Dress"]);
+      const firstPath = created ? (JSON.parse(created.images_json) as string[])[0] : undefined;
+      assert.equal(createResponse.status, 303);
+      assert.equal(createResponse.headers.get("location"), "/seller/catalogue?notice=photo_added");
+      assert.match(firstPath ?? "", /^\/product-images\/[0-9a-f-]{36}$/);
+
+      const publicBeforePublish = await fetch(`${baseUrl}${firstPath}`);
+      const sellerPreview = await fetch(`${baseUrl}${firstPath!.replace("/product-images/", "/seller/catalogue/images/")}`, { headers: { cookie } });
+      const catalogueBody = await (await fetch(`${baseUrl}/seller/catalogue?notice=photo_added`, { headers: { cookie } })).text();
+      assert.equal(publicBeforePublish.status, 404);
+      assert.equal(sellerPreview.status, 200);
+      assert.deepEqual(Buffer.from(await sellerPreview.arrayBuffer()), PNG_BYTES);
+      assert.match(catalogueBody, /Photo uploaded\. This is the current primary image\./);
+      assert.match(catalogueBody, /Current primary image\./);
+      assert.match(catalogueBody, /Replace photo/);
+      assert.match(catalogueBody, /Remove current photo when saving/);
+
+      const page = await getSellerCataloguePage(db, {
+        merchant: (await merchantForOwner(db, fixture.ownerId))!,
+        user: (await findUserByPhoneNumber(db, fixture.sellerPhone))!,
+      });
+      const item = page.items.find((candidate) => candidate.product.id === created!.id)!;
+      const replaceResponse = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { cookie },
+        body: sellerProductPhotoForm(csrfToken, "save", {
+          title: item.product.title,
+          productId: item.product.id,
+          variantId: item.variants[0]!.id,
+          sku: item.variants[0]!.sku,
+          photo: PNG_BYTES,
+        }),
+        redirect: "manual",
+      });
+      const replaced = await getProduct(db, created!.id);
+      const secondPath = replaced.images[0];
+      assert.equal(replaceResponse.headers.get("location"), "/seller/catalogue?notice=photo_added");
+      assert.notEqual(secondPath, firstPath);
+      assert.equal(await findPrivateUpload(db, productImageIdFromPath(firstPath!)!), undefined);
+
+      const reviewResponse = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "review_publish", productId: created!.id }),
+      });
+      const token = (await reviewResponse.text()).match(/name="publicationToken" value="([^"]+)"/)?.[1];
+      assert.ok(token);
+      await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "publish", productId: created!.id, publicationToken: token }),
+      });
+      const publicAfterPublish = await fetch(`${baseUrl}${secondPath}`);
+      assert.equal(publicAfterPublish.status, 200);
+      assert.deepEqual(Buffer.from(await publicAfterPublish.arrayBuffer()), PNG_BYTES);
+
+      const removeResponse = await fetch(`${baseUrl}/seller/catalogue`, {
+        method: "POST",
+        headers: { cookie },
+        body: sellerProductPhotoForm(csrfToken, "save", {
+          title: item.product.title,
+          productId: item.product.id,
+          variantId: item.variants[0]!.id,
+          sku: item.variants[0]!.sku,
+          removePhoto: true,
+        }),
+        redirect: "manual",
+      });
+      assert.equal(removeResponse.headers.get("location"), "/seller/catalogue?notice=photo_removed");
+      assert.deepEqual((await getProduct(db, created!.id)).images, []);
+      assert.equal((await fetch(`${baseUrl}${secondPath}`)).status, 404);
     } finally {
       await close(server);
     }
@@ -1788,10 +2124,50 @@ test("seller orders inbox processes a paid order through the HTTP server", async
 
       assert.equal(inboxResponse.status, 200);
       assert.match(inboxBody, new RegExp(checkout.order.orderNumber));
-      assert.match(inboxBody, /Confirm stock/);
-      const csrfToken = extractCsrfToken(inboxBody);
+      assert.match(inboxBody, /View detail/);
+      assert.doesNotMatch(inboxBody, /Accept order|Confirm acceptance/);
+      const detailReview = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { headers: { cookie } });
+      const detailReviewBody = await detailReview.text();
+      const csrfToken = extractCsrfToken(detailReviewBody);
+      assert.match(detailReviewBody, /Accept order/);
 
-      for (const intent of ["confirm_stock", "mark_preparing", "mark_ready", "request_dispatch", "confirm_dispatch"]) {
+      const acceptanceReview = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "accept_order" }),
+        redirect: "manual",
+      });
+      const acceptanceBody = await acceptanceReview.text();
+      const acceptanceToken = acceptanceBody.match(/name="acceptanceToken" value="([^"]+)"/)?.[1];
+      assert.equal(acceptanceReview.status, 200);
+      assert.ok(acceptanceToken);
+      assert.match(acceptanceBody, new RegExp(`Accept order ${checkout.order.orderNumber} and start preparing it\\?`));
+      assert.match(acceptanceBody, /Confirm acceptance/);
+      assert.match(acceptanceBody, /Not now/);
+      assert.equal((await getOrder(db, checkout.order.id)).status, "paid");
+
+      const accepted = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "confirm_stock", acceptanceToken }),
+        redirect: "manual",
+      });
+      assert.equal(accepted.status, 303);
+
+      const preparing = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "mark_preparing" }),
+        redirect: "manual",
+      });
+      assert.equal(preparing.status, 303);
+      const preparingBody = await (await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { headers: { cookie } })).text();
+      assert.match(preparingBody, new RegExp(`Order ${checkout.order.orderNumber} is being prepared\. Mark it ready only when it is packed\.`));
+      assert.match(preparingBody, /Fulfilment progress/);
+      assert.match(preparingBody, /value="mark_ready"/);
+      assert.doesNotMatch(preparingBody, /value="confirm_dispatch"/);
+
+      for (const intent of ["mark_ready", "request_dispatch"]) {
         const response = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, {
           method: "POST",
           headers: {
@@ -1804,6 +2180,28 @@ test("seller orders inbox processes a paid order through the HTTP server", async
         assert.equal(response.status, 303);
         assert.equal(response.headers.get("location"), `/seller/orders/${checkout.order.orderNumber}`);
       }
+
+      const dispatchReview = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { headers: { cookie } });
+      const dispatchReviewBody = await dispatchReview.text();
+      const dispatchToken = dispatchReviewBody.match(/name="dispatchToken" value="([^"]+)"/)?.[1];
+      assert.ok(dispatchToken);
+      assert.match(dispatchReviewBody, new RegExp(`Review the delivery details before dispatching order ${checkout.order.orderNumber}`));
+      assert.match(dispatchReviewBody, /Pickup:/);
+      assert.match(dispatchReviewBody, /Delivery:/);
+      const unprotectedDispatch = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "confirm_dispatch" }),
+      });
+      assert.equal(unprotectedDispatch.status, 400);
+      assert.equal(await shipmentForOrder(db, checkout.order.id), undefined);
+      const confirmedDispatch = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "confirm_dispatch", dispatchToken }),
+        redirect: "manual",
+      });
+      assert.equal(confirmedDispatch.status, 303);
 
       const order = await getOrder(db, checkout.order.id);
       const shipment = await shipmentForOrder(db, checkout.order.id);
@@ -1839,11 +2237,30 @@ test("concurrent dispatch confirmations book the provider exactly once", async (
       const baseUrl = await listen(server);
       const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
       const csrfToken = await csrfTokenForPath(baseUrl, `/seller/orders/${checkout.order.orderNumber}`, cookie);
-      for (const intent of ["confirm_stock", "mark_preparing", "mark_ready", "request_dispatch"]) {
+      const acceptance = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "accept_order" }),
+      });
+      assert.equal(acceptance.status, 200);
+      const acceptanceBody = await acceptance.text();
+      const acceptanceToken = acceptanceBody.match(/name="acceptanceToken" value="([^"]+)"/)?.[1];
+      assert.ok(acceptanceToken);
+      const accepted = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, intent: "confirm_stock", acceptanceToken }),
+        redirect: "manual",
+      });
+      assert.equal(accepted.status, 303);
+      for (const intent of ["mark_preparing", "mark_ready", "request_dispatch"]) {
         const response = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent }), redirect: "manual" });
         assert.equal(response.status, 303);
       }
-      const confirm = () => fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "confirm_dispatch" }), redirect: "manual" });
+      const dispatchPage = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { headers: { cookie } });
+      const dispatchToken = (await dispatchPage.text()).match(/name="dispatchToken" value="([^"]+)"/)?.[1];
+      assert.ok(dispatchToken);
+      const confirm = () => fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "confirm_dispatch", dispatchToken }), redirect: "manual" });
       const [first, second] = await Promise.all([confirm(), confirm()]);
       assert.equal(first.status, 303);
       assert.equal(second.status, 303);
@@ -1871,15 +2288,24 @@ test("seller payout ledger is viewable through the HTTP server", async () => {
       assert.equal(response.status, 200);
       assert.match(body, /Payout ledger/);
       assert.match(body, new RegExp(checkout.order.orderNumber));
-      assert.match(body, /View linked order/);
+      assert.match(body, /View details/);
       assert.match(body, /Bank details are managed with Neo support/);
+
+      const pendingFilter = await fetch(`${baseUrl}/seller/payouts?status=pending`, { headers: { cookie } });
+      const pendingFilterBody = await pendingFilter.text();
+      assert.equal(pendingFilter.status, 200);
+      assert.match(pendingFilterBody, new RegExp(checkout.order.orderNumber));
+      assert.match(pendingFilterBody, /class="active" href="\/seller\/payouts\?status=pending/);
+
+      const paidFilter = await fetch(`${baseUrl}/seller/payouts?status=paid`, { headers: { cookie } });
+      assert.doesNotMatch(await paidFilter.text(), new RegExp(checkout.order.orderNumber));
     } finally {
       await close(server);
     }
   });
 });
 
-test("seller queues an eligible payout through the protected web outbox and ops can observe it", async () => {
+test("seller reviews and confirms an exact protected payout before one outbox command, then follows its status", async () => {
   await withWebDbAsync(async (db) => {
     const { fixture, checkout } = await createPaidCheckoutFixture(db);
     for (const status of ["accepted", "preparing", "ready_for_dispatch", "dispatched", "in_transit", "delivered", "completed"] as const) await transitionOrderStatus(db, checkout.order.id, status, { actorType: "system", actorId: "web-payout-execution" });
@@ -1899,11 +2325,72 @@ test("seller queues an eligible payout through the protected web outbox and ops 
       const pageBody = await page.text();
       const csrfToken = extractCsrfToken(pageBody);
       assert.match(pageBody, /Controlled transfers enabled/);
-      assert.match(pageBody, /Send through payout provider/);
-      const queued = await fetch(`${baseUrl}/seller/payouts`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, payoutId: payout.id }), redirect: "manual" });
+      assert.match(pageBody, /Request payout/);
+      assert.match(pageBody, />Held</);
+      assert.match(pageBody, />Eligible</);
+      assert.match(pageBody, />Pending</);
+      assert.match(pageBody, />Paid</);
+      assert.match(pageBody, />Reversed</);
+      assert.match(pageBody, />Disputed</);
+
+      const direct = await fetch(`${baseUrl}/seller/payouts`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, payoutId: payout.id }) });
+      assert.equal(direct.status, 400);
+      assert.match(await direct.text(), /Review the exact recipient and amount/);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts WHERE payout_id = $1", [payout.id]))?.count, 0);
+
+      const review = await fetch(`${baseUrl}/seller/payouts`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "review_payout", payoutId: payout.id }) });
+      const reviewBody = await review.text();
+      const confirmationToken = reviewBody.match(/name="payoutConfirmationToken" value="([^"]+)"/)?.[1];
+      assert.equal(review.status, 200);
+      assert.ok(confirmationToken);
+      assert.match(reviewBody, /Protected payout confirmation/);
+      assert.match(reviewBody, /Send .* to .* ••••\d{4}\?/);
+      assert.match(reviewBody, /Fee deducted from payout/);
+      assert.match(reviewBody, /Eligible balance after completion/);
+      assert.match(reviewBody, /Confirm payout/);
+      assert.match(reviewBody, />Cancel</);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts WHERE payout_id = $1", [payout.id]))?.count, 0);
+
+      const tampered = await fetch(`${baseUrl}/seller/payouts`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "confirm_payout", payoutId: payout.id, payoutConfirmationToken: `${confirmationToken}tampered` }) });
+      assert.equal(tampered.status, 400);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts WHERE payout_id = $1", [payout.id]))?.count, 0);
+
+      await db.execute("UPDATE payouts SET updated_at = $1 WHERE id = $2", ["2026-07-22T12:34:56.000Z", payout.id]);
+      const stale = await fetch(`${baseUrl}/seller/payouts`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "confirm_payout", payoutId: payout.id, payoutConfirmationToken: confirmationToken }) });
+      assert.equal(stale.status, 400);
+      assert.match(await stale.text(), /Review the exact recipient and amount/);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts WHERE payout_id = $1", [payout.id]))?.count, 0);
+
+      const refreshedReview = await fetch(`${baseUrl}/seller/payouts`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "review_payout", payoutId: payout.id }) });
+      const refreshedReviewBody = await refreshedReview.text();
+      const refreshedConfirmationToken = refreshedReviewBody.match(/name="payoutConfirmationToken" value="([^"]+)"/)?.[1];
+      assert.equal(refreshedReview.status, 200);
+      assert.ok(refreshedConfirmationToken);
+      assert.notEqual(refreshedConfirmationToken, confirmationToken);
+
+      const cancelled = await fetch(`${baseUrl}/seller/payouts`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "cancel_payout" }), redirect: "manual" });
+      assert.equal(cancelled.status, 303);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_transfer_attempts WHERE payout_id = $1", [payout.id]))?.count, 0);
+
+      const queued = await fetch(`${baseUrl}/seller/payouts`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "confirm_payout", payoutId: payout.id, payoutConfirmationToken: refreshedConfirmationToken }), redirect: "manual" });
       assert.equal(queued.status, 303);
       assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM payout_transfer_attempts WHERE payout_id = $1", [payout.id]))?.status, "queued");
       assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM outbox_commands WHERE command_type = 'payout_transfer' AND aggregate_id = $1", [payout.id]))?.status, "pending");
+
+      const statusPage = await fetch(`${baseUrl}/seller/payouts`, { headers: { cookie } });
+      const statusBody = await statusPage.text();
+      assert.match(statusBody, /Payout submitted\. Don’t request it again/);
+      assert.match(statusBody, /View status/);
+      assert.match(statusBody, /Get help/);
+      assert.doesNotMatch(statusBody, /Request payout/);
+
+      await db.execute("UPDATE payout_transfer_attempts SET status = 'reconciling', failure_reason = 'Awaiting provider evidence.', updated_at = $1 WHERE payout_id = $2", ["2026-07-22T13:00:00.000Z", payout.id]);
+      const checkingPage = await fetch(`${baseUrl}/seller/payouts`, { headers: { cookie } });
+      const checkingBody = await checkingPage.text();
+      assert.match(checkingBody, /We’re checking this payout\. Don’t request it again\./);
+      assert.match(checkingBody, />Checking</);
+      assert.doesNotMatch(checkingBody, /Request payout/);
+      await db.execute("UPDATE payout_transfer_attempts SET status = 'queued', failure_reason = NULL, updated_at = created_at WHERE payout_id = $1", [payout.id]);
 
       const claim = await fetch(`${baseUrl}/admin/claim`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ phoneNumber: admin.phoneNumber }) });
       assert.equal(claim.status, 202);
@@ -2023,6 +2510,12 @@ test("seller resolves and confirms a payout account through the protected dashbo
       const csrfToken = await csrfTokenForPath(baseUrl, "/seller/payout-account", cookie);
       const resolved = await fetch(`${baseUrl}/seller/payout-account`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "resolve", bankCode: "058", accountNumber: "0123456789" }), redirect: "manual" });
       assert.equal(resolved.status, 303);
+      const reviewBody = await (await fetch(`${baseUrl}/seller/payout-account`, { headers: { cookie } })).text();
+      assert.match(reviewBody, /We found this account name: <strong>NEO TEST MERCHANT<\/strong>\. Is this your account\?/);
+      assert.match(reviewBody, />Yes, confirm</);
+      assert.match(reviewBody, />No, change it</);
+      assert.match(reviewBody, />Cancel</);
+      assert.doesNotMatch(reviewBody, /0123456789/);
       const account = await db.queryOne<{ id: string }>("SELECT id FROM merchant_payout_accounts ORDER BY created_at DESC, id DESC LIMIT 1");
       assert.ok(account);
       const confirmed = await fetch(`${baseUrl}/seller/payout-account`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "confirm", payoutAccountId: account.id }), redirect: "manual" });
@@ -2142,9 +2635,58 @@ test("seller customer follow-up queues the same durable action path used by What
       const pageBody = await pageResponse.text();
 
       assert.equal(pageResponse.status, 200);
-      assert.match(pageBody, /Follow-ups/);
+      assert.match(pageBody, /Choose a customer to view their purchase history and available follow-up actions/);
       assert.match(pageBody, new RegExp(checkout.order.orderNumber));
       const csrfToken = extractCsrfToken(pageBody);
+
+      await setBuyerNotificationConsent(db, { buyerId: buyer.id, purpose: "checkout_reminder", granted: false, templateName: "seller-payment-reminder", templateVersion: "v1" });
+      const optedOutResponse = await fetch(`${baseUrl}/seller/customers`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ intent: "review_follow_up", buyerId: buyer.id, csrfToken, template: "payment_reminder" }),
+      });
+      assert.equal(optedOutResponse.status, 400);
+      assert.match(await optedOutResponse.text(), /This customer has opted out of follow-up messages/);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'"))?.count, 0);
+      await setBuyerNotificationConsent(db, { buyerId: buyer.id, purpose: "checkout_reminder", granted: true, templateName: "seller-payment-reminder", templateVersion: "v1" });
+
+      const bypassResponse = await fetch(`${baseUrl}/seller/customers`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ intent: "confirm_follow_up", buyerId: buyer.id, csrfToken, template: "payment_reminder" }),
+      });
+      assert.equal(bypassResponse.status, 400);
+      assert.match(await bypassResponse.text(), /Review the exact recipient and message, then use Confirm send/);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'"))?.count, 0);
+
+      const reviewResponse = await fetch(`${baseUrl}/seller/customers`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie,
+        },
+        body: new URLSearchParams({ intent: "review_follow_up", buyerId: buyer.id, csrfToken, template: "payment_reminder" }),
+      });
+      const reviewBody = await reviewResponse.text();
+      const followUpToken = reviewBody.match(/name="followUpToken" value="([^"]+)"/)?.[1];
+      assert.equal(reviewResponse.status, 200);
+      assert.ok(followUpToken);
+      assert.match(reviewBody, /Review the recipient and message before sending/);
+      assert.match(reviewBody, /Confirm send/);
+      assert.match(reviewBody, /Edit/);
+      assert.match(reviewBody, /Cancel/);
+      assert.match(reviewBody, /Opt-out state/);
+      assert.match(reviewBody, /Not opted out/);
+      assert.match(reviewBody, new RegExp(checkout.order.orderNumber));
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'"))?.count, 0);
+
+      const tamperedResponse = await fetch(`${baseUrl}/seller/customers`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ intent: "confirm_follow_up", buyerId: buyer.id, csrfToken, template: "payment_reminder", followUpToken: `${followUpToken}tampered` }),
+      });
+      assert.equal(tamperedResponse.status, 400);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE aggregate_type = 'seller_customer'"))?.count, 0);
 
       const sendResponse = await fetch(`${baseUrl}/seller/customers`, {
         method: "POST",
@@ -2152,7 +2694,7 @@ test("seller customer follow-up queues the same durable action path used by What
           "content-type": "application/x-www-form-urlencoded",
           cookie,
         },
-        body: new URLSearchParams({ buyerId: buyer.id, csrfToken, template: "payment_reminder" }),
+        body: new URLSearchParams({ intent: "confirm_follow_up", buyerId: buyer.id, csrfToken, template: "payment_reminder", followUpToken }),
         redirect: "manual",
       });
       const command = await db.queryOne<{ provider: string; status: string; canonical_payload_json: string }>("SELECT provider, status, canonical_payload_json FROM outbox_commands WHERE aggregate_type = 'seller_customer'");
@@ -2214,20 +2756,35 @@ test("seller customer follow-up queues Meta delivery without a direct provider c
       const baseUrl = await listen(server);
       const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
       const csrfToken = await csrfTokenForPath(baseUrl, "/seller/customers", cookie);
+      const metaMessagesBeforeReview = metaMessages.length;
+      const reviewResponse = await fetch(`${baseUrl}/seller/customers`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie,
+        },
+        body: new URLSearchParams({ intent: "review_follow_up", buyerId: buyer.id, csrfToken, template: "payment_reminder" }),
+      });
+      const reviewBody = await reviewResponse.text();
+      const followUpToken = reviewBody.match(/name="followUpToken" value="([^"]+)"/)?.[1];
+      assert.equal(reviewResponse.status, 200);
+      assert.ok(followUpToken);
+      assert.equal(metaMessages.length, metaMessagesBeforeReview);
+
       const sendResponse = await fetch(`${baseUrl}/seller/customers`, {
         method: "POST",
         headers: {
           "content-type": "application/x-www-form-urlencoded",
           cookie,
         },
-        body: new URLSearchParams({ buyerId: buyer.id, csrfToken, template: "payment_reminder" }),
+        body: new URLSearchParams({ intent: "confirm_follow_up", buyerId: buyer.id, csrfToken, template: "payment_reminder", followUpToken }),
         redirect: "manual",
       });
       const command = await db.queryOne<{ provider: string; status: string; canonical_payload_json: string }>("SELECT provider, status, canonical_payload_json FROM outbox_commands WHERE aggregate_type = 'seller_customer'");
 
       assert.equal(sendResponse.status, 303);
       assert.equal(sendResponse.headers.get("location"), "/seller/customers");
-      assert.equal(metaMessages.length, 1);
+      assert.equal(metaMessages.length, metaMessagesBeforeReview);
       assert.equal(command?.provider, "meta");
       assert.equal(command?.status, "pending");
       assert.match(command?.canonical_payload_json ?? "", new RegExp(checkout.order.orderNumber));
@@ -2745,9 +3302,17 @@ test("ops admins review privacy requests with CSRF and an audit trail", async ()
 
       assert.equal(completed.status, 303);
       assert.equal(completed.headers.get("location"), "/admin/privacy");
-      assert.equal(stored?.status, "completed");
-      assert.match(stored?.resolutionNotes ?? "", /Identity verified/);
-      assert.deepEqual(audits.map((audit) => audit.action), ["privacy_request.opened", "privacy_request.completed"]);
+      assert.equal(stored?.status, "fulfilment_blocked");
+      assert.equal(stored?.resolvedAt, undefined);
+      assert.equal(stored?.fulfilmentAssessment?.outcome, "blocked");
+      assert.match(stored?.resolutionNotes ?? "", /full deletion and anonymisation postconditions are not yet proved/i);
+      assert.deepEqual(audits.map((audit) => audit.action), ["privacy_request.opened", "privacy_request.fulfilment_blocked"]);
+
+      const blockedQueue = await fetch(`${baseUrl}/admin/privacy`, { headers: { cookie } });
+      const blockedBody = await blockedQueue.text();
+      assert.match(blockedBody, /Fulfilment blocked/i);
+      assert.match(blockedBody, /Identity profile: Blocked \(Handler not implemented\)/i);
+      assert.match(blockedBody, /Evaluate completion/);
     } finally {
       await close(server);
     }
@@ -3214,6 +3779,28 @@ function disputeEvidenceForm(input: { buyerClaim: string; buyerPhoneNumber: stri
   form.set("issueType", input.issueType);
   form.set("buyerClaim", input.buyerClaim);
   form.set("evidenceFile", new Blob([PNG_BYTES], { type: "image/png" }), "evidence.png");
+  return form;
+}
+
+function sellerProductPhotoForm(
+  csrfToken: string,
+  intent: "create_draft" | "save",
+  input: { title: string; sku: string; productId?: string; variantId?: string; photo?: Buffer; removePhoto?: boolean },
+): FormData {
+  const form = new FormData();
+  form.set("csrfToken", csrfToken);
+  form.set("intent", intent);
+  form.set("title", input.title);
+  form.set("category", "fashion");
+  form.set("description", "A clear product-photo test listing.");
+  form.set("priceNaira", "25000");
+  form.set("stock", "3");
+  form.set("variantName", "Default");
+  form.set("sku", input.sku);
+  if (input.productId) form.set("productId", input.productId);
+  if (input.variantId) form.set("variantId", input.variantId);
+  if (input.photo) form.set("productImage", new Blob([Uint8Array.from(input.photo)], { type: "image/png" }), "product.png");
+  if (input.removePhoto) form.set("removePhoto", "yes");
   return form;
 }
 

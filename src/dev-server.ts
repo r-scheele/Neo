@@ -103,6 +103,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     retentionSellerAttentionEnabled: env.RETENTION_SELLER_ATTENTION_ENABLED ?? false,
     retentionPostPurchaseEnabled: env.RETENTION_POST_PURCHASE_ENABLED ?? false,
     retentionReorderEnabled: env.RETENTION_REORDER_ENABLED ?? false,
+    retentionSavedIntentsEnabled: env.RETENTION_SAVED_INTENTS_ENABLED ?? false,
+    retentionAlertsEnabled: env.RETENTION_ALERTS_ENABLED ?? false,
     retentionPersonalizationEnabled: env.RETENTION_PERSONALIZATION_ENABLED ?? false,
     closedBeta: betaPolicy,
   });

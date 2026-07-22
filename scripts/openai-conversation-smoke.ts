@@ -44,7 +44,19 @@ async function ingest(phoneNumber: string, body: string) {
 
 async function startShopping(phoneNumber: string) {
   const result = await ingest(phoneNumber, "Shop products");
-  assert.equal(result.session.state, "buyer_discovery_clarification");
+  const interactive = result.outboundMessage?.rawPayload as {
+    interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id?: string }> }> };
+  } | undefined;
+  assert.equal(result.session.state, "buyer_discovery_search");
+  assert.equal(interactive?.interactive?.type, "list");
+  assert.deepEqual(interactive?.interactive?.sections?.[0]?.rows?.map((row) => row.id), [
+    "Fashion",
+    "Beauty",
+    "Food",
+    "Gadgets",
+    "Home",
+    "Deals",
+  ]);
 }
 
 try {
@@ -110,18 +122,22 @@ try {
   await startShopping("+2348025555504");
   const unavailable = await ingest("+2348025555504", "Bose SoundLink Max speaker");
   assert.equal(unavailable.session.state, "buyer_discovery_no_results");
-  assert.match(unavailable.outboundMessage?.body ?? "", /couldn't find.*in-stock match.*from any Neo seller/i);
+  assert.match(unavailable.outboundMessage?.body ?? "", /couldn’t find.*in stock right now/i);
   assert.doesNotMatch(unavailable.outboundMessage?.body ?? "", /what product should i look for|what would you like to buy/i);
-  assert.equal(unavailable.outboundMessage?.messageType, "text");
-  assert.equal((unavailable.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+  assert.equal(unavailable.outboundMessage?.messageType, "interactive");
+  assert.deepEqual((unavailable.outboundMessage?.rawPayload as {
+    interactive?: { sections?: Array<{ rows?: Array<{ id?: string }> }> };
+  } | undefined)?.interactive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
   console.log("PASS a complete unavailable-product request receives a truthful no-stock result");
 
   const literalFollowUp = await ingest("+2348025555504", "Okay, how about Fitbit air?");
   assert.equal(literalFollowUp.session.state, "buyer_discovery_no_results");
-  assert.match(literalFollowUp.outboundMessage?.body ?? "", /couldn't find.*in-stock match.*Fitbit Air.*from any Neo seller/i);
+  assert.match(literalFollowUp.outboundMessage?.body ?? "", /couldn’t find.*Fitbit Air.*in stock right now/i);
   assert.doesNotMatch(literalFollowUp.outboundMessage?.body ?? "", /air fryer|did you mean/i);
-  assert.equal(literalFollowUp.outboundMessage?.messageType, "text");
-  assert.equal((literalFollowUp.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+  assert.equal(literalFollowUp.outboundMessage?.messageType, "interactive");
+  assert.deepEqual((literalFollowUp.outboundMessage?.rawPayload as {
+    interactive?: { sections?: Array<{ rows?: Array<{ id?: string }> }> };
+  } | undefined)?.interactive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
   console.log("PASS a concrete no-results follow-up is searched literally without a cross-category clarification");
 
   console.log("Live OpenAI full-conversation smoke test passed 6/6 scenarios.");

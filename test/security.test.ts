@@ -265,7 +265,7 @@ test("seller sessions cannot access another merchant's order, catalogue, or cust
       testEnv,
       "POST",
       "/seller/customers",
-      new URLSearchParams({ buyerId: buyer.id, csrfToken, template: "thank_you" }).toString(),
+      new URLSearchParams({ intent: "review_follow_up", buyerId: buyer.id, csrfToken, template: "thank_you" }).toString(),
       { cookie: secondCookie },
     );
 

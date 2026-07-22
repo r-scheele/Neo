@@ -27,6 +27,7 @@ import {
   type SellerReplayAuthorityBinding,
 } from "../src/seller-conversation-actions";
 import { createOrderFromVariant } from "../src/orders";
+import { setBuyerNotificationConsent } from "../src/saved-intents";
 import { initiatePayment, processPaymentWebhook } from "../src/payments";
 import { deliverShipmentBookingCommand, deliverShipmentQuoteCommand, mockLogisticsProvider, processTrackingWebhook } from "../src/shipments";
 import { mockWhatsAppProvider } from "../src/whatsapp";
@@ -689,6 +690,11 @@ test("seller follow-up queues one approved merchant-owned template without buyer
     await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, actorUserId: otherOwner.id }), /current merchant owner/i);
     await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, buyerId: outsider.id, idempotencyKey: `seller-follow-up:${registration.merchant.id}:${outsider.id}:payment_reminder` }), /order history/i);
     await assert.rejects(queueSellerCustomerFollowUpAction(db, { ...input, template: "freeform" as never, idempotencyKey: "seller-follow-up-freeform" }), /approved template/i);
+    await setBuyerNotificationConsent(db, { buyerId: buyer.id, purpose: "restock_alert", granted: false, templateName: "seller-fresh-stock", templateVersion: "v1" });
+    await assert.rejects(
+      queueSellerCustomerFollowUpAction(db, { ...input, template: "fresh_stock", idempotencyKey: `seller-follow-up:${registration.merchant.id}:${buyer.id}:fresh_stock` }),
+      /opted out of follow-up messages/i,
+    );
     const fact = results[0]!.fact;
     const authorityBinding = replayAuthority("follow-up-session", owner.id, "buyer", buyer.id);
     const replay = replayFrozenSellerAction({ production: { version: "neo-seller-action-replay-v1", tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, authorization: fact.authorization, authorityBinding, authorityDigest: sellerReplayAuthorityDigest(authorityBinding), result: fact, resultDigest: sellerActionResultDigest(fact), groundedResult: structuredClone(fact), groundedResultDigest: sellerActionResultDigest(fact) }, candidate: { tool: "queue_seller_customer_follow_up", idempotencyKey: input.idempotencyKey, authorityBinding: structuredClone(authorityBinding), authorityDigest: sellerReplayAuthorityDigest(authorityBinding) } });

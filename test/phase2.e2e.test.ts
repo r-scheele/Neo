@@ -39,7 +39,12 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     assert.doesNotMatch(registered.outboundMessage?.body ?? "", /register|nin|bvn/i);
 
     const drafted = await ingestMockWhatsApp(db, "phase2-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", sellerPhone, { intent: "product_creation", roleContext: "seller" });
-    const published = await ingestMockWhatsApp(db, "phase2-product-2", "publish", sellerPhone);
+    const publicationReview = await ingestMockWhatsApp(db, "phase2-product-2", "publish", sellerPhone);
+    const publicationButtons = (publicationReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const publicationConfirmation = publicationButtons.find((button) => button.title === "Confirm publish");
+    assert.ok(publicationConfirmation);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
+    const published = await ingestMockWhatsApp(db, "phase2-product-2-confirm", publicationConfirmation.id, sellerPhone);
 
     assert.equal(drafted.session.state, "product_creation_confirm");
     assert.equal(published.product?.status, "published");
@@ -78,7 +83,7 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     const reservedVariant = await getProductVariant(db, published.variant?.id ?? "");
 
     assert.equal(search.session.state, "buyer_discovery_results");
-    assert.equal(search.outboundMessage?.body, "Here are the best current matches. Open a card to inspect an offer, or send “Show more”, “Compare”, or “Change filters”.");
+    assert.equal(search.outboundMessage?.body, "You’re looking for these products. Here are the best current matches. Send “Show more”, “Compare”, or “Change filters” when needed.");
     assert.deepEqual(search.recommendations?.map((recommendation) => recommendation.title), ["Lagos Glow Wig"]);
     assert.equal(ordered.session.state, "buyer_order_payment_pending");
     assert.equal(order.status, "payment_pending");
@@ -86,7 +91,7 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     assert.equal(payment?.status, "pending");
     assert.equal(reservedVariant.availableForSale, 4);
     assert.match(ordered.outboundMessage?.body ?? "", new RegExp(order.orderNumber));
-    assert.match(ordered.outboundMessage?.body ?? "", /Pay exactly NGN 21,000\.00/);
+    assert.match(ordered.outboundMessage?.body ?? "", /We’re waiting for your payment of NGN 21,000\.00/);
 
     const confirmed = await processWhatsAppPaymentWebhook(db, {
       payload: {

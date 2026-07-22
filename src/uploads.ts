@@ -7,7 +7,7 @@ import { Client as MinioClient } from "minio";
 import type { AppDatabase } from "./db";
 import type { RuntimeEnv } from "./env";
 
-export type PrivateUploadPurpose = "payment_receipt" | "dispute_evidence";
+export type PrivateUploadPurpose = "payment_receipt" | "dispute_evidence" | "seller_product_image";
 
 type PrivateUploadRow = {
   id: string;
@@ -66,6 +66,11 @@ const UPLOAD_TYPES: Record<PrivateUploadPurpose, Record<string, string[]>> = {
     "video/mp4": [".mp4"],
     "video/quicktime": [".mov"],
     "video/webm": [".webm"],
+  },
+  seller_product_image: {
+    "image/jpeg": [".jpg", ".jpeg"],
+    "image/png": [".png"],
+    "image/webp": [".webp"],
   },
 };
 
@@ -166,6 +171,15 @@ export async function removePrivateUpload(db: AppDatabase, storage: UploadStorag
 export function privateUploadPath(upload: Pick<PrivateUploadRecord, "id"> | string): string {
   const id = typeof upload === "string" ? upload : upload.id;
   return `/uploads/${encodeURIComponent(id)}`;
+}
+
+export function productImagePath(upload: Pick<PrivateUploadRecord, "id"> | string): string {
+  const id = typeof upload === "string" ? upload : upload.id;
+  return `/product-images/${encodeURIComponent(id)}`;
+}
+
+export function productImageIdFromPath(path: string): string | undefined {
+  return /^\/product-images\/([0-9a-f-]{36})$/i.exec(path.trim())?.[1];
 }
 
 export async function requirePrivateUpload(
@@ -312,7 +326,13 @@ function uploadExtension(purpose: PrivateUploadPurpose, fileName: string, conten
   const allowed = UPLOAD_TYPES[purpose][contentType];
 
   if (!allowed) {
-    throw new Error(purpose === "payment_receipt" ? "Receipt upload must be a JPG, PNG, WEBP, or PDF file." : "Evidence upload must be a supported photo or video file.");
+    throw new Error(
+      purpose === "payment_receipt"
+        ? "Receipt upload must be a JPG, PNG, WEBP, or PDF file."
+        : purpose === "seller_product_image"
+          ? "Product photo must be a JPG, PNG, or WEBP file."
+          : "Evidence upload must be a supported photo or video file.",
+    );
   }
 
   const extension = extname(fileName).toLowerCase();

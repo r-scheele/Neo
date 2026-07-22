@@ -34,7 +34,7 @@ Status values:
 | Shipment and logistics architecture | `/payments-logistics` | `src/shipments.ts`, `src/provider-runtime.ts` | `test/shipments.test.ts` | Verified; general live booking is not claimed |
 | Reviews, disputes, returns, uploads | `/trust-support` | `src/reviews.ts`, `src/disputes.ts`, `src/uploads.ts` | `test/phase5.e2e.test.ts`, `test/security.test.ts` | Verified |
 | Authentication and authorization | `/authentication-security` | Buyer, seller, creator, and admin auth modules; protected HTML operations routes remain outside the read-only public OpenAPI contract | `test/security.test.ts`, `test/web.test.ts` | Verified, including ops-only redacted conversation trace access |
-| Security and privacy boundaries | `/authentication-security` | `src/rate-limit.ts`, `src/uploads.ts`, `src/privacy.ts`, `src/env.ts` | `test/security.test.ts`, `test/env.test.ts` | Partial: privacy fulfilment remains incomplete |
+| Security and privacy boundaries | `/authentication-security` | `src/rate-limit.ts`, `src/uploads.ts`, `src/privacy.ts`, `src/env.ts`, migration `069` | `test/security.test.ts`, `test/env.test.ts`, `test/phase2-postgres-runtime.test.ts`, `test/web.test.ts`, `test/retention.test.ts` | Partial: false terminal completion is guarded by append-only category assessments; full deletion/anonymisation and provider fulfilment remain incomplete |
 | Database architecture and migrations | `/database` | `src/db.ts`, `src/migrate.ts`, `db/migrations/` | `test/migration-sql.test.ts`, `npm run test:postgres` | Verified |
 | Durable inbox/outbox and worker | `/durable-worker` | `src/durable-queue.ts`, `src/provider-runtime.ts`, migration `026` | Queue and provider runtime tests | Verified |
 | Settlement policy and financial ledger | `/financial-ledger` | `src/finance/settlement-policy.ts`, `src/finance/ledger.ts`, migration `032` | Settlement and ledger tests | Verified; enablement is not implied |
@@ -62,7 +62,7 @@ Status values:
 - Provider canary commands and evidence schemas remain in `docs/PROVIDER_CERTIFICATION.md`; the public page explains the contract and safety boundary only.
 - Coolify project/application identifiers, private infrastructure addresses, credentials, and deployment secret values are not published.
 - Public finance pages explain invariants and state transitions without exposing private reconciliation evidence or operator exception detail.
-- The public privacy page states the current intake/review boundary and does not claim completed deletion or anonymization.
+- The public privacy page states the current intake/review boundary, explains the fail-closed blocked state, and does not claim completed deletion or anonymization.
 
 ## Maintenance gate
 

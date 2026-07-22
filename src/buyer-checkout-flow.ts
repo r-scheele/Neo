@@ -32,8 +32,9 @@ import type { WhatsAppFlowEndpointRequest } from "./whatsapp-flow-endpoint";
 const FLOW_TENANT_ID = "neo";
 const FLOW_DOMAIN = "commerce";
 const MAX_FLOW_SHOPS = 10;
-const MAX_FLOW_PRODUCTS = 10;
+const MAX_FLOW_PRODUCTS = 5;
 const MAX_FLOW_OFFERS = 20;
+const INITIAL_FLOW_OFFERS = 5;
 
 type BuyerCheckoutFlowSessionRow = {
   id: string;
@@ -221,6 +222,16 @@ export async function processBuyerCheckoutFlowRequest(
   }
   if (screen === "OFFERS") {
     const offerIds = unique(stringArray(data.offer_ids));
+    if (offerIds.length === 1 && offerIds[0] === "show_more") {
+      const offerRead = await currentOffers(db, session.state);
+      const visibleOfferCount = Math.min(
+        MAX_FLOW_OFFERS,
+        Math.max(INITIAL_FLOW_OFFERS, session.state.visibleOfferCount ?? INITIAL_FLOW_OFFERS) + INITIAL_FLOW_OFFERS,
+      );
+      session = await updateSession(db, session, { ...session.state, visibleOfferCount }, "OFFERS", "open", undefined, input.now);
+      return offersResponse(offerRead.offers, session);
+    }
+    if (offerIds.includes("show_more")) throw new BuyerCheckoutFlowError("invalid_data", "Choose Show more by itself, or choose up to three offers.");
     if (offerIds.length < 1 || offerIds.length > 3) throw new BuyerCheckoutFlowError("invalid_data", "Choose one offer or up to three offers to compare.");
     const offerRead = await currentOffers(db, session.state);
     if (offerIds.some((id) => !offerRead.offers.some((offer) => offer.id === id))) throw new BuyerCheckoutFlowError("stale_catalogue", "At least one selected offer is no longer available.");
@@ -448,7 +459,7 @@ async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSessio
   if (session.currentScreen === "OFFERS") return offersResponse(offerRead.offers, session);
   if (session.currentScreen === "DETAIL") return await detailResponse(await currentOffer(db, session.state, required(session.state.selectedOfferId, "Selected offer id")), session, imageAllowedHosts);
   const results = await currentCheckoutResults(db, session.state);
-  const shops = shopOptions(results);
+  const shops = shopOptions(results, offerRead.offers);
   if (shops.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "No matching products remain in stock.");
   if (shops.length === 1) {
     const selectedStoreId = shops[0]!.id;
@@ -476,7 +487,7 @@ async function backResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, 
     data: {
       query: session.state.query,
       shop_label: shopLabel(session.state.query),
-      shops: shopOptions(await currentCheckoutResults(db, session.state)),
+      shops: shopOptions(await currentCheckoutResults(db, session.state), (await currentOffers(db, session.state)).offers),
       shop_warning: session.state.items.length ? "Changing shops clears the products currently selected in this Flow." : "",
     },
   });
@@ -507,11 +518,11 @@ async function cartResponse(db: AppDatabase, session: BuyerCheckoutFlowSession):
       flow_session_id: session.id,
       shop_id: session.state.selectedStoreId,
       cart_items: items.map((item) => ({ id: item.variant.id, title: `${item.quantity} × ${item.product.title}`, description: money(item.variant.price * item.quantity) })),
+      cart_summary: items.map((item) => `${item.quantity} × ${item.product.title} · ${money(item.variant.price * item.quantity)}`).join("\n"),
       cart_actions: [
-        { id: "checkout", title: `Checkout · ${money(subtotal)}` },
         { id: "add_more", title: "Add another product" },
-        ...items.map((item) => ({ id: `remove:${item.variant.id}`, title: `Remove ${item.product.title}` })),
-      ].slice(0, 10),
+        { id: "checkout", title: `Continue · ${money(subtotal)}` },
+      ],
       subtotal: money(subtotal),
     },
   };
@@ -538,6 +549,9 @@ function filtersResponse(state: BuyerCheckoutFlowState, facets: BuyerCheckoutOff
       brands: facetOptions(facets.brands, state.filters.brand),
       locations: facetOptions(facets.locations, state.filters.location),
       show_brand_filter: facets.brands.length > 0 || Boolean(state.filters.brand),
+      show_color_filter: facets.colors.length > 0 || Boolean(state.filters.color),
+      show_size_filter: facets.sizes.length > 0 || Boolean(state.filters.size),
+      show_location_filter: facets.locations.length > 0 || Boolean(state.filters.location),
     },
   };
 }
@@ -563,16 +577,25 @@ function shopLabel(query: string): string {
 }
 
 function offersResponse(offers: BuyerCheckoutOffer[], session: BuyerCheckoutFlowSession): BuyerCheckoutFlowEndpointResponse {
-  const visible = offers.slice(0, MAX_FLOW_OFFERS);
+  const visibleOfferCount = Math.min(MAX_FLOW_OFFERS, Math.max(INITIAL_FLOW_OFFERS, session.state.visibleOfferCount ?? INITIAL_FLOW_OFFERS));
+  const visible = offers.slice(0, visibleOfferCount);
   if (visible.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "No matching products remain in stock.");
+  const canShowMore = visible.length < Math.min(offers.length, MAX_FLOW_OFFERS);
   return {
     screen: "OFFERS",
     data: {
       flow_session_id: session.id,
       query: session.state.query,
       result_count: String(offers.length),
-      result_note: offers.length > MAX_FLOW_OFFERS ? `Showing the top ${MAX_FLOW_OFFERS} of ${offers.length} offers. Refine the filters to narrow the list.` : `${offers.length} in-stock ${offers.length === 1 ? "offer" : "offers"}`,
-      offers: visible.map(offerOption),
+      result_note: canShowMore
+        ? `Showing the best ${visible.length} of ${offers.length} in-stock offers.`
+        : offers.length > MAX_FLOW_OFFERS
+          ? `Showing the top ${MAX_FLOW_OFFERS} of ${offers.length} offers. Refine the filters to narrow the list.`
+          : `${offers.length} in-stock ${offers.length === 1 ? "offer" : "offers"}`,
+      offers: [
+        ...visible.map(offerOption),
+        ...(canShowMore ? [{ id: "show_more", title: "Show more", description: "Load the next five current offers", metadata: "" }] : []),
+      ],
     },
   };
 }
@@ -601,7 +624,7 @@ async function detailResponse(offer: BuyerCheckoutOffer, session: BuyerCheckoutF
     data: {
       flow_session_id: session.id,
       offer_id: offer.id,
-      detail_notice: notice,
+      detail_notice: notice || `Here’s the current offer from ${offer.storeName}. Choose a variant before adding it to your cart.`,
       product_image: await buyerCheckoutFlowImage(offer.imageUrl, imageAllowedHosts),
       product_title: offer.productTitle,
       product_description: offer.productDescription ?? "No additional product description was supplied.",
@@ -678,14 +701,15 @@ function optionalFacet(value: unknown, name: "color" | "size" | "brand" | "locat
   return !selected || selected === "any" ? {} : { [name]: selected };
 }
 
-function shopOptions(results: CatalogueSearchResult[]) {
+function shopOptions(results: CatalogueSearchResult[], offers: BuyerCheckoutOffer[] = []) {
   const groups = new Map<string, CatalogueSearchResult[]>();
+  const locationByStore = new Map(offers.map((offer) => [offer.storeId, offer.location]));
   for (const result of results) groups.set(result.storeId, [...(groups.get(result.storeId) ?? []), result]);
   return [...groups.entries()].slice(0, MAX_FLOW_SHOPS).map(([storeId, matches]) => {
     const first = matches[0]!;
     const startingPrice = Math.min(...matches.map((match) => match.variant.price));
     const verified = first.merchantVerificationStatus === "verified" ? "Verified · " : "";
-    return { id: storeId, title: first.storeName, description: `${verified}${matches.length} matching ${matches.length === 1 ? "item" : "items"} · from ${money(startingPrice)}` };
+    return { id: storeId, title: first.storeName, description: `${verified}${locationByStore.get(storeId) ?? "Location unavailable"} · ${matches.length} matching ${matches.length === 1 ? "item" : "items"} · from ${money(startingPrice)}` };
   });
 }
 
@@ -776,13 +800,19 @@ function completionData(session: BuyerCheckoutFlowSession, address: StagedDelive
     cart_summary: items.map((item) => `${item.quantity} × ${item.product.title}`).join("\n"),
     subtotal_summary: money(subtotal),
     delivery_summary: money(quote.fee),
+    delivery_service_summary: `${quote.service} · ${quote.promisedDeliveryWindow}`,
     total_summary: money(subtotal + quote.fee),
+    payment_summary: "Bank transfer",
     total_breakdown_summary: `Items ${money(subtotal)}\nDelivery ${money(quote.fee)}\nTotal ${money(subtotal + quote.fee)}`,
     address_summary: `${address.line1}, ${address.city}, ${address.state}`,
     address_delivery_summary: `Deliver to ${address.line1}, ${address.city}, ${address.state}`,
-    quote_expiry_summary: quote.expiresAt,
-    quote_notice_summary: `Quote expires at ${quote.expiresAt}. No rider is booked by continuing.`,
+    quote_expiry_summary: formatFlowExpiry(quote.expiresAt),
+    quote_notice_summary: `This quote expires at ${formatFlowExpiry(quote.expiresAt)}. No rider is booked by continuing.`,
   };
+}
+
+function formatFlowExpiry(value: string): string {
+  return new Intl.DateTimeFormat("en-NG", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Africa/Lagos" }).format(new Date(value));
 }
 
 function stagedAddress(data: Record<string, unknown>): StagedDeliveryAddress {

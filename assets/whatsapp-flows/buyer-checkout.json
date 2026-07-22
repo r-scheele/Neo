@@ -32,6 +32,9 @@
         "selected_sort": { "type": "string", "__example__": "relevance" },
         "selected_delivery_preference": { "type": "string", "__example__": "earliest_available" },
         "show_brand_filter": { "type": "boolean", "__example__": true },
+        "show_color_filter": { "type": "boolean", "__example__": true },
+        "show_size_filter": { "type": "boolean", "__example__": true },
+        "show_location_filter": { "type": "boolean", "__example__": true },
         "colors": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" } } }, "__example__": [{ "id": "any", "title": "Any" }, { "id": "black", "title": "Black" }] },
         "sizes": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" } } }, "__example__": [{ "id": "any", "title": "Any" }, { "id": "42", "title": "42" }] },
         "brands": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" } } }, "__example__": [{ "id": "any", "title": "Any" }, { "id": "Neo Street", "title": "Neo Street" }] },
@@ -44,10 +47,10 @@
           { "type": "TextCaption", "text": "${data.filter_error}" },
           { "type": "TextInput", "name": "minimum_price", "label": "Minimum price", "input-type": "number", "init-value": "${data.minimum_price}" },
           { "type": "TextInput", "name": "maximum_price", "label": "Maximum price", "input-type": "number", "init-value": "${data.maximum_price}" },
-          { "type": "Dropdown", "name": "color", "label": "Colour", "data-source": "${data.colors}", "init-value": "${data.selected_color}" },
-          { "type": "Dropdown", "name": "size", "label": "Size", "data-source": "${data.sizes}", "init-value": "${data.selected_size}" },
+          { "type": "If", "condition": "${data.show_color_filter}", "then": [{ "type": "Dropdown", "name": "color", "label": "Colour", "data-source": "${data.colors}", "init-value": "${data.selected_color}" }] },
+          { "type": "If", "condition": "${data.show_size_filter}", "then": [{ "type": "Dropdown", "name": "size", "label": "Size", "data-source": "${data.sizes}", "init-value": "${data.selected_size}" }] },
           { "type": "If", "condition": "${data.show_brand_filter}", "then": [{ "type": "Dropdown", "name": "brand", "label": "Brand", "data-source": "${data.brands}", "init-value": "${data.selected_brand}" }] },
-          { "type": "Dropdown", "name": "location", "label": "Seller location", "data-source": "${data.locations}", "init-value": "${data.selected_location}" },
+          { "type": "If", "condition": "${data.show_location_filter}", "then": [{ "type": "Dropdown", "name": "location", "label": "Seller location", "data-source": "${data.locations}", "init-value": "${data.selected_location}" }] },
           { "type": "CheckboxGroup", "name": "verified", "label": "Seller trust", "init-value": "${data.selected_verified}", "data-source": [{ "id": "verified", "title": "Verified sellers only" }] },
           { "type": "Dropdown", "name": "sort", "label": "Sort offers", "init-value": "${data.selected_sort}", "data-source": [{ "id": "relevance", "title": "Best match" }, { "id": "price_low_to_high", "title": "Lowest price" }, { "id": "rating_high_to_low", "title": "Highest rated" }] },
           { "type": "Dropdown", "name": "delivery_preference", "label": "Delivery preference", "init-value": "${data.selected_delivery_preference}", "data-source": [{ "id": "earliest_available", "title": "Earliest available" }, { "id": "lowest_cost", "title": "Lowest delivery cost" }] },
@@ -182,6 +185,7 @@
           "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "description": { "type": "string" } } },
           "__example__": [{ "id": "variant-1", "title": "2 × Example product", "description": "₦20,000" }]
         },
+        "cart_summary": { "type": "string", "__example__": "2 × Example product · ₦20,000" },
         "cart_actions": {
           "type": "array",
           "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" } } },
@@ -191,7 +195,8 @@
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextHeading", "text": "One-shop cart" },
+          { "type": "TextHeading", "text": "Your cart is ready to review" },
+          { "type": "TextBody", "text": "${data.cart_summary}" },
           { "type": "RadioButtonsGroup", "name": "cart_action", "label": "${data.subtotal}", "required": true, "data-source": "${data.cart_actions}" },
           {
             "type": "Footer",
@@ -208,13 +213,12 @@
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextHeading", "text": "Where should we deliver?" },
+          { "type": "TextCaption", "text": "Delivery · Step 1 of 4" },
+          { "type": "TextHeading", "text": "Where should this order be delivered?" },
           { "type": "TextInput", "name": "recipient_name", "label": "Recipient name", "required": true },
           { "type": "TextInput", "name": "line1", "label": "Street address", "required": true },
-          { "type": "TextInput", "name": "line2", "label": "Address line 2 (optional)" },
           { "type": "TextInput", "name": "city", "label": "City or area", "required": true },
           { "type": "TextInput", "name": "state", "label": "State", "required": true },
-          { "type": "TextInput", "name": "landmark", "label": "Landmark (optional)" },
           {
             "type": "Dropdown",
             "name": "delivery_window",
@@ -227,6 +231,8 @@
               { "id": "evening", "title": "Evening (5pm-8pm)" }
             ]
           },
+          { "type": "TextInput", "name": "line2", "label": "Address line 2 (optional)" },
+          { "type": "TextInput", "name": "landmark", "label": "Landmark (optional)" },
           { "type": "TextArea", "name": "delivery_instructions", "label": "Delivery instructions (optional)" },
           {
             "type": "Footer",
@@ -260,16 +266,17 @@
         "quote_service": { "type": "string", "__example__": "Standard" }, "quote_fee": { "type": "string", "__example__": "250000" },
         "quote_currency": { "type": "string", "__example__": "NGN" }, "quote_delivery_window": { "type": "string", "__example__": "2-4 business days" },
         "quote_pickup_address_id": { "type": "string", "__example__": "address-1" }, "quote_expires_at": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
-        "delivery_summary": { "type": "string", "__example__": "₦2,500" }, "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
+        "delivery_summary": { "type": "string", "__example__": "₦2,500" }, "delivery_service_summary": { "type": "string", "__example__": "Standard · 2-4 business days" }, "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
         "quote_notice_summary": { "type": "string", "__example__": "Quote expires at 2026-07-20T16:00:00.000Z. No rider is booked by continuing." }
       },
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextHeading", "text": "Current delivery quote" },
-          { "type": "TextBody", "text": "${data.delivery_summary}" },
-          { "type": "TextCaption", "text": "${data.quote_delivery_window}" },
+          { "type": "TextCaption", "text": "Delivery · Step 2 of 4" },
+          { "type": "TextHeading", "text": "${data.delivery_summary}" },
+          { "type": "TextBody", "text": "${data.delivery_service_summary}" },
           { "type": "TextCaption", "text": "${data.quote_notice_summary}" },
+          { "type": "TextCaption", "text": "Use the back arrow to change the address." },
           {
             "type": "Footer", "label": "Use this quote",
             "on-click-action": { "name": "data_exchange", "payload": {
@@ -301,15 +308,16 @@
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextHeading", "text": "Choose how to pay" },
-          { "type": "RadioButtonsGroup", "name": "payment_method", "label": "Payment method", "required": true, "data-source": [{ "id": "bank_transfer", "title": "Pay with bank transfer" }] },
-          { "type": "TextCaption", "text": "Never enter card, bank-login, PIN, or OTP details. Neo sends the temporary provider account after order confirmation." },
+          { "type": "TextCaption", "text": "Delivery · Step 3 of 4" },
+          { "type": "TextHeading", "text": "How would you like to pay?" },
+          { "type": "TextBody", "text": "Bank transfer selected" },
+          { "type": "TextCaption", "text": "Never enter your PIN, OTP, card details, or bank login here. Neo sends the temporary provider account after order confirmation." },
           {
-            "type": "Footer", "label": "Review checkout",
+            "type": "Footer", "label": "Continue",
             "on-click-action": { "name": "data_exchange", "payload": {
               "recipient_name": "${data.recipient_name}", "line1": "${data.line1}", "line2": "${data.line2}", "city": "${data.city}", "state": "${data.state}",
               "country": "${data.country}", "landmark": "${data.landmark}", "delivery_instructions": "${data.delivery_instructions}", "delivery_window": "${data.delivery_window}",
-              "payment_method": "${form.payment_method}"
+              "payment_method": "${data.payment_method}"
             } }
           }
         ]
@@ -335,7 +343,8 @@
         "quote_delivery_window": { "type": "string", "__example__": "2-4 business days" }, "quote_pickup_address_id": { "type": "string", "__example__": "address-1" },
         "quote_expires_at": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }, "shop_summary": { "type": "string", "__example__": "Example Shop" },
         "cart_summary": { "type": "string", "__example__": "1 × Example product" }, "subtotal_summary": { "type": "string", "__example__": "₦10,000" },
-        "delivery_summary": { "type": "string", "__example__": "₦2,500" }, "total_summary": { "type": "string", "__example__": "₦12,500" },
+        "delivery_summary": { "type": "string", "__example__": "₦2,500" }, "delivery_service_summary": { "type": "string", "__example__": "Standard · 2-4 business days" }, "total_summary": { "type": "string", "__example__": "₦12,500" },
+        "payment_summary": { "type": "string", "__example__": "Bank transfer" },
         "address_summary": { "type": "string", "__example__": "1 Buyer Street, Lekki, Lagos" }, "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
         "total_breakdown_summary": { "type": "string", "__example__": "Items ₦10,000\nDelivery ₦2,500\nTotal ₦12,500" },
         "address_delivery_summary": { "type": "string", "__example__": "Deliver to 1 Buyer Street, Lekki, Lagos" }
@@ -343,11 +352,20 @@
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextHeading", "text": "${data.shop_summary}" },
+          { "type": "TextCaption", "text": "Delivery · Step 4 of 4" },
+          { "type": "TextHeading", "text": "Review your checkout" },
+          { "type": "TextSubheading", "text": "Items" },
+          { "type": "TextCaption", "text": "${data.shop_summary}" },
           { "type": "TextBody", "text": "${data.cart_summary}" },
-          { "type": "TextBody", "text": "${data.total_breakdown_summary}" },
-          { "type": "TextBody", "text": "${data.address_delivery_summary}" },
-          { "type": "TextCaption", "text": "This review creates no order or payment. Confirm the exact order in chat after closing this Flow." },
+          { "type": "TextSubheading", "text": "Address" },
+          { "type": "TextBody", "text": "${data.address_summary}" },
+          { "type": "TextSubheading", "text": "Delivery fee" },
+          { "type": "TextBody", "text": "${data.delivery_summary}" },
+          { "type": "TextSubheading", "text": "Payment method" },
+          { "type": "TextBody", "text": "${data.payment_summary}" },
+          { "type": "TextCaption", "text": "Total" },
+          { "type": "TextHeading", "text": "${data.total_summary}" },
+          { "type": "TextCaption", "text": "This does not place your order. You’ll confirm the exact order in chat next." },
           {
             "type": "Footer", "label": "Continue to confirmation",
             "on-click-action": { "name": "complete", "payload": {

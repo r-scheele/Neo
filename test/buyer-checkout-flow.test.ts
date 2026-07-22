@@ -53,8 +53,16 @@ test("buyer_checkout opens twelve cross-seller offers, compares up to three, sho
     });
     assert.equal(initial.screen, "OFFERS");
     let offers = initial.data.offers as Array<{ id: string; description: string }>;
-    assert.equal(offers.length, 12);
+    assert.equal(offers.length, 6);
+    assert.equal(offers.at(-1)?.id, "show_more");
     assert.doesNotMatch(offers.map((offer) => offer.description).join(" "), /free delivery|7-day return|tomorrow/i);
+    const expanded = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "OFFERS", flow_token: launch.flowToken, data: { offer_ids: ["show_more"] } },
+      tokenSecret: TOKEN_SECRET,
+    });
+    offers = expanded.data.offers as Array<{ id: string; description: string }>;
+    assert.equal(offers.length, 11);
+    assert.equal(offers.at(-1)?.id, "show_more");
     const filters = await processBuyerCheckoutFlowRequest(db, {
       request: { version: "3.0", action: "BACK", screen: "OFFERS", flow_token: launch.flowToken, data: {} },
       tokenSecret: TOKEN_SECRET,
@@ -466,7 +474,7 @@ test("WhatsApp recommendations show the product list first and open buyer_checko
     assert.equal(searchPayload.interactive?.type, "product_list");
     assert.equal(searchPayload.interactive?.sections?.[0]?.productRetailerIds?.length, 3);
     assert.match(search.outboundMessage?.body ?? "", /best current matches/i);
-    assert.match(search.outboundMessage?.body ?? "", /Show more/i);
+    assert.match(search.outboundMessage?.body ?? "", /You’re looking for Gadgets/i);
     assert.equal(deliveredMessages.length, 1);
     assert.equal(deliveredMessages[0]?.deliveryFailureFallback, undefined);
 

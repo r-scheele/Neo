@@ -435,7 +435,7 @@ test("a delayed WhatsApp reply is superseded after a newer buyer turn", async ()
     assert.equal(superseded.status, "completed");
     assert.equal(superseded.providerReference, `superseded:${firstCommand.id}`);
     assert.equal(attemptedBodies.length, 1);
-    assert.match(attemptedBodies[0] ?? "", /I’m Neo\. I can help you shop, sell, or track an order\. What would you like to do\?/);
+    assert.equal(attemptedBodies[0], "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
 
     const secondCommand = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE id <> $1", [firstCommand.id]);
     assert.ok(secondCommand);
@@ -444,7 +444,7 @@ test("a delayed WhatsApp reply is superseded after a newer buyer turn", async ()
     const latestDelivery = await runDurableWorkerOnce(db, handlers);
     assert.equal(latestDelivery.outbox?.id, secondCommand.id);
     assert.equal(attemptedBodies.length, 2);
-    assert.match(attemptedBodies[1] ?? "", /Good morning|Hi again|Welcome back/);
+    assert.equal(attemptedBodies[1], "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
     await runDurableWorkerOnce(db, handlers);
     assert.equal(attemptedBodies.length, 3);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE status = 'completed'"))?.count, 3);

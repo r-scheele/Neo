@@ -119,6 +119,7 @@ export type GroundedResponseRecovery =
   | "restart_seller_workspace_status_read"
   | "restart_seller_product_read"
   | "review_privacy_deletion_policy"
+  | "track_privacy_deletion_request"
   | "wait_for_human_support"
   | "wait_for_provider_confirmation"
   | "refresh_seller_order"
@@ -160,6 +161,7 @@ export type GroundedResponseNextStep =
   | "review_seller_catalogue"
   | "resume_seller_product_draft"
   | "review_privacy_deletion_policy"
+  | "view_privacy_request_status"
   | "wait_for_human_support"
   | "confirm_stock"
   | "mark_preparing"
@@ -276,9 +278,9 @@ function composeGroundedPrivacyDeletionResponseImpl(input: { fact: PrivacyDeleti
     version: GROUNDED_RESPONSE_COMPOSER_VERSION,
     purpose,
     groundedFacts: [{ source: "tool", sourceId: "record_privacy_request", kind: "authorized_privacy_deletion_intake", value: fact }],
-    recovery: "review_privacy_deletion_policy",
-    nextStep: "review_privacy_deletion_policy",
-    surface: "cta_url",
+    recovery: "track_privacy_deletion_request",
+    nextStep: "view_privacy_request_status",
+    surface: "buttons",
     body: `${prefix}. Reference ${fact.confirmationReference}. This records an intake request for admin review; it does not mean your data has already been deleted. Neo normally reviews eligible requests within 30 days. ${fact.retentionDisclosure}`,
   };
 }
@@ -600,9 +602,12 @@ function composeGroundedSellerPayoutResponseImpl(input:
 
 function assertSellerPayoutFact(fact: SellerPayoutSummaryToolFact): void {
   assertSellerAuthorization(fact.authorization);
-  const amounts = [fact.itemCount, fact.heldBalance, fact.availableBalance, ...Object.values(fact.totals)];
+  const amounts = [fact.itemCount, fact.heldBalance, fact.availableBalance, ...Object.values(fact.totals), ...(fact.latestTransfer ? [fact.latestTransfer.amount] : [])];
   if (fact.currency !== "NGN" || amounts.some((amount) => !Number.isSafeInteger(amount) || amount < 0) || !fact.eligibilityReason.trim()) {
     throw new Error("Grounded seller payout response requires a valid persisted ledger fact.");
+  }
+  if (fact.latestTransfer && (!fact.latestTransfer.attemptId || !fact.latestTransfer.updatedAt || !["submitted", "checking", "paid", "failed", "reversed"].includes(fact.latestTransfer.status))) {
+    throw new Error("Grounded seller payout response requires a valid latest transfer status.");
   }
   const eligible = fact.eligibilityStatus === "eligible";
   if ((eligible && fact.protectedDestination !== "/seller/payouts")
@@ -811,14 +816,12 @@ function composeGroundedBuyerDiscoveryResponseImpl(input:
         recovery: "change_search_or_browse",
         nextStep: "change_search_or_browse",
         surface: "buttons",
-        body: joinAcknowledgment(acknowledgment, `I couldn't find an in-stock match for “${shortText(query, 80)}” from any Neo seller. Try another product or tap Browse categories.`),
+        body: joinAcknowledgment(acknowledgment, `I couldn’t find ‘${shortText(query, 80)}’ in stock right now.`),
       };
     }
     const deliveryBoundary = input.deliveryQuoteBlocked
       ? " I need the exact delivery address before a courier can confirm the fee or arrival time."
       : "";
-    const nativeNextStep = "Open a card to inspect an offer or send “Show more”, “Compare”, or “Change filters”.";
-    const optionNextStep = "Tap View options to inspect an offer or send “Show more”, “Compare”, or “Change filters”.";
     const surface = input.nativeCatalogue ? "product_list" : "option_list";
     return {
       version: GROUNDED_RESPONSE_COMPOSER_VERSION,
@@ -830,7 +833,7 @@ function composeGroundedBuyerDiscoveryResponseImpl(input:
       surface,
       body: joinAcknowledgment(
         acknowledgment,
-        `Here are the best current matches.${deliveryBoundary} ${input.nativeCatalogue ? nativeNextStep : optionNextStep}`,
+        `You’re looking for ${shortText(query, 80)}. Here are the best current matches.${deliveryBoundary} Send “Show more”, “Compare”, or “Change filters” when needed.`,
       ),
     };
   }
