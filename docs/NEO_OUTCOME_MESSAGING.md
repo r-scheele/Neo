@@ -22,7 +22,7 @@ A public claim is ready only when its complete path is implemented, reachable, a
 | Know when payment is confirmed | Provider payment initiation and signed webhooks update the order and notify buyer and seller through WhatsApp; Paystack WhatsApp transfer instructions stay in the chat. |
 | Stop losing customer orders | The protected seller order inbox shows order, payment, shipment, and next fulfilment actions. |
 | Know what is in stock | Inventory changes use the append-only ledger and public discovery excludes unavailable products. |
-| Know where an order stands | Neo confirms when an order is durably processed, lists the buyer's purchased items with current statuses, and lets the buyer track a unique owned order by item name or reference from the same protected backend state. |
+| Know where an order stands | After provider-backed payment confirmation, Neo confirms the order, lists the buyer's purchased items with current statuses, and lets the buyer track a unique owned order by item name or reference from the same protected backend state. |
 | Resolve returns without an argument | Buyers submit private evidence, admins review structured cases, and decisions are audited. |
 | Bring customers back | Sellers see order-derived customer history and can send one-to-one WhatsApp follow-ups. |
 | Let real buyers build trust | Delivered/completed buyers can leave one verified review per order. |

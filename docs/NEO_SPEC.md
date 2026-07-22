@@ -96,7 +96,7 @@ WhatsApp should use:
 
 The approved implementation sequence and permanent Flow/web/provider-hosted boundaries are defined in [the WhatsApp Flows plan](NEO_WHATSAPP_FLOWS_PLAN.md). The plan is not an availability claim: each Flow remains unavailable until its versioned Meta asset and exact deployed target pass their stated tests and provider-certification gate.
 
-The `buyer_checkout@1` contract keeps product discovery list-first and checkout shop-locked. A normal successful search sends one Meta multi-product list containing the best three-to-five current catalogue matches; it does not send separate image previews first. An explicit `Show more`, `Compare`, `Change filters`, or `View options` request opens the encrypted `FILTERS`, `OFFERS`, `COMPARE`, and `DETAIL` screens before `PRODUCTS`, `CART`, `ADDRESS`, `DELIVERY`, `PAYMENT`, and `REVIEW`. Each launch pre-populates the accepted conversation product/category, budget, colour, size, and seller location; the buyer can inspect or change them before continuing. Dynamic reads expose up to twenty current offers; buyers can shortlist at most three, and selecting one authoritative product/variant locks all later cart additions to that store. Price, stock, publication, seller verification, published-review aggregate, safe seller location, and available variant facets come from current Neo records. Delivery promises appear only after an address produces a current quote, while the current return surface is stated narrowly as return help. Allowlisted HTTPS product imagery is downloaded with DNS, type, size, timeout, and redirect protections; any unsafe or unavailable image becomes the Neo placeholder. A Flow cart is restricted to one store. Completion may persist a reviewed address and stage the cart, quote and pending order action, but only the separate digest-bound `Confirm order` action may create the order, reserve inventory or initiate payment. Native referred-product and seller-first store-scoped handling remain compatibility fallbacks. A definitive Meta rejection preserves its structured error details and queues the exact bound list fallback once; ambiguous delivery outcomes reconcile without sending a possibly duplicate fallback.
+The `buyer_checkout@1` contract keeps product discovery list-first and checkout shop-locked. A normal successful search sends one Meta multi-product list containing the best three-to-five current catalogue matches; it does not send separate image previews first. An explicit `Show more`, `Compare`, `Change filters`, or `View options` request opens the encrypted `FILTERS`, `OFFERS`, `COMPARE`, and `DETAIL` screens before `PRODUCTS`, `CART`, `ADDRESS`, `DELIVERY`, `PAYMENT`, and `REVIEW`. Each launch pre-populates the accepted conversation product/category, budget, colour, size, and seller location; the buyer can inspect or change them before continuing. Dynamic reads expose up to twenty current offers; buyers can shortlist at most three, and selecting one authoritative product/variant locks all later cart additions to that store. Price, stock, publication, seller verification, published-review aggregate, safe seller location, and available variant facets come from current Neo records. Delivery promises appear only after an address produces a current quote, while the current return surface is stated narrowly as return help. Allowlisted HTTPS product imagery is downloaded with DNS, type, size, timeout, and redirect protections; any unsafe or unavailable image becomes the Neo placeholder. A Flow cart is restricted to one store. Completion may persist a reviewed address and stage the cart, quote and pending checkout action, but only the separate digest-bound action exposed as `Continue to pay` may create the payment-pending order, reserve inventory, or initiate payment. Native referred-product and seller-first store-scoped handling remain compatibility fallbacks. A definitive Meta rejection preserves its structured error details and queues the exact bound list fallback once; ambiguous delivery outcomes reconcile without sending a possibly duplicate fallback.
 
 A grounded product no-stock result shows the exact executed query and carries the Fashion, Beauty, Food, Gadgets, Home, and Deals list in that same WhatsApp message. The buyer taps once to open the categories; Neo does not send an intermediate `Browse categories` reply button.
 
@@ -157,7 +157,7 @@ The MVP should prove one complete loop:
 
 A seller can register through WhatsApp, create catalogue items, receive an order, accept payment, dispatch the item, and get paid.
 
-A buyer can message Neo, find a product, view trusted seller details, receive a clear processed receipt after confirmation, pay by transfer or checkout link, list purchased items with their statuses, track an owned order by item name, and raise an issue.
+A buyer can message Neo, find a product, view trusted seller details, pay by transfer or checkout link, receive provider-backed payment and order confirmation, list purchased items with their statuses, track an owned order by item name, and raise an issue.
 
 ### MVP must include
 
@@ -675,9 +675,10 @@ Payment options:
 Payment requirements:
 
 - Generate a unique order reference.
-- Immediately confirm that the order was processed and durably saved after successful final confirmation; distinguish that receipt from pending or confirmed payment.
+- Ask for payment after the buyer authorizes the reviewed checkout; do not describe the order as confirmed while payment is pending.
 - Show bank name, account number, account name, amount, and expiry time.
 - Confirm payment through provider webhook.
+- After the provider confirms payment, confirm the payment first and the order second, then expose the order-bound tracking action.
 - Do not rely on screenshot proof as the primary confirmation.
 - Support payment expiry.
 - Support underpayment/overpayment handling later.

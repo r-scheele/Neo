@@ -2643,7 +2643,7 @@ export async function ingestWhatsAppWebhook(
             ? { ...metadata.buyerDiscovery, step: "confirm", pendingActionId: openCheckout.id }
             : { step: "confirm", recommendations: [], pendingActionId: openCheckout.id },
         };
-        const prefix = "This checkout is still waiting for its action-specific choice. Use Confirm order or Cancel below before closing the shopping goal; I made no changes.";
+        const prefix = "This checkout is still waiting for its action-specific choice. Use Continue to pay or Cancel below before closing the shopping goal; I made no changes.";
         if (input.assistantGroundedResponseEnabled) {
           responseComposition = composeGroundedWorkflowResponse({
             purpose: "checkout_confirmation",
@@ -3586,7 +3586,7 @@ async function ensureWhatsAppPaymentConfirmations(
   });
 
   if (!await existingOutboundMessageByBody(db, session.id, buyerBody)) {
-    buyerMessage = await insertOutboundWhatsAppMessage(db, session, input.provider, buyerPaymentConfirmationMessage(buyerBody), now);
+    buyerMessage = await insertOutboundWhatsAppMessage(db, session, input.provider, buyerPaymentConfirmationMessage(buyerBody, input.order.orderNumber), now);
   }
 
   if (!await existingOutboundMessageByBody(db, sellerSession.id, sellerBody)) {
@@ -6427,7 +6427,7 @@ async function advancePendingOrderConfirmation(
     }
 
     if (input.paymentFlowId && input.paymentProvider?.name === "paystack" && existing?.paymentMethod !== "bank_transfer") {
-      const body = `Choose how to pay ${formatNaira(action.payload.total)} before confirming this order. No order or payment was created.`;
+      const body = `Choose how to pay ${formatNaira(action.payload.total)} before continuing to payment. No order or payment was created.`;
       return {
         buyerDiscovery: { ...(existing ?? { recommendations: [] }), step: "payment" as const, pendingActionId: action.id },
         state: "buyer_payment_method_pending",
@@ -6556,9 +6556,9 @@ async function advancePendingOrderConfirmation(
         changedFacts.push("Old pickup: previously reviewed seller pickup", "New pickup: seller pickup updated");
       }
       const prefix = [
-        "Important order details changed. Please review the updated order before confirming.",
+        "Important checkout details changed. Please review the updated checkout before continuing to payment.",
         ...changedFacts,
-        "The old confirmation is disabled.",
+        "The old continue action is disabled.",
       ].join("\n");
       const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
         purpose: "checkout_reconfirmation",
@@ -6783,7 +6783,7 @@ function pendingOrderSummary(payload: PendingPlaceOrderPayload): string {
     `Delivery: ${payload.deliveryQuote.provider} · ${payload.deliveryQuote.service} · ${payload.deliveryQuote.promisedDeliveryWindow} · ${formatNaira(payload.deliveryFee)}`,
     `Deliver to: ${payload.stagedAddress.recipientName}, ${address}`,
     `Total: ${formatNaira(payload.total)} ${payload.currency}`,
-    `Quote expires ${formatPendingActionExpiry(payload.expiresAt)}. No address, stock, order, or payment exists until you use Confirm order below.`,
+    `Quote expires ${formatPendingActionExpiry(payload.expiresAt)}. No address, stock reservation, pending order, or payment exists until you use Continue to pay below.`,
   ].join("\n");
 }
 
@@ -6806,7 +6806,7 @@ function pendingOrderConfirmationBody(action: PendingActionRecord<PendingPlaceOr
 function pendingOrderConfirmationMessage(action: PendingActionRecord<PendingPlaceOrderPayload>, prefix?: string, composedBody?: string): WhatsAppOutboundMessageContent {
   const body = composedBody ?? pendingOrderConfirmationBody(action, prefix);
   return interactiveButtons(body, [
-    { id: pendingActionConfirmationId(action), title: "Confirm order" },
+    { id: pendingActionConfirmationId(action), title: "Continue to pay" },
     { id: pendingActionCancellationId(action), title: "Cancel" },
   ]);
 }
@@ -10375,7 +10375,7 @@ function groundBuyerPaymentMethodPlan(plan: ConversationPlan): ConversationPlan 
     missingInformation: [],
     requiresConfirmation: false,
     confirmationProvided: false,
-    responsePlan: "Stage only the signed payment-method choice, then render the existing exact order confirmation.",
+    responsePlan: "Stage only the signed payment-method choice, then render the exact checkout authorization exposed as Continue to pay.",
     semanticDelta: undefined,
   };
 }
@@ -12830,9 +12830,9 @@ function clarificationMenuMessage(body: string): WhatsAppOutboundMessageContent 
   return mainCommerceMenuMessage(body);
 }
 
-function buyerPaymentConfirmationMessage(body: string): WhatsAppOutboundMessageContent {
+function buyerPaymentConfirmationMessage(body: string, orderNumber: string): WhatsAppOutboundMessageContent {
   return interactiveButtons(body, [
-    { id: "Track order", title: "Track order" },
+    { id: `Track order ${orderNumber}`, title: "Track order" },
     { id: "Shop products", title: "Shop products" },
   ]);
 }
@@ -13091,7 +13091,7 @@ function paymentInstructionMessage(recommendation: BuyerRecommendation, order: O
 }
 
 function paymentInitializationQueuedMessage(order: OrderRecord): WhatsAppOutboundMessageContent {
-  return `Your order was processed successfully and saved as ${order.orderNumber}. Payment is still pending. Neo is preparing a temporary bank-transfer account through the selected provider. We will send the verified account and exact amount here; do not pay any account sent elsewhere.`;
+  return `Payment is required to complete checkout ${order.orderNumber}. Neo is preparing a temporary bank-transfer account through the selected provider. We will send the verified account and exact amount here; do not pay any account sent elsewhere. Your order will be confirmed after the provider confirms payment.`;
 }
 
 function repeatPaymentInstructionMessage(order: OrderRecord, payment: PaymentRecord): WhatsAppOutboundMessageContent {
@@ -13740,21 +13740,21 @@ function paymentExpiry(now: string): string {
 function paymentInstructionBody(recommendation: BuyerRecommendation, order: OrderRecord, payment: PaymentRecord, expiresAt: string): string {
   if (payment.checkoutUrl) {
     return [
-      `Your order was processed successfully and saved as ${order.orderNumber}.`,
+      `Payment is required to complete checkout ${order.orderNumber}.`,
       `We’re waiting for your payment of ${formatNaira(payment.amount)}.`,
-      `Order: ${order.orderNumber}. ${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
+      `Checkout: ${order.orderNumber}. ${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
       `Pay through Neo's secure checkout before ${formatPaymentExpiry(expiresAt)}.`,
-      `Reference: ${payment.neoReference}. We'll confirm here once payment lands.`,
+      `Reference: ${payment.neoReference}. We'll confirm your payment and order here once the provider verifies it.`,
     ].join("\n");
   }
 
   return [
-    `Your order was processed successfully and saved as ${order.orderNumber}.`,
+    `Payment is required to complete checkout ${order.orderNumber}.`,
     `We’re waiting for your payment of ${formatNaira(payment.amount)}.`,
-    `Order: ${order.orderNumber}. ${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
+    `Checkout: ${order.orderNumber}. ${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
     `Pay by bank transfer before ${formatPaymentExpiry(expiresAt)}.`,
     `Bank: ${payment.bankName ?? "Neo collections"}. Account: ${payment.virtualAccountNumber ?? payment.providerReference}. Name: ${payment.accountName ?? "Neo"}.`,
-    `Use reference ${payment.neoReference}. We'll confirm here once payment lands.`,
+    `Use reference ${payment.neoReference}. We'll confirm your payment and order here once the provider verifies it.`,
   ].join("\n");
 }
 
@@ -13775,7 +13775,7 @@ function repeatPaymentInstructionBody(order: OrderRecord, payment: PaymentRecord
 }
 
 function paymentConfirmationBody(order: OrderRecord, payment: PaymentRecord): string {
-  return `Payment confirmed. We received ${formatNaira(payment.amount)} for order ${order.orderNumber}. We’ll update you when the seller accepts it.`;
+  return `Payment confirmed. We received ${formatNaira(payment.amount)} for checkout ${order.orderNumber}.\nYour order ${order.orderNumber} is now confirmed. We’ll update you when the seller accepts it.`;
 }
 
 function sellerOrderCreatedBody(order: OrderRecord): string {

@@ -70,32 +70,32 @@
 
 - **Best response display:** Show one vertical summary in this order: items, address, delivery fee, payment method, total. Put `This does not place your order` directly above the button.
 - **What the buyer sees:** Seller, products, quantities, address, delivery, payment method, and full total
-- **How the buyer interacts:** Scroll through the summary, go back to edit any section, then leave the Flow for final confirmation
+- **How the buyer interacts:** Scroll through the summary, go back to edit any section, then leave the Flow for the final `Continue to pay` boundary
 - **Recommended writing:** “Please check everything below. Completing this review will not place your order.”
-- **Primary action:** `Continue to confirmation`, `Back`, or `Cancel`
+- **Primary action:** `Continue`, `Back`, or `Cancel`
 
-## 10. Confirm order and receive the receipt
+## 10. Continue to payment
 
-- **Best response display:** Return to WhatsApp with one short final summary and exactly two buttons: `Confirm order` and `Cancel`. After a successful confirmation, replace the review with one immediate receipt stating that the order was processed and saved, its reference, and the current payment state. No image or extra menu.
-- **What the buyer sees:** The same current order summary and an explicit final confirmation boundary, followed by an unambiguous processed receipt only after the durable order exists
-- **How the buyer interacts:** Tap one explicit consequential button; free text cannot place the order. The buyer can trust the receipt without asking whether the order went through.
-- **Recommended writing:** **Before:** “Please confirm this exact order. Neo will recheck the price, stock, address, and delivery quote before placing it.” **After:** “Your order was processed successfully and saved as {reference}. Payment is still pending.”
-- **Primary action:** `Confirm order` or `Cancel`
+- **Best response display:** Return to WhatsApp with one short final checkout summary and exactly two buttons: `Continue to pay` and `Cancel`. After the buyer continues, show the payment request—not an order-confirmed receipt. No image or extra menu.
+- **What the buyer sees:** The current items, address, delivery quote, total, and an explicit boundary before Neo creates the payment-pending checkout
+- **How the buyer interacts:** Tap one explicit consequential button; free text cannot create the pending checkout or reserve stock
+- **Recommended writing:** **Before:** “Please check this checkout. Neo will recheck the price, stock, address, and delivery quote before asking you to pay.” **After:** “Payment is required to complete checkout {reference}.”
+- **Primary action:** `Continue to pay` or `Cancel`
 
 ## 11. Important detail changed
 
-- **Best response display:** Show a warning first, then the old and new values on consecutive lines. Disable the old confirmation and require a fresh one.
+- **Best response display:** Show a warning first, then the old and new values on consecutive lines. Disable the old `Continue to pay` action and require a fresh review.
 - **What the buyer sees:** The old and new price, stock, quote, address, or cart detail
 - **How the buyer interacts:** Compare highlighted old/new values, accept the refreshed review, edit, or cancel
-- **Recommended writing:** “{fact} changed from {old} to {new}. Please review the updated order before confirming.”
+- **Recommended writing:** “{fact} changed from {old} to {new}. Please review the updated checkout before continuing to payment.”
 - **Primary action:** `Review changes` or `Cancel`
 
 ## 12. Pay
 
-- **Best response display:** Send one message with amount, order reference, and either one secure payment button or clearly grouped transfer details. Later messages show status only.
-- **What the buyer sees:** Order reference, amount, secure instructions, expiry, and payment state
+- **Best response display:** Send one message with amount, checkout reference, and either one secure payment button or clearly grouped transfer details. Later messages show status only.
+- **What the buyer sees:** Checkout reference, amount, secure instructions, expiry, and payment state. The order is not described as confirmed yet.
 - **How the buyer interacts:** Open the secure provider page or use transfer details, then return to WhatsApp for status
-- **Recommended writing:** **Awaiting:** “We’re waiting for your payment of ₦{amount}.” **Checking:** “We’re checking your payment. Please don’t pay again.” **Paid:** “Payment confirmed.”
+- **Recommended writing:** **Awaiting:** “We’re waiting for your payment of ₦{amount}.” **Checking:** “We’re checking your payment. Please don’t pay again.”
 - **Primary action:** `Pay securely`, `Check payment`, or `Get help`
 
 ## 13. Upload payment evidence
@@ -106,20 +106,20 @@
 - **Recommended writing:** “Your payment evidence was received securely. We’ll update you after it has been checked.”
 - **Primary action:** `View payment status`
 
-## 14. View purchases and follow seller preparation
+## 14. Receive confirmation and view purchases
 
-- **Best response display:** When asked what the buyer has purchased, show a buyer-owned list with the item name first and each current order status. For passive progress, send only meaningful milestones: accepted, preparing, ready, dispatched. Each row or update opens only that owned order.
-- **What the buyer sees:** Their recent purchased items, current status, order reference, seller acceptance, preparation state, last update, and next expected event
-- **How the buyer interacts:** Ask “What items have I purchased?”, choose an item from the bounded list, read passive progress updates, or request help
-- **Recommended writing:** **History:** “Here are your purchases and their current status.” **Accepted:** “{seller} accepted your order.” **Preparing:** “{seller} is preparing your order.”
-- **Primary action:** Choose a purchased item, `View order`, or `Get help`
+- **Best response display:** Only after the provider confirms settlement, send one message that states `Payment confirmed` first and `Your order {reference} is now confirmed` second, followed by one order-bound `Track order` action. When asked what the buyer has purchased, show a buyer-owned list with the item name first and each current status.
+- **What the buyer sees:** Provider-backed payment confirmation, order confirmation, the durable reference, and their recent purchased items with current statuses
+- **How the buyer interacts:** Receive the confirmation automatically, tap `Track order`, ask “What items have I purchased?”, or choose an item from the bounded list
+- **Recommended writing:** **Confirmation:** “Payment confirmed. We received ₦{amount} for checkout {reference}. Your order {reference} is now confirmed.” **History:** “Here are your purchases and their current status.”
+- **Primary action:** `Track order`, choose a purchased item, or `Get help`
 
 ## 15. Follow delivery
 
-- **Best response display:** Send one status sentence and one `Track order` button. Put the detailed timeline on a protected page; do not simulate a live map.
-- **What the buyer sees:** Current delivery stage, last update, expected next event, and help action
+- **Best response display:** After order confirmation, send only meaningful seller and delivery milestones with one bound `View order` or `Track order` action. Put the detailed timeline on a protected page; do not simulate a live map.
+- **What the buyer sees:** Seller acceptance, preparation state, current delivery stage, last update, expected next event, and help action
 - **How the buyer interacts:** Say the purchased item name, such as “Where is my Lagos glow wig?”, choose it when more than one purchase matches, open the tracking timeline, return to chat, or start help. The buyer does not need to remember or type the order reference for a read-only status check.
-- **Recommended writing:** **Dispatched:** “Your order is on the way.” **Delayed:** “Your delivery needs attention. We’re checking it now.”
+- **Recommended writing:** **Accepted:** “{seller} accepted your order.” **Preparing:** “{seller} is preparing your order.” **Dispatched:** “Your order is on the way.” **Delayed:** “Your delivery needs attention. We’re checking it now.”
 - **Primary action:** `Track order` or `Get help`
 
 ## 16. Cancel an eligible order

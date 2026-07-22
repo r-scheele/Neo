@@ -435,7 +435,8 @@ test("queued transfer initialization sends verified account details inside Whats
     const payload = JSON.parse(notification?.canonical_payload_json ?? "{}") as { message?: { body?: string } };
     assert.match(payload.message?.body ?? "", /Paystack-Titan 1260257501/);
     assert.match(payload.message?.body ?? "", /NEO-COLLECTIONS/);
-    assert.match(payload.message?.body ?? "", /Neo will confirm here/);
+    assert.match(payload.message?.body ?? "", /Neo will confirm your payment and order here after the provider webhook verifies the transfer/);
+    assert.doesNotMatch(payload.message?.body ?? "", /order .* is now confirmed|payment confirmed/i);
     assert.doesNotMatch(payload.message?.body ?? "", /open|link|tracking/i);
   });
 });

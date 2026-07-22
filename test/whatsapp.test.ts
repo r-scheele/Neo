@@ -269,6 +269,7 @@ test("buyer can attach a WhatsApp payment document without the receipt being tre
     const result = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), provider, uploadStorage, identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY });
     assert.equal(result.session.state, "buyer_payment_receipt_pending_review");
     assert.equal(result.outboundMessage?.body, "Your payment evidence was received securely. We’ll update you after it has been checked.");
+    assert.doesNotMatch(result.outboundMessage?.body ?? "", /payment confirmed|order .* confirmed/i);
     assert.equal((result.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } }).interactive?.buttons?.[0]?.title, "View payment status");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payment_receipts WHERE payment_id = $1", [payment.id]))?.count, 1);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM payments WHERE id = $1", [payment.id]))?.status, "pending");
@@ -1314,7 +1315,7 @@ test("returning to an active checkout shows one refreshed recap with continue an
     });
     const continuedButtons = (continued.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
     assert.equal(continued.session.state, "buyer_order_confirmation_pending");
-    assert.deepEqual(continuedButtons.map((button) => button.title), ["Confirm order", "Cancel"]);
+    assert.deepEqual(continuedButtons.map((button) => button.title), ["Continue to pay", "Cancel"]);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, countsBefore.orders);
 
     const cancelled = await fixture.ingest({
@@ -3040,7 +3041,10 @@ test("native catalog cart stages address and quote until its one-time action is 
 
     const completed = await ingest({ eventId: "native-confirm", providerMessageId: "native-confirm", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: confirmationId });
     assert.equal(completed.session.state, "buyer_order_payment_pending");
-    assert.match(completed.outboundMessage?.body ?? "", /was processed successfully and saved as/i);
+    assert.match(completed.outboundMessage?.body ?? "", /Payment is required to complete checkout NEO-/i);
+    assert.match(completed.outboundMessage?.body ?? "", /preparing a temporary bank-transfer account/i);
+    assert.match(completed.outboundMessage?.body ?? "", /order will be confirmed after the provider confirms payment/i);
+    assert.doesNotMatch(completed.outboundMessage?.body ?? "", /order .* is now confirmed|order .* has been confirmed|processed successfully/i);
     assert.equal(completed.order?.items[0]?.quantity, 2);
     assert.ok(completed.order?.deliveryAddressId);
     assert.ok(completed.payment?.providerReference);
@@ -3640,9 +3644,10 @@ test("confirmed checkout queues real-provider initialization even when direct de
     assert.equal(providerCalls, 0);
     assert.ok(confirmed.order && confirmed.payment);
     assert.match(confirmed.payment.providerReference, /^outbox:/);
-    assert.match(confirmed.outboundMessage?.body ?? "", /Your order was processed successfully and saved as NEO-/i);
-    assert.match(confirmed.outboundMessage?.body ?? "", /Payment is still pending/i);
+    assert.match(confirmed.outboundMessage?.body ?? "", /Payment is required to complete checkout NEO-/i);
     assert.match(confirmed.outboundMessage?.body ?? "", /preparing a temporary bank-transfer account/i);
+    assert.match(confirmed.outboundMessage?.body ?? "", /order will be confirmed after the provider confirms payment/i);
+    assert.doesNotMatch(confirmed.outboundMessage?.body ?? "", /order .* is now confirmed|processed successfully/i);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [fixture.action!.id]))?.status, "completed");
     const command = await db.queryOne<{ id: string; status: string; action_id: string; canonical_payload_json: string }>("SELECT id, status, action_id, canonical_payload_json FROM outbox_commands WHERE command_type = 'payment_initialize' AND aggregate_id = $1", [confirmed.order.id]);
     assert.deepEqual(command && { status: command.status, actionId: command.action_id }, { status: "pending", actionId: confirmed.payment.id });
@@ -5153,7 +5158,11 @@ test("confirmed mock payment webhook sends WhatsApp confirmation", async () => {
     assert.equal(confirmed.payment.status, "confirmed");
     assert.equal(confirmed.order.status, "paid");
     assert.match(confirmed.outboundMessage?.body ?? "", /Payment confirmed/);
+    assert.match(confirmed.outboundMessage?.body ?? "", /Your order .* is now confirmed/i);
     assert.match(confirmed.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
+    const confirmationButtons = (confirmed.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.deepEqual(confirmationButtons.map((button) => button.title), ["Track order", "Shop products"]);
+    assert.equal(confirmationButtons[0]?.id, `Track order ${confirmed.order.orderNumber}`);
     assert.equal(afterEvents.length, beforeEvents.length + 1);
     assert.equal(afterEvents.at(-1)?.direction, "outbound");
     assert.equal(updatedSession.state, "buyer_order_paid");
@@ -6510,7 +6519,7 @@ test("buyer goal abandonment waits for the bound checkout cancellation and prese
       "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
       [blocked.message.id],
     ))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "checkout_confirmation");
-    assert.match(blocked.outboundMessage?.body ?? "", /Use Confirm order or Cancel below before closing/i);
+    assert.match(blocked.outboundMessage?.body ?? "", /Use Continue to pay or Cancel below before closing/i);
     assert.match(JSON.stringify(blocked.outboundMessage?.rawPayload), /dismiss_checkout/);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [staged.action!.id]))?.status, "awaiting_confirmation");
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "active");

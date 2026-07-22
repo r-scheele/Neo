@@ -541,7 +541,7 @@ test("WhatsApp recommendations show the product list first and open buyer_checko
   });
 });
 
-test("buyer_checkout completion stages confirmation and creates one order and payment only after the bound confirm action", async () => {
+test("buyer_checkout completion stages checkout authorization and creates one pending order and payment only after the bound continue action", async () => {
   await withCheckoutDb(async (db) => {
     const fixtures = await createMultiShopFixtures(db);
     const planner: ConversationPlanner = {
@@ -610,7 +610,9 @@ test("buyer_checkout completion stages confirmation and creates one order and pa
       eventId: "buyer-flow-complete-submit", providerMessageId: "buyer-flow-complete-submit", fromPhoneNumber: phone, messageType: "interactive", body: "flow completed", flowResponse: completion,
     });
     assert.equal(staged.session.state, "buyer_order_confirmation_pending");
-    assert.match(staged.outboundMessage?.body ?? "", /confirm/i);
+    assert.match(staged.outboundMessage?.body ?? "", /Continue to pay/i);
+    const stagedButtons = (staged.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.deepEqual(stagedButtons.map((button) => button.title), ["Continue to pay", "Cancel"]);
     assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 0, payments: 0, pendingActions: 1, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
     const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'");
     assert.ok(action);

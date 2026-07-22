@@ -1056,15 +1056,15 @@ async function persistQueuedPaymentInitialization(
     }
     if (command.payload.notification) {
       const paymentBody = providerPayment.checkoutUrl
-        ? `Your hosted payment link for ${order.orderNumber} is ready: ${providerPayment.checkoutUrl}`
+        ? `Your secure payment link for checkout ${order.orderNumber} is ready: ${providerPayment.checkoutUrl}`
         : providerPayment.virtualAccountNumber && providerPayment.bankName && providerPayment.accountName
           ? [
-              `Payment instructions for ${order.orderNumber}.`,
+              `Payment instructions for checkout ${order.orderNumber}.`,
               `Pay exactly ${formatPaymentAmount(order.total, order.currency)} to ${providerPayment.bankName} ${providerPayment.virtualAccountNumber}.`,
               `Account name: ${providerPayment.accountName}. Reference: ${order.orderNumber}.`,
-              "Neo will confirm here after the provider webhook verifies the transfer. Do not pay a different account or amount.",
+              "Neo will confirm your payment and order here after the provider webhook verifies the transfer. Do not pay a different account or amount.",
             ].join("\n")
-          : `Payment instructions for ${order.orderNumber} are not ready. Do not pay until Neo sends verified provider details here.`;
+          : `Payment instructions for checkout ${order.orderNumber} are not ready. Do not pay until Neo sends verified provider details here.`;
       await enqueueOutboxCommand(transaction, {
         commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: command.payload.notification.chatSessionId,
         payload: { chatSessionId: command.payload.notification.chatSessionId,
