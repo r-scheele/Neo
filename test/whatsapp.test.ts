@@ -469,6 +469,43 @@ test("Meta WhatsApp provider parses native catalog orders and Flow completions",
   assert.equal(flow.flowResponse?.recipient_name, "Ada");
 });
 
+test("Meta WhatsApp provider preserves native carts when commerce numbers are strings", () => {
+  const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone" });
+  const rawBody = JSON.stringify({
+    object: "whatsapp_business_account",
+    entry: [{
+      changes: [{
+        value: {
+          messages: [{
+            id: "wamid.string-cart",
+            from: "2349074721412",
+            timestamp: "1784904378",
+            type: "order",
+            order: {
+              catalog_id: "catalog-1",
+              product_items: [{
+                product_retailer_id: "SKU-1",
+                quantity: "1",
+                item_price: "9500",
+                currency: "NGN",
+              }],
+            },
+          }],
+        },
+      }],
+    }],
+  });
+
+  const order = provider.parseInboundWebhook(rawBody);
+
+  assert.equal(order.messageType, "order");
+  assert.equal(order.occurredAt, "2026-07-24T14:46:18.000Z");
+  assert.deepEqual(order.catalogOrder, {
+    catalogId: "catalog-1",
+    items: [{ retailerId: "SKU-1", quantity: 1, itemPrice: 9500, currency: "NGN" }],
+  });
+});
+
 test("OpenAI conversation planner requests structured intent output", async () => {
   const originalFetch = globalThis.fetch;
   let requestUrl = "";
@@ -2885,11 +2922,20 @@ test("native catalog cart stages address and quote until its one-time action is 
           : testPlan({ intent: "buyer_discovery", roleContext: "buyer" });
       },
     };
+    const deliveredMessages: Array<Parameters<WhatsAppProvider["sendMessage"]>[0]> = [];
+    const provider: WhatsAppProvider = {
+      ...mockWhatsAppProvider,
+      sendMessage(message) {
+        deliveredMessages.push(message);
+        return mockWhatsAppProvider.sendMessage(message);
+      },
+    };
     const ingest = (event: Record<string, unknown>) => {
       const rawBody = JSON.stringify(event);
       return ingestWhatsAppWebhook(db, {
         rawBody,
         signature: createMockWhatsAppSignature(rawBody),
+        provider,
         conversationPlanner: planner,
         metaCatalogId: "catalog-1",
         addressFlowId: "flow-address",
@@ -2916,6 +2962,14 @@ test("native catalog cart stages address and quote until its one-time action is 
     assert.equal(cartPayload.interactive?.type, "flow");
     assert.equal(cartPayload.interactive?.flowId, "flow-address");
     assert.equal(cartPayload.interactive?.screen, DELIVERY_ADDRESS_FLOW_START_SCREEN);
+    const deliveryFailureFallback = deliveredMessages.at(-1)?.deliveryFailureFallback;
+    assert.match(deliveryFailureFallback?.body ?? "", /delivery form could not open, but your cart is saved/i);
+    assert.deepEqual(
+      deliveryFailureFallback?.interactive?.type === "button"
+        ? deliveryFailureFallback.interactive.buttons.map((button) => button.title)
+        : [],
+      ["Try address again", "Get help"],
+    );
     const buyerCart = await db.queryOne<{ id: string }>("SELECT id FROM carts WHERE buyer_id = $1 AND status = 'active'", [cart.session.userId]);
     assert.ok(buyerCart);
     const flowToken = cartPayload.interactive?.flowToken;

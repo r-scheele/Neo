@@ -5614,6 +5614,7 @@ async function advanceBuyerDiscovery(
       ? `${quantity} × ${selected.title}`
       : `${itemCount} units across ${cart.items.length} products`;
     const body = `Your cart has ${cartDescription}. Add the delivery address to continue.`;
+    const deliveryFailureFallback = addressFlowFailureFallbackMessage(cartDescription);
     const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
       purpose: "checkout_address_required",
       groundedFacts: [{ source: "tool", sourceId: "update_buyer_cart", kind: "buyer_cart", value: mutated.execution.result }],
@@ -5640,6 +5641,7 @@ async function advanceBuyerDiscovery(
         }),
         DELIVERY_ADDRESS_FLOW_START_SCREEN,
         "Delivery is assumed unless you ask for pickup.",
+        deliveryFailureFallback,
       ), input.now),
       recommendations,
       selectedRecommendation: selected,
@@ -5897,6 +5899,7 @@ async function advanceBuyerDiscovery(
     const itemCount = pendingItems.reduce((sum, item) => sum + item.quantity, 0);
     const description = pendingItems.length === 1 ? `${itemCount} × ${selected.title}` : `${itemCount} units across ${pendingItems.length} products`;
     const body = `I received your cart: ${description}. Add the delivery address to continue.`;
+    const deliveryFailureFallback = addressFlowFailureFallbackMessage(description);
     const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
       purpose: "checkout_address_required",
       groundedFacts: [{ source: "session", sourceId: existing.pendingCatalogOrder.cartId ?? "pending_catalogue_cart", kind: "pending_catalogue_cart", value: { cartId: existing.pendingCatalogOrder.cartId, cartVersion: existing.pendingCatalogOrder.cartVersion, itemCount, productCount: pendingItems.length } }],
@@ -5923,6 +5926,7 @@ async function advanceBuyerDiscovery(
         }),
         DELIVERY_ADDRESS_FLOW_START_SCREEN,
         "Delivery is assumed unless you ask for pickup.",
+        deliveryFailureFallback,
       ), input.now),
       recommendations: existing.recommendations,
       selectedRecommendation: selected,
@@ -11481,16 +11485,15 @@ function metaReferredProduct(message: Record<string, unknown>): WhatsAppInboundW
 function metaCatalogOrder(message: Record<string, unknown>): WhatsAppInboundWebhookEvent["catalogOrder"] {
   if (stringValue(message.type) !== "order") return undefined;
   const order = recordValue(message.order);
-  const catalogId = stringValue(order?.catalog_id);
-  if (!catalogId) return undefined;
+  const catalogId = stringValue(order?.catalog_id)?.trim() ?? "";
   const items = arrayValue(order?.product_items).flatMap((value) => {
     const item = recordValue(value);
     const retailerId = stringValue(item?.product_retailer_id);
-    const quantity = numberValue(item?.quantity);
+    const quantity = metaCommerceNumberValue(item?.quantity);
     if (!retailerId || !quantity || quantity < 1) return [];
-    return [{ retailerId, quantity: Math.floor(quantity), itemPrice: numberValue(item?.item_price), currency: stringValue(item?.currency) }];
+    return [{ retailerId, quantity: Math.floor(quantity), itemPrice: metaCommerceNumberValue(item?.item_price), currency: stringValue(item?.currency) }];
   });
-  return items.length > 0 ? { catalogId, items } : undefined;
+  return { catalogId, items };
 }
 
 function metaFlowResponse(message: Record<string, unknown>): Record<string, string> | undefined {
@@ -11818,6 +11821,13 @@ function stringValue(value: unknown): string | undefined {
 
 function numberValue(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function metaCommerceNumberValue(value: unknown): number | undefined {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value !== "string" || !/^\d+(?:\.\d+)?$/.test(value.trim())) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function validLatitude(value: number): number {
@@ -13758,11 +13768,36 @@ function interactiveList(
   };
 }
 
-function whatsappFlowMessage(body: string, buttonText: string, flowId: string, flowToken: string, screen: string, footerText?: string): WhatsAppOutboundMessageContent {
+function whatsappFlowMessage(
+  body: string,
+  buttonText: string,
+  flowId: string,
+  flowToken: string,
+  screen: string,
+  footerText?: string,
+  deliveryFailureFallback?: WhatsAppOutboundMessagePayload,
+): WhatsAppOutboundMessageContent {
   return {
     messageType: "interactive",
     body,
     interactive: { type: "flow", body, buttonText, flowId, flowToken, screen, footerText },
+    ...(deliveryFailureFallback ? { deliveryFailureFallback } : {}),
+  };
+}
+
+function addressFlowFailureFallbackMessage(cartDescription: string): WhatsAppOutboundMessagePayload {
+  const body = `I received your cart: ${cartDescription}. The delivery form could not open, but your cart is saved.`;
+  return {
+    messageType: "interactive",
+    body,
+    interactive: {
+      type: "button",
+      body,
+      buttons: [
+        { id: "I sent the cart", title: "Try address again" },
+        { id: "Get help", title: "Get help" },
+      ],
+    },
   };
 }
 
