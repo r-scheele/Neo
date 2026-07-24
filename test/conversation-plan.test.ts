@@ -223,6 +223,7 @@ test("human support requests require the exact verified session requester and st
     slaStatus: "within_sla" as const,
     transcriptCheckpoint: { lastMessageId: "message-1", messageCount: 1, capturedAt: "2026-07-17T10:00:00.000Z" },
     resumeState: { roleContext: "buyer", currentIntent: "order_tracking", state: "order_tracking_needs_reference", stateVersion: 2 },
+    automationScope: "conversation" as const,
     automationStatus: "paused" as const,
     expectedHandling: "assigned_admin_resume_required" as const,
   };

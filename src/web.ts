@@ -2417,7 +2417,7 @@ export function renderAdminSupportQueuePage(items: SupportQueueItem[], session: 
       ${adminSidebar("support")}
       <section class="seller-main">
         <div class="seller-topline">
-          <div><p class="eyebrow">Human support</p><h1>Conversation handoff queue</h1><p class="lede">Claim paused conversations, review the transcript checkpoint, and resume automation only after recording the resolution.</p></div>
+          <div><p class="eyebrow">Human support</p><h1>Support review queue</h1><p class="lede">Review routine cases in parallel, resolve order-scoped subjects, and release mandatory conversation holds only after recording the resolution.</p></div>
           <div class="seller-status"><span>${escapeHtml(titleCase(session.role))}</span><span>Step-up active</span></div>
         </div>
         ${error ? `<p class="form-error">${escapeHtml(error)}</p>` : ""}
@@ -4112,13 +4112,14 @@ function adminSupportCaseCard(item: SupportQueueItem, session: AdminSessionConte
   const action = supportCase.status === "open"
     ? `<form class="inline-actions" method="post" action="/admin/support">${csrfInput(csrfToken)}<input type="hidden" name="supportCaseId" value="${escapeAttr(supportCase.id)}"><button class="primary" type="submit" name="intent" value="assign">Claim case</button></form>`
     : supportCase.status === "assigned" && ownedByCurrentAdmin
-      ? `<form class="checkout-form" method="post" action="/admin/support">${csrfInput(csrfToken)}<input type="hidden" name="supportCaseId" value="${escapeAttr(supportCase.id)}"><label>Resolution and resume note <textarea name="notes" rows="3" required placeholder="What was reviewed, what was resolved, and why automation can resume"></textarea></label><button class="primary" type="submit" name="intent" value="resume">Close case and resume automation</button></form>`
+      ? `<form class="checkout-form" method="post" action="/admin/support">${csrfInput(csrfToken)}<input type="hidden" name="supportCaseId" value="${escapeAttr(supportCase.id)}"><label>Resolution note <textarea name="notes" rows="3" required placeholder="What was reviewed, what was resolved, and what the customer can do now"></textarea></label><button class="primary" type="submit" name="intent" value="resume">${supportCase.automationScope === "conversation" ? "Close case and resume automation" : supportCase.automationScope === "subject" ? "Resolve subject and close case" : "Close case"}</button></form>`
       : supportCase.status === "assigned"
         ? `<p class="muted">Owned by another support admin.</p>`
         : `<p class="muted">${escapeHtml(supportCase.resolutionNotes ?? "Closed after human review.")}</p>`;
   return `<article class="seller-panel seller-order-card">
     <div class="section-head"><div><h2>${escapeHtml(supportCase.reference)}</h2><p>${escapeHtml(item.requesterPhone)} · ${escapeHtml(titleCase(supportCase.severity))} severity · SLA ${escapeHtml(formatDateTime(supportCase.slaDueAt))}</p></div><span class="order-status">${escapeHtml(titleCase(supportCase.status))}</span></div>
     <p>${escapeHtml(supportCase.reason)}</p>
+    <p class="muted">Automation scope: ${supportCase.automationScope === "none" ? "No automation hold; support reviews in parallel" : supportCase.automationScope === "subject" ? "Affected subject only; unrelated Neo activity stays available" : "Whole conversation; assigned support must release the hold"}</p>
     <p class="muted">Resume point: ${escapeHtml(titleCase(supportCase.resumeState.currentIntent ?? "unknown"))} · ${escapeHtml(titleCase(supportCase.resumeState.state))} · state version ${supportCase.resumeState.stateVersion}</p>
     <details><summary>Transcript checkpoint (${supportCase.transcriptCheckpoint.messageCount} messages)</summary>${transcript}</details>
     ${action}

@@ -3445,7 +3445,7 @@ test("operations admins inspect exact redacted conversation shadow traces", asyn
   });
 });
 
-test("support admins claim paused conversations and explicitly resume automation through the protected queue", async () => {
+test("support admins can identify and release mandatory conversation holds through the protected queue", async () => {
   await withWebDbAsync(async (db) => {
     const buyer = await createUser(db, { phoneNumber: "+2348082223301", roles: ["buyer"], name: "Support Buyer" });
     const admin = await createUser(db, { phoneNumber: "+2348082223302", roles: ["support_admin"], name: "Support Admin" });
@@ -3478,9 +3478,11 @@ test("support admins claim paused conversations and explicitly resume automation
     const queueBody = String(queue?.body ?? "");
     const csrfToken = extractCsrfToken(queueBody);
     assert.equal(queue?.status, 200);
-    assert.match(queueBody, /Conversation handoff queue/);
+    assert.match(queueBody, /Support review queue/);
     assert.match(queueBody, new RegExp(opened.supportCase.reference));
     assert.match(queueBody, /I need a human/);
+    assert.match(queueBody, /Whole conversation/);
+    assert.match(queueBody, /Claim case/);
 
     const missingCsrf = await webResponseForRequest(
       db,
@@ -3503,6 +3505,8 @@ test("support admins claim paused conversations and explicitly resume automation
     assert.equal(assigned?.status, 303);
     assert.equal(assigned?.headers?.Location, "/admin/support");
     assert.equal((await getSupportCase(db, opened.supportCase.id)).assignedAdminUserId, admin.id);
+    const assignedQueue = await webResponseForRequest(db, testEnv, "GET", "/admin/support", undefined, { cookie });
+    assert.match(String(assignedQueue?.body ?? ""), /Close case and resume automation/);
 
     const resumed = await webResponseForRequest(
       db,

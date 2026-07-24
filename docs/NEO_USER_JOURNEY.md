@@ -651,11 +651,11 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 ## 13. Notify and resume
 
-- **Best response display:** Show the exact user-message preview and exact resume checkpoint together before the final action.
-- **What the operator sees:** Resolution summary, affected records, exact user-message preview, and safe resume point
-- **How the operator interacts:** Preview the outgoing message and checkpoint, then notify/resume together or keep the case open
-- **User-facing writing:** “{plain_resolution}. You can now continue from {resume_point}.”
-- **Operator action:** `Notify and resume`, `Keep open`, or `Escalate`
+- **Best response display:** Show the exact user-message preview, affected subject, automation scope, and safe resume checkpoint together before the final action.
+- **What the operator sees:** Resolution summary, affected records, `No automation hold` / `This subject only` / `Whole conversation` scope, exact user-message preview, and safe resume point
+- **How the operator interacts:** Resolve the affected subject or release a mandatory conversation hold, preview the outgoing message and checkpoint, then notify/resume together or keep the case open
+- **User-facing writing:** **Subject resolved:** “{plain_resolution}. Your other Neo activity stayed available.” **Conversation resumed:** “{plain_resolution}. You can now continue from {resume_point}.”
+- **Operator action:** `Resolve subject`, `Notify and resume`, `Keep open`, or `Escalate`
 
 # Shared failure, interruption, and return states
 
@@ -733,11 +733,11 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 ## Human support opens
 
-- **Best response display:** Show one plain-text acknowledgement with the case reference, current SLA state, and exact resume boundary. While the case remains open, never attach commerce controls to follow-up acknowledgements.
-- **What the person sees:** Case reference, current queue state, and a clear statement that only an assigned support person can resume automation after review
-- **How the person interacts:** Add relevant information in chat or wait for the assigned support person. Shopping, seller, order, and tracking controls remain hidden while automation is paused.
-- **Recommended writing:** “Support case {reference} is still open. I added your message. Only an assigned Neo support person can resume automated commerce after reviewing the case.”
-- **Primary action:** No automated commerce action while the case is open
+- **Best response display:** Show the case reference, current SLA state, affected subject, and exact automation scope. Ordinary user-requested support keeps relevant, usable `Shop products`, `Track order`, `Continue current task`, and `Support status` controls. A mandatory whole-conversation hold remains plain text and exposes no commerce controls.
+- **What the person sees:** Case reference, queue state, what is paused, what remains available, and whether support is reviewing in parallel or an assigned support person must release a whole-conversation hold
+- **How the person interacts:** Continue unrelated shopping, seller work, purchase-history reads, and tracking while support reviews the case; use `Support status` or an explicit support update to add information. Order-bound address, rescheduling, delay, and return subjects remain paused without freezing unrelated Neo activity. Only a risk, security, legal, system, or other explicitly mandatory whole-conversation hold blocks automation and requires an assigned support person to resume it.
+- **Recommended writing:** **Ordinary support:** “Support case {reference} is open. Support is reviewing it in parallel, and you can keep using Neo.” **Order subject:** “Your {request} for order {order_reference} is with support. That request is paused; other Neo activity remains available.” **Mandatory hold:** “Support case {reference} requires review before automated commerce can resume. An assigned Neo support person will update you by {time}.”
+- **Primary action:** `Shop products`, `Track order`, `Continue current task`, or `Support status` when available; no automated action only during an explicit whole-conversation hold
 
 ## Work is genuinely complete
 

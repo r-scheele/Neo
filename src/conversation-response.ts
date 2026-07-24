@@ -3,7 +3,7 @@ import type { HumanSupportActionFact, OrderStatusToolFact, PrivacyDeletionAction
 import type { SellerCustomerFollowUpActionFact, SellerOrderFulfilmentActionFact, SellerProductPublicationActionFact, SellerProtectedHandoffActionFact, SellerRegistrationActionFact } from "./seller-conversation-actions";
 import { composeDomainResponse, defineDomainResponseRegistration } from "./platform/domain-response";
 
-export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v4" as const;
+export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v5" as const;
 
 export type GroundedResponsePurpose =
   | "clarification"
@@ -122,6 +122,7 @@ export type GroundedResponseRecovery =
   | "review_privacy_deletion_policy"
   | "track_privacy_deletion_request"
   | "wait_for_human_support"
+  | "continue_or_wait_for_human_support"
   | "wait_for_provider_confirmation"
   | "refresh_seller_order"
   | "choose_recent_order"
@@ -164,6 +165,7 @@ export type GroundedResponseNextStep =
   | "review_privacy_deletion_policy"
   | "view_privacy_request_status"
   | "wait_for_human_support"
+  | "continue_or_wait_for_human_support"
   | "confirm_stock"
   | "mark_preparing"
   | "mark_ready"
@@ -302,9 +304,12 @@ function composeGroundedHumanSupportResponseImpl(input: { fact: HumanSupportActi
     || (fact.slaStatus !== "within_sla" && fact.slaStatus !== "overdue")
     || fact.transcriptCheckpoint.messageCount < 1
     || !fact.transcriptCheckpoint.lastMessageId
-    || fact.automationStatus !== "paused"
-    || fact.expectedHandling !== "assigned_admin_resume_required") {
-    throw new Error("Grounded human support response requires current case, SLA, transcript, pause, and resume evidence.");
+    || !["none", "subject", "conversation"].includes(fact.automationScope)
+    || !["support_review_in_parallel", "subject_review_required", "assigned_admin_resume_required"].includes(fact.expectedHandling)
+    || (fact.automationScope === "conversation" && (fact.automationStatus !== "paused" || fact.expectedHandling !== "assigned_admin_resume_required"))
+    || (fact.automationScope === "subject" && (fact.automationStatus !== "active" || fact.expectedHandling !== "subject_review_required"))
+    || (fact.automationScope === "none" && (fact.automationStatus !== "active" || fact.expectedHandling !== "support_review_in_parallel"))) {
+    throw new Error("Grounded human support response requires current case, SLA, transcript, and consistent automation-scope evidence.");
   }
   const purpose = fact.duplicate ? "human_support_already_open" : "human_support_opened";
   const caseState = fact.duplicate
@@ -313,14 +318,19 @@ function composeGroundedHumanSupportResponseImpl(input: { fact: HumanSupportActi
   const sla = fact.slaStatus === "overdue"
     ? "The case is past its current support SLA and remains queued for human review."
     : "The case is within the current support SLA.";
+  const handling = fact.automationScope === "conversation"
+    ? "Automated commerce is paused until an assigned support admin reviews the conversation and explicitly resumes it."
+    : fact.automationScope === "subject"
+      ? "Only the affected support request is paused. You can keep shopping, working, and tracking orders while support reviews it."
+      : "Support is reviewing this in parallel. You can keep shopping, working, and tracking orders.";
   return {
     version: GROUNDED_RESPONSE_COMPOSER_VERSION,
     purpose,
     groundedFacts: [{ source: "tool", sourceId: "request_human_support", kind: "authorized_human_support_case", value: fact }],
-    recovery: "wait_for_human_support",
-    nextStep: "wait_for_human_support",
+    recovery: fact.automationScope === "conversation" ? "wait_for_human_support" : "continue_or_wait_for_human_support",
+    nextStep: fact.automationScope === "conversation" ? "wait_for_human_support" : "continue_or_wait_for_human_support",
     surface: "text",
-    body: `${caseState} ${sla} I paused automated commerce actions. An assigned support admin must review the conversation and explicitly resume automation.`,
+    body: `${caseState} ${sla} ${handling}`,
   };
 }
 

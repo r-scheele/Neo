@@ -68,7 +68,7 @@ Neo stores durable conversation goals and workflow checkpoints. A goal records t
 - expired checkpoint;
 - subject deleted or changed;
 - actor no longer owns the record;
-- support case still pauses automation;
+- a mandatory whole-conversation support hold still pauses automation;
 - remembered result no longer matches current catalogue state.
 
 These cases refresh, restart, or require human resume. They do not silently continue.

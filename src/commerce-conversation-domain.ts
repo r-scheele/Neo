@@ -180,7 +180,7 @@ export const COMMERCE_CONVERSATION_DOMAIN_REGISTRATION = defineDomainRuntimeRegi
       },
     },
     responses: {
-      version: "neo-grounded-response-v4",
+      version: "neo-grounded-response-v5",
       contract: {
         input: "grounded_tool_facts",
         output: "commerce_response_purpose",

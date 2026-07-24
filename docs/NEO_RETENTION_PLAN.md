@@ -18,7 +18,7 @@ Loyalty points, automatic recurring purchases, inferred refill schedules, broad 
 
 Retention policy and vocabulary remain in Commerce modules. Nothing in `src/platform/` knows about orders, carts, saved searches, seller attention, or marketing consent.
 
-The Commerce conversation adapter is `neo-conversation-tools-v22`. It registers:
+The Commerce conversation adapter is `neo-conversation-tools-v23`. It registers:
 
 - `get_seller_attention_summary`
 - `list_buyer_orders`
@@ -52,7 +52,7 @@ The seller customer-follow-up web form now uses `queueSellerCustomerFollowUpActi
 
 Purchase history is an always-available buyer-owned read and shows up to ten recent item-first status rows. Read-only tracking accepts either an exact order reference or the item words in the buyer's message; a unique match resolves to that owned order, while an ambiguous or unmatched name shows only the current buyer's bounded choices. The retention-gated support menu offers payment state, support, delay reporting, returns/refunds, address-change requests, and delivery-rescheduling requests.
 
-Address changes, reported delay, return help, and rescheduling create an idempotent `support_case_subjects` record bound to an owned order. Automation pauses until an assigned admin resumes the support case. Resuming resolves pending subjects. These requests never update an address or shipment and never contact a courier.
+Address changes, reported delay, return help, and rescheduling create an idempotent `support_case_subjects` record bound to an owned order. Only that subject pauses until an assigned admin resolves the support case; unrelated shopping, tracking, and seller work remain usable. Resuming resolves pending subjects. These requests never update an address or shipment and never contact a courier.
 
 A reorder revalidates every original product, variant, merchant, store, quantity, current unit price, publication/status, and available quantity. Unavailable items are shown and can be excluded only through an explicit reduced-cart choice. Changed prices require explicit acceptance. A successful action replaces one buyer-owned active cart and records append-only retention evidence. It does not reserve inventory, create an order, initiate payment, or reuse delivery evidence. The existing address, fresh quote, canonical summary, confirmation, and payment-method workflow still applies.
 

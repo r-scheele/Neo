@@ -174,11 +174,15 @@ Sensitive media is never echoed into chat. The database stores protected metadat
 
 When a case opens:
 
-- automation pauses for the conversation;
-- new messages append to the case;
+- the case records an explicit `none`, `subject`, or `conversation` automation scope;
+- an ordinary user-requested case is reviewed in parallel and does not pause commerce;
+- an order-bound address, rescheduling, delay, or return request pauses only that typed subject;
+- only a mandatory risk, security, legal, system, or equivalent hold pauses the whole conversation;
+- explicit support updates append to the case while unrelated messages continue through their normal workflow;
 - an operator owns assignment and resolution;
-- only an authorized resume reactivates automation;
-- paused acknowledgements are plain text and expose no commerce controls;
+- only an authorized operator can release a whole-conversation hold;
+- mandatory-hold acknowledgements are plain text and expose no commerce controls;
+- parallel and subject-scoped acknowledgements expose only controls that remain usable;
 - the relevant workflow checkpoint is preserved.
 
 Support is a workflow boundary, not a message tag.

@@ -306,7 +306,8 @@ export async function recordConversationShadowTurn(
   await expireShadowGoals(db, input.chatSessionId, input.now);
   if (input.dependentWorkflow) {
     const parent = await latestResumableBuyerGoal(db, input.chatSessionId, input.now);
-    if (parent?.status === "active") {
+    const suspendsParent = input.dependentWorkflow === "order_tracking" || input.interruptsBuyerGoal;
+    if (parent?.status === "active" && suspendsParent) {
       await suspendActiveShadowGoal(db, input.chatSessionId, input.messageEventId, input.now);
     }
     await recordDependentWorkflowGoal(db, {

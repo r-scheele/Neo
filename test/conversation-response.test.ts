@@ -69,6 +69,7 @@ test("human support composer uses exact case, SLA, pause, and admin-resume facts
     slaStatus: "within_sla" as const,
     transcriptCheckpoint: { lastMessageId: "message-1", messageCount: 1, capturedAt: "2026-07-17T10:00:00.000Z" },
     resumeState: { roleContext: "buyer", currentIntent: "order_tracking", state: "order_tracking_needs_reference", stateVersion: 2 },
+    automationScope: "conversation" as const,
     automationStatus: "paused" as const,
     expectedHandling: "assigned_admin_resume_required" as const,
   };
@@ -84,6 +85,33 @@ test("human support composer uses exact case, SLA, pause, and admin-resume facts
   const overdue = composeGroundedHumanSupportResponse({ fact: { ...fact, duplicate: true, slaStatus: "overdue" } });
   assert.equal(overdue.purpose, "human_support_already_open");
   assert.match(overdue.body, /past its current support SLA/i);
+
+  const parallel = composeGroundedHumanSupportResponse({
+    fact: {
+      ...fact,
+      automationScope: "none",
+      automationStatus: "active",
+      expectedHandling: "support_review_in_parallel",
+    },
+  });
+  assert.equal(parallel.nextStep, "continue_or_wait_for_human_support");
+  assert.match(parallel.body, /reviewing this in parallel/i);
+  assert.match(parallel.body, /keep shopping, working, and tracking orders/i);
+
+  const subject = composeGroundedHumanSupportResponse({
+    fact: {
+      ...fact,
+      automationScope: "subject",
+      automationStatus: "active",
+      expectedHandling: "subject_review_required",
+    },
+  });
+  assert.equal(subject.recovery, "continue_or_wait_for_human_support");
+  assert.match(subject.body, /Only the affected support request is paused/i);
+
+  assert.throws(() => composeGroundedHumanSupportResponse({
+    fact: { ...fact, automationScope: "none", expectedHandling: "support_review_in_parallel" },
+  }), /consistent automation-scope evidence/i);
 
   assert.throws(() => composeGroundedHumanSupportResponse({
     fact: { ...fact, authorization: { ...fact.authorization, requesterUserId: "buyer-2" } },

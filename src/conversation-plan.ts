@@ -189,8 +189,9 @@ export type HumanSupportActionFact = {
     state: string;
     stateVersion: number;
   };
-  automationStatus: "paused";
-  expectedHandling: "assigned_admin_resume_required";
+  automationScope: "none" | "subject" | "conversation";
+  automationStatus: "active" | "paused";
+  expectedHandling: "support_review_in_parallel" | "subject_review_required" | "assigned_admin_resume_required";
 };
 
 export type BuyerCartMutationToolFact = {

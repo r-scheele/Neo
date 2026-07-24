@@ -8,6 +8,7 @@ import { createSortableId } from "./domain";
 export type SupportCaseSeverity = "low" | "normal" | "high" | "urgent";
 export type SupportCaseStatus = "open" | "assigned" | "closed";
 export type SupportCaseSource = "whatsapp" | "admin" | "system";
+export type SupportAutomationScope = "none" | "subject" | "conversation";
 
 export type SupportTranscriptCheckpoint = {
   firstMessageId?: string;
@@ -33,6 +34,7 @@ export type SupportCaseRecord = {
   reason: string;
   severity: SupportCaseSeverity;
   source: SupportCaseSource;
+  automationScope: SupportAutomationScope;
   slaDueAt: string;
   transcriptCheckpoint: SupportTranscriptCheckpoint;
   resumeState: SupportResumeState;
@@ -49,7 +51,7 @@ export type SupportCaseRecord = {
 export type SupportCaseEventRecord = {
   id: string;
   supportCaseId: string;
-  eventType: "opened" | "message_received" | "assigned" | "resumed";
+  eventType: "opened" | "message_received" | "assigned" | "scope_changed" | "resumed";
   actorType: "user" | "admin" | "system";
   actorId: string;
   messageEventId?: string;
@@ -80,6 +82,7 @@ type SupportCaseRow = {
   reason: string;
   severity: SupportCaseSeverity;
   source: SupportCaseSource;
+  automation_scope: SupportAutomationScope;
   sla_due_at: string;
   transcript_checkpoint_json: string;
   resume_state_json: string;
@@ -139,6 +142,7 @@ export async function openSupportCase(
     reason: string;
     severity?: SupportCaseSeverity;
     source?: SupportCaseSource;
+    automationScope?: SupportAutomationScope;
     messageEventId?: string;
     now?: string;
   },
@@ -146,6 +150,7 @@ export async function openSupportCase(
   const reason = required(input.reason, "Support reason");
   const severity = input.severity ?? "normal";
   const source = input.source ?? "whatsapp";
+  const requestedAutomationScope = input.automationScope ?? "conversation";
   const now = input.now ?? new Date().toISOString();
 
   return await db.withAdvisoryLock(`support-session:${input.chatSessionId}`, async () => await db.transaction(async (transaction) => {
@@ -156,6 +161,7 @@ export async function openSupportCase(
 
     const existing = await openSupportCaseForSession(transaction, session.id);
     if (existing) {
+      const automationScope = broaderAutomationScope(existing.automationScope, requestedAutomationScope);
       if (input.messageEventId) {
         await recordSupportCaseMessage(transaction, {
           supportCaseId: existing.id,
@@ -164,9 +170,33 @@ export async function openSupportCase(
           now,
         });
       }
-      if (session.automation_status !== "paused") {
-        await transaction.execute("UPDATE chat_sessions SET automation_status = 'paused' WHERE id = $1", [session.id]);
+      if (automationScope !== existing.automationScope) {
+        await transaction.execute(
+          "UPDATE support_cases SET automation_scope = $1, updated_at = $2 WHERE id = $3 AND status IN ('open', 'assigned')",
+          [automationScope, now, existing.id],
+        );
+        await insertSupportCaseEvent(transaction, {
+          supportCaseId: existing.id,
+          eventType: "scope_changed",
+          actorType: source === "system" ? "system" : "user",
+          actorId: input.requesterUserId,
+          idempotencyKey: `support:${existing.id}:scope:${automationScope}`,
+          details: { before: existing.automationScope, after: automationScope },
+          now,
+        });
+        await insertAuditLogAsync(transaction, {
+          actor: { actorType: source === "system" ? "system" : "user", actorId: input.requesterUserId },
+          action: "support_case.scope_changed",
+          entityType: "support_case",
+          entityId: existing.id,
+          before: { automationScope: existing.automationScope },
+          after: { automationScope },
+        });
       }
+      await transaction.execute(
+        "UPDATE chat_sessions SET automation_status = $1 WHERE id = $2",
+        [automationStatusForScope(automationScope), session.id],
+      );
       return { supportCase: await getSupportCase(transaction, existing.id), duplicate: true };
     }
 
@@ -183,12 +213,12 @@ export async function openSupportCase(
     const inserted = await transaction.execute(
       `INSERT INTO support_cases (
         id, case_reference, chat_session_id, requester_user_id, status, reason, severity, source,
-        sla_due_at, transcript_checkpoint_json, resume_state_json, opened_message_event_id,
+        automation_scope, sla_due_at, transcript_checkpoint_json, resume_state_json, opened_message_event_id,
         last_message_event_id, assigned_admin_user_id, resolution_notes, created_at, updated_at,
         assigned_at, closed_at
-      ) VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, $8, $9, $10, $11, $12, NULL, NULL, $13, $14, NULL, NULL)
+      ) VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL, NULL, $14, $15, NULL, NULL)
       ON CONFLICT DO NOTHING`,
-      [id, reference, session.id, input.requesterUserId, reason, severity, source,
+      [id, reference, session.id, input.requesterUserId, reason, severity, source, requestedAutomationScope,
       supportSlaDueAt(severity, new Date(now)), JSON.stringify(transcriptCheckpoint), JSON.stringify(resumeState),
       input.messageEventId ?? null, input.messageEventId ?? transcriptCheckpoint.lastMessageId ?? null, now, now],
     );
@@ -198,7 +228,10 @@ export async function openSupportCase(
       throw new Error("Support case could not be opened.");
     }
 
-    await transaction.execute("UPDATE chat_sessions SET user_id = COALESCE(user_id, $1), automation_status = 'paused' WHERE id = $2", [input.requesterUserId, session.id]);
+    await transaction.execute(
+      "UPDATE chat_sessions SET user_id = COALESCE(user_id, $1), automation_status = $2 WHERE id = $3",
+      [input.requesterUserId, automationStatusForScope(requestedAutomationScope), session.id],
+    );
     const supportCase = await getSupportCase(transaction, id);
     await insertSupportCaseEvent(transaction, {
       supportCaseId: id,
@@ -207,7 +240,7 @@ export async function openSupportCase(
       actorId: input.requesterUserId,
       messageEventId: input.messageEventId,
       idempotencyKey: `support:${id}:opened`,
-      details: { reason, severity, source, transcriptCheckpoint, resumeState },
+      details: { reason, severity, source, automationScope: requestedAutomationScope, transcriptCheckpoint, resumeState },
       now,
     });
     await insertAuditLogAsync(transaction, {
@@ -306,12 +339,18 @@ export async function resumeSupportCase(
        WHERE support_case_id = $3 AND status = 'pending'`,
       [now, now, before.id],
     );
+    const blockingOpen = await transaction.queryOne<{ id: string }>(
+      "SELECT id FROM support_cases WHERE chat_session_id = $1 AND status IN ('open', 'assigned') AND automation_scope = 'conversation' LIMIT 1",
+      [before.chatSessionId],
+    );
+    if (!blockingOpen) {
+      await transaction.execute("UPDATE chat_sessions SET automation_status = 'active' WHERE id = $1", [before.chatSessionId]);
+    }
     const stillOpen = await transaction.queryOne<{ id: string }>(
       "SELECT id FROM support_cases WHERE chat_session_id = $1 AND status IN ('open', 'assigned') LIMIT 1",
       [before.chatSessionId],
     );
     if (!stillOpen) {
-      await transaction.execute("UPDATE chat_sessions SET automation_status = 'active' WHERE id = $1", [before.chatSessionId]);
       await completeSupportHandoffShadowGoal(transaction, { chatSessionId: before.chatSessionId, now });
     }
     const after = await getSupportCase(transaction, before.id);
@@ -435,6 +474,7 @@ function mapSupportCase(row: SupportCaseRow): SupportCaseRecord {
     reason: row.reason,
     severity: row.severity,
     source: row.source,
+    automationScope: row.automation_scope,
     slaDueAt: row.sla_due_at,
     transcriptCheckpoint: JSON.parse(row.transcript_checkpoint_json) as SupportTranscriptCheckpoint,
     resumeState: JSON.parse(row.resume_state_json) as SupportResumeState,
@@ -457,4 +497,13 @@ function required(value: string, label: string): string {
   const trimmed = value.trim();
   if (!trimmed) throw new Error(`${label} is required.`);
   return trimmed;
+}
+
+function broaderAutomationScope(left: SupportAutomationScope, right: SupportAutomationScope): SupportAutomationScope {
+  const rank: Record<SupportAutomationScope, number> = { none: 0, subject: 1, conversation: 2 };
+  return rank[right] > rank[left] ? right : left;
+}
+
+function automationStatusForScope(scope: SupportAutomationScope): SessionRow["automation_status"] {
+  return scope === "conversation" ? "paused" : "active";
 }

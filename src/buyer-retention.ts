@@ -302,6 +302,7 @@ export async function requestOrderSupportSubject(
     requesterUserId: input.buyerId,
     reason: supportReason(input.requestType, order.orderNumber),
     severity: input.requestType === "report_delay" ? "high" : "normal",
+    automationScope: "subject",
     messageEventId: input.messageEventId,
   });
   const result = await db.withAdvisoryLock(`support-subject:${input.buyerId}:${input.orderId}:${input.requestType}`, async () => await db.transaction(async (transaction) => {

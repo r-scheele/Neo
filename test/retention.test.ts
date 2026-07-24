@@ -144,8 +144,9 @@ test("post-purchase operation requests are order-bound, idempotent, multi-subjec
     assert.equal(first.courierContacted, false);
     assert.equal(duplicate.duplicate, true);
     assert.equal(second.supportCase.id, first.supportCase.id);
+    assert.equal(first.supportCase.automationScope, "subject");
     assert.equal((await supportSubjectsForCase(db, first.supportCase.id)).length, 2);
-    assert.equal((await db.queryOne<{ automation_status: string }>("SELECT automation_status FROM chat_sessions WHERE id = $1", [sessionId]))?.automation_status, "paused");
+    assert.equal((await db.queryOne<{ automation_status: string }>("SELECT automation_status FROM chat_sessions WHERE id = $1", [sessionId]))?.automation_status, "active");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type IN ('logistics_quote', 'logistics_book')"))?.count, 0);
     const admin = await createUser(db, { phoneNumber: uniquePhone("9"), roles: ["ops_admin"] });
     await assignSupportCase(db, { supportCaseId: first.supportCase.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id } });

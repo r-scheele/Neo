@@ -9,9 +9,9 @@ export type ConversationToolAuthorization = "public" | "verified_buyer" | "verif
 export type ConversationToolConfirmation = "none" | "pending_action";
 export type ConversationToolIdempotency = "read_only" | "pending_action" | "unique_subject" | "unique_session_requester";
 
-export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v22" as const;
+export const CONVERSATION_TOOL_REGISTRY_VERSION = "neo-conversation-tools-v23" as const;
 export const COMMERCE_CONVERSATION_DOMAIN_ADAPTER_VERSION = "neo-commerce-conversation-domain-v1" as const;
-export const COMMERCE_CONVERSATION_TOOL_RESULT_SCHEMA_VERSION = "neo-conversation-tool-results-v22" as const;
+export const COMMERCE_CONVERSATION_TOOL_RESULT_SCHEMA_VERSION = "neo-conversation-tool-results-v23" as const;
 
 export type ConversationToolDefinition = DomainToolDefinition<
   ConversationToolName,

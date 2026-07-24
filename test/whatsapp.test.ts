@@ -40,7 +40,7 @@ import { privacyDeletionRequestForPhone } from "../src/privacy";
 import { reviewForOrder } from "../src/reviews";
 import { latestPendingShipmentQuote, mockLogisticsProvider, shipmentForOrder, type LogisticsProvider } from "../src/shipments";
 import type { UploadStorage } from "../src/uploads";
-import { assignSupportCase, isHumanSupportRequest, openSupportCaseForSession, resumeSupportCase, supportCaseEvents } from "../src/support";
+import { assignSupportCase, isHumanSupportRequest, openSupportCase, openSupportCaseForSession, resumeSupportCase, supportCaseEvents } from "../src/support";
 import { conversationFailureClusters, pendingConversationReviewCases } from "../src/conversation-state";
 import { SEMANTIC_TURN_DELTA_VERSION, type SemanticTurnDelta } from "../src/conversation-policy";
 import type { ConversationReadPlanResult, SellerCatalogueListToolFact, SellerCustomerDetailToolFact, SellerCustomerListToolFact, SellerOrderDetailToolFact, SellerOrderListToolFact, SellerProductDraftToolFact } from "../src/conversation-plan";
@@ -1370,7 +1370,7 @@ test("returning to an active checkout shows one refreshed recap with continue an
   });
 });
 
-test("greetings preserve seller draft, seller order, and paused support workflows", async () => {
+test("greetings preserve seller work and keep routine support open in parallel", async () => {
   await withWhatsAppDb(async (db) => {
     const sellerPhone = "+2348011111133";
     await ingestMockWhatsApp(db, "greeting-workflow-register", "Register my shop", sellerPhone, {
@@ -1420,10 +1420,11 @@ test("greetings preserve seller draft, seller order, and paused support workflow
       "SELECT required_tools_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
       [supportGreeting.message.id],
     );
-    assert.equal(supportGreeting.session.automationStatus, "paused");
+    assert.equal(supportGreeting.session.automationStatus, "active");
     assert.equal(supportGreeting.session.state, support.session.state);
-    assert.match(supportGreeting.outboundMessage?.body ?? "", /support case .* still open/i);
-    assert.match(supportGreeting.outboundMessage?.body ?? "", /automation remains paused/i);
+    assert.match(supportGreeting.outboundMessage?.body ?? "", /Tell me what you want to buy/i);
+    assert.ok((supportGreeting.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive);
+    assert.equal((await openSupportCaseForSession(db, support.session.id))?.id, support.supportCase.id);
     assert.equal((await supportCaseEvents(db, support.supportCase.id)).length, supportEventsBefore);
     assert.deepEqual(JSON.parse(supportDecision?.required_tools_json ?? "[]"), []);
     assert.deepEqual((JSON.parse(supportDecision?.tool_results_json ?? "{}") as { executed?: string[] }).executed, []);
@@ -1611,7 +1612,7 @@ test("same WhatsApp phone resumes the same identified session and user", async (
   });
 });
 
-test("human handoff opens one durable case and suppresses planning and commerce while it remains open", async () => {
+test("routine human support stays open in parallel while shopping and tracking remain usable", async () => {
   await withWhatsAppDb(async (db) => {
     const seedBody = mockInboundBody({
       eventId: "wa-event-support-seed",
@@ -1629,7 +1630,7 @@ test("human handoff opens one durable case and suppresses planning and commerce 
       name: "must-not-run",
       plan() {
         plannerCalls += 1;
-        throw new Error("planner must remain suppressed during human handoff");
+        throw new Error("planner must remain suppressed for deterministic support controls");
       },
     };
     const firstBody = mockInboundBody({
@@ -1647,14 +1648,19 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     });
 
     assert.equal(plannerCalls, 0);
-    assert.equal(first.session.automationStatus, "paused");
+    assert.equal(first.session.automationStatus, "active");
     assert.equal(first.session.currentIntent, "order_tracking");
     assert.equal(first.session.state, "order_tracking_empty");
     assert.ok(first.supportCase);
     assert.equal(first.supportCase?.status, "open");
-    assert.match(first.outboundMessage?.body ?? "", /paused automated commerce actions/i);
+    assert.equal(first.supportCase?.automationScope, "none");
+    assert.match(first.outboundMessage?.body ?? "", /reviewing this in parallel/i);
+    assert.match(first.outboundMessage?.body ?? "", /keep shopping, working, and tracking orders/i);
     assert.match(first.outboundMessage?.body ?? "", new RegExp(first.supportCase?.reference ?? "missing"));
-    assert.equal((first.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    assert.deepEqual(
+      ((first.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.title),
+      ["Track order", "Shop products", "Support status"],
+    );
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
@@ -1667,7 +1673,7 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     assert.deepEqual((JSON.parse(firstDecision.tool_results_json) as { executed: string[] }).executed, ["request_human_support"]);
     assert.equal(JSON.parse(firstDecision.semantic_delta_json ?? "{}").goal.type, "human_support_escalation");
     assert.equal(firstDecision.dialogue_policy_applied, 1);
-    const supportFact = (JSON.parse(firstDecision.tool_results_json) as { results: Array<{ result?: { authorization?: unknown; supportReference?: string; automationStatus?: string; expectedHandling?: string; slaStatus?: string } }> }).results[0]?.result;
+    const supportFact = (JSON.parse(firstDecision.tool_results_json) as { results: Array<{ result?: { authorization?: unknown; supportReference?: string; automationScope?: string; automationStatus?: string; expectedHandling?: string; slaStatus?: string } }> }).results[0]?.result;
     assert.deepEqual(supportFact?.authorization, {
       kind: "verified_requester",
       chatSessionId: first.session.id,
@@ -1676,15 +1682,16 @@ test("human handoff opens one durable case and suppresses planning and commerce 
       requesterUserId: first.session.userId,
     });
     assert.equal(supportFact?.supportReference, first.supportCase?.reference);
-    assert.equal(supportFact?.automationStatus, "paused");
-    assert.equal(supportFact?.expectedHandling, "assigned_admin_resume_required");
+    assert.equal(supportFact?.automationScope, "none");
+    assert.equal(supportFact?.automationStatus, "active");
+    assert.equal(supportFact?.expectedHandling, "support_review_in_parallel");
     assert.equal(supportFact?.slaStatus, "within_sla");
     assert.equal((JSON.parse(firstDecision.response_composition_json ?? "{}") as { purpose?: string }).purpose, "human_support_opened");
 
     const secondBody = mockInboundBody({
       eventId: "wa-event-support-2",
       providerMessageId: "wa-message-support-2",
-      body: "I also paid already, please check",
+      body: "Support update: I also paid already, please check",
     });
     await db.execute("UPDATE support_cases SET sla_due_at = $1 WHERE id = $2", ["2000-01-01T00:00:00.000Z", first.supportCase!.id]);
     const second = await ingestWhatsAppWebhook(db, {
@@ -1698,12 +1705,15 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     const openCase = await openSupportCaseForSession(db, first.session.id);
 
     assert.equal(plannerCalls, 0);
-    assert.equal(second.session.automationStatus, "paused");
+    assert.equal(second.session.automationStatus, "active");
     assert.equal(second.supportCase?.id, first.supportCase?.id);
     assert.equal(openCase?.id, first.supportCase?.id);
     assert.match(second.outboundMessage?.body ?? "", /still open/i);
     assert.match(second.outboundMessage?.body ?? "", /past its current support SLA/i);
-    assert.equal((second.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    assert.deepEqual(
+      ((second.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.title),
+      ["Track order", "Shop products", "Support status"],
+    );
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 1);
     assert.deepEqual((await supportCaseEvents(db, openCase!.id)).map((event) => event.eventType), ["opened", "message_received"]);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_decisions"))?.count, 3);
@@ -1727,7 +1737,7 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     assert.equal((replayed.trace.turns[0]?.response.composition as { purpose?: string }).purpose, "human_support_opened");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 1);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM support_cases WHERE id = $1", [openCase!.id]))?.status, "open");
-    assert.equal((await db.queryOne<{ automation_status: string }>("SELECT automation_status FROM chat_sessions WHERE id = $1", [first.session.id]))?.automation_status, "paused");
+    assert.equal((await db.queryOne<{ automation_status: string }>("SELECT automation_status FROM chat_sessions WHERE id = $1", [first.session.id]))?.automation_status, "active");
     assert.equal((await supportCaseEvents(db, openCase!.id)).length, 2);
 
     const tampered = structuredClone(bounded);
@@ -1779,14 +1789,33 @@ test("human handoff opens one durable case and suppresses planning and commerce 
       identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
     });
     assert.equal(plannerCalls, 0);
-    assert.equal(resumeAttempt.session.automationStatus, "paused");
-    assert.equal(resumeAttempt.supportCase?.id, openCase!.id);
-    assert.match(resumeAttempt.outboundMessage?.body ?? "", /Only an assigned Neo support person can resume/i);
-    assert.equal((resumeAttempt.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    assert.equal(resumeAttempt.session.automationStatus, "active");
+    assert.equal(resumeAttempt.supportCase, undefined);
+    assert.match(resumeAttempt.outboundMessage?.body ?? "", /stays open for the support team/i);
+    assert.match(resumeAttempt.outboundMessage?.body ?? "", /continue using Neo now/i);
+    assert.ok((resumeAttempt.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive);
     assert.deepEqual(
       (await supportCaseEvents(db, openCase!.id)).map((event) => event.eventType),
-      ["opened", "message_received", "message_received"],
+      ["opened", "message_received"],
     );
+
+    const shopBody = mockInboundBody({
+      eventId: "wa-event-support-shop",
+      providerMessageId: "wa-message-support-shop",
+      body: "Shop products",
+    });
+    const shop = await ingestWhatsAppWebhook(db, {
+      rawBody: shopBody,
+      signature: createMockWhatsAppSignature(shopBody),
+      conversationPlanner: forbiddenPlanner,
+      identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
+    });
+    assert.equal(plannerCalls, 0);
+    assert.equal(shop.session.automationStatus, "active");
+    assert.equal((shop.outboundMessage?.rawPayload as { interactive?: { type?: string } } | undefined)?.interactive?.type, "list");
+    assert.match(shop.outboundMessage?.body ?? "", /Choose a category/i);
+    assert.equal((await openSupportCaseForSession(db, first.session.id))?.id, openCase!.id);
+    assert.deepEqual((await supportCaseEvents(db, openCase!.id)).map((event) => event.eventType), ["opened", "message_received"]);
 
     const admin = await createUser(db, { phoneNumber: "+2348011111122", roles: ["support_admin"] });
     await assignSupportCase(db, {
@@ -1825,6 +1854,73 @@ test("human handoff opens one durable case and suppresses planning and commerce 
   });
 });
 
+test("mandatory conversation support holds remain admin-released and suppress commerce controls", async () => {
+  await withWhatsAppDb(async (db) => {
+    const seeded = await ingestMockWhatsApp(db, "support-hold-seed", "Track my order", "+2348011111177", {
+      intent: "order_tracking",
+      roleContext: "buyer",
+    });
+    const held = await openSupportCase(db, {
+      chatSessionId: seeded.session.id,
+      requesterUserId: seeded.session.userId!,
+      reason: "Mandatory risk review",
+      source: "system",
+      automationScope: "conversation",
+    });
+    assert.equal(held.supportCase.automationScope, "conversation");
+
+    let plannerCalls = 0;
+    const forbiddenPlanner: ConversationPlanner = {
+      name: "must-not-run-during-mandatory-hold",
+      plan() {
+        plannerCalls += 1;
+        throw new Error("planner must remain suppressed during a mandatory hold");
+      },
+    };
+    const shop = await ingestMockWhatsApp(db, "support-hold-shop", "Shop products", "+2348011111177", {
+      intent: "unknown",
+      roleContext: "unknown",
+      conversationPlanner: forbiddenPlanner,
+    });
+    assert.equal(plannerCalls, 0);
+    assert.equal(shop.session.automationStatus, "paused");
+    assert.equal(shop.supportCase?.id, held.supportCase.id);
+    assert.match(shop.outboundMessage?.body ?? "", /requires review before automated commerce can resume/i);
+    assert.equal((shop.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+
+    const resume = await ingestMockWhatsApp(db, "support-hold-resume", "Resume", "+2348011111177", {
+      intent: "unknown",
+      roleContext: "unknown",
+      conversationPlanner: forbiddenPlanner,
+    });
+    assert.equal(plannerCalls, 0);
+    assert.equal(resume.session.automationStatus, "paused");
+    assert.match(resume.outboundMessage?.body ?? "", /Only an assigned Neo support person can release this conversation hold/i);
+    assert.equal((resume.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+
+    const admin = await createUser(db, { phoneNumber: "+2348011111178", roles: ["support_admin"] });
+    await assignSupportCase(db, {
+      supportCaseId: held.supportCase.id,
+      adminUserId: admin.id,
+      actor: { actorType: "admin", actorId: admin.id },
+    });
+    await resumeSupportCase(db, {
+      supportCaseId: held.supportCase.id,
+      adminUserId: admin.id,
+      actor: { actorType: "admin", actorId: admin.id },
+      notes: "Mandatory review completed.",
+    });
+    const active = await ingestMockWhatsApp(db, "support-hold-released-shop", "Shop products", "+2348011111177", {
+      intent: "unknown",
+      roleContext: "unknown",
+      conversationPlanner: forbiddenPlanner,
+    });
+    assert.equal(plannerCalls, 0);
+    assert.equal(active.session.automationStatus, "active");
+    assert.equal((active.outboundMessage?.rawPayload as { interactive?: { type?: string } } | undefined)?.interactive?.type, "list");
+  });
+});
+
 test("semantic human-support intent opens a case for a non-regex paraphrase", async () => {
   await withWhatsAppDb(async (db) => {
     const body = "Could this be taken over from here?";
@@ -1850,7 +1946,7 @@ test("semantic human-support intent opens a case for a non-regex paraphrase", as
           missingInformation: [],
           requiresConfirmation: false,
           confirmationProvided: false,
-          responsePlan: "Open a requester-bound support case and pause automation.",
+          responsePlan: "Open a requester-bound support case for parallel review.",
           semanticDelta: {
             schemaVersion: "neo-semantic-turn-delta-v2",
             dialogueActs: ["request_support"],
@@ -1874,7 +1970,9 @@ test("semantic human-support intent opens a case for a non-regex paraphrase", as
 
     assert.equal(plannerCalls, 1);
     assert.ok(result.supportCase);
-    assert.equal(result.session.automationStatus, "paused");
+    assert.equal(result.supportCase?.automationScope, "none");
+    assert.equal(result.session.automationStatus, "active");
+    assert.match(result.outboundMessage?.body ?? "", /reviewing this in parallel/i);
     const decision = await db.queryOne<{ semantic_delta_json: string; required_tools_json: string }>(
       "SELECT semantic_delta_json, required_tools_json FROM conversation_decisions WHERE message_event_id = $1",
       [result.message.id],
@@ -6304,18 +6402,18 @@ test("seller order and customer goals resume safely and close without accidental
 
     const support = await ingestMockWhatsApp(db, "seller-resume-support", "Please let me speak to a human support agent", sellerPhone);
     assert.ok(support.supportCase);
-    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [customerGoal?.id]))?.status, "suspended");
-    const whilePaused = await ingestMockWhatsApp(db, "seller-resume-support-paused", "Resume customer follow-up", sellerPhone, { intent: "unknown", roleContext: "unknown" });
-    assert.equal(whilePaused.supportCase?.id, support.supportCase?.id);
-    assert.equal(whilePaused.session.automationStatus, "paused");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [customerGoal?.id]))?.status, "active");
+    const resumedCustomer = await ingestMockWhatsApp(db, "seller-resume-support-open", "Continue current task", sellerPhone, { intent: "unknown", roleContext: "unknown" });
+    assert.equal(resumedCustomer.supportCase, undefined);
+    assert.equal(resumedCustomer.session.automationStatus, "active");
+    assert.equal(resumedCustomer.session.state, "seller_customers_selected");
+    assert.match(resumedCustomer.outboundMessage?.body ?? "", /still in your shop history/);
+    assert.equal((await openSupportCaseForSession(db, support.session.id))?.id, support.supportCase?.id);
 
     const admin = await createUser(db, { phoneNumber: "+2348047222491", roles: ["support_admin"] });
     await assignSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id } });
     await resumeSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id }, notes: "Seller can resume the bounded customer task." });
 
-    const resumedCustomer = await ingestMockWhatsApp(db, "seller-resume-customers", "Resume customer follow-up", sellerPhone, { intent: "unknown", roleContext: "unknown" });
-    assert.equal(resumedCustomer.session.state, "seller_customers_selected");
-    assert.match(resumedCustomer.outboundMessage?.body ?? "", /still in your shop history/);
     assert.equal((await messageEventsForSession(db, ordered.session.id)).length, buyerMessagesBeforeSupport.length);
     const customerFinished = await ingestMockWhatsApp(db, "seller-resume-customers-finish", "Done with customer follow-up", sellerPhone, { intent: "unknown", roleContext: "unknown" });
     assert.equal(customerFinished.session.state, "seller_customers_completed");
@@ -6570,26 +6668,22 @@ test("seller verification and payout checkpoints resume read-only through suppor
 
     const support = await ingestMockWhatsApp(db, "seller-registration-resume-support", "Please let me speak to human support", phone);
     assert.ok(support.supportCase);
-    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [registrationGoal.id]))?.status, "suspended");
-    const paused = await ingestMockWhatsApp(db, "seller-registration-resume-paused", "Resume seller verification", phone, {
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [registrationGoal.id]))?.status, "active");
+    const registrationResumed = await ingestMockWhatsApp(db, "seller-registration-resume-open-support", "Resume seller verification", phone, {
       intent: "unknown",
       roleContext: "unknown",
+      appUrl: "https://shopwithneo.com",
     });
-    assert.equal(paused.session.automationStatus, "paused");
-    assert.equal(paused.supportCase?.id, support.supportCase?.id);
+    assert.equal(registrationResumed.session.automationStatus, "active");
+    assert.equal(registrationResumed.supportCase, undefined);
+    assert.equal(registrationResumed.session.state, "seller_workspace_status_pending");
+    assert.match(registrationResumed.outboundMessage?.body ?? "", /current verification status is pending/i);
+    assert.match(JSON.stringify(registrationResumed.outboundMessage?.rawPayload), /seller\/payout-verification/);
 
     const admin = await createUser(db, { phoneNumber: "+2348047222520", roles: ["support_admin"] });
     await assignSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id } });
     await resumeSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id }, notes: "Seller can resume secure verification setup." });
 
-    const registrationResumed = await ingestMockWhatsApp(db, "seller-registration-resume", "Resume seller verification", phone, {
-      intent: "unknown",
-      roleContext: "unknown",
-      appUrl: "https://shopwithneo.com",
-    });
-    assert.equal(registrationResumed.session.state, "seller_workspace_status_pending");
-    assert.match(registrationResumed.outboundMessage?.body ?? "", /current verification status is pending/i);
-    assert.match(JSON.stringify(registrationResumed.outboundMessage?.rawPayload), /seller\/payout-verification/);
     assert.deepEqual({
       merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,
       stores: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM stores"))?.count,
@@ -6675,7 +6769,7 @@ test("seller verification and payout checkpoints resume read-only through suppor
   });
 });
 
-test("buyer shopping goals complete only after support resumes and clear stale discovery state", async () => {
+test("buyer shopping goals remain usable during routine support and clear stale discovery state", async () => {
   assert.deepEqual(parseBuyerGoalTerminalRequest("I'm done with this shopping search"), { operation: "complete" });
   assert.deepEqual(parseBuyerGoalTerminalRequest("Mark my shopping goal complete"), { operation: "complete" });
   assert.deepEqual(parseBuyerGoalTerminalRequest("Stop this shopping search"), { operation: "abandon" });
@@ -6703,25 +6797,20 @@ test("buyer shopping goals complete only after support resumes and clear stale d
 
     const support = await ingestMockWhatsApp(db, "buyer-terminal-support", "Please let me speak to a human support agent", phone);
     assert.ok(support.supportCase);
-    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "suspended");
-    const whilePaused = await ingestMockWhatsApp(db, "buyer-terminal-support-paused", "I'm done with this shopping search", phone, {
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "active");
+    const completed = await ingestMockWhatsApp(db, "buyer-terminal-support-open", "I'm done with this shopping search", phone, {
       intent: "unknown",
       roleContext: "unknown",
       assistantGroundedResponseEnabled: true,
     });
-    assert.equal(whilePaused.supportCase?.id, support.supportCase?.id);
-    assert.equal(whilePaused.session.automationStatus, "paused");
-    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "suspended");
+    assert.equal(completed.supportCase, undefined);
+    assert.equal(completed.session.automationStatus, "active");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "completed");
 
     const admin = await createUser(db, { phoneNumber: "+2348047222500", roles: ["support_admin"] });
     await assignSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id } });
     await resumeSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id }, notes: "Buyer can close the shopping goal safely." });
 
-    const completed = await ingestMockWhatsApp(db, "buyer-terminal-complete", "I'm done with this shopping search", phone, {
-      intent: "unknown",
-      roleContext: "unknown",
-      assistantGroundedResponseEnabled: true,
-    });
     assert.equal(completed.session.state, "buyer_goal_completed");
     assert.equal(completed.session.currentIntent, "unknown");
     assert.match(completed.outboundMessage?.body ?? "", /did not change any saved cart, order, payment, refund, or delivery/i);
@@ -7425,7 +7514,7 @@ test("bounded cart and order references resume through support and tracking depe
 
     const support = await ingest({ eventId: "bounded-workflow-support", providerMessageId: "bounded-workflow-support", messageType: "text", body: "Please let me speak to a human support agent" });
     assert.ok(support.supportCase);
-    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [parentGoal.id]))?.status, "suspended");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [parentGoal.id]))?.status, "active");
     const supportGoal = await db.queryOne<{ id: string; status: string; parent_goal_id: string | null }>(
       "SELECT id, status, parent_goal_id FROM conversation_shadow_goals WHERE chat_session_id = $1 AND goal_type = 'support_handoff'",
       [search.session.id],
@@ -7433,10 +7522,10 @@ test("bounded cart and order references resume through support and tracking depe
     assert.equal(supportGoal?.status, "escalated");
     assert.equal(supportGoal?.parent_goal_id, parentGoal.id);
 
-    const whilePaused = await ingest({ eventId: "bounded-workflow-paused-cart", providerMessageId: "bounded-workflow-paused-cart", messageType: "text", body: "Continue with that cart" });
-    assert.equal(whilePaused.supportCase?.id, support.supportCase?.id);
-    assert.equal(whilePaused.session.automationStatus, "paused");
-    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [parentGoal.id]))?.status, "suspended");
+    const resumedCart = await ingest({ eventId: "bounded-workflow-open-support-cart", providerMessageId: "bounded-workflow-open-support-cart", messageType: "text", body: "Continue with that cart" });
+    assert.equal(resumedCart.supportCase, undefined);
+    assert.equal(resumedCart.session.automationStatus, "active");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [parentGoal.id]))?.status, "active");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
 
@@ -7445,7 +7534,6 @@ test("bounded cart and order references resume through support and tracking depe
     await resumeSupportCase(db, { supportCaseId: support.supportCase!.id, adminUserId: admin.id, actor: { actorType: "admin", actorId: admin.id }, notes: "Buyer can safely resume the saved cart." });
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [supportGoal?.id]))?.status, "completed");
 
-    const resumedCart = await ingest({ eventId: "bounded-workflow-resume-cart", providerMessageId: "bounded-workflow-resume-cart", messageType: "text", body: "Continue with that cart" });
     assert.equal(resumedCart.session.state, "buyer_order_address_pending");
     assert.equal((resumedCart.outboundMessage?.rawPayload as { interactive?: { type?: string } } | undefined)?.interactive?.type, "flow");
     const resumedCartDecision = await db.queryOne<{ intents_json: string; required_tools_json: string; tool_results_json: string; semantic_delta_json: string; dialogue_policy_applied: number }>(

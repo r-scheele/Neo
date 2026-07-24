@@ -840,8 +840,12 @@ function humanSupportActionResult(execution: ConversationToolExecution | undefin
     || (fact.slaStatus !== "within_sla" && fact.slaStatus !== "overdue")
     || !transcript || typeof transcript.messageCount !== "number" || typeof transcript.capturedAt !== "string"
     || !resume || typeof resume.roleContext !== "string" || typeof resume.state !== "string" || typeof resume.stateVersion !== "number"
-    || fact.automationStatus !== "paused"
-    || fact.expectedHandling !== "assigned_admin_resume_required") return undefined;
+    || !["none", "subject", "conversation"].includes(fact.automationScope ?? "")
+    || !["active", "paused"].includes(fact.automationStatus ?? "")
+    || !["support_review_in_parallel", "subject_review_required", "assigned_admin_resume_required"].includes(fact.expectedHandling ?? "")
+    || (fact.automationScope === "conversation" && (fact.automationStatus !== "paused" || fact.expectedHandling !== "assigned_admin_resume_required"))
+    || (fact.automationScope === "subject" && (fact.automationStatus !== "active" || fact.expectedHandling !== "subject_review_required"))
+    || (fact.automationScope === "none" && (fact.automationStatus !== "active" || fact.expectedHandling !== "support_review_in_parallel"))) return undefined;
   return fact as HumanSupportActionFact;
 }
 

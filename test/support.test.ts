@@ -52,6 +52,7 @@ test("support cases pause automation, preserve a resume checkpoint, enforce owne
     assert.equal(opened.duplicate, false);
     assert.match(opened.supportCase.reference, /^NEO-SUP-[A-F0-9]{10}$/);
     assert.equal(opened.supportCase.status, "open");
+    assert.equal(opened.supportCase.automationScope, "conversation");
     assert.equal(opened.supportCase.slaDueAt, "2026-07-15T16:00:00.000Z");
     assert.deepEqual(opened.supportCase.transcriptCheckpoint, {
       firstMessageId: "support-message-1",
@@ -130,6 +131,74 @@ test("support cases pause automation, preserve a resume checkpoint, enforce owne
     assert.deepEqual((await supportCaseEvents(db, resumed.id)).map((event) => event.eventType), ["opened", "message_received", "assigned", "resumed"]);
     assert.deepEqual((await auditLogsForEntity(db, "support_case", resumed.id)).map((audit) => audit.action), ["support_case.opened", "support_case.assigned", "support_case.resumed"]);
     assert.equal((await getSupportCase(db, resumed.id)).closedAt, "2026-07-15T08:10:00.000Z");
+  } finally {
+    await db.close();
+  }
+});
+
+test("support automation scope escalates safely without blocking unrelated work", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const buyer = await createUser(db, { phoneNumber: "+2348000000411", roles: ["buyer"] });
+    const sessionId = "support-session-scoped";
+    await db.execute(
+      `INSERT INTO chat_sessions (
+        id, channel, user_id, phone_number, role_context, current_intent, state, metadata_json,
+        started_at, last_message_at, conversation_identity, state_version, state_schema_version, automation_status
+      ) VALUES ($1, 'whatsapp', $2, $3, 'buyer', 'buyer_discovery', 'buyer_discovery_results', '{}',
+        $4, $4, $5, 1, 1, 'active')`,
+      [sessionId, buyer.id, buyer.phoneNumber, "2026-07-15T08:00:00.000Z", `whatsapp:${buyer.phoneNumber}`],
+    );
+
+    const ordinary = await openSupportCase(db, {
+      chatSessionId: sessionId,
+      requesterUserId: buyer.id,
+      reason: "Buyer asked for routine help",
+      automationScope: "none",
+      now: "2026-07-15T08:00:00.000Z",
+    });
+    assert.equal(ordinary.supportCase.automationScope, "none");
+    assert.equal((await db.queryOne<{ automation_status: string }>("SELECT automation_status FROM chat_sessions WHERE id = $1", [sessionId]))?.automation_status, "active");
+
+    const subject = await openSupportCase(db, {
+      chatSessionId: sessionId,
+      requesterUserId: buyer.id,
+      reason: "Buyer asked to change one order address",
+      automationScope: "subject",
+      now: "2026-07-15T08:01:00.000Z",
+    });
+    assert.equal(subject.duplicate, true);
+    assert.equal(subject.supportCase.automationScope, "subject");
+    assert.equal((await db.queryOne<{ automation_status: string }>("SELECT automation_status FROM chat_sessions WHERE id = $1", [sessionId]))?.automation_status, "active");
+
+    const mandatory = await openSupportCase(db, {
+      chatSessionId: sessionId,
+      requesterUserId: buyer.id,
+      reason: "Mandatory risk review",
+      source: "system",
+      automationScope: "conversation",
+      now: "2026-07-15T08:02:00.000Z",
+    });
+    assert.equal(mandatory.supportCase.automationScope, "conversation");
+    assert.equal((await db.queryOne<{ automation_status: string }>("SELECT automation_status FROM chat_sessions WHERE id = $1", [sessionId]))?.automation_status, "paused");
+
+    const attemptedDowngrade = await openSupportCase(db, {
+      chatSessionId: sessionId,
+      requesterUserId: buyer.id,
+      reason: "Routine follow-up",
+      automationScope: "none",
+      now: "2026-07-15T08:03:00.000Z",
+    });
+    assert.equal(attemptedDowngrade.supportCase.automationScope, "conversation");
+    assert.deepEqual(
+      (await supportCaseEvents(db, ordinary.supportCase.id)).map((event) => event.eventType),
+      ["opened", "scope_changed", "scope_changed"],
+    );
+    assert.deepEqual(
+      (await auditLogsForEntity(db, "support_case", ordinary.supportCase.id)).map((audit) => audit.action),
+      ["support_case.opened", "support_case.scope_changed", "support_case.scope_changed"],
+    );
   } finally {
     await db.close();
   }
