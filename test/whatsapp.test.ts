@@ -1654,6 +1654,7 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     assert.equal(first.supportCase?.status, "open");
     assert.match(first.outboundMessage?.body ?? "", /paused automated commerce actions/i);
     assert.match(first.outboundMessage?.body ?? "", new RegExp(first.supportCase?.reference ?? "missing"));
+    assert.equal((first.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
@@ -1702,6 +1703,7 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     assert.equal(openCase?.id, first.supportCase?.id);
     assert.match(second.outboundMessage?.body ?? "", /still open/i);
     assert.match(second.outboundMessage?.body ?? "", /past its current support SLA/i);
+    assert.equal((second.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 1);
     assert.deepEqual((await supportCaseEvents(db, openCase!.id)).map((event) => event.eventType), ["opened", "message_received"]);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_decisions"))?.count, 3);
@@ -1762,6 +1764,28 @@ test("human handoff opens one durable case and suppresses planning and commerce 
     assert.throws(
       () => reexecuteConversationReplayTrace(tampered, { applicationRelease: "human-support-candidate-v2", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY }),
       /independently attested action binding/i,
+    );
+
+    const resumeAttemptBody = mockInboundBody({
+      eventId: "wa-event-support-resume-attempt",
+      providerMessageId: "wa-message-support-resume-attempt",
+      body: "Resume",
+    });
+    const resumeAttempt = await ingestWhatsAppWebhook(db, {
+      rawBody: resumeAttemptBody,
+      signature: createMockWhatsAppSignature(resumeAttemptBody),
+      conversationPlanner: forbiddenPlanner,
+      assistantGroundedResponseEnabled: false,
+      identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
+    });
+    assert.equal(plannerCalls, 0);
+    assert.equal(resumeAttempt.session.automationStatus, "paused");
+    assert.equal(resumeAttempt.supportCase?.id, openCase!.id);
+    assert.match(resumeAttempt.outboundMessage?.body ?? "", /Only an assigned Neo support person can resume/i);
+    assert.equal((resumeAttempt.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    assert.deepEqual(
+      (await supportCaseEvents(db, openCase!.id)).map((event) => event.eventType),
+      ["opened", "message_received", "message_received"],
     );
 
     const admin = await createUser(db, { phoneNumber: "+2348011111122", roles: ["support_admin"] });

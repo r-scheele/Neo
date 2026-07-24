@@ -178,6 +178,7 @@ When a case opens:
 - new messages append to the case;
 - an operator owns assignment and resolution;
 - only an authorized resume reactivates automation;
+- paused acknowledgements are plain text and expose no commerce controls;
 - the relevant workflow checkpoint is preserved.
 
 Support is a workflow boundary, not a message tag.

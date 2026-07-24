@@ -2275,11 +2275,11 @@ export async function ingestWhatsAppWebhook(
         transaction,
         session,
         provider,
-        responseComposition?.body ?? (typedPostPurchaseRequest
+        textInputPrompt(responseComposition?.body ?? (typedPostPurchaseRequest
           ? `${postPurchaseOrder?.orderNumber} is paused for human review. Your ${postPurchaseRequestLabel(requestedPostPurchaseOperation!)} request is recorded under support case ${supportCase.reference}. Neo did not change the delivery address, shipment, or courier booking.`
           : supportAction.value.duplicate
-          ? `Your support case ${supportCase.reference} is still open. I have added your message for the support person. Automated commerce actions remain paused until support resumes the conversation.`
-          : `I have paused automated commerce actions and opened support case ${supportCase.reference}. A Neo support person can now review this conversation and resume it safely.`),
+          ? `Your support case ${supportCase.reference} is still open. I have added your message for the support person. Automated commerce actions remain paused. Only an assigned Neo support person can resume them after reviewing the case.`
+          : `I have paused automated commerce actions and opened support case ${supportCase.reference}. An assigned Neo support person must review this conversation before resuming it safely.`)),
         now,
       );
     } else if (savedIntentChoice) {

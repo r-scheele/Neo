@@ -733,11 +733,11 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 ## Human support opens
 
-- **Best response display:** Show one acknowledgement with case reference, team, next update, and secure case link.
-- **What the person sees:** Case reference, owner/team, next step, and next update
-- **How the person interacts:** View the case, add requested evidence, or wait for the promised update.
-- **Recommended writing:** “I’ve opened case {reference}. {team} will update you by {time}.”
-- **Primary action:** `View case`
+- **Best response display:** Show one plain-text acknowledgement with the case reference, current SLA state, and exact resume boundary. While the case remains open, never attach commerce controls to follow-up acknowledgements.
+- **What the person sees:** Case reference, current queue state, and a clear statement that only an assigned support person can resume automation after review
+- **How the person interacts:** Add relevant information in chat or wait for the assigned support person. Shopping, seller, order, and tracking controls remain hidden while automation is paused.
+- **Recommended writing:** “Support case {reference} is still open. I added your message. Only an assigned Neo support person can resume automated commerce after reviewing the case.”
+- **Primary action:** No automated commerce action while the case is open
 
 ## Work is genuinely complete
 
