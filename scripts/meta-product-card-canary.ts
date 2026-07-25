@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { openDatabase, type AppDatabase } from "../src/db";
 import { readEnv, type RuntimeEnv } from "../src/env";
 import { createMetaCatalogProviderFromEnv, syncMetaCommerceCatalogCanaryItem } from "../src/meta-commerce";
+import { sendMetaProductCardWhenIndexed } from "../src/meta-product-card-canary";
 import { normalizeNigerianWhatsAppPhone } from "../src/phone";
 import { createMetaWhatsAppProviderFromEnv } from "../src/whatsapp";
 
@@ -59,23 +60,26 @@ async function runCanary(runtime: RuntimeEnv, input: CanaryOptions) {
     }
     await assertCommerceCountsUnchanged(db, before, "catalogue update");
 
-    await new Promise((resolve) => setTimeout(resolve, 5_000));
     const messageKey = `meta-product-card-canary:${hash(`${catalogId}:${input.confirmedProductRetailerId}:${recipient}`)}`;
-    const delivery = await createMetaWhatsAppProviderFromEnv(runtime).sendMessage({
-      toPhoneNumber: recipient,
-      messageType: "interactive",
-      interactive: {
-        type: "product",
-        catalogId,
-        productRetailerId: input.confirmedProductRetailerId,
-      },
-      commandContext: {
-        commandId: messageKey,
-        idempotencyKey: messageKey,
-        attempt: 1,
-        timeoutMs: 10_000,
-        traceId: messageKey,
-      },
+    const provider = createMetaWhatsAppProviderFromEnv(runtime);
+    const indexed = await sendMetaProductCardWhenIndexed({
+      productRetailerId: input.confirmedProductRetailerId,
+      send: async (attempt) => await provider.sendMessage({
+        toPhoneNumber: recipient,
+        messageType: "interactive",
+        interactive: {
+          type: "product",
+          catalogId,
+          productRetailerId: input.confirmedProductRetailerId,
+        },
+        commandContext: {
+          commandId: messageKey,
+          idempotencyKey: messageKey,
+          attempt,
+          timeoutMs: 10_000,
+          traceId: messageKey,
+        },
+      }),
     });
     const after = await assertCommerceCountsUnchanged(db, before, "product-card send");
 
@@ -89,7 +93,9 @@ async function runCanary(runtime: RuntimeEnv, input: CanaryOptions) {
       productRetailerIdHash: hash(input.confirmedProductRetailerId),
       recipientHash: hash(recipient),
       providerBatchHandleHashes: synced.handles.map(hash),
-      providerMessageIdHash: hash(delivery.providerMessageId),
+      providerMessageIdHash: hash(indexed.delivery.providerMessageId),
+      productIndexAttempts: indexed.attempts,
+      productIndexWaitMs: indexed.waitedMs,
       catalogueItemsUpdated: 1,
       productCardsSent: 1,
       commerceWritesUnchanged: true,

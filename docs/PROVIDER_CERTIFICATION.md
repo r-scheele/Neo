@@ -161,7 +161,7 @@ npm run meta:product-card:canary -- \
   --confirm-recipient=<configured-test-phone>
 ```
 
-This is a designated SKU canary, not certification and not permission to bulk-sync the catalogue. The operator must inspect the newly sent card on the physical device and record whether the visible description begins with `Sold by {seller}`.
+This is a designated SKU canary, not certification and not permission to bulk-sync the catalogue. After Meta accepts the catalogue batch, the command retries only the exact `131009` product-not-indexed response for that retailer ID, with bounded backoff for up to ten minutes; every other provider error fails immediately. It never re-uploads the item during that wait. The operator must inspect the newly sent card on the physical device and record whether the visible description begins with `Sold by {seller}`.
 
 The logistics fixture must be a protected JSON file declaring `live: true`, the exact `environment` and selected `provider`, a non-secret label, canonical Nigerian pickup/delivery contacts and addresses, `totalValue` in NGN minor units, and `weightKg`. The quote canary hashes the fixture and provider reference in evidence and never persists the addresses. It cannot book a shipment: neither current adapter exposes a cancellation contract that could prove cleanup after a booking. An approved booking, callback, cancellation, and reconciliation drill therefore remains operator-run and operator-reviewed.
 
