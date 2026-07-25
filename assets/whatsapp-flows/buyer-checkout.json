@@ -209,21 +209,35 @@
     {
       "id": "ADDRESS",
       "title": "Delivery address",
-      "data": { "flow_session_id": { "type": "string", "__example__": "session-1" } },
+      "data": {
+        "flow_session_id": { "type": "string", "__example__": "session-1" },
+        "recipient_name": { "type": "string", "__example__": "Ada Buyer" },
+        "line1": { "type": "string", "__example__": "63 Berry Street" },
+        "line2": { "type": "string", "__example__": "" },
+        "city": { "type": "string", "__example__": "Lekki" },
+        "state": { "type": "string", "__example__": "Lagos" },
+        "country": { "type": "string", "__example__": "Nigeria" },
+        "landmark": { "type": "string", "__example__": "" },
+        "delivery_instructions": { "type": "string", "__example__": "" },
+        "delivery_window": { "type": "string", "__example__": "earliest_available" },
+        "remembered_checkout_note": { "type": "string", "__example__": "Your last delivery details are ready. Review them and continue, or edit anything that changed." }
+      },
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextCaption", "text": "Delivery · Step 1 of 4" },
+          { "type": "TextCaption", "text": "Checkout · Step 1 of 4" },
           { "type": "TextHeading", "text": "Where should this order be delivered?" },
-          { "type": "TextInput", "name": "recipient_name", "label": "Recipient name", "required": true },
-          { "type": "TextInput", "name": "line1", "label": "Street address", "required": true },
-          { "type": "TextInput", "name": "city", "label": "City or area", "required": true },
-          { "type": "TextInput", "name": "state", "label": "State", "required": true },
+          { "type": "TextCaption", "text": "${data.remembered_checkout_note}" },
+          { "type": "TextInput", "name": "recipient_name", "label": "Recipient name", "required": true, "init-value": "${data.recipient_name}" },
+          { "type": "TextInput", "name": "line1", "label": "Street address", "required": true, "init-value": "${data.line1}" },
+          { "type": "TextInput", "name": "city", "label": "City or area", "required": true, "init-value": "${data.city}" },
+          { "type": "TextInput", "name": "state", "label": "State", "required": true, "init-value": "${data.state}" },
           {
             "type": "Dropdown",
             "name": "delivery_window",
             "label": "Preferred delivery time",
             "required": true,
+            "init-value": "${data.delivery_window}",
             "data-source": [
               { "id": "earliest_available", "title": "Earliest available" },
               { "id": "morning", "title": "Morning (8am-12pm)" },
@@ -231,12 +245,12 @@
               { "id": "evening", "title": "Evening (5pm-8pm)" }
             ]
           },
-          { "type": "TextInput", "name": "line2", "label": "Address line 2 (optional)" },
-          { "type": "TextInput", "name": "landmark", "label": "Landmark (optional)" },
-          { "type": "TextArea", "name": "delivery_instructions", "label": "Delivery instructions (optional)" },
+          { "type": "TextInput", "name": "line2", "label": "Address line 2 (optional)", "init-value": "${data.line2}" },
+          { "type": "TextInput", "name": "landmark", "label": "Landmark (optional)", "init-value": "${data.landmark}" },
+          { "type": "TextArea", "name": "delivery_instructions", "label": "Delivery instructions (optional)", "init-value": "${data.delivery_instructions}" },
           {
             "type": "Footer",
-            "label": "Get delivery quote",
+            "label": "Continue",
             "on-click-action": {
               "name": "data_exchange",
               "payload": {
@@ -272,13 +286,13 @@
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextCaption", "text": "Delivery · Step 2 of 4" },
+          { "type": "TextCaption", "text": "Checkout · Step 2 of 4" },
           { "type": "TextHeading", "text": "${data.delivery_summary}" },
           { "type": "TextBody", "text": "${data.delivery_service_summary}" },
           { "type": "TextCaption", "text": "${data.quote_notice_summary}" },
           { "type": "TextCaption", "text": "Use the back arrow to change the address." },
           {
-            "type": "Footer", "label": "Use this quote",
+            "type": "Footer", "label": "Continue",
             "on-click-action": { "name": "data_exchange", "payload": {
               "recipient_name": "${data.recipient_name}", "line1": "${data.line1}", "line2": "${data.line2}", "city": "${data.city}", "state": "${data.state}",
               "country": "${data.country}", "landmark": "${data.landmark}", "delivery_instructions": "${data.delivery_instructions}", "delivery_window": "${data.delivery_window}"
@@ -308,10 +322,10 @@
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextCaption", "text": "Delivery · Step 3 of 4" },
+          { "type": "TextCaption", "text": "Checkout · Step 3 of 4" },
           { "type": "TextHeading", "text": "How would you like to pay?" },
           { "type": "TextBody", "text": "Bank transfer selected" },
-          { "type": "TextCaption", "text": "Never enter your PIN, OTP, card details, or bank login here. Neo sends the temporary provider account after order confirmation." },
+          { "type": "TextCaption", "text": "Never enter your PIN, OTP, card details, or bank login here. Neo sends the temporary provider account after you tap Pay Now in chat." },
           {
             "type": "Footer", "label": "Continue",
             "on-click-action": { "name": "data_exchange", "payload": {
@@ -352,7 +366,7 @@
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextCaption", "text": "Delivery · Step 4 of 4" },
+          { "type": "TextCaption", "text": "Checkout · Step 4 of 4" },
           { "type": "TextHeading", "text": "Review your checkout" },
           { "type": "TextSubheading", "text": "Items" },
           { "type": "TextCaption", "text": "${data.shop_summary}" },
@@ -365,9 +379,9 @@
           { "type": "TextBody", "text": "${data.payment_summary}" },
           { "type": "TextCaption", "text": "Total" },
           { "type": "TextHeading", "text": "${data.total_summary}" },
-          { "type": "TextCaption", "text": "This does not place your order. You’ll confirm the exact order in chat next." },
+          { "type": "TextCaption", "text": "This does not place your order. You’ll review the full summary in chat, then choose Pay Now, Edit Checkout, or Cancel." },
           {
-            "type": "Footer", "label": "Continue to confirmation",
+            "type": "Footer", "label": "Review in WhatsApp",
             "on-click-action": { "name": "complete", "payload": {
               "flow_token": "${data.flow_token}", "flow_type": "buyer_checkout", "flow_key": "buyer_checkout", "flow_version": "1", "screen": "REVIEW",
               "flow_session_id": "${data.flow_session_id}", "store_id": "${data.store_id}", "items_json": "${data.items_json}",

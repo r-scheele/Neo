@@ -116,6 +116,7 @@ export type BuyerCheckoutFlowState = {
   selectedStoreId?: string;
   items: BuyerCheckoutFlowCartItem[];
   recoveryItems?: BuyerCheckoutFlowCartItem[];
+  checkoutDraftActionId?: string;
   quote?: {
     provider: LogisticsProviderName;
     providerReference: string;

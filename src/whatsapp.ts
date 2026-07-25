@@ -150,6 +150,7 @@ import {
   type WhatsAppFlowSubjectType,
 } from "./whatsapp-flow-contracts";
 import {
+  BuyerCheckoutFlowError,
   completeBuyerCheckoutFlowSession,
   createBuyerCheckoutFlowSession,
   validateBuyerCheckoutFlowCompletion,
@@ -351,6 +352,7 @@ type BuyerDiscoveryMetadata = {
     items?: Array<{ retailerId: string; variantId: string; quantity: number }>;
   };
   pendingActionId?: string;
+  checkoutDraftActionId?: string;
   pendingGroupDealCode?: string;
   pendingLocation?: { latitude: number; longitude: number; name?: string; address?: string };
   mixedCartRecovery?: {
@@ -1332,6 +1334,7 @@ export async function ingestWhatsAppWebhook(
   const sellerEntryRequested = isSellerEntryRequest(event.body);
   const selectedCategory = selectedBuyerCategory(event.body ?? "");
   const checkoutRetryRequested = isCheckoutRetryRequest(event.body ?? "");
+  const checkoutEditActionId = parsePendingCheckoutEditActionId(event.body);
   const buyerItemTrackingRequested = isBuyerItemTrackingRequest(event.body);
   const lexicalSupportRequested = !requestedPostPurchaseOperation && isHumanSupportRequest(event.body);
   const existingSupportCase = existingSession ? await openSupportCaseForSession(db, existingSession.id) : undefined;
@@ -1355,7 +1358,7 @@ export async function ingestWhatsAppWebhook(
     planned = groundSellerEntryPlan(planningSession);
   } else if (selectedCategory) {
     planned = groundSelectedCategoryPlan(selectedCategory);
-  } else if (checkoutRetryRequested) {
+  } else if (checkoutRetryRequested || checkoutEditActionId) {
     planned = groundCheckoutRetryPlan();
   } else {
     try {
@@ -1387,10 +1390,12 @@ export async function ingestWhatsAppWebhook(
       && (event.messageType === "image" || event.messageType === "document"),
   );
   const trackedReviewOrder = existingSession && ratingFromReview(event.body)
-    ? readChatMetadata(existingSession).orderTracking?.orderNumber
+    ? orderNumberFromTrackingRequest(event.body) ?? readChatMetadata(existingSession).orderTracking?.orderNumber
     : undefined;
   let plan = nativePaymentReceipt || nativeCheckoutLocation
     ? groundBuyerPaymentMethodPlan(planned)
+    : checkoutEditActionId
+      ? groundBuyerCheckoutActionPlan(planned, "cart")
     : pendingOrderConfirmation
     ? groundBuyerCheckoutActionPlan(planned, "confirm")
     : pendingGroupDealConfirmation
@@ -2725,7 +2730,7 @@ export async function ingestWhatsAppWebhook(
             ? { ...metadata.buyerDiscovery, step: "confirm", pendingActionId: openCheckout.id }
             : { step: "confirm", recommendations: [], pendingActionId: openCheckout.id },
         };
-        const prefix = "This checkout is still waiting for its action-specific choice. Use Continue to pay or Cancel below before closing the shopping goal; I made no changes.";
+        const prefix = "This checkout is still waiting for your choice. Use Pay Now, Edit Checkout, or Cancel below before closing the shopping goal; I made no changes.";
         if (input.assistantGroundedResponseEnabled) {
           responseComposition = composeGroundedWorkflowResponse({
             purpose: "checkout_confirmation",
@@ -3513,26 +3518,6 @@ async function selectedBuyerRecommendation(db: AppDatabase, discovery: BuyerDisc
     ?? await buyerRecommendationForVariant(db, discovery.selectedVariantId);
 }
 
-async function ensureSellerOrderCreatedNotification(
-  db: AppDatabase,
-  input: { buyerPhoneNumber: string; order: OrderRecord; provider: WhatsAppProvider; now: string },
-): Promise<MessageEventRecord | undefined> {
-  const merchant = await getMerchant(db, input.order.merchantId);
-  if (digits(merchant.whatsappNumber) === digits(input.buyerPhoneNumber)) return undefined;
-  const owner = await getUser(db, merchant.ownerUserId);
-  const body = sellerOrderCreatedBody(input.order);
-  const sellerSession = await getOrCreateWhatsAppSession(db, merchant.whatsappNumber, input.now);
-  if (await existingOutboundMessageByBody(db, sellerSession.id, body)) return undefined;
-  const message = await insertOutboundWhatsAppMessage(db, sellerSession, input.provider, sellerOrderCreatedMessage(body), input.now);
-  await db.execute(
-    `UPDATE chat_sessions
-     SET user_id = $1, role_context = 'seller', current_intent = 'seller_orders', state = 'seller_order_created', last_message_at = $2
-     WHERE id = $3`,
-    [owner.id, input.now, sellerSession.id],
-  );
-  return message;
-}
-
 async function ensureBuyerOrderMilestoneNotification(
   db: AppDatabase,
   input: { order: OrderRecord; action: SellerOrderActionIntent; provider: WhatsAppProvider; now: string },
@@ -3565,7 +3550,7 @@ export async function ensureWhatsAppShipmentMilestone(
   const body = {
     picked_up: "Your order is on the way.",
     in_transit: "Your order is on the way.",
-    delivered: "Your order has been delivered.",
+    delivered: "Your order has been delivered.\n\nHow would you rate it? Choose 1 to 5 stars, or get help.",
     failed: "Your delivery needs attention. We’re checking it now.",
     returned: "Your delivery needs attention. We’re checking it now.",
   }[input.shipmentStatus];
@@ -3574,11 +3559,30 @@ export async function ensureWhatsAppShipmentMilestone(
   const buyer = await getUser(db, input.order.buyerId);
   const buyerSession = await getOrCreateWhatsAppSession(db, buyer.phoneNumber, now);
   if (await existingOutboundMessageByBody(db, buyerSession.id, body)) return undefined;
+  const content = input.shipmentStatus === "delivered"
+    ? interactiveList(body, "Review or get help", [
+      {
+        title: "Rate this order",
+        rows: [5, 4, 3, 2, 1].map((rating) => ({
+          id: `${rating} stars for ${input.order.orderNumber}`,
+          title: `${rating} ${rating === 1 ? "star" : "stars"}`,
+          description: rating === 5 ? "Excellent" : rating === 4 ? "Good" : rating === 3 ? "Okay" : rating === 2 ? "Poor" : "Very poor",
+        })),
+      },
+      {
+        title: "Order help",
+        rows: [
+          { id: `Track order ${input.order.orderNumber}`, title: "Track order" },
+          { id: "Get help", title: "Get help" },
+        ],
+      },
+    ])
+    : interactiveButtons(body, [{ id: `Track order ${input.order.orderNumber}`, title: "Track order" }]);
   return await insertOutboundWhatsAppMessage(
     db,
     buyerSession,
     input.provider,
-    interactiveButtons(body, [{ id: `Track order ${input.order.orderNumber}`, title: "Track order" }]),
+    content,
     now,
   );
 }
@@ -4803,6 +4807,70 @@ async function advanceBuyerDiscovery(
     }
   }
 
+  const checkoutEditActionId = parsePendingCheckoutEditActionId(answer);
+  if (checkoutEditActionId) {
+    try {
+      const action = await getPendingAction<PendingPlaceOrderPayload>(db, checkoutEditActionId);
+      if (action.actionType !== "place_order"
+        || action.status !== "awaiting_confirmation"
+        || action.chatSessionId !== input.session.id
+        || action.actorUserId !== input.user.id) {
+        throw new PendingActionError("not_open", "That checkout review is no longer available.");
+      }
+      const items = pendingOrderItems(action.payload);
+      const recommendations: BuyerRecommendation[] = [];
+      for (const item of items) {
+        const recommendation = await buyerRecommendationForVariant(db, item.productVariantId);
+        if (!recommendation) throw new PendingActionError("tampered", `${item.productTitle} is no longer available.`);
+        recommendations.push(recommendation);
+      }
+      const cartId = action.payload.cartId;
+      if (!cartId) throw new PendingActionError("tampered", "Checkout cart id is missing.");
+      const cartVersion = action.payload.cartVersion;
+      if (cartVersion === undefined) throw new PendingActionError("tampered", "Checkout cart version is missing.");
+      const pendingCatalogOrder = {
+        cartId,
+        cartVersion,
+        catalogId: input.metaCatalogId ?? "neo",
+        retailerId: items[0]!.productVariantId,
+        variantId: items[0]!.productVariantId,
+        quantity: items[0]!.quantity,
+        items: items.map((item) => ({ retailerId: item.productVariantId, variantId: item.productVariantId, quantity: item.quantity })),
+      };
+      const description = items.length === 1
+        ? `${items[0]!.quantity} × ${items[0]!.productTitle}`
+        : `${items.reduce((total, item) => total + item.quantity, 0)} units across ${items.length} products`;
+      const flow = await sendBuyerCheckoutFlowLaunch(db, input, existing?.query ?? items[0]!.productTitle, recommendations, {
+        body: `Edit your saved checkout for ${description}. Delivery, payment method, and review stay together in one Flow.`,
+        buttonText: "Checkout",
+        checkoutItems: items.map((item) => ({ productVariantId: item.productVariantId, quantity: item.quantity })),
+        checkoutDraftActionId: action.id,
+        failureFallback: checkoutFlowFailureFallbackMessage(description),
+      });
+      if (!flow) throw new PendingActionError("not_open", "Checkout is temporarily unavailable.");
+      await cancelPendingAction(db, { actionId: action.id, chatSessionId: input.session.id, actorUserId: input.user.id, now: input.now });
+      return {
+        buyerDiscovery: {
+          ...(existing ?? { step: "address" as const }),
+          step: "address",
+          recommendations,
+          selectedProductId: recommendations[0]!.productId,
+          selectedVariantId: recommendations[0]!.variantId,
+          pendingCatalogOrder,
+          pendingActionId: undefined,
+          checkoutDraftActionId: action.id,
+        },
+        state: "buyer_checkout_details_pending",
+        outboundMessage: flow,
+        recommendations,
+        selectedRecommendation: recommendations[0],
+      };
+    } catch (error) {
+      if (!(error instanceof PendingActionError) && !(error instanceof BuyerCheckoutFlowError)) throw error;
+      return pendingActionRecoveryReply(db, input, existing, "That checkout review is no longer available. Resume the current cart to review fresh delivery and payment details.");
+    }
+  }
+
   const confirmation = parsePendingActionConfirmation(answer);
   if (confirmation) {
     return advancePendingOrderConfirmation(db, input, existing, confirmation);
@@ -4822,7 +4890,9 @@ async function advanceBuyerDiscovery(
         body,
       });
       return {
-        buyerDiscovery: existing ? { ...existing, step: "selected", pendingActionId: undefined, pendingCatalogOrder: undefined } : { step: "results", recommendations: [] },
+        buyerDiscovery: existing
+          ? { ...existing, step: "selected", pendingActionId: undefined, pendingCatalogOrder: undefined, checkoutDraftActionId: undefined }
+          : { step: "results", recommendations: [] },
         state: "buyer_order_cancelled",
         outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
         recommendations: existing?.recommendations,
@@ -4849,7 +4919,7 @@ async function advanceBuyerDiscovery(
       payload: input.event.flowResponse,
       now: input.now,
     });
-    const prefix = "Bank transfer selected. Review the exact order and use the action-specific confirmation below. Neo will send the provider's temporary account here after confirmation.";
+    const prefix = "Bank transfer selected. Review the exact checkout below. Neo will send the provider's temporary account here only after you tap Pay Now.";
     const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
       purpose: "checkout_confirmation",
       groundedFacts: [pendingCheckoutResponseFact(action, "payment_method_selected")],
@@ -4950,7 +5020,7 @@ async function advanceBuyerDiscovery(
         recommendations: existing?.recommendations,
       };
     }
-    if (!input.addressFlowId) {
+    if (input.buyerCheckoutFlowEnabled || !input.addressFlowId) {
       const body = "Address capture is temporarily unavailable, so I cannot stage this group-deal participation. Nothing was created.";
       return {
         buyerDiscovery: existing ?? { step: "results", recommendations: [] },
@@ -5190,7 +5260,7 @@ async function advanceBuyerDiscovery(
       }),
     });
     const cart = mutated.value;
-    if (!input.addressFlowId) {
+    if (input.buyerCheckoutFlowEnabled || !input.addressFlowId) {
       return {
         buyerDiscovery: { ...existing, mixedCartRecovery: undefined },
         state: "buyer_address_flow_unavailable",
@@ -5611,26 +5681,6 @@ async function advanceBuyerDiscovery(
     const { retailerId, quantity, selected } = resolved[0]!;
     const recommendations = resolved.map((item) => item.selected);
     const resultMetadata = existing ?? { step: "results" as const, recommendations };
-    if (!input.addressFlowId) {
-      const body = "Delivery address capture is temporarily unavailable. Please try again shortly.";
-      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
-        purpose: "checkout_recovery",
-        groundedFacts: [{ source: "runtime", sourceId: "delivery_address_flow", kind: "address_flow_unavailable", value: { cartId: cart.id, cartVersion: cart.version } }],
-        recovery: "resume_checkout",
-        nextStep: "retry_checkout",
-        surface: "text",
-        body,
-      });
-      return {
-        buyerDiscovery: resultMetadata,
-        state: "buyer_address_flow_unavailable",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
-        recommendations: resultMetadata.recommendations,
-        cart,
-        toolExecutions: [mutated.execution],
-        responseComposition,
-      };
-    }
     const pendingCatalogOrder = {
       cartId: cart.id,
       cartVersion: cart.version,
@@ -5644,6 +5694,70 @@ async function advanceBuyerDiscovery(
     const cartDescription = cart.items.length === 1
       ? `${quantity} × ${selected.title}`
       : `${itemCount} units across ${cart.items.length} products`;
+    const checkoutMetadata: BuyerDiscoveryMetadata = {
+      ...resultMetadata,
+      recommendations,
+      step: "address",
+      selectedProductId: selected.productId,
+      selectedVariantId: selected.variantId,
+      pendingCatalogOrder,
+      pendingActionId: undefined,
+      checkoutDraftActionId: undefined,
+    };
+    const unifiedCheckoutBody = `Your cart is saved: ${cartDescription}. Complete delivery, payment method, and review in one checkout.`;
+    const unifiedCheckout = await sendBuyerCheckoutFlowLaunch(
+      db,
+      input,
+      existing?.query ?? selected.title,
+      recommendations,
+      {
+        body: unifiedCheckoutBody,
+        buttonText: "Checkout",
+        checkoutItems: pendingCatalogOrder.items.map((item) => ({ productVariantId: item.variantId, quantity: item.quantity })),
+        failureFallback: checkoutFlowFailureFallbackMessage(cartDescription),
+      },
+    );
+    if (unifiedCheckout) {
+      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+        purpose: "checkout_address_required",
+        groundedFacts: [{ source: "tool", sourceId: "update_buyer_cart", kind: "buyer_cart", value: mutated.execution.result }],
+        recovery: "resume_checkout",
+        nextStep: "open_buyer_checkout_flow",
+        surface: "flow",
+        body: unifiedCheckoutBody,
+      });
+      return {
+        buyerDiscovery: checkoutMetadata,
+        state: "buyer_checkout_details_pending",
+        outboundMessage: unifiedCheckout,
+        recommendations,
+        selectedRecommendation: selected,
+        cart,
+        toolExecutions: [mutated.execution],
+        responseComposition,
+      };
+    }
+    if (input.buyerCheckoutFlowEnabled || !input.addressFlowId) {
+      const body = "Checkout is temporarily unavailable, but your cart is saved. Resume checkout or get help.";
+      const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
+        purpose: "checkout_recovery",
+        groundedFacts: [{ source: "runtime", sourceId: "buyer_checkout_flow", kind: "checkout_flow_unavailable", value: { cartId: cart.id, cartVersion: cart.version } }],
+        recovery: "resume_checkout",
+        nextStep: "retry_checkout",
+        surface: "buttons",
+        body,
+      });
+      return {
+        buyerDiscovery: checkoutMetadata,
+        state: "buyer_checkout_flow_unavailable",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, checkoutFlowFailureFallbackMessage(cartDescription), input.now),
+        recommendations,
+        selectedRecommendation: selected,
+        cart,
+        toolExecutions: [mutated.execution],
+        responseComposition,
+      };
+    }
     const body = `Your cart has ${cartDescription}. Add the delivery address to continue.`;
     const deliveryFailureFallback = addressFlowFailureFallbackMessage(cartDescription);
     const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
@@ -5655,7 +5769,7 @@ async function advanceBuyerDiscovery(
       body,
     });
     return {
-      buyerDiscovery: { ...resultMetadata, recommendations, step: "address", selectedProductId: selected.productId, selectedVariantId: selected.variantId, pendingCatalogOrder },
+      buyerDiscovery: checkoutMetadata,
       state: "buyer_order_address_pending",
       outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, whatsappFlowMessage(
         responseComposition?.body ?? body,
@@ -5900,16 +6014,38 @@ async function advanceBuyerDiscovery(
     };
   }
 
-  if (isCheckoutRetryRequest(answer ?? "") && selected) {
-    const flowBody = `Your selection is saved: ${selected.title} at ${formatNaira(selected.price)}. Continue securely inside WhatsApp.`;
-    const flow = await sendBuyerCheckoutFlowLaunch(db, input, existing?.query ?? selected.title, [selected], {
+  if ((isCheckoutRetryRequest(answer ?? "") || (input.buyerCheckoutFlowEnabled && isCartSubmissionFollowUp(answer))) && selected) {
+    const pendingItems = existing?.pendingCatalogOrder?.items?.map((item) => ({ productVariantId: item.variantId, quantity: item.quantity }))
+      ?? (existing?.pendingCatalogOrder ? [{ productVariantId: existing.pendingCatalogOrder.variantId, quantity: existing.pendingCatalogOrder.quantity }] : undefined);
+    const retryRecommendations = pendingItems?.length
+      ? (await Promise.all(pendingItems.map((item) => buyerRecommendationForVariant(db, item.productVariantId))))
+        .filter((recommendation): recommendation is BuyerRecommendation => Boolean(recommendation))
+      : [selected];
+    const hasCurrentCart = Boolean(pendingItems?.length && retryRecommendations.length === pendingItems.length);
+    const description = hasCurrentCart
+      ? pendingItems!.length === 1
+        ? `${pendingItems![0]!.quantity} × ${retryRecommendations[0]!.title}`
+        : `${pendingItems!.reduce((total, item) => total + item.quantity, 0)} units across ${pendingItems!.length} products`
+      : selected.title;
+    const flowBody = hasCurrentCart
+      ? `Your cart is saved: ${description}. Resume delivery, payment method, and review in one checkout.`
+      : `Your selection is saved: ${selected.title} at ${formatNaira(selected.price)}. Continue securely inside WhatsApp.`;
+    const flow = await sendBuyerCheckoutFlowLaunch(db, input, existing?.query ?? selected.title, retryRecommendations, {
       body: flowBody,
-      recoveryItems: [{ productVariantId: selected.variantId, quantity: 1 }],
-      failureFallback: buyerCheckoutRetryMessage(selected),
+      buttonText: hasCurrentCart ? "Checkout" : undefined,
+      ...(hasCurrentCart
+        ? { checkoutItems: pendingItems, checkoutDraftActionId: existing?.checkoutDraftActionId }
+        : { recoveryItems: [{ productVariantId: selected.variantId, quantity: 1 }] }),
+      failureFallback: hasCurrentCart ? checkoutFlowFailureFallbackMessage(description) : buyerCheckoutRetryMessage(selected),
     });
     if (flow) {
       return {
-        buyerDiscovery: { ...existing, step: "selected", selectedProductId: selected.productId, selectedVariantId: selected.variantId },
+        buyerDiscovery: {
+          ...existing,
+          step: hasCurrentCart ? "address" : "selected",
+          selectedProductId: selected.productId,
+          selectedVariantId: selected.variantId,
+        },
         state: "buyer_checkout_details_pending",
         outboundMessage: flow,
         recommendations: existing?.recommendations ?? [selected],
@@ -5919,7 +6055,13 @@ async function advanceBuyerDiscovery(
     return {
       buyerDiscovery: existing ?? { step: "selected", recommendations: [selected], selectedProductId: selected.productId, selectedVariantId: selected.variantId },
       state: "buyer_checkout_flow_unavailable",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerCheckoutRetryMessage(selected), input.now),
+      outboundMessage: await insertOutboundWhatsAppMessage(
+        db,
+        input.session,
+        input.provider,
+        hasCurrentCart ? checkoutFlowFailureFallbackMessage(description) : buyerCheckoutRetryMessage(selected),
+        input.now,
+      ),
       recommendations: existing?.recommendations ?? [selected],
       selectedRecommendation: selected,
     };
@@ -6801,12 +6943,6 @@ async function advancePendingOrderConfirmation(
       body: responseBodyForContent(paymentContent),
     });
     const buyerOutboundMessage = await insertOutboundWhatsAppMessage(db, input.session, input.provider, paymentContent, input.now);
-    await ensureSellerOrderCreatedNotification(db, {
-      buyerPhoneNumber: input.user.phoneNumber,
-      order,
-      provider: input.provider,
-      now: input.now,
-    });
     return {
       buyerDiscovery: {
         ...(existing ?? { recommendations: [selected] }),
@@ -6820,6 +6956,7 @@ async function advancePendingOrderConfirmation(
         paymentExpiresAt,
         pendingActionId: undefined,
         pendingCatalogOrder: undefined,
+        checkoutDraftActionId: undefined,
       },
       state: "buyer_order_payment_pending",
       outboundMessage: buyerOutboundMessage,
@@ -6869,12 +7006,23 @@ function pendingOrderSummary(payload: PendingPlaceOrderPayload): string {
   const address = [payload.stagedAddress.line1, payload.stagedAddress.city, payload.stagedAddress.state].join(", ");
   const itemLines = pendingOrderItems(payload).map((item) => `${item.quantity} × ${item.productTitle}: ${formatNaira(item.unitPrice * item.quantity)}`);
   return [
+    "🛒 Order summary",
+    "",
     ...itemLines,
     ...(itemLines.length > 1 ? [`Items subtotal: ${formatNaira(payload.subtotal)}`] : []),
-    `Delivery: ${payload.deliveryQuote.provider} · ${payload.deliveryQuote.service} · ${payload.deliveryQuote.promisedDeliveryWindow} · ${formatNaira(payload.deliveryFee)}`,
+    "",
+    "Delivery",
+    `${payload.deliveryQuote.service} · ${payload.deliveryQuote.promisedDeliveryWindow}`,
+    formatNaira(payload.deliveryFee),
+    "",
     `Deliver to: ${payload.stagedAddress.recipientName}, ${address}`,
+    "",
+    "Payment",
+    "Bank transfer",
+    "",
     `Total: ${formatNaira(payload.total)} ${payload.currency}`,
-    `Quote expires ${formatPendingActionExpiry(payload.expiresAt)}. No address, stock reservation, pending order, or payment exists until you use Continue to pay below.`,
+    `Quote expires ${formatPendingActionExpiry(payload.expiresAt)}.`,
+    "No order, stock reservation, or payment request exists until you tap Pay Now.",
   ].join("\n");
 }
 
@@ -6897,7 +7045,8 @@ function pendingOrderConfirmationBody(action: PendingActionRecord<PendingPlaceOr
 function pendingOrderConfirmationMessage(action: PendingActionRecord<PendingPlaceOrderPayload>, prefix?: string, composedBody?: string): WhatsAppOutboundMessageContent {
   const body = composedBody ?? pendingOrderConfirmationBody(action, prefix);
   return interactiveButtons(body, [
-    { id: pendingActionConfirmationId(action), title: "Continue to pay" },
+    { id: pendingActionConfirmationId(action), title: "Pay Now" },
+    { id: `edit_checkout:${action.id}`, title: "Edit Checkout" },
     { id: pendingActionCancellationId(action), title: "Cancel" },
   ]);
 }
@@ -8609,7 +8758,7 @@ function hasActiveGreetingWorkflow(session: ChatSessionRecord, metadata: ChatMet
 function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: ChatMetadata): WhatsAppOutboundMessageContent {
   const discovery = metadata.buyerDiscovery;
   const body = session.state === "buyer_order_payment_pending" && discovery?.orderNumber
-    ? `Welcome back. You were paying for order ${discovery.orderNumber}. Payment is still pending.`
+    ? `Welcome back. Order ${discovery.orderNumber} is awaiting payment.`
     : discovery?.query
       ? `Welcome back. You were looking for ${discovery.query}. Current results will be refreshed before you continue.`
       : "Welcome back. Your unfinished shopping task is still available and will be refreshed before you continue.";
@@ -10730,7 +10879,7 @@ function groundBuyerPaymentMethodPlan(plan: ConversationPlan): ConversationPlan 
     missingInformation: [],
     requiresConfirmation: false,
     confirmationProvided: false,
-    responsePlan: "Stage only the signed payment-method choice, then render the exact checkout authorization exposed as Continue to pay.",
+    responsePlan: "Stage only the signed payment-method choice, then render the exact checkout authorization exposed as Pay Now, Edit Checkout, or Cancel.",
     semanticDelta: undefined,
   };
 }
@@ -11163,6 +11312,10 @@ function selectedBuyerCategory(body: string): string | undefined {
 
 function isCheckoutRetryRequest(body: string): boolean {
   return /^(?:retry|continue|resume)(?:\s+(?:the|my))?\s+checkout$/i.test(body.trim());
+}
+
+function parsePendingCheckoutEditActionId(body: string | undefined): string | undefined {
+  return body?.trim().match(/^edit_checkout:([0-9a-f-]{36})$/i)?.[1];
 }
 
 function isBuyerDiscoveryFlowRequest(body: string): boolean {
@@ -12207,6 +12360,7 @@ function titleCase(value: string): string {
 }
 
 function statusLabel(value: string): string {
+  if (value === "awaiting_payment" || value === "payment_pending") return "Awaiting payment";
   return titleCase(value.replace(/_/g, " "));
 }
 
@@ -12645,7 +12799,10 @@ async function sendBuyerCheckoutFlowLaunch(
   recommendations: BuyerRecommendation[],
   options: {
     body?: string;
+    buttonText?: string;
     recoveryItems?: Array<{ productVariantId: string; quantity: number }>;
+    checkoutItems?: Array<{ productVariantId: string; quantity: number }>;
+    checkoutDraftActionId?: string;
     failureFallback?: WhatsAppOutboundMessageContent;
   } = {},
 ): Promise<MessageEventRecord | undefined> {
@@ -12658,12 +12815,14 @@ async function sendBuyerCheckoutFlowLaunch(
     tokenSecret: input.flowTokenSecret,
     initialFilters: buyerCheckoutFiltersFromConversation(input.commerceState),
     ...(options.recoveryItems?.length ? { recoveryItems: options.recoveryItems } : {}),
+    ...(options.checkoutItems?.length ? { checkoutItems: options.checkoutItems } : {}),
+    ...(options.checkoutDraftActionId ? { checkoutDraftActionId: options.checkoutDraftActionId } : {}),
     now: input.now,
   });
   const message = options.body ?? `I found ${launch.matchCount} in-stock ${launch.matchCount === 1 ? "match" : "matches"} for “${query}” from ${launch.sellerCount} Neo ${launch.sellerCount === 1 ? "seller" : "sellers"}.`;
   const flowMessage = whatsappDataExchangeFlowMessage(
     message,
-    "View options",
+    options.buttonText ?? "View options",
     input.buyerCheckoutFlowId,
     launch.flowToken,
     launch.startScreen,
@@ -13252,13 +13411,6 @@ function sellerPaymentConfirmationMessage(body: string): WhatsAppOutboundMessage
   ]);
 }
 
-function sellerOrderCreatedMessage(body: string): WhatsAppOutboundMessageContent {
-  return interactiveButtons(body, [
-    { id: "View orders", title: "View orders" },
-    { id: "Add product", title: "Add product" },
-  ]);
-}
-
 function sellerOrdersRecoveryMessage(): WhatsAppOutboundMessageContent {
   return interactiveButtons("Choose an order from the list or refresh it.", [
     { id: "View orders", title: "Refresh orders" },
@@ -13499,7 +13651,7 @@ function paymentInstructionMessage(recommendation: BuyerRecommendation, order: O
 }
 
 function paymentInitializationQueuedMessage(order: OrderRecord): WhatsAppOutboundMessageContent {
-  return `Payment is required to complete checkout ${order.orderNumber}. Neo is preparing a temporary bank-transfer account through the selected provider. We will send the verified account and exact amount here; do not pay any account sent elsewhere. Your order will be confirmed after the provider confirms payment.`;
+  return `Order ${order.orderNumber} is awaiting payment. Neo is preparing a temporary bank-transfer account through the selected provider. We will send the verified account and exact amount here; do not pay any account sent elsewhere. Your order will be confirmed after the provider confirms payment.`;
 }
 
 function repeatPaymentInstructionMessage(order: OrderRecord, payment: PaymentRecord): WhatsAppOutboundMessageContent {
@@ -13566,6 +13718,7 @@ function ratingFromReview(body: string | undefined): number | undefined {
 }
 
 function reviewComment(body: string | undefined): string | undefined {
+  if (/^\s*[1-5]\s*stars?\s+for\s+NEO-\d{8}-[A-Z0-9]+\s*$/i.test(body ?? "")) return undefined;
   const comment = body?.replace(/\b[1-5]\s*(?:\/\s*5|stars?)[.!,:;-]*\s*/i, "").trim();
   return comment || undefined;
 }
@@ -13889,6 +14042,16 @@ function addressFlowFailureFallbackMessage(cartDescription: string): WhatsAppOut
   };
 }
 
+function checkoutFlowFailureFallbackMessage(cartDescription: string): WhatsAppOutboundMessageContent {
+  return interactiveButtons(
+    `Checkout couldn't open.\n\nYour cart is saved: ${cartDescription}.`,
+    [
+      { id: "Resume checkout", title: "Resume Checkout" },
+      { id: "Get help", title: "Get Help" },
+    ],
+  );
+}
+
 function whatsappDataExchangeFlowMessage(body: string, buttonText: string, flowId: string, flowToken: string, screen: string, footerText?: string): WhatsAppOutboundMessageContent {
   return {
     messageType: "interactive",
@@ -14173,7 +14336,7 @@ function paymentExpiry(now: string): string {
 function paymentInstructionBody(recommendation: BuyerRecommendation, order: OrderRecord, payment: PaymentRecord, expiresAt: string): string {
   if (payment.checkoutUrl) {
     return [
-      `Payment is required to complete checkout ${order.orderNumber}.`,
+      `Order ${order.orderNumber} is awaiting payment.`,
       `We’re waiting for your payment of ${formatNaira(payment.amount)}.`,
       `Checkout: ${order.orderNumber}. ${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
       `Pay through Neo's secure checkout before ${formatPaymentExpiry(expiresAt)}.`,
@@ -14182,7 +14345,7 @@ function paymentInstructionBody(recommendation: BuyerRecommendation, order: Orde
   }
 
   return [
-    `Payment is required to complete checkout ${order.orderNumber}.`,
+    `Order ${order.orderNumber} is awaiting payment.`,
     `We’re waiting for your payment of ${formatNaira(payment.amount)}.`,
     `Checkout: ${order.orderNumber}. ${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
     `Pay by bank transfer before ${formatPaymentExpiry(expiresAt)}.`,
@@ -14209,12 +14372,6 @@ function repeatPaymentInstructionBody(order: OrderRecord, payment: PaymentRecord
 
 function paymentConfirmationBody(order: OrderRecord, payment: PaymentRecord): string {
   return `Payment confirmed. We received ${formatNaira(payment.amount)} for checkout ${order.orderNumber}.\nYour order ${order.orderNumber} is now confirmed. We’ll update you when the seller accepts it.`;
-}
-
-function sellerOrderCreatedBody(order: OrderRecord): string {
-  const itemCount = order.items.reduce((total, item) => total + item.quantity, 0);
-  const itemSummary = order.items.slice(0, 3).map((item) => `${item.quantity} × ${item.titleSnapshot}`).join(", ");
-  return `New Neo order ${order.orderNumber} was created for ${itemSummary}${order.items.length > 3 ? ` and ${order.items.length - 3} more` : ""} (${itemCount} ${itemCount === 1 ? "item" : "items"}). Payment is still pending. Do not prepare or dispatch it until Neo confirms payment.`;
 }
 
 function sellerPaymentConfirmationBody(order: OrderRecord, payment: PaymentRecord): string {

@@ -5,6 +5,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { processBuyerCheckoutFlowRequest } from "../src/buyer-checkout-flow";
 import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant, publishProduct, type CatalogueSearchResult } from "../src/catalog";
 import { createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, merchantForOwner, storeForMerchant } from "../src/commerce";
 import { createCreatorProfile } from "../src/creators";
@@ -1352,7 +1353,7 @@ test("returning to an active checkout shows one refreshed recap with continue an
     });
     const continuedButtons = (continued.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
     assert.equal(continued.session.state, "buyer_order_confirmation_pending");
-    assert.deepEqual(continuedButtons.map((button) => button.title), ["Continue to pay", "Cancel"]);
+    assert.deepEqual(continuedButtons.map((button) => button.title), ["Pay Now", "Edit Checkout", "Cancel"]);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, countsBefore.orders);
 
     const cancelled = await fixture.ingest({
@@ -3220,7 +3221,7 @@ test("native catalog cart stages address and quote until its one-time action is 
 
     const completed = await ingest({ eventId: "native-confirm", providerMessageId: "native-confirm", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: confirmationId });
     assert.equal(completed.session.state, "buyer_order_payment_pending");
-    assert.match(completed.outboundMessage?.body ?? "", /Payment is required to complete checkout NEO-/i);
+    assert.match(completed.outboundMessage?.body ?? "", /Order NEO-.* is awaiting payment/i);
     assert.match(completed.outboundMessage?.body ?? "", /preparing a temporary bank-transfer account/i);
     assert.match(completed.outboundMessage?.body ?? "", /order will be confirmed after the provider confirms payment/i);
     assert.doesNotMatch(completed.outboundMessage?.body ?? "", /order .* is now confirmed|order .* has been confirmed|processed successfully/i);
@@ -3273,9 +3274,7 @@ test("native catalog cart stages address and quote until its one-time action is 
        WHERE sessions.phone_number = $1 AND messages.direction = 'outbound' AND messages.body LIKE $2`,
       [owner.phoneNumber, `New Neo order ${completed.order?.orderNumber}%`],
     );
-    assert.equal(sellerOrderCreatedMessages.length, 1);
-    assert.match(sellerOrderCreatedMessages[0]?.body ?? "", /Payment is still pending/i);
-    assert.match(sellerOrderCreatedMessages[0]?.body ?? "", /Do not prepare or dispatch/i);
+    assert.equal(sellerOrderCreatedMessages.length, 0);
 
     const replay = await ingest({ eventId: "native-confirm-replay", providerMessageId: "native-confirm-replay", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: confirmationId });
     assert.equal(replay.order, undefined);
@@ -3289,7 +3288,7 @@ test("native catalog cart stages address and quote until its one-time action is 
        JOIN chat_sessions sessions ON sessions.id = messages.chat_session_id
        WHERE sessions.phone_number = $1 AND messages.direction = 'outbound' AND messages.body LIKE $2`,
       [owner.phoneNumber, `New Neo order ${completed.order?.orderNumber}%`],
-    ))?.count, 1);
+    ))?.count, 0);
     const replayDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [replay.message.id]);
     assert.ok(replayDecision);
     assert.deepEqual((JSON.parse(replayDecision.tool_results_json) as { missing: string[] }).missing, ["create_order", "initiate_payment"]);
@@ -3823,7 +3822,7 @@ test("confirmed checkout queues real-provider initialization even when direct de
     assert.equal(providerCalls, 0);
     assert.ok(confirmed.order && confirmed.payment);
     assert.match(confirmed.payment.providerReference, /^outbox:/);
-    assert.match(confirmed.outboundMessage?.body ?? "", /Payment is required to complete checkout NEO-/i);
+    assert.match(confirmed.outboundMessage?.body ?? "", /Order NEO-.* is awaiting payment/i);
     assert.match(confirmed.outboundMessage?.body ?? "", /preparing a temporary bank-transfer account/i);
     assert.match(confirmed.outboundMessage?.body ?? "", /order will be confirmed after the provider confirms payment/i);
     assert.doesNotMatch(confirmed.outboundMessage?.body ?? "", /order .* is now confirmed|processed successfully/i);
@@ -5203,28 +5202,35 @@ test("buyer can leave a verified review after tracking a delivered order", async
       await transitionOrderStatus(db, ordered.order.id, status, actor);
     }
 
-    const tracked = await ingestMockWhatsApp(db, "wa-event-review-track-1", `Track order ${ordered.order.orderNumber}`, "+2348022222222", {
-      intent: "order_tracking",
-      roleContext: "buyer",
-      assistantDialoguePolicyEnabled: true,
-      assistantGroundedResponseEnabled: true,
+    const delivered = await ensureWhatsAppShipmentMilestone(db, {
+      order: await getOrder(db, ordered.order.id),
+      shipmentStatus: "delivered",
+      provider: mockWhatsAppProvider,
+      now: "2026-07-22T16:00:00.000Z",
     });
-    assert.equal(tracked.session.state, "order_tracking_shared");
-    const reviewed = await ingestMockWhatsApp(db, "wa-event-review-rate-1", "5 stars. Comfortable chair and delivery was on time.", "+2348022222222", {
+    const reviewRows = (delivered?.rawPayload as { interactive?: { sections?: Array<{ rows: Array<{ id: string; title: string }> }> } } | undefined)?.interactive?.sections?.flatMap((section) => section.rows) ?? [];
+    assert.match(delivered?.body ?? "", /How would you rate it/i);
+    assert.deepEqual(reviewRows.slice(0, 5).map((row) => row.title), ["5 stars", "4 stars", "3 stars", "2 stars", "1 star"]);
+    assert.deepEqual(reviewRows.slice(5).map((row) => row.title), ["Track order", "Get help"]);
+    const fiveStars = reviewRows[0];
+    assert.ok(fiveStars);
+    const reviewed = await ingestMockWhatsApp(db, "wa-event-review-rate-1", fiveStars.id, "+2348022222222", {
       intent: "order_tracking",
       roleContext: "buyer",
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
+      messageType: "interactive",
     });
 
-    assert.equal(reviewed.session.state, "order_review_recorded");
+    assert.equal(reviewed.session.state, "order_review_recorded", reviewed.outboundMessage?.body ?? "Review response was missing.");
     assert.equal((await reviewForOrder(db, ordered.order.id))?.rating, 5);
+    assert.equal((await reviewForOrder(db, ordered.order.id))?.comment, undefined);
     assert.match(reviewed.outboundMessage?.body ?? "", /5-star verified review/i);
     const reviewedDecision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>("SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [reviewed.message.id]);
     assert.match(reviewedDecision?.tool_results_json ?? "", /\"tool\":\"create_review\"/);
     assert.equal((JSON.parse(reviewedDecision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "order_review_result");
 
-    const repeated = await ingestMockWhatsApp(db, "wa-event-review-rate-repeat", "5 stars. Comfortable chair and delivery was on time.", "+2348022222222", {
+    const repeated = await ingestMockWhatsApp(db, "wa-event-review-rate-repeat", fiveStars.id, "+2348022222222", {
       intent: "order_tracking",
       roleContext: "buyer",
       assistantDialoguePolicyEnabled: true,
@@ -5358,7 +5364,7 @@ test("buyer purchase history is available without retention flags and shows item
     assert.match(history.outboundMessage?.body ?? "", /purchases and their current status/i);
     const historyPayload = JSON.stringify(history.outboundMessage?.rawPayload);
     assert.match(historyPayload, /Lagos glow wig/i);
-    assert.match(historyPayload, /Payment pending/i);
+    assert.match(historyPayload, /Awaiting payment/i);
     assert.match(historyPayload, new RegExp(ordered.order.orderNumber));
     assert.match(historyPayload, new RegExp(`Track order ${ordered.order.orderNumber}`));
     const decision = await db.queryOne<{ required_tools_json: string; tool_results_json: string }>(
@@ -6867,7 +6873,7 @@ test("buyer goal abandonment waits for the bound checkout cancellation and prese
       "SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1",
       [blocked.message.id],
     ))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "checkout_confirmation");
-    assert.match(blocked.outboundMessage?.body ?? "", /Use Continue to pay or Cancel below before closing/i);
+    assert.match(blocked.outboundMessage?.body ?? "", /Use Pay Now, Edit Checkout, or Cancel below before closing/i);
     assert.match(JSON.stringify(blocked.outboundMessage?.rawPayload), /dismiss_checkout/);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [staged.action!.id]))?.status, "awaiting_confirmation");
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM conversation_shadow_goals WHERE id = $1", [goal.id]))?.status, "active");
@@ -6920,6 +6926,56 @@ test("buyer goal abandonment waits for the bound checkout cancellation and prese
     ))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "goal_terminal_unavailable");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, before.orders);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, before.payments);
+  });
+});
+
+test("Edit Checkout reopens the unified Flow with staged details and cancels the superseded authorization without creating an order", async () => {
+  await withWhatsAppDb(async (db) => {
+    const fixture = await stageNativeCheckout(db);
+    assert.ok(fixture.action);
+    const rawBody = JSON.stringify({
+      eventId: "edit-unified-checkout",
+      providerMessageId: "edit-unified-checkout",
+      fromPhoneNumber: fixture.buyerPhone,
+      messageType: "interactive",
+      body: `edit_checkout:${fixture.action.id}`,
+    });
+    const edited = await ingestWhatsAppWebhook(db, {
+      rawBody,
+      signature: createMockWhatsAppSignature(rawBody),
+      provider: mockWhatsAppProvider,
+      conversationPlanner: testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer" }),
+      metaCatalogId: "safety-catalog",
+      buyerCheckoutFlowEnabled: true,
+      buyerCheckoutFlowId: "buyer-checkout-flow-id",
+      identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
+    });
+    const flow = edited.outboundMessage?.rawPayload as {
+      interactive?: { type?: string; buttonText?: string; flowToken?: string; screen?: string; flowAction?: string };
+    };
+    assert.equal(edited.session.state, "buyer_checkout_details_pending");
+    assert.equal(flow.interactive?.type, "flow");
+    assert.equal(flow.interactive?.buttonText, "Checkout");
+    assert.equal(flow.interactive?.screen, "ADDRESS");
+    assert.equal(flow.interactive?.flowAction, "data_exchange");
+    assert.match(edited.outboundMessage?.body ?? "", /Edit your saved checkout/i);
+    assert.equal(
+      (await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [fixture.action.id]))?.status,
+      "cancelled",
+    );
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger WHERE type = 'order_reserved'"))?.count, 0);
+
+    const address = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "INIT", flow_token: flow.interactive!.flowToken, data: {} },
+      tokenSecret: ACTION_REPLAY_ATTESTATION_KEY,
+    });
+    assert.equal(address.screen, "ADDRESS");
+    assert.equal(address.data.recipient_name, "Ada Buyer");
+    assert.equal(address.data.line1, "1 Buyer Street");
+    assert.equal(address.data.city, "Lekki");
+    assert.equal(address.data.state, "Lagos");
   });
 });
 

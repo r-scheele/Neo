@@ -74,11 +74,13 @@ export async function readBuyerCheckoutOffers(
     });
   const enriched = await enrichOffers(db, results);
   const facets = offerFacets(enriched);
-  const filtered = enriched.filter((offer) => {
-    if (input.filters.brand && normalize(offer.brand) !== normalize(input.filters.brand)) return false;
-    if (input.filters.location && normalize(offer.location) !== normalize(input.filters.location)) return false;
-    return true;
-  });
+  const filtered = input.recoveryItems?.length
+    ? enriched
+    : enriched.filter((offer) => {
+      if (input.filters.brand && normalize(offer.brand) !== normalize(input.filters.brand)) return false;
+      if (input.filters.location && normalize(offer.location) !== normalize(input.filters.location)) return false;
+      return true;
+    });
   return { offers: sortOffers(filtered, input.filters.sort), facets };
 }
 

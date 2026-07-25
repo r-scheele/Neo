@@ -274,6 +274,9 @@ test("buyer_checkout Flow chooses a shop before building a multi-item cart and s
       tokenSecret: TOKEN_SECRET,
     });
     assert.equal(address.screen, "ADDRESS");
+    assert.equal(address.data.recipient_name, "");
+    assert.equal(address.data.delivery_window, "earliest_available");
+    assert.match(String(address.data.remembered_checkout_note), /prefill them on your next checkout/i);
 
     const delivery = await processBuyerCheckoutFlowRequest(db, {
       request: {
@@ -420,6 +423,170 @@ test("mixed native-cart recovery enters buyer_checkout with shop groups and crea
   });
 });
 
+test("a valid native cart opens the unified checkout at ADDRESS and Resume Checkout preserves the exact cart", async () => {
+  await withCheckoutDb(async (db) => {
+    const [fixture] = await createMultiShopFixtures(db, {
+      shopNames: ["Native Cart Shop"],
+      productsPerShop: 2,
+      productTitle: (_shopIndex, itemIndex) => `Native Cart Product ${itemIndex + 1}`,
+    });
+    assert.ok(fixture);
+    const now = new Date().toISOString();
+    for (const variant of fixture.variants) {
+      await db.execute(
+        `INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at)
+         VALUES ($1, 'native-unified-catalog', $2, $3, 'synced', $4, $5, $6)`,
+        [variant.id, variant.sku, `fingerprint-${variant.sku}`, now, now, now],
+      );
+    }
+    const planner: ConversationPlanner = {
+      name: "native-unified-checkout-test",
+      plan: () => ({
+        intent: "buyer_discovery", roleContext: "buyer", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0,
+        needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "test",
+      }),
+    };
+    const phone = "+2348022222570";
+    const deliveredMessages: WhatsAppOutboundMessage[] = [];
+    const provider: WhatsAppProvider = {
+      ...mockWhatsAppProvider,
+      sendMessage(message) {
+        deliveredMessages.push(message);
+        return mockWhatsAppProvider.sendMessage(message);
+      },
+    };
+    const ingest = async (event: Record<string, unknown>) => {
+      const rawBody = JSON.stringify(event);
+      return await ingestWhatsAppWebhook(db, {
+        rawBody,
+        signature: createMockWhatsAppSignature(rawBody),
+        provider,
+        conversationPlanner: planner,
+        metaCatalogId: "native-unified-catalog",
+        buyerCheckoutFlowEnabled: true,
+        buyerCheckoutFlowId: "buyer-checkout-flow-id",
+        identityHashSecret: TOKEN_SECRET,
+      });
+    };
+    await ingest({
+      eventId: "native-unified-search",
+      providerMessageId: "native-unified-search",
+      fromPhoneNumber: phone,
+      messageType: "text",
+      body: "Native Cart Product",
+    });
+    const cart = await ingest({
+      eventId: "native-unified-cart",
+      providerMessageId: "native-unified-cart",
+      fromPhoneNumber: phone,
+      messageType: "order",
+      body: "catalog order",
+      catalogOrder: {
+        catalogId: "native-unified-catalog",
+        items: [
+          { retailerId: fixture.variants[0]!.sku, quantity: 2 },
+          { retailerId: fixture.variants[1]!.sku, quantity: 1 },
+        ],
+      },
+    });
+    const flow = cart.outboundMessage?.rawPayload as {
+      interactive?: { type?: string; buttonText?: string; flowId?: string; flowToken?: string; screen?: string; flowAction?: string };
+    };
+    assert.equal(cart.session.state, "buyer_checkout_details_pending");
+    assert.equal(flow.interactive?.type, "flow");
+    assert.equal(flow.interactive?.buttonText, "Checkout");
+    assert.equal(flow.interactive?.flowId, "buyer-checkout-flow-id");
+    assert.equal(flow.interactive?.screen, "ADDRESS");
+    assert.equal(flow.interactive?.flowAction, "data_exchange");
+    assert.match(cart.outboundMessage?.body ?? "", /delivery, payment method, and review in one checkout/i);
+    const fallback = deliveredMessages.at(-1)?.deliveryFailureFallback;
+    assert.match(fallback?.body ?? "", /Checkout couldn't open/i);
+    assert.match(fallback?.body ?? "", /Your cart is saved/i);
+    assert.deepEqual(
+      fallback?.interactive?.type === "button" ? fallback.interactive.buttons.map((button) => button.title) : [],
+      ["Resume Checkout", "Get Help"],
+    );
+    const initial = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "INIT", flow_token: flow.interactive!.flowToken, data: {} },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(initial.screen, "ADDRESS");
+    assert.equal(initial.data.recipient_name, "");
+    assert.match(String(initial.data.remembered_checkout_note), /prefill them on your next checkout/i);
+    const state = await db.queryOne<{ state_redacted_json: string }>(
+      "SELECT state_redacted_json FROM whatsapp_flow_sessions WHERE chat_session_id = $1 AND status = 'open'",
+      [cart.session.id],
+    );
+    assert.deepEqual(
+      (JSON.parse(state!.state_redacted_json).items as Array<{ productVariantId: string; quantity: number }>)
+        .sort((left, right) => left.productVariantId.localeCompare(right.productVariantId)),
+      [
+        { productVariantId: fixture.variants[0]!.id, quantity: 2 },
+        { productVariantId: fixture.variants[1]!.id, quantity: 1 },
+      ].sort((left, right) => left.productVariantId.localeCompare(right.productVariantId)),
+    );
+    assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 0, payments: 0, pendingActions: 0, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
+
+    const resumed = await ingest({
+      eventId: "native-unified-resume",
+      providerMessageId: "native-unified-resume",
+      fromPhoneNumber: phone,
+      messageType: "interactive",
+      body: "Resume checkout",
+    });
+    const resumedFlow = resumed.outboundMessage?.rawPayload as { interactive?: { flowToken?: string; screen?: string; buttonText?: string } };
+    assert.equal(resumedFlow.interactive?.screen, "ADDRESS");
+    assert.equal(resumedFlow.interactive?.buttonText, "Checkout");
+    assert.notEqual(resumedFlow.interactive?.flowToken, flow.interactive?.flowToken);
+    assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 0, payments: 0, pendingActions: 0, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
+
+    const unavailableOptions = {
+      provider,
+      conversationPlanner: planner,
+      metaCatalogId: "native-unified-catalog",
+      buyerCheckoutFlowEnabled: true,
+      addressFlowId: "legacy-address-flow-id",
+      identityHashSecret: TOKEN_SECRET,
+    };
+    const unavailableSearchRawBody = JSON.stringify({
+      eventId: "native-unified-unavailable-search",
+      providerMessageId: "native-unified-unavailable-search",
+      fromPhoneNumber: "+2348022222571",
+      messageType: "text",
+      body: "Native Cart Product",
+    });
+    await ingestWhatsAppWebhook(db, {
+      rawBody: unavailableSearchRawBody,
+      signature: createMockWhatsAppSignature(unavailableSearchRawBody),
+      ...unavailableOptions,
+    });
+    const unavailableRawBody = JSON.stringify({
+      eventId: "native-unified-unavailable",
+      providerMessageId: "native-unified-unavailable",
+      fromPhoneNumber: "+2348022222571",
+      messageType: "order",
+      body: "catalog order",
+      catalogOrder: {
+        catalogId: "native-unified-catalog",
+        items: [{ retailerId: fixture.variants[0]!.sku, quantity: 1 }],
+      },
+    });
+    const unavailable = await ingestWhatsAppWebhook(db, {
+      rawBody: unavailableRawBody,
+      signature: createMockWhatsAppSignature(unavailableRawBody),
+      ...unavailableOptions,
+    });
+    const unavailableInteractive = (unavailable.outboundMessage?.rawPayload as {
+      interactive?: { type?: string; buttons?: Array<{ title: string }> };
+    }).interactive;
+    assert.equal(unavailable.session.state, "buyer_checkout_flow_unavailable");
+    assert.equal(unavailableInteractive?.type, "button");
+    assert.deepEqual(unavailableInteractive?.buttons?.map((button) => button.title), ["Resume Checkout", "Get Help"]);
+    assert.doesNotMatch(unavailable.outboundMessage?.body ?? "", /address|delivery form/i);
+    assert.deepEqual(await commerceWriteCounts(db), { carts: 2, orders: 0, payments: 0, pendingActions: 0, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
+  });
+});
+
 test("WhatsApp recommendations show the product list first and open buyer_checkout only for comparison or mixed-cart recovery", async () => {
   await withCheckoutDb(async (db) => {
     const fixtures = await createMultiShopFixtures(db, {
@@ -541,7 +708,7 @@ test("WhatsApp recommendations show the product list first and open buyer_checko
   });
 });
 
-test("buyer_checkout completion stages checkout authorization and creates one pending order and payment only after the bound continue action", async () => {
+test("buyer_checkout completion returns a full WhatsApp review and creates one awaiting-payment order only after Pay Now", async () => {
   await withCheckoutDb(async (db) => {
     const fixtures = await createMultiShopFixtures(db);
     const planner: ConversationPlanner = {
@@ -610,9 +777,11 @@ test("buyer_checkout completion stages checkout authorization and creates one pe
       eventId: "buyer-flow-complete-submit", providerMessageId: "buyer-flow-complete-submit", fromPhoneNumber: phone, messageType: "interactive", body: "flow completed", flowResponse: completion,
     });
     assert.equal(staged.session.state, "buyer_order_confirmation_pending");
-    assert.match(staged.outboundMessage?.body ?? "", /Continue to pay/i);
+    assert.match(staged.outboundMessage?.body ?? "", /Order summary/i);
+    assert.match(staged.outboundMessage?.body ?? "", /Delivery[\s\S]*Payment[\s\S]*Total/i);
+    assert.match(staged.outboundMessage?.body ?? "", /No order, stock reservation, or payment request exists until you tap Pay Now/i);
     const stagedButtons = (staged.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? [];
-    assert.deepEqual(stagedButtons.map((button) => button.title), ["Continue to pay", "Cancel"]);
+    assert.deepEqual(stagedButtons.map((button) => button.title), ["Pay Now", "Edit Checkout", "Cancel"]);
     assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 0, payments: 0, pendingActions: 1, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
     const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'");
     assert.ok(action);
@@ -625,6 +794,25 @@ test("buyer_checkout completion stages checkout authorization and creates one pe
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inventory_ledger WHERE type = 'order_reserved'"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM shipments"))?.count, 0);
+
+    const remembered = await createBuyerCheckoutFlowSession(db, {
+      actorUserId: search.session.userId!,
+      chatSessionId: search.session.id,
+      query: target.products[0]!.title,
+      checkoutItems: [{ productVariantId: target.variants[0]!.id, quantity: 1 }],
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(remembered.startScreen, "ADDRESS");
+    const rememberedAddress = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "INIT", flow_token: remembered.flowToken, data: {} },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(rememberedAddress.data.recipient_name, "Ada Buyer");
+    assert.equal(rememberedAddress.data.line1, "1 Buyer Street");
+    assert.equal(rememberedAddress.data.city, "Lekki");
+    assert.equal(rememberedAddress.data.state, "Lagos");
+    assert.equal(rememberedAddress.data.delivery_window, "earliest_available");
+    assert.match(String(rememberedAddress.data.remembered_checkout_note), /last delivery details are ready/i);
   });
 });
 

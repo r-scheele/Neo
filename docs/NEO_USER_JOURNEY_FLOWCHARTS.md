@@ -33,7 +33,7 @@ flowchart TD
     B7Q -- Change address --> B6
     B7Q -- Accept --> B8["8. Choose payment"]
     B8 --> B9["9. Review checkout"]
-    B9 --> B10["10. Continue to payment"]
+    B9 --> B10["10. Review and choose whether to pay"]
     B10 --> B10Q{"Current price, stock, address, and quote?"}
     B10Q -- Changed --> B11["11. Important detail changed"] --> B9
     B10Q -- Current --> B12["12. Pay"]

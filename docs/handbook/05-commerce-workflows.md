@@ -56,17 +56,18 @@ Cart review, address entry, delivery quote, order creation, and payment are dist
 
 ### Neo’s solution
 
-Neo maintains a buyer-owned, versioned, one-store cart. The buyer reviews address, current delivery quote, payment method, and the full total before a separate `Continue to pay` action.
+Neo maintains a buyer-owned, versioned, one-store cart. One `Checkout` CTA opens a single native Flow for address, a fresh delivery quote, payment method, and review. Known delivery details and preferences are prefilled from the buyer's latest confirmed checkout. Returning to WhatsApp renders the full summary with `Pay Now`, `Edit Checkout`, and `Cancel`.
 
 ```mermaid
 flowchart LR
     Search --> Offer["Select offer"]
     Offer --> Cart["One-store cart"]
-    Cart --> Address["Delivery details"]
-    Address --> Quote["Current quote"]
+    Cart --> Checkout["One Checkout Flow"]
+    Checkout --> Address["Address"]
+    Address --> Quote["Fresh delivery quote"]
     Quote --> Method["Payment method"]
-    Method --> Review["Review only"]
-    Review --> Confirm["Continue to pay"]
+    Method --> Review["Review in WhatsApp"]
+    Review --> Confirm["Pay Now"]
     Confirm --> Pending["Payment-pending order"]
 ```
 

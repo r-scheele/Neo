@@ -11,7 +11,7 @@ import {
 } from "./buyer-checkout-offers";
 import { getMerchant } from "./commerce";
 import type { AppDatabase } from "./db";
-import type { PendingDeliveryQuote, StagedDeliveryAddress } from "./pending-actions";
+import { getPendingAction, type PendingDeliveryQuote, type PendingPlaceOrderPayload, type StagedDeliveryAddress } from "./pending-actions";
 import { quotePendingOrderDelivery, type LogisticsProvider } from "./shipments";
 import {
   BUYER_CHECKOUT_FLOW_CONTRACT,
@@ -107,23 +107,43 @@ export async function createBuyerCheckoutFlowSession(
     tokenSecret: string;
     initialFilters?: Partial<BuyerCheckoutDiscoveryFilters>;
     recoveryItems?: BuyerCheckoutFlowCartItem[];
+    checkoutItems?: BuyerCheckoutFlowCartItem[];
+    checkoutDraftActionId?: string;
     now?: string;
   },
 ): Promise<BuyerCheckoutFlowLaunch> {
   const now = input.now ?? new Date().toISOString();
   const expiresAt = new Date(Date.parse(now) + BUYER_CHECKOUT_FLOW_CONTRACT.tokenTtlSeconds * 1_000).toISOString();
   const id = randomUUID();
+  const checkoutItems = input.checkoutItems?.length ? normalizeItems(input.checkoutItems) : [];
+  const recoveryItems = input.recoveryItems?.length
+    ? normalizeItems(input.recoveryItems)
+    : checkoutItems.length
+      ? checkoutItems
+      : undefined;
   const state: BuyerCheckoutFlowState = {
     query: normalizedText(input.query, 240),
     filters: mergeInitialFilters(input.query, input.initialFilters),
-    items: [],
-    ...(input.recoveryItems?.length ? { recoveryItems: normalizeItems(input.recoveryItems) } : {}),
+    items: checkoutItems,
+    ...(recoveryItems ? { recoveryItems } : {}),
+    ...(input.checkoutDraftActionId ? { checkoutDraftActionId: input.checkoutDraftActionId } : {}),
   };
   const offerRead = await currentOffers(db, state);
   if (offerRead.offers.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "No current in-stock products are available for this checkout Flow.");
   const storeIds = unique(offerRead.offers.map((offer) => offer.storeId));
   let startScreen: BuyerCheckoutFlowScreen;
-  if (state.recoveryItems?.length) {
+  if (checkoutItems.length) {
+    if (offerRead.offers.length !== checkoutItems.length) throw new BuyerCheckoutFlowError("stale_catalogue", "At least one cart item is no longer available for checkout.");
+    for (const item of checkoutItems) {
+      const offer = offerRead.offers.find((candidate) => candidate.id === item.productVariantId);
+      if (!offer || offer.availableForSale < item.quantity) {
+        throw new BuyerCheckoutFlowError("stale_catalogue", "At least one cart item no longer has the requested quantity available.");
+      }
+    }
+    if (storeIds.length !== 1) throw new BuyerCheckoutFlowError("invalid_data", "A checkout cart must contain products from one shop.");
+    state.selectedStoreId = storeIds[0];
+    startScreen = "ADDRESS";
+  } else if (state.recoveryItems?.length) {
     startScreen = storeIds.length === 1 ? "PRODUCTS" : "SHOP";
     if (storeIds.length === 1) state.selectedStoreId = storeIds[0];
   } else if (offerRead.offers.length === 1) {
@@ -320,7 +340,7 @@ export async function processBuyerCheckoutFlowRequest(
     }
     if (action !== "checkout" || session.state.items.length === 0) throw new BuyerCheckoutFlowError("invalid_data", "Choose at least one product before checkout.");
     session = await updateSession(db, session, session.state, "ADDRESS", "open", undefined, input.now);
-    return { screen: "ADDRESS", data: { flow_session_id: session.id } };
+    return await addressResponse(db, session);
   }
   if (screen === "ADDRESS") {
     if (!input.logisticsProvider) throw new BuyerCheckoutFlowError("quote_unavailable", "A current courier quote is unavailable.");
@@ -454,6 +474,7 @@ async function requireCurrentDiscoveryState(db: AppDatabase, session: BuyerCheck
 }
 
 async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, imageAllowedHosts?: string[]): Promise<BuyerCheckoutFlowEndpointResponse> {
+  if (session.currentScreen === "ADDRESS") return await addressResponse(db, session);
   const offerRead = await currentOffers(db, session.state);
   if (session.currentScreen === "FILTERS") return filtersResponse(session.state, offerRead.facets);
   if (session.currentScreen === "OFFERS") return offersResponse(offerRead.offers, session);
@@ -467,6 +488,83 @@ async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSessio
     return productsResponse(results.filter((result) => result.storeId === selectedStoreId), next, next.state.items.length > 0);
   }
   return { screen: "SHOP", data: { query: session.state.query, shop_label: shopLabel(session.state.query), shops, shop_warning: "" } };
+}
+
+async function addressResponse(db: AppDatabase, session: BuyerCheckoutFlowSession): Promise<BuyerCheckoutFlowEndpointResponse> {
+  await currentSessionItems(db, session);
+  const remembered = await rememberedCheckoutAddress(db, session);
+  return {
+    screen: "ADDRESS",
+    data: {
+      flow_session_id: session.id,
+      recipient_name: remembered?.recipientName ?? "",
+      line1: remembered?.line1 ?? "",
+      line2: remembered?.line2 ?? "",
+      city: remembered?.city ?? "",
+      state: remembered?.state ?? "",
+      country: remembered?.country ?? "Nigeria",
+      landmark: remembered?.landmark ?? "",
+      delivery_instructions: remembered?.deliveryInstructions ?? "",
+      delivery_window: remembered?.preferredDeliveryWindow ?? "earliest_available",
+      remembered_checkout_note: remembered
+        ? "Your last delivery details are ready. Review them and continue, or edit anything that changed."
+        : "Add your delivery details once. Neo can prefill them on your next checkout.",
+    },
+  };
+}
+
+async function rememberedCheckoutAddress(db: AppDatabase, session: BuyerCheckoutFlowSession): Promise<StagedDeliveryAddress | undefined> {
+  if (session.state.checkoutDraftActionId) {
+    const action = await getPendingAction<PendingPlaceOrderPayload>(db, session.state.checkoutDraftActionId);
+    if (action.actionType === "place_order"
+      && action.actorUserId === session.actorUserId
+      && action.chatSessionId === session.chatSessionId) {
+      return action.payload.stagedAddress;
+    }
+  }
+
+  const row = await db.queryOne<{
+    recipient_name: string;
+    phone_number: string;
+    line_1: string;
+    line_2: string | null;
+    city: string;
+    state: string;
+    country: string;
+    landmark: string | null;
+    latitude: number | null;
+    longitude: number | null;
+    delivery_instructions: string | null;
+    preferred_delivery_window: string | null;
+  }>(
+    `SELECT address.recipient_name, address.phone_number, address.line_1, address.line_2, address.city, address.state,
+            address.country, address.landmark, address.latitude, address.longitude, address.delivery_instructions,
+            address.preferred_delivery_window
+       FROM orders order_record
+       INNER JOIN addresses address ON address.id = order_record.delivery_address_id
+      WHERE order_record.buyer_id = $1
+      ORDER BY order_record.created_at DESC, order_record.id DESC
+      LIMIT 1`,
+    [session.actorUserId],
+  );
+  if (!row) return undefined;
+  const preferredDeliveryWindow = /^(?:earliest_available|morning|afternoon|evening)$/.test(row.preferred_delivery_window ?? "")
+    ? row.preferred_delivery_window as StagedDeliveryAddress["preferredDeliveryWindow"]
+    : "earliest_available";
+  return {
+    recipientName: row.recipient_name,
+    phoneNumber: row.phone_number,
+    line1: row.line_1,
+    ...(row.line_2 ? { line2: row.line_2 } : {}),
+    city: row.city,
+    state: row.state,
+    country: row.country,
+    ...(row.landmark ? { landmark: row.landmark } : {}),
+    ...(row.latitude === null ? {} : { latitude: Number(row.latitude) }),
+    ...(row.longitude === null ? {} : { longitude: Number(row.longitude) }),
+    ...(row.delivery_instructions ? { deliveryInstructions: row.delivery_instructions } : {}),
+    preferredDeliveryWindow,
+  };
 }
 
 async function backResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, current: BuyerCheckoutFlowScreen, imageAllowedHosts?: string[]): Promise<BuyerCheckoutFlowEndpointResponse> {

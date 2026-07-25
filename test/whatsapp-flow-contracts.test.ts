@@ -140,9 +140,18 @@ test("buyer-checkout Meta asset matches the signed dynamic runtime contract", ()
   assert.equal(payment?.layout.children.some((child) => child.type === "RadioButtonsGroup"), false);
   assert.equal((payment?.layout.children.find((child) => child.type === "Footer") as { label?: string } | undefined)?.label, "Continue");
   const address = asset.screens.find((screen) => screen.id === "ADDRESS");
-  assert.equal(address?.layout.children.some((child) => child.text === "Delivery · Step 1 of 4"), true);
+  for (const [screenId, step] of [["ADDRESS", 1], ["DELIVERY", 2], ["PAYMENT", 3], ["REVIEW", 4]] as const) {
+    const checkoutScreen = asset.screens.find((screen) => screen.id === screenId);
+    assert.equal(checkoutScreen?.layout.children.some((child) => child.text === `Checkout · Step ${step} of 4`), true);
+  }
+  assert.equal((address?.layout.children.find((child) => child.type === "Footer") as { label?: string } | undefined)?.label, "Continue");
+  const delivery = asset.screens.find((screen) => screen.id === "DELIVERY");
+  assert.equal((delivery?.layout.children.find((child) => child.type === "Footer") as { label?: string } | undefined)?.label, "Continue");
+  assert.equal(address?.layout.children.find((child) => child.name === "recipient_name")?.["init-value"], "${data.recipient_name}");
+  assert.equal(address?.layout.children.find((child) => child.name === "delivery_window")?.["init-value"], "${data.delivery_window}");
   const review = asset.screens.find((screen) => screen.id === "REVIEW");
-  assert.equal(review?.layout.children.at(-2)?.text, "This does not place your order. You’ll confirm the exact order in chat next.");
+  assert.equal(review?.layout.children.at(-2)?.text, "This does not place your order. You’ll review the full summary in chat, then choose Pay Now, Edit Checkout, or Cancel.");
+  assert.equal((review?.layout.children.at(-1) as { label?: string } | undefined)?.label, "Review in WhatsApp");
   assert.doesNotMatch(assetText, /[^"\s] \$\{data\.[^}]+\}|\$\{data\.[^}]+\} [^"\s]/, "Flow copy must bind a complete dynamic value instead of mixing static text with a data reference");
   const fieldNames = asset.screens.flatMap((screen) => screen.layout.children.map((child) => String(child.name ?? ""))).filter(Boolean);
   assert.doesNotMatch(fieldNames.join(" "), /card.?number|cvv|bank.?login|\botp\b/i);

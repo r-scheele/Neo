@@ -3729,6 +3729,7 @@ function orderTrackingReplayBody(fact: OrderStatusToolFact): string {
 }
 
 function statusLabel(value: string): string {
+  if (value === "awaiting_payment" || value === "payment_pending") return "Awaiting payment";
   return value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 

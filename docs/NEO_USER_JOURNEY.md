@@ -44,13 +44,13 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 - **Recommended writing:** **Ready:** “Your cart is ready to review.” **Mixed stores:** “Neo checks out one store at a time. Which store would you like to continue with?”
 - **Primary action:** `Continue to delivery`, `Edit cart`, or choose a store
 
-## 6. Add delivery details
+## 6. Checkout in one Flow
 
-- **Best response display:** Open a short address Flow with a visible progress label such as `Delivery · Step 1 of 4`. Prefill known details and put optional fields last.
-- **What the buyer sees:** Short form for recipient, address, city/state, landmark, delivery window, and instructions
-- **How the buyer interacts:** Complete the form, optionally share location, review entries, and continue or cancel
+- **Best response display:** One `Checkout` CTA opens one four-step Flow containing Address, Delivery, Payment Method, and Review. Prefill the buyer's most recently confirmed address, delivery window, and payment method, but always request a fresh courier quote.
+- **What the buyer sees:** One continuous mobile checkout rather than separate address, delivery, or payment tasks
+- **How the buyer interacts:** Complete or review delivery details, optionally share location, continue through the quote and payment method, review the full checkout, or cancel
 - **Recommended writing:** “Where should this order be delivered?” Then: “Add any landmark or delivery instruction that will help the rider.”
-- **Primary action:** `Get delivery quote`, `Share location`, or `Cancel`
+- **Primary action:** `Checkout`, then `Get delivery quote`, `Share location`, or `Cancel` inside the same Flow
 
 ## 7. Review delivery quote
 
@@ -72,21 +72,21 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 - **Best response display:** Show one vertical summary in this order: items, address, delivery fee, payment method, total. Put `This does not place your order` directly above the button.
 - **What the buyer sees:** Seller, products, quantities, address, delivery, payment method, and full total
-- **How the buyer interacts:** Scroll through the summary, go back to edit any section, then leave the Flow for the final `Continue to pay` boundary
+- **How the buyer interacts:** Scroll through the summary, go back to edit any section, then return to WhatsApp for the final `Pay Now`, `Edit Checkout`, or `Cancel` boundary
 - **Recommended writing:** “Please check everything below. Completing this review will not place your order.”
 - **Primary action:** `Continue`, `Back`, or `Cancel`
 
-## 10. Continue to payment
+## 10. Review and choose whether to pay
 
-- **Best response display:** Return to WhatsApp with one short final checkout summary and exactly two buttons: `Continue to pay` and `Cancel`. After the buyer continues, show the payment request—not an order-confirmed receipt. No image or extra menu.
+- **Best response display:** Return to WhatsApp with one scannable final checkout summary in this order: items, delivery service/window/fee, address, payment method, total. Show exactly three buttons: `Pay Now`, `Edit Checkout`, and `Cancel`. After `Pay Now`, show the payment request—not an order-confirmed receipt. No image or extra menu.
 - **What the buyer sees:** The current items, address, delivery quote, total, and an explicit boundary before Neo creates the payment-pending checkout
-- **How the buyer interacts:** Tap one explicit consequential button; free text cannot create the pending checkout or reserve stock
-- **Recommended writing:** **Before:** “Please check this checkout. Neo will recheck the price, stock, address, and delivery quote before asking you to pay.” **After:** “Payment is required to complete checkout {reference}.”
-- **Primary action:** `Continue to pay` or `Cancel`
+- **How the buyer interacts:** Tap `Pay Now` to create the awaiting-payment order, `Edit Checkout` to reopen the same Flow with the staged details prefilled, or `Cancel`; free text cannot create the pending checkout or reserve stock
+- **Recommended writing:** **Before:** “Please check this checkout. No order, stock reservation, or payment request exists until you tap Pay Now.” **After:** “Order {reference} is awaiting payment.”
+- **Primary action:** `Pay Now`, `Edit Checkout`, or `Cancel`
 
 ## 11. Important detail changed
 
-- **Best response display:** Show a warning first, then the old and new values on consecutive lines. Disable the old `Continue to pay` action and require a fresh review.
+- **Best response display:** Show a warning first, then the old and new values on consecutive lines. Disable the old `Pay Now` action and require a fresh review.
 - **What the buyer sees:** The old and new price, stock, quote, address, or cart detail
 - **How the buyer interacts:** Compare highlighted old/new values, accept the refreshed review, edit, or cancel
 - **Recommended writing:** “{fact} changed from {old} to {new}. Please review the updated checkout before continuing to payment.”
@@ -95,7 +95,7 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 ## 12. Pay
 
 - **Best response display:** Send one message with amount, checkout reference, and either one secure payment button or clearly grouped transfer details. Later messages show status only.
-- **What the buyer sees:** Checkout reference, amount, secure instructions, expiry, and payment state. The order is not described as confirmed yet.
+- **What the buyer sees:** Order reference, amount, secure instructions, expiry, and `Awaiting payment` state. The order exists as the single source of truth but is not described as confirmed or paid.
 - **How the buyer interacts:** Open the secure provider page or use transfer details, then return to WhatsApp for status
 - **Recommended writing:** **Awaiting:** “We’re waiting for your payment of ₦{amount}.” **Checking:** “We’re checking your payment. Please don’t pay again.”
 - **Primary action:** `Pay securely`, `Check payment`, or `Get help`
@@ -158,9 +158,9 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 ## 20. Leave a review
 
-- **Best response display:** Use five large stars, one optional comment box, and `Submit review`/`Not now`.
-- **What the buyer sees:** Rating, optional comment, product/seller, and publication note
-- **How the buyer interacts:** Select 1–5 stars, optionally type a comment, preview, and submit
+- **Best response display:** The delivered milestone includes native 1–5-star actions plus `Track order` and `Get help`. Selecting a rating submits it through the verified-order review path; a buyer can instead send a rating with an optional short comment.
+- **What the buyer sees:** Delivery confirmation, rating choices, support access, optional comment, product/seller, and publication note
+- **How the buyer interacts:** Select 1–5 stars directly from the delivered message, optionally type a comment, preview, and submit, or open support
 - **Recommended writing:** “How would you rate this order from 1 to 5?” Then: “Add a short comment if you’d like.”
 - **Primary action:** `Submit review` or `Not now`
 
