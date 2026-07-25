@@ -28,6 +28,7 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.ASSISTANT_DIALOGUE_POLICY_ENABLED, true);
   assert.equal(env.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false);
   assert.equal(env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, false);
+  assert.equal(env.SELLER_CATALOG_IMPORT_ENABLED, false);
   assert.equal(env.PRIVACY_FULFILMENT_V2_ENFORCED, true);
   assert.deepEqual(env.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS, []);
   assert.equal(isFullyMocked(env), true);
@@ -87,6 +88,26 @@ test("keeps buyer checkout Flow disabled by default and requires its signed encr
   });
   assert.equal(env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, true);
   assert.equal(env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID, "published-buyer-checkout-flow");
+});
+
+test("keeps seller catalog import disabled by default and requires protected Meta Embedded Signup configuration", () => {
+  assert.throws(
+    () => readEnv({ SELLER_CATALOG_IMPORT_ENABLED: "true" }),
+    (error) => error instanceof EnvError
+      && error.message.includes("META_APP_ID")
+      && error.message.includes("META_APP_SECRET")
+      && error.message.includes("META_EMBEDDED_SIGNUP_CONFIG_ID")
+      && error.message.includes("AUTH_SESSION_SECRET"),
+  );
+  const env = readEnv({
+    SELLER_CATALOG_IMPORT_ENABLED: "true",
+    META_APP_ID: "meta-app",
+    META_APP_SECRET: "meta-secret",
+    META_EMBEDDED_SIGNUP_CONFIG_ID: "embedded-signup",
+    AUTH_SESSION_SECRET: "catalog-token-encryption-secret",
+  });
+  assert.equal(env.SELLER_CATALOG_IMPORT_ENABLED, true);
+  assert.equal(env.META_EMBEDDED_SIGNUP_CONFIG_ID, "embedded-signup");
 });
 
 test("decodes single-line base64 Flow private keys for production secret stores", () => {

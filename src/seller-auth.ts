@@ -148,8 +148,13 @@ export function sellerSessionCookie(session: SellerSessionRecord, secret: string
   return `${SELLER_SESSION_COOKIE}=${session.id}.${sign(session.id, requireSecret(secret))}; HttpOnly; SameSite=Lax; Path=/seller; Max-Age=${maxAge}${secure}`;
 }
 
-export function sellerVerifyPath(challenge: Pick<SellerAuthChallenge, "token">): string {
-  return `/seller/verify?token=${encodeURIComponent(challenge.token)}`;
+export function sellerVerifyPath(
+  challenge: Pick<SellerAuthChallenge, "token">,
+  options: { returnTo?: "/seller/catalogue/connect" } = {},
+): string {
+  const query = new URLSearchParams({ token: challenge.token });
+  if (options.returnTo) query.set("returnTo", options.returnTo);
+  return `/seller/verify?${query.toString()}`;
 }
 
 async function activeSellerSession(db: AppDatabase, sessionId: string): Promise<SellerSessionRecord | undefined> {

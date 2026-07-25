@@ -32,9 +32,11 @@ import { createMockPayoutProvider } from "../src/payout-provider";
 import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/payout-verification";
 import { riskFlagsForMerchantContext } from "../src/risk";
 import { setBuyerNotificationConsent } from "../src/saved-intents";
+import { createSellerAuthChallenge, sellerVerifyPath } from "../src/seller-auth";
 import { createPrivacyDeletionRequest, privacyDeletionRequestForPhone } from "../src/privacy";
 import { createOrderReview, reviewForOrder } from "../src/reviews";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider, type WhatsAppProvider } from "../src/whatsapp";
+import type { SellerCatalogImportProvider } from "../src/seller-catalog-import";
 import { createShipment, processTrackingWebhook, shipmentForOrder, type LogisticsProvider } from "../src/shipments";
 import { getSupportCase, openSupportCase } from "../src/support";
 import { findPrivateUpload, productImageIdFromPath } from "../src/uploads";
@@ -2002,6 +2004,276 @@ test("seller catalogue HTTP flow cannot publish until exact final confirmation",
       });
       assert.equal(hidden.status, 303);
       assert.equal((await getProduct(db, product!.id)).status, "hidden");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller existing-shop HTTP flow authorizes, previews with zero writes, and imports drafts only after confirmation", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = await createStoreFixture(db);
+    let revokeCalls = 0;
+    const provider: SellerCatalogImportProvider = {
+      name: "mock",
+      async authorize(input) {
+        return {
+          accessToken: "test-meta-catalog-token",
+          businessId: input.businessId,
+          businessName: "Ada Meta Business",
+          whatsappBusinessAccountId: input.whatsappBusinessAccountId,
+          catalogs: [{ id: "catalog-ada", name: "Ada Existing Catalog", productCount: 3 }],
+        };
+      },
+      async listItems() {
+        return [
+          {
+            id: "meta-ready",
+            retailerId: "META-READY",
+            title: "Imported Ready Dress",
+            description: "Ready catalog item.",
+            category: "fashion",
+            imageUrl: "https://example.com/ready.jpg",
+            priceMinor: 2_500_000,
+            currency: "NGN",
+            inventory: 3,
+            availability: "in stock",
+          },
+          {
+            id: "meta-review",
+            retailerId: "META-REVIEW",
+            title: "Imported Review Dress",
+            priceMinor: 2_000_000,
+            currency: "NGN",
+          },
+          {
+            id: "meta-rejected",
+            retailerId: "META-REJECTED",
+            title: "Imported Dollar Dress",
+            priceMinor: 10_000,
+            currency: "USD",
+          },
+        ];
+      },
+      async revokeAccess() {
+        revokeCalls += 1;
+      },
+    };
+    const env: RuntimeEnv = {
+      ...testEnv,
+      SELLER_CATALOG_IMPORT_ENABLED: true,
+      META_APP_ID: "meta-app-id",
+      META_APP_SECRET: "meta-app-secret",
+      META_EMBEDDED_SIGNUP_CONFIG_ID: "embedded-signup-config",
+    };
+    const server = createAppServer({ db, env, sellerCatalogImportProvider: provider });
+
+    try {
+      const baseUrl = await listen(server);
+      const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
+      const initial = await db.queryOne<{ products: number; published: number }>(
+        "SELECT COUNT(*) AS products, COUNT(*) FILTER (WHERE status = 'published') AS published FROM products",
+      );
+      const entry = await fetch(`${baseUrl}/seller/catalogue/connect`, { headers: { cookie } });
+      const entryBody = await entry.text();
+      const csrfToken = extractCsrfToken(entryBody);
+      assert.equal(entry.status, 200);
+      assert.match(entryBody, /Bring an authorized Meta catalog into Neo/);
+      assert.match(entryBody, /Continue with Meta/);
+      assert.match(entryBody, /browser never receives or stores the resulting access token/i);
+
+      const authorized = await fetch(`${baseUrl}/seller/catalogue/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({
+          csrfToken,
+          intent: "authorize_meta",
+          authorizationCode: "embedded-code",
+          businessId: "business-ada",
+          whatsappBusinessAccountId: "waba-ada",
+        }),
+        redirect: "manual",
+      });
+      assert.equal(authorized.status, 303);
+      assert.equal(authorized.headers.get("location"), "/seller/catalogue/connect?notice=authorized");
+
+      const authorizedPage = await fetch(`${baseUrl}/seller/catalogue/connect`, { headers: { cookie } });
+      const authorizedBody = await authorizedPage.text();
+      assert.match(authorizedBody, /Ada Meta Business/);
+      assert.match(authorizedBody, /Ada Existing Catalog/);
+      const authorizedCsrf = extractCsrfToken(authorizedBody);
+      const previewed = await fetch(`${baseUrl}/seller/catalogue/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({
+          csrfToken: authorizedCsrf,
+          intent: "preview_import",
+          catalogId: "catalog-ada",
+        }),
+        redirect: "manual",
+      });
+      assert.equal(previewed.status, 303);
+      assert.equal(previewed.headers.get("location"), "/seller/catalogue/connect?notice=preview");
+      assert.deepEqual(
+        await db.queryOne<{ products: number; published: number }>(
+          "SELECT COUNT(*) AS products, COUNT(*) FILTER (WHERE status = 'published') AS published FROM products",
+        ),
+        initial,
+      );
+
+      const previewPage = await fetch(`${baseUrl}/seller/catalogue/connect`, { headers: { cookie } });
+      const previewBody = await previewPage.text();
+      const previewCsrf = extractCsrfToken(previewBody);
+      const importId = previewBody.match(/name="importId" value="([^"]+)"/)?.[1];
+      const previewDigest = previewBody.match(/name="previewDigest" value="([^"]+)"/)?.[1];
+      assert.ok(importId);
+      assert.ok(previewDigest);
+      assert.match(previewBody, /Exact import preview/);
+      assert.match(previewBody, /Imported Ready Dress/);
+      assert.match(previewBody, /Imported Review Dress/);
+      assert.match(previewBody, /Imported Dollar Dress/);
+      assert.match(previewBody, /Import 2 as drafts/);
+      assert.match(previewBody, /No Neo product, publication, or stock change has happened yet/);
+
+      const missingConfirmation = await fetch(`${baseUrl}/seller/catalogue/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken: previewCsrf, intent: "confirm_import", importId }),
+      });
+      assert.equal(missingConfirmation.status, 400);
+      assert.deepEqual(
+        await db.queryOne<{ products: number; published: number }>(
+          "SELECT COUNT(*) AS products, COUNT(*) FILTER (WHERE status = 'published') AS published FROM products",
+        ),
+        initial,
+      );
+
+      const confirmed = await fetch(`${baseUrl}/seller/catalogue/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({
+          csrfToken: previewCsrf,
+          intent: "confirm_import",
+          importId,
+          previewDigest,
+        }),
+        redirect: "manual",
+      });
+      assert.equal(confirmed.status, 303);
+      assert.equal(confirmed.headers.get("location"), "/seller/catalogue/connect?notice=imported");
+      const after = await db.queryOne<{ products: number; drafts: number; published: number }>(
+        "SELECT COUNT(*) AS products, COUNT(*) FILTER (WHERE status = 'draft') AS drafts, COUNT(*) FILTER (WHERE status = 'published') AS published FROM products",
+      );
+      assert.equal(Number(after?.products), Number(initial?.products) + 2);
+      assert.equal(Number(after?.drafts), 2);
+      assert.equal(Number(after?.published), Number(initial?.published));
+
+      const connectedPage = await fetch(`${baseUrl}/seller/catalogue/connect`, { headers: { cookie } });
+      const connectedBody = await connectedPage.text();
+      const connectedCsrf = extractCsrfToken(connectedBody);
+      assert.match(connectedBody, /Disconnect Meta business/);
+      const directDisconnect = await fetch(`${baseUrl}/seller/catalogue/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken: connectedCsrf, intent: "disconnect_meta" }),
+      });
+      assert.equal(directDisconnect.status, 400);
+      assert.equal(
+        (await db.queryOne<{ status: string }>("SELECT status FROM seller_catalog_connections"))?.status,
+        "connected",
+      );
+
+      const disconnectReview = await fetch(`${baseUrl}/seller/catalogue/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken: connectedCsrf, intent: "review_disconnect_meta" }),
+      });
+      const disconnectReviewBody = await disconnectReview.text();
+      const disconnectToken = disconnectReviewBody.match(/name="disconnectToken" value="([^"]+)"/)?.[1];
+      assert.equal(disconnectReview.status, 200);
+      assert.ok(disconnectToken);
+      assert.match(disconnectReviewBody, /permanently purge the stored access token/i);
+      assert.equal(revokeCalls, 0);
+
+      const disconnected = await fetch(`${baseUrl}/seller/catalogue/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({
+          csrfToken: connectedCsrf,
+          intent: "disconnect_meta",
+          disconnectToken,
+        }),
+        redirect: "manual",
+      });
+      assert.equal(disconnected.status, 303);
+      assert.equal(disconnected.headers.get("location"), "/seller/catalogue/connect?notice=disconnected");
+      assert.equal(revokeCalls, 1);
+      assert.deepEqual(
+        await db.queryOne<{ access_token_encrypted: string | null; access_token_hash: string | null; status: string }>(
+          "SELECT access_token_encrypted, access_token_hash, status FROM seller_catalog_connections",
+        ),
+        { access_token_encrypted: null, access_token_hash: null, status: "revoked" },
+      );
+      const disconnectedPage = await fetch(`${baseUrl}/seller/catalogue/connect?notice=disconnected`, { headers: { cookie } });
+      const disconnectedBody = await disconnectedPage.text();
+      assert.match(disconnectedBody, /Meta business disconnected/i);
+      assert.match(disconnectedBody, /Neo purged the stored access token/i);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller existing-shop HTTP flow stays unavailable while production activation is off", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = await createStoreFixture(db);
+    const server = createAppServer({ db, env: testEnv });
+    try {
+      const baseUrl = await listen(server);
+      const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
+      const response = await fetch(`${baseUrl}/seller/catalogue/connect`, { headers: { cookie } });
+
+      assert.equal(response.status, 404);
+      assert.match(await response.text(), /not enabled for this rollout/i);
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM seller_catalog_connections"))?.count, 0);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("seller catalog handoff consumes the owner-bound WhatsApp link and returns to the protected connection page", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = await createStoreFixture(db);
+    const challenge = await createSellerAuthChallenge(db, fixture.sellerPhone);
+    const env: RuntimeEnv = {
+      ...testEnv,
+      SELLER_CATALOG_IMPORT_ENABLED: true,
+      META_APP_ID: "meta-app-id",
+      META_APP_SECRET: "meta-app-secret",
+      META_EMBEDDED_SIGNUP_CONFIG_ID: "embedded-signup-config",
+    };
+    const server = createAppServer({ db, env });
+    try {
+      const baseUrl = await listen(server);
+      const verified = await fetch(`${baseUrl}${sellerVerifyPath(challenge, { returnTo: "/seller/catalogue/connect" })}`, {
+        redirect: "manual",
+      });
+      const cookie = verified.headers.get("set-cookie")?.split(";")[0];
+      assert.equal(verified.status, 303);
+      assert.equal(verified.headers.get("location"), "/seller/catalogue/connect");
+      assert.ok(cookie);
+
+      const page = await fetch(`${baseUrl}/seller/catalogue/connect`, { headers: { cookie } });
+      const body = await page.text();
+      assert.equal(page.status, 200);
+      assert.match(body, /Bring an authorized Meta catalog into Neo/);
+
+      const replay = await fetch(`${baseUrl}${sellerVerifyPath(challenge, { returnTo: "/seller/catalogue/connect" })}`, {
+        redirect: "manual",
+      });
+      assert.equal(replay.status, 400);
+      assert.match(await replay.text(), /invalid or expired/i);
     } finally {
       await close(server);
     }

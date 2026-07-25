@@ -151,6 +151,19 @@ import { createSellerAuthChallenge, sellerSessionContext, sellerSessionCookie, s
 import { createCreatorAuthChallenge, creatorSessionContext, creatorSessionCookie, creatorVerifyPath, verifyCreatorAuthChallenge } from "./creator-auth";
 import type { CreatorRecord } from "./creators";
 import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy } from "./seller-orders";
+import {
+  authorizeSellerCatalogConnection,
+  cancelSellerCatalogImport,
+  confirmSellerCatalogImport,
+  createMetaSellerCatalogImportProviderFromEnv,
+  latestSellerCatalogImport,
+  previewSellerCatalogImport,
+  revokeSellerCatalogConnection,
+  sellerCatalogConnectionForMerchant,
+  type SellerCatalogConnection,
+  type SellerCatalogImport,
+  type SellerCatalogImportProvider,
+} from "./seller-catalog-import";
 import { queueSellerCustomerFollowUpAction } from "./seller-conversation-actions";
 import { getSellerAttentionSummary, type SellerAttentionSummary } from "./seller-attention";
 import { createLogisticsProviderFromEnv, latestPendingShipmentQuote, shipmentBookingStateForQuote, shipmentForOrder, shipmentQuoteAddresses, trackingEventsForShipment, type LogisticsAddress, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord, type TrackingEventRecord } from "./shipments";
@@ -177,6 +190,7 @@ type WebRequestContext = {
   paymentProvider?: import("./payments").PaymentProvider;
   logisticsProvider?: LogisticsProvider;
   whatsappProvider?: WhatsAppProvider;
+  sellerCatalogImportProvider?: SellerCatalogImportProvider;
 };
 
 export type WebResponse = {
@@ -283,6 +297,13 @@ export type SellerPayoutAccountPage = SellerDashboardPage & {
 
 export type SellerCataloguePage = SellerDashboardPage & {
   items: SellerCatalogueItem[];
+};
+
+export type SellerCatalogConnectionPage = SellerDashboardPage & {
+  connection?: SellerCatalogConnection;
+  latestImport?: SellerCatalogImport;
+  metaAppId: string;
+  embeddedSignupConfigId: string;
 };
 
 export type SellerOrderListItem = {
@@ -414,7 +435,7 @@ export async function webResponseForRequest(
   }
 
   if (parts[0] === "seller") {
-    return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType);
+    return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType, request?.sellerCatalogImportProvider);
   }
 
   if (parts.length === 2 && parts[0] === "product-images" && method === "GET") {
@@ -1371,6 +1392,7 @@ async function sellerWebResponse(
   injectedWhatsAppProvider?: WhatsAppProvider,
   injectedUploadStorage?: UploadStorage,
   contentType?: string,
+  injectedSellerCatalogImportProvider?: SellerCatalogImportProvider,
 ): Promise<WebResponse> {
   const textBody = bodyText(rawBody);
   const session = await sellerSessionContext(db, cookieHeader, env.AUTH_SESSION_SECRET);
@@ -1402,7 +1424,10 @@ async function sellerWebResponse(
 
     try {
       const verifiedSession = await verifySellerAuthChallenge(db, url.searchParams.get("token") ?? "");
-      return redirectResponse("/seller", {
+      const returnTo = url.searchParams.get("returnTo") === "/seller/catalogue/connect"
+        ? "/seller/catalogue/connect"
+        : "/seller";
+      return redirectResponse(returnTo, {
         "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
       });
     } catch (error) {
@@ -1660,6 +1685,119 @@ async function sellerWebResponse(
     if (env.RETENTION_SELLER_ATTENTION_ENABLED !== true) return notFoundResponse("Seller attention is not enabled for this rollout.");
     const dashboard = await getSellerDashboardPage(db, session, { includeAttention: true });
     return htmlResponse(renderSellerAttentionPage({ ...dashboard, attention: dashboard.attention! }));
+  }
+
+  if (parts.length === 3 && parts[1] === "catalogue" && parts[2] === "connect") {
+    if (!session) {
+      return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as the merchant owner to connect an existing shop.");
+    }
+    if (env.SELLER_CATALOG_IMPORT_ENABLED !== true) {
+      return notFoundResponse("Existing-shop connection is not enabled for this rollout.");
+    }
+
+    const page = async (): Promise<SellerCatalogConnectionPage> => {
+      const dashboard = await getSellerDashboardPage(db, session);
+      if (!dashboard.store) throw new Error("Create the Neo shop before importing an existing catalog.");
+      return {
+        ...dashboard,
+        connection: await sellerCatalogConnectionForMerchant(db, session.merchant.id, session.user.id),
+        latestImport: await latestSellerCatalogImport(db, session.merchant.id, session.user.id),
+        metaAppId: required(env.META_APP_ID, "META_APP_ID"),
+        embeddedSignupConfigId: required(env.META_EMBEDDED_SIGNUP_CONFIG_ID, "META_EMBEDDED_SIGNUP_CONFIG_ID"),
+      };
+    };
+
+    if (method === "GET") {
+      try {
+        return htmlResponse(renderSellerCatalogConnectionPage(await page(), undefined, csrfToken, sellerCatalogNotice(url.searchParams.get("notice"))));
+      } catch (error) {
+        return serverErrorResponse(error instanceof Error ? error.message : "Existing-shop connection is not configured.");
+      }
+    }
+
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET, contentType);
+    if (csrfError) return csrfError;
+
+    try {
+      const form = parseIncomingForm(rawBody, contentType);
+      const intent = required(form.get("intent") ?? undefined, "Catalog connection action");
+      const provider = injectedSellerCatalogImportProvider ?? createMetaSellerCatalogImportProviderFromEnv(env);
+      const encryptionSecret = required(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET");
+      const dashboard = await getSellerDashboardPage(db, session);
+      if (!dashboard.store) throw new Error("Create the Neo shop before importing an existing catalog.");
+
+      if (intent === "authorize_meta") {
+        await authorizeSellerCatalogConnection(db, {
+          actorUserId: session.user.id,
+          merchantId: session.merchant.id,
+          authorizationCode: required(form.get("authorizationCode") ?? undefined, "Meta authorization code"),
+          businessId: required(form.get("businessId") ?? undefined, "Meta business id"),
+          whatsappBusinessAccountId: required(form.get("whatsappBusinessAccountId") ?? undefined, "Meta WhatsApp Business Account id"),
+          encryptionSecret,
+          provider,
+        });
+        return redirectResponse("/seller/catalogue/connect?notice=authorized");
+      }
+      if (intent === "preview_import") {
+        await previewSellerCatalogImport(db, {
+          actorUserId: session.user.id,
+          merchantId: session.merchant.id,
+          storeId: dashboard.store.id,
+          catalogId: required(form.get("catalogId") ?? undefined, "Meta catalog"),
+          defaultCategory: session.merchant.category,
+          encryptionSecret,
+          provider,
+        });
+        return redirectResponse("/seller/catalogue/connect?notice=preview");
+      }
+      if (intent === "confirm_import") {
+        await confirmSellerCatalogImport(db, {
+          actorUserId: session.user.id,
+          importId: required(form.get("importId") ?? undefined, "Catalog import"),
+          previewDigest: required(form.get("previewDigest") ?? undefined, "Catalog preview"),
+        });
+        return redirectResponse("/seller/catalogue/connect?notice=imported");
+      }
+      if (intent === "cancel_import") {
+        await cancelSellerCatalogImport(db, {
+          actorUserId: session.user.id,
+          importId: required(form.get("importId") ?? undefined, "Catalog import"),
+        });
+        return redirectResponse("/seller/catalogue/connect?notice=cancelled");
+      }
+      if (intent === "review_disconnect_meta") {
+        const currentPage = await page();
+        return htmlResponse(renderSellerCatalogConnectionPage(
+          currentPage,
+          undefined,
+          csrfToken,
+          undefined,
+          sellerCatalogDisconnectToken(currentPage, session.session.id, encryptionSecret),
+        ));
+      }
+      if (intent === "disconnect_meta") {
+        const currentPage = await page();
+        if (!isValidSellerCatalogDisconnectToken(
+          currentPage,
+          session.session.id,
+          encryptionSecret,
+          form.get("disconnectToken") ?? "",
+        )) {
+          throw new Error("The Meta disconnect review is stale. Review the current connection again.");
+        }
+        await revokeSellerCatalogConnection(db, {
+          actorUserId: session.user.id,
+          merchantId: session.merchant.id,
+          encryptionSecret,
+          provider,
+        });
+        return redirectResponse("/seller/catalogue/connect?notice=disconnected");
+      }
+      throw new Error("Choose a supported catalog connection action.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Existing-shop connection failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerCatalogConnectionPage(await page(), message, csrfToken) };
+    }
   }
 
   if (parts.length === 2 && parts[1] === "catalogue") {
@@ -2613,6 +2751,174 @@ export function renderSellerCataloguePage(
           </section>
           <section class="catalogue-list">${products}</section>
           ${sellerProductImageScript()}
+        </section>
+      </main>
+    `,
+  );
+}
+
+export function renderSellerCatalogConnectionPage(
+  page: SellerCatalogConnectionPage,
+  error?: string,
+  csrfToken?: string,
+  notice?: string,
+  disconnectToken?: string,
+): string {
+  const connection = page.connection;
+  const latestImport = page.latestImport;
+  const importableCount = (latestImport?.readyCount ?? 0) + (latestImport?.needsReviewCount ?? 0);
+  const catalogOptions = connection?.availableCatalogs.length
+    ? connection.availableCatalogs.map((catalog) => `<option value="${escapeAttr(catalog.id)}"${catalog.id === connection.catalogId ? " selected" : ""}>${escapeHtml(catalog.name)}${catalog.productCount === undefined ? "" : ` · ${catalog.productCount} products`}</option>`).join("")
+    : "";
+  const previewRows = latestImport?.status === "preview"
+    ? latestImport.items.map((item) => `
+        <article class="seller-order-card">
+          <div class="section-head">
+            <div>
+              <h3>${escapeHtml(item.title)}</h3>
+              <p>${formatPrice(item.priceMinor, item.currency)} · ${item.inventory} in stock · ${escapeHtml(item.retailerId)}</p>
+            </div>
+            <span class="order-status">${escapeHtml(titleCase(item.status))}</span>
+          </div>
+          ${item.reviewReason ? `<p class="muted">${escapeHtml(item.reviewReason)}</p>` : ""}
+        </article>`).join("")
+    : "";
+  const connectionPanel = connection && connection.status !== "revoked"
+    ? `
+      <section class="seller-panel">
+        <div class="section-head">
+          <div><p class="eyebrow">Authorized Meta business</p><h2>${escapeHtml(connection.businessName)}</h2><p>${connection.availableCatalogs.length} accessible ${connection.availableCatalogs.length === 1 ? "catalog" : "catalogs"}. Neo will read only the catalog you select.</p></div>
+          <span class="order-status">${escapeHtml(titleCase(connection.status))}</span>
+        </div>
+        ${catalogOptions ? `
+          <form class="catalogue-form" method="post" action="/seller/catalogue/connect">
+            ${csrfInput(csrfToken)}
+            <input type="hidden" name="intent" value="preview_import">
+            <label>Catalog to review <select name="catalogId" required>${catalogOptions}</select></label>
+            <button class="primary" type="submit">Preview products</button>
+          </form>` : `<p class="empty">No product catalog was returned for this authorized business. Reconnect a business that owns or can manage the catalog, or get help.</p>`}
+        <form class="inline-actions" method="post" action="/seller/catalogue/connect">
+          ${csrfInput(csrfToken)}
+          <input type="hidden" name="intent" value="review_disconnect_meta">
+          <button class="secondary" type="submit">Disconnect Meta business</button>
+        </form>
+      </section>`
+    : "";
+  const disconnectedPanel = connection?.status === "revoked"
+    ? `<section class="seller-panel"><p class="eyebrow">Disconnected</p><h2>${escapeHtml(connection.businessName)}</h2><p>Meta access was revoked and Neo purged the stored access token. Imported Neo drafts remain available for separate review and publication.</p></section>`
+    : "";
+  const disconnectReview = disconnectToken && connection && connection.status !== "revoked"
+    ? `<section class="seller-panel" aria-label="Meta disconnect confirmation"><p class="eyebrow">Connection review</p><h2>Disconnect ${escapeHtml(connection.businessName)}?</h2><p>Neo will revoke this Meta authorization, permanently purge the stored access token, and cancel any open import preview. Existing Neo drafts and previously published products will not be deleted.</p><div class="order-action-bar"><form method="post" action="/seller/catalogue/connect">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="disconnect_meta"><input type="hidden" name="disconnectToken" value="${escapeAttr(disconnectToken)}"><button class="primary" type="submit">Confirm disconnect</button></form><a class="secondary" href="/seller/catalogue/connect">Keep connected</a></div></section>`
+    : "";
+  const previewPanel = latestImport?.status === "preview"
+    ? `
+      <section class="seller-panel" aria-label="Catalog import preview">
+        <div class="section-head">
+          <div><p class="eyebrow">Exact import preview</p><h2>Review before creating drafts</h2><p>No Neo product, publication, or stock change has happened yet.</p></div>
+          <span class="order-status">${latestImport.remoteItemCount} products</span>
+        </div>
+        <div class="seller-metrics" aria-label="Import preview totals">
+          ${sellerMetric("Ready", String(latestImport.readyCount))}
+          ${sellerMetric("Needs review", String(latestImport.needsReviewCount))}
+          ${sellerMetric("Conflicts", String(latestImport.conflictCount))}
+          ${sellerMetric("Rejected", String(latestImport.rejectedCount))}
+        </div>
+        <div class="seller-order-list">${previewRows || `<p class="empty">This catalog did not return any products.</p>`}</div>
+        <div class="order-action-bar">
+          ${importableCount ? `<form method="post" action="/seller/catalogue/connect">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="confirm_import"><input type="hidden" name="importId" value="${escapeAttr(latestImport.id)}"><input type="hidden" name="previewDigest" value="${escapeAttr(latestImport.previewDigest)}"><button class="primary" type="submit">Import ${importableCount} as drafts</button></form>` : ""}
+          <form method="post" action="/seller/catalogue/connect">${csrfInput(csrfToken)}<input type="hidden" name="intent" value="cancel_import"><input type="hidden" name="importId" value="${escapeAttr(latestImport.id)}"><button class="secondary" type="submit">Cancel</button></form>
+        </div>
+      </section>`
+    : "";
+  const completionPanel = latestImport?.status === "completed"
+    ? `<section class="seller-panel"><p class="eyebrow">Import complete</p><h2>${latestImport.importedCount} product drafts created</h2><p>Nothing was published automatically. Review each draft, correct any missing detail or stock, then use the existing publication confirmation.</p><a class="primary" href="/seller/catalogue">Review product drafts</a></section>`
+    : "";
+
+  return pageShell(
+    `${page.merchant.businessName} existing shop connection`,
+    `
+      <main class="seller-shell">
+        ${sellerSidebar("catalogue")}
+        <section class="seller-main">
+          <div class="seller-topline">
+            <div><p class="eyebrow">Connect existing shop</p><h1>Bring an authorized Meta catalog into Neo</h1><p class="lede">Authorize the Meta business, choose one accessible catalog, review conflicts and missing data, then import unpublished drafts.</p></div>
+          </div>
+          ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
+          ${notice ? `<p class="success" role="status">${escapeHtml(notice)}</p>` : ""}
+          ${completionPanel}
+          ${previewPanel}
+          ${disconnectReview}
+          ${disconnectedPanel}
+          ${connectionPanel}
+          <section class="seller-panel">
+            <p class="eyebrow">${connection ? "Reconnect" : "Step 1"}</p>
+            <h2>Authorize with Meta</h2>
+            <p>Use the Meta sign-in window to grant access to the business and WhatsApp Business Account you manage. Neo receives a short-lived authorization code; the browser never receives or stores the resulting access token.</p>
+            <form id="meta-catalog-authorization" method="post" action="/seller/catalogue/connect">
+              ${csrfInput(csrfToken)}
+              <input type="hidden" name="intent" value="authorize_meta">
+              <input type="hidden" name="authorizationCode">
+              <input type="hidden" name="businessId">
+              <input type="hidden" name="whatsappBusinessAccountId">
+              <button class="primary" type="button" data-meta-connect data-app-id="${escapeAttr(page.metaAppId)}" data-config-id="${escapeAttr(page.embeddedSignupConfigId)}">${connection ? "Reconnect Meta business" : "Continue with Meta"}</button>
+              <p class="form-error" role="alert" data-meta-error hidden></p>
+            </form>
+            <p class="muted">Import is one-time. After confirmation, Neo is the source of truth; this does not enable automatic two-way synchronization or publish anything.</p>
+          </section>
+          <script>
+            (() => {
+              const button = document.querySelector('[data-meta-connect]');
+              const form = document.getElementById('meta-catalog-authorization');
+              const error = document.querySelector('[data-meta-error]');
+              if (!(button instanceof HTMLButtonElement) || !(form instanceof HTMLFormElement)) return;
+              let setup = {};
+              const fail = (message) => {
+                if (error instanceof HTMLElement) {
+                  error.textContent = message;
+                  error.hidden = false;
+                }
+                button.disabled = false;
+              };
+              window.addEventListener('message', (event) => {
+                if (!/^https:\\/\\/([a-z0-9-]+\\.)*facebook\\.com$/i.test(event.origin)) return;
+                let payload = event.data;
+                if (typeof payload === 'string') {
+                  try { payload = JSON.parse(payload); } catch { return; }
+                }
+                if (payload?.type === 'WA_EMBEDDED_SIGNUP' && payload?.event === 'FINISH') setup = payload.data || {};
+              });
+              window.fbAsyncInit = () => {
+                window.FB?.init({ appId: button.dataset.appId, autoLogAppEvents: true, xfbml: true, version: 'v25.0' });
+              };
+              button.addEventListener('click', () => {
+                if (!window.FB) {
+                  fail('Meta connection is still loading. Wait a moment and try again.');
+                  return;
+                }
+                button.disabled = true;
+                setup = {};
+                window.FB?.login((response) => {
+                  const code = response?.authResponse?.code;
+                  const businessId = setup.business_id;
+                  const wabaId = setup.waba_id;
+                  if (!code || !businessId || !wabaId) {
+                    fail('Meta did not return the authorized business and WhatsApp Business Account. Finish every step and try again.');
+                    return;
+                  }
+                  form.elements.namedItem('authorizationCode').value = code;
+                  form.elements.namedItem('businessId').value = businessId;
+                  form.elements.namedItem('whatsappBusinessAccountId').value = wabaId;
+                  form.submit();
+                }, {
+                  config_id: button.dataset.configId,
+                  response_type: 'code',
+                  override_default_response_type: true,
+                  extras: { setup: {} },
+                });
+              });
+            })();
+          </script>
+          <script async defer crossorigin="anonymous" src="https://connect.facebook.net/en_US/sdk.js"></script>
         </section>
       </main>
     `,
@@ -5711,6 +6017,52 @@ function sellerCatalogueNotice(value: string | null): string | undefined {
     changes_saved: "Draft changes saved.",
     stock_saved: "Stock updated after confirmation.",
   }[value ?? ""];
+}
+
+function sellerCatalogNotice(value: string | null): string | undefined {
+  return {
+    authorized: "Meta business authorized. Choose an accessible catalog to preview.",
+    preview: "Preview ready. Review every item and issue before creating drafts.",
+    imported: "Import complete. Products remain unpublished drafts until you review and confirm each publication.",
+    cancelled: "Catalog preview cancelled. No products were imported.",
+    disconnected: "Meta business disconnected. Remote access was revoked and Neo purged the stored token.",
+  }[value ?? ""];
+}
+
+function sellerCatalogDisconnectToken(
+  page: SellerCatalogConnectionPage,
+  sessionId: string,
+  secret: string,
+): string {
+  const connection = page.connection;
+  if (!connection || connection.status === "revoked") throw new Error("No active Meta catalog connection can be disconnected.");
+  return createHmac("sha256", required(secret, "AUTH_SESSION_SECRET"))
+    .update([
+      "seller-catalog-disconnect-v1",
+      sessionId,
+      page.user.id,
+      page.merchant.id,
+      page.store?.id ?? "",
+      connection.id,
+      connection.businessId,
+      connection.status,
+      connection.updatedAt,
+    ].join(":"))
+    .digest("base64url");
+}
+
+function isValidSellerCatalogDisconnectToken(
+  page: SellerCatalogConnectionPage,
+  sessionId: string,
+  secret: string,
+  token: string,
+): boolean {
+  if (!token) return false;
+  try {
+    return safeEqual(token, sellerCatalogDisconnectToken(page, sessionId, secret));
+  } catch {
+    return false;
+  }
 }
 
 function mockCatalogueSuggestion(input: ReturnType<typeof parseSellerProductForm>, page: SellerCataloguePage): Record<string, unknown> {

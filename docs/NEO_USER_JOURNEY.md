@@ -289,9 +289,11 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 - **Best response display:** One chat summary with up to three native quick actions. Never prefer the seller dashboard merely because an application URL is configured; web is an explicit persistent-workspace choice.
 - **What the seller sees:** Store name, setup progress, urgent work, and one recommendation
-- **How the seller interacts:** Tap a quick action in chat; request/open the persistent dashboard only when multi-record work needs it
-- **Recommended writing:** **Returning:** “Welcome back to {store}. You have {count} item(s) needing attention.” **New:** “Let’s set up your store. We’ll start with the basics.”
-- **Primary action:** `View attention`, `Add a product`, or `Continue setup`
+- **How the seller interacts:** A new seller chooses `Connect shop` or `Start fresh`. `Connect shop` opens one owner-bound protected link; it never asks for a Meta token, phone number, or catalog details in chat. A returning seller instead receives the contextual current-work summary. Persistent multi-record work opens only when the chosen task needs it.
+- **Existing-shop path:** `Connect shop` → protected Meta Embedded Signup → select one catalog returned by the authorized business → review every ready, needs-review, conflict, and rejected item → confirm the exact preview → import unpublished Neo drafts. `Disconnect Meta business` opens an exact second review; confirmation revokes remote access, cancels open previews, and purges Neo's encrypted token without deleting imported drafts. Neo never silently discovers a catalog, exposes the server token to the browser, publishes imported products, or enables an implied two-way sync.
+- **Forwarded-product rule:** A forwarded text or photo from a known seller enters the ordinary saved-draft review path. A structured forwarded product reference (`catalog_id` plus `product_retailer_id`) may open the protected catalog path, but cannot supply a complete listing or bypass Meta authorization.
+- **Recommended writing:** **Returning:** “Welcome back to {store}. You have {count} item(s) needing attention.” **New:** “Welcome. Bring in an authorized Meta catalog or start with a new Neo catalogue.”
+- **Primary action:** `Connect shop`, `Start fresh`, `View attention`, `Add a product`, or `Continue setup`
 
 ## 2. Complete store setup
 
@@ -321,7 +323,7 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 - **Best response display:** One prompt at a time in chat or one structured web form, with visible saved progress.
 - **What the seller sees:** Saved draft progress and the next missing required field
-- **How the seller interacts:** Type product details naturally or open the form; save after each valid answer
+- **How the seller interacts:** Type product details naturally, forward text/photo for extraction, review an imported Meta draft, or open the form; save after each valid answer. Forwarded/imported facts remain untrusted draft input until the buyer-facing review and separate publication confirmation.
 - **Recommended writing:** “Let’s add your product. First, what should buyers call it?”
 - **Primary action:** Answer the field, `Add photo`, or `Save and exit`
 

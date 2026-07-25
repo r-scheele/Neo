@@ -22,6 +22,7 @@ import {
   providerCertificationTargetsFromEnv,
 } from "./provider-certification";
 import { createLogisticsProviderFromEnv, type LogisticsProvider } from "./shipments";
+import type { SellerCatalogImportProvider } from "./seller-catalog-import";
 import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCallback, receivePayoutCallback, receiveWhatsAppCallback, WebhookReceiptError } from "./provider-runtime";
 import { consumeRateLimit, type RateLimitRule } from "./rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "./uploads";
@@ -46,7 +47,7 @@ const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; sellerCatalogImportProvider?: SellerCatalogImportProvider }) {
   const env = input.env ?? readEnv();
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
@@ -89,6 +90,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     paymentFlowId: env.META_WHATSAPP_PAYMENT_FLOW_ID,
     buyerCheckoutFlowId: env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID,
     buyerCheckoutFlowEnabled: env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED,
+    sellerCatalogImportEnabled: env.SELLER_CATALOG_IMPORT_ENABLED,
     verificationFlowId: env.META_WHATSAPP_VERIFICATION_FLOW_ID,
     identityHashSecret: env.AUTH_SESSION_SECRET,
     ninVerificationProvider,
@@ -436,6 +438,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         paymentProvider,
         logisticsProvider,
         whatsappProvider,
+        sellerCatalogImportProvider: input.sellerCatalogImportProvider,
       });
 
       if (webResponse) {

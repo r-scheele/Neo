@@ -45,6 +45,7 @@ Neo replies with practical options, not long chatbot essays.
 A seller wants more sales and less manual stress. The seller may be a fashion seller, beauty vendor, food vendor, gadget seller, home goods seller, tailor, skincare vendor, or small distributor. They should be able to message Neo like this:
 
 - "Register my shop."
+- "Connect my existing shop."
 - "Add this product."
 - "This is ₦18,000, 5 pieces available."
 - "What orders do I have today?"
@@ -96,6 +97,10 @@ WhatsApp should use:
 - WhatsApp Flows where a structured form is better than chat, such as address capture, seller verification, checkout, or dispute evidence
 - Plain text should be reserved for arbitrary input such as business names, product descriptions, pickup areas, and customer search queries.
 
+New seller entry is goal-shaped. `Sell on Neo` may offer `Connect shop` and `Start fresh`; returning sellers receive the current highest-priority work instead. Connecting an existing shop always leaves chat through an owner-bound protected link. Meta Embedded Signup performs authorization, the seller chooses only from catalogs returned for that authorized business, and a persistent workspace shows the exact preview, missing data, conflicts and rejections before one confirmation creates unpublished Neo drafts. Disconnecting requires a second exact review; only confirmation revokes Meta access, cancels open previews, and purges the encrypted token while retaining imported Neo drafts. Neo does not silently discover catalogs, accept access tokens in chat/browser forms, publish imported items automatically, or promise continuous two-way synchronization.
+
+Forwarded seller text or photos are extraction input for the existing draft/review path. A structured Meta product reference identifies only a catalog and retailer item; without an authorized connection it opens the protected catalog path and never becomes an automatic import or buyer-discovery request.
+
 The approved implementation sequence and permanent Flow/web/provider-hosted boundaries are defined in [the WhatsApp Flows plan](NEO_WHATSAPP_FLOWS_PLAN.md). The plan is not an availability claim: each Flow remains unavailable until its versioned Meta asset and exact deployed target pass their stated tests and provider-certification gate.
 
 The `buyer_checkout@1` contract keeps product discovery list-first and checkout shop-locked. A normal successful search sends one Meta multi-product list containing the best three-to-five current catalogue matches; it does not send separate image previews first. An explicit `Show more`, `Compare`, `Change filters`, or `View options` request opens the encrypted `FILTERS`, `OFFERS`, `COMPARE`, and `DETAIL` screens before `PRODUCTS` and `CART`. A valid native one-store cart instead opens that same signed Flow directly at `ADDRESS`; the buyer then completes `DELIVERY`, `PAYMENT`, and `REVIEW` as one Checkout task. Each discovery launch pre-populates the accepted conversation product/category, budget, colour, size, and seller location, while a checkout launch pre-populates the latest confirmed address and supported preferences or the exact staged values being edited. A fresh delivery quote is always required. Dynamic reads expose up to twenty current offers; buyers can shortlist at most three, and selecting one authoritative product/variant locks all later cart additions to that store. Price, stock, publication, seller verification, published-review aggregate, safe seller location, and available variant facets come from current Neo records. Delivery promises appear only after an address produces a current quote, while the current return surface is stated narrowly as return help. Allowlisted HTTPS product imagery is downloaded with DNS, type, size, timeout, and redirect protections; any unsafe or unavailable image becomes the Neo placeholder. A Flow cart is restricted to one store. Completion stages the cart, quote and pending checkout action, then WhatsApp renders the exact summary with `Pay Now`, `Edit Checkout`, and `Cancel`. Only the digest-bound `Pay Now` action may create the awaiting-payment order, reserve inventory, or initiate payment. `Edit Checkout` cancels the superseded authorization and reopens the same Flow; a failed launch preserves the cart behind `Resume Checkout` and `Get Help`. Native referred-product and seller-first store-scoped handling remain compatibility fallbacks. A definitive Meta rejection preserves its structured error details and queues the exact bound fallback once; ambiguous delivery outcomes reconcile without sending a possibly duplicate fallback.
@@ -126,6 +131,7 @@ Required surfaces:
 - Seller onboarding dashboard
 - KYC and payout setup
 - Catalogue studio
+- Existing-shop connection, catalog selection, import preview, and draft review
 - Product list and inventory
 - Orders inbox
 - Delivery management

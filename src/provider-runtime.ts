@@ -63,6 +63,7 @@ export type RuntimeWorkerDependencies = {
   paymentFlowId?: string;
   buyerCheckoutFlowId?: string;
   buyerCheckoutFlowEnabled?: boolean;
+  sellerCatalogImportEnabled?: boolean;
   verificationFlowId?: string;
   identityHashSecret?: string;
   ninVerificationProvider?: NinVerificationProvider;
@@ -431,6 +432,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         paymentFlowId: dependencies.paymentFlowId,
         buyerCheckoutFlowId: dependencies.buyerCheckoutFlowId,
         buyerCheckoutFlowEnabled: dependencies.buyerCheckoutFlowEnabled,
+        sellerCatalogImportEnabled: dependencies.sellerCatalogImportEnabled,
         verificationFlowId: dependencies.verificationFlowId,
         identityHashSecret: dependencies.identityHashSecret,
         uploadStorage: dependencies.uploadStorage,

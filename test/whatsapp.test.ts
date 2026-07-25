@@ -457,12 +457,13 @@ test("Meta WhatsApp provider parses native catalog orders and Flow completions",
     from: "2349074721412",
     type: "text",
     text: { body: "I want five of this" },
-    context: { referred_product: { catalog_id: "catalog-1", product_retailer_id: "SKU-1" } },
+    context: { forwarded: true, referred_product: { catalog_id: "catalog-1", product_retailer_id: "SKU-1" } },
   }));
   const order = provider.parseInboundWebhook(wrap({ id: "wamid.order", from: "2349074721412", type: "order", order: { catalog_id: "catalog-1", product_items: [{ product_retailer_id: "SKU-1", quantity: 2, item_price: 45000, currency: "NGN" }] } }));
   const flow = provider.parseInboundWebhook(wrap({ id: "wamid.flow", from: "2349074721412", type: "interactive", interactive: { type: "nfm_reply", nfm_reply: { response_json: JSON.stringify({ flow_type: "address", flow_token: "address:session:variant", recipient_name: "Ada", line1: "1 Main Street", city: "Lekki", state: "Lagos" }) } } }));
 
   assert.deepEqual(enquiry.referredProduct, { catalogId: "catalog-1", retailerId: "SKU-1" });
+  assert.equal(enquiry.forwarded, true);
   assert.equal(order.messageType, "order");
   assert.deepEqual(order.catalogOrder, { catalogId: "catalog-1", items: [{ retailerId: "SKU-1", quantity: 2, itemPrice: 45000, currency: "NGN" }] });
   assert.equal(flow.body, "flow completed");
@@ -1249,6 +1250,101 @@ test("buyer entry buttons route deterministically without planner help", async (
     assert.equal(sell.session.state, "seller_workspace_ready");
     assert.ok(seller);
     assert.ok(await merchantForOwner(db, seller.id));
+  });
+});
+
+test("seller entry offers existing-shop or fresh setup and protects the Meta catalog handoff", async () => {
+  await withWhatsAppDb(async (db) => {
+    const planner: ConversationPlanner = {
+      name: "seller-entry-must-bypass-planner",
+      plan() {
+        throw new Error("seller entry actions must not invoke the planner");
+      },
+    };
+    const phone = "+2348011111198";
+    const entry = await ingestMockWhatsApp(db, "seller-catalog-entry", "Sell on Neo", phone, {
+      appUrl: "https://app.example.test",
+      conversationPlanner: planner,
+      sellerCatalogImportEnabled: true,
+    });
+    assert.equal(entry.session.state, "seller_onboarding_choice");
+    assert.deepEqual(
+      ((entry.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? []),
+      [
+        { id: "Connect Existing Shop", title: "Connect shop" },
+        { id: "Start Fresh", title: "Start fresh" },
+      ],
+    );
+    const freshPhone = "+2348011111196";
+    await ingestMockWhatsApp(db, "seller-fresh-entry", "Sell on Neo", freshPhone, {
+      appUrl: "https://app.example.test",
+      conversationPlanner: planner,
+      sellerCatalogImportEnabled: true,
+    });
+    const fresh = await ingestMockWhatsApp(db, "seller-fresh-choice", "Start Fresh", freshPhone, {
+      appUrl: "https://app.example.test",
+      conversationPlanner: planner,
+      sellerCatalogImportEnabled: true,
+      messageType: "interactive",
+    });
+    assert.equal(fresh.session.state, "seller_workspace_ready");
+    assert.match(fresh.outboundMessage?.body ?? "", /Your seller workspace is ready\. Next, add your first product\./);
+    assert.doesNotMatch(fresh.outboundMessage?.body ?? "", /Welcome back/);
+
+    const handoff = await ingestMockWhatsApp(db, "seller-catalog-connect", "Connect Existing Shop", phone, {
+      appUrl: "https://app.example.test",
+      conversationPlanner: planner,
+      sellerCatalogImportEnabled: true,
+      messageType: "interactive",
+    });
+    const interactive = (handoff.outboundMessage?.rawPayload as { interactive?: { type?: string; buttonText?: string; url?: string } } | undefined)?.interactive;
+    assert.equal(handoff.session.state, "seller_catalog_connection_handoff");
+    assert.equal(interactive?.type, "cta_url");
+    assert.equal(interactive?.buttonText, "Connect shop");
+    assert.match(interactive?.url ?? "", /^https:\/\/app\.example\.test\/seller\/verify\?token=/);
+    assert.match(interactive?.url ?? "", /returnTo=%2Fseller%2Fcatalogue%2Fconnect/);
+    assert.match(handoff.outboundMessage?.body ?? "", /Nothing is published automatically/);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM seller_auth_challenges"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM seller_catalog_connections"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
+  });
+});
+
+test("forwarded seller content becomes a reviewed draft while a structured Meta reference uses the protected import path", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348011111197";
+    await ingestMockWhatsApp(db, "forwarded-seller-register", "Sell on Neo", phone);
+    const planner: ConversationPlanner = {
+      name: "forwarded-seller-must-bypass-planner",
+      plan() {
+        throw new Error("forwarded seller content must not invoke the planner");
+      },
+    };
+
+    const drafted = await ingestMockWhatsApp(db, "forwarded-seller-product", "Leather Loafer ₦38,000, 4 pieces", phone, {
+      conversationPlanner: planner,
+      forwarded: true,
+    });
+    assert.equal(drafted.session.currentIntent, "product_creation");
+    assert.equal(drafted.session.state, "product_creation_confirm");
+    assert.match(drafted.outboundMessage?.body ?? "", /This is what buyers will see/);
+    assert.match(drafted.outboundMessage?.body ?? "", /Leather Loafer/);
+    assert.equal(await productCount(db), 0);
+
+    const structured = await ingestMockWhatsApp(db, "forwarded-seller-structured", "Leather Loafer", phone, {
+      appUrl: "https://app.example.test",
+      conversationPlanner: planner,
+      forwarded: true,
+      referredProduct: { catalogId: "meta-catalog", retailerId: "LOAFER-43" },
+      sellerCatalogImportEnabled: true,
+    });
+    const interactive = (structured.outboundMessage?.rawPayload as { interactive?: { type?: string; url?: string } } | undefined)?.interactive;
+    assert.equal(structured.session.currentIntent, "seller_registration");
+    assert.equal(structured.session.state, "seller_catalog_connection_handoff");
+    assert.equal(interactive?.type, "cta_url");
+    assert.match(interactive?.url ?? "", /\/seller\/verify\?token=/);
+    assert.equal(await productCount(db), 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM seller_catalog_imports"))?.count, 0);
   });
 });
 
@@ -7773,6 +7869,9 @@ async function ingestMockWhatsApp(
     logisticsDeliveryMode?: "direct" | "outbox";
     buyerCheckoutFlowId?: string;
     buyerCheckoutFlowEnabled?: boolean;
+    sellerCatalogImportEnabled?: boolean;
+    forwarded?: boolean;
+    referredProduct?: { catalogId: string; retailerId: string };
     retentionPostPurchaseEnabled?: boolean;
   } = {},
 ) {
@@ -7783,6 +7882,8 @@ async function ingestMockWhatsApp(
     body,
     mediaUrl: options.mediaUrl,
     media: options.media,
+    forwarded: options.forwarded,
+    referredProduct: options.referredProduct,
     messageType: options.messageType,
   });
 
@@ -7800,6 +7901,7 @@ async function ingestMockWhatsApp(
     logisticsDeliveryMode: options.logisticsDeliveryMode,
     buyerCheckoutFlowId: options.buyerCheckoutFlowId,
     buyerCheckoutFlowEnabled: options.buyerCheckoutFlowEnabled,
+    sellerCatalogImportEnabled: options.sellerCatalogImportEnabled,
     retentionPostPurchaseEnabled: options.retentionPostPurchaseEnabled,
     rawBody,
     signature: createMockWhatsAppSignature(rawBody),
@@ -7974,6 +8076,8 @@ function mockInboundBody(input: {
   fromPhoneNumber?: string;
   mediaUrl?: string;
   media?: { id: string; kind: "image" | "audio"; mimeType?: string; fileName?: string; sha256?: string };
+  forwarded?: boolean;
+  referredProduct?: { catalogId: string; retailerId: string };
   messageType?: "text" | "image" | "audio" | "interactive" | "template" | "flow";
 }): string {
   return JSON.stringify({
@@ -7984,6 +8088,8 @@ function mockInboundBody(input: {
     body: input.body,
     mediaUrl: input.mediaUrl,
     media: input.media,
+    forwarded: input.forwarded,
+    referredProduct: input.referredProduct,
   });
 }
 

@@ -28,6 +28,7 @@ export type RuntimeEnv = {
   ASSISTANT_DIALOGUE_POLICY_ENABLED?: boolean;
   ASSISTANT_GROUNDED_RESPONSE_ENABLED?: boolean;
   WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED?: boolean;
+  SELLER_CATALOG_IMPORT_ENABLED?: boolean;
   WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS?: string[];
   RETENTION_SELLER_ATTENTION_ENABLED?: boolean;
   RETENTION_POST_PURCHASE_ENABLED?: boolean;
@@ -71,6 +72,7 @@ export type RuntimeEnv = {
   META_WHATSAPP_TEST_RECIPIENT_PHONE?: string;
   META_WHATSAPP_WEBHOOK_VERIFY_TOKEN?: string;
   META_COMMERCE_CATALOG_ID?: string;
+  META_EMBEDDED_SIGNUP_CONFIG_ID?: string;
   META_WHATSAPP_ADDRESS_FLOW_ID?: string;
   META_WHATSAPP_PAYMENT_FLOW_ID?: string;
   META_WHATSAPP_VERIFICATION_FLOW_ID?: string;
@@ -147,6 +149,7 @@ const OPTIONAL_STRING_FIELDS = [
   "META_WHATSAPP_TEST_RECIPIENT_PHONE",
   "META_WHATSAPP_WEBHOOK_VERIFY_TOKEN",
   "META_COMMERCE_CATALOG_ID",
+  "META_EMBEDDED_SIGNUP_CONFIG_ID",
   "META_WHATSAPP_ADDRESS_FLOW_ID",
   "META_WHATSAPP_PAYMENT_FLOW_ID",
   "META_WHATSAPP_VERIFICATION_FLOW_ID",
@@ -235,6 +238,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const assistantDialoguePolicyEnabled = readBoolean(source.ASSISTANT_DIALOGUE_POLICY_ENABLED, true, "ASSISTANT_DIALOGUE_POLICY_ENABLED", issues);
   const assistantGroundedResponseEnabled = readBoolean(source.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false, "ASSISTANT_GROUNDED_RESPONSE_ENABLED", issues);
   const whatsappBuyerCheckoutFlowEnabled = readBoolean(source.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, false, "WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED", issues);
+  const sellerCatalogImportEnabled = readBoolean(source.SELLER_CATALOG_IMPORT_ENABLED, false, "SELLER_CATALOG_IMPORT_ENABLED", issues);
   const whatsappFlowImageAllowedHosts = readAllowedHostnames(source.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS, "WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS", issues);
   const retentionSellerAttentionEnabled = readBoolean(source.RETENTION_SELLER_ATTENTION_ENABLED, false, "RETENTION_SELLER_ATTENTION_ENABLED", issues);
   const retentionPostPurchaseEnabled = readBoolean(source.RETENTION_POST_PURCHASE_ENABLED, false, "RETENTION_POST_PURCHASE_ENABLED", issues);
@@ -273,6 +277,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     ASSISTANT_DIALOGUE_POLICY_ENABLED: assistantDialoguePolicyEnabled,
     ASSISTANT_GROUNDED_RESPONSE_ENABLED: assistantGroundedResponseEnabled,
     WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED: whatsappBuyerCheckoutFlowEnabled,
+    SELLER_CATALOG_IMPORT_ENABLED: sellerCatalogImportEnabled,
     WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: whatsappFlowImageAllowedHosts,
     RETENTION_SELLER_ATTENTION_ENABLED: retentionSellerAttentionEnabled,
     RETENTION_POST_PURCHASE_ENABLED: retentionPostPurchaseEnabled,
@@ -320,6 +325,12 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     if (!env.META_WHATSAPP_FLOW_PRIVATE_KEY) issues.push("WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED requires META_WHATSAPP_FLOW_PRIVATE_KEY.");
     if (!env.META_APP_SECRET) issues.push("WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED requires META_APP_SECRET for endpoint signature verification.");
     if (!env.AUTH_SESSION_SECRET) issues.push("WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED requires AUTH_SESSION_SECRET.");
+  }
+  if (env.SELLER_CATALOG_IMPORT_ENABLED) {
+    if (!env.META_APP_ID) issues.push("SELLER_CATALOG_IMPORT_ENABLED requires META_APP_ID.");
+    if (!env.META_APP_SECRET) issues.push("SELLER_CATALOG_IMPORT_ENABLED requires META_APP_SECRET.");
+    if (!env.META_EMBEDDED_SIGNUP_CONFIG_ID) issues.push("SELLER_CATALOG_IMPORT_ENABLED requires META_EMBEDDED_SIGNUP_CONFIG_ID.");
+    if (!env.AUTH_SESSION_SECRET) issues.push("SELLER_CATALOG_IMPORT_ENABLED requires AUTH_SESSION_SECRET.");
   }
 
   if (appEnv === "production" && env.AUTOMATED_COMMERCE_WRITES_ENABLED

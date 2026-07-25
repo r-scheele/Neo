@@ -1,6 +1,6 @@
 # Neo Production Beta Activation
 
-**Status:** Buyer checkout Flow `1566653258396261` is published and enabled for the closed beta from the exact unified native-cart asset in commit `0d62d6c`; published Flow `1580494026781035` is the immediate asset rollback. The full real-money beta remains blocked on the other assets, funded balances and exact live certification evidence.
+**Status:** Buyer checkout Flow `1566653258396261` is published and enabled for the closed beta from the exact unified native-cart asset in commit `0d62d6c`; published Flow `1580494026781035` is the immediate asset rollback. Seller-catalog Embedded Signup configuration `1671725677268378` was created on 25 July 2026 with the required business, catalog, and WhatsApp-management permissions. Neo is classified as a Meta Tech Provider and business portfolio `976338521976067` is verified. App Review draft `2190892204977091` is not submitted because access verification, permission descriptions, required API test calls, end-to-end screencasts, data-handling answers, and reviewer instructions remain incomplete; the Meta app remains unpublished. The full real-money beta remains blocked on App Review, deployed credentials/configuration, physical-device evidence, funded balances and exact live certification evidence.
 **Date:** 21 July 2026
 **Scope:** A capped real-money, real-product beta that proves seller onboarding, NIN verification, catalogue, order, payment, delivery, completion, refund controls and seller payout end to end.
 
@@ -11,6 +11,7 @@ Do not paste secrets into chat, tickets, screenshots or this repository. Put the
 ### 1. Meta WhatsApp
 
 - A Meta Business portfolio and WABA that have completed the business/phone review needed for production messaging.
+- Publish the Neo Meta app only after App Review/Advanced Access approves `business_management`, `catalog_management`, `whatsapp_business_management`, and any separately required messaging permission. Configuration `1671725677268378` is the prepared seller-import configuration; put that exact non-secret ID in `META_EMBEDDED_SIGNUP_CONFIG_ID` only after review and deployed-target verification.
 - `META_APP_ID`, `META_APP_SECRET`, a long-lived system-user `META_WHATSAPP_ACCESS_TOKEN`, `META_WHATSAPP_BUSINESS_ACCOUNT_ID`, `META_WHATSAPP_PHONE_NUMBER_ID` and `META_WHATSAPP_WEBHOOK_VERIFY_TOKEN`.
 - Permission for Neo to create/update and publish the four assets with `npm run meta:commerce:setup -- --publish`.
 - The resulting published IDs for `META_WHATSAPP_ADDRESS_FLOW_ID`, `META_WHATSAPP_PAYMENT_FLOW_ID`, `META_WHATSAPP_VERIFICATION_FLOW_ID`, and `META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID`.

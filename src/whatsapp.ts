@@ -163,6 +163,7 @@ import {
   WhatsAppFlowTokenError,
 } from "./whatsapp-flow-token";
 import { executeSellerOrderFulfilmentAction, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction, type SellerOrderFulfilmentActionFact } from "./seller-conversation-actions";
+import { createSellerAuthChallenge, sellerVerifyPath } from "./seller-auth";
 import {
   BuyerOrderRemedyError,
   buyerOrderCancellationEligibility,
@@ -511,6 +512,7 @@ export type WhatsAppInboundWebhookEvent = {
   rawPayload: unknown;
   occurredAt?: string;
   providerSequence?: string;
+  forwarded?: boolean;
   referredProduct?: { catalogId: string; retailerId: string };
   catalogOrder?: { catalogId: string; items: { retailerId: string; quantity: number; itemPrice?: number; currency?: string }[] };
   flowResponse?: Record<string, string>;
@@ -837,6 +839,29 @@ function groundSellerEntryPlan(session: ConversationPlannerInput["session"]): Co
   });
 }
 
+function groundForwardedSellerProductPlan(): ConversationPlan {
+  return {
+    intent: "product_creation",
+    roleContext: "seller",
+    confidence: 1,
+    replyMode: "button",
+    action: "none",
+    selectionIndex: 0,
+    needsClarification: false,
+    clarificationQuestion: "",
+    language: "en-NG",
+    reason: "deterministic forwarded seller product intake",
+    intents: [{ type: "seller_action", confidence: 1 }],
+    extractedEntities: {},
+    proposedStateChanges: [],
+    requiredTools: [],
+    missingInformation: [],
+    requiresConfirmation: false,
+    confirmationProvided: false,
+    responsePlan: "Extract only the forwarded seller content into an unpublished product draft and require review before publication.",
+  };
+}
+
 function groundSelectedCategoryPlan(category: string): ConversationPlan {
   const groupDeals = category === "Group deals";
   return {
@@ -993,6 +1018,7 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
       messageType: event.messageType,
       body: optional(event.body),
       mediaUrl: optional(event.mediaUrl),
+      forwarded: event.forwarded,
       referredProduct: event.referredProduct,
       catalogOrder: event.catalogOrder,
       flowResponse: event.flowResponse,
@@ -1216,6 +1242,7 @@ export async function ingestWhatsAppWebhook(
     paymentFlowId?: string;
     buyerCheckoutFlowId?: string;
     buyerCheckoutFlowEnabled?: boolean;
+    sellerCatalogImportEnabled?: boolean;
     verificationFlowId?: string;
     identityHashSecret?: string;
     uploadStorage?: UploadStorage;
@@ -1269,6 +1296,10 @@ export async function ingestWhatsAppWebhook(
   const now = new Date().toISOString();
   const turnStartedAt = performance.now();
   const existingSession = await latestWhatsAppSession(db, event.fromPhoneNumber);
+  const existingSender = event.forwarded ? await findUserByPhoneNumber(db, event.fromPhoneNumber) : undefined;
+  const existingSenderMerchant = existingSender ? await merchantForOwner(db, existingSender.id) : undefined;
+  const sellerForwardedMessage = Boolean(event.forwarded && existingSenderMerchant);
+  const sellerForwardedMetaReference = Boolean(sellerForwardedMessage && event.referredProduct);
   if (parsedEvent.flowResponse) {
     const suppliedFlowKey = optional(parsedEvent.flowResponse.flow_key) ?? optional(parsedEvent.flowResponse.flow_type);
     if (isDeliveryAddressFlowKey(suppliedFlowKey)) {
@@ -1353,6 +1384,10 @@ export async function ingestWhatsAppWebhook(
     planned = groundHumanSupportEscalationPlan(pausedSupportPlan(planningSession), Boolean(existingSupportCase));
   } else if (pureGreetingRequested || supportContinueRequested || returnLaterContinueRequested || returnLaterCloseRequested || savedIntentChoice || notificationControl || returnIssueMenuRequested || returnIssueChoice) {
     planned = groundGreetingPlan(planningSession);
+  } else if (sellerForwardedMetaReference) {
+    planned = groundSellerEntryPlan(planningSession);
+  } else if (sellerForwardedMessage) {
+    planned = groundForwardedSellerProductPlan();
   } else if (categoryBrowseRequested) {
     planned = groundCategoryBrowsePlan(planningSession);
   } else if (sellerEntryRequested) {
@@ -2983,7 +3018,7 @@ export async function ingestWhatsAppWebhook(
             session,
             metadata,
             user,
-            body: event.body,
+            body: sellerForwardedMetaReference ? "Connect Existing Shop" : event.body,
             provider,
             verificationRequest: sellerProtectedHandoffAction,
             verificationConsentMissing: verificationFlowWithoutConsent,
@@ -2993,6 +3028,7 @@ export async function ingestWhatsAppWebhook(
             flowTokenSecret: input.identityHashSecret,
             identityVerification: event.identityVerification,
             appUrl: input.appUrl,
+            catalogImportEnabled: input.sellerCatalogImportEnabled === true,
             attentionEnabled: input.retentionSellerAttentionEnabled === true,
             payoutTransfersEnabled: input.payoutTransfersEnabled,
             now,
@@ -8488,6 +8524,7 @@ async function advanceSellerRegistration(
     flowTokenSecret?: string;
     identityVerification?: MerchantNinVerificationOutcome;
     appUrl?: string;
+    catalogImportEnabled?: boolean;
     attentionEnabled?: boolean;
     payoutTransfersEnabled?: boolean;
     now: string;
@@ -8617,11 +8654,68 @@ async function advanceSellerRegistration(
     idempotencyKey: `seller-workspace:${input.user.id}`,
     now: new Date(input.now),
   });
+  if (isConnectExistingShopRequest(input.body)) {
+    if (!input.catalogImportEnabled || !input.appUrl) {
+      return {
+        sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
+        state: "seller_catalog_connection_unavailable",
+        outboundMessage: await insertOutboundWhatsAppMessage(
+          db,
+          input.session,
+          input.provider,
+          interactiveButtons("Connecting an existing Meta shop is not available in this rollout. Your Neo shop is saved.", [
+            { id: "Start Fresh", title: "Start fresh" },
+            { id: "Get Help", title: "Get help" },
+          ]),
+          input.now,
+        ),
+        merchant: action.merchant,
+        store: action.store,
+        toolExecution: { tool: "create_seller_workspace", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
+      };
+    }
+    const challenge = await createSellerAuthChallenge(db, input.user.phoneNumber);
+    return {
+      sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
+      state: "seller_catalog_connection_handoff",
+      outboundMessage: await insertOutboundWhatsAppMessage(
+        db,
+        input.session,
+        input.provider,
+        securePageMessage(
+          "Continue in Neo’s protected seller workspace. Meta authorization, catalog selection, conflict review, and draft import happen there. Nothing is published automatically.",
+          "Connect shop",
+          sellerVerifyPath(challenge, { returnTo: "/seller/catalogue/connect" }),
+          input.appUrl,
+        ),
+        input.now,
+      ),
+      merchant: action.merchant,
+      store: action.store,
+      toolExecution: { tool: "create_seller_workspace", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
+    };
+  }
+  if (!existingMerchant && isInitialSellerEntryRequest(input.body) && input.catalogImportEnabled) {
+    return {
+      sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
+      state: "seller_onboarding_choice",
+      outboundMessage: await insertOutboundWhatsAppMessage(
+        db,
+        input.session,
+        input.provider,
+        sellerOnboardingChoiceMessage(),
+        input.now,
+      ),
+      merchant: action.merchant,
+      store: action.store,
+      toolExecution: { tool: "create_seller_workspace", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
+    };
+  }
   const message = await sellerWorkspaceEntryMessage(db, {
     user: input.user,
     appUrl: input.appUrl,
     attentionEnabled: input.attentionEnabled === true,
-    returning: Boolean(existingMerchant),
+    returning: Boolean(existingMerchant) && !isStartFreshShopRequest(input.body),
   });
   const body = outboundMessageBody(normalizeOutboundMessage(input.session, message)) ?? "Let’s set up your store. We’ll start with the basics.";
   return {
@@ -11299,7 +11393,19 @@ function isSupportContinueRequest(body: string | undefined): boolean {
 }
 
 function isSellerEntryRequest(body: string | undefined): boolean {
+  return /^(?:sell on neo|connect existing shop|connect shop|start fresh)$/i.test(body?.trim() ?? "");
+}
+
+function isInitialSellerEntryRequest(body: string | undefined): boolean {
   return /^sell on neo$/i.test(body?.trim() ?? "");
+}
+
+function isConnectExistingShopRequest(body: string | undefined): boolean {
+  return /^(?:connect existing shop|connect shop)$/i.test(body?.trim() ?? "");
+}
+
+function isStartFreshShopRequest(body: string | undefined): boolean {
+  return /^start fresh$/i.test(body?.trim() ?? "");
 }
 
 function selectedBuyerCategory(body: string): string | undefined {
@@ -11643,6 +11749,7 @@ function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
     messageType,
     body: optional(metaMessageBody(message)),
     mediaUrl: optional(metaMediaReference(message, messageType)),
+    forwarded: metaForwarded(message),
     referredProduct: metaReferredProduct(message),
     catalogOrder: metaCatalogOrder(message),
     flowResponse: metaFlowResponse(message),
@@ -11658,6 +11765,11 @@ function metaOccurredAt(message: Record<string, unknown>): string | undefined {
   const timestamp = stringValue(message.timestamp);
   if (!timestamp || !/^\d+$/.test(timestamp)) return undefined;
   return new Date(Number(timestamp) * 1000).toISOString();
+}
+
+function metaForwarded(message: Record<string, unknown>): boolean {
+  const context = recordValue(message.context);
+  return context?.forwarded === true || context?.frequently_forwarded === true;
 }
 
 function firstMetaMessage(payload: unknown): Record<string, unknown> | undefined {
@@ -12491,6 +12603,13 @@ function sellerSetupCompleteMessage(): WhatsAppOutboundMessageContent {
   return interactiveButtons("Send your first product with its price and stock. You can also attach a photo.", [
     { id: "Add product", title: "Add product" },
     { id: "View orders", title: "View orders" },
+  ]);
+}
+
+function sellerOnboardingChoiceMessage(): WhatsAppOutboundMessageContent {
+  return interactiveButtons("Welcome 👋\n\nI’ll help you sell on WhatsApp. Bring in an authorized Meta catalog or start with a new Neo catalogue.", [
+    { id: "Connect Existing Shop", title: "Connect shop" },
+    { id: "Start Fresh", title: "Start fresh" },
   ]);
 }
 

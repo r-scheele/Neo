@@ -40,6 +40,27 @@ stateDiagram-v2
 
 Adding an image, saving a form, or typing “publish” outside the current confirmation cannot publish.
 
+### Existing-shop import
+
+Seller entry can offer `Connect shop` or `Start fresh`. The connection path deliberately crosses from WhatsApp into the protected seller workspace because authorization, catalog selection, conflict review, and hundreds of product rows are persistent multi-record work.
+
+```mermaid
+flowchart LR
+    Entry["Connect shop"] --> OwnerLink["Owner-bound seller link"]
+    OwnerLink --> Meta["Meta Embedded Signup"]
+    Meta --> Select["Select authorized catalog"]
+    Select --> Preview["Zero-write item preview"]
+    Preview --> Confirm["Confirm exact preview"]
+    Confirm --> Drafts["Create unpublished Neo drafts"]
+    Drafts --> Publish["Separate per-product publication review"]
+    Meta --> DisconnectReview["Review disconnect"]
+    DisconnectReview --> Revoke["Revoke Meta access and purge token"]
+```
+
+The server exchanges the Meta authorization code and stores the resulting token encrypted. The browser and WhatsApp transcript never receive that token. Preview classifies ready items, missing-detail reviews, conflicts, and unsupported items without creating products or changing stock. A digest-bound confirmation creates drafts and initial inventory evidence once; it does not publish, enable two-way synchronization, or treat Meta as the post-import authority. Disconnect is independently session-, owner-, merchant-, connection-, state-, and version-bound. Its confirmation revokes the remote authorization before purging the local token and cancelling open previews; if Meta does not confirm revocation, the current connection remains intact for a safe retry.
+
+A forwarded seller text/photo is only draft input. A structured referred product identifies a catalog and retailer item but is not a complete listing; it enters the protected connection path unless Neo already has authorized source data.
+
 ## Discovery and offer selection
 
 A normal successful search sends one current Meta product list with the best three to five matches. An explicit request for more options, comparison, or filters may open the signed buyer checkout Flow.

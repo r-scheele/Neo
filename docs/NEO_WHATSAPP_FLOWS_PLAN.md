@@ -60,6 +60,7 @@ WhatsApp remains the primary client experience. Web remains a deliberate capabil
 | Payment receipt | Flow media upload | Order web upload | Receipt is evidence only; it cannot confirm payment. |
 | Order status and recent timeline | Authenticated chat read | Explicitly requested protected tracking web | Item-name lookup resolves only owned orders; WhatsApp shows payment, delivery, tracking number, and the latest bounded courier events. |
 | Seller onboarding fields | Flow | Seller claim/dashboard web | The WhatsApp phone remains the identity anchor; no repeated phone entry. |
+| Existing seller catalog | WhatsApp goal choice → protected Meta Embedded Signup and seller web preview | Start fresh with chat/web draft creation | Authorization is owner-bound; catalogs come only from the authorized Meta business; preview has zero catalogue/inventory writes; confirmation imports unpublished Neo drafts; disconnect separately revokes Meta access and purges the token; publication stays separate. |
 | Single product draft | Chat plus optional Flow | Seller catalogue web | Drafting is non-consequential; publication remains explicitly confirmed. |
 | Seller verification | Signed Flow only | Plain-chat restart instruction | NIN is encrypted only while queued, verified by Dojah, then purged; no BVN. |
 | Payout-account consent/handoff | Flow or button | Seller payout web | Account resolution and explicit name confirmation remain protected. |
