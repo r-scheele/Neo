@@ -11,14 +11,18 @@ import {
   BuyerCheckoutFlowError,
 } from "../src/buyer-checkout-flow";
 import { createProduct, createProductVariant, publishProduct, updateProductVariantForStore } from "../src/catalog";
-import { createAddress, createMerchant, createStore, createUser } from "../src/commerce";
+import { createAddress, createMerchant, createStore, createUser, getUser } from "../src/commerce";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
-import { mockLogisticsProvider } from "../src/shipments";
-import { mockPaymentProvider } from "../src/payments";
+import { reviewForOrder } from "../src/reviews";
+import { applySellerOrderAction } from "../src/seller-orders";
+import { mockLogisticsProvider, processTrackingWebhook } from "../src/shipments";
+import { mockPaymentProvider, type PaymentProvider, type PaymentWebhookEvent } from "../src/payments";
 import {
   createMockWhatsAppSignature,
+  ensureWhatsAppShipmentMilestone,
   ingestWhatsAppWebhook,
   mockWhatsAppProvider,
+  processWhatsAppPaymentWebhook,
   type ConversationPlanner,
   type WhatsAppOutboundMessage,
   type WhatsAppProvider,
@@ -813,6 +817,222 @@ test("buyer_checkout completion returns a full WhatsApp review and creates one a
     assert.equal(rememberedAddress.data.state, "Lagos");
     assert.equal(rememberedAddress.data.delivery_window, "earliest_available");
     assert.match(String(rememberedAddress.data.remembered_checkout_note), /last delivery details are ready/i);
+  });
+});
+
+test("unified checkout continues through payment confirmation, seller fulfilment, tracking, delivery, and review or support", async () => {
+  await withCheckoutDb(async (db) => {
+    const [target] = await createMultiShopFixtures(db, {
+      shopNames: ["Complete Journey Shop"],
+      productsPerShop: 1,
+      productTitle: () => "Complete Journey Air Fryer",
+    });
+    assert.ok(target);
+    const now = new Date().toISOString();
+    await db.execute(
+      `INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at)
+       VALUES ($1, 'complete-journey-catalog', $2, $3, 'synced', $4, $5, $6)`,
+      [target.variants[0]!.id, target.variants[0]!.sku, "complete-journey-fingerprint", now, now, now],
+    );
+    const planner: ConversationPlanner = {
+      name: "complete-unified-checkout-journey",
+      plan: (input) => ({
+        intent: /^Track order /i.test(input.body ?? "") ? "order_tracking" : "buyer_discovery",
+        roleContext: "buyer", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0,
+        needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "test",
+      }),
+    };
+    const buyerPhone = "+2348022222580";
+    const paymentProvider: PaymentProvider = {
+      ...mockPaymentProvider,
+      name: "paystack" as const,
+      parseWebhook(payload: unknown): PaymentWebhookEvent {
+        const event = mockPaymentProvider.parseWebhook(payload);
+        if (event.kind === "adjustment") throw new Error("Expected payment confirmation evidence.");
+        const evidence = payload as {
+          amount?: number; currency?: PaymentWebhookEvent["currency"]; orderId?: string; orderNumber?: string;
+        };
+        return {
+          ...event,
+          amount: evidence.amount,
+          currency: evidence.currency,
+          orderId: evidence.orderId,
+          orderNumber: evidence.orderNumber,
+        };
+      },
+    };
+    const ingest = async (event: Record<string, unknown>) => {
+      const rawBody = JSON.stringify(event);
+      return await ingestWhatsAppWebhook(db, {
+        rawBody,
+        signature: createMockWhatsAppSignature(rawBody),
+        provider: mockWhatsAppProvider,
+        conversationPlanner: planner,
+        metaCatalogId: "complete-journey-catalog",
+        buyerCheckoutFlowEnabled: true,
+        buyerCheckoutFlowId: "buyer-checkout-flow-id",
+        identityHashSecret: TOKEN_SECRET,
+        logisticsProvider: mockLogisticsProvider,
+        paymentProvider,
+        automatedCommerceWritesEnabled: true,
+      });
+    };
+
+    await ingest({
+      eventId: "complete-journey-search", providerMessageId: "complete-journey-search",
+      fromPhoneNumber: buyerPhone, messageType: "text", body: "Complete Journey Air Fryer",
+    });
+    const cart = await ingest({
+      eventId: "complete-journey-cart", providerMessageId: "complete-journey-cart",
+      fromPhoneNumber: buyerPhone, messageType: "order", body: "catalog order",
+      catalogOrder: { catalogId: "complete-journey-catalog", items: [{ retailerId: target.variants[0]!.sku, quantity: 1 }] },
+    });
+    const flowToken = (cart.outboundMessage?.rawPayload as { interactive?: { flowToken?: string; screen?: string; buttonText?: string } }).interactive?.flowToken;
+    assert.ok(flowToken);
+    assert.equal((cart.outboundMessage?.rawPayload as { interactive?: { screen?: string; buttonText?: string } }).interactive?.screen, "ADDRESS");
+    assert.equal((cart.outboundMessage?.rawPayload as { interactive?: { buttonText?: string } }).interactive?.buttonText, "Checkout");
+    assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 0, payments: 0, pendingActions: 0, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
+
+    const delivery = await processBuyerCheckoutFlowRequest(db, {
+      request: {
+        version: "3.0", action: "data_exchange", screen: "ADDRESS", flow_token: flowToken,
+        data: { recipient_name: "Ada Buyer", line1: "63 Berry Street", city: "Lekki", state: "Lagos", country: "Nigeria", delivery_window: "earliest_available" },
+      },
+      tokenSecret: TOKEN_SECRET,
+      logisticsProvider: mockLogisticsProvider,
+    });
+    const payment = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "DELIVERY", flow_token: flowToken, data: delivery.data },
+      tokenSecret: TOKEN_SECRET,
+    });
+    const review = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "PAYMENT", flow_token: flowToken, data: { ...payment.data, payment_method: "bank_transfer" } },
+      tokenSecret: TOKEN_SECRET,
+    });
+    const completion = Object.fromEntries(Object.entries(review.data)
+      .filter(([key, value]) => !key.endsWith("_summary") && key !== "result_digest" && typeof value === "string")) as Record<string, string>;
+    const staged = await ingest({
+      eventId: "complete-journey-flow-complete", providerMessageId: "complete-journey-flow-complete",
+      fromPhoneNumber: buyerPhone, messageType: "interactive", body: "flow completed", flowResponse: completion,
+    });
+    const reviewButtons = (staged.outboundMessage?.rawPayload as {
+      interactive?: { buttons?: Array<{ id: string; title: string }> };
+    }).interactive?.buttons ?? [];
+    assert.deepEqual(reviewButtons.map((button) => button.title), ["Pay Now", "Edit Checkout", "Cancel"]);
+    assert.match(staged.outboundMessage?.body ?? "", /63 Berry Street/);
+    assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 0, payments: 0, pendingActions: 1, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
+
+    const payNow = reviewButtons[0];
+    assert.ok(payNow);
+    const pendingAction = await db.queryOne<{ id: string; payload_digest: string }>(
+      "SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'",
+    );
+    assert.ok(pendingAction);
+    assert.equal(payNow.id, `confirm_order:${pendingAction.id}:${pendingAction.payload_digest}`);
+    const awaitingPayment = await ingest({
+      eventId: "complete-journey-pay-now", providerMessageId: "complete-journey-pay-now",
+      fromPhoneNumber: buyerPhone, messageType: "interactive", body: payNow.id,
+    });
+    assert.ok(awaitingPayment.order);
+    assert.ok(awaitingPayment.payment);
+    assert.ok(["awaiting_payment", "payment_pending"].includes(awaitingPayment.order.status));
+    assert.match(awaitingPayment.outboundMessage?.body ?? "", /waiting|pay|transfer/i);
+    assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 1, payments: 1, pendingActions: 1, shipmentQuotes: 0, shipments: 0, inventoryReservations: 1 });
+
+    const confirmed = await processWhatsAppPaymentWebhook(db, {
+      provider: paymentProvider,
+      whatsappProvider: mockWhatsAppProvider,
+      payload: {
+        eventId: "complete-journey-payment-confirmed",
+        providerReference: awaitingPayment.payment.providerReference,
+        status: "confirmed",
+        payerName: "Ada Buyer",
+        confirmedAt: "2026-07-25T12:00:00.000Z",
+        amount: awaitingPayment.payment.amount,
+        currency: awaitingPayment.payment.currency,
+        orderId: awaitingPayment.order.id,
+        orderNumber: awaitingPayment.order.orderNumber,
+      },
+    });
+    assert.equal(confirmed.payment.status, "confirmed");
+    assert.equal(confirmed.order.status, "paid");
+    assert.match(confirmed.outboundMessage?.body ?? "", /Payment confirmed/);
+    assert.match(confirmed.sellerOutboundMessage?.body ?? "", /Prepare the order for dispatch/);
+
+    const seller = await getUser(db, target.merchant.ownerUserId);
+    const accepted = await applySellerOrderAction(db, {
+      merchant: target.merchant, user: seller, order: confirmed.order, intent: "confirm_stock",
+    });
+    const preparing = await applySellerOrderAction(db, {
+      merchant: target.merchant, user: seller, order: accepted.order, intent: "mark_preparing",
+    });
+    const ready = await applySellerOrderAction(db, {
+      merchant: target.merchant, user: seller, order: preparing.order, intent: "mark_ready",
+    });
+    const quoted = await applySellerOrderAction(db, {
+      merchant: target.merchant, user: seller, order: ready.order, intent: "request_dispatch", logisticsProvider: mockLogisticsProvider,
+    });
+    assert.ok(quoted.quote);
+    const booked = await applySellerOrderAction(db, {
+      merchant: target.merchant, user: seller, order: quoted.order, intent: "confirm_dispatch", logisticsProvider: mockLogisticsProvider,
+    });
+    assert.ok(booked.shipment);
+    assert.equal(booked.order.status, "ready_for_dispatch");
+
+    const pickedUp = await processTrackingWebhook(db, {
+      provider: mockLogisticsProvider,
+      payload: {
+        eventId: "complete-journey-picked-up", trackingNumber: booked.shipment.trackingNumber, status: "picked_up",
+        description: "Collected from seller", location: "Ikeja, Lagos", occurredAt: "2026-07-25T13:00:00.000Z",
+      },
+    });
+    assert.equal(pickedUp.order.status, "dispatched");
+    const onTheWay = await ensureWhatsAppShipmentMilestone(db, {
+      order: pickedUp.order, shipmentStatus: pickedUp.shipment.status, provider: mockWhatsAppProvider, now: "2026-07-25T13:00:00.000Z",
+    });
+    assert.match(onTheWay?.body ?? "", /on the way/i);
+
+    const inTransit = await processTrackingWebhook(db, {
+      provider: mockLogisticsProvider,
+      payload: {
+        eventId: "complete-journey-in-transit", trackingNumber: booked.shipment.trackingNumber, status: "in_transit",
+        description: "Reached Lagos hub", location: "Lagos hub", occurredAt: "2026-07-25T14:00:00.000Z",
+      },
+    });
+    assert.equal(inTransit.order.status, "in_transit");
+    const tracking = await ingest({
+      eventId: "complete-journey-track", providerMessageId: "complete-journey-track",
+      fromPhoneNumber: buyerPhone, messageType: "text", body: `Track order ${confirmed.order.orderNumber}`,
+    });
+    assert.match(tracking.outboundMessage?.body ?? "", new RegExp(booked.shipment.trackingNumber));
+    assert.match(tracking.outboundMessage?.body ?? "", /In transit|in transit/i);
+
+    const delivered = await processTrackingWebhook(db, {
+      provider: mockLogisticsProvider,
+      payload: {
+        eventId: "complete-journey-delivered", trackingNumber: booked.shipment.trackingNumber, status: "delivered",
+        description: "Delivered to buyer", location: "Lekki, Lagos", occurredAt: "2026-07-25T15:00:00.000Z",
+      },
+    });
+    assert.equal(delivered.order.status, "delivered");
+    const deliveredMessage = await ensureWhatsAppShipmentMilestone(db, {
+      order: delivered.order, shipmentStatus: delivered.shipment.status, provider: mockWhatsAppProvider, now: "2026-07-25T15:00:00.000Z",
+    });
+    const deliveredRows = (deliveredMessage?.rawPayload as { interactive?: { sections?: Array<{ rows: Array<{ id: string; title: string }> }> } }).interactive?.sections?.flatMap((section) => section.rows) ?? [];
+    assert.deepEqual(deliveredRows.slice(0, 5).map((row) => row.title), ["5 stars", "4 stars", "3 stars", "2 stars", "1 star"]);
+    assert.deepEqual(deliveredRows.slice(5).map((row) => row.title), ["Track order", "Get help"]);
+    const fiveStars = deliveredRows[0];
+    assert.ok(fiveStars);
+    const reviewed = await ingest({
+      eventId: "complete-journey-review", providerMessageId: "complete-journey-review",
+      fromPhoneNumber: buyerPhone, messageType: "interactive", body: fiveStars.id,
+    });
+    assert.equal((await reviewForOrder(db, confirmed.order.id))?.rating, 5);
+    assert.match(reviewed.outboundMessage?.body ?? "", /5-star verified review/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM shipments"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM reviews"))?.count, 1);
   });
 });
 

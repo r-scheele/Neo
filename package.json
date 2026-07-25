@@ -35,6 +35,7 @@
     "meta:catalog:sync": "node --import tsx scripts/meta-commerce-setup.ts --catalog-only",
     "meta:commerce:setup": "node --import tsx scripts/meta-commerce-setup.ts",
     "meta:buyer-checkout:validate": "node --import tsx scripts/meta-commerce-setup.ts --validate-buyer-checkout",
+    "meta:buyer-checkout:publish": "node --import tsx scripts/meta-commerce-setup.ts --publish-buyer-checkout",
     "meta:buyer-checkout:canary": "node --import tsx scripts/buyer-checkout-flow-canary.ts",
     "meta:product-card:canary": "node --import tsx scripts/meta-product-card-canary.ts",
     "catalog:repair-titles": "node --import tsx scripts/repair-catalogue-titles.ts",
