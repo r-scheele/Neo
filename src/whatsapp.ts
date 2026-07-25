@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
+import { buyerFacingStoreName } from "./buyer-facing-store";
 import { createSortableId, type DisputeType } from "./domain";
 import { parseNigerianPriceConstraint } from "./commerce-language";
 
@@ -14401,10 +14402,6 @@ function shopTrustLabel(recommendation: BuyerRecommendation): string {
   return recommendation.merchantVerificationStatus === "verified"
     ? `✓ ${storeName}`
     : storeName;
-}
-
-function buyerFacingStoreName(storeName: string): string {
-  return /^WhatsApp Shop \d{4}$/i.test(storeName) ? "Seller on Neo" : storeName;
 }
 
 function variantSummary(recommendation: BuyerRecommendation): string | undefined {

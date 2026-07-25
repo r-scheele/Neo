@@ -22,7 +22,7 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 ## 3. Browse results
 
-- **Best response display:** Send one Meta multi-product list containing the best 3–5 products with catalogue images. Add `Show more` for the rest. Open the buyer Flow only when filters or comparison are needed. Never send several separate images before the list.
+- **Best response display:** Send one Meta multi-product list containing the best 3–5 products with catalogue images. Every opened product card must show `Sold by {seller}` at the start of its visible description; do not rely on Meta's brand field alone. Add `Show more` for the rest. Open the buyer Flow only when filters or comparison are needed. Never send several separate images before the list.
 - **What the buyer sees:** Product options with image, price, seller, stock, location, and useful trust details
 - **How the buyer interacts:** Scroll or open the product list, select one item or up to three to compare, or edit filters
 - **Recommended writing:** **Results:** “Here are the best current matches.” **No stock:** “I couldn’t find ‘Fitbit Air’ in stock right now.”
@@ -243,7 +243,7 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 ## `PRODUCTS`
 
-- **Best response display:** Show 3–5 products with name, price, and stock. Send the buyer to product detail when an image is needed for recognition.
+- **Best response display:** Show 3–5 products with name, seller, price, and stock. Send the buyer to product detail when an image is needed for recognition.
 - **What appears:** Products from the chosen shop and quantity
 - **How the buyer interacts:** Select a product, enter quantity, and add it to the Flow cart
 - **Image guidance:** Use compact thumbnails only when names are not enough to identify products

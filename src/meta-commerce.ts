@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
+import { buyerFacingStoreName } from "./buyer-facing-store";
 import type { AppDatabase } from "./db";
 import type { RuntimeEnv } from "./env";
 
@@ -244,18 +245,20 @@ function catalogSyncItem(row: CatalogRow, appUrl: string): MetaCatalogSyncItem |
   const attributes = Object.values(parseStringRecord(row.variant_attributes_json)).filter(Boolean).join(", ");
   const suffix = /^default$/i.test(row.variant_name) ? attributes : [row.variant_name, attributes].filter(Boolean).join(" · ");
   const name = suffix ? `${row.product_title} — ${suffix}` : row.product_title;
+  const sellerName = buyerFacingStoreName(row.store_name);
+  const productDescription = row.product_description?.trim() || name;
   const link = new URL(`/stores/${encodeURIComponent(row.store_slug)}`, appUrl).toString();
   return {
     productVariantId: row.product_variant_id,
     productRetailerId: row.product_retailer_id,
     name: name.slice(0, 200),
-    description: (row.product_description?.trim() || `${name} from ${row.store_name}`).slice(0, 9_999),
+    description: `Sold by ${sellerName} · ${productDescription}`.slice(0, 9_999),
     availability: available > 0 && row.product_status === "published" && row.variant_status === "active" ? "in stock" : "out of stock",
     condition: "new",
     price: `${(row.variant_price / 100).toFixed(2)} ${row.product_currency}`,
     link,
     imageUrl,
-    brand: row.store_name.slice(0, 100),
+    brand: sellerName.slice(0, 100),
     inventory: available,
   };
 }

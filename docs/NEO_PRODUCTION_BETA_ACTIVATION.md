@@ -1,6 +1,6 @@
 # Neo Production Beta Activation
 
-**Status:** Buyer checkout is published and enabled for the closed beta; the full real-money beta remains blocked on the other assets, funded balances and exact live certification evidence
+**Status:** Buyer checkout Flow `1566653258396261` is published and enabled for the closed beta from the exact unified native-cart asset in commit `0d62d6c`; published Flow `1580494026781035` is the immediate asset rollback. The full real-money beta remains blocked on the other assets, funded balances and exact live certification evidence.
 **Date:** 21 July 2026
 **Scope:** A capped real-money, real-product beta that proves seller onboarding, NIN verification, catalogue, order, payment, delivery, completion, refund controls and seller payout end to end.
 

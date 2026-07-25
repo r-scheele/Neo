@@ -1083,7 +1083,7 @@ test("Meta Commerce catalogue sync and native mapping reads use the async-only d
       productVariantId: variant.id,
       productRetailerId: variant.sku,
       name: "Structured Handbag — Dark brown · brown, large",
-      description: "Dark brown leather handbag",
+      description: "Sold by Async Meta Store · Dark brown leather handbag",
       availability: "in stock",
       condition: "new",
       price: "48000.00 NGN",

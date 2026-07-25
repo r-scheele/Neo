@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createProduct, createProductVariant, publishProduct } from "../src/catalog";
+import { buyerFacingStoreName } from "../src/buyer-facing-store";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
 import type { RuntimeEnv } from "../src/env";
@@ -52,6 +53,11 @@ test("Meta catalog provider declares PRODUCT_ITEM for batch upserts", async () =
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("buyer-facing store names hide generated WhatsApp placeholders", () => {
+  assert.equal(buyerFacingStoreName("Abeni Bags"), "Abeni Bags");
+  assert.equal(buyerFacingStoreName("WhatsApp Shop 5678"), "Seller on Neo");
 });
 
 test("Meta catalog provider rejects HTTP-200 validation errors", async () => {
@@ -121,6 +127,8 @@ test("Meta catalog sync uses Neo SKUs and skips unchanged items", async () => {
     assert.equal(calls[0]?.[0]?.productRetailerId, "ABENI-BROWN-001");
     assert.equal(calls[0]?.[0]?.price, "48000.00 NGN");
     assert.equal(calls[0]?.[0]?.inventory, 6);
+    assert.equal(calls[0]?.[0]?.description, "Sold by Abeni Bags · Dark brown leather handbag");
+    assert.equal(calls[0]?.[0]?.brand, "Abeni Bags");
     assert.equal((await metaCatalogItemForVariant(db, variant.id, "catalog-1"))?.syncStatus, "synced");
   } finally { await db.close(); }
 });
