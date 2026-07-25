@@ -1,7 +1,7 @@
 import { apiUrl, applicationUrl, docsUrl, publicSiteUrl, type RuntimeEnv } from "./env";
 import { serializeOpenApiDocument } from "./openapi";
 
-export const DOCUMENTATION_RELEASE = "2026-07-22";
+export const DOCUMENTATION_RELEASE = "2026-07-25";
 
 export const DOCUMENTATION_COVERAGE: Record<string, string> = {
   "Documentation home and orientation": "overview",
@@ -72,98 +72,113 @@ const status = (label: string, tone: "good" | "warn" | "muted" = "muted") => `<s
 export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   {
     slug: "overview",
-    title: "Product and capability overview",
-    description: "What Neo is, who it serves, and how to read capability claims safely.",
+    title: "Start here: What Neo does",
+    description: "A simple tour of Neo for someone seeing it for the first time.",
     group: "Start here",
     sections: [
       {
         id: "what-neo-is",
-        title: "What Neo is",
-        body: `<p>Neo is a WhatsApp-first commerce service for Nigeria. Buyers use one conversation to discover products, review seller trust signals, confirm an order, receive Paystack transfer instructions, track fulfilment, and ask for support. Sellers use the same channel plus protected web pages to manage their shop, catalogue, orders, customers, verification, and financial status.</p><p>WhatsApp is the primary interaction surface. The web application is a task-specific fallback for work that needs more space or stronger authentication; WhatsApp payment does not redirect to Neo web. Neo does not currently ship a native buyer or seller mobile application.</p>`,
+        title: "Neo in one sentence",
+        body: `<p>Neo helps people buy and sell products through WhatsApp.</p><p>A buyer chats with Neo to find a product, place an order, pay, follow the delivery, or get help. A seller chats with Neo to list products and handle orders.</p><p>Some longer or private jobs open a secure Neo web page. There is no Neo mobile app to install.</p>`,
       },
       {
-        id: "people-and-surfaces",
-        title: "People and surfaces",
-        body: `<div class="card-grid"><article><h3>Buyer</h3><p>Searches, compares, checks out, tracks, reviews, and raises an issue.</p></article><article><h3>Seller</h3><p>Creates a store and catalogue, fulfils orders, follows up with customers, and reviews settlement state.</p></article><article><h3>Creator</h3><p>Shares tracked campaign links and reviews attributed commission records.</p></article><article><h3>Support and operations</h3><p>Own protected queues for verification, payment reconciliation, disputes, support, risk, payouts, and financial divergence.</p></article></div><p>The runtime exposes public marketing/legal pages, protected application pages, provider/API endpoints, WhatsApp callbacks and sends, a durable worker, and this public documentation surface.</p>`,
+        id: "buyer-journey",
+        title: "A buyer's journey",
+        body: `<ol><li>The buyer tells Neo what they want in WhatsApp.</li><li>Neo shows products that are currently available.</li><li>The buyer chooses a product and checks the seller, price, and delivery details.</li><li>The buyer enters their address and reviews the whole order in WhatsApp.</li><li>Neo gives the buyer payment instructions. The order is confirmed only after the payment company confirms the money arrived.</li><li>The buyer can return to the same chat to track the order or ask for help.</li></ol>`,
+      },
+      {
+        id: "seller-journey",
+        title: "A seller's journey",
+        body: `<ol><li>The seller chooses <strong>Sell on Neo</strong> in WhatsApp.</li><li>They start a new shop. When the Meta shop connection is switched on, an existing seller can choose to connect that shop instead.</li><li>They add products and decide when each product is ready to be published.</li><li>When a paid order arrives, the seller reviews it before accepting it.</li><li>The seller prepares the order and keeps its delivery status up to date.</li><li>They can return later to see products, orders, customers, earnings, and payout updates.</li></ol><p>Private setup, identity checks, and screens with many records open on a secure web page. Short everyday jobs stay in WhatsApp.</p>`,
+      },
+      {
+        id: "other-people",
+        title: "Who else uses Neo?",
+        body: `<div class="card-grid"><article><h3>Creators</h3><p>Share Neo links and see which orders earned a commission.</p></article><article><h3>Support staff</h3><p>Help with orders, returns, payment questions, and private evidence.</p></article><article><h3>Operations staff</h3><p>Check problems that need a person, such as a failed payment update or payout review.</p></article><article><h3>Developers</h3><p>Build, test, run, and improve Neo. The rest of this guide is mainly for them.</p></article></div>`,
       },
       {
         id: "status-language",
-        title: "Status language",
-        body: `<p>Neo uses explicit status words because code, deployment, enablement, and provider certification are separate facts.</p><table><thead><tr><th>Term</th><th>Meaning</th></tr></thead><tbody><tr><td>Implemented</td><td>The code path exists.</td></tr><tr><td>Tested</td><td>Deterministic checks cover the stated path.</td></tr><tr><td>Deployed</td><td>The code exists in the running production release.</td></tr><tr><td>Enabled</td><td>Runtime configuration permits the capability.</td></tr><tr><td>Certified</td><td>Reviewed evidence exists for the exact provider, environment, adapter, credential rotation, and callback.</td></tr><tr><td>Sandbox only</td><td>The flow exercises state without real money movement or courier fulfilment.</td></tr><tr><td>Beta only</td><td>Access is limited to invited testers.</td></tr><tr><td>Planned</td><td>The capability is not available.</td></tr></tbody></table>`,
+        title: "What our status words mean",
+        body: `<p>A feature can be built without being ready for everyone. These labels make that difference clear.</p><table><thead><tr><th>Label</th><th>Plain meaning</th></tr></thead><tbody><tr><td>Built</td><td>The feature exists in the code.</td></tr><tr><td>Tested</td><td>Automatic checks passed.</td></tr><tr><td>Live</td><td>The feature is on the production website or service.</td></tr><tr><td>Switched on</td><td>People are allowed to use it.</td></tr><tr><td>Approved for this setup</td><td>The exact outside service and production setup passed its safety checks.</td></tr><tr><td>Test only</td><td>No real money moved and no real courier was booked.</td></tr><tr><td>Invite only</td><td>Only selected testers can use it.</td></tr><tr><td>Planned</td><td>It is not available yet.</td></tr></tbody></table>`,
       },
       {
         id: "current-boundary",
-        title: "Current boundary",
-        body: `<p>${status("Implemented and deployed", "good")} Core catalogue, checkout, payment confirmation, order tracking, reviews, disputes, support intake, durable queues, and financial accounting foundations.</p><p>${status("Beta or sandbox", "warn")} Private enrollment, test-mode checkout/refund, sandbox logistics, and sandbox payouts.</p><p>${status("Disabled or uncertified", "warn")} General live refunds, live payout transfers, and live courier booking. Provider contracts and recovery machinery do not make these capabilities generally available.</p><p>${status("Partial", "warn")} Automated privacy fulfilment, durable telemetry, complete risk-triggered escalation, and continuous reconciliation scanners.</p><p>${status("Planned", "muted")} Seller teams, broadcasts, analytics, subscriptions, wishlists, gifts, negotiation, supplier discovery, and geospatial discovery.</p>`,
+        title: "What works today?",
+        body: `<p>${status("Working", "good")} Finding products, checkout, payment confirmation, order tracking, reviews, returns, and asking for help have working product paths.</p><p>${status("Invite only", "warn")} Neo is still a private beta. Some payment, refund, delivery, and payout journeys are limited to approved tests.</p><p>${status("Not ready for everyone", "warn")} Live refunds, live seller payouts, and live courier booking still need more production checks before Neo can promise them to everyone.</p><p>See <a href="capability-status">What works today</a> for the full list.</p>`,
       },
       {
         id: "evidence",
-        title: "Repository evidence",
-        body: `<p>Start with the product specification, then verify current behavior in the implementation and tests.</p>${sourceList(["docs/NEO_SPEC.md", "docs/NEO_OUTCOME_MESSAGING.md", "src/dev-server.ts", "src/web.ts", "src/whatsapp.ts", "test/phase6.e2e.test.ts"])}`,
+        title: "Where to go next",
+        body: `<p>If you are new, continue to <a href="repository">Where the code lives</a>. It explains the folders without assuming you already know the project.</p><p>If you only want to know which features are available, open <a href="capability-status">What works today</a>.</p>`,
       },
     ],
   },
   {
     slug: "repository",
-    title: "Repository and module map",
-    description: "How the single TypeScript service is organized and where to begin an investigation.",
+    title: "Where the code lives",
+    description: "A beginner-friendly map of the folders and the first file to open.",
     group: "Start here",
     sections: [
       {
         id: "layout",
-        title: "Top-level layout",
-        body: `<table><thead><tr><th>Path</th><th>Responsibility</th></tr></thead><tbody><tr><td><code>src/</code></td><td>HTTP runtime, web rendering, domain services, provider adapters, queues, authentication, and finance.</td></tr><tr><td><code>db/migrations/</code></td><td>Ordered PostgreSQL-compatible schema history and invariants.</td></tr><tr><td><code>test/</code></td><td>Unit, integration, security, concurrency, end-to-end, and PostgreSQL parity coverage.</td></tr><tr><td><code>scripts/</code></td><td>Explicit migration, evaluation, queue, certification, repair, and seeding commands.</td></tr><tr><td><code>docs/</code></td><td>Repository-only product, architecture, deployment, provider, audit, and traceability documents.</td></tr><tr><td><code>landing.html</code></td><td>Public acquisition page served by the Node process.</td></tr></tbody></table>`,
+        title: "The six folders and files to know",
+        body: `<p>A repository is the folder that holds the whole project. Start with these six places:</p><table><thead><tr><th>Place</th><th>What you will find there</th></tr></thead><tbody><tr><td><code>src/</code></td><td>The app itself. This is where most features are built.</td></tr><tr><td><code>db/migrations/</code></td><td>Step-by-step instructions for changing the database safely.</td></tr><tr><td><code>test/</code></td><td>Automatic checks that prove important behaviour still works.</td></tr><tr><td><code>scripts/</code></td><td>Small tools developers run for jobs such as setup, checks, and repairs.</td></tr><tr><td><code>docs/</code></td><td>Longer guides, product decisions, safety rules, and release instructions.</td></tr><tr><td><code>landing.html</code></td><td>The public Neo home page.</td></tr></tbody></table>`,
       },
       {
         id: "runtime-modules",
-        title: "Runtime modules",
-        body: `<p><code>src/dev-server.ts</code> composes the application and provider boundaries. <code>src/web.ts</code> owns public and protected web routes. <code>src/whatsapp.ts</code> owns conversation orchestration. Focused services such as <code>catalog.ts</code>, <code>orders.ts</code>, <code>payments.ts</code>, and <code>shipments.ts</code> own deterministic rules and persistence.</p><p>Durability is separated into <code>durable-queue.ts</code> and <code>provider-runtime.ts</code>. Finance is separated into settlement policy, ledger, payout, adjustment, certification, and reconciliation modules. Authentication is split by buyer, seller, creator, and administrator scope.</p>`,
+        title: "Start with the question you have",
+        body: `<table><thead><tr><th>If you want to understand…</th><th>Start here</th></tr></thead><tbody><tr><td>A WhatsApp conversation</td><td><code>src/whatsapp.ts</code></td></tr><tr><td>A page on the website</td><td><code>src/web.ts</code></td></tr><tr><td>Products and stock</td><td><code>src/catalog.ts</code></td></tr><tr><td>Carts and orders</td><td><code>src/orders.ts</code></td></tr><tr><td>Payments</td><td><code>src/payments.ts</code></td></tr><tr><td>Delivery and tracking</td><td><code>src/shipments.ts</code></td></tr><tr><td>How the app starts</td><td><code>src/dev-server.ts</code></td></tr></tbody></table><p>You do not need to understand every file before making a small change. Begin with the user action, follow the files it calls, and read the matching test.</p>`,
       },
       {
         id: "dependency-direction",
-        title: "Dependency direction",
-        body: `${diagram(["flowchart LR", "  HTTP[dev-server and web] --> Orchestration[WhatsApp and page handlers]", "  Orchestration --> Domain[Deterministic domain services]", "  Domain --> DB[(AppDatabase)]", "  Domain --> Queue[Inbox and outbox]", "  Queue --> Providers[Provider adapters]", "  HTTP --> Auth[Scoped auth modules]", "  Domain --> Audit[Audit and finance evidence]"].join("\n"))}<p>New behavior should normally enter through a route or conversation handler, call a domain service, and use the async database contract. Feature-specific SQL in presentation handlers is a warning sign.</p>`,
+        title: "How one action moves through the code",
+        body: `${diagram(["flowchart LR", "  Person[Buyer or seller] --> Entry[WhatsApp or a web page]", "  Entry --> Rules[Neo checks the request]", "  Rules --> Records[(Neo saves or reads current records)]", "  Records --> Reply[Neo shows the result]"].join("\n"))}<p>For example, a buyer taps <strong>Pay Now</strong>. The WhatsApp code receives the tap. The order code checks that the order details are still current. The database saves the result. Neo then tells the buyer what happened.</p><p>Code that talks to an outside company, such as Meta or a payment company, is kept behind a separate connection so it can be checked or switched off safely.</p>`,
       },
       {
         id: "investigation-path",
-        title: "Practical investigation path",
-        body: `<ol><li>Find the route or conversation intent.</li><li>Trace the called service and its authorization input.</li><li>Inspect the migration that defines the durable invariant.</li><li>Find direct service tests and the nearest end-to-end journey.</li><li>Check environment gates and provider certification before describing production availability.</li></ol><p>The largest modules are <code>src/whatsapp.ts</code> and <code>src/web.ts</code>. Treat them as orchestration boundaries, not the authoritative home of every business rule.</p>`,
+        title: "A simple way to investigate a feature",
+        body: `<ol><li>Start with what the person does, such as tapping a button or opening a page.</li><li>Find the file that receives that action.</li><li>Follow the next function until you reach the code that owns the rule.</li><li>Read the test that describes the expected result.</li><li>Before saying a feature is live, check whether it is switched on and approved for production.</li></ol><p><code>src/whatsapp.ts</code> and <code>src/web.ts</code> are large because many journeys enter there. The final rules for products, orders, payments, and delivery live in their smaller files.</p>`,
       },
     ],
   },
   {
     slug: "system-architecture",
-    title: "System architecture",
-    description: "Context, containers, trust boundaries, and design principles.",
-    group: "Architecture",
+    title: "How Neo works behind the scenes",
+    description: "The simple picture first, followed by the safety rules that hold it together.",
+    group: "How Neo works",
     sections: [
       {
         id: "context",
-        title: "System context",
-        body: `${diagram(["flowchart TB", "  Buyer[Buyer] --> Meta[Meta WhatsApp Cloud API]", "  Seller[Seller] --> Meta", "  Creator[Creator] --> Web[Protected web pages]", "  Ops[Support and operations] --> Web", "  Meta --> Neo[Neo Node service]", "  Web --> Neo", "  Neo --> Postgres[(PostgreSQL)]", "  Neo --> OpenAI[OpenAI Responses API]", "  Neo --> PSP[Hosted payment provider]", "  Neo --> Courier[Courier adapter]", "  Neo --> Storage[Private object storage]"].join("\n"))}<p>Neo is one TypeScript application with multiple logical surfaces. PostgreSQL is the durable source of truth. External systems are adapters behind verified callbacks, explicit delivery modes, kill switches, and exact-target certification gates.</p>`,
+        title: "The simple picture",
+        body: `${diagram(["flowchart LR", "  Person[Buyer or seller] --> Entry[WhatsApp or secure web page]", "  Entry --> Neo[Neo]", "  Neo --> Records[(Saved Neo records)]", "  Neo --> Companies[Payment, delivery, and other services]", "  Companies --> Neo", "  Neo --> Person"].join("\n"))}<p>Neo is one app with more than one entrance. Most people use WhatsApp. Some private or detailed jobs open on a secure web page.</p><p>Both entrances use the same saved records. A price, payment, or order should not change just because someone moved from WhatsApp to the web.</p><p>Neo also talks to outside companies for WhatsApp messages, payments, delivery, identity checks, and file storage. It checks their replies before changing an order or telling a person that something happened.</p>`,
       },
       {
         id: "principles",
-        title: "Architecture principles",
-        body: `<ul><li>The model interprets language; deterministic services authorize and execute commerce.</li><li>Provider callbacks are durably received before asynchronous processing.</li><li>Provider commands are committed before delivery when outbox mode is selected.</li><li>Consequential buyer actions require a canonical, expiring, one-time confirmation.</li><li>Money uses integer minor units and balanced immutable journals.</li><li>Authorization is derived from the authenticated actor and owned resource, never from a browser or model claim.</li><li>Runtime status and public claims fail closed when provider or reconciliation evidence is incomplete.</li></ul>`,
+        title: "What happens after a message arrives",
+        body: `<ol><li>Neo saves the message so it is not lost.</li><li>Neo works out what the person is asking for.</li><li>It reads current facts, such as the real price, stock, order owner, or payment status.</li><li>If the action matters, Neo shows the exact details and asks the person to confirm.</li><li>Neo carries out the action once and saves what happened.</li><li>Neo replies using only the result it can prove.</li></ol><p>This is why the AI can help understand a sentence but cannot invent stock, confirm a payment, or move money by itself.</p>`,
       },
       {
         id: "trust-boundaries",
-        title: "Trust boundaries",
-        body: `<table><thead><tr><th>Boundary</th><th>Control</th></tr></thead><tbody><tr><td>Provider to Neo</td><td>Signature or verification-token checks, size limits, durable deduplication.</td></tr><tr><td>Model to domain</td><td>Strict structured output, allowlisted state paths, typed tool registry, backend facts.</td></tr><tr><td>User to protected web</td><td>Phone-bound challenge, signed cookie, server session, ownership, role, CSRF.</td></tr><tr><td>Domain to provider</td><td>Stable command key, outbox delivery, certification gate, kill switch, reconciliation.</td></tr><tr><td>Finance</td><td>Balanced entries, immutable triggers, evidence-gated corrections and transfers.</td></tr></tbody></table>`,
+        title: "The five safety rules",
+        body: `<ol><li><strong>AI does not decide what is true.</strong> Current product, order, payment, and delivery records do.</li><li><strong>Important actions need a clear confirmation.</strong> Neo shows the current details before publishing a product, creating an order, or sending money.</li><li><strong>People only see what belongs to them.</strong> Neo checks the signed-in person and the record owner.</li><li><strong>Outside companies must provide proof.</strong> A payment or delivery update is checked before Neo trusts it.</li><li><strong>Unsafe connections can be switched off.</strong> If a service is not ready, Neo stops that path instead of pretending it worked.</li></ol>`,
+      },
+      {
+        id: "technical-words",
+        title: "Technical words used later",
+        body: `<p>The deeper pages use some engineering terms. Here is what they mean in this guide.</p><table><thead><tr><th>Word</th><th>Plain meaning</th></tr></thead><tbody><tr><td>Database</td><td>The place where Neo keeps its current records.</td></tr><tr><td>Provider</td><td>An outside company Neo connects to, such as Meta, a payment company, or a courier.</td></tr><tr><td>Callback</td><td>A message an outside company sends back to Neo with an update.</td></tr><tr><td>Queue</td><td>A saved list of jobs Neo still needs to complete.</td></tr><tr><td>Adapter</td><td>The small part of Neo that knows how to talk to one outside company.</td></tr><tr><td>Kill switch</td><td>A setting that can stop a risky feature quickly.</td></tr></tbody></table>`,
       },
       {
         id: "limitations",
-        title: "Known architectural limitations",
-        body: `<p>Process-local observability is not a durable telemetry system. Privacy intake and a fail-closed completion assessment are implemented, but complete cross-domain deletion, anonymisation, legal-hold handling, and provider fulfilment remain open. Automatic risk/failure escalation, external staff notification, exact-target provider closure, and continuous financial scanners are also incomplete.</p>${sourceList(["docs/handbook/README.md", "src/dev-server.ts", "src/provider-runtime.ts", "src/privacy.ts", "src/finance/ledger.ts", "docs/audits/neo-systemic-product-reliability-audit.md"])}`,
+        title: "What is still unfinished",
+        body: `<p>Neo still has work to do before every feature can be opened to everyone. This includes fully completing privacy deletion requests across Neo and outside companies, keeping permanent system-health history, automatically warning staff about every serious failure, and finishing production approval for some payment, payout, refund, and delivery paths.</p><p>When one of these checks is missing, Neo should stop the affected action and ask for review. It should not claim the action succeeded.</p>${sourceList(["docs/audits/neo-systemic-product-reliability-audit.md", "docs/NEO_OUTCOME_MESSAGING.md"])}`,
       },
     ],
   },
   {
     slug: "runtime-topology",
-    title: "Runtime topology and routing",
-    description: "Process roles, host separation, readiness, shutdown, and deployment shape.",
-    group: "Architecture",
+    title: "How Neo runs",
+    description: "The jobs Neo runs, the web addresses it uses, and how it starts and stops safely.",
+    group: "How Neo works",
     sections: [
       {
         id: "process-roles",
@@ -189,9 +204,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "request-lifecycle",
-    title: "End-to-end request lifecycle",
-    description: "How HTTP requests, callbacks, worker claims, domain writes, and provider commands connect.",
-    group: "Architecture",
+    title: "What happens after a request arrives",
+    description: "Follow one request from arrival to a saved result and a reply.",
+    group: "How Neo works",
     sections: [
       {
         id: "http-lifecycle",
@@ -217,9 +232,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "whatsapp",
-    title: "WhatsApp ingestion and delivery",
-    description: "Signed receipt, identity, ordering, native payloads, reply surfaces, and outbound delivery.",
-    group: "Conversations",
+    title: "How a WhatsApp message moves through Neo",
+    description: "How Neo receives a message, keeps it safe, understands it, and sends a reply.",
+    group: "WhatsApp and chat",
     sections: [
       {
         id: "inbound",
@@ -250,9 +265,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "conversation-planner",
-    title: "Conversation planner and decision model",
-    description: "OpenAI structured output, normalization, deterministic tools, and grounded response composition.",
-    group: "Conversations",
+    title: "How Neo understands a message",
+    description: "How AI helps with language while Neo's own rules stay in control.",
+    group: "WhatsApp and chat",
     sections: [
       {
         id: "planner-contract",
@@ -283,9 +298,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "conversation-state",
-    title: "Conversation state, goals, tools, and pending actions",
-    description: "Durable state, resumable work, tool evidence, confirmation, and human handoff.",
-    group: "Conversations",
+    title: "How Neo remembers unfinished work",
+    description: "How a person can pause, return, confirm an action, or ask a human for help.",
+    group: "WhatsApp and chat",
     sections: [
       {
         id: "state",
@@ -316,9 +331,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "commerce-language",
-    title: "Nigerian commerce-language handling",
-    description: "Deterministic interpretation of naira budgets and local shopping language.",
-    group: "Conversations",
+    title: "How Neo understands Nigerian shopping language",
+    description: "How phrases such as “40k” and “no pass 40k” become clear naira prices.",
+    group: "WhatsApp and chat",
     sections: [
       {
         id: "responsibility",
@@ -344,9 +359,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "catalogue",
-    title: "Product discovery and Meta Commerce",
-    description: "Published catalogue search, relevance, reputation facts, and Meta SKU projection.",
-    group: "Commerce",
+    title: "How product search works",
+    description: "How Neo finds available products and keeps product information honest.",
+    group: "Buying and selling",
     sections: [
       {
         id: "discovery",
@@ -372,9 +387,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "checkout-orders",
-    title: "Cart, checkout, order, and inventory lifecycle",
-    description: "Normalized carts, quotation, confirmation, reservation, conversion, and order transitions.",
-    group: "Commerce",
+    title: "From cart to confirmed order",
+    description: "What happens when a buyer chooses products, checks out, pays, and gets an order.",
+    group: "Buying and selling",
     sections: [
       {
         id: "cart",
@@ -405,9 +420,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "payments-logistics",
-    title: "Payment and shipment architecture",
-    description: "Hosted checkout, signed confirmation, quote and booking boundaries, tracking, and reconciliation.",
-    group: "Commerce",
+    title: "Payments, delivery, and tracking",
+    description: "How Neo checks payment, arranges delivery safely, and reports the latest status.",
+    group: "Buying and selling",
     sections: [
       {
         id: "payments",
@@ -433,9 +448,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "trust-support",
-    title: "Reviews, disputes, returns, uploads, and support",
-    description: "Post-purchase trust controls and their ownership boundaries.",
-    group: "Commerce",
+    title: "Reviews, returns, and support",
+    description: "How buyers leave reviews, report a problem, share private evidence, and get help.",
+    group: "Buying and selling",
     sections: [
       {
         id: "reviews",
@@ -466,9 +481,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "authentication-security",
-    title: "Authentication, authorization, security, and privacy",
-    description: "Scoped sessions, ownership, CSRF, signatures, encryption, redaction, and privacy boundaries.",
-    group: "Trust and data",
+    title: "How Neo protects people and private data",
+    description: "How Neo checks identity, ownership, private information, and access to protected pages.",
+    group: "Safety and records",
     sections: [
       {
         id: "auth-model",
@@ -499,9 +514,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "database",
-    title: "Database architecture and migration guide",
-    description: "PostgreSQL runtime contract, schema milestones, constraints, locks, and migration safety.",
-    group: "Trust and data",
+    title: "How Neo stores information",
+    description: "Where Neo keeps its records and how developers change that structure safely.",
+    group: "Safety and records",
     sections: [
       {
         id: "runtime-contract",
@@ -532,9 +547,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "durable-worker",
-    title: "Durable inbox, outbox, and worker processing",
-    description: "Claims, leases, ordering, retry, dead letters, replay, and reconciliation.",
-    group: "Trust and data",
+    title: "How Neo finishes background jobs",
+    description: "How saved jobs are completed once, retried after a problem, or sent for review.",
+    group: "Safety and records",
     sections: [
       {
         id: "records",
@@ -560,9 +575,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "financial-ledger",
-    title: "Settlement policy and financial ledger",
-    description: "Ownership allocation, balanced journals, held and available balances, and immutable evidence.",
-    group: "Finance",
+    title: "How Neo records money",
+    description: "How Neo records who money belongs to without changing or hiding old entries.",
+    group: "Money",
     sections: [
       {
         id: "policy",
@@ -588,9 +603,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "payouts-recovery",
-    title: "Payouts, refunds, chargebacks, reserves, and recovery",
-    description: "Recipient verification, transfer attempts, compensation, negative balances, and convergence.",
-    group: "Finance",
+    title: "Payouts, refunds, and recovery",
+    description: "How Neo handles money going out, reversals, failures, and later corrections.",
+    group: "Money",
     sections: [
       {
         id: "recipient",
@@ -616,9 +631,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "providers-certification",
-    title: "Provider adapters, certification, and feature gating",
-    description: "Adapter contracts, exact-target evidence, kill switches, and safe public status.",
-    group: "Finance",
+    title: "How Neo connects to outside companies",
+    description: "How payment, delivery, identity, and messaging connections are checked and controlled.",
+    group: "Money",
     sections: [
       {
         id: "adapters",
@@ -644,9 +659,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "development",
-    title: "Local development and environment reference",
-    description: "Supported local runtime, configuration groups, migrations, and safe provider defaults.",
-    group: "Build and operate",
+    title: "Run Neo on your computer",
+    description: "The shortest safe setup guide for a developer working locally.",
+    group: "For developers",
     sections: [
       {
         id: "quickstart",
@@ -672,9 +687,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "testing-evaluation",
-    title: "Testing, evaluation, and release gates",
-    description: "Deterministic PostgreSQL coverage, concurrency, provider contracts, and OpenAI smoke tests.",
-    group: "Build and operate",
+    title: "How to check a change",
+    description: "Which checks to run before saying a change is ready.",
+    group: "For developers",
     sections: [
       {
         id: "test-layers",
@@ -700,9 +715,9 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "deployment-operations",
-    title: "Deployment, rollback, operations, and troubleshooting",
-    description: "Coolify topology, safe release sequence, rollback boundary, and operator triage.",
-    group: "Build and operate",
+    title: "How to release or roll back Neo",
+    description: "How operators publish a safe release, reverse it, and investigate common problems.",
+    group: "For developers",
     sections: [
       {
         id: "deployment",
@@ -733,8 +748,8 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "api-reference",
-    title: "API reference",
-    description: "OpenAPI 3.1 contract and read-only Swagger UI for Neo's monitoring and signed provider callbacks.",
+    title: "API reference for integrations",
+    description: "The exact routes outside services use to send updates to Neo.",
     group: "Reference",
     sections: [
       {
@@ -761,8 +776,8 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "capability-status",
-    title: "Capability status and roadmap boundaries",
-    description: "A public matrix separating working paths from beta, disabled, partial, and planned work.",
+    title: "What works today",
+    description: "A clear list of what works, what is limited to testers, and what is not ready yet.",
     group: "Reference",
     sections: [
       {
@@ -794,24 +809,24 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   },
   {
     slug: "glossary-contributing",
-    title: "Glossary and documentation maintenance",
-    description: "Shared terminology, contribution rules, verification, and ownership.",
+    title: "Plain-language glossary and writing guide",
+    description: "Simple meanings for technical words and rules for keeping this guide understandable.",
     group: "Reference",
     sections: [
       {
         id: "glossary",
-        title: "Glossary",
-        body: `<dl class="glossary"><dt>Action digest</dt><dd>SHA-256 binding of a canonical pending-action payload to the summary the buyer confirmed.</dd><dt>Advisory lock</dt><dd>A PostgreSQL lock used to serialize a business subject such as a conversation, merchant, order, or payout.</dd><dt>Available balance</dt><dd>Funded owner balance released from holds and eligible for a later payout attempt.</dd><dt>Certification</dt><dd>Reviewed immutable evidence for one exact deployed provider target.</dd><dt>Conversation goal</dt><dd>A durable checkpoint and blocker for resumable user work.</dd><dt>Held balance</dt><dd>Owned value that is not currently spendable because completion, dispute, risk, reserve, or review conditions remain.</dd><dt>Inbox event</dt><dd>A verified provider callback durably stored before asynchronous processing.</dd><dt>Outbox command</dt><dd>A provider side effect committed with a stable key before delivery.</dd><dt>Reconciliation</dt><dd>Evidence-based convergence between provider and Neo state after delay, ambiguity, or divergence.</dd><dt>Sandbox</dt><dd>A test boundary that does not create the real-world effect being simulated.</dd></dl>`,
+        title: "Technical words in plain English",
+        body: `<dl class="glossary"><dt>Action digest</dt><dd>A fingerprint of the exact action a person reviewed. If the action changes, the fingerprint no longer matches.</dd><dt>Advisory lock</dt><dd>A database rule that makes one job wait while another job is changing the same conversation, order, or payout.</dd><dt>Available balance</dt><dd>Money recorded for an owner that is no longer waiting for a hold or review.</dd><dt>Certification</dt><dd>Proof that one exact connection to an outside company passed its production checks.</dd><dt>Conversation goal</dt><dd>The job a person is trying to finish in a chat, including where they stopped.</dd><dt>Held balance</dt><dd>Money recorded for an owner that cannot be paid out yet.</dd><dt>Inbox event</dt><dd>An update from an outside company that Neo saves before working on it.</dd><dt>Outbox command</dt><dd>A saved instruction that Neo still needs to send to an outside company.</dd><dt>Reconciliation</dt><dd>Checking Neo's records against an outside company's records and fixing a mismatch safely.</dd><dt>Sandbox</dt><dd>A test setup where no real money moves and no real-world job is completed.</dd></dl>`,
       },
       {
         id: "contribution",
-        title: "Documentation contribution workflow",
-        body: `<ol><li>Read <code>docs/handbook/README.md</code>, the relevant product contract, and the relevant runbook.</li><li>Trace the current implementation, migration, tests, environment gates, and deployment evidence.</li><li>Update architecture, product, operations, status, and public-safe projections only where their responsibility changed.</li><li>Use explicit evidence language; separate implemented, runtime-wired, verified, deployed, enabled, certified, and monitored.</li><li>Keep secrets, production records, private identifiers, and exploit detail out of public pages.</li><li>Run documentation and repository gates, then QA local host routing on desktop and mobile.</li><li>Update traceability and the handoff when architecture or coverage changes.</li></ol>`,
+        title: "How to update this guide",
+        body: `<ol><li>Check the current code, test, and product journey before changing a claim.</li><li>Write the user's journey first: what they do, what Neo does next, and what result they see.</li><li>Add technical detail only after the simple explanation.</li><li>Say clearly whether a feature is built, live, switched on, test only, or unfinished.</li><li>Never publish secrets, private customer details, or instructions that make an attack easier.</li><li>Run the documentation checks and open the changed pages on desktop and mobile.</li><li>Update the deeper project records when a product rule, safety rule, or release process changed.</li></ol>`,
       },
       {
         id: "style",
-        title: "Writing and diagram standard",
-        body: `<p>Explain responsibility, repository location, inputs/outputs, state changes, trust boundary, idempotency, failure recovery, tests, and limitations. Prefer short evidence-backed explanations and diagrams over copied source. Use repository-relative references and stable symbol names.</p><p>Every diagram must reflect current code. A future design must be labelled planned. Public capability claims follow <code>docs/NEO_OUTCOME_MESSAGING.md</code>.</p>`,
+        title: "The plain-language rule",
+        body: `<p>Assume the reader knows nothing about Neo and has not studied software engineering.</p><ol><li>Start with what the feature helps a person do.</li><li>Tell the story in the order it happens.</li><li>Use everyday words before technical words.</li><li>When a technical word is necessary, explain it the first time.</li><li>Keep paragraphs short and remove details that do not help the current step.</li><li>Put file names, internal controls, and proof after the simple explanation.</li><li>Label future or test-only work clearly.</li></ol><p>Diagrams should use the words a reader already learned on the page. Public claims must still follow <code>docs/NEO_OUTCOME_MESSAGING.md</code>.</p>`,
       },
       {
         id: "verification",
@@ -856,8 +871,8 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
   const pageIndex = page ? DOCUMENTATION_PAGES.indexOf(page) : -1;
   const previous = pageIndex > 0 ? DOCUMENTATION_PAGES[pageIndex - 1] : undefined;
   const next = pageIndex >= 0 ? DOCUMENTATION_PAGES[pageIndex + 1] : DOCUMENTATION_PAGES[0];
-  const title = page ? `${page.title} | Neo documentation` : "Neo engineering documentation";
-  const description = page?.description ?? "Architecture, commerce, security, finance, operations, and development documentation for Neo.";
+  const title = page ? `${page.title} | Neo guide` : "Neo guide";
+  const description = page?.description ?? "Learn what Neo does and how it works, one step at a time.";
   const canonical = documentationPath(env, page?.slug);
   const body = page ? renderArticle(page) : renderDocumentationHome(env);
   const grouped = groupPages();
@@ -884,7 +899,7 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
 <body>
   <a class="skip-link" href="#docs-content">Skip to content</a>
   <header class="docs-header">
-    <a class="docs-brand" href="${escapeAttr(documentationPath(env))}" aria-label="Neo documentation home"><span class="brand-mark"><img src="/assets/neo-logo.svg" alt=""></span><span>Neo <small>Engineering docs</small></span></a>
+    <a class="docs-brand" href="${escapeAttr(documentationPath(env))}" aria-label="Neo guide home"><span class="brand-mark"><img src="/assets/neo-logo.svg" alt=""></span><span>Neo <small>Guide</small></span></a>
     <div class="header-actions"><button class="search-button" type="button" data-open-search aria-keyshortcuts="/">Search <kbd>/</kbd></button><button class="nav-button" type="button" data-toggle-nav aria-expanded="false" aria-controls="docs-navigation">Menu</button><a href="${escapeAttr(publicSiteUrl(env))}">Neo home</a></div>
   </header>
   <div class="docs-shell">
@@ -892,7 +907,7 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
     <main class="docs-main" id="docs-content" tabindex="-1">${body}${page ? `<nav class="page-pagination" aria-label="Page navigation">${previous ? `<a href="${escapeAttr(documentationPath(env, previous.slug))}"><span>Previous</span>${escapeHtml(previous.title)}</a>` : "<span></span>"}${next ? `<a class="next" href="${escapeAttr(documentationPath(env, next.slug))}"><span>Next</span>${escapeHtml(next.title)}</a>` : ""}</nav>` : ""}<footer class="docs-footer"><span>Documentation release ${DOCUMENTATION_RELEASE}</span><a href="${escapeAttr(apiUrl(env))}/ready">Service readiness</a><a href="${escapeAttr(applicationUrl(env))}">Protected app</a></footer></main>
     ${toc}
   </div>
-  <dialog class="search-dialog" id="docs-search"><form method="dialog"><div class="search-head"><label for="docs-search-input">Search documentation</label><button value="close" aria-label="Close search">Close</button></div><input id="docs-search-input" type="search" autocomplete="off" placeholder="Search architecture, payouts, queues…"><div id="docs-search-results" class="search-results" aria-live="polite"></div></form></dialog>
+  <dialog class="search-dialog" id="docs-search"><form method="dialog"><div class="search-head"><label for="docs-search-input">Search the guide</label><button value="close" aria-label="Close search">Close</button></div><input id="docs-search-input" type="search" autocomplete="off" placeholder="Try products, payments, delivery, or setup…"><div id="docs-search-results" class="search-results" aria-live="polite"></div></form></dialog>
   <script>window.__NEO_DOCS_INDEX__=${searchIndex};${documentationScript()}</script>
   <script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs"; mermaid.initialize({startOnLoad:true,securityLevel:"strict",theme:"base",themeVariables:{primaryColor:"#edf8f2",primaryTextColor:"#10251d",primaryBorderColor:"#0f6b4f",lineColor:"#587066",secondaryColor:"#fff7dc",tertiaryColor:"#f6f8f7",fontFamily:"Inter, ui-sans-serif, system-ui"}});</script>
   ${swaggerScripts}
@@ -901,8 +916,8 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
 }
 
 function renderDocumentationHome(env: RuntimeEnv): string {
-  const featured = ["system-architecture", "whatsapp", "checkout-orders", "financial-ledger", "deployment-operations", "capability-status"].map((slug) => documentationPageBySlug(slug)!).map((page) => `<a class="feature-card" href="${escapeAttr(documentationPath(env, page.slug))}"><span>${escapeHtml(page.group)}</span><h2>${escapeHtml(page.title)}</h2><p>${escapeHtml(page.description)}</p></a>`).join("");
-  return `<section class="docs-hero"><p class="eyebrow">Neo engineering documentation</p><h1>Understand the system.<br>Operate it safely.</h1><p>Evidence-backed guidance for the WhatsApp channel, deterministic commerce, PostgreSQL runtime, provider boundaries, financial controls, testing, and deployment.</p><div class="hero-actions"><a class="primary-action" href="${escapeAttr(documentationPath(env, "overview"))}">Start with the overview</a><button type="button" data-open-search>Search all pages</button></div><dl class="release-strip"><div><dt>Release</dt><dd>${DOCUMENTATION_RELEASE}</dd></div><div><dt>Runtime</dt><dd>Node 24 + PostgreSQL</dd></div><div><dt>Primary surface</dt><dd>WhatsApp</dd></div><div><dt>Production stance</dt><dd>Invite-only beta</dd></div></dl></section><section class="feature-grid" aria-label="Featured documentation">${featured}</section><section class="truth-panel"><div><p class="eyebrow">Read status precisely</p><h2>Implemented is not the same as enabled or certified.</h2></div><p>Neo contains guarded payout, refund, courier, and reconciliation machinery. General live money movement and courier fulfilment remain disabled or uncertified. The <a href="${escapeAttr(documentationPath(env, "capability-status"))}">capability matrix</a> is the public source for that boundary.</p></section>`;
+  const featured = ["overview", "repository", "system-architecture", "checkout-orders", "development", "capability-status"].map((slug) => documentationPageBySlug(slug)!).map((page) => `<a class="feature-card" href="${escapeAttr(documentationPath(env, page.slug))}"><span>${escapeHtml(page.group)}</span><h2>${escapeHtml(page.title)}</h2><p>${escapeHtml(page.description)}</p></a>`).join("");
+  return `<section class="docs-hero"><p class="eyebrow">The Neo guide</p><h1>Learn how Neo works.<br>One step at a time.</h1><p>Start with a normal buying and selling journey. When you are ready, continue into the code, safety rules, testing, and release guides.</p><div class="hero-actions"><a class="primary-action" href="${escapeAttr(documentationPath(env, "overview"))}">Start: What Neo does</a><button type="button" data-open-search>Find a topic</button></div><dl class="release-strip"><div><dt>Updated</dt><dd>${DOCUMENTATION_RELEASE}</dd></div><div><dt>Main place people use Neo</dt><dd>WhatsApp</dd></div><div><dt>Who can use it now</dt><dd>Invited testers</dd></div><div><dt>Best first page</dt><dd>What Neo does</dd></div></dl></section><section class="feature-grid" aria-label="Choose where to start">${featured}</section><section class="truth-panel"><div><p class="eyebrow">One important warning</p><h2>A feature can be built without being ready for everyone.</h2></div><p>The <a href="${escapeAttr(documentationPath(env, "capability-status"))}">What works today</a> page separates working features from test-only and unfinished work.</p></section>`;
 }
 
 function renderArticle(page: DocumentationPage): string {

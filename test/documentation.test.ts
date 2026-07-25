@@ -27,7 +27,8 @@ test("documentation inventory, links, anchors, diagrams, and disclosure checks p
 test("documentation renders home, every deep page, and a branded 404", () => {
   const home = documentationResponseForPath(env, "/docs", { localPrefix: true });
   assert.equal(home.status, 200);
-  assert.match(home.body, /Understand the system/);
+  assert.match(home.body, /Learn how Neo works/);
+  assert.match(home.body, /One step at a time/);
   assert.match(home.body, /src="\/assets\/neo-logo\.svg"/);
   assert.match(home.body, /window\.__NEO_DOCS_INDEX__/);
   assert.match(home.contentType, /^text\/html/);
@@ -37,8 +38,29 @@ test("documentation renders home, every deep page, and a branded 404", () => {
     assert.equal(response.status, 200, page.slug);
     assert.match(response.body, new RegExp(escapeRegExp(page.title)));
     assert.match(response.body, /class="docs-toc"/);
-    assert.match(response.body, /Documentation release 2026-07-22/);
+    assert.match(response.body, /Documentation release 2026-07-25/);
   }
+
+  const overview = documentationResponseForPath(env, "/docs/overview", { localPrefix: true });
+  assert.match(overview.body, /Neo helps people buy and sell products through WhatsApp/);
+  assert.match(overview.body, /A buyer's journey/);
+  assert.match(overview.body, /A seller's journey/);
+  assert.doesNotMatch(overview.body, /WhatsApp-first commerce service|primary interaction surface|task-specific fallback/);
+
+  const repository = documentationResponseForPath(env, "/docs/repository", { localPrefix: true });
+  assert.match(repository.body, /The app itself/);
+  assert.match(repository.body, /Start with the question you have/);
+  assert.doesNotMatch(repository.body, /HTTP runtime, web rendering, domain services|schema history and invariants/);
+
+  const architecture = documentationResponseForPath(env, "/docs/system-architecture", { localPrefix: true });
+  assert.match(architecture.body, /Neo is one app with more than one entrance/);
+  assert.match(architecture.body, /Technical words used later/);
+  assert.doesNotMatch(architecture.body, /multiple logical surfaces|durable source of truth|exact-target certification gates/);
+
+  const writingGuide = documentationResponseForPath(env, "/docs/glossary-contributing", { localPrefix: true });
+  assert.match(writingGuide.body, /Assume the reader knows nothing about Neo/);
+  assert.match(writingGuide.body, /Tell the story in the order it happens/);
+  assert.match(writingGuide.body, /Use everyday words before technical words/);
 
   const apiReference = documentationResponseForPath(env, "/docs/api-reference", { localPrefix: true });
   assert.match(apiReference.body, /id="swagger-ui"/);
@@ -53,7 +75,7 @@ test("documentation renders home, every deep page, and a branded 404", () => {
   const missing = documentationResponseForPath(env, "/docs/not-real", { localPrefix: true });
   assert.equal(missing.status, 404);
   assert.match(missing.body, /Documentation page not found/);
-  assert.match(missing.body, /Engineering docs/);
+  assert.match(missing.body, /<small>Guide<\/small>/);
 });
 
 function escapeRegExp(value: string): string {

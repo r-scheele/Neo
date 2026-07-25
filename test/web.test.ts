@@ -112,9 +112,9 @@ test("routes public, app, API, and docs home pages by configured host", async ()
         docs: "https://docs.shopwithneo.com",
       });
       assert.equal(docsResponse.status, 200);
-      assert.match(await docsResponse.text(), /Understand the system/);
+      assert.match(await docsResponse.text(), /Learn how Neo works/);
       assert.equal(docsArchitectureResponse.status, 200);
-      assert.match(await docsArchitectureResponse.text(), /System architecture/);
+      assert.match(await docsArchitectureResponse.text(), /How Neo works behind the scenes/);
       assert.equal(docsApiReferenceResponse.status, 200);
       assert.match(await docsApiReferenceResponse.text(), /id="swagger-ui"/);
       assert.match(docsOpenApiResponse.headers.get("content-type") ?? "", /application\/json/);
@@ -157,7 +157,7 @@ test("routes canonical production subdomains when deployment origins still equal
         ready: "https://api.shopwithneo.com/ready",
         docs: "https://docs.shopwithneo.com",
       });
-      assert.match(await docsResponse.text(), /Understand the system/);
+      assert.match(await docsResponse.text(), /Learn how Neo works/);
     } finally {
       await close(server);
     }
