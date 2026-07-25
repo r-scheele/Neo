@@ -160,6 +160,32 @@ export async function syncMetaCommerceCatalog(
   return await db.withAdvisoryLock(`meta-catalog-sync:${input.catalogId}`, async () => await syncMetaCommerceCatalogLocked(db, input));
 }
 
+export async function syncMetaCommerceCatalogCanaryItem(
+  db: AppDatabase,
+  input: { catalogId: string; appUrl: string; productRetailerId: string; expectedSeller: string; provider: MetaCatalogProvider },
+): Promise<{ item: MetaCatalogSyncItem; handles: string[] }> {
+  return await db.withAdvisoryLock(`meta-catalog-sync:${input.catalogId}`, async () => {
+    const row = await mappedCatalogRow(db, input.catalogId, input.productRetailerId);
+    if (!row) throw new Error("The exact synced Meta catalogue item was not found.");
+    if (row.product_retailer_id !== input.productRetailerId) throw new Error("The Meta catalogue retailer ID changed before the canary.");
+    const item = catalogSyncItem(row, input.appUrl);
+    if (!item) throw new Error("The exact Meta catalogue item is missing a safe HTTPS image.");
+    if (item.productRetailerId !== input.productRetailerId) throw new Error("The projected Meta catalogue retailer ID does not match the confirmed item.");
+    if (item.brand !== input.expectedSeller) throw new Error("The projected seller does not match the confirmed seller.");
+
+    const result = await input.provider.upsert([item]);
+    const now = new Date().toISOString();
+    const updated = await db.execute(
+      `UPDATE meta_catalog_items
+          SET fingerprint = $1, sync_status = 'synced', last_error = NULL, last_synced_at = $2, updated_at = $3
+        WHERE catalog_id = $4 AND product_variant_id = $5 AND product_retailer_id = $6 AND sync_status = 'synced'`,
+      [itemFingerprint(item), now, now, input.catalogId, item.productVariantId, input.productRetailerId],
+    );
+    if (updated.changes !== 1) throw new Error("The exact Meta catalogue mapping changed during the canary.");
+    return { item, handles: result.handles ?? [] };
+  });
+}
+
 async function syncMetaCommerceCatalogLocked(
   db: AppDatabase,
   input: { catalogId: string; appUrl: string; provider: MetaCatalogProvider },
@@ -233,6 +259,27 @@ async function catalogRows(db: AppDatabase): Promise<CatalogRow[]> {
       WHERE products.status IN ('published', 'out_of_stock')
         AND variants.status IN ('active', 'out_of_stock')
       ORDER BY products.updated_at, products.id, variants.updated_at, variants.id`,
+  );
+}
+
+async function mappedCatalogRow(db: AppDatabase, catalogId: string, productRetailerId: string): Promise<CatalogRow | undefined> {
+  return await db.queryOne<CatalogRow>(
+    `SELECT variants.id AS product_variant_id, variants.sku AS product_retailer_id,
+            products.title AS product_title, products.description AS product_description,
+            products.images_json AS product_images_json, products.currency AS product_currency,
+            products.status AS product_status, variants.name AS variant_name,
+            variants.attributes_json AS variant_attributes_json, variants.price AS variant_price,
+            variants.quantity_available, variants.reserved_quantity, variants.status AS variant_status,
+            stores.slug AS store_slug, stores.name AS store_name
+       FROM meta_catalog_items mappings
+       JOIN product_variants variants ON variants.id = mappings.product_variant_id
+       JOIN products ON products.id = variants.product_id
+       JOIN stores ON stores.id = products.store_id
+      WHERE mappings.catalog_id = $1
+        AND mappings.product_retailer_id = $2
+        AND mappings.sync_status = 'synced'
+        AND variants.sku = mappings.product_retailer_id`,
+    [catalogId, productRetailerId],
   );
 }
 

@@ -150,6 +150,19 @@ npm run providers:canary -- object_storage \
   --output=/secure/path/minio-lifecycle-canary.json
 ```
 
+A product-card device check may update and resend one already-synced catalogue item without enabling bulk catalogue sync. It runs only inside the production deployment, requires the exact configured catalogue, existing retailer ID, expected seller, configured closed-beta tester, and deployed environment, and proves that cart/order/payment/shipment counts remain unchanged:
+
+```sh
+npm run meta:product-card:canary -- \
+  --confirm-live=production-lagos-1 \
+  --confirm-catalog-id=<configured-catalog-id> \
+  --confirm-retailer-id=<existing-synced-retailer-id> \
+  --confirm-seller=<expected-visible-seller> \
+  --confirm-recipient=<configured-test-phone>
+```
+
+This is a designated SKU canary, not certification and not permission to bulk-sync the catalogue. The operator must inspect the newly sent card on the physical device and record whether the visible description begins with `Sold by {seller}`.
+
 The logistics fixture must be a protected JSON file declaring `live: true`, the exact `environment` and selected `provider`, a non-secret label, canonical Nigerian pickup/delivery contacts and addresses, `totalValue` in NGN minor units, and `weightKg`. The quote canary hashes the fixture and provider reference in evidence and never persists the addresses. It cannot book a shipment: neither current adapter exposes a cancellation contract that could prove cleanup after a booking. An approved booking, callback, cancellation, and reconciliation drill therefore remains operator-run and operator-reviewed.
 
 ```json

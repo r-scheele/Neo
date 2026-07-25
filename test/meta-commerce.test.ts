@@ -6,7 +6,14 @@ import { buyerFacingStoreName } from "../src/buyer-facing-store";
 import { createMerchant, createStore, createUser } from "../src/commerce";
 import { openDatabase, openTestDatabase, runMigrations } from "../src/db";
 import type { RuntimeEnv } from "../src/env";
-import { createMetaCatalogProviderFromEnv, metaCatalogItemForVariant, syncMetaCommerceCatalog, type MetaCatalogProvider, type MetaCatalogSyncItem } from "../src/meta-commerce";
+import {
+  createMetaCatalogProviderFromEnv,
+  metaCatalogItemForVariant,
+  syncMetaCommerceCatalog,
+  syncMetaCommerceCatalogCanaryItem,
+  type MetaCatalogProvider,
+  type MetaCatalogSyncItem,
+} from "../src/meta-commerce";
 
 test("Meta catalog provider declares PRODUCT_ITEM for batch upserts", async () => {
   const originalFetch = globalThis.fetch;
@@ -131,4 +138,87 @@ test("Meta catalog sync uses Neo SKUs and skips unchanged items", async () => {
     assert.equal(calls[0]?.[0]?.brand, "Abeni Bags");
     assert.equal((await metaCatalogItemForVariant(db, variant.id, "catalog-1"))?.syncStatus, "synced");
   } finally { await db.close(); }
+});
+
+test("Meta catalogue canary updates only one exact existing item and preserves its mapping on provider failure", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const owner = await createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Abeni Bags", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active" });
+    const store = await createStore(db, { merchantId: merchant.id, name: "Abeni Bags", slug: "abeni-bags", status: "active" });
+    const product = await createProduct(db, {
+      storeId: store.id,
+      title: "Structured Handbag",
+      category: "fashion",
+      description: "Original description",
+      images: ["https://shopwithneo.com/assets/landing/seller-entry.png"],
+      basePrice: 4_800_000,
+    });
+    const variant = await createProductVariant(db, { productId: product.id, sku: "ABENI-BROWN-001", name: "Dark brown", price: 4_800_000, initialStock: 6 });
+    await publishProduct(db, product.id);
+    const initialProvider: MetaCatalogProvider = { name: "mock", async upsert() { return { handles: ["initial"] }; } };
+    await syncMetaCommerceCatalog(db, { catalogId: "catalog-1", appUrl: "https://shopwithneo.com", provider: initialProvider });
+    const initialMapping = await metaCatalogItemForVariant(db, variant.id, "catalog-1");
+
+    await db.execute("UPDATE products SET description = $1 WHERE id = $2", ["Updated card description", product.id]);
+    const projected: MetaCatalogSyncItem[][] = [];
+    const canaryProvider: MetaCatalogProvider = {
+      name: "mock",
+      async upsert(items) {
+        projected.push(items);
+        return { handles: ["canary"] };
+      },
+    };
+    const result = await syncMetaCommerceCatalogCanaryItem(db, {
+      catalogId: "catalog-1",
+      appUrl: "https://shopwithneo.com",
+      productRetailerId: variant.sku,
+      expectedSeller: "Abeni Bags",
+      provider: canaryProvider,
+    });
+
+    assert.equal(projected.length, 1);
+    assert.equal(projected[0]?.length, 1);
+    assert.equal(result.item.productRetailerId, variant.sku);
+    assert.equal(result.item.description, "Sold by Abeni Bags · Updated card description");
+    assert.deepEqual(result.handles, ["canary"]);
+    assert.notEqual((await metaCatalogItemForVariant(db, variant.id, "catalog-1"))?.fingerprint, initialMapping?.fingerprint);
+
+    const stableMapping = await metaCatalogItemForVariant(db, variant.id, "catalog-1");
+    await assert.rejects(
+      () => syncMetaCommerceCatalogCanaryItem(db, {
+        catalogId: "catalog-1",
+        appUrl: "https://shopwithneo.com",
+        productRetailerId: variant.sku,
+        expectedSeller: "Abeni Bags",
+        provider: { name: "mock", async upsert() { throw new Error("provider failed"); } },
+      }),
+      /provider failed/,
+    );
+    assert.deepEqual(await metaCatalogItemForVariant(db, variant.id, "catalog-1"), stableMapping);
+    await assert.rejects(
+      () => syncMetaCommerceCatalogCanaryItem(db, {
+        catalogId: "catalog-1",
+        appUrl: "https://shopwithneo.com",
+        productRetailerId: variant.sku,
+        expectedSeller: "Different Seller",
+        provider: canaryProvider,
+      }),
+      /projected seller does not match/,
+    );
+    await assert.rejects(
+      () => syncMetaCommerceCatalogCanaryItem(db, {
+        catalogId: "catalog-1",
+        appUrl: "https://shopwithneo.com",
+        productRetailerId: "OTHER-SKU",
+        expectedSeller: "Abeni Bags",
+        provider: canaryProvider,
+      }),
+      /exact synced Meta catalogue item was not found/,
+    );
+    assert.equal(projected.length, 1);
+  } finally {
+    await db.close();
+  }
 });
