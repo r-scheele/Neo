@@ -15,6 +15,7 @@ import {
   encryptWhatsAppFlowResponse,
   parseEncryptedWhatsAppFlowRequest,
   verifyWhatsAppFlowEndpointSignature,
+  whatsappFlowClientErrorNotification,
   WhatsAppFlowEndpointError,
 } from "../src/whatsapp-flow-endpoint";
 
@@ -64,5 +65,39 @@ test("WhatsApp Flow endpoint rejects malformed envelopes and wrong private keys 
   assert.throws(
     () => decryptWhatsAppFlowRequest(envelope, second.privateKey.export({ type: "pkcs8", format: "pem" }).toString()),
     (error) => error instanceof WhatsAppFlowEndpointError && error.status === 421 && !error.message.includes("PRIVATE KEY"),
+  );
+});
+
+test("WhatsApp Flow endpoint accepts Meta client-error notifications before strict request routing", () => {
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const aesKey = randomBytes(16);
+  const iv = randomBytes(12);
+  const request = {
+    action: "INIT",
+    data: {
+      error: " payload-schema-error ",
+      error_message: " ADDRESS response did not match the screen schema.\nRetry blocked. ",
+    },
+  };
+  const cipher = createCipheriv("aes-128-gcm", aesKey, iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(request)), cipher.final(), cipher.getAuthTag()]);
+  const envelope = {
+    encrypted_aes_key: publicEncrypt({ key: publicKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" }, aesKey).toString("base64"),
+    encrypted_flow_data: encrypted.toString("base64"),
+    initial_vector: iv.toString("base64"),
+  };
+
+  const decrypted = decryptWhatsAppFlowRequest(envelope, privateKey.export({ type: "pkcs8", format: "pem" }).toString());
+  assert.deepEqual(decrypted.request, request);
+  assert.deepEqual(whatsappFlowClientErrorNotification(decrypted.request), {
+    code: "payload-schema-error",
+    message: "ADDRESS response did not match the screen schema. Retry blocked.",
+  });
+
+  const invalidCipher = createCipheriv("aes-128-gcm", aesKey, iv);
+  const invalid = Buffer.concat([invalidCipher.update(JSON.stringify({ action: "INIT", data: {} })), invalidCipher.final(), invalidCipher.getAuthTag()]);
+  assert.throws(
+    () => decryptWhatsAppFlowRequest({ ...envelope, encrypted_flow_data: invalid.toString("base64") }, privateKey.export({ type: "pkcs8", format: "pem" }).toString()),
+    (error) => error instanceof WhatsAppFlowEndpointError && /version is required/i.test(error.message),
   );
 });

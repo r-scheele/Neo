@@ -27,7 +27,7 @@ import {
   WhatsAppFlowContractError,
 } from "./whatsapp-flow-contracts";
 import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken } from "./whatsapp-flow-token";
-import type { WhatsAppFlowEndpointRequest } from "./whatsapp-flow-endpoint";
+import { whatsappFlowClientErrorNotification, type WhatsAppFlowEndpointRequest } from "./whatsapp-flow-endpoint";
 
 const FLOW_TENANT_ID = "neo";
 const FLOW_DOMAIN = "commerce";
@@ -200,6 +200,7 @@ export async function processBuyerCheckoutFlowRequest(
     now?: string;
   },
 ): Promise<BuyerCheckoutFlowEndpointResponse> {
+  if (whatsappFlowClientErrorNotification(input.request)) return { data: { acknowledged: true } };
   if (input.request.action === "ping") return { data: { status: "active" } };
   if (input.request.version !== "3.0") throw new BuyerCheckoutFlowError("invalid_data", "Unsupported WhatsApp Flow endpoint version.");
   const flowToken = required(input.request.flow_token, "buyer_checkout flow token");
@@ -208,7 +209,6 @@ export async function processBuyerCheckoutFlowRequest(
   session = await requireOpenSession(db, session, input.now);
   verifySessionToken(session, flowToken, input.tokenSecret, input.now);
 
-  if (input.request.data?.error) return { data: { acknowledged: true } };
   if (input.request.action === "INIT") return await initialResponse(db, session, input.imageAllowedHosts);
   if (input.request.action === "BACK") {
     const screen = requireCurrentScreen(session, input.request.screen);

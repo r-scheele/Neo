@@ -80,7 +80,7 @@ export function createObservability(input: { enabled?: boolean; write?: (line: s
       providers.set(event.provider, next);
       log({
         event: "provider.event",
-        error: next.lastError,
+        error: event.ok ? undefined : next.lastError,
         ok: event.ok,
         operation: event.operation,
         provider: event.provider,

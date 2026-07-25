@@ -15,11 +15,16 @@ export type EncryptedWhatsAppFlowRequest = {
 };
 
 export type WhatsAppFlowEndpointRequest = {
-  version: string;
+  version?: string;
   action: "ping" | "INIT" | "data_exchange" | "BACK";
   screen?: string;
   data?: Record<string, unknown>;
   flow_token?: string;
+};
+
+export type WhatsAppFlowClientErrorNotification = {
+  code: string;
+  message?: string;
 };
 
 export type DecryptedWhatsAppFlowRequest = {
@@ -112,6 +117,15 @@ export function parseEncryptedWhatsAppFlowRequest(rawBody: string): EncryptedWha
   };
 }
 
+export function whatsappFlowClientErrorNotification(
+  request: WhatsAppFlowEndpointRequest,
+): WhatsAppFlowClientErrorNotification | undefined {
+  const code = boundedDiagnosticText(request.data?.error, 120);
+  if (!code) return undefined;
+  const message = boundedDiagnosticText(request.data?.error_message, 500);
+  return { code, ...(message ? { message } : {}) };
+}
+
 function validateEndpointRequest(value: unknown): WhatsAppFlowEndpointRequest {
   if (!isRecord(value)) throw new WhatsAppFlowEndpointError(400, "Decrypted WhatsApp Flow request must be an object.");
   const allowed = new Set(["version", "action", "screen", "data", "flow_token"]);
@@ -119,19 +133,24 @@ function validateEndpointRequest(value: unknown): WhatsAppFlowEndpointRequest {
   const action = requiredString(value.action, "action");
   if (!["ping", "INIT", "data_exchange", "BACK"].includes(action)) throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow action is unsupported.");
   if (value.data !== undefined && !isRecord(value.data)) throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow data must be an object.");
+  const data = value.data as Record<string, unknown> | undefined;
+  const clientError = boundedDiagnosticText(data?.error, 120);
+  const version = value.version === undefined && clientError
+    ? undefined
+    : requiredString(value.version, "version");
   const screen = typeof value.screen === "string" && !value.screen.trim()
     ? undefined
     : value.screen === undefined
       ? undefined
       : requiredString(value.screen, "screen");
-  if ((action === "data_exchange" || action === "BACK") && !screen) {
+  if ((action === "data_exchange" || action === "BACK") && !screen && !clientError) {
     throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow screen is required.");
   }
   return {
-    version: requiredString(value.version, "version"),
+    ...(version ? { version } : {}),
     action: action as WhatsAppFlowEndpointRequest["action"],
     ...(screen ? { screen } : {}),
-    ...(value.data === undefined ? {} : { data: value.data }),
+    ...(data === undefined ? {} : { data }),
     ...(value.flow_token === undefined ? {} : { flow_token: requiredString(value.flow_token, "flow_token") }),
   };
 }
@@ -151,6 +170,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function requiredString(value: unknown, label: string): string {
   if (typeof value !== "string" || !value.trim()) throw new WhatsAppFlowEndpointError(400, `WhatsApp Flow ${label} is required.`);
   return value.trim();
+}
+
+function boundedDiagnosticText(value: unknown, maximumLength: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  return normalized ? normalized.slice(0, maximumLength) : undefined;
 }
 
 function required(value: string | undefined, label: string): string {

@@ -30,6 +30,21 @@ import {
 
 const TOKEN_SECRET = "buyer-checkout-flow-test-secret";
 
+test("buyer_checkout acknowledges a Meta client-error notification without reading or changing commerce state", async () => {
+  const response = await processBuyerCheckoutFlowRequest({} as AppDatabase, {
+    request: {
+      action: "INIT",
+      data: {
+        error: "payload-schema-error",
+        error_message: "The ADDRESS response did not match the screen schema.",
+      },
+    },
+    tokenSecret: "",
+  });
+
+  assert.deepEqual(response, { data: { acknowledged: true } });
+});
+
 test("buyer_checkout opens twelve cross-seller offers, compares up to three, shows grounded detail, and locks one seller without commerce writes", async () => {
   await withCheckoutDb(async (db) => {
     const fixtures = await createMultiShopFixtures(db, {

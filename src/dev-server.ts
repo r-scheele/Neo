@@ -33,6 +33,7 @@ import {
   encryptWhatsAppFlowResponse,
   parseEncryptedWhatsAppFlowRequest,
   verifyWhatsAppFlowEndpointSignature,
+  whatsappFlowClientErrorNotification,
   WhatsAppFlowEndpointError,
 } from "./whatsapp-flow-endpoint";
 import {
@@ -298,6 +299,16 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             env.META_WHATSAPP_FLOW_PRIVATE_KEY,
             env.META_WHATSAPP_FLOW_PRIVATE_KEY_PASSPHRASE,
           );
+          const clientError = whatsappFlowClientErrorNotification(decrypted.request);
+          if (clientError) {
+            observability.recordProviderEvent({
+              ok: false,
+              operation: "flow.client_error",
+              provider: "meta",
+              status: 200,
+              error: `${clientError.code}${clientError.message ? `: ${clientError.message}` : ""}`,
+            });
+          }
           const flowResponse = await processBuyerCheckoutFlowRequest(db, {
             request: decrypted.request,
             tokenSecret: env.AUTH_SESSION_SECRET,
