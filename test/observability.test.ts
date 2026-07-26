@@ -115,7 +115,7 @@ test("Flow endpoint acknowledges and records Meta client-error notifications tha
     const clientError = {
       action: "INIT",
       data: {
-        error: "payload-schema-error",
+        error: { code: "payload-schema-error" },
         error_message: "ADDRESS response did not match the published screen schema.",
       },
     };

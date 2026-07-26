@@ -80,6 +80,7 @@ test("dialogue policy rejects ungrounded relaxation and explicit-price conflicts
 
 test("dialogue policy switches goals without carrying stale constraints", () => {
   const current = buyerState({ productQuery: "men's shoes", colour: "black", size: "43", maximumPriceNaira: 50_000 });
+  current.unresolvedQuestions = ["Which men's shoe did you mean?"];
   const delta = semanticDelta({
     dialogueActs: ["switch_goal", "search"],
     goalOperation: "switch",
@@ -105,6 +106,7 @@ test("dialogue policy switches goals without carrying stale constraints", () => 
   assert.equal(next.buyer.maximumPriceNaira, 20_000);
   assert.equal(next.buyer.colour, undefined);
   assert.equal(next.buyer.size, undefined);
+  assert.deepEqual(next.unresolvedQuestions, []);
 });
 
 test("dialogue policy drops an old budget when a new product switch has no price", () => {

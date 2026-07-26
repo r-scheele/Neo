@@ -75,7 +75,9 @@ test("WhatsApp Flow endpoint accepts Meta client-error notifications before stri
   const request = {
     action: "INIT",
     data: {
-      error: " payload-schema-error ",
+      error: {
+        code: " payload-schema-error ",
+      },
       error_message: " ADDRESS response did not match the screen schema.\nRetry blocked. ",
     },
   };
@@ -92,6 +94,13 @@ test("WhatsApp Flow endpoint accepts Meta client-error notifications before stri
   assert.deepEqual(whatsappFlowClientErrorNotification(decrypted.request), {
     code: "payload-schema-error",
     message: "ADDRESS response did not match the screen schema. Retry blocked.",
+  });
+  assert.deepEqual(whatsappFlowClientErrorNotification({
+    action: "INIT",
+    data: { error: true, error_message: "The device rejected the endpoint response." },
+  }), {
+    code: "client_error",
+    message: "The device rejected the endpoint response.",
   });
 
   const invalidCipher = createCipheriv("aes-128-gcm", aesKey, iv);

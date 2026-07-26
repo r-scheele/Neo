@@ -4429,6 +4429,118 @@ test("bounded category-browse variants bypass planning without intercepting conc
   });
 });
 
+test("an explicit natural-language category switch overrides stale search state and clears old discovery questions", async () => {
+  await withWhatsAppDb(async (db) => {
+    const owner = await createUser(db, { phoneNumber: "+2348044444401", roles: ["merchant_owner"] });
+    const merchant = await createMerchant(db, {
+      ownerUserId: owner.id,
+      businessName: "Mixed Catalogue",
+      category: "fashion",
+      whatsappNumber: owner.phoneNumber,
+      status: "active",
+    });
+    const store = await createStore(db, { merchantId: merchant.id, name: "Mixed Catalogue", slug: "mixed-category-regression", status: "active" });
+    const now = new Date().toISOString();
+    const addProduct = async (title: string, category: string, sku: string) => {
+      const product = await createProduct(db, { storeId: store.id, title, category, basePrice: 8_500_00 });
+      const variant = await createProductVariant(db, { productId: product.id, sku, name: "Default", price: 8_500_00, initialStock: 5 });
+      await publishProduct(db, product.id);
+      await db.execute(
+        `INSERT INTO meta_catalog_items (
+          product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status,
+          last_synced_at, created_at, updated_at
+        ) VALUES ($1, 'category-switch-regression', $2, $3, 'synced', $4, $5, $6)`,
+        [variant.id, sku, `fingerprint-${sku}`, now, now, now],
+      );
+      return variant;
+    };
+    const homeVariant = await addProduct("SchoolReady Geometry Set", "home", "CATEGORY-HOME-1");
+    const fashionVariant = await addProduct("Everyday Canvas Tote", "fashion", "CATEGORY-FASHION-1");
+    let plannerCalls = 0;
+    const stalePlanner: ConversationPlanner = {
+      name: "stale-home-regression-planner",
+      plan() {
+        plannerCalls += 1;
+        return {
+          intent: "buyer_discovery",
+          roleContext: "buyer",
+          confidence: 0.99,
+          replyMode: "text",
+          action: "none",
+          selectionIndex: 0,
+          needsClarification: false,
+          clarificationQuestion: "",
+          language: "en-NG",
+          reason: "Incorrectly retained the old Home category.",
+          intents: [{ type: "search_products", confidence: 0.99 }],
+          extractedEntities: { productQuery: "Home" },
+          proposedStateChanges: [],
+          requiredTools: ["search_products"],
+          missingInformation: [],
+          requiresConfirmation: false,
+          confirmationProvided: false,
+          responsePlan: "Search the stale Home category.",
+        };
+      },
+    };
+    const phone = "+2348022222320";
+    const ingest = async (id: string, body: string) => {
+      const rawBody = JSON.stringify({ eventId: id, providerMessageId: id, fromPhoneNumber: phone, messageType: "text", body });
+      return await ingestWhatsAppWebhook(db, {
+        rawBody,
+        signature: createMockWhatsAppSignature(rawBody),
+        conversationPlanner: stalePlanner,
+        metaCatalogId: "category-switch-regression",
+        assistantDialoguePolicyEnabled: true,
+      });
+    };
+
+    const home = await ingest("category-switch-home", "Home products");
+    assert.deepEqual(home.recommendations?.map((item) => item.variantId), [homeVariant.id]);
+    const staleMetadata = structuredClone(home.session.metadata as {
+      commerceState: {
+        buyer: { colour?: string; size?: string; maximumPriceNaira?: number };
+        unresolvedQuestions: string[];
+      };
+    });
+    staleMetadata.commerceState.buyer.colour = "silver";
+    staleMetadata.commerceState.buyer.size = "large";
+    staleMetadata.commerceState.buyer.maximumPriceNaira = 10_000;
+    staleMetadata.commerceState.unresolvedQuestions = [
+      "Which Home product did you mean?",
+      "Specific fashion product or category",
+    ];
+    await db.execute("UPDATE chat_sessions SET metadata_json = $1 WHERE id = $2", [JSON.stringify(staleMetadata), home.session.id]);
+
+    const fashion = await ingest("category-switch-fashion", "I need to buy some fashion items");
+    const metadata = fashion.session.metadata as {
+      commerceState?: {
+        buyer: { productQuery?: string; colour?: string; size?: string; maximumPriceNaira?: number };
+        unresolvedQuestions: string[];
+      };
+    };
+    const decision = await db.queryOne<{ dialogue_policy_rejections_json: string; tool_results_json: string }>(
+      "SELECT dialogue_policy_rejections_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
+      [fashion.message.id],
+    );
+    const toolResults = JSON.parse(decision?.tool_results_json ?? "{}") as {
+      results?: Array<{ tool: string; result?: { query?: string } }>;
+    };
+
+    assert.equal(plannerCalls, 0);
+    assert.deepEqual(JSON.parse(decision?.dialogue_policy_rejections_json ?? "[]"), []);
+    assert.equal(metadata.commerceState?.buyer.productQuery, "Fashion");
+    assert.equal(metadata.commerceState?.buyer.colour, undefined);
+    assert.equal(metadata.commerceState?.buyer.size, undefined);
+    assert.equal(metadata.commerceState?.buyer.maximumPriceNaira, undefined);
+    assert.deepEqual(metadata.commerceState?.unresolvedQuestions, []);
+    assert.equal(toolResults.results?.find((result) => result.tool === "search_products")?.result?.query, "Fashion");
+    assert.deepEqual(fashion.recommendations?.map((item) => item.variantId), [fashionVariant.id]);
+    assert.match(fashion.outboundMessage?.body ?? "", /looking for Fashion/i);
+    assert.doesNotMatch(fashion.outboundMessage?.body ?? "", /looking for Home/i);
+  });
+});
+
 test("an unavailable branded request never presents a partial-word product as in stock", async () => {
   await withWhatsAppDb(async (db) => {
     const owner = await createUser(db, { phoneNumber: "+2348044444499", roles: ["merchant_owner"] });

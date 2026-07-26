@@ -887,9 +887,9 @@ function groundSelectedCategoryPlan(category: string): ConversationPlan {
       : "Search the selected catalogue category and report only current in-stock products.",
     semanticDelta: {
       schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
-      dialogueActs: ["switch_goal"],
+      dialogueActs: ["switch_goal", "search"],
       goal: { operation: "switch", type: groupDeals ? "buyer_group_deal_discovery" : "buyer_product_discovery" },
-      constraints: [{ kind: "category", operation: "replace", value: category }],
+      constraints: [{ kind: "product", operation: "replace", value: category }],
       reference: { type: "active_goal" },
       clarification: "proceed",
     },
@@ -11410,7 +11410,8 @@ function isStartFreshShopRequest(body: string | undefined): boolean {
 
 function selectedBuyerCategory(body: string): string | undefined {
   const value = normalizedCategoryBrowseText(body);
-  const match = value.match(/^(?:browse\s+)?(fashion|beauty|food|gadgets?|home|deals)(?:\s+products?)?$/);
+  const match = value.match(/^(?:browse\s+)?(fashion|beauty|food|gadgets?|home|deals)(?:\s+products?)?$/)
+    ?? value.match(/^(?:(?:i|we)\s+)?(?:(?:need|want|would like)(?:\s+to\s+buy)?|(?:am|are)\s+looking\s+for|looking\s+for|show me|find me)\s+(?:some\s+|any\s+)?(fashion|beauty|food|gadgets?|home|deals)(?:\s+(?:items?|products?|things?|options?))?$/);
   if (!match?.[1]) return undefined;
   if (match[1] === "deals") return "Group deals";
   const category = match[1] === "gadget" ? "gadgets" : match[1];

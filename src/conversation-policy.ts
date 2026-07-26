@@ -229,6 +229,7 @@ function applyCommerceBuyerDiscoveryDialoguePolicy(input: {
       stateChanges.push({ operation: "clear", path });
       deleteConstraintEntity(entities, kind);
     }
+    stateChanges.push({ operation: "clear", path: "unresolvedQuestions" });
   }
 
   const seenKinds = new Set<AssistantConstraintKind>();

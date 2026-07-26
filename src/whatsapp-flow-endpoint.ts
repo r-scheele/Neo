@@ -120,9 +120,16 @@ export function parseEncryptedWhatsAppFlowRequest(rawBody: string): EncryptedWha
 export function whatsappFlowClientErrorNotification(
   request: WhatsAppFlowEndpointRequest,
 ): WhatsAppFlowClientErrorNotification | undefined {
-  const code = boundedDiagnosticText(request.data?.error, 120);
-  if (!code) return undefined;
-  const message = boundedDiagnosticText(request.data?.error_message, 500);
+  const rawError = request.data?.error;
+  if (!rawError) return undefined;
+  const errorRecord = isRecord(rawError) ? rawError : undefined;
+  const code = boundedDiagnosticText(rawError, 120)
+    ?? boundedDiagnosticText(errorRecord?.code, 120)
+    ?? boundedDiagnosticText(errorRecord?.error_code, 120)
+    ?? boundedDiagnosticText(errorRecord?.type, 120)
+    ?? "client_error";
+  const message = boundedDiagnosticText(request.data?.error_message, 500)
+    ?? boundedDiagnosticText(errorRecord?.message, 500);
   return { code, ...(message ? { message } : {}) };
 }
 
@@ -134,7 +141,7 @@ function validateEndpointRequest(value: unknown): WhatsAppFlowEndpointRequest {
   if (!["ping", "INIT", "data_exchange", "BACK"].includes(action)) throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow action is unsupported.");
   if (value.data !== undefined && !isRecord(value.data)) throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow data must be an object.");
   const data = value.data as Record<string, unknown> | undefined;
-  const clientError = boundedDiagnosticText(data?.error, 120);
+  const clientError = Boolean(data?.error);
   const version = value.version === undefined && clientError
     ? undefined
     : requiredString(value.version, "version");
