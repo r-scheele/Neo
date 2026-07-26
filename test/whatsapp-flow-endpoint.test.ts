@@ -102,11 +102,39 @@ test("WhatsApp Flow endpoint accepts Meta client-error notifications before stri
     code: "client_error",
     message: "The device rejected the endpoint response.",
   });
+  assert.deepEqual(whatsappFlowClientErrorNotification({
+    action: "INIT",
+    data: { error: "", error_message: "The device rejected a versionless response." },
+  }), {
+    code: "client_error",
+    message: "The device rejected a versionless response.",
+  });
 
-  const invalidCipher = createCipheriv("aes-128-gcm", aesKey, iv);
-  const invalid = Buffer.concat([invalidCipher.update(JSON.stringify({ action: "INIT", data: {} })), invalidCipher.final(), invalidCipher.getAuthTag()]);
+  const versionlessInitCipher = createCipheriv("aes-128-gcm", aesKey, iv);
+  const versionlessInit = Buffer.concat([
+    versionlessInitCipher.update(JSON.stringify({ action: "INIT", data: {} })),
+    versionlessInitCipher.final(),
+    versionlessInitCipher.getAuthTag(),
+  ]);
+  assert.deepEqual(
+    decryptWhatsAppFlowRequest(
+      { ...envelope, encrypted_flow_data: versionlessInit.toString("base64") },
+      privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    ).request,
+    { version: "3.0", action: "INIT", data: {} },
+  );
+
+  const invalidExchangeCipher = createCipheriv("aes-128-gcm", aesKey, iv);
+  const invalidExchange = Buffer.concat([
+    invalidExchangeCipher.update(JSON.stringify({ action: "data_exchange", screen: "ADDRESS", data: {} })),
+    invalidExchangeCipher.final(),
+    invalidExchangeCipher.getAuthTag(),
+  ]);
   assert.throws(
-    () => decryptWhatsAppFlowRequest({ ...envelope, encrypted_flow_data: invalid.toString("base64") }, privateKey.export({ type: "pkcs8", format: "pem" }).toString()),
+    () => decryptWhatsAppFlowRequest(
+      { ...envelope, encrypted_flow_data: invalidExchange.toString("base64") },
+      privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    ),
     (error) => error instanceof WhatsAppFlowEndpointError && /version is required/i.test(error.message),
   );
 });
