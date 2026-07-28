@@ -1,5 +1,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
+import { CAPABILITY_REGISTRY, CAPABILITY_REGISTRY_VERSION } from "../src/capabilities";
+import { documentationPageBySlug } from "../src/documentation";
 import { validateDocumentation } from "../src/documentation-validation";
 
 const repositoryRoot = resolve(import.meta.dirname, "..");
@@ -65,4 +67,14 @@ for (const relativeFile of markdownFiles) {
 }
 
 const result = validateDocumentation();
+const capabilityPage = documentationPageBySlug("capability-status");
+const capabilityMarkup = capabilityPage?.sections.map((section) => section.body).join("\n") ?? "";
+if (!capabilityMarkup.includes(CAPABILITY_REGISTRY_VERSION)) {
+  throw new Error("Public capability status does not identify the current capability registry.");
+}
+for (const capability of CAPABILITY_REGISTRY) {
+  if (!capabilityMarkup.includes(`data-capability-id="${capability.id}"`) || !capabilityMarkup.includes(capability.boundary)) {
+    throw new Error(`Public capability status is missing registry entry: ${capability.id}`);
+  }
+}
 console.log(`Documentation verified: ${result.pages} public pages, ${result.topics} requested topics, ${result.diagrams} public Mermaid diagrams, ${result.internalLinks} public internal links, ${result.openApiOperations} OpenAPI operations across ${result.openApiPaths} paths; ${markdownFiles.length} canonical repository files, ${repositoryDiagrams} repository Mermaid diagrams, and ${repositoryLinks} repository links.`);

@@ -2,12 +2,17 @@ import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
 import { closedBetaPolicy, closedBetaTesterCount, isClosedBetaPhoneAuthorized } from "./closed-beta";
+import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "./capabilities";
+import { runtimeCapabilityTruth } from "./capability-runtime";
 import { documentationResponseForPath } from "./documentation";
 import { queueSnapshot, runDurableWorkerOnce } from "./durable-queue";
 import { apiUrl, applicationUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "./env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "./identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "./nin-verification";
 import { createObservability, type Observability } from "./observability";
+import { type OperationalClosureInput } from "./operational-closure";
+import { runtimeOperationalClosure } from "./operational-closure-runtime";
+import { operationsConvergenceScannerSnapshot } from "./operations/convergence-scanner";
 import { createPaymentProviderFromEnv, type PaymentProvider } from "./payments";
 import { createPayoutProviderFromEnv, type PayoutProvider } from "./payout-provider";
 import {
@@ -48,7 +53,7 @@ const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; sellerCatalogImportProvider?: SellerCatalogImportProvider }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; sellerCatalogImportProvider?: SellerCatalogImportProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput }) {
   const env = input.env ?? readEnv();
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
@@ -194,9 +199,18 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }
 
       if (request.method === "GET" && url.pathname === "/health") {
+        const capabilityTruth = await runtimeCapabilityTruth(db, {
+          env,
+          providerTargets: certificationTargets,
+          closedBetaEnabled: betaPolicy.enabled,
+          scenarioEvidence: input.capabilityScenarioEvidence,
+        });
         send(200, "application/json", JSON.stringify({
           ok: true,
           appEnv: env.APP_ENV,
+          applicationRelease: env.APPLICATION_RELEASE ?? "unversioned",
+          applicationImageDigest: env.APPLICATION_IMAGE_DIGEST ?? "unversioned",
+          providerEnvironment: env.PROVIDER_CERTIFICATION_ENVIRONMENT ?? env.APP_ENV,
           mockProvidersEnabled: isFullyMocked(env),
           closedBeta: {
             enabled: betaPolicy.enabled,
@@ -205,6 +219,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             sandboxLogistics: betaPolicy.sandboxLogisticsEnabled,
             sandboxPayouts: betaPolicy.sandboxPayoutsEnabled,
           },
+          capabilityTruth: capabilityHealthSnapshot(capabilityTruth),
         }));
         return;
       }
@@ -216,6 +231,11 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }
 
       if (request.method === "GET" && url.pathname === "/health/providers") {
+        const operationalClosure = await runtimeOperationalClosure(db, {
+          env,
+          targets: certificationTargets,
+          evidence: input.operationalClosureEvidence,
+        });
         send(
           200,
           "application/json",
@@ -223,6 +243,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             ok: true,
             configured: providerConfiguration(env),
             certification: await providerCertificationHealth(db, env, certificationTargets),
+            operationalClosure,
+            operationsConvergence: await operationsConvergenceScannerSnapshot(db),
             observed: observability.providerHealth(),
           }),
         );

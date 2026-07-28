@@ -4,24 +4,44 @@ import { type AuditActor, insertAuditLogAsync } from "./audit";
 import { getUser } from "./commerce";
 import type { AppDatabase } from "./db";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
-import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
+import type { UploadStorage } from "./uploads";
+import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
+import {
+  PRIVACY_FULFILMENT_PLAN_VERSION,
+  applyPrivacyLegalHold,
+  privacyFulfilmentRegistry,
+  privacyFulfilmentTasksForRequest,
+  recordPrivacyProviderFulfilmentEvidence,
+  releasePrivacyLegalHold,
+  runPrivacyFulfilment,
+  type PrivacyFulfilmentCategory,
+  type PrivacyFulfilmentReasonCode,
+} from "./privacy-fulfilment";
 
-export const PRIVACY_FULFILMENT_PLAN_VERSION = "neo-privacy-fulfilment-v1" as const;
+export {
+  PRIVACY_FULFILMENT_PLAN_VERSION,
+  applyPrivacyLegalHold,
+  privacyFulfilmentRegistry,
+  privacyFulfilmentTasksForRequest,
+  recordPrivacyProviderFulfilmentEvidence,
+  releasePrivacyLegalHold,
+};
+export type { PrivacyFulfilmentTask, PrivacyLegalHold } from "./privacy-fulfilment";
 
 export type PrivacyRequestStatus = "pending" | "in_review" | "fulfilment_blocked" | "completed" | "rejected";
 export type PrivacyReviewStatus = Exclude<PrivacyRequestStatus, "pending" | "fulfilment_blocked">;
 export type PrivacyFulfilmentCategoryOutcome = "fulfilled" | "blocked";
 
 export type PrivacyFulfilmentCategoryResult = {
-  category: "identity_profile" | "conversation_records" | "private_uploads" | "commerce_records" | "provider_records" | "retention_preferences" | "historical_completion";
+  category: PrivacyFulfilmentCategory | "historical_completion";
   outcome: PrivacyFulfilmentCategoryOutcome;
-  reasonCode: "handler_complete" | "no_records" | "handler_not_implemented" | "historical_completion_unassessed";
+  reasonCode: PrivacyFulfilmentReasonCode;
 };
 
 export type PrivacyFulfilmentAssessment = {
   id: string;
   requestId: string;
-  planVersion: typeof PRIVACY_FULFILMENT_PLAN_VERSION;
+  planVersion: string;
   outcome: "complete" | "blocked" | "review_required";
   categoryResults: PrivacyFulfilmentCategoryResult[];
   assessedAt: string;
@@ -126,7 +146,10 @@ export async function reviewPrivacyRequest(
     requestId: string;
     status: PrivacyReviewStatus;
     notes: string;
+    executionEnabled?: boolean;
     enforceFulfilmentProof?: boolean;
+    now?: string;
+    uploadStorage?: UploadStorage;
   },
 ): Promise<PrivacyRequestRecord> {
   if (input.actor.actorType !== "admin") throw new Error("Only admins can review privacy requests.");
@@ -136,25 +159,30 @@ export async function reviewPrivacyRequest(
 
   return await db.withAdvisoryLock(`privacy-request:${input.requestId}`, async () => await db.transaction(async (transaction) => {
     const before = await getPrivacyRequest(transaction, input.requestId);
-    if (!canTransitionPrivacyRequestStatus(before.status, input.status)) {
+    const historicalCompletionNeedsRemediation = before.status === "completed"
+      && input.status === "completed"
+      && (before.fulfilmentAssessment?.planVersion !== PRIVACY_FULFILMENT_PLAN_VERSION
+        || before.fulfilmentAssessment.outcome !== "complete");
+    if (before.status === "completed" && input.status === "completed" && !historicalCompletionNeedsRemediation) return before;
+    if (!historicalCompletionNeedsRemediation && !canTransitionPrivacyRequestStatus(before.status, input.status)) {
       if (before.status === "completed" || before.status === "rejected") throw new Error("This privacy request is already closed.");
       throw new Error(`Cannot move privacy request from ${before.status} to ${input.status}.`);
     }
 
-    if (before.status === "fulfilment_blocked" && input.status === "completed"
-      && before.fulfilmentAssessment?.planVersion === PRIVACY_FULFILMENT_PLAN_VERSION
-      && before.fulfilmentAssessment.outcome === "blocked") {
-      return before;
-    }
-
-    const reviewedAt = new Date().toISOString();
+    const reviewedAt = input.now ?? new Date().toISOString();
     let nextStatus: PrivacyRequestStatus = input.status;
     let resolutionNotes = notes;
     let auditAction = `privacy_request.${input.status}`;
     if (input.status === "completed") {
-      await fulfilRetentionPrivacyDeletion(transaction, before.userId, reviewedAt);
-      const assessment = await recordPrivacyFulfilmentAssessment(transaction, before, reviewedAt);
-      if (input.enforceFulfilmentProof !== false && assessment.outcome !== "complete") {
+      const tasks = await runPrivacyFulfilment(transaction, {
+        actor: input.actor,
+        subject: { requestId: before.id, userId: before.userId, phoneNumber: before.phoneNumber },
+        executionEnabled: input.executionEnabled !== false,
+        uploadStorage: input.uploadStorage,
+        now: reviewedAt,
+      });
+      const assessment = await recordPrivacyFulfilmentAssessment(transaction, before, reviewedAt, tasks);
+      if (assessment.outcome !== "complete") {
         nextStatus = "fulfilment_blocked";
         resolutionNotes = "Completion is blocked because the full deletion and anonymisation postconditions are not yet proved. Review the category assessment before retrying.";
         auditAction = "privacy_request.fulfilment_blocked";
@@ -168,17 +196,54 @@ export async function reviewPrivacyRequest(
     if (updated.changes !== 1) throw new Error("Privacy request changed during review; reload and try again.");
 
     const after = await getPrivacyRequest(transaction, before.id);
+    if (input.status === "completed") {
+      const lifecycle = createPlatformLifecycleRecorder(transaction, {
+        traceId: `privacy:${before.id}`,
+        tenantId: "neo",
+        domain: "commerce",
+        sourceType: "privacy_request",
+        sourceId: before.id,
+        actorId: before.userId,
+        executionId: before.id,
+      });
+      await lifecycle.record({
+        eventKey: `${before.id}:request:${nextStatus}`,
+        stage: "response",
+        outcome: nextStatus === "completed" ? "completed" : "blocked",
+        code: nextStatus === "completed"
+          ? "privacy.request.user_visible.completed"
+          : "privacy.request.user_visible.fulfilment_blocked",
+        occurredAt: reviewedAt,
+        metadata: {
+          planVersion: PRIVACY_FULFILMENT_PLAN_VERSION,
+          requestStatus: nextStatus,
+        },
+      });
+    }
     await insertAuditLogAsync(transaction, {
       actor: input.actor,
       action: auditAction,
       entityType: "privacy_request",
       entityId: before.id,
-      before,
-      after,
+      before: input.status === "completed" ? privacyRequestAuditSnapshot(before) : before,
+      after: input.status === "completed" ? privacyRequestAuditSnapshot(after) : after,
     });
 
     return after;
   }));
+}
+
+function privacyRequestAuditSnapshot(request: PrivacyRequestRecord): Record<string, unknown> {
+  return {
+    id: request.id,
+    userId: request.userId,
+    requestType: request.requestType,
+    status: request.status,
+    requestedAt: request.requestedAt,
+    resolvedAt: request.resolvedAt ?? null,
+    fulfilmentOutcome: request.fulfilmentAssessment?.outcome ?? null,
+    fulfilmentPlanVersion: request.fulfilmentAssessment?.planVersion ?? null,
+  };
 }
 
 export async function getPrivacyRequest(db: AppDatabase, id: string): Promise<PrivacyRequestRecord> {
@@ -200,43 +265,21 @@ async function recordPrivacyFulfilmentAssessment(
   db: AppDatabase,
   request: PrivacyRequestRecord,
   assessedAt: string,
+  tasks: Awaited<ReturnType<typeof privacyFulfilmentTasksForRequest>>,
 ): Promise<PrivacyFulfilmentAssessment> {
-  const presence = await db.queryOne<{
-    conversation_records: boolean;
-    private_uploads: boolean;
-    commerce_records: boolean;
-    provider_records: boolean;
-  }>(
-    `SELECT
-      EXISTS (SELECT 1 FROM chat_sessions WHERE user_id = $1 OR phone_number = $2) AS conversation_records,
-      EXISTS (SELECT 1 FROM private_uploads WHERE owner_user_id = $1) AS private_uploads,
-      (EXISTS (SELECT 1 FROM addresses WHERE user_id = $1)
-        OR EXISTS (SELECT 1 FROM carts WHERE buyer_id = $1)
-        OR EXISTS (SELECT 1 FROM orders WHERE buyer_id = $1)
-        OR EXISTS (SELECT 1 FROM merchants WHERE owner_user_id = $1)) AS commerce_records,
-      EXISTS (
-        SELECT 1 FROM whatsapp_webhook_events wwe
-        JOIN message_events me ON me.id = wwe.message_event_id
-        JOIN chat_sessions cs ON cs.id = me.chat_session_id
-        WHERE cs.user_id = $1 OR cs.phone_number = $2
-      ) AS provider_records`,
-    [request.userId, request.phoneNumber],
-  );
-  if (!presence) throw new Error("Privacy fulfilment inventory could not be evaluated.");
-
-  const unresolved = (category: PrivacyFulfilmentCategoryResult["category"], recordsPresent: boolean): PrivacyFulfilmentCategoryResult => ({
-    category,
-    outcome: recordsPresent ? "blocked" : "fulfilled",
-    reasonCode: recordsPresent ? "handler_not_implemented" : "no_records",
+  const categoryResults: PrivacyFulfilmentCategoryResult[] = privacyFulfilmentRegistry.map((handler) => {
+    const categoryTasks = tasks.filter((task) => task.category === handler.category);
+    const fulfilled = categoryTasks.length > 0 && categoryTasks.every((task) => task.status === "completed" || task.status === "cancelled");
+    const reasonCode = fulfilled
+      ? (categoryTasks.find((task) => task.reasonCode === "legal_hold_applied")?.reasonCode
+        ?? (categoryTasks.every((task) => task.operation === "verify_postcondition") ? "no_records" : "handler_complete"))
+      : (categoryTasks.find((task) => task.status === "blocked")?.reasonCode ?? "postcondition_failed");
+    return {
+      category: handler.category,
+      outcome: fulfilled ? "fulfilled" : "blocked",
+      reasonCode: reasonCode as PrivacyFulfilmentReasonCode,
+    };
   });
-  const categoryResults: PrivacyFulfilmentCategoryResult[] = [
-    { category: "identity_profile", outcome: "blocked", reasonCode: "handler_not_implemented" },
-    unresolved("conversation_records", presence.conversation_records),
-    unresolved("private_uploads", presence.private_uploads),
-    unresolved("commerce_records", presence.commerce_records),
-    unresolved("provider_records", presence.provider_records),
-    { category: "retention_preferences", outcome: "fulfilled", reasonCode: "handler_complete" },
-  ];
   const assessment: PrivacyFulfilmentAssessment = {
     id: randomUUID(),
     requestId: request.id,
@@ -245,6 +288,29 @@ async function recordPrivacyFulfilmentAssessment(
     categoryResults,
     assessedAt,
   };
+  const latest = await db.queryOne<{
+    id: string;
+    outcome: "complete" | "blocked" | "review_required";
+    category_results_json: string;
+    assessed_at: string;
+  }>(
+    `SELECT id, outcome, category_results_json, assessed_at
+     FROM privacy_fulfilment_assessments
+     WHERE privacy_request_id = $1 AND plan_version = $2
+     ORDER BY assessed_at DESC, id DESC LIMIT 1`,
+    [request.id, PRIVACY_FULFILMENT_PLAN_VERSION],
+  );
+  if (
+    latest
+    && latest.outcome === assessment.outcome
+    && latest.category_results_json === JSON.stringify(assessment.categoryResults)
+  ) {
+    return {
+      ...assessment,
+      id: latest.id,
+      assessedAt: latest.assessed_at,
+    };
+  }
   await db.execute(
     `INSERT INTO privacy_fulfilment_assessments (
       id, privacy_request_id, plan_version, outcome, category_results_json, assessed_at
@@ -269,13 +335,12 @@ async function attachLatestFulfilmentAssessment(db: AppDatabase, request: Privac
     [request.id],
   );
   if (!row) return request;
-  if (row.plan_version !== PRIVACY_FULFILMENT_PLAN_VERSION) throw new Error(`Unsupported privacy fulfilment plan version: ${row.plan_version}`);
   return {
     ...request,
     fulfilmentAssessment: {
       id: row.id,
       requestId: row.privacy_request_id,
-      planVersion: PRIVACY_FULFILMENT_PLAN_VERSION,
+      planVersion: row.plan_version,
       outcome: row.outcome,
       categoryResults: JSON.parse(row.category_results_json) as PrivacyFulfilmentCategoryResult[],
       assessedAt: row.assessed_at,

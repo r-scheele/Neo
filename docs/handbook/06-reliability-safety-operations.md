@@ -123,9 +123,9 @@ Use [Provider certification](../PROVIDER_CERTIFICATION.md) for the procedure.
 
 Independent flags control dialogue policy, grounded responses, buyer Flow, retention features, automated writes, refunds, payouts, and closed-beta lanes.
 
-Flags are safety controls, but too many unowned combinations can create different products. The current reliability programme calls for a small registry of supported profiles and parity scenarios.
+Flags are safety controls, but too many unowned combinations can create different products. `neo-capability-registry-v1` now defines supported capability/flag/profile/evidence relationships, and `/health` reports the conservative current decision.
 
-Until that registry exists:
+For every operational claim:
 
 - verify the exact environment values for an operational claim;
 - test the changed flag-on and flag-off paths;
@@ -134,22 +134,24 @@ Until that registry exists:
 
 ## Observability
 
-Neo has structured logs, process-local counters, queue state, quality records, audit evidence, replay envelopes, support SLAs, provider certification, and financial reconciliation records.
+Neo has structured logs, process-local counters, queue state, quality records, audit evidence, replay envelopes, support SLAs, provider certification, financial reconciliation records, and append-only correlated lifecycle events across WhatsApp and durable queues. Outcome funnels report completion, failure, abandonment and recovery from that evidence.
 
-The remaining gap is one production-wide durable lifecycle and outcome model. Platform Core defines correlated telemetry contracts, but the current runtime does not yet emit complete end-to-end journey events and SLOs across restarts.
+The remaining operational gaps are reviewed production baselines, an external alert-delivery service, and current exact-target evidence for every enabled provider capability.
 
 Do not interpret a green test suite as proof of production completion, abandonment, or recovery rates.
 
 ## Health surfaces
 
-- `/health`: process liveness and bounded public-safe status;
+- `/health`: process liveness and conservative capability truth;
 - `/ready`: database-backed readiness;
 - `/health/queues`: durable queue counts;
-- `/health/providers`: safe provider/certification view with known limitations.
+- `/health/providers`: safe provider/certification and strict operational-closure view.
 
 Health responses deliberately omit secrets, private evidence, customer data, and provider payloads.
 
 ## Testing strategy
+
+Neo separates diagnostics from release evidence. Pure, PostgreSQL, concurrency, journey, and benchmark tests help locate regressions and prove deterministic invariants, but none can qualify a WhatsApp release by itself.
 
 ### Pure tests
 
@@ -171,11 +173,15 @@ Prove the user-visible path, domain state, effects, surface, and failure recover
 
 Recorded planner output runs through the real conversation runtime. It must produce the expected state/tool/response behavior and zero unintended writes.
 
-### Live checks
+### Real staging end to end
 
-Live model and provider checks are costed, side-effectful, and exact-target. They are not routine substitutes for deterministic gates.
+The production-like staging gate is the release authority for WhatsApp changes. It deploys the exact candidate to separate infrastructure, uses a separate Meta development app/test WABA and real sandbox/test providers, crosses public HTTPS endpoints, runs the durable worker, sends one real Meta reply, asserts a quiet period with no duplicate/delayed reply, and proves no money-moving or fulfilment effect occurred.
 
-## Baseline release gate
+See [WhatsApp staging end-to-end release gate](../WHATSAPP_STAGING_E2E.md).
+
+Exact-target production canaries remain operational certification. They are not the first functional test of a release.
+
+## Diagnostic gate
 
 ```sh
 npm run env:check
@@ -187,7 +193,7 @@ npm audit --omit=dev
 git diff --check
 ```
 
-Run the smallest focused test after each meaningful change, then the complete gate before release.
+Run the smallest focused diagnostic after each meaningful change, then the complete diagnostic gate. Before production promotion, the exact immutable release must also pass `npm run e2e:staging:whatsapp`; promotion verifies its protected evidence with `npm run e2e:staging:verify-evidence`.
 
 ## Deployment and rollback
 

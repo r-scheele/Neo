@@ -366,12 +366,12 @@ Run both reviews against the actual files and diff for every slice:
 
 - Keep one immutable published Flow asset per contract version; changes create a new version/ID.
 - Validate Flow JSON, screen names, endpoint/data-exchange schema, fallback URL, and app environment before provider contact.
-- Test draft assets on designated devices, then run allowlisted closed-beta canaries before promotion.
+- Test candidate assets through Meta's web preview and the real public staging endpoint/worker/Cloud API path against a separate development-app test WABA. A physical device is periodic compatibility evidence, not the first release-candidate environment.
 - Record exact environment, WABA/phone, Flow ID/version, app release, credential rotation label, callback, completion evidence, fallback evidence, and rollback path.
 - Roll out per Flow behind independent flags; one unhealthy Flow must not disable unrelated WhatsApp commerce.
 - Do not remove web fallbacks during this programme.
 
-**Verification:** static asset validation, mock provider contract, draft-device run, duplicate/late callback drill, fallback drill, health/metrics check, and an explicitly approved exact-target live canary.
+**Verification:** static diagnostics plus a mandatory `neo-whatsapp-staging-e2e-v2` run for the exact release and immutable image digest: real Meta test WABA/phone/Flow inspection, web preview, remote-asset match, encrypted public endpoint journey, signed public webhook completion, real Meta outbound reply, duplicate/late quiet-period assertion, fallback drill, health/metrics check, and zero order/payment/shipment/reservation evidence. Production promotion consumes that protected artifact; a device run is retained only for periodic client compatibility.
 
 ## Integration and review gates
 

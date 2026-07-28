@@ -2,6 +2,12 @@
 
 Neo can run as one container on a VPS while managed services provide durable infrastructure.
 
+## Mandatory pre-production gate
+
+Do not deploy a WhatsApp release candidate directly to production. First deploy the exact immutable commit/image to an isolated Coolify staging application and pass [`npm run e2e:staging:whatsapp`](WHATSAPP_STAGING_E2E.md) against its separate Meta development app/test WABA, database, public endpoints, and sandbox/test providers.
+
+Local tests and provider doubles are diagnostic only. Production promotion requires a passing `neo-whatsapp-staging-e2e-v2` artifact for the exact `APPLICATION_RELEASE` and `APPLICATION_IMAGE_DIGEST`, no more than 24 hours old. The deployed `/health` response must expose that same immutable lowercase `sha256:` digest. Verify the artifact with `npm run e2e:staging:verify-evidence` before promoting the same image. Any rebuild, commit change, image digest change, Flow asset change, provider-target change, credential-version change, or expired evidence returns the candidate to staging.
+
 ## Current deployable topology
 
 - Neo app: this repository's `Dockerfile`
@@ -30,6 +36,7 @@ Required production values:
 ```dotenv
 APP_ENV=production
 APPLICATION_RELEASE=neo-app@0.1.0-<git-commit>
+APPLICATION_IMAGE_DIGEST=sha256:<64-lowercase-hex-characters>
 PUBLIC_SITE_URL=https://shopwithneo.com
 APP_URL=https://app.shopwithneo.com
 API_URL=https://api.shopwithneo.com
@@ -141,11 +148,14 @@ npm test
 npm run ai:smoke:openai
 npm run whatsapp:smoke:meta
 npm run providers:certify -- plan
+APPLICATION_RELEASE=neo-app@0.1.0-<git-commit> \
+WHATSAPP_E2E_EVIDENCE_PATH=<downloaded-protected-evidence.json> \
+npm run e2e:staging:verify-evidence
 curl -fsS https://api.shopwithneo.com/ready
 curl -fsS https://docs.shopwithneo.com/openapi.json | jq -e '.openapi == "3.1.0" and (.paths | length == 12)'
 curl -fsS https://docs.shopwithneo.com/api-reference | grep -q 'id="swagger-ui"'
 ```
 
-`npm run whatsapp:smoke:meta` performs only the legacy read-only Meta credential check. Its former `--send` path is disabled; evidence-producing live messages use `npm run providers:canary` with exact environment and recipient confirmation.
+`npm run whatsapp:smoke:meta` performs only the legacy read-only Meta credential check and does not qualify a release. Its former `--send` path is disabled. The staging E2E gate owns pre-production buyer-journey evidence; `npm run providers:canary` remains the separately approved exact-target operational-certification tool.
 
 The certification plan is read-only and does not certify a deployment. The canary command is intentionally absent from routine deployment checks because it contacts live providers and may create an external action. It refuses implicit local/test environments or missing/unversioned credential labels before provider contact. After deployment, follow [the live-provider certification runbook](PROVIDER_CERTIFICATION.md) for deliberately approved canary drills, reviewed observations, immutable recording, expiry, rotation, revocation, and rollback. Recording independently requires the evidence's embedded capability and complete target to match the current deployment; configuration changes require a new drill, not relabelled evidence. Do not enable a capability merely because its deterministic tests pass.

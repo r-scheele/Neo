@@ -1,7 +1,7 @@
 # Neo Buyer and Seller Persona E2E Matrix
 
-**Status:** Initial code-backed inventory
-**Date:** 19 July 2026
+**Status:** Executable per-scenario outcome registry
+**Date:** 28 July 2026
 **Purpose:** Exercise every supported Neo buyer and seller capability without requiring a person to type every WhatsApp turn on a physical device.
 
 ## Testing model
@@ -134,15 +134,20 @@ The automated suite should run these groups against disposable PostgreSQL schema
 8. `provider-admin`: X01-X12.
 9. `native-device`: the short manual checklist above.
 
-For each automated group, report scenario ID, persona, inbound turns/events, final session state, expected domain records, unexpected-write ceiling, outbound surface, provider calls, and pass/fail evidence. A group passes only when its happy path, duplicate/replay, denied ownership, stale-state, and provider-failure cases pass.
+Every automated ID is registered under the versioned `neo-persona-scenario-v1` contract. Each registry entry owns a unique run function and exact focused selectors for authoritative state, allowed effects, visible surface, provider effects, duplicate/replay, denied ownership, stale state, and provider failure. Shared queue or isolation selectors may be reused where the same platform invariant protects several journeys, but every ID still runs its own complete contract and reports the exact evidence used. Unexpected domain writes and provider calls both have an explicit zero-unasserted-effect ceiling.
 
-## Existing gates and next implementation step
+The runner executes those exact named tests rather than treating a passing test file as evidence for every ID associated with that file. A group passes only when every selected ID produces a passing per-contract result. JSON and Markdown reports include one section per ID, the exact evidence selectors, all eight contract results, duration, and the first bounded failure detail. Failure text is redacted before it enters either artifact.
 
-The current repository already provides the building blocks:
+## Executable gate
+
+The registry deliberately reuses the real PostgreSQL tests and runtime boundaries:
 
 - `ingestWhatsAppWebhook` and `createMockWhatsAppSignature` drive the real conversation path without Meta or a phone.
-- `test/whatsapp.test.ts` contains the focused WhatsApp conversation corpus.
-- Buyer/seller action, retention, support, Flow, provider, replay, and phase E2E files provide the remaining evidence.
-- `npm test` remains the complete PostgreSQL gate; report its test total from the current run rather than preserving a stale count here.
+- `test/persona/registry.ts` maps all 62 IDs to exact named focused and boundary tests. Registry validation rejects missing, duplicate, unsupported, or unversioned scenarios, shared run functions, incomplete contract families, invalid effect ceilings, missing test files, and stale test names.
+- `test/persona/contracts.ts` defines the scenario/result/report contracts. `test/persona/runtime.ts` executes exact test-name matches and keeps only bounded redacted evidence. `test/persona/report.ts` writes the per-ID JSON and Markdown artifacts.
+- Buyer/seller action, retention, support, Flow, provider, replay, and phase E2E tests remain the executable assertions. Their files are not counted as proof unless the selected exact test runs and passes for the current ID.
+- `npm test` remains the complete PostgreSQL regression gate; the persona gate adds outcome ownership and cannot replace the full suite.
 
-`npm run persona:e2e:list` validates the 62-ID matrix/manifest and lists its associated evidence files without running tests. `npm run persona:e2e -- --role buyer`, `seller`, `system`, or `all` runs those broad evidence files against disposable PostgreSQL schemas. Add `--group <group-id>` to narrow the gate or `--report-dir <directory>` to write a redacted JSON and Markdown report. This proves manifest completeness and executes the linked test files; it does **not** yet prove that every ID has its own exact driver, turns, state/effect/surface/provider assertions, and result. That per-scenario outcome registry is SPR-02. The runner never calls live providers, publishes Flows, moves money, or depends on a physical WhatsApp client.
+`npm run persona:e2e:list` validates the exact 62-ID matrix/registry and prints each ID's focused and boundary selector without running tests. `npm run persona:e2e -- --role buyer`, `seller`, `system`, or `all` runs the selected exact drivers against disposable PostgreSQL schemas. Add `--group <group-id>` or `--id <B01|S01|X01>` to narrow execution. Add `--report-dir <directory>` to write the redacted per-ID JSON and Markdown report.
+
+The runner never calls live providers, publishes Flows, moves money, or depends on a physical WhatsApp client. Provider behavior is exercised through the existing deterministic mock adapters and exact callback/reconciliation tests. A passing persona report proves only the 62 registered outcome contracts; physical-device rendering and exact-target provider certification remain separate gates.

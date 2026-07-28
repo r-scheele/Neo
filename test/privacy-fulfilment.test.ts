@@ -1,0 +1,473 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createUser, getUser } from "../src/commerce";
+import { openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
+import { receiveInboxEvent } from "../src/durable-queue";
+import {
+  applyPrivacyLegalHold,
+  createPrivacyDeletionRequest,
+  privacyFulfilmentRegistry,
+  privacyFulfilmentTasksForRequest,
+  recordPrivacyProviderFulfilmentEvidence,
+  releasePrivacyLegalHold,
+  reviewPrivacyRequest,
+} from "../src/privacy";
+import { createPrivateUpload, findPrivateUpload, type UploadStorage } from "../src/uploads";
+
+test("privacy fulfilment registry covers every required category with versioned handlers", () => {
+  assert.deepEqual(
+    privacyFulfilmentRegistry.map((handler) => handler.category),
+    [
+      "identity_profile",
+      "conversation_records",
+      "private_uploads",
+      "commerce_records",
+      "provider_records",
+      "retention_preferences",
+    ],
+  );
+  assert.equal(new Set(privacyFulfilmentRegistry.map((handler) => handler.category)).size, privacyFulfilmentRegistry.length);
+  assert.ok(privacyFulfilmentRegistry.every((handler) => /^neo-privacy-[a-z-]+-v\d+$/.test(handler.handlerVersion)));
+  assert.ok(privacyFulfilmentRegistry.every((handler) =>
+    ["inventory", "plan", "execute", "postcondition"].every(
+      (method) => typeof handler[method as keyof typeof handler] === "function",
+    ),
+  ));
+});
+
+test("proof enforcement cannot be disabled and destructive execution has a separate kill switch", async () => {
+  await withPrivacyDb(async (db) => {
+    const buyer = await createUser(db, { phoneNumber: "+2348011100001", roles: ["buyer"], name: "Kill Switch Buyer" });
+    await seedConversation(db, buyer.id, buyer.phoneNumber, "kill-switch");
+    const opened = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
+
+    const reviewed = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: (await createAdmin(db, "1")).id },
+      requestId: opened.request.id,
+      status: "completed",
+      notes: "Evaluate without destructive execution.",
+      enforceFulfilmentProof: false,
+      executionEnabled: false,
+    });
+
+    assert.equal(reviewed.status, "fulfilment_blocked");
+    assert.equal((await getUser(db, buyer.id)).phoneNumber, buyer.phoneNumber);
+    assert.ok(await db.queryOne("SELECT id FROM chat_sessions WHERE user_id = $1", [buyer.id]));
+    assert.ok((await privacyFulfilmentTasksForRequest(db, opened.request.id)).some((task) => task.status === "blocked"));
+  });
+});
+
+test("local privacy handlers converge idempotently and prove every postcondition", async () => {
+  await withPrivacyDb(async (db) => {
+    const buyer = await createUser(db, { phoneNumber: "+2348011100002", email: "privacy@example.com", roles: ["buyer"], name: "Privacy Buyer", defaultLocation: "Lagos" });
+    await seedConversation(db, buyer.id, buyer.phoneNumber, "local-complete", "mock");
+    await db.execute(
+      `INSERT INTO waitlist_leads (
+        id, raw_phone_number, phone_number, source, consent_text, status, created_at, updated_at
+      ) VALUES ($1, $2, $2, 'seller_waitlist', 'Contact me about Neo.', 'joined', $3, $3)`,
+      ["privacy-waitlist-local-complete", buyer.phoneNumber, "2026-07-28T00:00:00.000Z"],
+    );
+    const enrolledFrom = await receiveInboxEvent(db, {
+      provider: "meta",
+      eventType: "whatsapp_message",
+      providerEventId: "privacy-beta-local-complete",
+      conversationKey: buyer.phoneNumber,
+      payload: { from: buyer.phoneNumber, text: "Join Neo" },
+      now: "2026-07-28T00:00:00.000Z",
+    });
+    await db.execute(
+      `INSERT INTO closed_beta_enrollments (
+        id, phone_number, source, invite_fingerprint, first_inbox_event_id, status, enrolled_at
+      ) VALUES ($1, $2, 'whatsapp_invite_link', $3, $4, 'active', $5)`,
+      [
+        "privacy-beta-enrollment-local-complete",
+        buyer.phoneNumber,
+        "privacy-beta-fingerprint",
+        enrolledFrom.event.id,
+        "2026-07-28T00:00:00.000Z",
+      ],
+    );
+    await db.execute(
+      `INSERT INTO addresses (
+        id, user_id, label, recipient_name, phone_number, line_1, city, state, country, landmark, latitude, longitude, created_at, updated_at
+      ) VALUES ($1, $2, 'Home', 'Privacy Buyer', $3, '1 Private Street', 'Lagos', 'Lagos', 'Nigeria', 'Blue gate', 6.45, 3.39, $4, $5)`,
+      ["privacy-address-local-complete", buyer.id, buyer.phoneNumber, "2026-07-28T00:00:00.000Z", "2026-07-28T00:00:00.000Z"],
+    );
+    const opened = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
+    const admin = await createAdmin(db, "2");
+    const storage = memoryStorage();
+    await createPrivateUpload(db, storage, {
+      ownerUserId: buyer.id,
+      purpose: "dispute_evidence",
+      file: { contentType: "image/png", fileName: "evidence.png", data: minimalPng() },
+    });
+
+    const completed = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      requestId: opened.request.id,
+      status: "completed",
+      notes: "Execute all local handlers.",
+      executionEnabled: true,
+      uploadStorage: storage,
+    });
+    const replay = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      requestId: opened.request.id,
+      status: "completed",
+      notes: "Idempotent completion replay.",
+      executionEnabled: true,
+      uploadStorage: storage,
+    });
+
+    assert.equal(completed.status, "completed", JSON.stringify(await privacyFulfilmentTasksForRequest(db, opened.request.id), null, 2));
+    assert.equal(replay.status, "completed");
+    assert.equal(completed.fulfilmentAssessment?.outcome, "complete");
+    assert.ok(completed.fulfilmentAssessment?.categoryResults.every((result) => result.outcome === "fulfilled"));
+    const anonymised = await getUser(db, buyer.id);
+    assert.match(anonymised.phoneNumber, /^deleted:/);
+    assert.equal(anonymised.email, null);
+    assert.equal(anonymised.name, null);
+    assert.equal(anonymised.defaultLocation, undefined);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions WHERE user_id = $1 OR phone_number = $2", [buyer.id, buyer.phoneNumber]))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM private_uploads WHERE owner_user_id = $1", [buyer.id]))?.count, 0);
+    assert.equal(storage.keys().length, 0);
+    assert.equal(
+      (await db.queryOne<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM waitlist_leads WHERE phone_number = $1 OR raw_phone_number = $1",
+        [buyer.phoneNumber],
+      ))?.count,
+      0,
+    );
+    const lifecycle = await db.query<{
+      trace_id: string;
+      code: string;
+      outcome: string;
+      metadata_json: string;
+    }>(
+      `SELECT trace_id, code, outcome, metadata_json
+       FROM platform_lifecycle_events
+       WHERE source_type = 'privacy_request' AND source_id = $1
+       ORDER BY occurred_at, id`,
+      [opened.request.id],
+    );
+    assert.equal(lifecycle.every((event) => event.trace_id === `privacy:${opened.request.id}`), true);
+    assert.equal(lifecycle.some((event) => event.code === "privacy.fulfilment.task.started"), true);
+    assert.equal(lifecycle.some((event) =>
+      event.code === "privacy.request.user_visible.completed" && event.outcome === "completed"), true);
+    assert.equal(lifecycle.some((event) =>
+      event.metadata_json.includes(buyer.phoneNumber) || event.metadata_json.includes("Privacy Buyer")), false);
+    const subjectAuditLeak = await db.queryOne<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM audit_logs
+       WHERE actor_id = $1
+          OR position($2 in COALESCE(before_snapshot, '')) > 0
+          OR position($2 in COALESCE(after_snapshot, '')) > 0`,
+      [buyer.id, buyer.phoneNumber],
+    );
+    assert.equal(subjectAuditLeak?.count, 0);
+    assert.equal(
+      (await db.queryOne<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM closed_beta_enrollments WHERE phone_number = $1",
+        [buyer.phoneNumber],
+      ))?.count,
+      0,
+    );
+    const redactedRequest = await db.queryOne<{ phone_number: string; confirmation_code: string }>(
+      "SELECT phone_number, confirmation_code FROM privacy_requests WHERE id = $1",
+      [opened.request.id],
+    );
+    assert.equal(redactedRequest?.phone_number, `deleted:${opened.request.id}`);
+    assert.equal(redactedRequest?.confirmation_code, `deleted:${opened.request.id}`);
+    assert.equal(
+      (await db.queryOne<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM inbox_events
+         WHERE conversation_key = $1 OR position($1 in payload_json) > 0
+           OR position($1 in COALESCE(result_json, '')) > 0`,
+        [buyer.phoneNumber],
+      ))?.count,
+      0,
+    );
+    assert.equal(
+      (await db.queryOne<{ recipient_name: string; phone_number: string }>("SELECT recipient_name, phone_number FROM addresses WHERE user_id = $1", [buyer.id]))?.recipient_name,
+      "Deleted user",
+    );
+    assert.ok((await privacyFulfilmentTasksForRequest(db, opened.request.id)).every((task) => task.status === "completed"));
+  });
+});
+
+test("privacy fulfilment resumes safely after an upload-provider failure", async () => {
+  await withPrivacyDb(async (db) => {
+    const buyer = await createUser(db, { phoneNumber: "+2348011100005", roles: ["buyer"], name: "Retry Buyer" });
+    const opened = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
+    const admin = await createAdmin(db, "5");
+    const stableStorage = memoryStorage();
+    await createPrivateUpload(db, stableStorage, {
+      ownerUserId: buyer.id,
+      purpose: "dispute_evidence",
+      file: { contentType: "image/png", fileName: "retry.png", data: minimalPng() },
+    });
+    let fail = true;
+    const retryingStorage: UploadStorage = {
+      get: stableStorage.get,
+      put: stableStorage.put,
+      async remove(key) {
+        if (fail) {
+          fail = false;
+          throw new Error("temporary upload provider timeout");
+        }
+        await stableStorage.remove(key);
+      },
+    };
+
+    const blocked = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      requestId: opened.request.id,
+      status: "completed",
+      notes: "First attempt.",
+      executionEnabled: true,
+      uploadStorage: retryingStorage,
+    });
+    const completed = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      requestId: opened.request.id,
+      status: "completed",
+      notes: "Retry after storage recovery.",
+      executionEnabled: true,
+      uploadStorage: retryingStorage,
+    });
+
+    assert.equal(blocked.status, "fulfilment_blocked");
+    assert.equal(completed.status, "completed");
+    assert.equal(stableStorage.keys().length, 0);
+    const uploadTask = (await privacyFulfilmentTasksForRequest(db, opened.request.id)).find((task) => task.category === "private_uploads");
+    assert.equal(uploadTask?.status, "completed");
+    assert.equal(uploadTask?.attemptCount, 2);
+  });
+});
+
+test("historical terminal completions are re-evaluated under the current plan", async () => {
+  await withPrivacyDb(async (db) => {
+    const buyer = await createUser(db, { phoneNumber: "+2348011100006", roles: ["buyer"], name: "Historical Buyer" });
+    const opened = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
+    const admin = await createAdmin(db, "6");
+    await db.execute(
+      "UPDATE privacy_requests SET status = 'completed', resolved_at = $1, resolution_notes = 'Legacy completion.' WHERE id = $2",
+      ["2026-01-01T00:00:00.000Z", opened.request.id],
+    );
+    await db.execute(
+      `INSERT INTO privacy_fulfilment_assessments (
+        id, privacy_request_id, plan_version, outcome, category_results_json, assessed_at
+      ) VALUES ($1, $2, 'neo-privacy-fulfilment-v1', 'review_required', $3, $4)`,
+      [
+        "historical-assessment-test",
+        opened.request.id,
+        JSON.stringify([{ category: "historical_completion", outcome: "blocked", reasonCode: "historical_completion_unassessed" }]),
+        "2026-01-01T00:00:00.000Z",
+      ],
+    );
+
+    const remediated = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      requestId: opened.request.id,
+      status: "completed",
+      notes: "Re-evaluate historical completion.",
+      executionEnabled: true,
+      uploadStorage: memoryStorage(),
+      now: "2026-07-28T00:00:00.000Z",
+    });
+
+    assert.equal(remediated.status, "completed");
+    assert.equal(remediated.fulfilmentAssessment?.planVersion, "neo-privacy-fulfilment-v3");
+    assert.equal(remediated.fulfilmentAssessment?.outcome, "complete");
+  });
+});
+
+test("external provider records block completion until reviewed evidence or a legal hold exists", async () => {
+  await withPrivacyDb(async (db) => {
+    const buyer = await createUser(db, { phoneNumber: "+2348011100003", roles: ["buyer"], name: "Provider Buyer" });
+    await seedConversation(db, buyer.id, buyer.phoneNumber, "provider-block", "meta");
+    const opened = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
+    const admin = await createAdmin(db, "3");
+
+    const blocked = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      requestId: opened.request.id,
+      status: "completed",
+      notes: "Local records processed; provider evidence pending.",
+      executionEnabled: true,
+      uploadStorage: memoryStorage(),
+    });
+    const providerTask = (await privacyFulfilmentTasksForRequest(db, opened.request.id))
+      .find((task) => task.category === "provider_records" && task.provider === "meta");
+
+    assert.equal(blocked.status, "fulfilment_blocked");
+    assert.equal(providerTask?.status, "blocked");
+    assert.match(providerTask?.reasonCode ?? "", /provider_evidence_required/);
+
+    await recordPrivacyProviderFulfilmentEvidence(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      taskId: providerTask!.id,
+      outcome: "deleted",
+      providerReference: "meta-reviewed-case-001",
+      notes: "Provider dashboard reviewed; deletion or lawful provider expiry confirmed.",
+    });
+    const providerEvidenceReplay = await recordPrivacyProviderFulfilmentEvidence(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      taskId: providerTask!.id,
+      outcome: "deleted",
+      providerReference: "meta-reviewed-case-001",
+      notes: "Provider dashboard reviewed; deletion or lawful provider expiry confirmed.",
+    });
+    assert.equal(providerEvidenceReplay.status, "pending");
+    assert.equal(
+      (await db.queryOne<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'privacy_provider_fulfilment.reviewed' AND entity_id = $1",
+        [providerTask!.id],
+      ))?.count,
+      1,
+    );
+    const completed = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      requestId: opened.request.id,
+      status: "completed",
+      notes: "Re-evaluate after provider evidence.",
+      executionEnabled: true,
+      uploadStorage: memoryStorage(),
+    });
+    assert.equal(completed.status, "completed", JSON.stringify(await privacyFulfilmentTasksForRequest(db, opened.request.id), null, 2));
+  });
+});
+
+test("versioned active legal holds satisfy only their exact category and can be released", async () => {
+  await withPrivacyDb(async (db) => {
+    const buyer = await createUser(db, { phoneNumber: "+2348011100004", roles: ["buyer"], name: "Held Provider Buyer" });
+    await seedConversation(db, buyer.id, buyer.phoneNumber, "provider-hold", "meta");
+    const opened = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
+    const admin = await createAdmin(db, "4");
+    await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      requestId: opened.request.id,
+      status: "completed",
+      notes: "Plan provider fulfilment.",
+      executionEnabled: true,
+      uploadStorage: memoryStorage(),
+      now: "2026-07-27T00:00:00.000Z",
+    });
+
+    const hold = await applyPrivacyLegalHold(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      requestId: opened.request.id,
+      category: "provider_records",
+      legalBasis: "statutory_provider_record_retention",
+      scopeReference: "meta",
+      notes: "Reviewed provider retention obligation.",
+      expiresAt: "2027-07-28T00:00:00.000Z",
+    });
+    const completed = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      requestId: opened.request.id,
+      status: "completed",
+      notes: "Re-evaluate with scoped legal hold.",
+      executionEnabled: true,
+      uploadStorage: memoryStorage(),
+      now: "2026-07-28T00:00:00.000Z",
+    });
+
+    assert.equal(completed.status, "completed", JSON.stringify(await privacyFulfilmentTasksForRequest(db, opened.request.id), null, 2));
+    assert.ok(completed.fulfilmentAssessment?.categoryResults.some((result) => result.category === "provider_records" && result.reasonCode === "legal_hold_applied"));
+    assert.equal(hold.status, "active");
+    await assert.rejects(
+      db.execute("DELETE FROM privacy_legal_hold_events WHERE privacy_legal_hold_id = $1", [hold.id]),
+      /append-only/i,
+    );
+    const released = await releasePrivacyLegalHold(db, {
+      actor: { actorType: "admin", actorId: admin.id },
+      holdId: hold.id,
+      notes: "The reviewed retention obligation ended.",
+      now: "2027-01-01T00:00:00.000Z",
+    });
+    assert.equal(released.status, "released");
+    assert.equal(
+      (await db.queryOne<{ status: string }>("SELECT status FROM privacy_requests WHERE id = $1", [opened.request.id]))?.status,
+      "fulfilment_blocked",
+    );
+    assert.equal(
+      (await privacyFulfilmentTasksForRequest(db, opened.request.id))
+        .find((task) => task.category === "provider_records" && task.provider === "meta")?.status,
+      "pending",
+    );
+  });
+});
+
+async function withPrivacyDb(action: (db: AppDatabase) => Promise<void>): Promise<void> {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    await action(db);
+  } finally {
+    await db.close();
+  }
+}
+
+async function createAdmin(db: AppDatabase, suffix: string) {
+  return await createUser(db, { phoneNumber: `+234809990000${suffix}`, roles: ["ops_admin"], name: `Privacy Admin ${suffix}` });
+}
+
+async function seedConversation(
+  db: AppDatabase,
+  userId: string,
+  phoneNumber: string,
+  suffix: string,
+  provider: "mock" | "meta" = "mock",
+): Promise<void> {
+  const now = "2026-07-28T00:00:00.000Z";
+  const sessionId = `privacy-session-${suffix}`;
+  const messageId = `privacy-message-${suffix}`;
+  await db.execute(
+    `INSERT INTO chat_sessions (
+      id, channel, user_id, phone_number, role_context, current_intent, state, metadata_json,
+      started_at, last_message_at, conversation_identity, state_version, state_schema_version, automation_status
+    ) VALUES ($1, 'whatsapp', $2, $3, 'buyer', 'privacy_request', 'privacy_request_pending', '{}', $4, $5, $6, 1, 1, 'active')`,
+    [sessionId, userId, phoneNumber, now, now, `whatsapp:${phoneNumber}`],
+  );
+  await db.execute(
+    `INSERT INTO message_events (
+      id, chat_session_id, provider, direction, provider_message_id, message_type, body, raw_payload, created_at
+    ) VALUES ($1, $2, $3, 'inbound', $4, 'text', 'Delete my data', $5, $6)`,
+    [messageId, sessionId, provider, `provider-message-${suffix}`, JSON.stringify({ from: phoneNumber, text: "Delete my data" }), now],
+  );
+  await db.execute(
+    `INSERT INTO whatsapp_webhook_events (
+      id, message_event_id, provider, provider_event_id, payload_json, processed_at
+    ) VALUES ($1, $2, $3, $4, $5, $6)`,
+    [`privacy-webhook-${suffix}`, messageId, provider, `provider-event-${suffix}`, JSON.stringify({ from: phoneNumber }), now],
+  );
+}
+
+function memoryStorage(): UploadStorage & { keys(): string[] } {
+  const objects = new Map<string, Buffer>();
+  return {
+    async get(key) {
+      const value = objects.get(key);
+      if (!value) throw new Error(`Missing object ${key}`);
+      return value;
+    },
+    async put(key, file) {
+      if (objects.has(key)) throw new Error(`Duplicate object ${key}`);
+      objects.set(key, file.data);
+    },
+    async remove(key) {
+      objects.delete(key);
+    },
+    keys() {
+      return [...objects.keys()];
+    },
+  };
+}
+
+function minimalPng(): Buffer {
+  return Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+}

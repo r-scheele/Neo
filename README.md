@@ -53,7 +53,7 @@ npm audit --omit=dev
 git diff --check
 ```
 
-Live model, provider, Flow, deployment, courier, refund, or payout checks are separate operations. Do not run them unless the task explicitly requires the external effect and the matching runbook authorizes it.
+These are diagnostic checks, not release evidence. A WhatsApp release is eligible for production only after the exact candidate passes the [real staging end-to-end gate](docs/WHATSAPP_STAGING_E2E.md) against a separate Meta test WABA, public HTTPS endpoints, the deployed worker, real provider sandbox/test endpoints, and one real Meta outbound reply. Production is never the first test environment.
 
 ## Repository map
 
@@ -78,8 +78,8 @@ The repository proves a strong deterministic core and broad local PostgreSQL cov
 - Core commerce paths are implemented and locally verified.
 - The buyer checkout Flow and selected provider paths have a documented closed-beta lane, but current deployed state must be verified from protected runtime evidence.
 - General live refunds, payouts, and courier operation remain gated by kill switches, exact-target certification, and reconciliation evidence.
-- Privacy intake and fail-closed completion assessment exist; complete cross-domain deletion, anonymisation, legal-hold handling, and provider fulfilment remain open.
-- Durable platform telemetry contracts exist, but production-wide lifecycle instrumentation and outcome SLOs remain incomplete.
+- Registered cross-domain privacy deletion/anonymisation, exact legal holds and postconditions are implemented behind a default-off destructive-execution switch; external provider completion still requires reviewed evidence.
+- Durable redacted lifecycle instrumentation, exact journey drivers, convergence scanners and outcome funnels are implemented; production baselines, alert delivery and exact-target operational evidence remain incomplete.
 
 See [Capability status and roadmap](docs/handbook/08-capability-status-and-roadmap.md) for the evidence vocabulary and current boundaries.
 

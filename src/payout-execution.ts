@@ -11,6 +11,7 @@ import { ensurePaymentSettlement, postPayoutTransferJournal, recipientSettlement
 import { assertFinancialReconciliationClear } from "./finance/reconciliation";
 import { assertPayoutExecutionAllowed } from "./finance/settlement-policy";
 import { getOrder } from "./orders";
+import { executeOperationalEffect } from "./operations/convergence-scanner";
 import { getPayment } from "./payments";
 import { PayoutTransferRejectedError, type PayoutProvider } from "./payout-provider";
 import { activePayoutRecipientForOwner, decryptPayoutRecipientReference, payoutEligibilityForOwner } from "./payout-verification";
@@ -195,15 +196,22 @@ async function deliverPayoutTransferCommandLocked(
   });
   let providerResult: { providerReference: string; status: "pending" | "succeeded" };
   try {
-    providerResult = await input.provider.createTransfer({
-      amount: command.payload.amount,
-      currency: command.payload.currency,
-      idempotencyKey: command.idempotencyKey,
-      ownerId: command.payload.ownerId,
-      ownerType: command.payload.ownerType,
-      recipientReference,
-      traceId: command.traceId,
-    });
+    providerResult = await executeOperationalEffect(db, {
+      effectType: "payout_transfer",
+      scopes: [
+        { scopeType: "payout", scopeId: command.payload.payoutId },
+        { scopeType: "currency", scopeId: command.payload.currency },
+        { scopeType: "owner_currency", scopeId: `${command.payload.ownerType}:${command.payload.ownerId}:${command.payload.currency}` },
+      ],
+    }, async () => await input.provider.createTransfer({
+        amount: command.payload.amount,
+        currency: command.payload.currency,
+        idempotencyKey: command.idempotencyKey,
+        ownerId: command.payload.ownerId,
+        ownerType: command.payload.ownerType,
+        recipientReference,
+        traceId: command.traceId,
+      }));
   } catch (error) {
     if (error instanceof AmbiguousProviderError) {
       await markPayoutTransferReconciling(db, attempt.id, error.message, error.providerReference);

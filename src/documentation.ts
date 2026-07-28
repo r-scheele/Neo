@@ -1,5 +1,6 @@
 import { apiUrl, applicationUrl, docsUrl, publicSiteUrl, type RuntimeEnv } from "./env";
 import { serializeOpenApiDocument } from "./openapi";
+import { CAPABILITY_REGISTRY, CAPABILITY_REGISTRY_VERSION } from "./capabilities";
 
 export const DOCUMENTATION_RELEASE = "2026-07-25";
 
@@ -68,6 +69,7 @@ const code = (value: string, language = "text") => `<pre class="code-block"><cod
 const diagram = (value: string) => `<div class="diagram-frame"><pre class="mermaid">${escapeHtml(value)}</pre><p class="diagram-fallback">If the diagram does not render, its Mermaid source remains readable above.</p></div>`;
 const sourceList = (items: string[]) => `<ul class="source-list">${items.map((item) => `<li><code>${escapeHtml(item)}</code></li>`).join("")}</ul>`;
 const status = (label: string, tone: "good" | "warn" | "muted" = "muted") => `<span class="status status-${tone}">${escapeHtml(label)}</span>`;
+const capabilityRegistryTable = () => `<p>This table is generated from <code>${CAPABILITY_REGISTRY_VERSION}</code>. It describes code support and safety boundaries, not current deployment availability. The exact runtime truth is returned by <code>/health</code> and combines flags, immutable release observations, scenario evidence, and provider certification.</p><table class="wide-table"><thead><tr><th>Capability</th><th>Code</th><th>Required controls</th><th>Boundary</th></tr></thead><tbody>${CAPABILITY_REGISTRY.map((capability) => `<tr data-capability-id="${escapeAttr(capability.id)}"><td>${escapeHtml(capability.label)}</td><td>${status(capability.codeSupport === "implemented" ? "Implemented" : capability.codeSupport === "partial" ? "Partial" : "Absent", capability.codeSupport === "implemented" ? "good" : capability.codeSupport === "partial" ? "warn" : "muted")}</td><td>${capability.requiredFlags.length > 0 ? capability.requiredFlags.map((flag) => `<code>${escapeHtml(flag)}</code>`).join("<br>") : "Always available when deployed evidence agrees"}</td><td>${escapeHtml(capability.boundary)}</td></tr>`).join("")}</tbody></table>`;
 
 export const DOCUMENTATION_PAGES: DocumentationPage[] = [
   {
@@ -783,7 +785,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "matrix",
         title: "Capability matrix",
-        body: `<table class="wide-table"><thead><tr><th>Capability</th><th>Status</th><th>Boundary</th></tr></thead><tbody><tr><td>Published catalogue discovery</td><td>${status("Implemented", "good")}</td><td>Published, active, in-stock variants and grounded seller facts.</td></tr><tr><td>Shop-first buyer checkout Flow</td><td>${status("Closed-beta documented", "warn")}</td><td>Implemented and locally verified; the repository records publication and allowlist enablement, while current asset, flag, device, fallback, and exact-target state require protected live verification.</td></tr><tr><td>Native multi-item cart compatibility</td><td>${status("Implemented", "good")}</td><td>Same shop only; seller-first fallback and digest-bound confirmation.</td></tr><tr><td>Hosted payment and confirmation</td><td>${status("Implemented", "good")}</td><td>Provider callback and exact value checks; beta may use test mode.</td></tr><tr><td>Order tracking, reviews, disputes</td><td>${status("Implemented", "good")}</td><td>Buyer/order scoped protected paths.</td></tr><tr><td>Human support queue</td><td>${status("Implemented foundation", "good")}</td><td>Direct handoff; automatic risk/failure routing remains partial.</td></tr><tr><td>Settlement and immutable ledger</td><td>${status("Implemented", "good")}</td><td>Accounting machinery is not live money movement.</td></tr><tr><td>Refund execution</td><td>${status("Disabled / beta test", "warn")}</td><td>Provider path exists behind kill switch and certification.</td></tr><tr><td>Payout transfer</td><td>${status("Implemented / disabled", "warn")}</td><td>Paystack adapter exists; the exact target remains disabled or uncertified and sandbox moves no money.</td></tr><tr><td>Courier booking</td><td>${status("Closed-beta / uncertified", "warn")}</td><td>The repository records a selected beta adapter; no general public live-fulfilment claim.</td></tr><tr><td>Privacy deletion fulfilment</td><td>${status("Guarded incomplete", "warn")}</td><td>Intake and fail-closed assessment exist; full deletion, anonymisation, legal-hold, and provider execution remain open.</td></tr><tr><td>Continuous telemetry and alerting</td><td>${status("Partial", "warn")}</td><td>Structured logs, queues, replay, and quality evidence exist; durable lifecycle SLOs remain open.</td></tr><tr><td>Seller teams, analytics, broadcasts, billing</td><td>${status("Planned", "muted")}</td><td>Later seller-operations programme.</td></tr><tr><td>Wishlists, gifts, negotiation, suppliers, nearby search</td><td>${status("Planned", "muted")}</td><td>Later marketplace expansion.</td></tr></tbody></table>`,
+        body: capabilityRegistryTable(),
       },
       {
         id: "beta",
@@ -798,12 +800,12 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "known-limitations",
         title: "Known limitations",
-        body: `<ul><li>No native mobile app.</li><li>No general live payout, refund, or courier-booking claim.</li><li>No completed automated privacy fulfilment.</li><li>No durable distributed tracing, complete metrics, or alert platform.</li><li>No complete automatic risk/failure escalation.</li><li>No item-level free-form conversational cart mutation.</li><li>No seller team, broadcast, analytics, subscription, wishlist, gift, negotiation, supplier, or geospatial feature.</li></ul>`,
+        body: `<ul><li>No native mobile app.</li><li>No general live payout, refund, or courier-booking claim.</li><li>Privacy fulfilment execution is default off; provider work requires reviewed evidence or an exact legal hold before completion.</li><li>Durable application lifecycle events and convergence scanners exist, but an external metrics and alert delivery service is not claimed.</li><li>No item-level free-form conversational cart mutation.</li><li>No seller team, broadcast, analytics, subscription, wishlist, gift, negotiation, supplier, or geospatial feature.</li></ul>`,
       },
       {
         id: "maintenance",
         title: "How this matrix changes",
-        body: `<p>A status changes only when implementation, reachability, deterministic tests, deployment evidence, enablement, and provider certification support the exact new wording. Roadmap placement and a successful sandbox run are not sufficient.</p>${sourceList(["AGENTS.md", "docs/NEO_OUTCOME_MESSAGING.md", "docs/audits/neo-conversational-commerce-architecture-audit.md", "src/env.ts", "src/provider-certification.ts"])}`,
+        body: `<p>A runtime status changes only when implementation, reachability, deterministic scenario tests, immutable deployment evidence, enablement, and provider certification support the exact new wording. Roadmap placement and a successful sandbox run are not sufficient. Contradictory or missing evidence fails closed.</p>${sourceList(["AGENTS.md", "docs/NEO_OUTCOME_MESSAGING.md", "docs/audits/neo-systemic-product-reliability-audit.md", "src/capabilities.ts", "src/capability-runtime.ts", "src/provider-certification.ts"])}`,
       },
     ],
   },

@@ -14,6 +14,7 @@ import {
   type SettlementAdjustmentOwners,
 } from "./finance/ledger";
 import { getOrder, type OrderRecord } from "./orders";
+import { executeOperationalEffect } from "./operations/convergence-scanner";
 import {
   getPayment,
   type PaymentAdjustmentWebhookEvent,
@@ -175,19 +176,27 @@ export async function deliverPaymentRefundCommand(
         message: "Refund delivery stopped because provider or platform clearing funds became insufficient.", details: { requested: attempt.amount, providerAvailable: providerBalance.available, platformAvailable: platformBalance } });
       throw new Error("Refund balance became insufficient before provider delivery.");
     }
-    await moveAttemptToProcessing(db, attempt.id);
     let result;
     try {
-      result = await createRefund({
-        providerTransactionId: payment.providerTransactionId ?? payment.providerReference,
-        providerReference: payment.providerReference,
-        amount: attempt.amount,
-        currency: attempt.currency,
-        reason: attempt.reason,
-        idempotencyKey: attempt.idempotencyKey,
-        callbackUrl: command.payload.callbackUrl,
-        timeoutMs: 10_000,
-        traceId: command.traceId,
+      result = await executeOperationalEffect(db, {
+        effectType: "payment_refund",
+        scopes: [
+          { scopeType: "payment", scopeId: payment.id },
+          { scopeType: "order", scopeId: order.id },
+        ],
+      }, async () => {
+        await moveAttemptToProcessing(db, attempt.id);
+        return await createRefund({
+          providerTransactionId: payment.providerTransactionId ?? payment.providerReference,
+          providerReference: payment.providerReference,
+          amount: attempt.amount,
+          currency: attempt.currency,
+          reason: attempt.reason,
+          idempotencyKey: attempt.idempotencyKey,
+          callbackUrl: command.payload.callbackUrl,
+          timeoutMs: 10_000,
+          traceId: command.traceId,
+        });
       });
     } catch (error) {
       if (error instanceof AmbiguousProviderError) {

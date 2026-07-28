@@ -1,0 +1,255 @@
+name: Production Promotion Authorization
+
+run-name: Production promotion authorization / ${{ inputs.mode }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Authorize an attested immutable candidate, or record a fail-closed manual hold
+        required: true
+        default: manual-hold
+        type: choice
+        options:
+          - manual-hold
+          - authorize-attested-candidate
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: production-promotion-authorization
+  cancel-in-progress: false
+
+jobs:
+  authorize-production-promotion:
+    name: Verify attestation and authorize exact candidate
+    if: ${{ inputs.mode == 'authorize-attested-candidate' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production-promotion
+    env:
+      WHATSAPP_E2E_EVIDENCE_PATH: artifacts/whatsapp-staging-e2e/evidence.json
+      WHATSAPP_E2E_ATTESTATION_PUBLIC_KEY: ${{ secrets.PROMOTION_ATTESTATION_PUBLIC_KEY }}
+      WHATSAPP_E2E_ATTESTATION_KEY_ID: ${{ vars.PROMOTION_ATTESTATION_KEY_ID }}
+      WHATSAPP_E2E_EXPECTED_QUALIFICATION_RUN_ID: ${{ vars.PROMOTION_QUALIFICATION_RUN_UUID }}
+      WHATSAPP_E2E_EXPECTED_NOT_BEFORE: ${{ vars.PROMOTION_QUALIFICATION_NOT_BEFORE }}
+      APPLICATION_RELEASE: ${{ vars.PROMOTION_APPLICATION_RELEASE }}
+      WHATSAPP_E2E_EXPECTED_COMMIT_SHA: ${{ vars.PROMOTION_COMMIT_SHA }}
+      WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST: ${{ vars.PROMOTION_IMAGE_DIGEST }}
+      WHATSAPP_E2E_EXPECTED_BASE_URL: ${{ vars.PROMOTION_STAGING_BASE_URL }}
+      WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256: ${{ vars.PROMOTION_STAGING_DATABASE_TARGET_SHA256 }}
+      WHATSAPP_E2E_EXPECTED_PROVIDER_ENVIRONMENT: ${{ vars.PROMOTION_STAGING_PROVIDER_ENVIRONMENT }}
+      WHATSAPP_E2E_EXPECTED_WABA_ID: ${{ vars.PROMOTION_STAGING_WABA_ID }}
+      WHATSAPP_E2E_EXPECTED_PHONE_NUMBER_ID: ${{ vars.PROMOTION_STAGING_PHONE_NUMBER_ID }}
+      WHATSAPP_E2E_EXPECTED_FLOW_ID: ${{ vars.PROMOTION_STAGING_FLOW_ID }}
+      WHATSAPP_E2E_EXPECTED_PROVIDER_TARGETS_JSON: ${{ vars.PROMOTION_STAGING_PROVIDER_TARGETS_JSON }}
+      WHATSAPP_E2E_EXPECTED_CI_REPOSITORY: ${{ github.repository }}
+      WHATSAPP_E2E_EXPECTED_CI_WORKFLOW: ${{ vars.PROMOTION_QUALIFICATION_CI_WORKFLOW }}
+      WHATSAPP_E2E_EXPECTED_CI_RUN_ID: ${{ vars.PROMOTION_QUALIFICATION_CI_RUN_ID }}
+      WHATSAPP_E2E_EXPECTED_CI_RUN_ATTEMPT: ${{ vars.PROMOTION_QUALIFICATION_CI_RUN_ATTEMPT }}
+      WHATSAPP_E2E_EXPECTED_CI_JOB: ${{ vars.PROMOTION_QUALIFICATION_CI_JOB }}
+      WHATSAPP_E2E_EXPECTED_CI_REF: ${{ vars.PROMOTION_QUALIFICATION_CI_REF }}
+      PROMOTION_CONSUMPTION_ENABLED: ${{ vars.PROMOTION_CONSUMPTION_ENABLED }}
+
+    steps:
+      - name: Validate protected promotion inputs
+        run: |
+          node <<'NODE'
+          const required = [
+            "WHATSAPP_E2E_ATTESTATION_PUBLIC_KEY",
+            "WHATSAPP_E2E_ATTESTATION_KEY_ID",
+            "WHATSAPP_E2E_EXPECTED_QUALIFICATION_RUN_ID",
+            "WHATSAPP_E2E_EXPECTED_NOT_BEFORE",
+            "APPLICATION_RELEASE",
+            "WHATSAPP_E2E_EXPECTED_COMMIT_SHA",
+            "WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST",
+            "WHATSAPP_E2E_EXPECTED_BASE_URL",
+            "WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256",
+            "WHATSAPP_E2E_EXPECTED_PROVIDER_ENVIRONMENT",
+            "WHATSAPP_E2E_EXPECTED_WABA_ID",
+            "WHATSAPP_E2E_EXPECTED_PHONE_NUMBER_ID",
+            "WHATSAPP_E2E_EXPECTED_FLOW_ID",
+            "WHATSAPP_E2E_EXPECTED_PROVIDER_TARGETS_JSON",
+            "WHATSAPP_E2E_EXPECTED_CI_REPOSITORY",
+            "WHATSAPP_E2E_EXPECTED_CI_WORKFLOW",
+            "WHATSAPP_E2E_EXPECTED_CI_RUN_ID",
+            "WHATSAPP_E2E_EXPECTED_CI_RUN_ATTEMPT",
+            "WHATSAPP_E2E_EXPECTED_CI_JOB",
+            "WHATSAPP_E2E_EXPECTED_CI_REF",
+          ];
+          for (const name of required) {
+            if (!process.env[name]?.trim()) throw new Error(`Protected promotion input ${name} is required.`);
+          }
+          if (process.env.PROMOTION_CONSUMPTION_ENABLED !== "true") {
+            throw new Error("Attested promotion consumption is disabled by the protected manual-hold control.");
+          }
+          if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(process.env.WHATSAPP_E2E_EXPECTED_COMMIT_SHA)) {
+            throw new Error("PROMOTION_COMMIT_SHA must be a full lowercase Git commit SHA.");
+          }
+          if (!/^sha256:[a-f0-9]{64}$/.test(process.env.WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST)) {
+            throw new Error("PROMOTION_IMAGE_DIGEST must be an immutable sha256 image digest.");
+          }
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+            process.env.WHATSAPP_E2E_EXPECTED_QUALIFICATION_RUN_ID,
+          )) {
+            throw new Error("The precommitted qualification run UUID is invalid.");
+          }
+          const notBefore = new Date(process.env.WHATSAPP_E2E_EXPECTED_NOT_BEFORE);
+          if (!Number.isFinite(notBefore.getTime())
+            || notBefore.toISOString() !== process.env.WHATSAPP_E2E_EXPECTED_NOT_BEFORE
+            || notBefore.getTime() > Date.now()) {
+            throw new Error("The precommitted not-before time must be a canonical past ISO timestamp.");
+          }
+          if (!/^[a-f0-9]{64}$/.test(process.env.WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256)) {
+            throw new Error("The independently supplied staging database target hash is invalid.");
+          }
+          if (!/^[1-9][0-9]*$/.test(process.env.WHATSAPP_E2E_EXPECTED_CI_RUN_ID)
+            || !/^[1-9][0-9]*$/.test(process.env.WHATSAPP_E2E_EXPECTED_CI_RUN_ATTEMPT)) {
+            throw new Error("The qualification CI run and attempt must be positive decimal integers.");
+          }
+          const endpoint = new URL(process.env.WHATSAPP_E2E_EXPECTED_BASE_URL);
+          if (endpoint.protocol !== "https:"
+            || !/(?:^|[.-])(?:staging|stage|preprod|sandbox|test)(?:[.-]|$)/i.test(endpoint.hostname)) {
+            throw new Error("The qualification endpoint must be an explicit staging HTTPS host.");
+          }
+          if (!/^staging(?:[._:/-]|$)/i.test(process.env.WHATSAPP_E2E_EXPECTED_PROVIDER_ENVIRONMENT)) {
+            throw new Error("The provider environment must be an explicit staging target.");
+          }
+          const providerTargets = JSON.parse(process.env.WHATSAPP_E2E_EXPECTED_PROVIDER_TARGETS_JSON);
+          const capabilities = providerTargets.map((target) => target.capability).sort();
+          const expectedCapabilities = [
+            "identity", "logistics", "meta_catalogue", "object_storage",
+            "payment", "payout", "refund", "whatsapp",
+          ];
+          if (JSON.stringify(capabilities) !== JSON.stringify(expectedCapabilities)) {
+            throw new Error("The protected provider target tuple must contain all eight capabilities exactly once.");
+          }
+          NODE
+
+      - name: Check out the exact candidate commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ vars.PROMOTION_COMMIT_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prove the checkout matches the protected commit
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require("node:child_process");
+          const actual = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim().toLowerCase();
+          if (actual !== process.env.WHATSAPP_E2E_EXPECTED_COMMIT_SHA) {
+            throw new Error("The checked-out commit does not match the protected promotion target.");
+          }
+          NODE
+
+      - name: Verify the protected qualification run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${WHATSAPP_E2E_EXPECTED_CI_RUN_ID}" > "${RUNNER_TEMP}/qualification-run.json"
+          node <<'NODE'
+          const { readFileSync } = require("node:fs");
+          const run = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP}/qualification-run.json`, "utf8"));
+          const expectedAttempt = Number(process.env.WHATSAPP_E2E_EXPECTED_CI_RUN_ATTEMPT);
+          if (run.id !== Number(process.env.WHATSAPP_E2E_EXPECTED_CI_RUN_ID)
+            || run.repository?.full_name !== process.env.GITHUB_REPOSITORY
+            || run.name !== process.env.WHATSAPP_E2E_EXPECTED_CI_WORKFLOW
+            || run.head_sha?.toLowerCase() !== process.env.WHATSAPP_E2E_EXPECTED_COMMIT_SHA
+            || run.run_attempt !== expectedAttempt
+            || run.status !== "completed"
+            || run.conclusion !== "success") {
+            throw new Error("The selected qualification run does not match the protected successful CI provenance.");
+          }
+          NODE
+
+      - name: Download the fixed signed qualification artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: neo-whatsapp-staging-e2e-v2
+          path: artifacts/whatsapp-staging-e2e
+          repository: ${{ github.repository }}
+          run-id: ${{ vars.PROMOTION_QUALIFICATION_CI_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Validate the bounded artifact file
+        run: |
+          node <<'NODE'
+          const { lstatSync } = require("node:fs");
+          const stat = lstatSync(process.env.WHATSAPP_E2E_EVIDENCE_PATH);
+          if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 100 || stat.size > 2_000_000) {
+            throw new Error("The qualification evidence must be one bounded regular JSON file.");
+          }
+          NODE
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.4.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install exact candidate dependencies
+        run: npm ci
+
+      - name: Reconstruct candidate Flow and runner hashes
+        run: |
+          node --import tsx --input-type=module <<'NODE'
+          import { appendFileSync, readFileSync } from "node:fs";
+          import {
+            sha256ReleaseQualificationJson,
+            sha256ReleaseQualificationValue,
+          } from "./src/release-qualification.ts";
+
+          const flow = JSON.parse(readFileSync("assets/whatsapp-flows/buyer-checkout.json", "utf8"));
+          const flowSha256 = sha256ReleaseQualificationJson(flow);
+          const runnerSha256 = sha256ReleaseQualificationValue(readFileSync("scripts/staging-whatsapp-e2e.ts"));
+          appendFileSync(process.env.GITHUB_ENV, `WHATSAPP_E2E_EXPECTED_FLOW_ASSET_SHA256=${flowSha256}\n`);
+          appendFileSync(process.env.GITHUB_ENV, `WHATSAPP_E2E_EXPECTED_RUNNER_SOURCE_SHA256=${runnerSha256}\n`);
+          NODE
+
+      - name: Verify signed v2 evidence against the independent exact target
+        run: npm run e2e:staging:verify-evidence
+
+      - name: Record the bounded authorization result
+        run: |
+          {
+            echo "## Production promotion authorized"
+            echo
+            echo "The signed staging evidence matches the protected exact candidate and target."
+            echo
+            echo "- Release: \`${APPLICATION_RELEASE}\`"
+            echo "- Commit: \`${WHATSAPP_E2E_EXPECTED_COMMIT_SHA}\`"
+            echo "- Image: \`${WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST}\`"
+            echo
+            echo "Only this immutable image is authorized. This workflow does not deploy it."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  manual-promotion-hold:
+    name: Manual hold — no production authorization
+    if: ${{ inputs.mode == 'manual-hold' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production-promotion
+    env:
+      PROMOTION_CONSUMPTION_ENABLED: ${{ vars.PROMOTION_CONSUMPTION_ENABLED }}
+    steps:
+      - name: Confirm attestation consumption is disabled
+        run: |
+          if [ "${PROMOTION_CONSUMPTION_ENABLED}" != "false" ]; then
+            echo "::error::Set the protected PROMOTION_CONSUMPTION_ENABLED variable to false before recording a manual hold."
+            exit 1
+          fi
+          {
+            echo "## Production promotion held"
+            echo
+            echo "Attested evidence consumption is disabled. Staging isolation and qualification checks remain unchanged."
+            echo
+            echo "A manual hold never authorizes or performs a deployment."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Keep the workflow fail-closed
+        run: |
+          echo "::error::Production promotion remains manually held; no authorization was issued."
+          exit 1

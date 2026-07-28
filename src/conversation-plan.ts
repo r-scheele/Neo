@@ -26,6 +26,10 @@ import {
   type ConversationToolKind,
 } from "./commerce-conversation-tools";
 import {
+  CONVERSATION_TOOL_OPERATIONAL_REGISTRY,
+  validateConversationToolOperationalRegistry,
+} from "./commerce-conversation-tool-operations";
+import {
   type RegisteredConversationActionAuthorization,
 } from "./commerce-conversation-action-runtime";
 import {
@@ -375,6 +379,7 @@ export function mergeRequiredConversationTools(
 }
 
 export function compileConversationToolPlan(requiredTools: ConversationToolName[]): CompiledConversationToolStep[] {
+  validateConversationToolOperationalRegistry();
   return compileDomainToolPlan(COMMERCE_CONVERSATION_TOOL_REGISTRATION, requiredTools).map(({
     confirmation: _confirmation,
     resultSchemaVersion: _resultSchemaVersion,
@@ -393,6 +398,9 @@ export async function executeRegisteredConversationAction<T>(input: {
   execute: () => Promise<T>;
   summarize: (value: T) => ConversationToolResult;
 }): Promise<{ value: T; execution: ConversationToolExecution }> {
+  validateConversationToolOperationalRegistry();
+  const operationalContract = CONVERSATION_TOOL_OPERATIONAL_REGISTRY[input.tool];
+  if (operationalContract.kind !== "action") throw new Error(`Operational tool contract rejected non-action tool ${input.tool}.`);
   let value: T | undefined;
   const execution = await dispatchDomainAction(COMMERCE_CONVERSATION_DOMAIN_REGISTRATION, "commerce", {
     tool: input.tool,

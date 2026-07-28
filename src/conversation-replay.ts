@@ -114,6 +114,7 @@ export type ConversationReplayEnvelope = {
     plannerLatencyMs: number;
     totalLatencyMs: number;
     inputTokens?: number;
+    cachedInputTokens?: number;
     outputTokens?: number;
     totalTokens?: number;
     costUsd?: number;

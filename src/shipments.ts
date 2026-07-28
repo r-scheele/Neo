@@ -15,6 +15,7 @@ import {
 } from "./domain";
 import { getOrder, type OrderRecord } from "./orders";
 import { apiUrl, type RuntimeEnv } from "./env";
+import { executeOperationalEffect, type OperationsEffectScope } from "./operations/convergence-scanner";
 import type { PendingDeliveryQuote, StagedDeliveryAddress } from "./pending-actions";
 
 export type LogisticsAddress = { id: string; recipientName: string; phoneNumber: string; line1: string; line2?: string; city: string; state: string; country: string; landmark?: string; latitude?: number; longitude?: number; deliveryInstructions?: string; preferredDeliveryWindow?: string };
@@ -276,6 +277,7 @@ type ShipmentCreateInput = ShipmentQuoteInput & {
   quote?: LogisticsQuote;
   actor: AuditActor;
   providerContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string };
+  effectScopes?: readonly OperationsEffectScope[];
 };
 
 class ShipmentProviderPersistenceError extends Error {
@@ -399,16 +401,19 @@ export async function createShipment(
       deliveryAddressId: input.deliveryAddressId,
       ...(input.provider ? { provider } : {}),
     });
-  const booking = await provider.createShipment({
-    orderId: order.id,
-    orderNumber: order.orderNumber,
-    pickup,
-    delivery,
-    quote: quoteResult,
-    totalValue: order.total,
-    weightKg: await shipmentWeightKg(db, order, provider.name === "sendbox"),
-    ...input.providerContext,
-  });
+  const booking = await executeOperationalEffect(db, {
+    effectType: "logistics_booking",
+    scopes: input.effectScopes ?? [{ scopeType: "order", scopeId: order.id }],
+  }, async () => await provider.createShipment({
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      pickup,
+      delivery,
+      quote: quoteResult,
+      totalValue: order.total,
+      weightKg: await shipmentWeightKg(db, order, provider.name === "sendbox"),
+      ...input.providerContext,
+    }));
   try {
     return await persistShipmentBooking(db, { order, provider: provider.name, pickupAddressId: input.pickupAddressId,
       deliveryAddressId: input.deliveryAddressId, quote: quoteResult, booking, actor: input.actor });
@@ -544,6 +549,10 @@ export async function deliverShipmentBookingCommand(
       quote,
       provider,
       actor: command.payload.actor,
+      effectScopes: [
+        { scopeType: "shipment_quote", scopeId: quote.id },
+        { scopeType: "order", scopeId: command.payload.orderId },
+      ],
       providerContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId },
     });
     return { providerReference: shipment.providerReference, response: shipment };

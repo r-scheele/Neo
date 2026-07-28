@@ -10,6 +10,7 @@ import { insertAuditLogAsync } from "./audit";
 import { createProduct, createProductVariant } from "./catalog";
 import type { AppDatabase } from "./db";
 import type { RuntimeEnv } from "./env";
+import { assertOperationalEffectClear } from "./operations/convergence-scanner";
 
 const DEFAULT_GRAPH_VERSION = "v25.0";
 const MAX_REMOTE_ITEMS = 1_000;
@@ -444,6 +445,11 @@ export async function previewSellerCatalogImport(
     now?: string;
   },
 ): Promise<SellerCatalogImport> {
+  await assertOperationalEffectClear(db, {
+    effectType: "catalogue_import",
+    scopeType: "merchant",
+    scopeId: input.merchantId,
+  });
   return await db.withAdvisoryLock(sellerCatalogConnectionLock(input.merchantId), async () => {
     await assertMerchantOwner(db, input.merchantId, input.actorUserId);
     await assertStoreMerchant(db, input.storeId, input.merchantId);
@@ -579,6 +585,11 @@ export async function confirmSellerCatalogImport(
   },
 ): Promise<SellerCatalogImport> {
   const authorizedImport = await getSellerCatalogImport(db, input.importId, input.actorUserId);
+  await assertOperationalEffectClear(db, {
+    effectType: "catalogue_import",
+    scopeType: "merchant",
+    scopeId: authorizedImport.merchantId,
+  });
   return await db.withAdvisoryLock(sellerCatalogConnectionLock(authorizedImport.merchantId), async () => {
     const current = await getSellerCatalogImport(db, input.importId, input.actorUserId);
     if (current.status === "completed") return current;

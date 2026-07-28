@@ -52,6 +52,7 @@ test("provider health records webhook failures and structured logs", async () =>
       const health = await fetch(`${baseUrl}/health/providers`);
       const body = (await health.json()) as {
         configured: { ai: string; payment: string };
+        operationsConvergence: { freshness: string; registeredDetectors: string[] };
         observed: ProviderHealthRecord[];
       };
       const paystack = body.observed.find((record) => record.provider === "paystack");
@@ -60,6 +61,8 @@ test("provider health records webhook failures and structured logs", async () =>
       assert.equal(health.status, 200);
       assert.equal(body.configured.payment, "paystack");
       assert.equal(body.configured.ai, "openai");
+      assert.equal(body.operationsConvergence.freshness, "never_run");
+      assert.equal(body.operationsConvergence.registeredDetectors.includes("catalogue_convergence"), true);
       assert.equal(paystack?.lastOk, false);
       assert.equal(paystack?.errorCount, 1);
       assert.match(paystack?.lastError ?? "", /signature/i);

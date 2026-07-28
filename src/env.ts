@@ -8,6 +8,7 @@ export type ProviderDeliveryMode = "direct" | "outbox";
 export type RuntimeEnv = {
   APP_ENV: AppEnv;
   APPLICATION_RELEASE?: string;
+  APPLICATION_IMAGE_DIGEST?: string;
   APP_URL: string;
   PUBLIC_SITE_URL?: string;
   API_URL?: string;
@@ -37,6 +38,7 @@ export type RuntimeEnv = {
   RETENTION_ALERTS_ENABLED?: boolean;
   RETENTION_PERSONALIZATION_ENABLED?: boolean;
   PRIVACY_FULFILMENT_V2_ENFORCED?: boolean;
+  PRIVACY_FULFILMENT_EXECUTION_ENABLED?: boolean;
   PROVIDER_CERTIFICATION_ENVIRONMENT?: string;
   META_CREDENTIAL_VERSION?: string;
   PAYMENT_CREDENTIAL_VERSION?: string;
@@ -123,6 +125,7 @@ type BooleanField = (typeof BOOLEAN_FIELDS)[number];
 
 const OPTIONAL_STRING_FIELDS = [
   "APPLICATION_RELEASE",
+  "APPLICATION_IMAGE_DIGEST",
   "AUTH_SESSION_SECRET",
   "AUTH_OTP_PEPPER",
   "PAYMENT_PROVIDER",
@@ -247,6 +250,15 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const retentionAlertsEnabled = readBoolean(source.RETENTION_ALERTS_ENABLED, false, "RETENTION_ALERTS_ENABLED", issues);
   const retentionPersonalizationEnabled = readBoolean(source.RETENTION_PERSONALIZATION_ENABLED, false, "RETENTION_PERSONALIZATION_ENABLED", issues);
   const privacyFulfilmentV2Enforced = readBoolean(source.PRIVACY_FULFILMENT_V2_ENFORCED, true, "PRIVACY_FULFILMENT_V2_ENFORCED", issues);
+  const privacyFulfilmentExecutionEnabled = readBoolean(
+    source.PRIVACY_FULFILMENT_EXECUTION_ENABLED,
+    false,
+    "PRIVACY_FULFILMENT_EXECUTION_ENABLED",
+    issues,
+  );
+  if (!privacyFulfilmentV2Enforced) {
+    issues.push("PRIVACY_FULFILMENT_V2_ENFORCED cannot be disabled; terminal privacy completion always requires proved postconditions.");
+  }
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
   const defaultDeliveryMode: ProviderDeliveryMode = appEnv === "production" ? "outbox" : "direct";
   const whatsappDeliveryMode = readEnum(source.WHATSAPP_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "WHATSAPP_DELIVERY_MODE", issues);
@@ -286,6 +298,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     RETENTION_ALERTS_ENABLED: retentionAlertsEnabled,
     RETENTION_PERSONALIZATION_ENABLED: retentionPersonalizationEnabled,
     PRIVACY_FULFILMENT_V2_ENFORCED: privacyFulfilmentV2Enforced,
+    PRIVACY_FULFILMENT_EXECUTION_ENABLED: privacyFulfilmentExecutionEnabled,
     PROCESS_ROLE: processRole,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
@@ -393,6 +406,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   }
   if (env.APPLICATION_RELEASE && (!/^[A-Za-z0-9][A-Za-z0-9@._:/+-]*$/.test(env.APPLICATION_RELEASE) || env.APPLICATION_RELEASE.length > 120)) {
     issues.push("APPLICATION_RELEASE must be a non-secret immutable build or commit label.");
+  }
+  if (env.APPLICATION_IMAGE_DIGEST && !/^sha256:[a-f0-9]{64}$/.test(env.APPLICATION_IMAGE_DIGEST)) {
+    issues.push("APPLICATION_IMAGE_DIGEST must be an immutable lowercase sha256 container-image digest.");
   }
 
   if (!env.MOCK_WHATSAPP_PROVIDER) {

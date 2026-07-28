@@ -24,6 +24,7 @@ When source and a product contract disagree, do not quietly choose one. Verify t
 Runbooks describe procedures, not architecture:
 
 - [Local development and deployment](DEPLOY_COOLIFY.md)
+- [WhatsApp staging end-to-end release gate](WHATSAPP_STAGING_E2E.md)
 - [Provider certification](PROVIDER_CERTIFICATION.md)
 - [Production beta activation](NEO_PRODUCTION_BETA_ACTIVATION.md)
 - [Persona and journey verification](NEO_PERSONA_E2E_TEST_MATRIX.md)

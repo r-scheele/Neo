@@ -1009,7 +1009,7 @@ async function adminWebResponse(
     if (csrfError) return csrfError;
 
     try {
-      await submitAdminPrivacyReview(db, env, session, rawBody);
+      await submitAdminPrivacyReview(db, env, session, rawBody, request?.uploadStorage);
       return redirectResponse("/admin/privacy");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Privacy request review failed.";
@@ -4010,7 +4010,13 @@ async function submitAdminPaymentReconciliation(db: AppDatabase, session: AdminS
   });
 }
 
-async function submitAdminPrivacyReview(db: AppDatabase, env: RuntimeEnv, session: AdminSessionContext, rawBody: string): Promise<void> {
+async function submitAdminPrivacyReview(
+  db: AppDatabase,
+  env: RuntimeEnv,
+  session: AdminSessionContext,
+  rawBody: string,
+  uploadStorage?: UploadStorage,
+): Promise<void> {
   const form = new URLSearchParams(rawBody);
   const status = form.get("status");
   if (status !== "in_review" && status !== "completed" && status !== "rejected") throw new Error("Choose a valid privacy review status.");
@@ -4020,7 +4026,10 @@ async function submitAdminPrivacyReview(db: AppDatabase, env: RuntimeEnv, sessio
     requestId: required(form.get("requestId") ?? undefined, "Privacy request"),
     status,
     notes: required(form.get("notes") ?? undefined, "Review notes"),
-    enforceFulfilmentProof: env.PRIVACY_FULFILMENT_V2_ENFORCED !== false,
+    executionEnabled: env.PRIVACY_FULFILMENT_EXECUTION_ENABLED === true,
+    uploadStorage: env.PRIVACY_FULFILMENT_EXECUTION_ENABLED === true
+      ? (uploadStorage ?? (env.APP_ENV === "production" ? undefined : createUploadStorageFromEnv(env)))
+      : undefined,
   });
 }
 

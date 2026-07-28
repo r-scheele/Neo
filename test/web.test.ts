@@ -132,6 +132,32 @@ test("routes public, app, API, and docs home pages by configured host", async ()
   });
 });
 
+test("health identifies the exact release and provider environment used by staging evidence", async () => {
+  await withWebDbAsync(async (db) => {
+    const server = createAppServer({
+      db,
+      env: {
+        ...testEnv,
+        APPLICATION_RELEASE: "neo-app@staging-candidate",
+        APPLICATION_IMAGE_DIGEST: `sha256:${"a".repeat(64)}`,
+        PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-lagos-1",
+      },
+    });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/health`);
+      const health = await response.json() as Record<string, unknown>;
+      assert.equal(response.status, 200);
+      assert.equal(health.applicationRelease, "neo-app@staging-candidate");
+      assert.equal(health.applicationImageDigest, `sha256:${"a".repeat(64)}`);
+      assert.equal(health.providerEnvironment, "staging-lagos-1");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
 test("routes canonical production subdomains when deployment origins still equal the public root", async () => {
   await withWebDbAsync(async (db) => {
     const env: RuntimeEnv = {
@@ -3583,7 +3609,7 @@ test("ops admins review privacy requests with CSRF and an audit trail", async ()
       const blockedQueue = await fetch(`${baseUrl}/admin/privacy`, { headers: { cookie } });
       const blockedBody = await blockedQueue.text();
       assert.match(blockedBody, /Fulfilment blocked/i);
-      assert.match(blockedBody, /Identity profile: Blocked \(Handler not implemented\)/i);
+      assert.match(blockedBody, /Identity profile: Blocked \(Execution disabled\)/i);
       assert.match(blockedBody, /Evaluate completion/);
     } finally {
       await close(server);

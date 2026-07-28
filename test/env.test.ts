@@ -30,13 +30,18 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, false);
   assert.equal(env.SELLER_CATALOG_IMPORT_ENABLED, false);
   assert.equal(env.PRIVACY_FULFILMENT_V2_ENFORCED, true);
+  assert.equal(env.PRIVACY_FULFILMENT_EXECUTION_ENABLED, false);
   assert.deepEqual(env.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS, []);
   assert.equal(isFullyMocked(env), true);
 });
 
-test("keeps the privacy terminal-state guard on with an explicit rollback flag", () => {
+test("keeps the privacy terminal-state guard mandatory and destructive execution independently default-off", () => {
   assert.equal(readEnv({ PRIVACY_FULFILMENT_V2_ENFORCED: "true" }).PRIVACY_FULFILMENT_V2_ENFORCED, true);
-  assert.equal(readEnv({ PRIVACY_FULFILMENT_V2_ENFORCED: "false" }).PRIVACY_FULFILMENT_V2_ENFORCED, false);
+  assert.throws(
+    () => readEnv({ PRIVACY_FULFILMENT_V2_ENFORCED: "false" }),
+    (error) => error instanceof EnvError && error.message.includes("cannot be disabled"),
+  );
+  assert.equal(readEnv({ PRIVACY_FULFILMENT_EXECUTION_ENABLED: "true" }).PRIVACY_FULFILMENT_EXECUTION_ENABLED, true);
 });
 
 test("keeps the semantic dialogue policy behind an independent rollback flag", () => {
@@ -133,9 +138,15 @@ test("buyer checkout Flow image hosts accept bounded hostnames and reject URLs o
 
 test("accepts an immutable application release label for replay evidence", () => {
   assert.equal(readEnv({ APPLICATION_RELEASE: "neo-app@0.1.0-abc123" }).APPLICATION_RELEASE, "neo-app@0.1.0-abc123");
+  const imageDigest = `sha256:${"a".repeat(64)}`;
+  assert.equal(readEnv({ APPLICATION_IMAGE_DIGEST: imageDigest }).APPLICATION_IMAGE_DIGEST, imageDigest);
   assert.throws(
     () => readEnv({ APPLICATION_RELEASE: "Bearer secret" }),
     (error) => error instanceof EnvError && error.message.includes("APPLICATION_RELEASE"),
+  );
+  assert.throws(
+    () => readEnv({ APPLICATION_IMAGE_DIGEST: "sha256:not-immutable" }),
+    (error) => error instanceof EnvError && error.message.includes("APPLICATION_IMAGE_DIGEST"),
   );
 });
 

@@ -307,10 +307,12 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
         HealthResponse: {
           type: "object",
           additionalProperties: false,
-          required: ["ok", "appEnv", "mockProvidersEnabled", "closedBeta"],
+          required: ["ok", "appEnv", "applicationRelease", "providerEnvironment", "mockProvidersEnabled", "closedBeta"],
           properties: {
             ok: { type: "boolean", const: true },
             appEnv: { type: "string", enum: ["local", "test", "staging", "production"] },
+            applicationRelease: { type: "string", description: "Immutable non-secret build or commit label reported by the running process." },
+            providerEnvironment: { type: "string", description: "Non-secret exact-target environment label used for provider evidence." },
             mockProvidersEnabled: { type: "boolean" },
             closedBeta: {
               type: "object",

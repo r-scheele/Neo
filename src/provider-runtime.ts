@@ -446,7 +446,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         retentionSavedIntentsEnabled: dependencies.retentionSavedIntentsEnabled,
         retentionAlertsEnabled: dependencies.retentionAlertsEnabled,
         retentionPersonalizationEnabled: dependencies.retentionPersonalizationEnabled,
-        inboxEvent: { id: event.id, occurredAt: event.occurredAt, providerSequence: event.providerSequence, receiptOrder: event.receiptOrder },
+        inboxEvent: { id: event.id, tenantId: event.tenantId, occurredAt: event.occurredAt, providerSequence: event.providerSequence, receiptOrder: event.receiptOrder },
         lateEvent,
       });
       const outcome = betaAuthorization.enrolled ? "closed_beta_enrolled" : lateEvent ? "late_read_only" : "processed";

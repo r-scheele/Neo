@@ -17,6 +17,10 @@ import {
 } from "./domain";
 import type { RuntimeEnv } from "./env";
 import { postPaymentCaptureAllocation } from "./finance/ledger";
+import {
+  assertOperationalEffectClear,
+  executeOperationalEffect,
+} from "./operations/convergence-scanner";
 import { type OrderRecord, getOrder } from "./orders";
 import { privateUploadPath, requirePrivateUpload } from "./uploads";
 
@@ -893,6 +897,11 @@ export async function initiatePayment(
     return existing;
   }
 
+  await assertOperationalEffectClear(db, {
+    effectType: "payment_initialization",
+    scopeType: "order",
+    scopeId: order.id,
+  });
   const providerPayment = provider.initiatePayment(await paymentProviderRequest(db, order, method));
 
   if (providerPayment instanceof Promise) {
@@ -930,12 +939,15 @@ export async function initiatePaymentAsync(
 
   const attempt = await paymentAttemptNumber(db, order.id);
   const idempotencyKey = paymentAttemptKey(order, attempt);
-  const providerPayment = await input.provider.initiatePayment({
-    ...await paymentProviderRequest(db, order, method, input.callbackUrl),
-    idempotencyKey,
-    attempt,
-    traceId: `payment:${idempotencyKey}`,
-  });
+  const providerPayment = await executeOperationalEffect(db, {
+    effectType: "payment_initialization",
+    scopes: [{ scopeType: "order", scopeId: order.id }],
+  }, async () => await input.provider.initiatePayment({
+      ...await paymentProviderRequest(db, order, method, input.callbackUrl),
+      idempotencyKey,
+      attempt,
+      traceId: `payment:${idempotencyKey}`,
+    }));
   return await persistInitiatedPayment(db, { actor: input.actor, order, provider: input.provider, providerPayment });
 }
 
@@ -1010,7 +1022,10 @@ export async function deliverPaymentInitializationCommand(
     timeoutMs: 10_000,
     traceId: command.traceId,
   };
-  const providerPayment = await provider.initiatePayment(request);
+  const providerPayment = await executeOperationalEffect(db, {
+    effectType: "payment_initialization",
+    scopes: [{ scopeType: "order", scopeId: order.id }],
+  }, async () => await provider.initiatePayment(request));
   assertPaymentStatus(providerPayment.status);
   assertPaymentMethod(providerPayment.method);
   try {

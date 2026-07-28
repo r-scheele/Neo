@@ -39,6 +39,7 @@ import {
 import { sellerCustomerForMerchant, sellerCustomersForMerchant, sellerFollowUpBody, sellerFollowUpPermission, type SellerCustomerRecord, type SellerFollowUpTemplate } from "./customers";
 import type { AppDatabase } from "./db";
 import { ProviderResponseError, type DeliveryMode } from "./durable-queue";
+import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { listBuyerSavedIntents, notificationConsentForBuyer, saveBuyerIntent, setBuyerNotificationConsent, type NotificationPurpose } from "./saved-intents";
 import type { RuntimeEnv } from "./env";
 import {
@@ -202,9 +203,6 @@ import {
   pendingActionCancellationId,
   pendingActionConfirmationId,
   pendingGroupDealParticipationConfirmationId,
-  pendingOrderRemedyConfirmationId,
-  pendingPrivacyDeletionCancellationId,
-  pendingPrivacyDeletionConfirmationId,
   validatePendingActionConfirmation,
   type PendingActionRecord,
   type PendingCancelOrderPayload,
@@ -219,6 +217,20 @@ import { activePayoutAccountForMerchant } from "./identity";
 import { payoutTransferAttemptsForOwner } from "./payout-execution";
 import { payoutEligibilityForOwner } from "./payout-verification";
 import { createPrivacyDeletionRequest, privacyDeletionRequestForPhone, type PrivacyRequestRecord } from "./privacy";
+import {
+  privacyDeletionChannelAdapter,
+  privacyDeletionReviewBody,
+  type PrivacyChannelOutcome,
+  type PrivacyDeletionChannelAdapter,
+} from "./privacy-channel-adapter";
+import {
+  orderRemedyCancellationSummary,
+  orderRemedyChannelAdapter,
+  orderRemedyRefundStatus,
+  orderRemedyRefundSummary,
+  type OrderRemedyChannelAdapter,
+  type OrderRemedyChannelOutcome,
+} from "./order-remedy-channel-adapter";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
 import { rankPersonalisedDiscovery } from "./retention-personalization";
 import { createOrderReview, reviewForOrder, type ReviewRecord } from "./reviews";
@@ -228,6 +240,11 @@ import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy,
 import { getSellerAttentionSummary } from "./seller-attention";
 import { latestPendingShipmentQuote, quotePendingOrderDelivery, shipmentBookingStateForQuote, shipmentForOrder, shipmentQuoteAddresses, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord } from "./shipments";
 import { isHumanSupportRequest, openSupportCase, openSupportCaseForSession, type SupportCaseRecord } from "./support";
+import {
+  supportChannelAdapter,
+  type SupportChannelAdapter,
+  type SupportChannelOutcome,
+} from "./support-channel-adapter";
 import { productVariantIdForRetailerId, syncedMetaCatalogItems } from "./meta-commerce";
 import type { MerchantNinVerificationOutcome } from "./nin-verification";
 import { createPrivateUpload, findPrivateUpload, privateUploadPath, productImageIdFromPath, productImagePath, removePrivateUpload, type UploadStorage } from "./uploads";
@@ -651,6 +668,7 @@ export type ConversationPlan = {
   providerResponseId?: string;
   providerUsage?: {
     inputTokens?: number;
+    cachedInputTokens?: number;
     outputTokens?: number;
     totalTokens?: number;
   };
@@ -1257,7 +1275,11 @@ export async function ingestWhatsAppWebhook(
     retentionAlertsEnabled?: boolean;
     retentionPersonalizationEnabled?: boolean;
     conversationReadPlanExecutor?: typeof executeConversationReadPlan;
-    inboxEvent?: { id: string; occurredAt: string; providerSequence?: string; receiptOrder: number };
+    privacyChannelAdapter?: PrivacyDeletionChannelAdapter;
+    supportChannelAdapter?: SupportChannelAdapter;
+    orderRemedyChannelAdapter?: OrderRemedyChannelAdapter;
+    inboxEvent?: { id: string; tenantId?: string; occurredAt: string; providerSequence?: string; receiptOrder: number };
+    scenarioId?: string;
     lateEvent?: boolean;
   },
 ): Promise<{
@@ -1279,6 +1301,9 @@ export async function ingestWhatsAppWebhook(
   const provider = input.provider ?? mockWhatsAppProvider;
   const aiProvider = input.aiProvider ?? mockCatalogueAiProvider;
   const conversationPlanner = input.conversationPlanner ?? mockConversationPlanner;
+  const privacyChannelAdapter = input.privacyChannelAdapter ?? privacyDeletionChannelAdapter;
+  const selectedSupportChannelAdapter = input.supportChannelAdapter ?? supportChannelAdapter;
+  const selectedOrderRemedyChannelAdapter = input.orderRemedyChannelAdapter ?? orderRemedyChannelAdapter;
 
   const parsedEvent = input.verifiedEvent ?? verifyAndParseWhatsAppWebhook(provider, required(input.rawBody, "WhatsApp webhook body"), input.signature);
   let event = redactSensitiveIdentityEvent(parsedEvent);
@@ -1295,6 +1320,26 @@ export async function ingestWhatsAppWebhook(
 
   const now = new Date().toISOString();
   const turnStartedAt = performance.now();
+  const lifecycleRecorder = createPlatformLifecycleRecorder(db, {
+    traceId: input.inboxEvent ? `inbox:${input.inboxEvent.id}` : `whatsapp:${event.eventId}`,
+    tenantId: input.inboxEvent?.tenantId ?? "neo",
+    domain: "commerce",
+    sourceType: input.inboxEvent ? "inbox_event" : "whatsapp_event",
+    sourceId: input.inboxEvent?.id ?? event.eventId,
+    provider: provider.name,
+  });
+  await lifecycleRecorder.record({
+    eventKey: `whatsapp:${event.eventId}:conversation.requested`,
+    stage: "plan",
+    outcome: "started",
+    occurredAt: now,
+    code: "conversation.requested",
+    metadata: {
+      channel: "whatsapp",
+      messageType: event.messageType,
+      ...(input.scenarioId ? { scenarioId: input.scenarioId } : {}),
+    },
+  });
   const existingSession = await latestWhatsAppSession(db, event.fromPhoneNumber);
   const existingSender = event.forwarded ? await findUserByPhoneNumber(db, event.fromPhoneNumber) : undefined;
   const existingSenderMerchant = existingSender ? await merchantForOwner(db, existingSender.id) : undefined;
@@ -1498,6 +1543,23 @@ export async function ingestWhatsAppWebhook(
   ]);
   decisionTrace.requiresConfirmation = decisionTrace.requiresConfirmation || Boolean(pendingOrderConfirmation) || Boolean(pendingGroupDealConfirmation) || Boolean(pendingOrderRemedyConfirmation) || Boolean(requestedOrderRemedy) || Boolean(pendingPrivacyDeletionConfirmation);
   decisionTrace.confirmationProvided = decisionTrace.confirmationProvided || isExplicitConversationConfirmation(event);
+  await lifecycleRecorder.record({
+    eventKey: `whatsapp:${event.eventId}:conversation.validated`,
+    stage: "policy",
+    outcome: "completed",
+    occurredAt: now,
+    code: "conversation.validated",
+    durationMs: plannerLatencyMs,
+    metadata: {
+      decisionId: decisionTrace.id,
+      intent: route.intent,
+      roleContext: route.roleContext,
+      requiresConfirmation: decisionTrace.requiresConfirmation,
+      confirmationProvided: decisionTrace.confirmationProvided,
+      plannerRecovery: Boolean(plannerRecovery),
+      ...(input.scenarioId ? { scenarioId: input.scenarioId } : {}),
+    },
+  });
 
   try {
     return await db.transaction(async (transaction) => {
@@ -2322,22 +2384,21 @@ export async function ingestWhatsAppWebhook(
       responseComposition = input.assistantGroundedResponseEnabled
         ? composeGroundedHumanSupportResponse({ fact: supportAction.execution.result as HumanSupportActionFact })
         : undefined;
+      const supportOutcome = selectedSupportChannelAdapter.opened({
+        supportCase,
+        state,
+        roleContext: session.roleContext,
+        duplicate: supportAction.value.duplicate,
+        orderNumber: postPurchaseOrder?.orderNumber,
+        subjectType: typedPostPurchaseRequest ? requestedPostPurchaseOperation : undefined,
+        composedBody: responseComposition?.body,
+      });
+      state = supportOutcome.state;
       outboundMessage = await insertOutboundWhatsAppMessage(
         transaction,
         session,
         provider,
-        supportCaseReplyMessage({
-          supportCase,
-          roleContext: session.roleContext,
-          orderNumber: postPurchaseOrder?.orderNumber,
-          body: responseComposition?.body ?? (typedPostPurchaseRequest
-            ? `Your ${postPurchaseRequestLabel(requestedPostPurchaseOperation!)} request for ${postPurchaseOrder?.orderNumber} is recorded under support case ${supportCase.reference}. That request is paused for human review, but your other Neo activity remains available. Neo did not change the delivery address, shipment, or courier booking.`
-            : supportCase.automationScope === "conversation"
-              ? `Your support case ${supportCase.reference} requires review before automated commerce can resume. Only an assigned Neo support person can release this conversation hold.`
-              : supportAction.value.duplicate
-                ? `Your support case ${supportCase.reference} is still open. I added this message for the support person. Support is reviewing it in parallel, and you can keep using Neo.`
-                : `I opened support case ${supportCase.reference}. Support is reviewing it in parallel, and you can keep using Neo.`),
-        }),
+        supportChannelOutcomeMessage(supportOutcome),
         now,
       );
     } else if (supportContinueRequested && openCase) {
@@ -2346,7 +2407,8 @@ export async function ingestWhatsAppWebhook(
       state = session.state;
       nextMetadata = metadata;
       commerceState = previousCommerceState;
-      const prefix = `Support case ${openCase.reference} stays open for the support team. You can continue using Neo now.`;
+      const continueOutcome = selectedSupportChannelAdapter.continued(openCase, state);
+      const prefix = continueOutcome.body;
       const content = hasActiveGreetingWorkflow(session, metadata)
         ? await activeWorkflowGreetingMessage(transaction, { session, user, metadata, prefix, appUrl: input.appUrl, now })
         : roleContext === "seller"
@@ -2530,42 +2592,46 @@ export async function ingestWhatsAppWebhook(
           }, required(input.identityHashSecret, "Conversation action replay attestation key"));
           privacyRequest = privacyAction.value.request;
           completedToolExecutions.push(privacyAction.execution);
-          state = "privacy_request_recorded";
           responseComposition = input.assistantGroundedResponseEnabled
             ? composeGroundedPrivacyDeletionResponse({ fact: privacyAction.execution.result as PrivacyDeletionActionFact })
             : undefined;
+          const recordedOutcome = privacyChannelAdapter.recorded(privacyRequest, responseComposition?.body);
+          state = recordedOutcome.state;
           outboundMessage = await insertOutboundWhatsAppMessage(
             transaction,
             session,
             provider,
-            privacyDeletionStatusMessage(privacyRequest, responseComposition?.body),
+            privacyChannelOutcomeMessage(recordedOutcome),
             now,
           );
         } catch (error) {
           if (!(error instanceof PendingActionError)) throw error;
-          state = "privacy_request_confirmation_invalid";
-          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt("That deletion confirmation is no longer valid. No deletion request was submitted. Send “Delete my Neo data” to review a current request."), now);
+          const invalidOutcome = privacyChannelAdapter.confirmationInvalid();
+          state = invalidOutcome.state;
+          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, privacyChannelOutcomeMessage(invalidOutcome), now);
         }
       } else if (pendingPrivacyDeletionCancellation) {
         try {
           await cancelPendingAction(transaction, { actionId: pendingPrivacyDeletionCancellation.actionId, chatSessionId: session.id, actorUserId: user.id, now });
-          state = "privacy_request_cancelled";
-          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt("Your deletion request was not submitted. No privacy-deletion request was created."), now);
+          const cancelledOutcome = privacyChannelAdapter.cancelled();
+          state = cancelledOutcome.state;
+          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, privacyChannelOutcomeMessage(cancelledOutcome), now);
         } catch (error) {
           if (!(error instanceof PendingActionError)) throw error;
-          state = "privacy_request_confirmation_invalid";
-          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt("That deletion review is no longer available. No new deletion request was submitted."), now);
+          const invalidOutcome = privacyChannelAdapter.reviewInvalid();
+          state = invalidOutcome.state;
+          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, privacyChannelOutcomeMessage(invalidOutcome), now);
         }
       } else {
         privacyRequest = await privacyDeletionRequestForPhone(transaction, event.fromPhoneNumber);
         if (privacyRequest) {
-          state = "privacy_request_status";
-          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, privacyDeletionStatusMessage(privacyRequest), now);
+          const statusOutcome = privacyChannelAdapter.status(privacyRequest);
+          state = statusOutcome.state;
+          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, privacyChannelOutcomeMessage(statusOutcome), now);
         } else if (privacyDeletionStatusRequested) {
-          state = "privacy_request_status_empty";
-          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, interactiveButtons("You do not have a deletion request to track. Nothing was submitted.", [
-            { id: "Delete my Neo data", title: "Start request" },
-          ]), now);
+          const emptyOutcome = privacyChannelAdapter.statusEmpty();
+          state = emptyOutcome.state;
+          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, privacyChannelOutcomeMessage(emptyOutcome), now);
         } else {
           const open = await latestOpenPendingAction<PendingPrivacyDeletionRequestPayload>(transaction, session.id, "request_privacy_deletion");
           const action = open && Date.parse(open.expiresAt) > Date.parse(now)
@@ -2581,8 +2647,9 @@ export async function ingestWhatsAppWebhook(
                 displayedSummary: privacyDeletionReviewBody(),
                 now,
               });
-          state = "privacy_request_confirmation_pending";
-          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, privacyDeletionReviewMessage(action), now);
+          const reviewOutcome = privacyChannelAdapter.review(action);
+          state = reviewOutcome.state;
+          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, privacyChannelOutcomeMessage(reviewOutcome), now);
         }
       }
     } else if (sellerAttentionRequested) {
@@ -3166,6 +3233,7 @@ export async function ingestWhatsAppWebhook(
         plannedBuyerOrders: readPlan.buyerOrderHistoryContext?.orders,
         orderLookupBlocker: readPlan.results.find((result) => result.tool === "get_order_status")?.blocker,
         groundedResponseEnabled: Boolean(input.assistantGroundedResponseEnabled),
+        orderRemedyChannelAdapter: selectedOrderRemedyChannelAdapter,
         now,
       });
       nextMetadata = tracking.buyerReturn === null
@@ -3388,6 +3456,7 @@ export async function ingestWhatsAppWebhook(
         plannerLatencyMs,
         totalLatencyMs: elapsedMilliseconds(turnStartedAt),
         inputTokens: plan.providerUsage?.inputTokens,
+        cachedInputTokens: plan.providerUsage?.cachedInputTokens,
         outputTokens: plan.providerUsage?.outputTokens,
         totalTokens: plan.providerUsage?.totalTokens,
       },
@@ -3479,6 +3548,47 @@ export async function ingestWhatsAppWebhook(
 
     const updatedSession = await getChatSession(transaction, session.id);
     const message = await getMessageEvent(transaction, messageId);
+    const sessionLifecycleRecorder = createPlatformLifecycleRecorder(transaction, {
+      traceId: input.inboxEvent ? `inbox:${input.inboxEvent.id}` : `whatsapp:${event.eventId}`,
+      tenantId: input.inboxEvent?.tenantId ?? "neo",
+      domain: "commerce",
+      sourceType: input.inboxEvent ? "inbox_event" : "whatsapp_event",
+      sourceId: input.inboxEvent?.id ?? event.eventId,
+      provider: provider.name,
+      actorId: user.id,
+      sessionId: updatedSession.id,
+      executionId: decisionTrace.id,
+    });
+    await sessionLifecycleRecorder.record({
+      eventKey: `whatsapp:${event.eventId}:conversation.executed`,
+      stage: "tool",
+      outcome: toolValidation.missing.length === 0 ? "completed" : "blocked",
+      occurredAt: now,
+      code: "conversation.executed",
+      metadata: {
+        decisionId: decisionTrace.id,
+        requiredToolCount: decisionTrace.requiredTools.length,
+        completedToolCount: completedToolExecutions.length,
+        missingToolCount: toolValidation.missing.length,
+        nonExecutedToolCount: toolExecutionResults.filter((execution) => execution.status !== "executed").length,
+        ...(input.scenarioId ? { scenarioId: input.scenarioId } : {}),
+      },
+    });
+    await sessionLifecycleRecorder.record({
+      eventKey: `whatsapp:${event.eventId}:conversation.user-visible`,
+      stage: "response",
+      outcome: outboundMessage ? "completed" : "blocked",
+      occurredAt: now,
+      code: outboundMessage ? "conversation.user_visible" : "conversation.user_visible_missing",
+      durationMs: elapsedMilliseconds(turnStartedAt),
+      metadata: {
+        decisionId: decisionTrace.id,
+        state: updatedSession.state,
+        responseType: outboundMessage?.messageType,
+        failureCount: failureFlags.length,
+        ...(input.scenarioId ? { scenarioId: input.scenarioId } : {}),
+      },
+    });
     return { session: updatedSession, message, duplicate: false, outboundMessage, merchant, store, product, variant, recommendations, selectedRecommendation, order, payment, privacyRequest, supportCase };
     });
   } catch (error) {
@@ -3490,6 +3600,19 @@ export async function ingestWhatsAppWebhook(
       stateSnapshot: planningSession?.metadata ?? {},
       error,
       now,
+    });
+    await lifecycleRecorder.record({
+      eventKey: `whatsapp:${event.eventId}:conversation.failed`,
+      stage: "response",
+      outcome: "failed",
+      occurredAt: now,
+      code: "conversation.failed",
+      durationMs: elapsedMilliseconds(turnStartedAt),
+      metadata: {
+        decisionId: decisionTrace.id,
+        errorType: error instanceof Error ? error.name : "Error",
+        ...(input.scenarioId ? { scenarioId: input.scenarioId } : {}),
+      },
     });
     throw error;
   }
@@ -7288,6 +7411,7 @@ async function advanceOrderTracking(
     plannedBuyerOrders?: BuyerOrderSummary[];
     orderLookupBlocker?: string;
     groundedResponseEnabled: boolean;
+    orderRemedyChannelAdapter: OrderRemedyChannelAdapter;
     now: string;
   },
 ): Promise<{
@@ -7318,9 +7442,10 @@ async function advanceOrderTracking(
         surface: "text",
         body,
       });
+      const channelOutcome = input.orderRemedyChannelAdapter.referenceRequired(responseComposition?.body);
       return {
-        state: "order_tracking_needs_reference",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, trackingReferencePromptMessage(responseComposition?.body), input.now),
+        state: channelOutcome.state,
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, orderRemedyChannelOutcomeMessage(channelOutcome), input.now),
         responseComposition,
       };
     }
@@ -7334,9 +7459,10 @@ async function advanceOrderTracking(
         surface: "text",
         body,
       });
+      const channelOutcome = input.orderRemedyChannelAdapter.accessDenied(responseComposition?.body);
       return {
-        state: "order_tracking_needs_reference",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, trackingAccessRecoveryMessage(responseComposition?.body), input.now),
+        state: channelOutcome.state,
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, orderRemedyChannelOutcomeMessage(channelOutcome), input.now),
         responseComposition,
       };
     }
@@ -7347,7 +7473,7 @@ async function advanceOrderTracking(
       : await buyerOrderRefundEligibility(db, order.id, input.user.id);
     if (!eligibility.eligible) {
       const body = remedyRequest === "request_refund" && ["refund_requested", "refunded"].includes(order.status)
-        ? refundStatusCard(order, payment, order.status === "refunded" ? "complete" : "in progress")
+        ? orderRemedyRefundStatus(order, payment, order.status === "refunded" ? "complete" : "in progress")
         : remedyRequest === "cancel_order"
           ? "This order can’t be cancelled at its current stage. I have not changed the order or payment."
           : `${eligibility.reason} I have not changed the order or payment.`;
@@ -7359,17 +7485,16 @@ async function advanceOrderTracking(
         surface: "text",
         body,
       });
+      const channelOutcome = input.orderRemedyChannelAdapter.notEligible({
+        action: remedyRequest,
+        order,
+        payment,
+        reason: eligibility.reason,
+        composedBody: responseComposition?.body,
+      });
       return {
-        state: "order_remedy_not_eligible",
-        outboundMessage: await insertOutboundWhatsAppMessage(
-          db,
-          input.session,
-          input.provider,
-          remedyRequest === "request_refund" && ["refund_requested", "refunded"].includes(order.status)
-            ? interactiveButtons(responseComposition?.body ?? body, [{ id: `Track order ${order.orderNumber}`, title: "View status" }])
-            : textInputPrompt(responseComposition?.body ?? body),
-          input.now,
-        ),
+        state: channelOutcome.state,
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, orderRemedyChannelOutcomeMessage(channelOutcome), input.now),
         order,
         payment,
         responseComposition,
@@ -7392,7 +7517,7 @@ async function advanceOrderTracking(
             reason,
             expiresAt,
           },
-          displayedSummary: pendingOrderCancellationSummary(order, expiresAt),
+          displayedSummary: orderRemedyCancellationSummary(order, expiresAt),
           now: input.now,
         })
       : await createPendingRefundRequestAction(db, {
@@ -7408,7 +7533,7 @@ async function advanceOrderTracking(
             reason,
             expiresAt,
           },
-          displayedSummary: pendingOrderRefundSummary(order, expiresAt),
+          displayedSummary: orderRemedyRefundSummary(order, expiresAt),
           now: input.now,
         });
     const body = action.displayedSummary;
@@ -7439,9 +7564,10 @@ async function advanceOrderTracking(
       surface: "buttons",
       body,
     });
+    const channelOutcome = input.orderRemedyChannelAdapter.review(action, undefined, responseComposition?.body);
     return {
-      state: "order_remedy_confirmation_pending",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, pendingOrderRemedyMessage(action), input.now),
+      state: channelOutcome.state,
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, orderRemedyChannelOutcomeMessage(channelOutcome), input.now),
       order,
       payment,
       responseComposition,
@@ -7462,15 +7588,10 @@ async function advanceOrderTracking(
         surface: "buttons",
         body: `${prefix}\n\n${openRemedy.displayedSummary}`,
       });
+      const channelOutcome = input.orderRemedyChannelAdapter.review(openRemedy, prefix, responseComposition?.body);
       return {
-        state: "order_remedy_confirmation_pending",
-        outboundMessage: await insertOutboundWhatsAppMessage(
-          db,
-          input.session,
-          input.provider,
-          pendingOrderRemedyMessage(openRemedy, prefix),
-          input.now,
-        ),
+        state: channelOutcome.state,
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, orderRemedyChannelOutcomeMessage(channelOutcome), input.now),
         responseComposition,
       };
     }
@@ -7657,6 +7778,7 @@ async function advancePendingOrderRemedyConfirmation(
     provider: WhatsAppProvider;
     providerMessageId: string;
     groundedResponseEnabled: boolean;
+    orderRemedyChannelAdapter: OrderRemedyChannelAdapter;
     now: string;
   },
   confirmation: { actionId: string; actionType: "cancel_order" | "request_refund"; payloadDigest: string },
@@ -7729,9 +7851,13 @@ async function advancePendingOrderRemedyConfirmation(
         surface: "text",
         body,
       });
+      const channelOutcome = input.orderRemedyChannelAdapter.cancellationCompleted(
+        cancelled.value.order.orderNumber,
+        responseComposition?.body,
+      );
       return {
-        state: "buyer_order_cancelled",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
+        state: channelOutcome.state,
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, orderRemedyChannelOutcomeMessage(channelOutcome), input.now),
         order: cancelled.value.order,
         payment,
         toolExecutions: [cancelled.execution],
@@ -7771,7 +7897,7 @@ async function advancePendingOrderRemedyConfirmation(
     });
     await completePendingAction(db, claimed.id, { orderId: requested.value.order.id, paymentId: requested.value.payment.id }, input.now);
     const payment = await paymentForOrder(db, requested.value.order.id);
-    const body = refundStatusCard(requested.value.order, payment, "open");
+    const body = orderRemedyRefundStatus(requested.value.order, payment, "open");
     const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
       purpose: "refund_request_result",
       groundedFacts: [{ source: "tool", sourceId: "request_refund", kind: "authorized_refund_request", value: requested.execution.result }],
@@ -7780,15 +7906,14 @@ async function advancePendingOrderRemedyConfirmation(
       surface: "text",
       body,
     });
+    const channelOutcome = input.orderRemedyChannelAdapter.refundRequested(
+      requested.value.order,
+      payment,
+      responseComposition?.body,
+    );
     return {
-      state: "buyer_refund_requested",
-      outboundMessage: await insertOutboundWhatsAppMessage(
-        db,
-        input.session,
-        input.provider,
-        interactiveButtons(responseComposition?.body ?? body, [{ id: `Track order ${requested.value.order.orderNumber}`, title: "View status" }]),
-        input.now,
-      ),
+      state: channelOutcome.state,
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, orderRemedyChannelOutcomeMessage(channelOutcome), input.now),
       order: requested.value.order,
       payment,
       toolExecutions: [requested.execution],
@@ -7806,50 +7931,16 @@ async function advancePendingOrderRemedyConfirmation(
       surface: "text",
       body,
     });
+    const channelOutcome = input.orderRemedyChannelAdapter.confirmationInvalid(
+      responseComposition?.body ?? body,
+      Boolean(claimed),
+    );
     return {
-      state: "order_remedy_confirmation_invalid",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
+      state: channelOutcome.state,
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, orderRemedyChannelOutcomeMessage(channelOutcome), input.now),
       responseComposition,
     };
   }
-}
-
-function pendingOrderCancellationSummary(order: OrderRecord, expiresAt: string): string {
-  return [
-    `Cancel order ${order.orderNumber}? We’ll show any refund step after cancellation is confirmed.`,
-    "This unpaid order will release its reserved stock. It cannot cancel a captured payment.",
-    `Confirmation expires ${formatPendingActionExpiry(expiresAt)}. Nothing changes until you use Confirm cancellation below.`,
-  ].join("\n");
-}
-
-function pendingOrderRefundSummary(order: OrderRecord, expiresAt: string): string {
-  return [
-    `Request refund review for ${order.orderNumber} (${formatNaira(order.total)} ${order.currency}).`,
-    "This places the order in refund review and holds payout eligibility. It does not send money or call the payment provider.",
-    `Confirmation expires ${formatPendingActionExpiry(expiresAt)}. Nothing changes until you use Confirm refund below.`,
-  ].join("\n");
-}
-
-function pendingOrderRemedyMessage(
-  action: PendingActionRecord<PendingCancelOrderPayload> | PendingActionRecord<PendingRefundRequestPayload>,
-  prefix?: string,
-): WhatsAppOutboundMessageContent {
-  return interactiveButtons(prefix ? `${prefix}\n\n${action.displayedSummary}` : action.displayedSummary, [
-    { id: pendingOrderRemedyConfirmationId(action), title: action.actionType === "cancel_order" ? "Confirm cancellation" : "Confirm refund" },
-    { id: "Track order", title: action.actionType === "cancel_order" ? "Keep order" : "View status" },
-  ]);
-}
-
-function refundStatusCard(order: OrderRecord, payment: PaymentRecord | undefined, stage: "open" | "in progress" | "complete"): string {
-  const nextUpdateAt = new Date(Date.parse(order.updatedAt) + 48 * 60 * 60 * 1_000).toISOString();
-  return [
-    stage === "complete" ? `Your refund of ${formatNaira(payment?.amount ?? order.total)} is complete.` : stage === "open" ? "Your refund request is open." : "Your refund is in progress.",
-    `Amount: ${formatNaira(payment?.amount ?? order.total)}`,
-    `Stage: ${stage === "complete" ? "Complete" : stage === "open" ? "Review opened" : "Review in progress"}`,
-    "Owner: Neo trust support",
-    ...(stage === "open" ? ["No provider refund or money movement has been initiated."] : []),
-    stage === "complete" ? `Completed: ${formatPendingActionExpiry(order.updatedAt)}` : `Next update: by ${formatPendingActionExpiry(nextUpdateAt)}`,
-  ].join("\n");
 }
 
 async function advanceProductCreation(
@@ -9414,15 +9505,6 @@ function returnIssueChoiceFromMessage(body: string | undefined): DisputeType | u
   return match?.[1]?.toLowerCase() as DisputeType | undefined;
 }
 
-function postPurchaseRequestLabel(requestType: SupportCaseSubjectType): string {
-  return {
-    change_address: "address change",
-    reschedule_delivery: "delivery rescheduling",
-    report_delay: "delivery delay",
-    return_help: "return or refund help",
-  }[requestType];
-}
-
 function supportAutomationStatus(supportCase: SupportCaseRecord): "active" | "paused" {
   return supportCase.automationScope === "conversation" ? "paused" : "active";
 }
@@ -9435,28 +9517,6 @@ function supportExpectedHandling(
     : supportCase.automationScope === "subject"
       ? "subject_review_required"
       : "support_review_in_parallel";
-}
-
-function supportCaseReplyMessage(input: {
-  supportCase: SupportCaseRecord;
-  roleContext: string;
-  body: string;
-  orderNumber?: string;
-}): WhatsAppOutboundMessageContent {
-  if (input.supportCase.automationScope === "conversation") return textInputPrompt(input.body);
-  if (input.roleContext === "seller") {
-    return interactiveButtons(input.body, [
-      { id: "Continue current task", title: "Continue task" },
-      { id: "Support status", title: "Support status" },
-    ]);
-  }
-  return interactiveButtons(input.body, [
-    ...(input.orderNumber
-      ? [{ id: `Track order ${input.orderNumber}`, title: "Track order" }]
-      : [{ id: "Track order", title: "Track order" }]),
-    { id: "Shop products", title: "Shop products" },
-    { id: "Support status", title: "Support status" },
-  ]);
 }
 
 function selectBuyerOrderForPostPurchase(orders: BuyerOrderSummary[], preferredOrderId?: string, preferredOrderNumber?: string): BuyerOrderSummary | undefined {
@@ -11704,10 +11764,11 @@ function openAiPlannerUsage(payload: unknown): ConversationPlan["providerUsage"]
   const usage = recordValue(recordValue(payload)?.usage);
   if (!usage) return undefined;
   const inputTokens = positiveInteger(numberValue(usage.input_tokens));
+  const cachedInputTokens = positiveInteger(numberValue(recordValue(usage.input_tokens_details)?.cached_tokens));
   const outputTokens = positiveInteger(numberValue(usage.output_tokens));
   const totalTokens = positiveInteger(numberValue(usage.total_tokens));
-  if (inputTokens === undefined && outputTokens === undefined && totalTokens === undefined) return undefined;
-  return { inputTokens, outputTokens, totalTokens };
+  if (inputTokens === undefined && cachedInputTokens === undefined && outputTokens === undefined && totalTokens === undefined) return undefined;
+  return { inputTokens, cachedInputTokens, outputTokens, totalTokens };
 }
 
 function elapsedMilliseconds(startedAt: number): number {
@@ -14051,35 +14112,22 @@ function privacyDeletionActionFact(
   };
 }
 
-function privacyDeletionReviewBody(): string {
-  return "Review your deletion request:\n\n• Neo will assess your account, profile, conversations, private uploads, provider records, and eligible personal data.\n• Some transaction, dispute, fraud-prevention, audit, or legal records may need to be retained.\n\nNothing is submitted until you tap Confirm request.";
+function privacyChannelOutcomeMessage(outcome: PrivacyChannelOutcome): WhatsAppOutboundMessageContent {
+  return outcome.actions.length > 0
+    ? interactiveButtons(outcome.body, outcome.actions)
+    : textInputPrompt(outcome.body);
 }
 
-function privacyDeletionReviewMessage(action: PendingActionRecord<PendingPrivacyDeletionRequestPayload>): WhatsAppOutboundMessageContent {
-  return interactiveButtons(privacyDeletionReviewBody(), [
-    { id: pendingPrivacyDeletionConfirmationId(action), title: "Confirm request" },
-    { id: pendingPrivacyDeletionCancellationId(action), title: "Cancel" },
-  ]);
+function supportChannelOutcomeMessage(outcome: SupportChannelOutcome): WhatsAppOutboundMessageContent {
+  return outcome.actions.length > 0
+    ? interactiveButtons(outcome.body, outcome.actions)
+    : textInputPrompt(outcome.body);
 }
 
-function privacyDeletionStatusMessage(request: PrivacyRequestRecord, recordedBody?: string): WhatsAppOutboundMessageContent {
-  const nextUpdate = new Intl.DateTimeFormat("en-NG", {
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-    hour: "numeric",
-    minute: "2-digit",
-    timeZone: "Africa/Lagos",
-  }).format(new Date(Date.parse(request.requestedAt) + 30 * 24 * 60 * 60 * 1_000));
-  const status = (() => {
-    if (request.status === "completed") return `Your deletion request is complete.\nReference: ${request.confirmationCode}\nProgress: Received ✓ · Reviewed ✓ · Complete ✓`;
-    if (request.status === "rejected") return `Your deletion request review is closed.\nReference: ${request.confirmationCode}\nProgress: Received ✓ · Reviewed ✓ · Closed`;
-    if (request.status === "fulfilment_blocked") return `Your request is still in progress.\nReference: ${request.confirmationCode}\nProgress: Received ✓ · Reviewed ✓ · Fulfilment blocked\nNext update: by ${nextUpdate}`;
-    if (request.status === "in_review") return `Your request is still in progress.\nReference: ${request.confirmationCode}\nProgress: Received ✓ · Review in progress · Deletion pending\nNext update: by ${nextUpdate}`;
-    return `We’ve received your deletion request.\nReference: ${request.confirmationCode}\nProgress: Received ✓ · Review pending · Deletion pending\nNext update: by ${nextUpdate}`;
-  })();
-  const body = recordedBody ? `${recordedBody}\n\n${status}` : status;
-  return interactiveButtons(body, [{ id: "View privacy status", title: "View status" }]);
+function orderRemedyChannelOutcomeMessage(outcome: OrderRemedyChannelOutcome): WhatsAppOutboundMessageContent {
+  return outcome.actions.length > 0
+    ? interactiveButtons(outcome.body, outcome.actions)
+    : textInputPrompt(outcome.body);
 }
 
 function responseBodyForContent(content: WhatsAppOutboundMessageContent): string {

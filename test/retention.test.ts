@@ -274,6 +274,10 @@ test("completed privacy review deletes saved intent and notification state while
   await withRetentionFixture(async (db, fixture) => {
     await saveBuyerIntent(db, { buyerId: fixture.buyerId, intentType: "search", query: "red shoes", constraints: { maxPrice: 50000 } });
     await setBuyerNotificationConsent(db, { buyerId: fixture.buyerId, purpose: "saved_search_match", granted: true, templateName: "neo_search_v1", templateVersion: "1" });
+    const evidenceBefore = Number((await db.queryOne<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM commerce_retention_events WHERE actor_user_id = $1",
+      [fixture.buyerId],
+    ))?.count);
     const request = await createPrivacyDeletionRequest(db, { userId: fixture.buyerId, phoneNumber: fixture.buyerPhone });
     const admin = await createUser(db, { phoneNumber: uniquePhone("9"), roles: ["ops_admin"] });
     const review = await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id }, requestId: request.request.id, status: "completed", notes: "Retention state removed; regulated commerce records retained." });
@@ -281,7 +285,8 @@ test("completed privacy review deletes saved intent and notification state while
     assert.equal(review.fulfilmentAssessment?.outcome, "blocked");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_saved_intents WHERE buyer_id = $1", [fixture.buyerId]))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_notification_consents WHERE buyer_id = $1", [fixture.buyerId]))?.count, 0);
-    assert.ok(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM commerce_retention_events WHERE actor_user_id = $1", [fixture.buyerId]))?.count) >= 2);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM commerce_retention_events WHERE actor_user_id = $1", [fixture.buyerId]))?.count, 0);
+    assert.ok(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM commerce_retention_events WHERE actor_user_id IS NULL"))?.count) >= evidenceBefore);
   });
 });
 

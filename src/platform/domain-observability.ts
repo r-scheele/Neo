@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../db";
 import type { VersionedContractId } from "./domain-tools";
@@ -6,12 +6,14 @@ import type { VersionedContractId } from "./domain-tools";
 export const DOMAIN_TELEMETRY_REGISTRATION_SCHEMA_VERSION = "neo-domain-telemetry-registration-v1" as const;
 export const DOMAIN_EVALUATION_REGISTRATION_SCHEMA_VERSION = "neo-domain-evaluation-registration-v1" as const;
 export const PLATFORM_LIFECYCLE_EVENT_VERSION = "neo-platform-lifecycle-event-v1" as const;
+export const PLATFORM_LIFECYCLE_METADATA_VERSION = "neo-platform-lifecycle-metadata-v1" as const;
 
-export type PlatformLifecycleStage = "plan" | "goal" | "policy" | "read" | "tool" | "action" | "transition" | "response" | "persistence" | "replay" | "provider";
+export type PlatformLifecycleStage = "plan" | "goal" | "policy" | "read" | "tool" | "action" | "transition" | "response" | "persistence" | "replay" | "queue" | "provider";
 export type PlatformLifecycleOutcome = "started" | "completed" | "blocked" | "failed";
 
 export type PlatformLifecycleEvent = {
   version: typeof PLATFORM_LIFECYCLE_EVENT_VERSION;
+  eventKey?: string;
   traceId: string;
   tenantId: string;
   domain: string;
@@ -23,6 +25,34 @@ export type PlatformLifecycleEvent = {
   sessionId?: string;
   executionId?: string;
   code?: string;
+  sourceType?: string;
+  sourceId?: string;
+  provider?: string;
+  metadata?: Record<string, unknown>;
+};
+
+export type PlatformLifecycleRecorder = {
+  record(input: {
+    eventKey: string;
+    stage: PlatformLifecycleStage;
+    outcome: PlatformLifecycleOutcome;
+    occurredAt: string;
+    durationMs?: number;
+    code?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<PlatformLifecycleEvent>;
+};
+
+export type PlatformLifecycleRecorderBinding = {
+  traceId: string;
+  tenantId: string;
+  domain: string;
+  sourceType: string;
+  sourceId: string;
+  actorId?: string;
+  sessionId?: string;
+  executionId?: string;
+  provider?: string;
 };
 
 export type DomainTelemetryRegistration<TDomain extends string, TMetric extends string> = {
@@ -74,7 +104,22 @@ export function lifecycleEvent(input: Omit<PlatformLifecycleEvent, "version">): 
   if (!input.traceId.trim() || !input.tenantId.trim() || !input.domain.trim() || !Number.isFinite(Date.parse(input.occurredAt))) {
     throw new PlatformDomainObservabilityError("invalid_registration", "Lifecycle correlation and timestamp are required.");
   }
-  return { version: PLATFORM_LIFECYCLE_EVENT_VERSION, ...input };
+  if (input.eventKey !== undefined && !input.eventKey.trim()) {
+    throw new PlatformDomainObservabilityError("invalid_registration", "Lifecycle event key must be non-empty when supplied.");
+  }
+  if ((input.sourceType === undefined) !== (input.sourceId === undefined)) {
+    throw new PlatformDomainObservabilityError("invalid_registration", "Lifecycle source type and source ID must be supplied together.");
+  }
+  if (input.durationMs !== undefined && (!Number.isFinite(input.durationMs) || input.durationMs < 0)) {
+    throw new PlatformDomainObservabilityError("invalid_registration", "Lifecycle duration must be a non-negative finite number.");
+  }
+  return {
+    version: PLATFORM_LIFECYCLE_EVENT_VERSION,
+    ...input,
+    ...(input.durationMs !== undefined ? { durationMs: Math.round(input.durationMs) } : {}),
+    ...(input.actorId ? { actorId: redactLifecycleIdentifier(input.actorId) } : {}),
+    ...(input.metadata ? { metadata: redactLifecycleMetadata(input.metadata) } : {}),
+  };
 }
 
 export function domainMetric<TDomain extends string, TMetric extends string>(
@@ -132,15 +177,42 @@ export function runRegisteredDomainEvaluation(directory: DomainEvaluationDirecto
   return dispatcher.run();
 }
 
+export function createPlatformLifecycleRecorder(
+  db: AppDatabase,
+  binding: PlatformLifecycleRecorderBinding,
+): PlatformLifecycleRecorder {
+  if (![binding.traceId, binding.tenantId, binding.domain, binding.sourceType, binding.sourceId].every((value) => value.trim())) {
+    throw new PlatformDomainObservabilityError("invalid_registration", "Lifecycle recorder requires exact trace, tenant, domain, and source bindings.");
+  }
+  return {
+    async record(input) {
+      const event = lifecycleEvent({
+        ...binding,
+        ...input,
+      });
+      await recordPlatformLifecycleEvent(db, event);
+      return event;
+    },
+  };
+}
+
 export async function recordPlatformLifecycleEvent(db: AppDatabase, event: PlatformLifecycleEvent): Promise<void> {
   const { version: _version, ...input } = event;
-  lifecycleEvent(input);
+  const normalized = lifecycleEvent(input);
+  const eventKey = normalized.eventKey ?? deterministicLifecycleEventKey(normalized);
+  const metadataJson = canonicalJson(normalized.metadata ?? {});
   await db.execute(
     `INSERT INTO platform_lifecycle_events (
-       id, trace_id, tenant_id, domain, stage, outcome, actor_id, session_id, execution_id, code, duration_ms, occurred_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-    [randomUUID(), event.traceId, event.tenantId, event.domain, event.stage, event.outcome, event.actorId ?? null,
-      event.sessionId ?? null, event.executionId ?? null, event.code ?? null, event.durationMs ?? null, event.occurredAt],
+       id, event_key, schema_version, trace_id, tenant_id, domain, stage, outcome,
+       actor_id, session_id, execution_id, code, duration_ms, source_type, source_id,
+       provider, metadata_schema_version, metadata_json, occurred_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+     ON CONFLICT(tenant_id, domain, event_key) DO NOTHING`,
+    [randomUUID(), eventKey, normalized.version, normalized.traceId, normalized.tenantId, normalized.domain,
+      normalized.stage, normalized.outcome, normalized.actorId ?? null, normalized.sessionId ?? null,
+      normalized.executionId ?? null, normalized.code ?? null, normalized.durationMs ?? null,
+      normalized.sourceType ?? null, normalized.sourceId ?? null, normalized.provider ?? null,
+      PLATFORM_LIFECYCLE_METADATA_VERSION, metadataJson, normalized.occurredAt],
   );
 }
 
@@ -150,4 +222,74 @@ export async function recordPlatformLifecycleEvents(db: AppDatabase, events: rea
 
 function isVersion(value: string): value is VersionedContractId {
   return /^[a-z][a-z0-9-]*-v[1-9][0-9]*$/.test(value);
+}
+
+function deterministicLifecycleEventKey(event: PlatformLifecycleEvent): string {
+  const { version: _version, eventKey: _eventKey, ...identity } = event;
+  return `event:${createHash("sha256").update(canonicalJson(identity)).digest("hex")}`;
+}
+
+function redactLifecycleIdentifier(value: string): string {
+  if (looksLikeEmail(value)) return `[redacted-email:${shortDigest(value)}]`;
+  if (looksLikePhone(value)) return `[redacted-phone:${shortDigest(value)}]`;
+  return value;
+}
+
+function redactLifecycleMetadata(value: Record<string, unknown>): Record<string, unknown> {
+  return redactLifecycleValue(value, new WeakSet()) as Record<string, unknown>;
+}
+
+function redactLifecycleValue(value: unknown, seen: WeakSet<object>, key = ""): unknown {
+  if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number") return value;
+  if (typeof value === "string") {
+    if (isSensitiveLifecycleKey(key)) return `[redacted-${redactionLabel(key)}]`;
+    if (looksLikeEmail(value)) return "[redacted-email]";
+    if (looksLikePhone(value)) return "[redacted-phone]";
+    if (/\b(?:bearer|basic)\s+[a-z0-9._~+/=-]+/i.test(value)) return "[redacted-authorization]";
+    return value.length <= 300 ? value : `${value.slice(0, 297)}...`;
+  }
+  if (typeof value !== "object") return String(value);
+  if (seen.has(value)) return "[redacted-circular]";
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((item) => redactLifecycleValue(item, seen, key));
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([childKey, childValue]) => [
+    childKey,
+    isSensitiveLifecycleKey(childKey)
+      ? `[redacted-${redactionLabel(childKey)}]`
+      : redactLifecycleValue(childValue, seen, childKey),
+  ]));
+}
+
+function isSensitiveLifecycleKey(key: string): boolean {
+  return /(?:authorization|cookie|token|secret|password|phone|email|address|account|nin|bvn|body|message|media|payload|response)/i.test(key);
+}
+
+function redactionLabel(key: string): string {
+  return key.replaceAll(/[^a-z0-9]+/gi, "-").replaceAll(/^-|-$/g, "").toLowerCase() || "value";
+}
+
+function looksLikeEmail(value: string): boolean {
+  return /\b[^\s@]+@[^\s@]+\.[^\s@]+\b/.test(value);
+}
+
+function looksLikePhone(value: string): boolean {
+  return /(?:^|\D)\+?[0-9][0-9 ()-]{8,}[0-9](?:\D|$)/.test(value.trim());
+}
+
+function shortDigest(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 12);
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(sortJson(value));
+}
+
+function sortJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortJson);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, child]) => [key, sortJson(child)]));
+  }
+  return value;
 }

@@ -1,0 +1,57 @@
+name: Operations Convergence Scan
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: operations-convergence-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: Detect and contain incomplete provider effects
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: operations-convergence
+    env:
+      DATABASE_URL: ${{ secrets.OPERATIONS_DATABASE_URL }}
+      OPERATIONS_OWNER_ADMIN_ID: ${{ vars.OPERATIONS_OWNER_ADMIN_ID }}
+      OPERATIONS_SCAN_MODE: ${{ vars.OPERATIONS_SCAN_MODE }}
+
+    steps:
+      - name: Validate protected scanner configuration
+        run: |
+          node <<'NODE'
+          if (!process.env.DATABASE_URL?.trim()) throw new Error("The protected operations database target is required.");
+          if (!process.env.OPERATIONS_OWNER_ADMIN_ID?.trim()) throw new Error("An operations owner is required.");
+          if (!["shadow", "blocking"].includes(process.env.OPERATIONS_SCAN_MODE)) {
+            throw new Error("OPERATIONS_SCAN_MODE must be explicitly set to shadow or blocking.");
+          }
+          NODE
+
+      - name: Check out the registered scanner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.4.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install exact dependencies
+        run: npm ci
+
+      - name: Run one idempotent convergence scan
+        run: >-
+          npm run operations:convergence:scan --
+          --owner=${OPERATIONS_OWNER_ADMIN_ID}
+          --key=github:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}
+          --mode=${OPERATIONS_SCAN_MODE}

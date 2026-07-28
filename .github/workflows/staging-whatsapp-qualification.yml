@@ -1,0 +1,154 @@
+name: WhatsApp Staging Qualification
+
+run-name: WhatsApp staging qualification / ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: whatsapp-staging-qualification
+  cancel-in-progress: false
+
+jobs:
+  qualify-whatsapp-staging:
+    name: Qualify exact deployed WhatsApp candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: staging-qualification
+    env:
+      QUALIFICATION_ALLOWED_REF: ${{ vars.QUALIFICATION_ALLOWED_REF }}
+      QUALIFICATION_COMMIT_SHA: ${{ vars.QUALIFICATION_COMMIT_SHA }}
+      WHATSAPP_E2E_BASE_URL: ${{ vars.QUALIFICATION_STAGING_BASE_URL }}
+      WHATSAPP_E2E_QUALIFICATION_RUN_ID: ${{ vars.QUALIFICATION_RUN_UUID }}
+      WHATSAPP_E2E_EXPECTED_RELEASE: ${{ vars.QUALIFICATION_APPLICATION_RELEASE }}
+      WHATSAPP_E2E_EXPECTED_COMMIT_SHA: ${{ github.sha }}
+      WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST: ${{ vars.QUALIFICATION_IMAGE_DIGEST }}
+      WHATSAPP_E2E_QUERY: ${{ vars.QUALIFICATION_PRODUCT_QUERY }}
+      WHATSAPP_E2E_EVIDENCE_PATH: artifacts/whatsapp-staging-e2e/evidence.json
+      WHATSAPP_E2E_RESET_TEST_CONVERSATION: "true"
+      WHATSAPP_E2E_ATTESTATION_KEY_ID: ${{ vars.QUALIFICATION_ATTESTATION_KEY_ID }}
+      WHATSAPP_E2E_ATTESTATION_PRIVATE_KEY: ${{ secrets.QUALIFICATION_ATTESTATION_PRIVATE_KEY }}
+      WHATSAPP_E2E_PRODUCTION_WABA_ID: ${{ vars.PRODUCTION_WABA_ID }}
+      WHATSAPP_E2E_PRODUCTION_PHONE_NUMBER_ID: ${{ vars.PRODUCTION_PHONE_NUMBER_ID }}
+      WHATSAPP_E2E_PRODUCTION_FLOW_ID: ${{ vars.PRODUCTION_BUYER_CHECKOUT_FLOW_ID }}
+      STAGING_QUALIFICATION_ENV_FILE: ${{ secrets.STAGING_QUALIFICATION_ENV_FILE }}
+
+    steps:
+      - name: Validate protected qualification coordinates
+        run: |
+          node <<'NODE'
+          const required = [
+            "QUALIFICATION_ALLOWED_REF",
+            "QUALIFICATION_COMMIT_SHA",
+            "WHATSAPP_E2E_BASE_URL",
+            "WHATSAPP_E2E_QUALIFICATION_RUN_ID",
+            "WHATSAPP_E2E_EXPECTED_RELEASE",
+            "WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST",
+            "WHATSAPP_E2E_QUERY",
+            "WHATSAPP_E2E_ATTESTATION_KEY_ID",
+            "WHATSAPP_E2E_ATTESTATION_PRIVATE_KEY",
+            "WHATSAPP_E2E_PRODUCTION_WABA_ID",
+            "WHATSAPP_E2E_PRODUCTION_PHONE_NUMBER_ID",
+            "WHATSAPP_E2E_PRODUCTION_FLOW_ID",
+            "STAGING_QUALIFICATION_ENV_FILE",
+          ];
+          for (const name of required) {
+            if (!process.env[name]?.trim()) throw new Error(`Protected qualification input ${name} is required.`);
+          }
+          if (process.env.GITHUB_REF !== process.env.QUALIFICATION_ALLOWED_REF) {
+            throw new Error("Qualification must run from the independently protected full Git ref.");
+          }
+          if (process.env.GITHUB_SHA.toLowerCase() !== process.env.QUALIFICATION_COMMIT_SHA.toLowerCase()) {
+            throw new Error("The workflow commit does not match the independently protected candidate commit.");
+          }
+          if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(process.env.GITHUB_SHA.toLowerCase())) {
+            throw new Error("The candidate commit must be a full Git SHA.");
+          }
+          if (!/^sha256:[a-f0-9]{64}$/.test(process.env.WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST)) {
+            throw new Error("The deployed candidate must be identified by an immutable image digest.");
+          }
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+            process.env.WHATSAPP_E2E_QUALIFICATION_RUN_ID,
+          )) {
+            throw new Error("The protected qualification run UUID is invalid.");
+          }
+          const endpoint = new URL(process.env.WHATSAPP_E2E_BASE_URL);
+          if (endpoint.protocol !== "https:"
+            || !/(?:^|[.-])(?:staging|stage|preprod|sandbox|test)(?:[.-]|$)/i.test(endpoint.hostname)) {
+            throw new Error("Qualification requires an explicit staging HTTPS endpoint.");
+          }
+          NODE
+
+      - name: Check out the exact candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prove the checkout matches the protected candidate
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require("node:child_process");
+          const actual = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim().toLowerCase();
+          if (actual !== process.env.QUALIFICATION_COMMIT_SHA.toLowerCase()) {
+            throw new Error("The checked-out commit does not match the protected qualification target.");
+          }
+          NODE
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.4.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install exact candidate dependencies
+        run: npm ci
+
+      - name: Materialize the protected staging runtime configuration
+        run: |
+          node <<'NODE'
+          const { writeFileSync } = require("node:fs");
+          const value = process.env.STAGING_QUALIFICATION_ENV_FILE;
+          if (!value || value.length > 100_000 || value.includes("\0")) {
+            throw new Error("The protected staging runtime configuration is missing or invalid.");
+          }
+          writeFileSync(".env", value.endsWith("\n") ? value : `${value}\n`, { mode: 0o600 });
+          NODE
+
+      - name: Qualify the deployed staging journey and sign the evidence
+        run: npm run e2e:staging:whatsapp
+
+      - name: Validate the bounded signed evidence file
+        run: |
+          node <<'NODE'
+          const { lstatSync } = require("node:fs");
+          const stat = lstatSync(process.env.WHATSAPP_E2E_EVIDENCE_PATH);
+          if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 100 || stat.size > 2_000_000) {
+            throw new Error("Qualification must produce one bounded regular JSON evidence file.");
+          }
+          NODE
+
+      - name: Upload the fixed qualification artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: neo-whatsapp-staging-e2e-v2
+          path: artifacts/whatsapp-staging-e2e/evidence.json
+          if-no-files-found: error
+          retention-days: 2
+          overwrite: false
+
+      - name: Record qualification coordinates
+        run: |
+          {
+            echo "## WhatsApp staging qualification passed"
+            echo
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Image: \`${WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST}\`"
+            echo "- Qualification run UUID: \`${WHATSAPP_E2E_QUALIFICATION_RUN_ID}\`"
+            echo "- Artifact: \`neo-whatsapp-staging-e2e-v2\`"
+            echo
+            echo "This evidence qualifies only the exact signed staging target. It performs no production deployment."
+          } >> "${GITHUB_STEP_SUMMARY}"

@@ -35,22 +35,19 @@ Missing or stale operational evidence must demote a claim to unproven. It must n
 | Existing-shop Meta catalog import | Implemented behind a default-off flag and locally verified; dashboard configuration `1671725677268378` binds the required business, catalog, and WhatsApp-management permissions; Neo is classified as a Tech Provider and its business portfolio is verified | App Review draft `2190892204977091` remains unsubmitted pending access verification, required API test calls, screencasts, data-handling answers, and reviewer instructions. The app remains unpublished; deployed configuration, production authorization, physical-device evidence, credential rotation, and exact-target provider certification remain separate. |
 | Settlement and immutable ledger | Implemented and locally verified | Accounting capability does not itself move money. |
 | Refund and payout execution | Implemented behind kill switches | Requires funded, enabled, certified, reconciled target; sandbox proves no real movement. |
-| Privacy intake and completion guard | Implemented and locally verified | Full deletion, anonymisation, legal hold, and provider fulfilment remain open. |
+| Privacy intake and completion guard | Registered local deletion/anonymisation, legal-hold orchestration, provider evidence gating and postconditions are implemented and locally verified | External provider fulfilment evidence and protected destructive-executor activation remain open. |
 | Retention features | Implemented behind independent flags | Alerts/personalisation need privacy, consent, template, target, opt-out, and reconciliation gates. |
-| Platform replay and quality loop | Runtime-wired for supported WhatsApp routes | Production-wide lifecycle telemetry and general outcome SLOs remain incomplete. |
-| Public engineering documentation | Generated and structurally validated | Capability truth is not yet generated from one shared registry. |
+| Platform replay and quality loop | Runtime-wired for supported WhatsApp, privacy and queue paths, with exact persona drivers and observe-only outcome funnels | Reviewed production baselines and external alert delivery remain incomplete. |
+| Public engineering documentation | Generated and structurally validated against the conservative capability registry | Deployment observations and exact-target certifications remain external inputs. |
 
 ## The current reliability programme
 
-The latest systemic audit identified eight cross-cutting slices. SPR-00, the fail-closed privacy terminal-state containment, is complete. The remaining direction is:
+The latest systemic audit tracks SPR-00 through SPR-10. SPR-00 and the currently scoped repository work for SPR-01 through SPR-09 are complete; SPR-10 is a bounded strangler programme. The remaining direction is:
 
-1. SPR-01: execute and prove cross-domain privacy fulfilment.
-2. SPR-02: bind each journey outcome to exact executable scenarios and assertions.
-3. SPR-03: emit durable lifecycle and recovery telemetry from real journeys.
-4. SPR-04: create one capability and deployment-profile truth registry.
-5. SPR-05: close exact-target operational evidence.
-6. SPR-06: add continuous financial and provider scanners.
-7. SPR-07: extract journey adapters behind outcome and parity contracts.
+1. Configure and execute the protected SPR-04 staging issuer for one immutable non-production target.
+2. Close SPR-05 exact-target drills, device evidence, approvals and owned-case snapshots one capability at a time.
+3. Activate and observe the protected SPR-06 convergence schedule before promoting blocking modes.
+4. Continue SPR-10 one high-change route at a time behind the shared outcome and parity contract.
 
 These slices add enforceable proof around the current architecture. They do not replace the deterministic commerce core.
 
