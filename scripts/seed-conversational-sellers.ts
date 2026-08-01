@@ -93,7 +93,23 @@ async function seedSeller(db: AppDatabase, planner: ConversationPlanner, seller:
       throw new Error(`${product.id} draft ended in ${draft.session.state}.`);
     }
 
-    const published = await ingestWithRetry(db, planner, seller, `${product.id}-publish`, "publish", "interactive", undefined, appUrl);
+    const publicationReview = await ingestWithRetry(db, planner, seller, `${product.id}-publish`, "publish", "interactive", undefined, appUrl);
+    const publicationButtons = (publicationReview.outboundMessage?.rawPayload as {
+      interactive?: { buttons?: Array<{ id: string; title: string }> };
+    } | undefined)?.interactive?.buttons ?? [];
+    const publicationConfirmation = publicationButtons.find((button) => button.title === "Confirm publish");
+    if (!publicationConfirmation) throw new Error(`${product.id} did not produce a Confirm publish action.`);
+
+    const published = await ingestWithRetry(
+      db,
+      planner,
+      seller,
+      `${product.id}-publish-confirm`,
+      publicationConfirmation.id,
+      "interactive",
+      undefined,
+      appUrl,
+    );
     if (published.session.state !== "product_creation_published" || published.product?.title !== product.title || published.product.images[0] !== mediaUrl) {
       throw new Error(`${product.id} did not publish through the expected conversational flow.`);
     }
