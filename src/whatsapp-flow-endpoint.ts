@@ -148,7 +148,10 @@ function validateEndpointRequest(value: unknown): WhatsAppFlowEndpointRequest {
     ? undefined
     : versionMissing && (action === "INIT" || action === "ping")
       ? "3.0"
-      : requiredString(value.version, "version");
+      : requiredString(
+        value.version,
+        `version for ${action} request${data ? ` with data fields [${Object.keys(data).sort().join(", ")}]` : ""}`,
+      );
   const screen = typeof value.screen === "string" && !value.screen.trim()
     ? undefined
     : value.screen === undefined

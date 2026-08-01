@@ -135,6 +135,7 @@ test("WhatsApp Flow endpoint accepts Meta client-error notifications before stri
       { ...envelope, encrypted_flow_data: invalidExchange.toString("base64") },
       privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
     ),
-    (error) => error instanceof WhatsAppFlowEndpointError && /version is required/i.test(error.message),
+    (error) => error instanceof WhatsAppFlowEndpointError
+      && /version for data_exchange request with data fields \[\] is required/i.test(error.message),
   );
 });
