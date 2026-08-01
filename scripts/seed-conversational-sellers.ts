@@ -93,7 +93,7 @@ async function seedSeller(db: AppDatabase, planner: ConversationPlanner, seller:
       throw new Error(`${product.id} draft ended in ${draft.session.state}.`);
     }
 
-    const publicationReview = await ingestWithRetry(db, planner, seller, `${product.id}-publish`, "publish", "interactive", undefined, appUrl);
+    const publicationReview = await ingestWithRetry(db, planner, seller, `${product.id}-publish-review-v2`, "publish", "interactive", undefined, appUrl);
     const publicationButtons = (publicationReview.outboundMessage?.rawPayload as {
       interactive?: { buttons?: Array<{ id: string; title: string }> };
     } | undefined)?.interactive?.buttons ?? [];
