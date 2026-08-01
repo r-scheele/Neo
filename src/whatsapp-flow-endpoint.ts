@@ -143,7 +143,7 @@ function validateEndpointRequest(value: unknown): WhatsAppFlowEndpointRequest {
   if (value.data !== undefined && !isRecord(value.data)) throw new WhatsAppFlowEndpointError(400, "WhatsApp Flow data must be an object.");
   const data = value.data as Record<string, unknown> | undefined;
   const clientError = Boolean(data && (Object.hasOwn(data, "error") || Object.hasOwn(data, "error_message")));
-  const versionMissing = value.version === undefined || (typeof value.version === "string" && !value.version.trim());
+  const versionMissing = typeof value.version !== "string" || !value.version.trim();
   const version = versionMissing && clientError
     ? undefined
     : versionMissing && (action === "INIT" || action === "ping")
