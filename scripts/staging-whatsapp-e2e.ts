@@ -441,14 +441,14 @@ async function driveBuyerCheckout(baseUrl: URL, env: RuntimeEnv, asset: FlowAsse
       payload = { offer_id: required(textValue(data.offer_id), "DETAIL offer_id") };
     } else if (screen === "SHOP") {
       payload = { shop_id: firstOptionId(data.shops, "shop") };
-    } else if (screen === "PRODUCTS") {
+    } else if (screen === "PRODUCTS" || screen === "PRODUCTS_ENTRY") {
       const products = arrayRecords(data.products);
       payload = products.some((product) => product.id === "continue_to_cart")
         ? { product_variant_id: "continue_to_cart" }
         : { product_variant_id: required(textValue(products[0]?.id), "product option"), quantity: 1 };
     } else if (screen === "CART") {
       payload = { cart_action: "checkout" };
-    } else if (screen === "ADDRESS") {
+    } else if (screen === "ADDRESS" || screen === "ADDRESS_ENTRY") {
       payload = {
         recipient_name: "Neo Staging Buyer",
         line1: "1 Admiralty Way",

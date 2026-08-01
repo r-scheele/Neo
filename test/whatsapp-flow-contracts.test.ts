@@ -108,22 +108,32 @@ test("buyer-checkout Meta asset matches the signed dynamic runtime contract", ()
     version: string;
     data_api_version: string;
     routing_model: Record<string, string[]>;
-    screens: Array<{ id: string; terminal?: boolean; layout: { children: Array<Record<string, unknown>> } }>;
+    screens: Array<{ id: string; title?: string; terminal?: boolean; data?: Record<string, unknown>; layout: { children: Array<Record<string, unknown>> } }>;
   };
   assert.equal(BUYER_CHECKOUT_FLOW_CONTRACT.version, BUYER_CHECKOUT_FLOW_VERSION);
-  assert.equal(BUYER_CHECKOUT_FLOW_CONTRACT.startScreen, "OFFERS");
+  assert.equal(BUYER_CHECKOUT_FLOW_CONTRACT.startScreen, "FILTERS");
   assert.equal(BUYER_CHECKOUT_FLOW_CONTRACT.tokenTtlSeconds, 1_800);
   assert.equal(asset.version, "7.2");
   assert.equal(asset.data_api_version, "3.0");
   assert.deepEqual(asset.screens.map((screen) => screen.id), [...BUYER_CHECKOUT_FLOW_SCREENS]);
-  assert.deepEqual(BUYER_CHECKOUT_FLOW_SCREENS, ["FILTERS", "OFFERS", "COMPARE", "DETAIL", "SHOP", "PRODUCTS", "CART", "ADDRESS", "DELIVERY", "PAYMENT", "REVIEW"]);
+  assert.deepEqual(BUYER_CHECKOUT_FLOW_SCREENS, ["FILTERS", "OFFERS", "COMPARE", "DETAIL", "SHOP", "PRODUCTS_ENTRY", "PRODUCTS", "CART", "ADDRESS_ENTRY", "ADDRESS", "DELIVERY", "PAYMENT", "REVIEW"]);
   assert.deepEqual(Object.keys(asset.routing_model), [...BUYER_CHECKOUT_FLOW_SCREENS]);
   const screenIndex = new Map(asset.screens.map((screen, index) => [screen.id, index]));
+  const incomingScreens = new Set(Object.values(asset.routing_model).flat());
+  for (const entryScreen of ["FILTERS", "SHOP", "PRODUCTS_ENTRY", "ADDRESS_ENTRY"]) {
+    assert.equal(incomingScreens.has(entryScreen), false, `${entryScreen} must remain a valid Meta entry screen`);
+  }
   for (const [source, targets] of Object.entries(asset.routing_model)) {
     for (const target of targets) {
       assert.ok(screenIndex.get(target)! > screenIndex.get(source)!, `${source}->${target} must be a forward-only Meta Flow route`);
     }
   }
+  const productsEntry = asset.screens.find((screen) => screen.id === "PRODUCTS_ENTRY");
+  const products = asset.screens.find((screen) => screen.id === "PRODUCTS");
+  assert.deepEqual({ title: productsEntry?.title, data: productsEntry?.data, layout: productsEntry?.layout }, { title: products?.title, data: products?.data, layout: products?.layout });
+  const addressEntry = asset.screens.find((screen) => screen.id === "ADDRESS_ENTRY");
+  const address = asset.screens.find((screen) => screen.id === "ADDRESS");
+  assert.deepEqual({ title: addressEntry?.title, data: addressEntry?.data, layout: addressEntry?.layout }, { title: address?.title, data: address?.data, layout: address?.layout });
   assert.equal(asset.screens.at(-1)?.terminal, true);
   const reviewFooter = asset.screens.at(-1)?.layout.children.find((child) => child.type === "Footer") as { "on-click-action"?: { name?: string; payload?: Record<string, unknown> } } | undefined;
   assert.equal(reviewFooter?.["on-click-action"]?.name, "complete");
@@ -139,7 +149,6 @@ test("buyer-checkout Meta asset matches the signed dynamic runtime contract", ()
   const payment = asset.screens.find((screen) => screen.id === "PAYMENT");
   assert.equal(payment?.layout.children.some((child) => child.type === "RadioButtonsGroup"), false);
   assert.equal((payment?.layout.children.find((child) => child.type === "Footer") as { label?: string } | undefined)?.label, "Continue");
-  const address = asset.screens.find((screen) => screen.id === "ADDRESS");
   for (const [screenId, step] of [["ADDRESS", 1], ["DELIVERY", 2], ["PAYMENT", 3], ["REVIEW", 4]] as const) {
     const checkoutScreen = asset.screens.find((screen) => screen.id === screenId);
     assert.equal(checkoutScreen?.layout.children.some((child) => child.text === `Checkout · Step ${step} of 4`), true);

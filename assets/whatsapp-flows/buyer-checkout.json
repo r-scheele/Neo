@@ -7,8 +7,10 @@
     "COMPARE": ["DETAIL"],
     "DETAIL": ["PRODUCTS"],
     "SHOP": ["PRODUCTS"],
+    "PRODUCTS_ENTRY": ["CART"],
     "PRODUCTS": ["CART"],
     "CART": ["ADDRESS"],
+    "ADDRESS_ENTRY": ["DELIVERY"],
     "ADDRESS": ["DELIVERY"],
     "DELIVERY": ["PAYMENT"],
     "PAYMENT": ["REVIEW"],
@@ -148,6 +150,32 @@
       }
     },
     {
+      "id": "PRODUCTS_ENTRY",
+      "title": "Choose a product",
+      "data": {
+        "flow_session_id": { "type": "string", "__example__": "session-1" },
+        "shop_id": { "type": "string", "__example__": "store-1" },
+        "products": {
+          "type": "array",
+          "items": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "description": { "type": "string" } } },
+          "__example__": [{ "id": "variant-1", "title": "Example product", "description": "₦10,000 · 4 available" }]
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "Products from this shop" },
+          { "type": "RadioButtonsGroup", "name": "product_variant_id", "label": "In-stock products", "required": true, "data-source": "${data.products}" },
+          { "type": "TextInput", "name": "quantity", "label": "Quantity", "input-type": "number" },
+          {
+            "type": "Footer",
+            "label": "Add to cart",
+            "on-click-action": { "name": "data_exchange", "payload": { "product_variant_id": "${form.product_variant_id}", "quantity": "${form.quantity}" } }
+          }
+        ]
+      }
+    },
+    {
       "id": "PRODUCTS",
       "title": "Choose a product",
       "data": {
@@ -202,6 +230,63 @@
             "type": "Footer",
             "label": "Continue",
             "on-click-action": { "name": "data_exchange", "payload": { "cart_action": "${form.cart_action}" } }
+          }
+        ]
+      }
+    },
+    {
+      "id": "ADDRESS_ENTRY",
+      "title": "Delivery address",
+      "data": {
+        "flow_session_id": { "type": "string", "__example__": "session-1" },
+        "recipient_name": { "type": "string", "__example__": "Ada Buyer" },
+        "line1": { "type": "string", "__example__": "63 Berry Street" },
+        "line2": { "type": "string", "__example__": "" },
+        "city": { "type": "string", "__example__": "Lekki" },
+        "state": { "type": "string", "__example__": "Lagos" },
+        "country": { "type": "string", "__example__": "Nigeria" },
+        "landmark": { "type": "string", "__example__": "" },
+        "delivery_instructions": { "type": "string", "__example__": "" },
+        "delivery_window": { "type": "string", "__example__": "earliest_available" },
+        "remembered_checkout_note": { "type": "string", "__example__": "Your last delivery details are ready. Review them and continue, or edit anything that changed." }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextCaption", "text": "Checkout · Step 1 of 4" },
+          { "type": "TextHeading", "text": "Where should this order be delivered?" },
+          { "type": "TextCaption", "text": "${data.remembered_checkout_note}" },
+          { "type": "TextInput", "name": "recipient_name", "label": "Recipient name", "required": true, "init-value": "${data.recipient_name}" },
+          { "type": "TextInput", "name": "line1", "label": "Street address", "required": true, "init-value": "${data.line1}" },
+          { "type": "TextInput", "name": "city", "label": "City or area", "required": true, "init-value": "${data.city}" },
+          { "type": "TextInput", "name": "state", "label": "State", "required": true, "init-value": "${data.state}" },
+          {
+            "type": "Dropdown",
+            "name": "delivery_window",
+            "label": "Preferred delivery time",
+            "required": true,
+            "init-value": "${data.delivery_window}",
+            "data-source": [
+              { "id": "earliest_available", "title": "Earliest available" },
+              { "id": "morning", "title": "Morning (8am-12pm)" },
+              { "id": "afternoon", "title": "Afternoon (12pm-5pm)" },
+              { "id": "evening", "title": "Evening (5pm-8pm)" }
+            ]
+          },
+          { "type": "TextInput", "name": "line2", "label": "Address line 2 (optional)", "init-value": "${data.line2}" },
+          { "type": "TextInput", "name": "landmark", "label": "Landmark (optional)", "init-value": "${data.landmark}" },
+          { "type": "TextArea", "name": "delivery_instructions", "label": "Delivery instructions (optional)", "init-value": "${data.delivery_instructions}" },
+          {
+            "type": "Footer",
+            "label": "Continue",
+            "on-click-action": {
+              "name": "data_exchange",
+              "payload": {
+                "recipient_name": "${form.recipient_name}", "line1": "${form.line1}", "line2": "${form.line2}",
+                "city": "${form.city}", "state": "${form.state}", "country": "Nigeria", "landmark": "${form.landmark}",
+                "delivery_window": "${form.delivery_window}", "delivery_instructions": "${form.delivery_instructions}"
+              }
+            }
           }
         ]
       }

@@ -4,7 +4,6 @@ import { publishedCatalogueVariant, type CatalogueSearchResult } from "./catalog
 import { buyerCheckoutFlowImage } from "./buyer-checkout-flow-image";
 import {
   initialBuyerCheckoutFilters,
-  isBroadBuyerCheckoutQuery,
   readBuyerCheckoutOffers,
   type BuyerCheckoutOffer,
   type BuyerCheckoutOfferFacets,
@@ -142,18 +141,12 @@ export async function createBuyerCheckoutFlowSession(
     }
     if (storeIds.length !== 1) throw new BuyerCheckoutFlowError("invalid_data", "A checkout cart must contain products from one shop.");
     state.selectedStoreId = storeIds[0];
-    startScreen = "ADDRESS";
+    startScreen = "ADDRESS_ENTRY";
   } else if (state.recoveryItems?.length) {
-    startScreen = storeIds.length === 1 ? "PRODUCTS" : "SHOP";
+    startScreen = storeIds.length === 1 ? "PRODUCTS_ENTRY" : "SHOP";
     if (storeIds.length === 1) state.selectedStoreId = storeIds[0];
-  } else if (offerRead.offers.length === 1) {
-    startScreen = "DETAIL";
-    state.selectedOfferIds = [offerRead.offers[0]!.id];
-    state.selectedOfferId = offerRead.offers[0]!.id;
-    state.selectedOfferPrice = offerRead.offers[0]!.price;
-    state.selectedOfferAvailableForSale = offerRead.offers[0]!.availableForSale;
   } else {
-    startScreen = isBroadBuyerCheckoutQuery(state.query, offerRead.offers) ? "FILTERS" : BUYER_CHECKOUT_FLOW_START_SCREEN;
+    startScreen = BUYER_CHECKOUT_FLOW_START_SCREEN;
   }
   const flowToken = issueWhatsAppFlowToken({
     secret: required(input.tokenSecret, "WhatsApp Flow token secret"),
@@ -216,7 +209,12 @@ export async function processBuyerCheckoutFlowRequest(
   }
   if (input.request.action !== "data_exchange") throw new BuyerCheckoutFlowError("invalid_data", "Unsupported buyer checkout Flow action.");
 
-  const screen = requireCurrentScreen(session, input.request.screen);
+  const requestedScreen = requireCurrentScreen(session, input.request.screen);
+  const screen = requestedScreen === "PRODUCTS_ENTRY"
+    ? "PRODUCTS"
+    : requestedScreen === "ADDRESS_ENTRY"
+      ? "ADDRESS"
+      : requestedScreen;
   const data = input.request.data ?? {};
   if (screen === "FILTERS") {
     const filters = filtersFromData(data);
@@ -474,7 +472,7 @@ async function requireCurrentDiscoveryState(db: AppDatabase, session: BuyerCheck
 }
 
 async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, imageAllowedHosts?: string[]): Promise<BuyerCheckoutFlowEndpointResponse> {
-  if (session.currentScreen === "ADDRESS") return await addressResponse(db, session);
+  if (session.currentScreen === "ADDRESS_ENTRY") return await addressResponse(db, session, "ADDRESS_ENTRY");
   const offerRead = await currentOffers(db, session.state);
   if (session.currentScreen === "FILTERS") return filtersResponse(session.state, offerRead.facets);
   if (session.currentScreen === "OFFERS") return offersResponse(offerRead.offers, session);
@@ -482,19 +480,19 @@ async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSessio
   const results = await currentCheckoutResults(db, session.state);
   const shops = shopOptions(results, offerRead.offers);
   if (shops.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "No matching products remain in stock.");
-  if (shops.length === 1) {
+  if (session.currentScreen === "PRODUCTS_ENTRY") {
     const selectedStoreId = shops[0]!.id;
     const next = session.state.selectedStoreId === selectedStoreId ? session : await updateSession(db, session, { ...session.state, selectedStoreId, items: [] }, "PRODUCTS", "open");
-    return productsResponse(results.filter((result) => result.storeId === selectedStoreId), next, next.state.items.length > 0);
+    return productsResponse(results.filter((result) => result.storeId === selectedStoreId), next, next.state.items.length > 0, "PRODUCTS_ENTRY");
   }
   return { screen: "SHOP", data: { query: session.state.query, shop_label: shopLabel(session.state.query), shops, shop_warning: "" } };
 }
 
-async function addressResponse(db: AppDatabase, session: BuyerCheckoutFlowSession): Promise<BuyerCheckoutFlowEndpointResponse> {
+async function addressResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, screen: "ADDRESS" | "ADDRESS_ENTRY" = "ADDRESS"): Promise<BuyerCheckoutFlowEndpointResponse> {
   await currentSessionItems(db, session);
   const remembered = await rememberedCheckoutAddress(db, session);
   return {
-    screen: "ADDRESS",
+    screen,
     data: {
       flow_session_id: session.id,
       recipient_name: remembered?.recipientName ?? "",
@@ -594,7 +592,7 @@ async function backResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, 
   throw new BuyerCheckoutFlowError("invalid_screen", "This checkout step cannot move back through the endpoint.");
 }
 
-function productsResponse(results: CatalogueSearchResult[], session: BuyerCheckoutFlowSession, canContinue: boolean): BuyerCheckoutFlowEndpointResponse {
+function productsResponse(results: CatalogueSearchResult[], session: BuyerCheckoutFlowSession, canContinue: boolean, screen: "PRODUCTS" | "PRODUCTS_ENTRY" = "PRODUCTS"): BuyerCheckoutFlowEndpointResponse {
   const products = [
     ...(canContinue ? [{ id: "continue_to_cart", title: "Review selected products", description: "Continue to the one-shop cart" }] : []),
     ...results.slice(0, MAX_FLOW_PRODUCTS - (canContinue ? 1 : 0)).map((result) => ({
@@ -604,7 +602,7 @@ function productsResponse(results: CatalogueSearchResult[], session: BuyerChecko
     })),
   ];
   if (products.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "The selected shop has no matching in-stock products.");
-  return { screen: "PRODUCTS", data: { flow_session_id: session.id, shop_id: session.state.selectedStoreId, products } };
+  return { screen, data: { flow_session_id: session.id, shop_id: session.state.selectedStoreId, products } };
 }
 
 async function cartResponse(db: AppDatabase, session: BuyerCheckoutFlowSession): Promise<BuyerCheckoutFlowEndpointResponse> {

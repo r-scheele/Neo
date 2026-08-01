@@ -62,7 +62,7 @@ test("buyer_checkout opens twelve cross-seller offers, compares up to three, sho
       query: "black sneakers size 42",
       tokenSecret: TOKEN_SECRET,
     });
-    assert.equal(launch.startScreen, "OFFERS");
+    assert.equal(launch.startScreen, "FILTERS");
     assert.equal(launch.matchCount, 12);
     assert.equal(launch.sellerCount, 3);
 
@@ -70,8 +70,13 @@ test("buyer_checkout opens twelve cross-seller offers, compares up to three, sho
       request: { version: "3.0", action: "INIT", flow_token: launch.flowToken, data: {} },
       tokenSecret: TOKEN_SECRET,
     });
-    assert.equal(initial.screen, "OFFERS");
-    let offers = initial.data.offers as Array<{ id: string; description: string }>;
+    assert.equal(initial.screen, "FILTERS");
+    const firstOffers = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "FILTERS", flow_token: launch.flowToken, data: {} },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(firstOffers.screen, "OFFERS");
+    let offers = firstOffers.data.offers as Array<{ id: string; description: string }>;
     assert.equal(offers.length, 6);
     assert.equal(offers.at(-1)?.id, "show_more");
     assert.doesNotMatch(offers.map((offer) => offer.description).join(" "), /free delivery|7-day return|tomorrow/i);
@@ -515,7 +520,7 @@ test("a valid native cart opens the unified checkout at ADDRESS and Resume Check
     assert.equal(flow.interactive?.type, "flow");
     assert.equal(flow.interactive?.buttonText, "Checkout");
     assert.equal(flow.interactive?.flowId, "buyer-checkout-flow-id");
-    assert.equal(flow.interactive?.screen, "ADDRESS");
+    assert.equal(flow.interactive?.screen, "ADDRESS_ENTRY");
     assert.equal(flow.interactive?.flowAction, "data_exchange");
     assert.match(cart.outboundMessage?.body ?? "", /delivery, payment method, and review in one checkout/i);
     const fallback = deliveredMessages.at(-1)?.deliveryFailureFallback;
@@ -529,7 +534,7 @@ test("a valid native cart opens the unified checkout at ADDRESS and Resume Check
       request: { version: "3.0", action: "INIT", flow_token: flow.interactive!.flowToken, data: {} },
       tokenSecret: TOKEN_SECRET,
     });
-    assert.equal(initial.screen, "ADDRESS");
+    assert.equal(initial.screen, "ADDRESS_ENTRY");
     assert.equal(initial.data.recipient_name, "");
     assert.match(String(initial.data.remembered_checkout_note), /prefill them on your next checkout/i);
     const state = await db.queryOne<{ state_redacted_json: string }>(
@@ -554,7 +559,7 @@ test("a valid native cart opens the unified checkout at ADDRESS and Resume Check
       body: "Resume checkout",
     });
     const resumedFlow = resumed.outboundMessage?.rawPayload as { interactive?: { flowToken?: string; screen?: string; buttonText?: string } };
-    assert.equal(resumedFlow.interactive?.screen, "ADDRESS");
+    assert.equal(resumedFlow.interactive?.screen, "ADDRESS_ENTRY");
     assert.equal(resumedFlow.interactive?.buttonText, "Checkout");
     assert.notEqual(resumedFlow.interactive?.flowToken, flow.interactive?.flowToken);
     assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 0, payments: 0, pendingActions: 0, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
@@ -757,7 +762,11 @@ test("buyer_checkout completion returns a full WhatsApp review and creates one a
     const flowToken = launchPayload.interactive?.flowToken;
     assert.ok(flowToken);
     const initial = await processBuyerCheckoutFlowRequest(db, { request: { version: "3.0", action: "INIT", flow_token: flowToken, data: {} }, tokenSecret: TOKEN_SECRET });
-    assert.equal(initial.screen, "OFFERS");
+    assert.equal(initial.screen, "FILTERS");
+    await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "FILTERS", flow_token: flowToken, data: {} },
+      tokenSecret: TOKEN_SECRET,
+    });
     await processBuyerCheckoutFlowRequest(db, {
       request: { version: "3.0", action: "data_exchange", screen: "OFFERS", flow_token: flowToken, data: { offer_ids: [target.variants[0]!.id] } },
       tokenSecret: TOKEN_SECRET,
@@ -821,7 +830,7 @@ test("buyer_checkout completion returns a full WhatsApp review and creates one a
       checkoutItems: [{ productVariantId: target.variants[0]!.id, quantity: 1 }],
       tokenSecret: TOKEN_SECRET,
     });
-    assert.equal(remembered.startScreen, "ADDRESS");
+    assert.equal(remembered.startScreen, "ADDRESS_ENTRY");
     const rememberedAddress = await processBuyerCheckoutFlowRequest(db, {
       request: { version: "3.0", action: "INIT", flow_token: remembered.flowToken, data: {} },
       tokenSecret: TOKEN_SECRET,
@@ -904,13 +913,13 @@ test("unified checkout continues through payment confirmation, seller fulfilment
     });
     const flowToken = (cart.outboundMessage?.rawPayload as { interactive?: { flowToken?: string; screen?: string; buttonText?: string } }).interactive?.flowToken;
     assert.ok(flowToken);
-    assert.equal((cart.outboundMessage?.rawPayload as { interactive?: { screen?: string; buttonText?: string } }).interactive?.screen, "ADDRESS");
+    assert.equal((cart.outboundMessage?.rawPayload as { interactive?: { screen?: string; buttonText?: string } }).interactive?.screen, "ADDRESS_ENTRY");
     assert.equal((cart.outboundMessage?.rawPayload as { interactive?: { buttonText?: string } }).interactive?.buttonText, "Checkout");
     assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 0, payments: 0, pendingActions: 0, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
 
     const delivery = await processBuyerCheckoutFlowRequest(db, {
       request: {
-        version: "3.0", action: "data_exchange", screen: "ADDRESS", flow_token: flowToken,
+        version: "3.0", action: "data_exchange", screen: "ADDRESS_ENTRY", flow_token: flowToken,
         data: { recipient_name: "Ada Buyer", line1: "63 Berry Street", city: "Lekki", state: "Lagos", country: "Nigeria", delivery_window: "earliest_available" },
       },
       tokenSecret: TOKEN_SECRET,
