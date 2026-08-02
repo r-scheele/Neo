@@ -447,7 +447,7 @@ test("mixed native-cart recovery enters buyer_checkout with shop groups and crea
   });
 });
 
-test("a valid native cart opens the unified checkout at ADDRESS and Resume Checkout preserves the exact cart", async () => {
+test("a valid native cart launches the unified checkout through ADDRESS_ENTRY and Resume Checkout preserves the exact cart", async () => {
   await withCheckoutDb(async (db) => {
     const [fixture] = await createMultiShopFixtures(db, {
       shopNames: ["Native Cart Shop"],

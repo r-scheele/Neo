@@ -7203,7 +7203,7 @@ test("Edit Checkout reopens the unified Flow with staged details and cancels the
     assert.equal(edited.session.state, "buyer_checkout_details_pending");
     assert.equal(flow.interactive?.type, "flow");
     assert.equal(flow.interactive?.buttonText, "Checkout");
-    assert.equal(flow.interactive?.screen, "ADDRESS");
+    assert.equal(flow.interactive?.screen, "ADDRESS_ENTRY");
     assert.equal(flow.interactive?.flowAction, "data_exchange");
     assert.match(edited.outboundMessage?.body ?? "", /Edit your saved checkout/i);
     assert.equal(
@@ -7218,7 +7218,7 @@ test("Edit Checkout reopens the unified Flow with staged details and cancels the
       request: { version: "3.0", action: "INIT", flow_token: flow.interactive!.flowToken, data: {} },
       tokenSecret: ACTION_REPLAY_ATTESTATION_KEY,
     });
-    assert.equal(address.screen, "ADDRESS");
+    assert.equal(address.screen, "ADDRESS_ENTRY");
     assert.equal(address.data.recipient_name, "Ada Buyer");
     assert.equal(address.data.line1, "1 Buyer Street");
     assert.equal(address.data.city, "Lekki");

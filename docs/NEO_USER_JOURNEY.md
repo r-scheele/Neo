@@ -46,7 +46,7 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 ## 6. Checkout in one Flow
 
-- **Best response display:** One `Checkout` CTA opens one four-step Flow containing Address, Delivery, Payment Method, and Review. Prefill the buyer's most recently confirmed address, delivery window, and payment method, but always request a fresh courier quote.
+- **Best response display:** One `Checkout` CTA opens one four-step Flow containing Address, Delivery, Payment Method, and Review. A direct native-cart launch uses the technical `ADDRESS_ENTRY` screen because Meta entry screens cannot have incoming Flow routes; the ordinary in-Flow checkout step remains `ADDRESS`. Prefill the buyer's most recently confirmed address, delivery window, and payment method, but always request a fresh courier quote.
 - **What the buyer sees:** One continuous mobile checkout rather than separate address, delivery, or payment tasks
 - **How the buyer interacts:** Complete or review delivery details, optionally share location, continue through the quote and payment method, review the full checkout, or cancel
 - **Recommended writing:** “Where should this order be delivered?” Then: “Add any landmark or delivery instruction that will help the rider.”
@@ -259,6 +259,13 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 - **Best response display:** Use one single-column form with a progress label, large field labels, prefilled values, and optional fields last.
 - **What appears:** Delivery form
+- **How the buyer interacts:** Complete required address fields and optional instructions, then request a quote
+- **Image guidance:** No image needed
+
+## `ADDRESS_ENTRY`
+
+- **Best response display:** Match `ADDRESS`; this is only the technical launch copy used when a saved native cart opens checkout directly because Meta entry screens cannot have incoming Flow routes.
+- **What appears:** The same delivery form and prefilled values as `ADDRESS`
 - **How the buyer interacts:** Complete required address fields and optional instructions, then request a quote
 - **Image guidance:** No image needed
 

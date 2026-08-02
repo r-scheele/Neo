@@ -289,7 +289,7 @@ test("all four provider effects honor blocking, shadow rollback, and recovered s
     }
     assert.equal(providerEffects, 0);
 
-    const snapshot = await operationsConvergenceScannerSnapshot(db);
+    const snapshot = await operationsConvergenceScannerSnapshot(db, new Date(NOW));
     assert.equal(snapshot.activeBlockCount, 4);
     assert.equal(snapshot.freshness, "fresh");
     assert.equal(snapshot.registeredDetectors.includes("catalogue_convergence"), true);
