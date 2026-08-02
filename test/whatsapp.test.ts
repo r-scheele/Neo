@@ -4538,6 +4538,45 @@ test("an explicit natural-language category switch overrides stale search state 
     assert.deepEqual(fashion.recommendations?.map((item) => item.variantId), [fashionVariant.id]);
     assert.match(fashion.outboundMessage?.body ?? "", /looking for Fashion/i);
     assert.doesNotMatch(fashion.outboundMessage?.body ?? "", /looking for Home/i);
+
+    const pidginStaleMetadata = structuredClone(fashion.session.metadata as {
+      commerceState: {
+        buyer: { colour?: string; size?: string; maximumPriceNaira?: number };
+        unresolvedQuestions: string[];
+      };
+    });
+    pidginStaleMetadata.commerceState.buyer.colour = "black";
+    pidginStaleMetadata.commerceState.buyer.size = "large";
+    pidginStaleMetadata.commerceState.buyer.maximumPriceNaira = 38_500;
+    pidginStaleMetadata.commerceState.unresolvedQuestions = ["Which black item did you mean?"];
+    await db.execute("UPDATE chat_sessions SET metadata_json = $1 WHERE id = $2", [JSON.stringify(pidginStaleMetadata), fashion.session.id]);
+
+    const pidginFashion = await ingest("category-switch-pidgin-fashion", "Abeg I wan buy fashion things under 10000");
+    const pidginMetadata = pidginFashion.session.metadata as {
+      commerceState?: {
+        buyer: { productQuery?: string; colour?: string; size?: string; maximumPriceNaira?: number };
+        unresolvedQuestions: string[];
+      };
+    };
+    const pidginDecision = await db.queryOne<{ dialogue_policy_rejections_json: string; tool_results_json: string }>(
+      "SELECT dialogue_policy_rejections_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
+      [pidginFashion.message.id],
+    );
+    const pidginToolResults = JSON.parse(pidginDecision?.tool_results_json ?? "{}") as {
+      results?: Array<{ tool: string; result?: { query?: string } }>;
+    };
+
+    assert.equal(plannerCalls, 0);
+    assert.deepEqual(JSON.parse(pidginDecision?.dialogue_policy_rejections_json ?? "[]"), []);
+    assert.equal(pidginMetadata.commerceState?.buyer.productQuery, "Fashion");
+    assert.equal(pidginMetadata.commerceState?.buyer.colour, undefined);
+    assert.equal(pidginMetadata.commerceState?.buyer.size, undefined);
+    assert.equal(pidginMetadata.commerceState?.buyer.maximumPriceNaira, 10_000);
+    assert.deepEqual(pidginMetadata.commerceState?.unresolvedQuestions, []);
+    assert.match(pidginToolResults.results?.find((result) => result.tool === "search_products")?.result?.query ?? "", /Fashion under ₦10,000/i);
+    assert.deepEqual(pidginFashion.recommendations?.map((item) => item.variantId), [fashionVariant.id]);
+    assert.match(pidginFashion.outboundMessage?.body ?? "", /looking for Fashion/i);
+    assert.doesNotMatch(pidginFashion.outboundMessage?.body ?? "", /black/i);
   });
 });
 

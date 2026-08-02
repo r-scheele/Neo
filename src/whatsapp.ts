@@ -2,7 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 
 import { buyerFacingStoreName } from "./buyer-facing-store";
 import { createSortableId, type DisputeType } from "./domain";
-import { parseNigerianPriceConstraint } from "./commerce-language";
+import { parseNigerianPriceConstraint, stripNigerianPriceConstraint } from "./commerce-language";
 
 import {
   catalogueSummaryForStore,
@@ -880,8 +880,23 @@ function groundForwardedSellerProductPlan(): ConversationPlan {
   };
 }
 
-function groundSelectedCategoryPlan(category: string): ConversationPlan {
+function groundSelectedCategoryPlan(category: string, body: string): ConversationPlan {
   const groupDeals = category === "Group deals";
+  const price = parseNigerianPriceConstraint(body);
+  const extractedEntities = {
+    productQuery: category,
+    ...(price?.minimumPriceNaira === undefined ? {} : { minimumPriceNaira: price.minimumPriceNaira }),
+    ...(price?.maximumPriceNaira === undefined ? {} : { maximumPriceNaira: price.maximumPriceNaira }),
+  };
+  const constraints: SemanticTurnDelta["constraints"] = [
+    { kind: "product", operation: "replace", value: category },
+    ...(price?.minimumPriceNaira === undefined
+      ? []
+      : [{ kind: "minimum_price_naira" as const, operation: "replace" as const, value: price.minimumPriceNaira }]),
+    ...(price?.maximumPriceNaira === undefined
+      ? []
+      : [{ kind: "maximum_price_naira" as const, operation: "replace" as const, value: price.maximumPriceNaira }]),
+  ];
   return {
     intent: "buyer_discovery",
     roleContext: "buyer",
@@ -894,7 +909,7 @@ function groundSelectedCategoryPlan(category: string): ConversationPlan {
     language: "en-NG",
     reason: "deterministic bounded category selection",
     intents: [{ type: groupDeals ? "search_group_deals" : "search_products", confidence: 1 }],
-    extractedEntities: { productQuery: category },
+    extractedEntities,
     proposedStateChanges: [],
     requiredTools: [groupDeals ? "search_active_group_deals" : "search_products"],
     missingInformation: [],
@@ -907,7 +922,7 @@ function groundSelectedCategoryPlan(category: string): ConversationPlan {
       schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
       dialogueActs: ["switch_goal", "search"],
       goal: { operation: "switch", type: groupDeals ? "buyer_group_deal_discovery" : "buyer_product_discovery" },
-      constraints: [{ kind: "product", operation: "replace", value: category }],
+      constraints,
       reference: { type: "active_goal" },
       clarification: "proceed",
     },
@@ -1438,7 +1453,7 @@ export async function ingestWhatsAppWebhook(
   } else if (sellerEntryRequested) {
     planned = groundSellerEntryPlan(planningSession);
   } else if (selectedCategory) {
-    planned = groundSelectedCategoryPlan(selectedCategory);
+    planned = groundSelectedCategoryPlan(selectedCategory, event.body ?? "");
   } else if (checkoutRetryRequested || checkoutEditActionId) {
     planned = groundCheckoutRetryPlan();
   } else {
@@ -11469,9 +11484,9 @@ function isStartFreshShopRequest(body: string | undefined): boolean {
 }
 
 function selectedBuyerCategory(body: string): string | undefined {
-  const value = normalizedCategoryBrowseText(body);
+  const value = normalizedCategoryBrowseText(stripNigerianPriceConstraint(body));
   const match = value.match(/^(?:browse\s+)?(fashion|beauty|food|gadgets?|home|deals)(?:\s+products?)?$/)
-    ?? value.match(/^(?:(?:i|we)\s+)?(?:(?:need|want|would like)(?:\s+to\s+buy)?|(?:am|are)\s+looking\s+for|looking\s+for|show me|find me)\s+(?:some\s+|any\s+)?(fashion|beauty|food|gadgets?|home|deals)(?:\s+(?:items?|products?|things?|options?))?$/);
+    ?? value.match(/^(?:(?:please|pls|abeg)\s+)?(?:(?:(?:i|we)\s+)?(?:need|want|wan|would like)(?:\s+to)?(?:\s+(?:buy|find|get))?|(?:(?:i|we)\s+)?(?:am|are|dey)\s+looking\s+for|looking\s+for|show me|find me)\s+(?:some\s+|any\s+)?(fashion|beauty|food|gadgets?|home|deals)(?:\s+(?:items?|products?|things?|options?))?$/);
   if (!match?.[1]) return undefined;
   if (match[1] === "deals") return "Group deals";
   const category = match[1] === "gadget" ? "gadgets" : match[1];
