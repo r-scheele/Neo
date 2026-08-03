@@ -1,0 +1,72 @@
+{
+  "version": "neo-whatsapp-device-scenarios-v1",
+  "scenarios": [
+    {
+      "id": "buyer-fashion-category-switch",
+      "coverage": ["buyer", "unclear_grammar"],
+      "steps": [
+        {
+          "action": "send",
+          "text": "I need to buy some fashion items",
+          "expectNewText": ["Fashion", "View items"],
+          "forbidNewText": ["You're looking for Home", "Something went wrong. Try again later."]
+        },
+        { "action": "screenshot", "name": "buyer-fashion-results" }
+      ]
+    },
+    {
+      "id": "buyer-pidgin-discovery",
+      "coverage": ["buyer", "pidgin"],
+      "steps": [
+        {
+          "action": "send",
+          "text": "Abeg show me phone case wey no pass 10k",
+          "expectNewText": ["View items"],
+          "forbidNewText": ["Something went wrong. Try again later."]
+        },
+        { "action": "screenshot", "name": "buyer-pidgin-results" }
+      ]
+    },
+    {
+      "id": "buyer-native-flow",
+      "coverage": ["buyer", "flow"],
+      "steps": [
+        {
+          "action": "tap",
+          "text": "View items",
+          "expectAnyNewText": ["Change filters", "Compare", "Show more", "Checkout", "Add to cart"],
+          "forbidNewText": ["Something went wrong. Try again later."]
+        },
+        { "action": "screenshot", "name": "buyer-flow-open" },
+        { "action": "back" },
+        { "action": "screenshot", "name": "buyer-flow-return" }
+      ]
+    },
+    {
+      "id": "seller-pidgin-entry",
+      "coverage": ["seller", "pidgin", "unclear_grammar"],
+      "steps": [
+        {
+          "action": "send",
+          "text": "I wan sell for Neo, how I go start?",
+          "expectAnyNewText": ["Connect shop", "Start fresh", "Continue setup", "Seller menu", "View catalogue"],
+          "forbidNewText": ["Something went wrong. Try again later."]
+        },
+        { "action": "screenshot", "name": "seller-entry" }
+      ]
+    },
+    {
+      "id": "non-commerce-assistant",
+      "coverage": ["non_commerce"],
+      "steps": [
+        {
+          "action": "send",
+          "text": "Help me write a short birthday message for my sister",
+          "expectReply": true,
+          "forbidNewText": ["Something went wrong. Try again later.", "I couldn't interpret that reliably"]
+        },
+        { "action": "screenshot", "name": "assistant-non-commerce" }
+      ]
+    }
+  ]
+}

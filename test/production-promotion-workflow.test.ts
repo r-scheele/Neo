@@ -17,14 +17,16 @@ test("production promotion is manual-dispatch only and has read-only repository 
   assert.match(workflow, /cancel-in-progress: false/);
 });
 
-test("authorization consumes only the fixed signed v2 artifact through the offline verifier", () => {
+test("authorization consumes fixed signed backend and dedicated-device artifacts through offline verifiers", () => {
   assert.match(authorize, /uses: actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1/);
   assert.match(authorize, /uses: actions\/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8\.0\.1/);
   assert.match(authorize, /uses: actions\/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6\.4\.0/);
   assert.match(authorize, /name: neo-whatsapp-staging-e2e-v2/);
+  assert.match(authorize, /name: neo-whatsapp-device-e2e-v1/);
   assert.match(authorize, /run-id: \$\{\{ vars\.PROMOTION_QUALIFICATION_CI_RUN_ID \}\}/);
   assert.match(authorize, /github-token: \$\{\{ github\.token \}\}/);
   assert.match(authorize, /run: npm run e2e:staging:verify-evidence/);
+  assert.match(authorize, /run: npm run e2e:device:verify-evidence/);
   assert.match(authorize, /WHATSAPP_E2E_ATTESTATION_PUBLIC_KEY: \$\{\{ secrets\.PROMOTION_ATTESTATION_PUBLIC_KEY \}\}/);
   assert.doesNotMatch(authorize, /ATTESTATION_PRIVATE_KEY/);
   assert.doesNotMatch(authorize, /continue-on-error|\|\|\s*true/);
@@ -50,6 +52,14 @@ test("the verifier receives every independently protected target and provenance 
     "PROMOTION_QUALIFICATION_CI_RUN_ATTEMPT",
     "PROMOTION_QUALIFICATION_CI_JOB",
     "PROMOTION_QUALIFICATION_CI_REF",
+    "PROMOTION_DEVICE_ATTESTATION_KEY_ID",
+    "PROMOTION_DEVICE_QUALIFICATION_RUN_UUID",
+    "PROMOTION_DEVICE_QUALIFICATION_NOT_BEFORE",
+    "PROMOTION_DEVICE_CI_WORKFLOW",
+    "PROMOTION_DEVICE_CI_RUN_ID",
+    "PROMOTION_DEVICE_CI_RUN_ATTEMPT",
+    "PROMOTION_DEVICE_CI_JOB",
+    "PROMOTION_DEVICE_CI_REF",
     "PROMOTION_CONSUMPTION_ENABLED",
   ];
   for (const binding of requiredBindings) assert.match(authorize, new RegExp(`vars\\.${binding}\\b`), binding);
@@ -60,6 +70,9 @@ test("the verifier receives every independently protected target and provenance 
   assert.match(authorize, /sha256ReleaseQualificationValue\(readFileSync\("scripts\/staging-whatsapp-e2e\.ts"\)\)/);
   assert.match(authorize, /run\.head_sha\?\.toLowerCase\(\) !== process\.env\.WHATSAPP_E2E_EXPECTED_COMMIT_SHA/);
   assert.match(authorize, /run\.conclusion !== "success"/);
+  assert.match(authorize, /device-qualification-run\.json/);
+  assert.match(authorize, /run\.head_sha\?\.toLowerCase\(\) !== process\.env\.WHATSAPP_DEVICE_E2E_EXPECTED_COMMIT_SHA/);
+  assert.match(authorize, /secrets\.PROMOTION_DEVICE_ATTESTATION_PUBLIC_KEY/);
 });
 
 test("manual hold disables consumption and can never be mistaken for authorization", () => {

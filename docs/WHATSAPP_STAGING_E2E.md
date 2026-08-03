@@ -4,11 +4,16 @@ Neo does not use production customers or the production Meta target to discover 
 
 ## What qualifies a release
 
-Only a successful `neo-whatsapp-staging-e2e-v2` evidence file signed by the protected staging-qualification key qualifies a release for production promotion. Promotion independently reconstructs the expected target and accepts the artifact only when every field matches.
+Two fresh signed artifacts are mandatory for production promotion:
+
+1. `neo-whatsapp-staging-e2e-v2` proves the exact candidate through real staging HTTPS, Meta Graph API, encrypted Flow endpoints, webhooks, workers, queues, provider sandboxes, and outbound WhatsApp delivery.
+2. `neo-whatsapp-device-e2e-v1` proves buyer, seller, Flow, Pidgin, unclear-grammar, and non-commerce journeys in the official WhatsApp client on a persistent dedicated BrowserStack phone.
+
+Promotion independently reconstructs the shared immutable target and accepts the artifacts only when both signatures, target fields, CI provenance, and timestamps match.
 
 The signed target binds the release label, full commit SHA, immutable container-image digest, public endpoint origin, database identity hash, provider environment, hashed Meta WABA/phone/Flow IDs, canonical Flow-asset hash, every provider/adapter/credential/callback target, runner version and source hash, GitHub repository/workflow/run/attempt/job/ref, a precommitted run UUID, and the observed timestamps. A different target is a different qualification.
 
-Typechecking, PostgreSQL tests, model benchmarks, provider doubles, direct function calls, and in-process HTTP servers remain useful diagnostics. They do not qualify a release and cannot replace this gate.
+Typechecking, PostgreSQL tests, model benchmarks, provider doubles, direct function calls, in-process HTTP servers, emulators, and public shared cloud phones remain useful diagnostics. They do not qualify a release and cannot replace either signed gate.
 
 The gate uses the same boundaries a user depends on:
 
@@ -20,6 +25,8 @@ The gate uses the same boundaries a user depends on:
 6. the deployed worker and durable inbox/outbox;
 7. a real Cloud API send to the dedicated test recipient;
 8. a quiet-period assertion that catches duplicate or delayed replies.
+
+The device gate then uses the same exact candidate and signed staging artifact on one BrowserStack Custom Device Lab Android phone with a fixed test SIM, persistent WhatsApp account state, Appium automation, screenshots, and BrowserStack session logs. The public BrowserStack device pool is deliberately excluded because it cleans application/account state and cannot own Neo's dedicated WhatsApp test identity.
 
 The official Meta workflow behind this design is documented in [WhatsApp Flows Tools](https://github.com/WhatsApp/WhatsApp-Flows-Tools), Meta's [Get Preview URL collection](https://www.postman.com/meta/whatsapp-business-platform/request/eejrb0w/get-preview-url), and the official [Cloud API SDK quickstart](https://whatsapp.github.io/WhatsApp-Nodejs-SDK/).
 
@@ -184,22 +191,75 @@ WHATSAPP_E2E_EXPECTED_CI_RUN_ID=<qualification GitHub run ID>
 WHATSAPP_E2E_EXPECTED_CI_RUN_ATTEMPT=<qualification attempt>
 WHATSAPP_E2E_EXPECTED_CI_JOB=<protected qualification job ID>
 WHATSAPP_E2E_EXPECTED_CI_REF=<approved full Git ref>
+
+WHATSAPP_DEVICE_E2E_EVIDENCE_PATH=artifacts/whatsapp-device-e2e/evidence.json
+WHATSAPP_DEVICE_E2E_STAGING_EVIDENCE_PATH=artifacts/whatsapp-staging-e2e/evidence.json
+WHATSAPP_DEVICE_E2E_ATTESTATION_KEY_ID=<pinned device qualification key rotation>
+WHATSAPP_DEVICE_E2E_ATTESTATION_PUBLIC_KEY=<pinned device Ed25519 SPKI PEM>
+WHATSAPP_DEVICE_E2E_EXPECTED_QUALIFICATION_RUN_ID=<precommitted device run UUID>
+WHATSAPP_DEVICE_E2E_EXPECTED_NOT_BEFORE=<canonical time recorded before the device run>
+WHATSAPP_DEVICE_E2E_EXPECTED_COMMIT_SHA=<same full candidate commit>
+WHATSAPP_DEVICE_E2E_EXPECTED_IMAGE_DIGEST=<same immutable image digest>
+WHATSAPP_DEVICE_E2E_EXPECTED_BASE_URL=<same staging HTTPS origin>
+WHATSAPP_DEVICE_E2E_EXPECTED_CI_REPOSITORY=<approved owner/repository>
+WHATSAPP_DEVICE_E2E_EXPECTED_CI_WORKFLOW=WhatsApp BrowserStack Device Qualification
+WHATSAPP_DEVICE_E2E_EXPECTED_CI_RUN_ID=<device qualification GitHub run ID>
+WHATSAPP_DEVICE_E2E_EXPECTED_CI_RUN_ATTEMPT=<device qualification attempt>
+WHATSAPP_DEVICE_E2E_EXPECTED_CI_JOB=qualify-whatsapp-device
+WHATSAPP_DEVICE_E2E_EXPECTED_CI_REF=<approved full Git ref>
 ```
 
 Then run:
 
 ```sh
 npm run e2e:staging:verify-evidence
+npm run e2e:device:verify-evidence
 ```
 
 Verification is offline and performs no provider calls. It rejects unknown or missing fields, unsigned or forged envelopes, unpinned keys, evidence from another or earlier run, evidence predating the precommitted window, future or expired timestamps, weakened success/safety assertions, incomplete provider targets, and any mismatch in the exact trusted target. The CI coordinator must never reuse a qualification UUID.
 
 Archive the signed evidence as a protected deployment artifact. Production must promote the same immutable image/commit that produced it. Rebuilding from a later branch head, changing an endpoint, database, Meta target, Flow asset, runner, CI identity, provider target/credential label, or letting the evidence expire requires a new staging deployment and a new precommitted run.
 
-The verifier is necessary but does not by itself deploy anything. The production workflow must make successful verification a blocking dependency of the immutable-image promotion job; a local run or manually uploaded JSON cannot authorize promotion.
+Both verifiers are necessary but do not by themselves deploy anything. The production workflow makes both successful verifications blocking dependencies of immutable-image authorization; a local run, emulator result, public shared-device run, or manually uploaded JSON cannot authorize promotion.
 
-## What still needs a device
+## BrowserStack dedicated-device release gate
 
-Meta's web preview and real endpoint/Cloud API path are the pre-production release gate. A physical device is retained only for periodic client-compatibility certification: visual rendering, accessibility, keyboard behavior, old client versions, and device-specific Meta regressions.
+Use BrowserStack **Custom Device Lab**, not the shared public device pool. The protected device must be real Android hardware assigned only to Neo and must provide:
 
-A device observation never substitutes for the automated staging evidence, and a production device is never the first place a release candidate is tested.
+- a fixed Nigerian test SIM capable of SMS and voice OTP, or BrowserStack approval to install Neo's dedicated SIM;
+- a stable device UDID exposed by the dedicated-device API;
+- the official `com.whatsapp` or `com.whatsapp.w4b` package from Google Play;
+- persistent app and account data between Appium and App Live sessions;
+- App Automate, App Live, screenshots, video, Appium logs, and device logs;
+- public internet access to the isolated staging HTTPS host;
+- no personal account, production recipient, production Meta asset, or production provider credential.
+
+BrowserStack documents these boundaries in [Custom Device Lab](https://www.browserstack.com/custom-device-lab), [app persistence](https://www.browserstack.com/docs/custom-device-lab/custom-device-lab-features/app-persistence), the [dedicated-device API](https://www.browserstack.com/docs/private-devices/api-reference/app-automate), and [preinstalled application sessions](https://www.browserstack.com/docs/private-devices/app-automate/start-sessions-with-bundle-id).
+
+Configure the protected `staging-device-qualification` GitHub environment after BrowserStack supplies the device:
+
+```dotenv
+BROWSERSTACK_USERNAME=<protected BrowserStack automation user>
+BROWSERSTACK_ACCESS_KEY=<protected BrowserStack access key>
+BROWSERSTACK_DEVICE_ID=<dedicated device UDID>
+BROWSERSTACK_DEVICE_NAME=<exact dedicated device name>
+BROWSERSTACK_DEVICE_OS_VERSION=<exact Android version>
+BROWSERSTACK_DEVICE_SIM_PHONE=<dedicated +234 test number>
+BROWSERSTACK_DEVICE_PERSISTENCE_CONFIRMED=true
+BROWSERSTACK_WHATSAPP_APP_PACKAGE=com.whatsapp.w4b
+BROWSERSTACK_WHATSAPP_APP_ACTIVITY=<observed official main activity>
+BROWSERSTACK_WHATSAPP_APP_VERSION=<observed installed version>
+BROWSERSTACK_APPIUM_VERSION=3.3.0
+
+WHATSAPP_DEVICE_E2E_NEO_PHONE=<isolated staging test sender number>
+WHATSAPP_DEVICE_E2E_ATTESTATION_KEY_ID=<device qualification key rotation>
+WHATSAPP_DEVICE_E2E_ATTESTATION_PRIVATE_KEY=<protected Ed25519 PKCS8 PEM>
+```
+
+The workflow also receives the exact successful backend qualification run ID, release, commit, image digest, staging base URL, and a new precommitted device qualification UUID. Run `.github/workflows/browserstack-whatsapp-device-qualification.yml`; it downloads the fixed backend artifact, verifies the dedicated device and SIM through BrowserStack's API, starts the preinstalled official client with `noReset`, drives the versioned scenarios in `assets/whatsapp-device-e2e/scenarios.json`, captures a screenshot at every stage, proves there was no generic WhatsApp error and no order/payment/shipment/reservation, and uploads `neo-whatsapp-device-e2e-v1`.
+
+Do not store an OTP in the repository, CI, screenshots, logs, or evidence. Initial WhatsApp terms acceptance and OTP registration remain a controlled account-owner ceremony. After that one-time setup, app/account persistence makes routine release automation unattended.
+
+The local `Neo_WhatsApp_API_35` AVD remains useful for Appium selector development, network diagnostics, and reproducing Android layout behavior. WhatsApp rejected it as a reliable account host, so it is not a release client and cannot produce promotion evidence. Apple's iOS Simulator cannot install the App Store WhatsApp client and is also not a substitute.
+
+The first real device run is blocked until BrowserStack provisions Custom Device Lab access and the fixed-SIM phone. This provisioning state never weakens the release gate: while it is pending, Neo can run backend staging qualification but cannot authorize a WhatsApp release for production.

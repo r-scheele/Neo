@@ -175,7 +175,7 @@ Recorded planner output runs through the real conversation runtime. It must prod
 
 ### Real staging end to end
 
-The production-like staging gate is the release authority for WhatsApp changes. It deploys the exact candidate to separate infrastructure, uses a separate Meta development app/test WABA and real sandbox/test providers, crosses public HTTPS endpoints, runs the durable worker, sends one real Meta reply, asserts a quiet period with no duplicate/delayed reply, and proves no money-moving or fulfilment effect occurred.
+WhatsApp release authority has two mandatory parts. The production-like backend gate deploys the exact candidate to separate infrastructure, uses a separate Meta development app/test WABA and real sandbox/test providers, crosses public HTTPS endpoints, runs the durable worker, sends one real Meta reply, asserts a quiet period with no duplicate/delayed reply, and proves no money-moving or fulfilment effect occurred. The release-device gate then drives buyer, seller, Flow, Pidgin, unclear-grammar, and non-commerce journeys in the official client on a persistent dedicated BrowserStack phone and captures signed screenshots/session evidence. Neither artifact can substitute for the other.
 
 See [WhatsApp staging end-to-end release gate](../WHATSAPP_STAGING_E2E.md).
 
@@ -193,7 +193,7 @@ npm audit --omit=dev
 git diff --check
 ```
 
-Run the smallest focused diagnostic after each meaningful change, then the complete diagnostic gate. Before production promotion, the exact immutable release must also pass `npm run e2e:staging:whatsapp`; promotion verifies its protected evidence with `npm run e2e:staging:verify-evidence`.
+Run the smallest focused diagnostic after each meaningful change, then the complete diagnostic gate. Before production promotion, the exact immutable release must pass `npm run e2e:staging:whatsapp` and `npm run e2e:device:whatsapp`; promotion verifies both protected artifacts with `npm run e2e:staging:verify-evidence` and `npm run e2e:device:verify-evidence`. Emulators and public shared cloud devices remain diagnostic only.
 
 ## Deployment and rollback
 

@@ -1,0 +1,184 @@
+name: WhatsApp BrowserStack Device Qualification
+
+run-name: WhatsApp device qualification / ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: whatsapp-browserstack-device-qualification
+  cancel-in-progress: false
+
+jobs:
+  qualify-whatsapp-device:
+    name: Qualify exact candidate on dedicated BrowserStack phone
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: staging-device-qualification
+    env:
+      DEVICE_QUALIFICATION_ALLOWED_REF: ${{ vars.DEVICE_QUALIFICATION_ALLOWED_REF }}
+      DEVICE_QUALIFICATION_COMMIT_SHA: ${{ vars.DEVICE_QUALIFICATION_COMMIT_SHA }}
+      WHATSAPP_DEVICE_E2E_BASE_URL: ${{ vars.DEVICE_QUALIFICATION_STAGING_BASE_URL }}
+      WHATSAPP_DEVICE_E2E_QUALIFICATION_RUN_ID: ${{ vars.DEVICE_QUALIFICATION_RUN_UUID }}
+      WHATSAPP_DEVICE_E2E_EXPECTED_RELEASE: ${{ vars.DEVICE_QUALIFICATION_APPLICATION_RELEASE }}
+      WHATSAPP_DEVICE_E2E_EXPECTED_COMMIT_SHA: ${{ github.sha }}
+      WHATSAPP_DEVICE_E2E_EXPECTED_IMAGE_DIGEST: ${{ vars.DEVICE_QUALIFICATION_IMAGE_DIGEST }}
+      WHATSAPP_DEVICE_E2E_NEO_PHONE: ${{ vars.DEVICE_QUALIFICATION_NEO_PHONE }}
+      WHATSAPP_DEVICE_E2E_STAGING_EVIDENCE_PATH: artifacts/whatsapp-staging-e2e/evidence.json
+      WHATSAPP_DEVICE_E2E_EVIDENCE_PATH: artifacts/whatsapp-device-e2e/evidence.json
+      WHATSAPP_DEVICE_E2E_ARTIFACT_DIR: artifacts/whatsapp-device-e2e/screenshots
+      WHATSAPP_DEVICE_E2E_ATTESTATION_KEY_ID: ${{ vars.DEVICE_QUALIFICATION_ATTESTATION_KEY_ID }}
+      WHATSAPP_DEVICE_E2E_ATTESTATION_PRIVATE_KEY: ${{ secrets.DEVICE_QUALIFICATION_ATTESTATION_PRIVATE_KEY }}
+      BROWSERSTACK_USERNAME: ${{ secrets.BROWSERSTACK_USERNAME }}
+      BROWSERSTACK_ACCESS_KEY: ${{ secrets.BROWSERSTACK_ACCESS_KEY }}
+      BROWSERSTACK_DEVICE_ID: ${{ vars.BROWSERSTACK_DEVICE_ID }}
+      BROWSERSTACK_DEVICE_NAME: ${{ vars.BROWSERSTACK_DEVICE_NAME }}
+      BROWSERSTACK_DEVICE_OS_VERSION: ${{ vars.BROWSERSTACK_DEVICE_OS_VERSION }}
+      BROWSERSTACK_DEVICE_SIM_PHONE: ${{ secrets.BROWSERSTACK_DEVICE_SIM_PHONE }}
+      BROWSERSTACK_DEVICE_PERSISTENCE_CONFIRMED: ${{ vars.BROWSERSTACK_DEVICE_PERSISTENCE_CONFIRMED }}
+      BROWSERSTACK_WHATSAPP_APP_PACKAGE: ${{ vars.BROWSERSTACK_WHATSAPP_APP_PACKAGE }}
+      BROWSERSTACK_WHATSAPP_APP_ACTIVITY: ${{ vars.BROWSERSTACK_WHATSAPP_APP_ACTIVITY }}
+      BROWSERSTACK_WHATSAPP_APP_VERSION: ${{ vars.BROWSERSTACK_WHATSAPP_APP_VERSION }}
+      BROWSERSTACK_APPIUM_VERSION: ${{ vars.BROWSERSTACK_APPIUM_VERSION }}
+      STAGING_QUALIFICATION_ENV_FILE: ${{ secrets.STAGING_QUALIFICATION_ENV_FILE }}
+
+    steps:
+      - name: Validate protected device qualification coordinates
+        env:
+          STAGING_QUALIFICATION_RUN_ID: ${{ vars.DEVICE_QUALIFICATION_STAGING_CI_RUN_ID }}
+        run: |
+          node <<'NODE'
+          const required = [
+            "DEVICE_QUALIFICATION_ALLOWED_REF", "DEVICE_QUALIFICATION_COMMIT_SHA",
+            "WHATSAPP_DEVICE_E2E_BASE_URL", "WHATSAPP_DEVICE_E2E_QUALIFICATION_RUN_ID",
+            "WHATSAPP_DEVICE_E2E_EXPECTED_RELEASE", "WHATSAPP_DEVICE_E2E_EXPECTED_IMAGE_DIGEST",
+            "WHATSAPP_DEVICE_E2E_NEO_PHONE", "WHATSAPP_DEVICE_E2E_ATTESTATION_KEY_ID",
+            "WHATSAPP_DEVICE_E2E_ATTESTATION_PRIVATE_KEY", "BROWSERSTACK_USERNAME",
+            "BROWSERSTACK_ACCESS_KEY", "BROWSERSTACK_DEVICE_ID", "BROWSERSTACK_DEVICE_NAME",
+            "BROWSERSTACK_DEVICE_OS_VERSION", "BROWSERSTACK_DEVICE_SIM_PHONE",
+            "BROWSERSTACK_WHATSAPP_APP_PACKAGE", "BROWSERSTACK_WHATSAPP_APP_ACTIVITY",
+            "BROWSERSTACK_WHATSAPP_APP_VERSION", "BROWSERSTACK_APPIUM_VERSION",
+            "STAGING_QUALIFICATION_ENV_FILE", "STAGING_QUALIFICATION_RUN_ID",
+          ];
+          for (const name of required) {
+            if (!process.env[name]?.trim()) throw new Error(`Protected device input ${name} is required.`);
+          }
+          if (process.env.GITHUB_REF !== process.env.DEVICE_QUALIFICATION_ALLOWED_REF) {
+            throw new Error("Device qualification must run from the protected full Git ref.");
+          }
+          if (process.env.GITHUB_SHA.toLowerCase() !== process.env.DEVICE_QUALIFICATION_COMMIT_SHA.toLowerCase()) {
+            throw new Error("Device qualification commit does not match the protected candidate.");
+          }
+          if (process.env.BROWSERSTACK_DEVICE_PERSISTENCE_CONFIRMED !== "true") {
+            throw new Error("The dedicated device must retain WhatsApp app/account state between sessions.");
+          }
+          if (!/^[1-9][0-9]*$/.test(process.env.STAGING_QUALIFICATION_RUN_ID)) {
+            throw new Error("The staging qualification run ID is invalid.");
+          }
+          const endpoint = new URL(process.env.WHATSAPP_DEVICE_E2E_BASE_URL);
+          if (endpoint.protocol !== "https:"
+            || !/(?:^|[.-])(?:staging|stage|preprod|sandbox|test)(?:[.-]|$)/i.test(endpoint.hostname)) {
+            throw new Error("Device qualification requires an explicit staging HTTPS endpoint.");
+          }
+          NODE
+
+      - name: Check out the exact candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prove the checkout matches the protected candidate
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require("node:child_process");
+          const actual = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim().toLowerCase();
+          if (actual !== process.env.DEVICE_QUALIFICATION_COMMIT_SHA.toLowerCase()) {
+            throw new Error("The checked-out commit does not match the protected device target.");
+          }
+          NODE
+
+      - name: Verify the selected staging qualification run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_QUALIFICATION_RUN_ID: ${{ vars.DEVICE_QUALIFICATION_STAGING_CI_RUN_ID }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${STAGING_QUALIFICATION_RUN_ID}" > "${RUNNER_TEMP}/staging-run.json"
+          node <<'NODE'
+          const { readFileSync } = require("node:fs");
+          const run = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP}/staging-run.json`, "utf8"));
+          if (run.id !== Number(process.env.STAGING_QUALIFICATION_RUN_ID)
+            || run.repository?.full_name !== process.env.GITHUB_REPOSITORY
+            || run.name !== "WhatsApp Staging Qualification"
+            || run.head_sha?.toLowerCase() !== process.env.GITHUB_SHA.toLowerCase()
+            || run.status !== "completed" || run.conclusion !== "success") {
+            throw new Error("The selected backend staging qualification is not the exact successful candidate run.");
+          }
+          NODE
+
+      - name: Download the exact signed staging artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: neo-whatsapp-staging-e2e-v2
+          path: artifacts/whatsapp-staging-e2e
+          repository: ${{ github.repository }}
+          run-id: ${{ vars.DEVICE_QUALIFICATION_STAGING_CI_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.4.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install exact candidate dependencies
+        run: npm ci
+
+      - name: Materialize protected staging runtime configuration
+        run: |
+          node <<'NODE'
+          const { writeFileSync } = require("node:fs");
+          const value = process.env.STAGING_QUALIFICATION_ENV_FILE;
+          if (!value || value.length > 100_000 || value.includes("\0")) {
+            throw new Error("The protected staging configuration is missing or invalid.");
+          }
+          writeFileSync(".env", value.endsWith("\n") ? value : `${value}\n`, { mode: 0o600 });
+          NODE
+
+      - name: Run buyer, seller, Flow, Pidgin, unclear-grammar, and assistant journeys
+        run: npm run e2e:device:whatsapp
+
+      - name: Validate the bounded signed device artifact
+        run: |
+          node <<'NODE'
+          const { lstatSync } = require("node:fs");
+          const stat = lstatSync(process.env.WHATSAPP_DEVICE_E2E_EVIDENCE_PATH);
+          if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 100 || stat.size > 2_000_000) {
+            throw new Error("Device qualification must produce one bounded regular JSON evidence file.");
+          }
+          NODE
+
+      - name: Upload signed evidence and stage screenshots
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: neo-whatsapp-device-e2e-v1
+          path: artifacts/whatsapp-device-e2e
+          if-no-files-found: error
+          retention-days: 2
+          overwrite: false
+
+      - name: Record device qualification coordinates
+        run: |
+          {
+            echo "## WhatsApp dedicated-device qualification passed"
+            echo
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Image: \`${WHATSAPP_DEVICE_E2E_EXPECTED_IMAGE_DIGEST}\`"
+            echo "- Artifact: \`neo-whatsapp-device-e2e-v1\`"
+            echo
+            echo "This evidence came from the official WhatsApp client on a persistent dedicated BrowserStack device. It performs no production deployment."
+          } >> "${GITHUB_STEP_SUMMARY}"
