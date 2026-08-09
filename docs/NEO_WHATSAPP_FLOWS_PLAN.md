@@ -297,6 +297,8 @@ Run both reviews against the actual files and diff for every slice:
 
 ### WF-05 — Seller onboarding and single-product draft Flows
 
+**Current native-chat slice:** Seller entry now exposes only the highest-priority executable action. A generated shop name has one owner-bound, audit-backed change with an exact old/new confirmation and a database-enforced once-only boundary. Product draft questions use plain text when the answer is arbitrary, preserve explicit price/stock facts supplied out of order, and show buttons only for bounded choices. Media failures keep the draft, hide internal diagnostics, and offer retry or continue-without-photo. This closes the immediate chat defects; the optional multi-field Flow below remains future work rather than an availability claim.
+
 **Goal:** Use Flows for bounded seller input while keeping operational work in the dashboard.
 
 **Owned files:**
@@ -309,11 +311,13 @@ Run both reviews against the actual files and diff for every slice:
 
 - Reuse the WhatsApp phone and silently created merchant/store; never ask the seller to register or repeat the phone.
 - Onboarding captures only missing safe business fields.
-- Product Flow captures one product's structured fields and optional media, then creates or updates a durable draft checkpoint only.
+- Keep a single arbitrary field in chat. Use the product Flow only when several structured fields are missing or the seller explicitly opens the form; preload every already known fact so switching surfaces does not repeat a question.
+- Product Flow captures one product's structured fields and optional media, then creates or updates a durable draft checkpoint only. Its screens and footer actions must match the actual next state; do not advertise commands that are absent from the rendered surface.
+- Flow/chat media recovery uses safe error codes and preserves all accepted fields. The seller sees only retry or continue-without-photo, while internal hash/provider details stay in protected diagnostics.
 - Publication remains a separate explicit command with current ownership, media, price, stock, and checkpoint revalidation.
 - Multi-product catalogue management, inventory tables, order inbox, customers, analytics, and payouts remain seller-web responsibilities.
 
-**Verification:** incomplete/resumed Flow, duplicate completion, ownership mismatch, stale checkpoint, invalid media, no implicit publish, support interruption/resume, and dashboard parity tests.
+**Verification:** incomplete/resumed Flow, duplicate completion, ownership mismatch, stale checkpoint, out-of-order fields, invalid media with no technical leakage, exact next-action rendering, no implicit publish, support interruption/resume, and dashboard parity tests.
 
 ### WF-06 — Protected verification and compact status hybrids
 

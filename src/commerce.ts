@@ -52,6 +52,8 @@ type StoreRow = {
   logo_url: string | null;
   public_catalogue_url: string | null;
   status: StoreStatus;
+  name_changed_at: string | null;
+  name_changed_by_user_id: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -80,10 +82,12 @@ export type MerchantRecord = Omit<
   updatedAt: string;
 };
 
-export type StoreRecord = Omit<StoreRow, "merchant_id" | "logo_url" | "public_catalogue_url" | "created_at" | "updated_at"> & {
+export type StoreRecord = Omit<StoreRow, "merchant_id" | "logo_url" | "public_catalogue_url" | "name_changed_at" | "name_changed_by_user_id" | "created_at" | "updated_at"> & {
   merchantId: string;
   logoUrl?: string;
   publicCatalogueUrl?: string;
+  nameChangedAt?: string;
+  nameChangedByUserId?: string;
   createdAt: string;
   updatedAt: string;
 };
@@ -280,6 +284,8 @@ export async function createStore(
     logoUrl: logoUrl ?? undefined,
     publicCatalogueUrl: publicCatalogueUrl ?? undefined,
     status,
+    nameChangedAt: undefined,
+    nameChangedByUserId: undefined,
     createdAt: now,
     updatedAt: now,
   };
@@ -415,6 +421,8 @@ function mapStore(row: StoreRow): StoreRecord {
     logoUrl: row.logo_url ?? undefined,
     publicCatalogueUrl: row.public_catalogue_url ?? undefined,
     status: row.status,
+    nameChangedAt: row.name_changed_at ?? undefined,
+    nameChangedByUserId: row.name_changed_by_user_id ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

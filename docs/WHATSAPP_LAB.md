@@ -30,7 +30,7 @@ Optional `NEO_LAB_DATABASE_URL`, `NEO_LAB_APP_PORT`, and `NEO_LAB_PORT` values s
 
 ## Diagnostic controls
 
-The browser toolbar is a diagnostic surface over the same Neo runtime, not a second workflow implementation. It can select the seeded `fresh`, `commerce`, or `homes` scenario; show one participant conversation at a time; safely reset the validated isolated database; and filter sanitized Inspector evidence into inbound, outbound, Flow, state, lifecycle, audit, queue, or error records.
+The browser toolbar is a diagnostic surface over the same Neo runtime, not a second workflow implementation. It can select the seeded `fresh`, `commerce`, or `homes` scenario; show one participant conversation at a time; safely reset the validated isolated database; and filter sanitized Inspector evidence into inbound, outbound, Flow, state, lifecycle, audit, queue, or error records. The Queue filter reads the actual `queues` snapshot rather than an unused singular key.
 
 The Lab header is route-aware: `fresh` uses the parent Neo mark, `commerce` switches to the approved Neo Commerce mark, and `homes` switches to the approved Neo Homes mark. This proves local brand routing only; it is not evidence that Meta has approved or displayed either business identity in the WhatsApp client.
 
@@ -79,6 +79,7 @@ The other canonical assets are `address-capture.json`, `payment-method.json`, an
 - The canonical `assets/whatsapp-flows/buyer-checkout.json` drives the test renderer. Every encrypted endpoint response is checked against the current screen schema before it is shown.
 - Buyer and seller messages are separate signed inbound events. The inspection panel shows redacted events, sessions, lifecycle/audit events, order/payment state and queue state.
 - The seeded world has a verified `Neo Lab Footwear` seller, one published black size-42 loafer and one buyer. The Lab fixture planner only replaces the unavailable external planning model; it does not replace any Neo workflow or business action.
+- The seller card exposes product-step inputs for name, category, description, price, stock, and photo. They may be sent in any order through the signed webhook. Photo review, draft review, and publication still use the actual runtime buttons and confirmation boundaries. The State inspector exposes only field completeness and photo/review state, never the entered product copy.
 - Meta delivery is capture-only. Payment and logistics stay on the existing safe local adapters. The deterministic payment button sends the normal Paystack webhook route, waits for the provider command to settle, then confirms payment through the real callback worker.
 
 The main browser path is: search `I need black loafers size 42`, select the result, open the Flow, add the item, choose checkout, supply delivery data, review in WhatsApp, tap `Pay Now`, use `Confirm latest test payment`, then have the seller review and explicitly accept the paid order. The buyer receives the updated preparation status.
@@ -96,7 +97,7 @@ npm run test:flows:local
 npm run test:flows:meta
 ```
 
-The integration test proves duplicate receipt idempotency, the full signed buyer checkout/payment/seller-notification path, exact `Pay Now` confirmation boundary, and refusal of an invalid Flow mutation. The Playwright test proves the browser renderer path. CI runs the browser check in a dedicated PostgreSQL/Chromium job with no provider credentials.
+The integration test proves duplicate receipt idempotency, the full signed buyer checkout/payment/seller-notification path, exact `Pay Now` confirmation boundary, refusal of an invalid Flow mutation, and out-of-order seller product details plus photo review. The Playwright suite proves the buyer, seller-product, Homes, and diagnostic-control browser paths. CI runs the browser check in a dedicated PostgreSQL/Chromium job with no provider credentials.
 
 Existing PostgreSQL and Flow contract tests remain the broader coverage for stale/tampered/expired Flow tokens, provider retries and confirmation-boundary recovery cases. The Lab browser tests cover scenario selection, conversation switching, the retry control, evidence filtering, and reset; focused integration tests cover the lease and durable-state consequences. The Inspector exposes errors as sanitized evidence rather than treating them as a successful demo.
 

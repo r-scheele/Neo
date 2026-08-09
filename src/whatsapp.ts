@@ -164,7 +164,7 @@ import {
   verifyWhatsAppFlowToken,
   WhatsAppFlowTokenError,
 } from "./whatsapp-flow-token";
-import { executeSellerOrderFulfilmentAction, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction, type SellerOrderFulfilmentActionFact } from "./seller-conversation-actions";
+import { changeSellerShopNameOnceAction, executeSellerOrderFulfilmentAction, normalizeSellerShopName, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction, type SellerOrderFulfilmentActionFact } from "./seller-conversation-actions";
 import { createSellerAuthChallenge, sellerVerifyPath } from "./seller-auth";
 import {
   BuyerOrderRemedyError,
@@ -326,13 +326,15 @@ type WebhookEventRow = {
 };
 
 type SellerRegistrationMetadata = {
-  step: "business_name" | "category" | "pickup_area" | "payout_intent" | "completed";
+  step: "business_name" | "category" | "pickup_area" | "payout_intent" | "shop_name" | "shop_name_confirm" | "completed";
   businessName?: string;
   category?: string;
   pickupArea?: string;
   payoutIntent?: string;
   merchantId?: string;
   storeId?: string;
+  proposedShopName?: string;
+  shopNameConfirmationId?: string;
 };
 
 type ProductCreationMetadata = {
@@ -1161,7 +1163,7 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
       if (!mediaResponse.ok) throw new Error(`Meta media download failed with HTTP ${mediaResponse.status}.`);
       const data = await readBoundedResponseBody(mediaResponse, 5_000_000);
       const expectedHash = stringValue(record?.sha256) ?? media.sha256;
-      if (expectedHash && createHash("sha256").update(data).digest("base64") !== expectedHash) throw new Error("WhatsApp media hash did not match Meta metadata.");
+      if (expectedHash && !matchesSha256Digest(data, expectedHash)) throw new Error("WhatsApp media hash did not match Meta metadata.");
       return { data, contentType, fileName: media.fileName ?? `whatsapp-${media.id}${extensionForMediaType(contentType)}`, ...(expectedHash ? { sha256: expectedHash } : {}) };
     },
   };
@@ -1431,6 +1433,9 @@ export async function ingestWhatsAppWebhook(
   const returnLaterCloseRequested = isReturnLaterCloseRequest(event.body);
   const categoryBrowseRequested = isExplicitCategoryBrowseRequest(event.body ?? "");
   const sellerEntryRequested = isSellerEntryRequest(event.body);
+  const activeShopNameChange = existingSession
+    ? ["shop_name", "shop_name_confirm"].includes(activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now).sellerRegistration?.step ?? "")
+    : false;
   const selectedCategory = selectedBuyerCategory(event.body ?? "");
   const checkoutRetryRequested = isCheckoutRetryRequest(event.body ?? "");
   const checkoutEditActionId = parsePendingCheckoutEditActionId(event.body);
@@ -1459,6 +1464,8 @@ export async function ingestWhatsAppWebhook(
     planned = groundCategoryBrowsePlan(planningSession);
   } else if (sellerEntryRequested) {
     planned = groundSellerEntryPlan(planningSession);
+  } else if (activeShopNameChange || event.catalogOrder) {
+    planned = activeShopNameChange ? groundSellerEntryPlan(planningSession) : groundGreetingPlan(planningSession);
   } else if (selectedCategory) {
     planned = groundSelectedCategoryPlan(selectedCategory, event.body ?? "");
   } else if (checkoutRetryRequested || checkoutEditActionId) {
@@ -8027,6 +8034,14 @@ async function advanceProductCreation(
     return await promptProductCreation(db, input, existing, productPhotoAttachmentPrompt(), "product_creation_photo_pending", { merchant, store });
   }
 
+  if (existing && isContinueWithoutProductPhoto(answer)) {
+    if (isCompleteProductDraft(existing)) {
+      const complete = requireProductCreationDraft({ ...existing, step: "confirm" });
+      return await promptProductCreation(db, input, complete, productDraftConfirmationMessage(complete), "product_creation_confirm", { merchant, store });
+    }
+    return await promptProductDraftField(db, input, { ...existing, step: "details" }, merchant, store, "Continuing without a photo.");
+  }
+
   if (existing?.imageUrl && isRemoveProductPhoto(answer)) {
     await removeDraftSellerProductImage(db, input.uploadStorage, input.user.id, existing.imageUrl);
     const next = { ...existing, imageUrl: undefined };
@@ -8043,10 +8058,7 @@ async function advanceProductCreation(
         db,
         input,
         { step: "details", checkpointId: `whatsapp-product-draft:${input.session.id}:${input.event.eventId}` },
-        interactiveButtons("Let’s add your product. First, what should buyers call it?", [
-          { id: "Add photo", title: "Add photo" },
-          { id: "Save and exit", title: "Save and exit" },
-        ]),
+        textInputPrompt("Let’s add your product. First, what should buyers call it?"),
       );
     }
 
@@ -8202,7 +8214,7 @@ async function captureSellerProductImage(
       db,
       input,
       base,
-      textInputPrompt("I could not securely save that product photo. Your other draft details are unchanged. Try again later or continue without a photo."),
+      productPhotoFailureMessage(),
       base.step === "confirm" ? "product_creation_confirm" : "product_creation_collect_details",
       { merchant, store },
     );
@@ -8216,13 +8228,12 @@ async function captureSellerProductImage(
       ownerUserId: input.user.id,
       purpose: "seller_product_image",
     });
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : "The photo could not be saved.";
+  } catch {
     return await promptProductCreation(
       db,
       input,
       base,
-      textInputPrompt(`${reason} Your other draft details are unchanged.`),
+      productPhotoFailureMessage(),
       base.step === "confirm" ? "product_creation_confirm" : "product_creation_collect_details",
       { merchant, store },
     );
@@ -8251,6 +8262,13 @@ async function captureSellerProductImage(
     await removeDraftSellerProductImage(db, input.uploadStorage, input.user.id, base.pendingImageUrl);
   }
   return await promptProductCreation(db, input, next, productPhotoReviewMessage(), "product_creation_photo_review", { merchant, store });
+}
+
+function productPhotoFailureMessage(): WhatsAppOutboundMessageContent {
+  return interactiveButtons("I couldn’t verify that photo, so I did not save it. Your other draft details are unchanged.", [
+    { id: "Add photo", title: "Try photo again" },
+    { id: "Continue without photo", title: "Continue without photo" },
+  ]);
 }
 
 async function sellerProductMediaAvailable(db: AppDatabase, storage: UploadStorage | undefined, ownerUserId: string, imageUrl: string): Promise<boolean> {
@@ -8364,6 +8382,71 @@ async function collectProductDraftDetails(
   const answer = optional(input.event.body);
   if (!answer) return promptProductDraftField(db, input, existing, merchant, store);
 
+  const explicit = explicitProductDraftValues(answer);
+  const explicitlySaved = [
+    explicit.title !== undefined ? "name" : undefined,
+    explicit.category !== undefined ? "category" : undefined,
+    explicit.description !== undefined ? "description" : undefined,
+    explicit.price !== undefined ? "price" : undefined,
+    explicit.stock !== undefined ? "stock" : undefined,
+  ].filter((value): value is string => Boolean(value));
+  if (explicitlySaved.length > 0) {
+    let next: ProductCreationMetadata = {
+      ...existing,
+      checkpointId: existing.checkpointId ?? `whatsapp-product-draft:${input.session.id}:${input.event.eventId}`,
+      ...(explicit.title !== undefined ? { title: explicit.title } : {}),
+      ...(explicit.category !== undefined ? { category: explicit.category } : {}),
+      ...(explicit.description !== undefined ? { description: explicit.description } : {}),
+      ...(explicit.price !== undefined ? { price: explicit.price } : {}),
+      ...(explicit.stock !== undefined ? { stock: explicit.stock } : {}),
+    };
+    const canCompleteFreeFormDraft = explicit.title !== undefined
+      || (explicit.price !== undefined && explicit.stock !== undefined && explicit.category === undefined && explicit.description === undefined);
+    if (canCompleteFreeFormDraft) {
+      try {
+        const generated = input.aiProvider.generateProductDraft({
+          body: input.event.body,
+          mediaUrl: input.event.mediaUrl,
+          messageType: input.event.messageType,
+          merchant,
+          store,
+        });
+        next = {
+          ...next,
+          title: explicit.title ?? generated.title,
+          category: next.category ?? generated.category,
+          description: next.description ?? generated.description,
+          price: next.price ?? generated.price,
+          stock: next.stock ?? generated.stock,
+          imageUrl: next.imageUrl ?? generated.imageUrl,
+        };
+        if (!nextProductDraftField(next)) {
+          const complete = requireProductCreationDraft({ ...next, step: "confirm" });
+          return {
+            productCreation: complete,
+            state: "product_creation_confirm",
+            outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, productDraftConfirmationMessage(complete), input.now),
+            merchant,
+            store,
+          };
+        }
+      } catch {
+        // Keep the explicitly parsed facts and ask only for the next missing field.
+      }
+    }
+    if (!nextProductDraftField(next)) {
+      const complete = requireProductCreationDraft({ ...next, step: "confirm" });
+      return {
+        productCreation: complete,
+        state: "product_creation_confirm",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, productDraftConfirmationMessage(complete), input.now),
+        merchant,
+        store,
+      };
+    }
+    return promptProductDraftField(db, input, next, merchant, store, `${sentenceCase(humanList(explicitlySaved))} saved.`);
+  }
+
   try {
     const complete = input.aiProvider.generateProductDraft({
       body: input.event.body,
@@ -8453,13 +8536,29 @@ async function promptProductDraftField(
     db,
     input,
     draft,
-    interactiveButtons(`${notice ? `${notice} ` : ""}${prompt}`, [
-      { id: "Add photo", title: "Add photo" },
-      { id: "Save and exit", title: "Save and exit" },
-    ]),
+    textInputPrompt(`${notice ? `${notice} ` : ""}${prompt}`),
     "product_creation_collect_details",
     { merchant, store },
   );
+}
+
+function explicitProductDraftValues(value: string): Pick<ProductCreationMetadata, "title" | "category" | "description" | "price" | "stock"> {
+  const title = labelledProductDraftValue(value, "(?:(?:product|item)\\s+name|name|title)", 120);
+  const category = labelledProductDraftValue(value, "category", 60)?.toLowerCase();
+  const description = labelledProductDraftValue(value, "(?:description|details)", 500);
+  const price = /(?:₦|#\s*\d|\b\d+(?:\.\d+)?k\b|\b(?:ngn|naira|price|cost)\b|\b(?:sells?|selling|goes?)\s+for\b)/i.test(value)
+    ? parseNairaMinor(value)
+    : undefined;
+  const stock = /\b(?:stock|available|availability|quantity|qty|packs?|pieces?|pcs?|units?|items?|bottles?|bags?|pairs?|sets?|cartons?|boxes?|we\s+have)\b/i.test(value)
+    ? parseStock(value)
+    : undefined;
+  return { ...(title ? { title: titleCase(title) } : {}), ...(category ? { category } : {}), ...(description ? { description } : {}), price, stock };
+}
+
+function labelledProductDraftValue(value: string, labelPattern: string, maxLength: number): string | undefined {
+  const nextLabel = "(?:(?:product|item)\\s+name|name|title|category|description|details|price|cost|stock|quantity|qty)";
+  const match = value.match(new RegExp(`\\b(?:${labelPattern})\\s*(?:is\\b|:|=|-)\\s*([\\s\\S]+?)(?=\\s+${nextLabel}\\s*(?:is\\b|:|=|-)|[,;\\n]|$)`, "i"));
+  return conciseProductField(match?.[1] ?? "", maxLength);
 }
 
 function nextProductDraftField(draft: ProductCreationMetadata): "title" | "category" | "description" | "price" | "stock" | undefined {
@@ -8768,6 +8867,104 @@ async function advanceSellerRegistration(
     idempotencyKey: `seller-workspace:${input.user.id}`,
     now: new Date(input.now),
   });
+  const shopNameStep = input.metadata.sellerRegistration?.step;
+  if (isShopNameChangeRequest(input.body) || shopNameStep === "shop_name" || shopNameStep === "shop_name_confirm") {
+    const cancelled = isShopNameChangeCancellation(input.body);
+    if (cancelled) {
+      const workspace = await sellerWorkspaceEntryMessage(db, {
+        user: input.user,
+        appUrl: input.appUrl,
+        attentionEnabled: input.attentionEnabled === true,
+        returning: true,
+      });
+      return {
+        sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
+        state: "seller_shop_name_change_cancelled",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, prependMessageBody(workspace, `${action.store.name} stays unchanged.`), input.now),
+        merchant: action.merchant,
+        store: action.store,
+      };
+    }
+    if (action.store.nameChangedAt) {
+      const workspace = await sellerWorkspaceEntryMessage(db, {
+        user: input.user,
+        appUrl: input.appUrl,
+        attentionEnabled: input.attentionEnabled === true,
+        returning: true,
+      });
+      return {
+        sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
+        state: "seller_shop_name_change_already_used",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, prependMessageBody(workspace, `Your one shop-name change has already been used. ${action.store.name} stays unchanged.`), input.now),
+        merchant: action.merchant,
+        store: action.store,
+      };
+    }
+    const pending = input.metadata.sellerRegistration;
+    if (pending?.step === "shop_name_confirm" && isBoundShopNameConfirmation(input.body, pending)) {
+      const changed = await changeSellerShopNameOnceAction(db, {
+        actorUserId: input.user.id,
+        merchantId: action.merchant.id,
+        storeId: action.store.id,
+        name: required(pending.proposedShopName, "Proposed shop name"),
+        now: new Date(input.now),
+      });
+      const workspace = await sellerWorkspaceEntryMessage(db, {
+        user: input.user,
+        appUrl: input.appUrl,
+        attentionEnabled: input.attentionEnabled === true,
+        returning: true,
+      });
+      return {
+        sellerRegistration: { step: "completed", merchantId: changed.merchant.id, storeId: changed.store.id },
+        state: "seller_shop_name_changed",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, prependMessageBody(workspace, `Your shop is now ${changed.store.name}. This was your one allowed name change.`), input.now),
+        merchant: changed.merchant,
+        store: changed.store,
+      };
+    }
+    if (isShopNameChangeRequest(input.body) && shopNameStep !== "shop_name" && shopNameStep !== "shop_name_confirm") {
+      return {
+        sellerRegistration: { step: "shop_name", merchantId: action.merchant.id, storeId: action.store.id },
+        state: "seller_shop_name_collect",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`Your shop is currently ${action.store.name}. Send the new name. You can change it only once.`), input.now),
+        merchant: action.merchant,
+        store: action.store,
+      };
+    }
+    try {
+      const proposedShopName = normalizeSellerShopName(required(input.body, "Shop name"));
+      if (proposedShopName.toLocaleLowerCase("en-NG") === action.store.name.toLocaleLowerCase("en-NG")) {
+        throw new Error("Send a different shop name, or cancel.");
+      }
+      const shopNameConfirmationId = randomUUID();
+      return {
+        sellerRegistration: { step: "shop_name_confirm", merchantId: action.merchant.id, storeId: action.store.id, proposedShopName, shopNameConfirmationId },
+        state: "seller_shop_name_confirm",
+        outboundMessage: await insertOutboundWhatsAppMessage(
+          db,
+          input.session,
+          input.provider,
+          interactiveButtons(`Change your shop name from ${action.store.name} to ${proposedShopName}? You can do this only once.`, [
+            { id: shopNameConfirmationActionId(shopNameConfirmationId), title: "Confirm shop name" },
+            { id: "Cancel shop name", title: "Cancel" },
+          ]),
+          input.now,
+        ),
+        merchant: action.merchant,
+        store: action.store,
+      };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "Send a valid shop name.";
+      return {
+        sellerRegistration: { step: "shop_name", merchantId: action.merchant.id, storeId: action.store.id },
+        state: "seller_shop_name_collect",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`${reason} Send a new shop name, or type Cancel.`), input.now),
+        merchant: action.merchant,
+        store: action.store,
+      };
+    }
+  }
   if (isConnectExistingShopRequest(input.body)) {
     if (!input.catalogImportEnabled || !input.appUrl) {
       return {
@@ -11476,7 +11673,24 @@ function isSupportContinueRequest(body: string | undefined): boolean {
 }
 
 function isSellerEntryRequest(body: string | undefined): boolean {
-  return /^(?:sell on neo|connect existing shop|connect shop|start fresh)$/i.test(body?.trim() ?? "");
+  return /^(?:sell on neo|connect existing shop|connect shop|start fresh|name shop|change shop name|rename shop)$/i.test(body?.trim() ?? "");
+}
+
+function isShopNameChangeRequest(body: string | undefined): boolean {
+  return /^(?:name shop|change shop name|rename shop)$/i.test(body?.trim() ?? "");
+}
+
+function isShopNameChangeCancellation(body: string | undefined): boolean {
+  return /^(?:cancel|cancel shop name|keep current name)$/i.test(body?.trim() ?? "");
+}
+
+function shopNameConfirmationActionId(confirmationId: string): string {
+  return `confirm_shop_name:${confirmationId}`;
+}
+
+function isBoundShopNameConfirmation(body: string | undefined, metadata: SellerRegistrationMetadata): boolean {
+  return Boolean(metadata.shopNameConfirmationId)
+    && body?.trim() === shopNameConfirmationActionId(metadata.shopNameConfirmationId!);
 }
 
 function isInitialSellerEntryRequest(body: string | undefined): boolean {
@@ -12235,6 +12449,21 @@ function assertMetaMediaUrl(value: string): string {
   return url.toString();
 }
 
+function matchesSha256Digest(data: Buffer, expected: string): boolean {
+  const normalized = expected.trim();
+  let expectedBytes: Buffer;
+  if (/^[0-9a-f]{64}$/i.test(normalized)) {
+    expectedBytes = Buffer.from(normalized, "hex");
+  } else {
+    const base64 = normalized.replaceAll("-", "+").replaceAll("_", "/");
+    const padded = `${base64}${"=".repeat((4 - (base64.length % 4)) % 4)}`;
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(padded)) return false;
+    expectedBytes = Buffer.from(padded, "base64");
+  }
+  const actual = createHash("sha256").update(data).digest();
+  return expectedBytes.byteLength === actual.byteLength && timingSafeEqual(expectedBytes, actual);
+}
+
 async function readBoundedResponseBody(response: Response, maximumBytes: number): Promise<Buffer> {
   const declaredLength = Number(response.headers.get("content-length"));
   if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) throw new Error("WhatsApp media exceeds Neo's 5 MB private-upload limit.");
@@ -12610,6 +12839,10 @@ function titleCase(value: string): string {
   return value.replace(/(^|\s)\p{L}/gu, (letter) => letter.toUpperCase());
 }
 
+function sentenceCase(value: string): string {
+  return value ? `${value[0]!.toUpperCase()}${value.slice(1)}` : value;
+}
+
 function statusLabel(value: string): string {
   if (value === "awaiting_payment" || value === "payment_pending") return "Awaiting payment";
   const normalized = value.replace(/_/g, " ");
@@ -12676,6 +12909,10 @@ function isReviewProductDraft(answer: string | undefined): boolean {
 
 function isAddProductPhoto(answer: string | undefined): boolean {
   return /^(?:add|attach|replace)(?: this)? photo$/i.test(answer ?? "");
+}
+
+function isContinueWithoutProductPhoto(answer: string | undefined): boolean {
+  return /^continue without photo$/i.test(answer ?? "");
 }
 
 function isUseProductPhoto(answer: string | undefined): boolean {
@@ -12781,9 +13018,12 @@ async function sellerWorkspaceEntryMessage(
   ];
   const completed = setupSteps.filter(Boolean).length;
   const attentionCount = attention?.total ?? 0;
+  const needsShopName = !store.nameChangedAt;
   const needsProduct = catalogue.totalProducts === 0;
   const recommendation = attentionCount > 0
     ? "Open the highest-priority item first."
+    : needsShopName
+      ? "Choose your shop name. You can do this once."
     : needsProduct
       ? "Add your first product."
       : !payoutAccount
@@ -12800,20 +13040,21 @@ async function sellerWorkspaceEntryMessage(
     : [
         "Let’s set up your store. We’ll start with the basics.",
         `Store: ${store.name}. Setup progress: ${completed} of ${setupSteps.length} complete.`,
-        "Your seller workspace is ready. Next, add your first product.",
+        needsShopName
+          ? "Your seller workspace is ready. Next, choose your shop name. You can do this once."
+          : "Your seller workspace is ready. Next, add your first product.",
       ].join("\n");
 
   const next = attentionCount > 0
     ? { label: "View attention", id: "View attention", path: "/seller/attention" }
+    : needsShopName
+      ? { label: "Name shop", id: "Name shop", path: "/seller" }
     : needsProduct
       ? { label: "Add product", id: "Add product", path: "/seller/catalogue" }
       : completed < setupSteps.length
         ? { label: "Continue setup", id: "Verify shop", path: merchant.verificationStatus !== "verified" ? "/seller/payout-verification" : "/seller" }
         : { label: "Add product", id: "Add product", path: "/seller/catalogue" };
-  return interactiveButtons(body, [
-    { id: next.id, title: next.label },
-    ...(next.id === "Add product" ? [] : [{ id: "Add product", title: "Add product" }]),
-  ]);
+  return interactiveButtons(body, [{ id: next.id, title: next.label }]);
 }
 
 function productDraftConfirmationMessage(draft: CatalogueDraft, prefix?: string): WhatsAppOutboundMessageContent {
@@ -12902,7 +13143,7 @@ function groundedSelectionRecoveryMessage(
 function buyerRecommendationsMessage(recommendations: BuyerRecommendation[], query: string, deliveryQuoteBlocked = false, dialoguePolicyNotice?: string): WhatsAppOutboundMessageContent {
   const deliveryBoundary = deliveryQuoteBlocked ? " I need the exact delivery address before a courier can confirm the fee or arrival time." : "";
   return buyerRecommendationListMessage(
-    withDialoguePolicyNotice(dialoguePolicyNotice, `You’re looking for ${shortText(query, 80)}. Here are the best current matches.${deliveryBoundary} Send “Show more”, “Compare”, or “Change filters” when needed.`),
+    withDialoguePolicyNotice(dialoguePolicyNotice, `You’re looking for ${shortText(query, 80)}. Here are the best current matches.${deliveryBoundary} Open View options to choose a current match.`),
     recommendations,
   );
 }
@@ -12972,7 +13213,7 @@ async function sendBuyerRecommendationMessages(
     if (mappings.length === visibleRecommendations.length) {
       const deliveryBoundary = deliveryQuoteBlocked ? " I need the exact delivery address before a courier can confirm the fee or arrival time." : "";
       const query = input.commerceState.buyer.productQuery ?? "these products";
-      const body = withDialoguePolicyNotice(dialoguePolicyNotice, `You’re looking for ${shortText(query, 80)}. Here are the best current matches.${deliveryBoundary} Send “Show more”, “Compare”, or “Change filters” when needed.`);
+      const body = withDialoguePolicyNotice(dialoguePolicyNotice, `You’re looking for ${shortText(query, 80)}. Here are the best current matches.${deliveryBoundary} Open View items to choose a current match.`);
       return insertOutboundWhatsAppMessage(db, input.session, input.provider, {
         messageType: "interactive",
         body,

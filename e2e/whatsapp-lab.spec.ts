@@ -47,6 +47,39 @@ test("buyer can complete checkout and the seller can accept the paid order", asy
   await expect(page.getByTestId("lab-debug")).toContainText('"flow"');
 });
 
+test("seller can test out-of-order product facts, photo review, and exact publication boundaries", async ({ page }) => {
+  await page.goto("/");
+  const seller = page.getByTestId("lab-seller-messages");
+  const runStep = async (step: string) => {
+    await page.getByTestId("lab-product-step").selectOption(step);
+    await page.getByTestId("lab-run-product-step").click();
+  };
+
+  await runStep("start");
+  await expect(seller).toContainText(/what should buyers call it/i);
+  await runStep("stock");
+  await runStep("description");
+  await runStep("category");
+  await runStep("price");
+  await expect(seller).toContainText(/still need the product name|what should buyers call it/i);
+  await runStep("photo");
+  await expect(seller.getByRole("button", { name: "Use this photo" })).toBeVisible();
+  await seller.getByRole("button", { name: "Use this photo" }).click();
+  await runStep("name");
+
+  await expect(seller.getByRole("button", { name: "Publish" })).toBeVisible();
+  await seller.getByRole("button", { name: "Publish" }).click();
+  await expect(seller.getByRole("button", { name: "Confirm publish" })).toBeVisible();
+  await seller.getByRole("button", { name: "Confirm publish" }).click();
+  await expect(seller).toContainText(/is now published/i);
+
+  await page.getByTestId("lab-inspector-filter").selectOption("state");
+  const inspector = page.getByTestId("lab-debug");
+  await expect(inspector).toContainText('"productDrafts"');
+  await expect(inspector).toContainText('"readyForReview": true');
+  await expect(inspector).not.toContainText("Elim Table Water");
+});
+
 test("Homes publishes a mover's listing, finds it for an eligible seeker, and requires mutual consent before introduction", async ({ page }) => {
   await page.goto("/");
   await page.getByTestId("lab-scenario").selectOption("homes");
@@ -91,12 +124,12 @@ test("Homes publishes a mover's listing, finds it for an eligible seeker, and re
     ["include fees", /When can you move/i],
     ["2026-09-01 to 2026-09-30", /Any useful limit/i],
     ["skip", /Do you prefer standard or instant/i],
-    ["standard", /May Neo Homes notify you/i],
+    ["standard", /May Neo notify you/i],
     ["Yes, notify me", /Confirm this action/i],
   ] as const) await seekerSend(answer, expectedReply);
   await expect(seeker.getByRole("button", { name: "Confirm" })).toBeVisible();
   await seeker.getByRole("button", { name: "Confirm" }).click();
-  await expect(seeker).toContainText(/Neo Homes found a relevant listing/i, { timeout: 8_000 });
+  await expect(seeker).toContainText(/Neo found a relevant listing/i, { timeout: 8_000 });
 
   await seeker.getByRole("button", { name: "I'm interested" }).click();
   await seeker.getByRole("button", { name: "Confirm interest" }).click();
@@ -111,6 +144,8 @@ test("Homes publishes a mover's listing, finds it for an eligible seeker, and re
 test("Lab controls select an isolated scenario, filter sanitized evidence, inject a retry, and reset", async ({ page }) => {
   await page.goto("/");
   await page.getByTestId("lab-scenario").selectOption("commerce");
+  await page.waitForTimeout(900);
+  await expect(page.getByTestId("lab-scenario")).toHaveValue("commerce");
   await page.getByTestId("lab-select-scenario").click();
   await expect(page.getByTestId("lab-brand")).toContainText("Neo Commerce Lab");
   await expect(page.getByTestId("lab-brand-mark")).toHaveAttribute("src", "/assets/brand/commerce/neo-commerce-mark.png");
@@ -125,4 +160,69 @@ test("Lab controls select an isolated scenario, filter sanitized evidence, injec
   await expect(page.getByTestId("lab-debug")).toContainText("retry");
   await page.getByTestId("lab-reset").click();
   await expect(page.getByTestId("lab-debug")).not.toContainText("queue_retry");
+});
+
+test("test worlds expose only their associated participant controls", async ({ page }) => {
+  const enabledParticipants = () => page.getByTestId("lab-conversation").locator("option:not(:disabled)").allTextContents();
+  const selectScenario = async (scenario: "commerce" | "homes") => {
+    await page.getByTestId("lab-scenario").selectOption(scenario);
+    await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith("/api/scenario") && response.request().method() === "POST"),
+      page.getByTestId("lab-select-scenario").click(),
+    ]);
+  };
+  const resetLab = async () => {
+    await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith("/api/reset") && response.request().method() === "POST"),
+      page.getByTestId("lab-reset").click(),
+    ]);
+  };
+
+  await page.goto("/");
+  await resetLab();
+  await expect(page.getByTestId("lab-scenario")).toHaveValue("fresh");
+  expect(await enabledParticipants()).toEqual([
+    "All conversations",
+    "Buyer",
+    "Seller",
+    "Homes mover",
+    "Homes seeker",
+    "Homes seeker B",
+  ]);
+  await expect(page.getByTestId("lab-buyer-messages")).toBeVisible();
+  await expect(page.getByTestId("lab-product-step")).toBeVisible();
+  await expect(page.getByTestId("lab-share-location-homes-mover")).toBeVisible();
+  await expect(page.getByTestId("lab-payment-confirm")).toBeVisible();
+
+  await selectScenario("commerce");
+  await expect(page.getByTestId("lab-brand")).toContainText("Neo Commerce Lab");
+  expect(await enabledParticipants()).toEqual(["All Commerce", "Buyer", "Seller"]);
+  await expect(page.getByTestId("lab-buyer-messages")).toBeVisible();
+  await expect(page.getByTestId("lab-product-step")).toBeVisible();
+  await expect(page.getByTestId("lab-share-location-homes-mover")).toBeHidden();
+  await expect(page.getByTestId("lab-payment-confirm")).toBeVisible();
+
+  await page.getByTestId("lab-conversation").selectOption("seller");
+  await selectScenario("homes");
+  await expect(page.getByTestId("lab-brand")).toContainText("Neo Homes Lab");
+  await expect(page.getByTestId("lab-conversation")).toHaveValue("all");
+  expect(await enabledParticipants()).toEqual(["All Homes", "Homes mover", "Homes seeker", "Homes seeker B"]);
+  await expect(page.getByTestId("lab-buyer-messages")).toBeHidden();
+  await expect(page.getByTestId("lab-product-step")).toBeHidden();
+  await expect(page.getByTestId("lab-share-location-homes-mover")).toBeVisible();
+  await expect(page.getByTestId("lab-payment-confirm")).toBeHidden();
+
+  await resetLab();
+  await expect(page.getByTestId("lab-scenario")).toHaveValue("fresh");
+  expect(await enabledParticipants()).toEqual([
+    "All conversations",
+    "Buyer",
+    "Seller",
+    "Homes mover",
+    "Homes seeker",
+    "Homes seeker B",
+  ]);
+  await expect(page.getByTestId("lab-buyer-messages")).toBeVisible();
+  await expect(page.getByTestId("lab-share-location-homes-mover")).toBeVisible();
+  await expect(page.getByTestId("lab-payment-confirm")).toBeVisible();
 });

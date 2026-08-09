@@ -267,6 +267,18 @@ test("WhatsApp Lab exposes its separate, capture-only Homes route in provider he
   const lab = await startWhatsAppLab({ databaseUrl: "postgresql://neo:neo@127.0.0.1:5432/neo_lab_health", appPort: 4308, port: 4309 });
   context.after(async () => await lab.close());
 
+  const page = await fetch(lab.url);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /Test real journeys\.<br>Inspect every outcome\./);
+  assert.match(html, /data-testid="lab-brand-mark" src="\/assets\/brand\/neo\/neo-mark\.png"/);
+  assert.match(html, /class="debug" aria-labelledby="evidence-title"/);
+
+  const brandMark = await fetch(`${lab.url}/assets/brand/neo/neo-mark.png`);
+  assert.equal(brandMark.status, 200);
+  assert.equal(brandMark.headers.get("content-type"), "image/png");
+  assert.ok((await brandMark.arrayBuffer()).byteLength > 1_000);
+
   const response = await fetch(`${lab.appUrl}/health/providers`);
   assert.equal(response.status, 200);
   const health = await response.json() as {
@@ -299,4 +311,58 @@ test("WhatsApp Lab keeps exact Homes coordinates out of the sanitized inspector 
   assert.doesNotMatch(serialized, /9\.0765|7\.3986|\+2348090000111|Gwarinpa, Abuja/);
   assert.match(serialized, /\[private\]/);
   assert.match(serialized, /\[redacted\]/);
+});
+
+test("WhatsApp Lab exercises every seller product input through the real runtime and exposes only draft completeness", async (context) => {
+  const lab = await startWhatsAppLab({
+    databaseUrl: "postgresql://neo:neo@127.0.0.1:5432/neo_lab_product_creation",
+    appPort: 4316,
+    port: 4317,
+  });
+  context.after(async () => await lab.close());
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { response, payload: await response.json() as Record<string, unknown> };
+  };
+  const snapshot = async () => await (await fetch(`${lab.url}/api/snapshot`)).json() as {
+    productDrafts: Array<{ step: string; fieldsPresent: string[]; fieldsMissing: string[]; pendingPhotoReview: boolean; readyForReview: boolean }>;
+    outbound: Array<{ id: string; body?: string; interactive?: { buttons?: Array<{ id: string; title: string }> } }>;
+  };
+  const seller = "+2348090000101";
+
+  for (const text of [
+    "Add product",
+    "Stock: 30 packs",
+    "Description: 50cl bottled table water",
+    "Category: drinks",
+    "Price: ₦1,000",
+  ]) {
+    const result = await post("/api/messages", { phoneNumber: seller, text });
+    assert.equal(result.response.status, 200, JSON.stringify(result.payload));
+  }
+  let state = await snapshot();
+  assert.deepEqual(state.productDrafts[0]?.fieldsPresent, ["category", "description", "price", "stock"]);
+  assert.deepEqual(state.productDrafts[0]?.fieldsMissing, ["title"]);
+  assert.equal(state.productDrafts[0]?.readyForReview, false);
+
+  const media = await post("/api/media", { phoneNumber: seller, mediaType: "image", caption: "product photo" });
+  assert.equal(media.response.status, 200, JSON.stringify(media.payload));
+  state = await snapshot();
+  assert.equal(state.productDrafts[0]?.pendingPhotoReview, true);
+  const photoReview = state.outbound.at(-1)!;
+  const usePhoto = photoReview.interactive?.buttons?.find((button) => button.title === "Use this photo");
+  assert.ok(usePhoto, "the real product image path must require an explicit photo decision");
+  assert.equal((await post("/api/interactions", { outboundId: photoReview.id, actionId: usePhoto.id })).response.status, 200);
+
+  assert.equal((await post("/api/messages", { phoneNumber: seller, text: "Elim Table Water 50cl" })).response.status, 200);
+  state = await snapshot();
+  assert.deepEqual(state.productDrafts[0]?.fieldsPresent, ["title", "category", "description", "price", "stock", "imageUrl"]);
+  assert.deepEqual(state.productDrafts[0]?.fieldsMissing, []);
+  assert.equal(state.productDrafts[0]?.readyForReview, true);
+  assert.match(state.outbound.at(-1)?.body ?? "", /buyers will see|price|stock/i);
+  assert.doesNotMatch(JSON.stringify(state.productDrafts), /Elim|table water|30|1000|product photo/i, "the inspector must expose completeness without replaying seller content");
 });

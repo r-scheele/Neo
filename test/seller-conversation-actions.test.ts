@@ -11,6 +11,7 @@ import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from 
 import { AmbiguousProviderError, claimNextOutboxCommand, completeOutboxCommand, failOutboxCommand, getOutboxCommand, resolveOutboxReconciliation } from "../src/durable-queue";
 import { deliverWhatsAppOutboxCommand, type WhatsAppSendCommandPayload } from "../src/provider-runtime";
 import {
+  changeSellerShopNameOnceAction,
   registerSellerWorkspaceAction,
   publishSellerProductAction,
   executeSellerOrderFulfilmentAction,
@@ -199,6 +200,46 @@ test("seller registration creates one owner-bound workspace, resumes idempotentl
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM conversation_action_receipts WHERE action_type = 'create_seller_workspace'", []))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payout_verification_attempts", []))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchant_identity_verification_requests", []))?.count, 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test("seller shop name change is owner-bound, audited, idempotent, and usable only once", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const user = await createUser(db, { phoneNumber: "+2348012345678", roles: ["buyer"] });
+    const workspace = await registerSellerWorkspaceAction(db, {
+      actorUserId: user.id,
+      actorPhoneNumber: user.phoneNumber,
+      idempotencyKey: `seller-workspace:${user.id}`,
+    });
+    const changed = await changeSellerShopNameOnceAction(db, {
+      actorUserId: user.id,
+      merchantId: workspace.merchant.id,
+      storeId: workspace.store.id,
+      name: "Elim Water Store",
+    });
+    const replayed = await changeSellerShopNameOnceAction(db, {
+      actorUserId: user.id,
+      merchantId: workspace.merchant.id,
+      storeId: workspace.store.id,
+      name: "Elim Water Store",
+    });
+
+    assert.equal(changed.store.name, "Elim Water Store");
+    assert.equal(changed.merchant.businessName, "Elim Water Store");
+    assert.equal(changed.fact.alreadyApplied, false);
+    assert.equal(replayed.fact.alreadyApplied, true);
+    assert.equal(replayed.store.nameChangedByUserId, user.id);
+    await assert.rejects(changeSellerShopNameOnceAction(db, {
+      actorUserId: user.id,
+      merchantId: workspace.merchant.id,
+      storeId: workspace.store.id,
+      name: "Another Name",
+    }), /already been used/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'seller.shop_name_changed_once'"))?.count, 1);
   } finally {
     await db.close();
   }

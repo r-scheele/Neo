@@ -29,6 +29,7 @@
     "ai:eval:openai": "node --import tsx scripts/openai-planner-eval.ts",
     "ai:benchmark:baseline": "npm run db:test:ensure && NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --import tsx scripts/assistant-quality-baseline.ts",
     "ai:replay:conversation": "node --import tsx scripts/replay-conversation.ts",
+    "ai:replay:interval": "node --import tsx scripts/audit-conversation-replays.ts",
     "ai:backfill:shadow": "node --import tsx scripts/backfill-conversation-shadow.ts",
     "ai:review:conversations": "node --import tsx scripts/review-conversations.ts",
     "ai:quality:ops": "node --import tsx scripts/conversation-quality-ops.ts",

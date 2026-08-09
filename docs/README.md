@@ -31,6 +31,7 @@ Runbooks describe procedures, not architecture:
 - [Provider certification](PROVIDER_CERTIFICATION.md)
 - [Production beta activation](NEO_PRODUCTION_BETA_ACTIVATION.md)
 - [Persona and journey verification](NEO_PERSONA_E2E_TEST_MATRIX.md)
+- [Conversation replay operations](CONVERSATION_REPLAY_OPERATIONS.md)
 
 Operational status is time-sensitive. Repository prose cannot prove the current state of a deployment, provider dashboard, credential, Flow asset, or production database. Use protected runtime evidence for those facts.
 

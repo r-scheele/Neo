@@ -57,6 +57,16 @@ export type SellerRegistrationActionFact = {
   registrationSeparateFromVerification: true;
 };
 
+export type SellerShopNameChangeFact = {
+  authorization: Extract<SellerActionAuthorization, { kind: "verified_seller" }>;
+  merchantId: string;
+  storeId: string;
+  previousName: string;
+  name: string;
+  changedAt: string;
+  alreadyApplied: boolean;
+};
+
 export type SellerProductPublicationActionFact = {
   authorization: Extract<SellerActionAuthorization, { kind: "verified_seller" }>;
   outcome: "published";
@@ -324,6 +334,88 @@ export async function registerSellerWorkspaceAction(
     });
     return { merchant, store, fact, replayed: false, receiptId };
   }));
+}
+
+export async function changeSellerShopNameOnceAction(
+  db: AppDatabase,
+  input: {
+    actorUserId: string;
+    merchantId: string;
+    storeId: string;
+    name: string;
+    now?: Date;
+  },
+): Promise<{ merchant: MerchantRecord; store: StoreRecord; fact: SellerShopNameChangeFact }> {
+  const actorUserId = required(input.actorUserId, "Shop-name actor");
+  const merchantId = required(input.merchantId, "Shop-name merchant");
+  const storeId = required(input.storeId, "Shop-name store");
+  const name = normalizeSellerShopName(input.name);
+  return await db.withAdvisoryLock(`seller-shop-name:${storeId}`, async () => await db.transaction(async (transaction) => {
+    const merchant = await getMerchant(transaction, merchantId);
+    const store = await getStore(transaction, storeId);
+    if (merchant.ownerUserId !== actorUserId || store.merchantId !== merchant.id) {
+      throw new Error("This shop name does not belong to the current seller.");
+    }
+    const authorization: SellerShopNameChangeFact["authorization"] = {
+      kind: "verified_seller",
+      actorUserId,
+      merchantOwnerUserId: merchant.ownerUserId,
+      merchantId: merchant.id,
+    };
+    if (store.nameChangedAt) {
+      if (store.name === name && store.nameChangedByUserId === actorUserId) {
+        return {
+          merchant,
+          store,
+          fact: { authorization, merchantId, storeId, previousName: store.name, name, changedAt: store.nameChangedAt, alreadyApplied: true },
+        };
+      }
+      throw new Error(`Your one shop-name change has already been used. ${store.name} stays unchanged.`);
+    }
+    if (store.name.toLocaleLowerCase("en-NG") === name.toLocaleLowerCase("en-NG")) {
+      throw new Error("Choose a different shop name before confirming your one allowed change.");
+    }
+    const now = (input.now ?? new Date()).toISOString();
+    const updated = await transaction.execute(
+      `UPDATE stores
+       SET name = $1, name_changed_at = $2, name_changed_by_user_id = $3, updated_at = $4
+       WHERE id = $5 AND merchant_id = $6 AND name_changed_at IS NULL`,
+      [name, now, actorUserId, now, store.id, merchant.id],
+    );
+    if (updated.changes !== 1) throw new Error("Your shop name could not be changed safely. Nothing was changed.");
+    await transaction.execute(
+      "UPDATE merchants SET business_name = $1, updated_at = $2 WHERE id = $3 AND owner_user_id = $4",
+      [name, now, merchant.id, actorUserId],
+    );
+    const fact: SellerShopNameChangeFact = {
+      authorization,
+      merchantId,
+      storeId,
+      previousName: store.name,
+      name,
+      changedAt: now,
+      alreadyApplied: false,
+    };
+    await insertAuditLogAsync(transaction, {
+      actor: { actorType: "user", actorId: actorUserId },
+      action: "seller.shop_name_changed_once",
+      entityType: "store",
+      entityId: store.id,
+      before: { name: store.name, nameChangedAt: store.nameChangedAt },
+      after: fact,
+    });
+    return { merchant: await getMerchant(transaction, merchant.id), store: await getStore(transaction, store.id), fact };
+  }));
+}
+
+export function normalizeSellerShopName(value: string): string {
+  const name = required(value, "Shop name").replace(/\s+/g, " ").trim();
+  if (name.length < 2 || name.length > 60) throw new Error("Shop names must be between 2 and 60 characters.");
+  if (/https?:\/\/|www\.|[\u0000-\u001f\u007f]/i.test(name)) throw new Error("Use a plain shop name without links or control characters.");
+  if (/^neo(?:\s+(?:commerce|homes))?$/i.test(name) || /^seller on neo$/i.test(name)) {
+    throw new Error("That name is reserved. Choose a distinct shop name.");
+  }
+  return name;
 }
 
 export async function publishSellerProductAction(
