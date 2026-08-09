@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Neo brings distinct, trusted experiences together under one brand.">
+  <meta name="description" content="Neo helps people shop and find homes through clear conversations built mainly for WhatsApp.">
   <meta name="theme-color" content="#126b8e">
   <meta property="og:title" content="Neo">
   <meta property="og:description" content="One conversation. Whatever you need.">
@@ -13,21 +13,298 @@
   <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
   <title>Neo | One conversation. Whatever you need.</title>
   <style>
-    :root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#11252b;background:#f6fbfb}*{box-sizing:border-box}body{margin:0}.shell{width:min(1120px,calc(100% - 36px));margin:auto}.nav{display:flex;justify-content:space-between;align-items:center;gap:18px;padding:22px 0}.nav img{display:block;width:44px;height:44px;object-fit:contain}.nav a,.card a{color:inherit;text-decoration:none;font-weight:800}.nav-links{display:flex;align-items:center;gap:20px;font-size:.92rem}.hero{display:grid;grid-template-columns:1.2fr .8fr;gap:44px;align-items:center;padding:76px 0 52px}.hero h1{margin:0;font-size:clamp(3.2rem,8vw,6.6rem);line-height:.9;letter-spacing:-.075em}.hero p{max-width:640px;margin:24px 0;color:#4b6266;font-size:1.2rem;line-height:1.55}.hero-logo{display:grid;place-items:center;min-height:300px;padding:36px;border-radius:28px;background:linear-gradient(145deg,#10252b,#16475a);box-shadow:0 28px 42px rgba(18,107,142,.18)}.hero-logo img{display:block;width:min(100%,460px);margin:auto}.eyebrow{margin:0;color:#0f7192;font-size:.76rem;font-weight:900;letter-spacing:.14em;text-transform:uppercase}.products{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;padding:34px 0 72px}.card{min-height:310px;padding:28px;border:1px solid #dbe8e7;border-radius:24px;background:#fff;box-shadow:0 16px 40px rgba(18,50,55,.05)}.card-logo{display:flex;align-items:center;min-height:98px;padding:14px 18px;border-radius:14px}.card.commerce .card-logo{background:linear-gradient(135deg,#4b2116,#8f3e16)}.card.homes .card-logo{background:linear-gradient(135deg,#0d3f42,#16746e)}.card-logo img{display:block;width:210px;height:70px;object-fit:contain;object-position:left center}.card h2{margin:34px 0 8px;font-size:1.6rem}.card p{max-width:410px;margin:0;color:#52666b;line-height:1.55}.card a{display:inline-flex;margin-top:26px;padding:11px 14px;border-radius:10px;background:#eff8f8;color:#075e79}.card.commerce a{background:#fff0e8;color:#bd3e11}.card.homes a{background:#e8faf5;color:#087b70}.truth{margin:0 0 50px;padding:22px 25px;border-radius:16px;background:#11252b;color:#e8f6f4;line-height:1.55}.truth strong{color:#fff}.footer{display:flex;justify-content:space-between;gap:18px;padding:26px 0 34px;border-top:1px solid #dbe8e7;color:#617477;font-size:.88rem}.footer nav{display:flex;gap:15px}.footer a{color:inherit}@media(max-width:720px){.nav-links{gap:12px}.nav-links a:first-child{display:none}.hero{grid-template-columns:1fr;padding-top:42px}.hero-logo{order:-1;min-height:180px;padding:28px}.hero-logo img{width:260px}.products{grid-template-columns:1fr;padding-bottom:42px}.footer{flex-direction:column}.footer nav{flex-wrap:wrap}}
+    :root {
+      --paper: #f3efe5;
+      --paper-light: #fffdf8;
+      --paper-deep: #e8e1d3;
+      --ink: #1b1b19;
+      --muted: #65645e;
+      --line: #d8d1c3;
+      --blue: #126b8e;
+      --blue-deep: #0d526e;
+      --orange: #ef5b24;
+      --teal: #10a99a;
+      --green: #79a84b;
+      --radius-xl: 34px;
+      --radius-lg: 26px;
+      --radius-md: 17px;
+      --max: 1240px;
+      --shell: 1120px;
+      --gutter: clamp(22px, 4vw, 48px);
+      color: var(--ink);
+      background: #c9c9c4;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { min-width: 320px; margin: 0; background: #c9c9c4; }
+    a { color: inherit; text-decoration: none; }
+    img { display: block; max-width: 100%; }
+    h1, h2, h3, p, figure, ul { margin: 0; }
+    a { -webkit-tap-highlight-color: transparent; }
+
+    .skip-link {
+      position: fixed;
+      z-index: 100;
+      top: 12px;
+      left: 12px;
+      padding: 11px 15px;
+      border-radius: 9px;
+      background: var(--ink);
+      color: white;
+      transform: translateY(-180%);
+    }
+
+    .skip-link:focus { transform: translateY(0); }
+    .site-frame { width: min(var(--max), calc(100% - 28px)); margin: 20px auto; overflow: hidden; border-radius: var(--radius-xl); background: var(--paper); box-shadow: 0 28px 80px rgba(31, 32, 29, .15); }
+    .shell { width: min(calc(100% - (var(--gutter) * 2)), var(--shell)); margin-inline: auto; }
+
+    .nav { display: flex; min-height: 86px; align-items: center; justify-content: space-between; gap: 28px; }
+    .brand-link { display: inline-flex; align-items: center; flex: 0 0 auto; }
+    .brand-link img { width: 42px; height: 42px; object-fit: contain; filter: drop-shadow(0 1px 1px rgba(27, 27, 25, .2)); }
+    .nav-links { display: flex; align-items: center; gap: clamp(18px, 2.5vw, 34px); color: #45453f; font-size: .83rem; font-weight: 760; }
+    .nav-links a, .mobile-nav-link { border-bottom: 1px solid transparent; padding: 9px 0; }
+    .nav-links a:hover, .nav-links a:focus-visible, .mobile-nav-link:hover, .mobile-nav-link:focus-visible { border-color: currentColor; color: var(--blue); }
+    .mobile-nav-link { display: none; font-size: .78rem; font-weight: 800; }
+
+    .hero { display: grid; grid-template-columns: minmax(0, .88fr) minmax(480px, 1.12fr); gap: clamp(36px, 5vw, 76px); align-items: center; padding: clamp(58px, 7vw, 94px) 0 34px; }
+    .section-kicker, .product-kicker { font-size: .69rem; font-weight: 900; letter-spacing: .13em; text-transform: uppercase; }
+    .hero h1 { max-width: 610px; font-size: clamp(4.4rem, 7vw, 6.85rem); font-weight: 820; letter-spacing: -.076em; line-height: .88; }
+    .hero h1 span { display: block; }
+    .hero h1 span:last-child { color: var(--blue); }
+    .hero-lede { max-width: 520px; margin-top: 28px; color: #55564f; font-size: clamp(1rem, 1.4vw, 1.15rem); line-height: 1.6; }
+    .hero-lede strong { color: var(--ink); font-weight: 820; }
+    .hero-actions { display: flex; flex-wrap: wrap; gap: 11px; margin-top: 29px; }
+    .button { display: inline-flex; min-height: 47px; align-items: center; justify-content: center; gap: 9px; border: 1.5px solid var(--ink); border-radius: 11px; padding: 11px 16px; font-size: .82rem; font-weight: 820; transition: transform .2s ease, background .2s ease, color .2s ease, border-color .2s ease; }
+    .button:hover { transform: translateY(-2px); }
+    .button.commerce { border-color: var(--orange); background: var(--orange); color: #21130e; }
+    .button.homes { border-color: var(--teal); background: var(--teal); color: #082d29; }
+    .arrow { font-size: 1.04em; line-height: 1; }
+
+    .hero-figure { position: relative; overflow: hidden; border: 1px solid #ddd5c7; border-radius: 30px; background: #faf6ed; box-shadow: 0 22px 60px rgba(37, 36, 32, .1); }
+    .hero-figure picture,
+    .product-visual picture { display: block; }
+    .hero-figure img { width: 100%; height: auto; object-fit: contain; }
+    .hero-route { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; gap: 8px; align-items: center; padding: 15px 17px; border-top: 1px solid #ddd5c7; background: rgba(255, 253, 248, .96); color: #45453f; font-size: .68rem; font-weight: 850; letter-spacing: .01em; text-align: center; }
+    .hero-route .route-arrow { color: var(--blue); font-size: .95rem; }
+    .hero-branches { position: absolute; top: 16px; right: 16px; display: flex; gap: 7px; }
+    .hero-branch { padding: 7px 9px; border-radius: 999px; background: var(--paper-light); font-size: .63rem; font-weight: 900; box-shadow: 0 5px 16px rgba(25, 25, 23, .12); }
+    .hero-branch.commerce { color: #bb3f12; }
+    .hero-branch.homes { color: #087c72; }
+
+    .channel-note { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 15px; align-items: center; margin-top: 34px; border: 1px solid #cfc7b8; border-radius: var(--radius-md); padding: 19px 22px; background: var(--paper-light); }
+    .channel-note img { width: 42px; height: 42px; object-fit: contain; }
+    .channel-note p { color: #5a5a54; font-size: .91rem; line-height: 1.5; }
+    .channel-note strong { color: var(--ink); }
+
+    .products-intro { display: grid; grid-template-columns: .7fr 1.3fr; gap: 34px; align-items: start; padding: clamp(78px, 10vw, 138px) 0 clamp(42px, 6vw, 70px); }
+    .section-kicker { display: inline-block; color: var(--blue); }
+    .products-intro h2 { max-width: 720px; font-size: clamp(2.9rem, 6vw, 5.5rem); font-weight: 820; letter-spacing: -.071em; line-height: .92; }
+    .products-intro p { max-width: 560px; margin-top: 19px; color: var(--muted); font-size: 1rem; line-height: 1.58; }
+
+    .product-section { padding: clamp(34px, 5vw, 62px) 0; border-top: 1px solid var(--line); }
+    .product-layout { display: grid; grid-template-columns: minmax(0, .9fr) minmax(450px, 1.1fr); gap: clamp(38px, 6vw, 78px); align-items: center; }
+    .product-section.homes .product-visual { order: -1; }
+    .product-logo { width: min(235px, 70%); height: 80px; object-fit: contain; object-position: left center; filter: drop-shadow(0 1px 1px rgba(27, 27, 25, .25)); }
+    .product-kicker { margin-top: 18px; }
+    .product-section.commerce .product-kicker { color: #bd4216; }
+    .product-section.homes .product-kicker { color: #087c72; }
+    .product-copy h2 { max-width: 520px; margin-top: 11px; font-size: clamp(2.7rem, 5vw, 4.7rem); font-weight: 820; letter-spacing: -.068em; line-height: .93; }
+    .product-copy > p { max-width: 510px; margin-top: 20px; color: var(--muted); font-size: .98rem; line-height: 1.58; }
+    .product-copy > p strong { color: var(--ink); }
+    .feature-list { display: grid; gap: 8px; margin-top: 25px; padding: 0; list-style: none; }
+    .feature-list li { display: grid; grid-template-columns: 32px 1fr; gap: 10px; align-items: center; min-height: 56px; border-radius: 13px; padding: 12px 14px; background: var(--ink); color: #fffdf8; }
+    .feature-list .feature-index { display: block; color: var(--orange); font-size: .63rem; font-weight: 900; letter-spacing: .09em; }
+    .homes .feature-list .feature-index { color: var(--teal); }
+    .feature-list strong { display: block; font-size: .88rem; line-height: 1.25; }
+    .product-link { display: inline-flex; align-items: center; gap: 8px; margin-top: 25px; border-bottom: 1px solid currentColor; padding-bottom: 5px; font-size: .82rem; font-weight: 850; }
+    .commerce .product-link { color: #bd4216; }
+    .homes .product-link { color: #087c72; }
+    .product-link:hover { gap: 12px; }
+
+    .product-visual { overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--paper-light); box-shadow: 0 20px 50px rgba(39, 37, 32, .09); }
+    .product-visual img { width: 100%; height: auto; object-fit: contain; }
+
+    .footer { display: flex; align-items: center; justify-content: space-between; gap: 28px; padding: 28px 0 34px; color: #66655f; font-size: .77rem; }
+    .footer-brand { display: flex; align-items: center; gap: 12px; color: var(--ink); font-weight: 820; }
+    .footer-brand img { width: 28px; height: 28px; object-fit: contain; }
+    .footer-nav { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 17px; }
+    .footer a:hover, .footer a:focus-visible { color: var(--blue); }
+    :focus-visible { outline: 3px solid #9bd0e4; outline-offset: 3px; }
+
+    @media (max-width: 980px) {
+      :root { --gutter: 30px; }
+      .hero { grid-template-columns: minmax(0, .92fr) minmax(390px, 1.08fr); gap: 32px; }
+      .hero h1 { font-size: clamp(3.6rem, 7.4vw, 5rem); }
+      .product-layout { grid-template-columns: minmax(0, 1fr) minmax(370px, 1fr); gap: 34px; }
+      .feature-list li { padding: 11px 13px; }
+    }
+
+    @media (max-width: 900px) and (min-width: 761px) {
+      .hero { grid-template-columns: 1fr; padding-top: 54px; }
+      .hero-copy { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(260px, .85fr); column-gap: 40px; align-items: end; }
+      .hero h1 { grid-row: 1 / span 2; font-size: clamp(4.2rem, 9.7vw, 5rem); }
+      .hero-lede { margin-top: 0; }
+      .hero-actions { align-self: start; margin-top: 22px; }
+    }
+
+    @media (max-width: 760px) {
+      :root { --gutter: 22px; }
+      .site-frame { width: min(calc(100% - 14px), var(--max)); margin: 7px auto; border-radius: 25px; }
+      .nav { min-height: 76px; }
+      .brand-link img { width: 38px; height: 38px; }
+      .nav-links { display: none; }
+      .mobile-nav-link { display: inline-flex; }
+      .hero, .product-layout { grid-template-columns: 1fr; }
+      .hero { gap: 30px; padding-top: 44px; }
+      .hero h1 { max-width: 560px; font-size: clamp(3.4rem, 13vw, 5rem); }
+      .hero-lede { margin-top: 22px; }
+      .channel-note { margin-top: 22px; }
+      .products-intro { grid-template-columns: 1fr; gap: 18px; }
+      .product-section { padding-block: 54px; }
+      .product-section.homes .product-visual { order: initial; }
+      .product-logo { height: 72px; }
+      .product-copy h2 { font-size: clamp(2.8rem, 11vw, 4.3rem); }
+      .product-visual { margin-top: 3px; }
+    }
+
+    @media (max-width: 460px) {
+      :root { --gutter: 18px; }
+      .site-frame { width: calc(100% - 10px); margin: 5px auto; border-radius: 22px; }
+      .hero { padding-top: 32px; }
+      .hero h1 { font-size: clamp(3.1rem, 14vw, 3.65rem); letter-spacing: -.069em; line-height: .9; }
+      .hero-lede { font-size: .95rem; }
+      .hero-actions { display: grid; grid-template-columns: 1fr; }
+      .button { width: 100%; }
+      .hero-route { grid-template-columns: 1fr; gap: 4px; padding: 12px; }
+      .hero-route .route-arrow { transform: rotate(90deg); }
+      .hero-branches { top: 10px; right: 10px; }
+      .channel-note { align-items: start; padding: 16px; }
+      .products-intro { padding-top: 74px; }
+      .products-intro h2 { font-size: clamp(2.7rem, 14vw, 3.5rem); }
+      .product-logo { width: 210px; }
+      .feature-list strong { font-size: .84rem; }
+      .footer { align-items: flex-start; flex-direction: column; }
+      .footer-nav { justify-content: flex-start; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
+    }
   </style>
 </head>
 <body>
-  <div class="shell">
-    <nav class="nav" aria-label="Neo navigation"><a href="__NEO_PARENT_SITE_URL__" aria-label="Neo home"><img src="/assets/brand/neo/neo-mark.png" alt="Neo"></a><div class="nav-links"><a href="__NEO_COMMERCE_SITE_URL__">Shop</a><a href="__NEO_HOMES_SITE_URL__">Homes</a><a href="__NEO_DOCS_URL__">Engineering guide</a></div></nav>
-    <main>
-      <section class="hero"><div><p class="eyebrow">The Neo brand</p><h1>One conversation.<br>Whatever you need.</h1><p>Neo creates focused experiences for the important moments people already manage in conversations.</p></div><div class="hero-logo"><img src="/assets/brand/neo/neo-logo.png" alt="Neo"></div></section>
-      <section class="products" aria-label="Neo products">
-        <article class="card commerce"><div class="card-logo"><img src="/assets/brand/commerce/neo-commerce-logo.png" alt="Neo Commerce"></div><h2>Commerce on WhatsApp.</h2><p>Find products, place an order, pay, follow delivery, and get help in one carefully governed conversation.</p><a href="__NEO_COMMERCE_SITE_URL__">Explore Neo Commerce</a></article>
-        <article class="card homes"><div class="card-logo"><img src="/assets/brand/homes/neo-homes-logo.png" alt="Neo Homes"></div><h2>Homes, carefully introduced.</h2><p>A private, consent-led home discovery experience. It is not yet publicly available.</p><a href="__NEO_HOMES_SITE_URL__">Explore Neo Homes</a></article>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <div class="site-frame">
+    <header class="shell">
+      <nav class="nav" aria-label="Neo navigation">
+        <a class="brand-link" href="__NEO_PARENT_SITE_URL__" aria-label="Neo home"><img src="/assets/brand/neo/neo-mark.png" alt="Neo"></a>
+        <div class="nav-links">
+          <a href="#how-neo-works">How Neo works</a>
+          <a href="__NEO_COMMERCE_SITE_URL__">Neo Commerce</a>
+          <a href="__NEO_HOMES_SITE_URL__">Neo Homes</a>
+          <a href="__NEO_DOCS_URL__">Engineering guide</a>
+        </div>
+        <a class="mobile-nav-link" href="#products">See the products <span class="arrow" aria-hidden="true">↓</span></a>
+      </nav>
+    </header>
+
+    <main id="main-content">
+      <section class="hero shell" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <h1 id="hero-title"><span>One conversation.</span><span>Whatever you</span><span>need.</span></h1>
+          <p class="hero-lede"><strong>Use Neo mainly on WhatsApp.</strong> Tell Neo what you want to buy or the kind of home you need. Neo gives you the next step.</p>
+          <div class="hero-actions">
+            <a class="button commerce" href="__NEO_COMMERCE_SITE_URL__">Explore Neo Commerce <span class="arrow" aria-hidden="true">↗</span></a>
+            <a class="button homes" href="__NEO_HOMES_SITE_URL__">Explore Neo Homes <span class="arrow" aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+
+        <figure class="hero-figure" id="how-neo-works">
+          <picture>
+            <source media="(max-width: 700px)" srcset="/assets/landing/neo-conversation-hero-v3-800.jpg">
+            <img src="/assets/landing/neo-conversation-hero-v3.jpg" width="1600" height="900" alt="A message returns useful product and home options." fetchpriority="high" decoding="async">
+          </picture>
+          <div class="hero-branches" aria-hidden="true"><span class="hero-branch commerce">Products</span><span class="hero-branch homes">Homes</span></div>
+          <figcaption class="hero-route"><span>Message in WhatsApp</span><span class="route-arrow" aria-hidden="true">→</span><span>Neo understands</span><span class="route-arrow" aria-hidden="true">→</span><span>Useful next step</span></figcaption>
+        </figure>
       </section>
-      <aside class="truth"><strong>Availability matters.</strong> Neo Commerce is an invite-only, controlled experience. Neo Homes remains in controlled qualification and has no public WhatsApp entry point.</aside>
+
+      <aside class="channel-note shell" aria-label="How people use Neo">
+        <img src="/assets/brand/neo/neo-mark.png" alt="">
+        <p><strong>Most Neo journeys happen in WhatsApp.</strong> A web page opens only when the task needs more room.</p>
+      </aside>
+
+      <section id="products" class="shell" aria-labelledby="products-title">
+        <div class="products-intro">
+          <p class="section-kicker">Neo products</p>
+          <div>
+            <h2 id="products-title">Shop or find a home.</h2>
+            <p>Choose the product that fits what you need.</p>
+          </div>
+        </div>
+      </section>
+
+      <article class="product-section commerce" aria-labelledby="commerce-title">
+        <div class="product-layout shell">
+          <div class="product-copy">
+            <img class="product-logo" src="/assets/brand/commerce/neo-commerce-logo.png" alt="Neo Commerce">
+            <p class="product-kicker">Buyers and sellers</p>
+            <h2 id="commerce-title">Shop and manage orders on WhatsApp.</h2>
+            <p>Buyers find products and follow orders. Sellers manage products, stock and orders.</p>
+            <ul class="feature-list" aria-label="Neo Commerce capabilities">
+              <li><span class="feature-index">01</span><strong>Find products and check sellers</strong></li>
+              <li><span class="feature-index">02</span><strong>Confirm payment, track orders and get help</strong></li>
+              <li><span class="feature-index">03</span><strong>Manage products, stock and orders</strong></li>
+            </ul>
+            <a class="product-link" href="__NEO_COMMERCE_SITE_URL__">Explore Neo Commerce <span class="arrow" aria-hidden="true">↗</span></a>
+          </div>
+
+          <figure class="product-visual">
+            <picture>
+              <source media="(max-width: 700px)" srcset="/assets/landing/neo-commerce-conversation-v2-800.jpg">
+              <img src="/assets/landing/neo-commerce-conversation-v2.jpg" width="1600" height="1066" alt="A phone, products, parcel and payment confirmation show a clear shopping journey." decoding="async">
+            </picture>
+          </figure>
+        </div>
+      </article>
+
+      <article class="product-section homes" aria-labelledby="homes-title">
+        <div class="product-layout shell">
+          <div class="product-copy">
+            <img class="product-logo" src="/assets/brand/homes/neo-homes-logo.png" alt="Neo Homes">
+            <p class="product-kicker">Home seekers and listers</p>
+            <h2 id="homes-title">Find a home without sharing too much.</h2>
+            <p>Share the area, home type and budget. See relevant homes and connect when both people agree.</p>
+            <ul class="feature-list" aria-label="Neo Homes capabilities">
+              <li><span class="feature-index">01</span><strong>Share area, home type and budget</strong></li>
+              <li><span class="feature-index">02</span><strong>See relevant homes and show interest</strong></li>
+              <li><span class="feature-index">03</span><strong>Connect only when both people agree</strong></li>
+            </ul>
+            <a class="product-link" href="__NEO_HOMES_SITE_URL__">Explore Neo Homes <span class="arrow" aria-hidden="true">↗</span></a>
+          </div>
+
+          <figure class="product-visual">
+            <picture>
+              <source media="(max-width: 700px)" srcset="/assets/landing/neo-homes-conversation-v2-800.jpg">
+              <img src="/assets/landing/neo-homes-conversation-v2.jpg" width="1600" height="1066" alt="A phone, home options, preferences and a shared key show a private home search." decoding="async">
+            </picture>
+          </figure>
+        </div>
+      </article>
+
     </main>
-    <footer class="footer"><span>© 2026 Neo</span><nav><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></nav></footer>
+
+    <footer class="shell footer">
+      <span class="footer-brand"><img src="/assets/brand/neo/neo-mark.png" alt=""><span>© 2026 Neo Commerce Labs Ltd</span></span>
+      <nav class="footer-nav" aria-label="Legal navigation">
+        <a href="/privacy">Privacy</a>
+        <a href="/terms">Terms</a>
+        <a href="/data-deletion">Delete my data</a>
+      </nav>
+    </footer>
   </div>
 </body>
 </html>

@@ -1,11 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-NG">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="facebook-domain-verification" content="mi9is5bze0zgayciwp798bgx633nmb">
-  <title>Neo Commerce | Buy and sell on WhatsApp</title>
-  <meta name="description" content="Neo Commerce helps invited buyers and sellers complete their next step on WhatsApp.">
+  <meta name="description" content="Neo Commerce helps buyers and sellers shop, sell and manage orders mainly on WhatsApp.">
   <meta name="theme-color" content="#ef5b24">
   <meta property="og:title" content="Neo Commerce">
   <meta property="og:description" content="Buy and sell on WhatsApp.">
@@ -13,672 +12,247 @@
   <meta property="og:url" content="__NEO_COMMERCE_SITE_URL__">
   <link rel="canonical" href="__NEO_COMMERCE_SITE_URL__">
   <link rel="icon" type="image/png" href="/assets/brand/commerce/neo-commerce-mark.png">
+  <title>Neo Commerce | Buy and sell on WhatsApp</title>
   <style>
     :root {
-      --bg:      oklch(99% 0.002 160);
-      --surface: oklch(100% 0 0);
-      --fg:      oklch(17% 0.008 160);
-      --muted:   oklch(48% 0.012 160);
-      --border:  oklch(90% 0.006 130);
-      --accent:  oklch(34% 0.085 165);
-      --font-display: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif;
-      --font-body:    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif;
-      --font-mono:    ui-monospace, 'JetBrains Mono', Menlo, monospace;
-
-      --radius: 12px;
-      --max: 1180px;
-      --page-gutter: clamp(12px, 2.4vw, 26px);
+      --paper: #f3efe5;
+      --paper-light: #fffdf8;
+      --ink: #1b1b19;
+      --muted: #65645e;
+      --line: #d8d1c3;
+      --accent: #ef5b24;
+      --accent-deep: #bd4216;
+      --blue: #126b8e;
+      --radius-xl: 34px;
+      --radius-lg: 26px;
+      --radius-md: 17px;
+      --max: 1240px;
+      --shell: 1120px;
+      --gutter: clamp(22px, 4vw, 48px);
+      color: var(--ink);
+      background: #c9c9c4;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
 
-    * {
-      box-sizing: border-box;
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { min-width: 320px; margin: 0; background: #c9c9c4; }
+    a { color: inherit; text-decoration: none; -webkit-tap-highlight-color: transparent; }
+    img { display: block; max-width: 100%; }
+    picture { display: block; }
+    h1, h2, h3, p, figure, ul { margin: 0; }
+
+    .skip-link { position: fixed; z-index: 100; top: 12px; left: 12px; border-radius: 9px; padding: 11px 15px; background: var(--ink); color: white; transform: translateY(-180%); }
+    .skip-link:focus { transform: translateY(0); }
+    .site-frame { width: min(var(--max), calc(100% - 28px)); margin: 20px auto; overflow: hidden; border-radius: var(--radius-xl); background: var(--paper); box-shadow: 0 28px 80px rgba(31, 32, 29, .15); }
+    .shell { width: min(calc(100% - (var(--gutter) * 2)), var(--shell)); margin-inline: auto; }
+
+    .nav { display: flex; min-height: 86px; align-items: center; justify-content: space-between; gap: 28px; }
+    .brand-link { display: inline-flex; align-items: center; flex: 0 0 auto; }
+    .brand-link img { width: 42px; height: 42px; object-fit: contain; filter: drop-shadow(0 1px 1px rgba(27, 27, 25, .2)); }
+    .nav-links { display: flex; align-items: center; gap: clamp(18px, 2.5vw, 34px); color: #45453f; font-size: .83rem; font-weight: 760; }
+    .nav-links a { border-bottom: 1px solid transparent; padding: 9px 0; }
+    .nav-links a:hover, .nav-links a:focus-visible { border-color: currentColor; color: var(--accent-deep); }
+    .nav-button { display: inline-flex; min-height: 42px; align-items: center; justify-content: center; border-radius: 10px; padding: 10px 14px; background: var(--accent); color: #21130e; font-size: .78rem; font-weight: 850; }
+
+    .hero { display: grid; grid-template-columns: minmax(0, .88fr) minmax(480px, 1.12fr); gap: clamp(36px, 5vw, 76px); align-items: center; padding: clamp(58px, 7vw, 94px) 0 38px; }
+    .kicker { color: var(--accent-deep); font-size: .69rem; font-weight: 900; letter-spacing: .13em; text-transform: uppercase; }
+    .hero h1 { max-width: 620px; margin-top: 15px; font-size: clamp(4.2rem, 6.7vw, 6.6rem); font-weight: 820; letter-spacing: -.076em; line-height: .88; }
+    .hero h1 span { display: block; }
+    .hero h1 span:last-child { color: var(--accent-deep); }
+    .hero-lede { max-width: 540px; margin-top: 27px; color: #55564f; font-size: clamp(1rem, 1.4vw, 1.15rem); line-height: 1.6; }
+    .hero-lede strong { color: var(--ink); font-weight: 820; }
+    .actions { display: flex; flex-wrap: wrap; gap: 11px; margin-top: 28px; }
+    .button { display: inline-flex; min-height: 47px; align-items: center; justify-content: center; gap: 9px; border: 1.5px solid var(--ink); border-radius: 11px; padding: 11px 16px; font-size: .82rem; font-weight: 820; transition: transform .2s ease; }
+    .button:hover { transform: translateY(-2px); }
+    .button.primary { border-color: var(--accent); background: var(--accent); color: #21130e; }
+    .button.secondary { background: var(--paper-light); }
+
+    .hero-figure { overflow: hidden; border: 1px solid #ddd5c7; border-radius: 30px; background: var(--paper-light); box-shadow: 0 22px 60px rgba(37, 36, 32, .1); }
+    .hero-figure img { width: 100%; height: auto; object-fit: contain; }
+    .visual-caption { display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid #ddd5c7; background: var(--paper-light); }
+    .visual-caption span { padding: 15px 10px; color: #45453f; font-size: .68rem; font-weight: 850; text-align: center; }
+    .visual-caption span + span { border-left: 1px solid #ddd5c7; }
+
+    .channel-note { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 15px; align-items: center; margin-top: 32px; border: 1px solid #cfc7b8; border-radius: var(--radius-md); padding: 19px 22px; background: var(--paper-light); }
+    .channel-note img { width: 42px; height: 42px; object-fit: contain; }
+    .channel-note p { color: #5a5a54; font-size: .91rem; line-height: 1.5; }
+    .channel-note strong { color: var(--ink); }
+
+    .section { padding: clamp(76px, 9vw, 120px) 0; }
+    .section-head { display: grid; grid-template-columns: .7fr 1.3fr; gap: 34px; align-items: start; }
+    .section-head h2 { max-width: 760px; font-size: clamp(3rem, 6vw, 5.5rem); font-weight: 820; letter-spacing: -.071em; line-height: .92; }
+    .section-head p { max-width: 560px; margin-top: 18px; color: var(--muted); line-height: 1.58; }
+
+    .audience-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 50px; }
+    .audience-card { border-radius: var(--radius-lg); padding: clamp(27px, 4vw, 45px); background: var(--ink); color: var(--paper-light); }
+    .audience-card .kicker { color: var(--accent); }
+    .audience-card h3 { max-width: 440px; margin-top: 14px; font-size: clamp(2.25rem, 4vw, 3.8rem); font-weight: 820; letter-spacing: -.06em; line-height: .94; }
+    .feature-list { display: grid; gap: 0; margin-top: 28px; padding: 0; list-style: none; }
+    .feature-list li { display: grid; grid-template-columns: 30px 1fr; gap: 12px; padding: 15px 0; border-top: 1px solid #3c3c38; }
+    .feature-list span { color: var(--accent); font-size: .63rem; font-weight: 900; letter-spacing: .09em; }
+    .feature-list strong { font-size: .9rem; line-height: 1.35; }
+
+    .order-strip { border-block: 1px solid var(--line); padding: clamp(58px, 7vw, 86px) 0; }
+    .order-grid { display: grid; grid-template-columns: repeat(4, 1fr); }
+    .order-step { min-height: 160px; padding: 20px 22px; border-left: 1px solid var(--line); }
+    .order-step:first-child { border-left: 0; }
+    .order-step span { color: var(--accent-deep); font-size: .67rem; font-weight: 900; letter-spacing: .1em; }
+    .order-step strong { display: block; margin-top: 24px; font-size: clamp(1.25rem, 2vw, 1.75rem); line-height: 1.12; }
+
+    .closing { display: grid; grid-template-columns: 1.25fr .75fr; gap: 44px; align-items: end; padding: clamp(76px, 9vw, 116px) 0; }
+    .closing h2 { max-width: 760px; font-size: clamp(3rem, 6vw, 5.6rem); font-weight: 820; letter-spacing: -.071em; line-height: .92; }
+    .closing-copy p { color: var(--muted); line-height: 1.58; }
+    .closing-copy .button { margin-top: 24px; }
+
+    .footer { display: flex; align-items: center; justify-content: space-between; gap: 28px; padding: 28px 0 34px; color: #66655f; font-size: .77rem; }
+    .footer-brand { display: flex; align-items: center; gap: 12px; color: var(--ink); font-weight: 820; }
+    .footer-brand img { width: 28px; height: 28px; object-fit: contain; }
+    .footer-nav { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 17px; }
+    .footer a:hover, .footer a:focus-visible { color: var(--accent-deep); }
+    :focus-visible { outline: 3px solid #f5aa8d; outline-offset: 3px; }
+
+    @media (max-width: 980px) {
+      :root { --gutter: 30px; }
+      .hero { grid-template-columns: minmax(0, .92fr) minmax(390px, 1.08fr); gap: 32px; }
+      .hero h1 { font-size: clamp(3.6rem, 7.4vw, 5rem); }
     }
 
-    html {
-      scroll-behavior: smooth;
+    @media (max-width: 900px) and (min-width: 761px) {
+      .hero { grid-template-columns: 1fr; padding-top: 54px; }
+      .hero-copy { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(260px, .85fr); column-gap: 40px; align-items: end; }
+      .hero-copy .kicker, .hero h1 { grid-column: 1; }
+      .hero h1 { font-size: clamp(4.2rem, 9.7vw, 5rem); }
+      .hero-lede { grid-column: 2; grid-row: 1 / span 2; margin-top: 0; }
+      .hero-copy .actions { grid-column: 2; }
     }
 
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--fg);
-      font-family: var(--font-body);
-      line-height: 1.5;
-      overflow-x: hidden;
+    @media (max-width: 760px) {
+      :root { --gutter: 22px; }
+      .site-frame { width: min(calc(100% - 14px), var(--max)); margin: 7px auto; border-radius: 25px; }
+      .nav { min-height: 76px; }
+      .brand-link img { width: 38px; height: 38px; }
+      .nav-links { display: none; }
+      .hero { grid-template-columns: 1fr; gap: 30px; padding-top: 44px; }
+      .hero h1 { font-size: clamp(3.4rem, 13vw, 5rem); }
+      .section-head, .closing { grid-template-columns: 1fr; gap: 20px; }
+      .audience-grid { grid-template-columns: 1fr; }
+      .order-grid { grid-template-columns: 1fr 1fr; }
+      .order-step:nth-child(3) { border-left: 0; }
+      .order-step:nth-child(n + 3) { border-top: 1px solid var(--line); }
     }
 
-    a {
-      color: inherit;
-      text-decoration: none;
-    }
-
-    button {
-      font: inherit;
-      cursor: pointer;
-    }
-
-    img {
-      display: block;
-      max-width: 100%;
-    }
-
-    picture {
-      display: block;
-    }
-
-    .page-shell {
-      min-height: 100vh;
-    }
-
-    .nav {
-      position: fixed;
-      top: 0;
-      left: 0;
-      right: 0;
-      z-index: 20;
-      overflow: hidden;
-      background: var(--surface);
-    }
-
-    .nav-inner {
-      width: min(var(--max), calc(100% - (var(--page-gutter) * 2)));
-      margin: 0 auto;
-      height: 68px;
-      display: grid;
-      grid-template-columns: auto 1fr auto;
-      align-items: center;
-      gap: 28px;
-    }
-
-    .brand {
-      display: inline-flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 650;
-    }
-
-    .brand-mark {
-      width: 32px;
-      height: 32px;
-      display: block;
-      overflow: hidden;
-      border-radius: 50%;
-      background: var(--accent);
-    }
-
-    .brand-mark img {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-    }
-
-    .nav-links {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 26px;
-      color: var(--muted);
-      font-size: 14px;
-    }
-
-    .nav-links a:hover {
-      color: var(--fg);
-    }
-
-    .button {
-      min-height: 44px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 9px;
-      border-radius: 999px;
-      border: 1px solid transparent;
-      padding: 11px 18px;
-      font-size: 14px;
-      font-weight: 600;
-      transition: border-color .2s ease, background .2s ease;
-      white-space: nowrap;
-    }
-
-    .button.primary {
-      background: var(--accent);
-      color: white;
-    }
-
-    .button.secondary {
-      background: var(--surface);
-      border-color: var(--border);
-      color: var(--fg);
-    }
-
-    .hero {
-      min-height: min(780px, 100svh);
-      padding: 96px 0 32px;
-      display: grid;
-      align-items: center;
-    }
-
-    .hero-inner {
-      width: min(var(--max), calc(100% - (var(--page-gutter) * 2)));
-      margin: 0 auto;
-      min-height: 620px;
-      display: flex;
-      align-items: center;
-    }
-
-    .hero-copy {
-      max-width: 740px;
-    }
-
-    h1,
-    h2,
-    h3,
-    p {
-      margin: 0;
-    }
-
-    h1,
-    h2,
-    h3 {
-      font-family: var(--font-display);
-      line-height: 1.05;
-      letter-spacing: 0;
-    }
-
-    h1 {
-      margin-top: 0;
-      max-width: 740px;
-      font-size: clamp(58px, 7vw, 104px);
-      font-weight: 690;
-      line-height: .96;
-    }
-
-    .hero-lede {
-      width: min(100%, 540px);
-      margin-top: 12px;
-      font-size: clamp(20px, 2.2vw, 28px);
-      line-height: 1.22;
-      color: color-mix(in oklch, var(--fg) 82%, var(--muted));
-    }
-
-    .hero-actions {
-      margin-top: 30px;
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-    }
-
-    .hero-note {
-      margin-top: 22px;
-      max-width: 350px;
-      color: var(--muted);
-      font-size: 14px;
-    }
-
-    section {
-      position: relative;
-      padding: clamp(72px, 9vw, 132px) 0;
-      scroll-margin-top: 96px;
-    }
-
-    .section-inner {
-      width: min(var(--max), calc(100% - (var(--page-gutter) * 2)));
-      margin: 0 auto;
-    }
-
-    .section-kicker {
-      color: var(--accent);
-      font-family: var(--font-mono);
-      font-size: 12px;
-      font-weight: 750;
-      text-transform: uppercase;
-    }
-
-    .section-heading {
-      margin-top: 12px;
-      max-width: 760px;
-      font-size: clamp(40px, 5vw, 72px);
-      font-weight: 680;
-    }
-
-    .workflow-list {
-      margin-top: 44px;
-      display: grid;
-      gap: clamp(72px, 10vw, 136px);
-    }
-
-    .workflow {
-      display: grid;
-      grid-template-columns: minmax(260px, .72fr) minmax(0, 1.28fr);
-      align-items: center;
-      overflow: hidden;
-    }
-
-    .workflow.seller {
-      grid-template-columns: minmax(0, 1.08fr) minmax(260px, .92fr);
-    }
-
-    .workflow-copy {
-      padding: clamp(28px, 5vw, 58px);
-    }
-
-    .workflow-copy h3 {
-      margin-top: 16px;
-      max-width: 390px;
-      font-size: clamp(34px, 4vw, 58px);
-      font-weight: 680;
-    }
-
-    .workflow-copy p {
-      margin-top: 18px;
-      max-width: 430px;
-      color: var(--muted);
-      font-size: 18px;
-    }
-
-    .workflow-media {
-      height: 620px;
-      background: var(--bg);
-    }
-
-    .workflow.seller .workflow-media {
-      order: -1;
-    }
-
-    .workflow-media picture,
-    .workflow-media img {
-      display: block;
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      object-position: top;
-    }
-
-    .workflow-copy .button {
-      margin-top: 28px;
-    }
-
-    .section-intro {
-      max-width: 650px;
-      margin-top: 18px;
-      color: var(--muted);
-      font-size: clamp(17px, 2vw, 21px);
-    }
-
-    .why-layout {
-      margin-top: 44px;
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(300px, .8fr);
-      gap: clamp(36px, 7vw, 96px);
-    }
-
-    .why-reasons {
-      display: grid;
-      gap: 8px;
-    }
-
-    .why-reason {
-      padding: 26px 0;
-      display: grid;
-      grid-template-columns: 120px minmax(0, 1fr);
-      gap: 22px;
-    }
-
-    .why-reason strong {
-      color: var(--accent);
-      font-family: var(--font-mono);
-      font-size: 12px;
-      text-transform: uppercase;
-    }
-
-    .why-reason span {
-      font-size: clamp(20px, 2.5vw, 30px);
-      line-height: 1.18;
-    }
-
-    .one-chat {
-      padding: clamp(28px, 5vw, 54px);
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-    }
-
-    .one-chat strong {
-      font-size: clamp(38px, 5vw, 72px);
-      line-height: .98;
-    }
-
-    .one-chat p {
-      margin-top: 20px;
-      color: var(--muted);
-      font-size: 18px;
-    }
-
-    .final-cta {
-      padding-bottom: 54px;
-    }
-
-    .cta-panel {
-      padding: clamp(28px, 5vw, 54px);
-    }
-
-    .cta-panel h2 {
-      font-size: clamp(42px, 6vw, 86px);
-      font-weight: 690;
-    }
-
-    .cta-panel p {
-      margin-top: 14px;
-      max-width: 560px;
-      color: var(--muted);
-      font-size: 18px;
-    }
-
-    .footer {
-      width: min(var(--max), calc(100% - (var(--page-gutter) * 2)));
-      margin: 0 auto;
-      padding: 24px 0 38px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      color: var(--muted);
-      font-size: 13px;
-    }
-
-    .footer-brand {
-      font-weight: 640;
-      color: var(--fg);
-    }
-
-    .footer-links {
-      display: flex;
-      align-items: center;
-      gap: 18px;
-      font-size: 12px;
-      letter-spacing: .02em;
-      text-transform: uppercase;
-    }
-
-    .footer-links a {
-      color: var(--muted);
-      transition: color .2s ease;
-    }
-
-    .footer-links a:hover {
-      color: var(--fg);
-    }
-
-    .footer-copy {
-      white-space: nowrap;
-    }
-
-    @media (max-width: 1180px) {
-      .hero-inner { min-height: 560px; }
-    }
-
-    @media (max-width: 920px) {
-      :root {
-        --page-gutter: 14px;
-      }
-
-      .nav-links {
-        display: none;
-      }
-
-      .hero {
-        padding-top: 104px;
-      }
-
-      .workflow,
-      .workflow.seller,
-      .why-layout {
-        grid-template-columns: 1fr;
-      }
-
-      .workflow-media,
-      .workflow.seller .workflow-media {
-        order: 0;
-      }
-    }
-
-    @media (max-width: 620px) {
-      :root {
-        --page-gutter: 12px;
-      }
-
-      .nav-inner,
-      .hero-inner,
-      .section-inner,
-      .footer {
-        width: 100%;
-        padding-inline: var(--page-gutter);
-      }
-
-      .nav-inner {
-        height: 62px;
-        grid-template-columns: 1fr auto;
-      }
-
-      .nav .button {
-        min-height: 40px;
-        padding-inline: 13px;
-        width: auto;
-      }
-
-      .brand span:last-child {
-        display: none;
-      }
-
-      .hero {
-        min-height: auto;
-        padding: 118px 0 76px;
-      }
-
-      .hero-inner { min-height: auto; }
-
-      h1 {
-        font-size: clamp(54px, 16vw, 78px);
-      }
-
-      .hero-lede {
-        font-size: 20px;
-      }
-
-      .hero-actions {
-        display: grid;
-        grid-template-columns: 1fr;
-      }
-
-      .button {
-        width: 100%;
-      }
-
-      section {
-        padding: 66px 0;
-      }
-
-      .section-heading {
-        font-size: 38px;
-      }
-
-      .cta-panel h2 {
-        font-size: 36px;
-      }
-
-      .footer {
-        flex-direction: column;
-        text-align: center;
-      }
-
-      .footer-links {
-        justify-content: center;
-        flex-wrap: wrap;
-      }
-
-      .why-reason {
-        grid-template-columns: 90px minmax(0, 1fr);
-        gap: 14px;
-      }
+    @media (max-width: 460px) {
+      :root { --gutter: 18px; }
+      .site-frame { width: calc(100% - 10px); margin: 5px auto; border-radius: 22px; }
+      .nav-button { font-size: .72rem; padding-inline: 11px; }
+      .hero { padding-top: 32px; }
+      .hero h1 { font-size: clamp(3.1rem, 14vw, 3.65rem); }
+      .hero-lede { font-size: .95rem; }
+      .actions { display: grid; grid-template-columns: 1fr; }
+      .button { width: 100%; }
+      .visual-caption { grid-template-columns: 1fr; }
+      .visual-caption span + span { border-top: 1px solid #ddd5c7; border-left: 0; }
+      .channel-note { align-items: start; padding: 16px; }
+      .section-head h2, .closing h2 { font-size: clamp(2.7rem, 14vw, 3.5rem); }
+      .audience-card h3 { font-size: 2.65rem; }
+      .order-grid { grid-template-columns: 1fr; }
+      .order-step, .order-step:nth-child(3) { border-top: 1px solid var(--line); border-left: 0; }
+      .order-step:first-child { border-top: 0; }
+      .footer { align-items: flex-start; flex-direction: column; }
+      .footer-nav { justify-content: flex-start; }
     }
 
     @media (prefers-reduced-motion: reduce) {
-      html {
-        scroll-behavior: auto;
-      }
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
     }
   </style>
 </head>
 <body>
-  <div class="page-shell">
-    <nav class="nav" aria-label="Primary navigation">
-      <div class="nav-inner">
-        <a class="brand" href="/commerce" aria-label="Neo Commerce home">
-          <span class="brand-mark"><img src="/assets/brand/commerce/neo-commerce-mark.png" alt="" width="128" height="128" decoding="async"></span>
-          <span>Neo Commerce</span>
-        </a>
-        <div class="nav-links" aria-label="Page sections">
-          <a href="#how-it-works">How it works</a>
-          <a href="#whatsapp">Why WhatsApp</a>
-        </div>
-        <a class="button primary" href="__COMMERCE_WHATSAPP_URL__?text=Hi%20Neo%20Commerce">Message Neo Commerce</a>
-      </div>
-    </nav>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <div class="site-frame">
+    <header class="shell">
+      <nav class="nav" aria-label="Neo Commerce navigation">
+        <a class="brand-link" href="__NEO_COMMERCE_SITE_URL__" aria-label="Neo Commerce home"><img src="/assets/brand/commerce/neo-commerce-mark.png" alt="Neo Commerce"></a>
+        <div class="nav-links"><a href="#how-it-works">How it works</a><a href="__NEO_DOCS_URL__">Engineering guide</a></div>
+        <a class="nav-button" href="__COMMERCE_WHATSAPP_URL__?text=Hi%20Neo">Message on WhatsApp</a>
+      </nav>
+    </header>
 
-    <main id="top">
-      <section class="hero" aria-labelledby="hero-title">
-        <div class="hero-inner">
-          <div class="hero-copy">
-            <h1 id="hero-title">Just message Neo Commerce.</h1>
-            <p class="hero-lede">Buy what you need. Sell what you have. All inside WhatsApp.</p>
-            <div class="hero-actions">
-              <a class="button primary" href="__COMMERCE_WHATSAPP_URL__?text=Hi%20Neo%20Commerce">Open WhatsApp</a>
-              <button class="button secondary" type="button" data-jump="#how-it-works">See how it works</button>
-            </div>
-            <p id="availability" class="hero-note">Neo Commerce is available to invited testers. Buyers do not sign up. Sellers start by sending one product.</p>
+    <main id="main-content">
+      <section class="hero shell" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <p class="kicker">Neo Commerce</p>
+          <h1 id="hero-title"><span>Shop and sell</span><span>on WhatsApp.</span></h1>
+          <p class="hero-lede"><strong>Start with a message.</strong> Find products, check sellers, confirm payment, track orders or manage your shop.</p>
+          <div class="actions">
+            <a class="button primary" href="__COMMERCE_WHATSAPP_URL__?text=Hi%20Neo">Message on WhatsApp <span aria-hidden="true">↗</span></a>
+            <a class="button secondary" href="#how-it-works">See how it works <span aria-hidden="true">↓</span></a>
           </div>
+        </div>
+
+        <figure class="hero-figure">
+          <picture>
+            <source media="(max-width: 700px)" srcset="/assets/landing/neo-commerce-conversation-v2-800.jpg">
+            <img src="/assets/landing/neo-commerce-conversation-v2.jpg" width="1600" height="1066" alt="A phone, products, parcel and payment confirmation show a clear shopping journey." fetchpriority="high" decoding="async">
+          </picture>
+          <figcaption class="visual-caption"><span>Find</span><span>Confirm</span><span>Track</span></figcaption>
+        </figure>
+      </section>
+
+      <aside id="availability" class="channel-note shell" aria-label="How people use Neo Commerce">
+        <img src="/assets/brand/commerce/neo-commerce-mark.png" alt="">
+        <p><strong>Neo Commerce conversations happen mainly on WhatsApp.</strong> A secure web page opens only when a task needs more room.</p>
+      </aside>
+
+      <section id="how-it-works" class="section shell" aria-labelledby="work-title">
+        <div class="section-head">
+          <p class="kicker">For buyers and sellers</p>
+          <div><h2 id="work-title">Less back-and-forth. Clear next steps.</h2><p>Neo Commerce keeps shopping and daily shop work in one useful conversation.</p></div>
+        </div>
+
+        <div class="audience-grid">
+          <article class="audience-card">
+            <p class="kicker">For buyers</p>
+            <h3>Buy with more clarity.</h3>
+            <ul class="feature-list">
+              <li><span>01</span><strong>Find products and check sellers</strong></li>
+              <li><span>02</span><strong>Confirm payment and follow the order</strong></li>
+              <li><span>03</span><strong>Track delivery and get support</strong></li>
+            </ul>
+          </article>
+          <article class="audience-card">
+            <p class="kicker">For sellers</p>
+            <h3>Manage the daily work.</h3>
+            <ul class="feature-list">
+              <li><span>01</span><strong>Add and update products</strong></li>
+              <li><span>02</span><strong>Keep stock clear</strong></li>
+              <li><span>03</span><strong>Review and manage orders</strong></li>
+            </ul>
+          </article>
         </div>
       </section>
 
-      <section id="how-it-works" aria-labelledby="how-title">
-        <div class="section-inner">
-          <div class="section-kicker">How Neo Commerce works</div>
-          <h2 class="section-heading" id="how-title">Ask to buy. Send to sell.</h2>
-          <p class="section-intro">Neo Commerce finds products for buyers and creates listings for sellers in WhatsApp.</p>
-
-          <div class="workflow-list">
-            <article class="workflow buyer">
-              <div class="workflow-copy">
-                <div class="section-kicker">For buyers</div>
-                <h3>No onboarding.</h3>
-                <p>Tell Neo Commerce what you need. Add your budget, size or location if they matter.</p>
-                <a class="button primary" href="__COMMERCE_WHATSAPP_URL__?text=I%20want%20to%20buy">Start buying</a>
-              </div>
-              <div class="workflow-media">
-                <picture>
-                  <source srcset="/assets/landing/buyer-entry.jpg" type="image/jpeg">
-                  <img src="/assets/landing/buyer-entry.png" alt="Buyer starts shopping and Neo responds with a native WhatsApp category list." width="1024" height="1536" loading="lazy" decoding="async">
-                </picture>
-              </div>
-            </article>
-
-            <article class="workflow seller">
-              <div class="workflow-copy">
-                <div class="section-kicker">For sellers</div>
-                <h3>Upload one product.</h3>
-                <p>Send its photo, price and quantity. Neo Commerce creates the shop and drafts the listing.</p>
-                <a class="button primary" href="__COMMERCE_WHATSAPP_URL__?text=I%20want%20to%20sell%20a%20product">Start selling</a>
-              </div>
-              <div class="workflow-media">
-                <picture>
-                  <source srcset="/assets/landing/seller-entry.jpg" type="image/jpeg">
-                  <img src="/assets/landing/seller-entry.png" alt="Seller starts selling and Neo asks for the first product through native WhatsApp buttons." width="1024" height="1536" loading="lazy" decoding="async">
-                </picture>
-              </div>
-            </article>
-          </div>
+      <section class="order-strip" aria-label="A clear order journey">
+        <div class="order-grid shell">
+          <div class="order-step"><span>01</span><strong>Ask for what you need</strong></div>
+          <div class="order-step"><span>02</span><strong>Choose with useful details</strong></div>
+          <div class="order-step"><span>03</span><strong>Confirm the next step</strong></div>
+          <div class="order-step"><span>04</span><strong>Follow the order</strong></div>
         </div>
       </section>
 
-      <section id="whatsapp" aria-labelledby="whatsapp-title">
-        <div class="section-inner">
-          <div class="section-kicker">Why WhatsApp</div>
-          <h2 class="section-heading" id="whatsapp-title">No new app to learn.</h2>
-          <p class="section-intro">Neo Commerce works where buying and selling conversations already happen.</p>
-
-          <div class="why-layout">
-            <div class="why-reasons">
-              <div class="why-reason"><strong>Familiar</strong><span>Chat the way you already do.</span></div>
-              <div class="why-reason"><strong>Immediate</strong><span>Start with one message.</span></div>
-              <div class="why-reason"><strong>Complete</strong><span>Keep the order in one conversation.</span></div>
-            </div>
-            <div class="one-chat">
-              <strong>Ask. Choose. Pay. Track.</strong>
-              <p>Neo Commerce keeps the next action inside WhatsApp with native lists, buttons and secure links.</p>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section class="final-cta" id="start" aria-labelledby="start-title">
-        <div class="section-inner">
-          <div class="cta-panel">
-            <div>
-              <div class="section-kicker">Start now</div>
-              <h2 id="start-title">Send Neo Commerce one message.</h2>
-              <p>Ask for a product, or send the first product you want to sell.</p>
-              <div class="hero-actions">
-                <a class="button primary" href="__COMMERCE_WHATSAPP_URL__?text=I%20want%20to%20buy">Start buying</a>
-                <a class="button secondary" href="__COMMERCE_WHATSAPP_URL__?text=I%20want%20to%20sell%20a%20product">Start selling</a>
-              </div>
-            </div>
-          </div>
-        </div>
+      <section class="closing shell" aria-labelledby="start-title">
+        <h2 id="start-title">Start with one message.</h2>
+        <div class="closing-copy"><p>Tell Neo what you want to buy or sell.</p><a class="button primary" href="__COMMERCE_WHATSAPP_URL__?text=Hi%20Neo">Message on WhatsApp <span aria-hidden="true">↗</span></a></div>
       </section>
     </main>
 
-    <footer class="footer">
-      <span class="footer-brand">Neo Commerce</span>
-      <nav class="footer-links" aria-label="Footer navigation">
-        <a href="#how-it-works">How it works</a>
-        <a href="#whatsapp">Why WhatsApp</a>
-        <a href="#start">Start</a>
-        <a href="__NEO_DOCS_URL__">Docs</a>
-        <a href="/privacy">Privacy</a>
-        <a href="/terms">Terms</a>
-        <a href="/data-deletion">Delete my data</a>
-      </nav>
-      <span class="footer-copy">© 2026 Neo Commerce</span>
+    <footer class="shell footer">
+      <span class="footer-brand"><img src="/assets/brand/commerce/neo-commerce-mark.png" alt=""><span>© 2026 Neo Commerce Labs Ltd</span></span>
+      <nav class="footer-nav" aria-label="Legal navigation"><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></nav>
     </footer>
   </div>
-
-  <script>
-    const nav = document.querySelector('.nav');
-
-    function jumpTo(selector, updateHash = false) {
-      const target = document.querySelector(selector);
-      if (!target) return;
-      const offset = (nav?.offsetHeight || 0) + 18;
-      const top = target.getBoundingClientRect().top + window.pageYOffset - offset;
-      window.scrollTo({ top, behavior: 'smooth' });
-      if (updateHash) {
-        window.history.pushState(null, '', selector);
-      }
-    }
-
-    document.querySelectorAll('a[href^="#"]').forEach((link) => {
-      link.addEventListener('click', (event) => {
-        const target = link.getAttribute('href');
-        if (!target) return;
-        event.preventDefault();
-        jumpTo(target, true);
-      });
-    });
-
-    document.querySelectorAll('[data-jump]').forEach((button) => {
-      button.addEventListener('click', () => jumpTo(button.dataset.jump));
-    });
-
-  </script>
 </body>
 </html>

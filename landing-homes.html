@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en-NG">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Neo Homes helps people discover relevant homes and connect through mutual-consent introductions.">
+  <meta name="theme-color" content="#10a99a">
+  <meta property="og:title" content="Neo Homes">
+  <meta property="og:description" content="Private home discovery and introductions.">
+  <meta property="og:image" content="/assets/brand/homes/neo-homes-logo.png">
+  <meta property="og:url" content="__NEO_HOMES_SITE_URL__">
+  <link rel="canonical" href="__NEO_HOMES_SITE_URL__">
+  <link rel="icon" type="image/png" href="/assets/brand/homes/neo-homes-mark.png">
+  <title>Neo Homes | Find a home privately</title>
+  <style>
+    :root {
+      --paper: #f3efe5;
+      --paper-light: #fffdf8;
+      --ink: #1b1b19;
+      --muted: #65645e;
+      --line: #d8d1c3;
+      --accent: #10a99a;
+      --accent-deep: #087c72;
+      --green: #79a84b;
+      --radius-xl: 34px;
+      --radius-lg: 26px;
+      --radius-md: 17px;
+      --max: 1240px;
+      --shell: 1120px;
+      --gutter: clamp(22px, 4vw, 48px);
+      color: var(--ink);
+      background: #c9c9c4;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { min-width: 320px; margin: 0; background: #c9c9c4; }
+    a { color: inherit; text-decoration: none; -webkit-tap-highlight-color: transparent; }
+    img { display: block; max-width: 100%; }
+    picture { display: block; }
+    h1, h2, h3, p, figure, ul { margin: 0; }
+
+    .skip-link { position: fixed; z-index: 100; top: 12px; left: 12px; border-radius: 9px; padding: 11px 15px; background: var(--ink); color: white; transform: translateY(-180%); }
+    .skip-link:focus { transform: translateY(0); }
+    .site-frame { width: min(var(--max), calc(100% - 28px)); margin: 20px auto; overflow: hidden; border-radius: var(--radius-xl); background: var(--paper); box-shadow: 0 28px 80px rgba(31, 32, 29, .15); }
+    .shell { width: min(calc(100% - (var(--gutter) * 2)), var(--shell)); margin-inline: auto; }
+
+    .nav { display: flex; min-height: 86px; align-items: center; justify-content: space-between; gap: 28px; }
+    .brand-link { display: inline-flex; align-items: center; flex: 0 0 auto; }
+    .brand-link img { width: 42px; height: 42px; object-fit: contain; filter: drop-shadow(0 1px 1px rgba(27, 27, 25, .2)); }
+    .nav-links { display: flex; align-items: center; gap: clamp(18px, 2.5vw, 34px); color: #45453f; font-size: .83rem; font-weight: 760; }
+    .nav-links a { border-bottom: 1px solid transparent; padding: 9px 0; }
+    .nav-links a:hover, .nav-links a:focus-visible { border-color: currentColor; color: var(--accent-deep); }
+    .nav-button { display: inline-flex; min-height: 42px; align-items: center; justify-content: center; border: 1.5px solid var(--accent); border-radius: 10px; padding: 10px 14px; color: var(--accent-deep); font-size: .78rem; font-weight: 850; }
+
+    .hero { display: grid; grid-template-columns: minmax(0, .88fr) minmax(480px, 1.12fr); gap: clamp(36px, 5vw, 76px); align-items: center; padding: clamp(58px, 7vw, 94px) 0 38px; }
+    .kicker { color: var(--accent-deep); font-size: .69rem; font-weight: 900; letter-spacing: .13em; text-transform: uppercase; }
+    .hero h1 { max-width: 620px; margin-top: 15px; font-size: clamp(4.2rem, 6.7vw, 6.6rem); font-weight: 820; letter-spacing: -.076em; line-height: .88; }
+    .hero h1 span { display: block; }
+    .hero h1 span:last-child { color: var(--accent-deep); }
+    .hero-lede { max-width: 540px; margin-top: 27px; color: #55564f; font-size: clamp(1rem, 1.4vw, 1.15rem); line-height: 1.6; }
+    .hero-lede strong { color: var(--ink); font-weight: 820; }
+    .actions { display: flex; flex-wrap: wrap; gap: 11px; margin-top: 28px; }
+    .button { display: inline-flex; min-height: 47px; align-items: center; justify-content: center; gap: 9px; border: 1.5px solid var(--ink); border-radius: 11px; padding: 11px 16px; font-size: .82rem; font-weight: 820; transition: transform .2s ease; }
+    .button:hover { transform: translateY(-2px); }
+    .button.primary { border-color: var(--accent); background: var(--accent); color: #082d29; }
+    .button.secondary { background: var(--paper-light); }
+
+    .hero-figure { overflow: hidden; border: 1px solid #ddd5c7; border-radius: 30px; background: var(--paper-light); box-shadow: 0 22px 60px rgba(37, 36, 32, .1); }
+    .hero-figure img { width: 100%; height: auto; object-fit: contain; }
+    .visual-caption { display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid #ddd5c7; background: var(--paper-light); }
+    .visual-caption span { padding: 15px 10px; color: #45453f; font-size: .68rem; font-weight: 850; text-align: center; }
+    .visual-caption span + span { border-left: 1px solid #ddd5c7; }
+
+    .channel-note { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 15px; align-items: center; margin-top: 32px; border: 1px solid #cfc7b8; border-radius: var(--radius-md); padding: 19px 22px; background: var(--paper-light); }
+    .channel-note img { width: 42px; height: 42px; object-fit: contain; }
+    .channel-note p { color: #5a5a54; font-size: .91rem; line-height: 1.5; }
+    .channel-note strong { color: var(--ink); }
+
+    .section { padding: clamp(76px, 9vw, 120px) 0; }
+    .section-head { display: grid; grid-template-columns: .7fr 1.3fr; gap: 34px; align-items: start; }
+    .section-head h2 { max-width: 760px; font-size: clamp(3rem, 6vw, 5.5rem); font-weight: 820; letter-spacing: -.071em; line-height: .92; }
+    .section-head p { max-width: 560px; margin-top: 18px; color: var(--muted); line-height: 1.58; }
+
+    .audience-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 50px; }
+    .audience-card { border-radius: var(--radius-lg); padding: clamp(27px, 4vw, 45px); background: var(--ink); color: var(--paper-light); }
+    .audience-card .kicker { color: var(--accent); }
+    .audience-card h3 { max-width: 440px; margin-top: 14px; font-size: clamp(2.25rem, 4vw, 3.8rem); font-weight: 820; letter-spacing: -.06em; line-height: .94; }
+    .feature-list { display: grid; gap: 0; margin-top: 28px; padding: 0; list-style: none; }
+    .feature-list li { display: grid; grid-template-columns: 30px 1fr; gap: 12px; padding: 15px 0; border-top: 1px solid #3c3c38; }
+    .feature-list span { color: var(--accent); font-size: .63rem; font-weight: 900; letter-spacing: .09em; }
+    .feature-list strong { font-size: .9rem; line-height: 1.35; }
+
+    .journey-strip { border-block: 1px solid var(--line); padding: clamp(58px, 7vw, 86px) 0; }
+    .journey-grid { display: grid; grid-template-columns: repeat(4, 1fr); }
+    .journey-step { min-height: 160px; padding: 20px 22px; border-left: 1px solid var(--line); }
+    .journey-step:first-child { border-left: 0; }
+    .journey-step span { color: var(--accent-deep); font-size: .67rem; font-weight: 900; letter-spacing: .1em; }
+    .journey-step strong { display: block; margin-top: 24px; font-size: clamp(1.25rem, 2vw, 1.75rem); line-height: 1.12; }
+
+    .closing { display: grid; grid-template-columns: 1.25fr .75fr; gap: 44px; align-items: end; padding: clamp(76px, 9vw, 116px) 0; }
+    .closing h2 { max-width: 760px; font-size: clamp(3rem, 6vw, 5.6rem); font-weight: 820; letter-spacing: -.071em; line-height: .92; }
+    .closing-copy p { color: var(--muted); line-height: 1.58; }
+    .closing-copy .button { margin-top: 24px; }
+
+    .footer { display: flex; align-items: center; justify-content: space-between; gap: 28px; padding: 28px 0 34px; color: #66655f; font-size: .77rem; }
+    .footer-brand { display: flex; align-items: center; gap: 12px; color: var(--ink); font-weight: 820; }
+    .footer-brand img { width: 28px; height: 28px; object-fit: contain; }
+    .footer-nav { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 17px; }
+    .footer a:hover, .footer a:focus-visible { color: var(--accent-deep); }
+    :focus-visible { outline: 3px solid #80d9d1; outline-offset: 3px; }
+
+    @media (max-width: 980px) {
+      :root { --gutter: 30px; }
+      .hero { grid-template-columns: minmax(0, .92fr) minmax(390px, 1.08fr); gap: 32px; }
+      .hero h1 { font-size: clamp(3.6rem, 7.4vw, 5rem); }
+    }
+
+    @media (max-width: 900px) and (min-width: 761px) {
+      .hero { grid-template-columns: 1fr; padding-top: 54px; }
+      .hero-copy { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(260px, .85fr); column-gap: 40px; align-items: end; }
+      .hero-copy .kicker, .hero h1 { grid-column: 1; }
+      .hero h1 { font-size: clamp(4.2rem, 9.7vw, 5rem); }
+      .hero-lede { grid-column: 2; grid-row: 1 / span 2; margin-top: 0; }
+      .hero-copy .actions { grid-column: 2; }
+    }
+
+    @media (max-width: 760px) {
+      :root { --gutter: 22px; }
+      .site-frame { width: min(calc(100% - 14px), var(--max)); margin: 7px auto; border-radius: 25px; }
+      .nav { min-height: 76px; }
+      .brand-link img { width: 38px; height: 38px; }
+      .nav-links { display: none; }
+      .hero { grid-template-columns: 1fr; gap: 30px; padding-top: 44px; }
+      .hero h1 { font-size: clamp(3.4rem, 13vw, 5rem); }
+      .section-head, .closing { grid-template-columns: 1fr; gap: 20px; }
+      .audience-grid { grid-template-columns: 1fr; }
+      .journey-grid { grid-template-columns: 1fr 1fr; }
+      .journey-step:nth-child(3) { border-left: 0; }
+      .journey-step:nth-child(n + 3) { border-top: 1px solid var(--line); }
+    }
+
+    @media (max-width: 460px) {
+      :root { --gutter: 18px; }
+      .site-frame { width: calc(100% - 10px); margin: 5px auto; border-radius: 22px; }
+      .nav-button { font-size: .72rem; padding-inline: 11px; }
+      .hero { padding-top: 32px; }
+      .hero h1 { font-size: clamp(3.1rem, 14vw, 3.65rem); }
+      .hero-lede { font-size: .95rem; }
+      .actions { display: grid; grid-template-columns: 1fr; }
+      .button { width: 100%; }
+      .visual-caption { grid-template-columns: 1fr; }
+      .visual-caption span + span { border-top: 1px solid #ddd5c7; border-left: 0; }
+      .channel-note { align-items: start; padding: 16px; }
+      .section-head h2, .closing h2 { font-size: clamp(2.7rem, 14vw, 3.5rem); }
+      .audience-card h3 { font-size: 2.65rem; }
+      .journey-grid { grid-template-columns: 1fr; }
+      .journey-step, .journey-step:nth-child(3) { border-top: 1px solid var(--line); border-left: 0; }
+      .journey-step:first-child { border-top: 0; }
+      .footer { align-items: flex-start; flex-direction: column; }
+      .footer-nav { justify-content: flex-start; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <div class="site-frame">
+    <header class="shell">
+      <nav class="nav" aria-label="Neo Homes navigation">
+        <a class="brand-link" href="__NEO_HOMES_SITE_URL__" aria-label="Neo Homes home"><img src="/assets/brand/homes/neo-homes-mark.png" alt="Neo Homes"></a>
+        <div class="nav-links"><a href="#how-it-works">How it works</a><a href="__NEO_DOCS_URL__">Engineering guide</a></div>
+        <a class="nav-button" href="__NEO_PARENT_SITE_URL__">Back to Neo</a>
+      </nav>
+    </header>
+
+    <main id="main-content">
+      <section class="hero shell" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <p class="kicker">Neo Homes</p>
+          <h1 id="hero-title"><span>Find a home.</span><span>Share less.</span></h1>
+          <p class="hero-lede"><strong>Start with what matters.</strong> Share the area, home type and budget. See relevant homes and connect only when both people agree.</p>
+          <div class="actions">
+            <a class="button primary" href="#how-it-works">See how it works <span aria-hidden="true">↓</span></a>
+            <a class="button secondary" href="__NEO_PARENT_SITE_URL__">Back to Neo <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+
+        <figure class="hero-figure">
+          <picture>
+            <source media="(max-width: 700px)" srcset="/assets/landing/neo-homes-conversation-v2-800.jpg">
+            <img src="/assets/landing/neo-homes-conversation-v2.jpg" width="1600" height="1066" alt="A phone, home options, preferences and a shared key show a private home search." fetchpriority="high" decoding="async">
+          </picture>
+          <figcaption class="visual-caption"><span>Preferences</span><span>Relevant homes</span><span>Mutual consent</span></figcaption>
+        </figure>
+      </section>
+
+      <aside class="channel-note shell" aria-label="How people use Neo Homes">
+        <img src="/assets/brand/homes/neo-homes-mark.png" alt="">
+        <p><strong>Neo Homes is designed for private conversations mainly on WhatsApp.</strong> It is not open to the public yet.</p>
+      </aside>
+
+      <section id="how-it-works" class="section shell" aria-labelledby="work-title">
+        <div class="section-head">
+          <p class="kicker">For home seekers and listers</p>
+          <div><h2 id="work-title">Useful matches. Private introductions.</h2><p>Neo Homes keeps preferences and interest clear before people are introduced.</p></div>
+        </div>
+
+        <div class="audience-grid">
+          <article class="audience-card">
+            <p class="kicker">For home seekers</p>
+            <h3>Say what you need.</h3>
+            <ul class="feature-list">
+              <li><span>01</span><strong>Share your area, home type and budget</strong></li>
+              <li><span>02</span><strong>See relevant homes</strong></li>
+              <li><span>03</span><strong>Show interest privately</strong></li>
+            </ul>
+          </article>
+          <article class="audience-card">
+            <p class="kicker">For home listers</p>
+            <h3>Share with more control.</h3>
+            <ul class="feature-list">
+              <li><span>01</span><strong>Add a private home listing</strong></li>
+              <li><span>02</span><strong>Receive relevant interest</strong></li>
+              <li><span>03</span><strong>Agree before an introduction</strong></li>
+            </ul>
+          </article>
+        </div>
+      </section>
+
+      <section class="journey-strip" aria-label="A private home discovery journey">
+        <div class="journey-grid shell">
+          <div class="journey-step"><span>01</span><strong>Share preferences</strong></div>
+          <div class="journey-step"><span>02</span><strong>See relevant homes</strong></div>
+          <div class="journey-step"><span>03</span><strong>Show interest</strong></div>
+          <div class="journey-step"><span>04</span><strong>Connect with consent</strong></div>
+        </div>
+      </section>
+
+      <section class="closing shell" aria-labelledby="status-title">
+        <h2 id="status-title">Private from the first step.</h2>
+        <div class="closing-copy"><p>Neo Homes is not open to the public yet. Visit Neo to explore what is available now.</p><a class="button primary" href="__NEO_PARENT_SITE_URL__">Back to Neo <span aria-hidden="true">↗</span></a></div>
+      </section>
+    </main>
+
+    <footer class="shell footer">
+      <span class="footer-brand"><img src="/assets/brand/homes/neo-homes-mark.png" alt=""><span>© 2026 Neo Commerce Labs Ltd</span></span>
+      <nav class="footer-nav" aria-label="Legal navigation"><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></nav>
+    </footer>
+  </div>
+</body>
+</html>
