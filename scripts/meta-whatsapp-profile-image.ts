@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 
 import { neoBrandForDomain } from "../src/brand";
 import { envSourceFromDotEnv } from "../src/env";
+import { whatsappBusinessProfile } from "../src/meta-whatsapp-profile";
 import { parseWhatsAppNumberRoutes } from "../src/whatsapp-routing";
 
 const env = envSourceFromDotEnv();
@@ -43,7 +44,7 @@ await graph(`/${encodeURIComponent(route.phoneNumberId)}/whatsapp_business_profi
   form: { messaging_product: "whatsapp", profile_picture_handle: handle },
 });
 const verified = await graph(`/${encodeURIComponent(route.phoneNumberId)}/whatsapp_business_profile?fields=profile_picture_url`, { token, version });
-const profile = Array.isArray(verified.data) ? verified.data[0]?.business_profile : undefined;
+const profile = whatsappBusinessProfile(verified);
 const active = Boolean(profile && typeof profile === "object" && "profile_picture_url" in profile && typeof profile.profile_picture_url === "string");
 
 console.log(JSON.stringify({

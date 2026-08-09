@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { canonicalNeoBrandSiteUrl, neoBrandForDomain } from "../src/brand";
 import { envSourceFromDotEnv } from "../src/env";
+import { whatsappBusinessProfile } from "../src/meta-whatsapp-profile";
 import { parseWhatsAppNumberRoutes } from "../src/whatsapp-routing";
 
 const env = envSourceFromDotEnv();
@@ -21,7 +22,7 @@ const website = canonicalNeoBrandSiteUrl(brand.id);
 const token = required(env.META_WHATSAPP_ACCESS_TOKEN, "META_WHATSAPP_ACCESS_TOKEN");
 const version = env.META_GRAPH_API_VERSION?.trim() || "v25.0";
 const current = await graph(`/${encodeURIComponent(route.phoneNumberId)}/whatsapp_business_profile?fields=websites`, { token, version });
-const profile = Array.isArray(current.data) ? current.data[0]?.business_profile : undefined;
+const profile = whatsappBusinessProfile(current);
 const websites: string[] = profile && typeof profile === "object" && "websites" in profile && Array.isArray(profile.websites)
   ? profile.websites.filter((value: unknown): value is string => typeof value === "string")
   : [];
@@ -39,7 +40,7 @@ if (websites.some((value: string) => normalizeUrl(value) === normalizeUrl(websit
     form: { messaging_product: "whatsapp", websites: JSON.stringify([website]) },
   });
   const verified = await graph(`/${encodeURIComponent(route.phoneNumberId)}/whatsapp_business_profile?fields=websites`, { token, version });
-  const verifiedProfile = Array.isArray(verified.data) ? verified.data[0]?.business_profile : undefined;
+  const verifiedProfile = whatsappBusinessProfile(verified);
   const verifiedWebsites: string[] = verifiedProfile && typeof verifiedProfile === "object" && "websites" in verifiedProfile && Array.isArray(verifiedProfile.websites)
     ? verifiedProfile.websites.filter((value: unknown): value is string => typeof value === "string")
     : [];

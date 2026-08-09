@@ -158,7 +158,7 @@ The docs host serves a complete public engineering portal from the same containe
 
 ## External callbacks
 
-- Meta callback: candidate `https://api.withneo.app/webhooks/whatsapp`
+- Meta callback: production Commerce is subscribed to `https://api.withneo.app/webhooks/whatsapp`; use that same exact URL as the candidate for a separately qualified environment
 - Meta Flow data exchange: candidate `https://api.withneo.app/webhooks/whatsapp/flows`
 - Paystack callback: candidate `https://api.withneo.app/webhooks/paystack`
 - Flutterwave callback: candidate `https://api.withneo.app/webhooks/flutterwave`

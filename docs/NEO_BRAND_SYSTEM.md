@@ -55,7 +55,7 @@ When the audit identifies a missing picture and the operator has explicitly appr
 npm run brand:meta:profile-image -- --route=commerce-primary --apply-profile-image
 ```
 
-It uploads only that route's approved square mark and reads the profile back. It emits `UPDATED_AND_ACTIVE` only when Meta returns an active profile picture; otherwise it emits `REQUIRES_MANUAL_META_ACTION` and must be confirmed in WhatsApp Manager before any retry. It does not change a display name, create a number, enable Homes, send a message, change a template, publish a Flow, or move money.
+It uploads only that route's approved square mark and reads the profile back. Meta's current response returns profile fields directly in `data[0]`; the command also accepts the older nested shape for compatibility. It emits `UPDATED_AND_ACTIVE` only when Meta returns an active profile picture; otherwise it emits `REQUIRES_MANUAL_META_ACTION` and must be confirmed in WhatsApp Manager before any retry. It does not change a display name, create a number, enable Homes, send a message, change a template, publish a Flow, or move money.
 
 After the canonical HTTPS route is live, use the website-only command below. It refuses to replace an existing website list unless `--replace-websites` is explicit, and it never changes the display name, profile image, credentials, sender route, Flow, or availability flag:
 

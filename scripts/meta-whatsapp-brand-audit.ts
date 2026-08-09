@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { canonicalNeoBrandSiteUrl, neoBrandForDomain } from "../src/brand";
 import { envSourceFromDotEnv } from "../src/env";
+import { whatsappBusinessProfile } from "../src/meta-whatsapp-profile";
 import { parseWhatsAppNumberRoutes } from "../src/whatsapp-routing";
 
 type Route = {
@@ -47,7 +48,7 @@ async function auditRoute(route: Route) {
   const profile = await graph(`/${encodeURIComponent(route.phoneNumberId)}/whatsapp_business_profile?fields=about,address,description,email,profile_picture_url,websites,vertical`, token);
   if ("error" in profile) return { ...base, ...profile };
   const currentDisplayName = typeof number.payload.verified_name === "string" ? number.payload.verified_name : undefined;
-  const businessProfile = Array.isArray(profile.payload.data) ? profile.payload.data[0]?.business_profile : undefined;
+  const businessProfile = whatsappBusinessProfile(profile.payload);
   const profilePictureConfigured = Boolean(businessProfile && typeof businessProfile === "object" && "profile_picture_url" in businessProfile && typeof businessProfile.profile_picture_url === "string");
   const websites: string[] = businessProfile && typeof businessProfile === "object" && "websites" in businessProfile && Array.isArray(businessProfile.websites)
     ? businessProfile.websites.filter((value: unknown): value is string => typeof value === "string")
