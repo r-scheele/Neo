@@ -5,7 +5,8 @@ import test from "node:test";
 
 const workflowPath = resolve(process.cwd(), ".github/workflows/production-promotion.yml");
 const workflow = readFileSync(workflowPath, "utf8");
-const authorize = section("  authorize-production-promotion:", "  manual-promotion-hold:");
+const authorize = section("  authorize-production-promotion:", "  authorize-closed-beta-lab-promotion:");
+const labAuthorize = section("  authorize-closed-beta-lab-promotion:", "  manual-promotion-hold:");
 const manualHold = workflow.slice(workflow.indexOf("  manual-promotion-hold:"));
 
 test("production promotion is manual-dispatch only and has read-only repository permissions", () => {
@@ -73,6 +74,23 @@ test("the verifier receives every independently protected target and provenance 
   assert.match(authorize, /device-qualification-run\.json/);
   assert.match(authorize, /run\.head_sha\?\.toLowerCase\(\) !== process\.env\.WHATSAPP_DEVICE_E2E_EXPECTED_COMMIT_SHA/);
   assert.match(authorize, /secrets\.PROMOTION_DEVICE_ATTESTATION_PUBLIC_KEY/);
+});
+
+test("closed-beta Lab authorization is exact-main-CI bound and cannot authorize public or provider expansion", () => {
+  assert.match(workflow, /authorize-closed-beta-lab-candidate/);
+  assert.match(labAuthorize, /CLOSED_BETA_LAB_PROMOTION_ENABLED: \$\{\{ vars\.CLOSED_BETA_LAB_PROMOTION_ENABLED \}\}/);
+  assert.match(labAuthorize, /PROMOTION_APPLICATION_RELEASE: \$\{\{ vars\.PROMOTION_APPLICATION_RELEASE \}\}/);
+  assert.match(labAuthorize, /PROMOTION_COMMIT_SHA: \$\{\{ vars\.PROMOTION_COMMIT_SHA \}\}/);
+  assert.match(labAuthorize, /PROMOTION_LAB_CI_RUN_ID: \$\{\{ vars\.PROMOTION_LAB_CI_RUN_ID \}\}/);
+  assert.match(labAuthorize, /PROMOTION_LAB_CI_RUN_ATTEMPT: \$\{\{ vars\.PROMOTION_LAB_CI_RUN_ATTEMPT \}\}/);
+  assert.match(labAuthorize, /ref: \$\{\{ vars\.PROMOTION_COMMIT_SHA \}\}/);
+  assert.match(labAuthorize, /persist-credentials: false/);
+  assert.match(labAuthorize, /run: npm run release:verify:closed-beta-lab/);
+  assert.match(labAuthorize, /name: neo-closed-beta-lab-promotion-v1/);
+  assert.match(labAuthorize, /closed-beta only/);
+  assert.match(labAuthorize, /does not authorize public promotion, provider activation, or real-money expansion/);
+  assert.match(labAuthorize, /This workflow does not deploy it/);
+  assert.doesNotMatch(labAuthorize, /PROMOTION_CONSUMPTION_ENABLED|verify-evidence|download-artifact|ATTESTATION_PRIVATE_KEY/);
 });
 
 test("manual hold disables consumption and can never be mistaken for authorization", () => {

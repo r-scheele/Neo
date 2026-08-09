@@ -1,10 +1,10 @@
 # WhatsApp staging end-to-end release gate
 
-Neo does not use production customers or the production Meta target to discover whether a release works. Every WhatsApp release candidate must first pass this gate against an isolated, production-like staging deployment.
+Neo does not use production customers or the production Meta target to discover whether a public release works. Every public WhatsApp release candidate must first pass this gate against an isolated, production-like staging deployment.
 
 ## What qualifies a release
 
-Two fresh signed artifacts are mandatory for production promotion:
+Two fresh signed artifacts are mandatory for public production promotion:
 
 1. `neo-whatsapp-staging-e2e-v2` proves the exact candidate through real staging HTTPS, Meta Graph API, encrypted Flow endpoints, webhooks, workers, queues, provider sandboxes, and outbound WhatsApp delivery.
 2. `neo-whatsapp-device-e2e-v1` proves buyer, seller, Flow, Pidgin, unclear-grammar, and non-commerce journeys in the official WhatsApp client on a persistent dedicated BrowserStack phone.
@@ -13,7 +13,9 @@ Promotion independently reconstructs the shared immutable target and accepts the
 
 The signed target binds the release label, full commit SHA, immutable container-image digest, public endpoint origin, database identity hash, provider environment, hashed Meta WABA/phone/Flow IDs, canonical Flow-asset hash, every provider/adapter/credential/callback target, runner version and source hash, GitHub repository/workflow/run/attempt/job/ref, a precommitted run UUID, and the observed timestamps. A different target is a different qualification.
 
-Typechecking, PostgreSQL tests, model benchmarks, provider doubles, direct function calls, in-process HTTP servers, emulators, and public shared cloud phones remain useful diagnostics. They do not qualify a release and cannot replace either signed gate.
+Typechecking, PostgreSQL tests, model benchmarks, provider doubles, direct function calls, in-process HTTP servers, emulators, and public shared cloud phones remain useful diagnostics. They do not qualify a public release and cannot replace either signed gate.
+
+The existing allowlisted Commerce closed beta has a separate, explicitly authorized Lab gate in [`CLOSED_BETA_LAB_RELEASE.md`](CLOSED_BETA_LAB_RELEASE.md). That path accepts only a fresh exact-main CI run and cannot authorize public access, provider activation, Homes, real-money expansion, refund, payout, or courier expansion. It does not weaken or replace this gate for public promotion.
 
 The gate uses the same boundaries a user depends on:
 

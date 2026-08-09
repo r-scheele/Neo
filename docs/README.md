@@ -26,6 +26,7 @@ When source and a product contract disagree, do not quietly choose one. Verify t
 Runbooks describe procedures, not architecture:
 
 - [Local development and deployment](DEPLOY_COOLIFY.md)
+- [Closed-beta Lab release gate](CLOSED_BETA_LAB_RELEASE.md)
 - [Sanitized environment setup](ENVIRONMENT_SETUP.md)
 - [WhatsApp staging end-to-end release gate](WHATSAPP_STAGING_E2E.md)
 - [Provider certification](PROVIDER_CERTIFICATION.md)
