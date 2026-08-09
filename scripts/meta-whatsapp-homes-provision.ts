@@ -87,6 +87,9 @@ if (verifySms) {
 }
 
 const status = await graph(`/${encodeURIComponent(phoneNumberId)}?fields=verified_name,status,quality_rating,code_verification_status`, { token, version });
+const verificationStatus = typeof status.code_verification_status === "string" ? status.code_verification_status : undefined;
+const numberStatus = typeof status.status === "string" ? status.status : undefined;
+const qualityRating = typeof status.quality_rating === "string" ? status.quality_rating : undefined;
 
 if (disabledRouteConfigPath) {
   const commercePhoneNumberId = required(env.META_WHATSAPP_PHONE_NUMBER_ID, "META_WHATSAPP_PHONE_NUMBER_ID");
@@ -145,15 +148,17 @@ console.log(JSON.stringify({
   phoneSha256: sha256(normalizedPhone),
   phoneNumberIdSha256: sha256(phoneNumberId),
   businessAccountIdSha256: sha256(businessAccountId),
-  verificationStatus: typeof status.code_verification_status === "string" ? status.code_verification_status : undefined,
-  numberStatus: typeof status.status === "string" ? status.status : undefined,
-  qualityRating: typeof status.quality_rating === "string" ? status.quality_rating : undefined,
+  verificationStatus,
+  numberStatus,
+  qualityRating,
   ...(disabledRouteConfigPath ? { disabledRouteConfigWritten: true } : {}),
   nextAction: requestSms
     ? "Enter the one-time SMS code directly in WhatsApp Manager for this exact Neo Homes number. Do not paste an OTP or registration PIN into chat, source control, or a shell command. Then create a separate Homes credential profile, disabled route, and protected release evidence."
     : verifySms
       ? "Verification was submitted through Meta. Confirm the returned code-verification status before creating a separate Homes credential profile, disabled route, and protected release evidence."
-    : action === "READ_ONLY"
+      : action === "READ_ONLY" && verificationStatus === "VERIFIED" && numberStatus === "PENDING"
+        ? "SMS verification is complete, but Meta still reports this number as PENDING. Keep the separate Homes route disabled until Meta reports CONNECTED and a Homes-only credential token can be stored in the protected route profile."
+      : action === "READ_ONLY"
       ? "Read-only status only. Enter the one-time SMS code directly in WhatsApp Manager when it is available; do not paste it into chat, source control, or a shell command."
       : "No SMS was requested. Use --request-sms only when the number owner is ready to enter the code directly in WhatsApp Manager.",
 }, null, 2));
