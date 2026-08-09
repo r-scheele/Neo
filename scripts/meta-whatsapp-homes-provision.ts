@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { chmod, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
 
 import { envSourceFromDotEnv } from "../src/env";
 import { normalizeNigerianWhatsAppPhone } from "../src/phone";
@@ -8,13 +10,18 @@ const requestedPhone = argument("--phone");
 const addPhone = process.argv.includes("--add-phone");
 const requestSms = process.argv.includes("--request-sms");
 const verifySms = process.argv.includes("--verify-sms");
+const disabledRouteConfigPath = argument("--write-disabled-route-config");
+const disabledRouteEnvironment = disabledRouteConfigPath ? routeEnvironment(argument("--route-environment")) : undefined;
 
 if (!requestedPhone) {
-  throw new Error("Usage: npm run brand:meta:homes:provision -- --phone=<Nigerian-number> [--add-phone] [--request-sms|--verify-sms]");
+  throw new Error("Usage: npm run brand:meta:homes:provision -- --phone=<Nigerian-number> [--add-phone] [--request-sms|--verify-sms] [--write-disabled-route-config=/tmp/neo-homes-route.json --route-environment=production]");
 }
 
 if (requestSms && verifySms) {
   throw new Error("Request a verification code and verify a verification code in separate runs.");
+}
+if (disabledRouteConfigPath && (addPhone || requestSms || verifySms)) {
+  throw new Error("--write-disabled-route-config is read-only and cannot be combined with a Meta phone mutation.");
 }
 
 const normalizedPhone = normalizeNigerianWhatsAppPhone(requestedPhone);
@@ -26,7 +33,8 @@ const version = env.META_GRAPH_API_VERSION?.trim() || "v25.0";
 const registered = await graph(`/${encodeURIComponent(businessAccountId)}/phone_numbers?${new URLSearchParams({
   fields: "id,display_phone_number,verified_name,code_verification_status",
 }).toString()}`, { token, version });
-const existing = phoneRows(registered).find((item) => matchesPhone(item.display_phone_number, normalizedPhone));
+const registeredPhones = phoneRows(registered);
+const existing = registeredPhones.find((item) => matchesPhone(item.display_phone_number, normalizedPhone));
 
 if (existing && addPhone) {
   throw new Error("The supplied number is already attached to this WhatsApp business account. Refusing to create a duplicate; rerun only with --request-sms if a new verification code is intended.");
@@ -80,6 +88,55 @@ if (verifySms) {
 
 const status = await graph(`/${encodeURIComponent(phoneNumberId)}?fields=verified_name,status,quality_rating,code_verification_status`, { token, version });
 
+if (disabledRouteConfigPath) {
+  const commercePhoneNumberId = required(env.META_WHATSAPP_PHONE_NUMBER_ID, "META_WHATSAPP_PHONE_NUMBER_ID");
+  const commerce = registeredPhones.find((item) => item.id === commercePhoneNumberId);
+  if (!commerce?.display_phone_number) {
+    throw new Error("The configured Commerce phone number was not returned by this WhatsApp business account. Refusing to replace the implicit Commerce route.");
+  }
+  const routeConfig = JSON.stringify([
+    {
+      routeId: "commerce-primary",
+      businessAccountId,
+      phoneNumberId: commercePhoneNumberId,
+      tenantId: "neo",
+      domain: "commerce",
+      environment: disabledRouteEnvironment,
+      eventContractVersion: "neo-commerce-provider-events-v1",
+      turnContractVersion: "neo-commerce-whatsapp-turn-v1",
+      displayPhoneNumber: normalizeNigerianWhatsAppPhone(commerce.display_phone_number),
+      credentialProfileId: "commerce-meta-primary",
+      credentialVersion: "commerce-meta-unversioned",
+      featureProfileId: "commerce-whatsapp-primary",
+      templateProfileId: "commerce-templates-primary",
+      flowProfileId: "commerce-flows-primary",
+      evidenceProfileId: "commerce-release-primary",
+      enabled: true,
+    },
+    {
+      routeId: "homes-primary",
+      businessAccountId,
+      phoneNumberId,
+      tenantId: "neo-homes",
+      domain: "homes",
+      environment: disabledRouteEnvironment,
+      eventContractVersion: "neo-homes-provider-events-v1",
+      turnContractVersion: "neo-homes-whatsapp-turn-v1",
+      displayPhoneNumber: normalizedPhone,
+      credentialProfileId: "homes-meta-primary",
+      credentialVersion: "homes-meta-unconfigured",
+      featureProfileId: "homes-whatsapp-primary",
+      templateProfileId: "homes-templates-primary",
+      flowProfileId: "homes-flows-primary",
+      evidenceProfileId: "homes-release-primary",
+      enabled: false,
+    },
+  ]);
+  const targetPath = temporaryRouteConfigPath(disabledRouteConfigPath);
+  await writeFile(targetPath, routeConfig, { encoding: "utf8", mode: 0o600 });
+  await chmod(targetPath, 0o600);
+}
+
 console.log(JSON.stringify({
   schemaVersion: "neo-meta-homes-phone-provision-v1",
   action,
@@ -91,6 +148,7 @@ console.log(JSON.stringify({
   verificationStatus: typeof status.code_verification_status === "string" ? status.code_verification_status : undefined,
   numberStatus: typeof status.status === "string" ? status.status : undefined,
   qualityRating: typeof status.quality_rating === "string" ? status.quality_rating : undefined,
+  ...(disabledRouteConfigPath ? { disabledRouteConfigWritten: true } : {}),
   nextAction: requestSms
     ? "Enter the one-time SMS code directly in WhatsApp Manager for this exact Neo Homes number. Do not paste an OTP or registration PIN into chat, source control, or a shell command. Then create a separate Homes credential profile, disabled route, and protected release evidence."
     : verifySms
@@ -167,6 +225,19 @@ function stringField(value: Record<string, unknown>, key: string, label: string)
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function temporaryRouteConfigPath(value: string): string {
+  const target = resolve(value);
+  if (!target.startsWith("/tmp/")) {
+    throw new Error("--write-disabled-route-config must write beneath /tmp.");
+  }
+  return target;
+}
+
+function routeEnvironment(value: string | undefined): "local" | "test" | "production" {
+  if (value === "local" || value === "test" || value === "production") return value;
+  throw new Error("--write-disabled-route-config requires --route-environment=local, test, or production.");
 }
 
 async function readSmsCode(): Promise<string> {
