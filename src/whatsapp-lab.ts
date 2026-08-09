@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
 import { createProduct, createProductVariant } from "./catalog";
+import { neoBrand } from "./brand";
 import { createAddress, createMerchant, createStore, createUser } from "./commerce";
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
 import { createAppServer } from "./dev-server";
@@ -84,6 +85,11 @@ const LAB_PARTICIPANTS = [
 const LAB_HOMES_PHONE_NUMBERS = LAB_PARTICIPANTS.filter((participant) => participant.domain === "homes").map((participant) => participant.phoneNumber);
 const LAB_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x01]);
 const LAB_MP4 = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from("ftypisom00000000")]);
+const LAB_BRAND_ASSETS = new Map<string, Buffer>([
+  ["/assets/brand/neo/neo-mark.png", readFileSync(new URL("../assets/brand/neo/neo-mark.png", import.meta.url))],
+  ["/assets/brand/commerce/neo-commerce-mark.png", readFileSync(new URL("../assets/brand/commerce/neo-commerce-mark.png", import.meta.url))],
+  ["/assets/brand/homes/neo-homes-mark.png", readFileSync(new URL("../assets/brand/homes/neo-homes-mark.png", import.meta.url))],
+]);
 
 type JsonRecord = Record<string, unknown>;
 type LabScenario = "fresh" | "commerce" | "homes";
@@ -329,6 +335,10 @@ async function seedLabWorld(db: AppDatabase): Promise<void> {
     status: "active",
   });
   const store = await createStore(db, { merchantId: merchant.id, name: "Neo Lab Footwear", slug: "neo-lab-footwear", status: "active" });
+  await db.execute(
+    "UPDATE stores SET name_changed_at = $1, name_changed_by_user_id = $2 WHERE id = $3",
+    [new Date().toISOString(), seller.id, store.id],
+  );
   const product = await createProduct(db, {
     storeId: store.id,
     title: "Black Leather Loafers",
@@ -495,15 +505,18 @@ const labConversationPlanner: ConversationPlanner = {
     const body = (input.body ?? "").toLowerCase();
     const buyerTracking = (/\b(?:track|where\s+is|view)\b[\s\S]*\b(?:order|delivery|package)\b|\bNEO-\d{8}-[A-Z0-9]+\b/i.test(input.body ?? ""))
       && input.session?.roleContext !== "seller";
+    const sellerProduct = /\b(?:add|create|list|sell)\b[\s\S]*\b(?:product|item)\b/.test(body)
+      || input.session?.currentIntent === "product_creation";
     const seller = !buyerTracking && (
       /\b(sell|seller|orders?|earnings|payout|catalogue)\b/.test(body)
+      || sellerProduct
       || input.session?.roleContext === "seller"
     );
     const sellerOrders = /\borders?\b/.test(body) || input.session?.currentIntent === "seller_orders";
     const buyerDiscovery = /\b(need|want|find|show|black|loafers|shoe|fashion|buy)\b/.test(body)
       || input.session?.currentIntent === "buyer_discovery";
     return {
-      intent: buyerTracking ? "order_tracking" : seller ? (sellerOrders ? "seller_orders" : "seller_registration") : buyerDiscovery ? "buyer_discovery" : "unknown",
+      intent: buyerTracking ? "order_tracking" : seller ? (sellerProduct ? "product_creation" : sellerOrders ? "seller_orders" : "seller_registration") : buyerDiscovery ? "buyer_discovery" : "unknown",
       roleContext: buyerTracking ? "buyer" : seller ? "seller" : buyerDiscovery ? "buyer" : input.session?.roleContext ?? "unknown",
       confidence: 1,
       replyMode: "text",
@@ -533,6 +546,11 @@ class LabController {
 
   async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const url = new URL(request.url ?? "/", "http://localhost");
+    const brandAsset = LAB_BRAND_ASSETS.get(url.pathname);
+    if (request.method === "GET" && brandAsset) {
+      sendPng(response, brandAsset);
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/") {
       sendHtml(response, 200, renderLabPage());
       return;
@@ -783,8 +801,8 @@ class LabController {
   }
 
   private async snapshot(): Promise<JsonRecord> {
-    const sessions = await this.input.db.query<{ id: string; phone_number: string; role_context: string; current_intent: string; state: string; state_version: number }>(
-      "SELECT id, phone_number, role_context, current_intent, state, state_version FROM chat_sessions ORDER BY last_message_at DESC LIMIT 12",
+    const sessions = await this.input.db.query<{ id: string; phone_number: string; role_context: string; current_intent: string; state: string; state_version: number; metadata_json: string | null }>(
+      "SELECT id, phone_number, role_context, current_intent, state, state_version, metadata_json FROM chat_sessions ORDER BY last_message_at DESC LIMIT 12",
     );
     const lifecycle = await this.input.db.query<{ trace_id: string; stage: string; outcome: string; code: string; occurred_at: string }>(
       "SELECT trace_id, stage, outcome, code, occurred_at FROM platform_lifecycle_events ORDER BY occurred_at DESC LIMIT 40",
@@ -817,7 +835,23 @@ class LabController {
       outbound: this.input.capture.outbound.map(publicOutbound),
       inbound: this.input.capture.inbound.map(redact),
       flow: this.input.capture.flow.map(redact),
-      sessions: redact(sessions),
+      sessions: redact(sessions.map(({ metadata_json: _metadataJson, ...session }) => session)),
+      productDrafts: sessions.flatMap((session) => {
+        if (session.current_intent !== "product_creation" || !session.metadata_json) return [];
+        const metadata = JSON.parse(session.metadata_json) as { productCreation?: Record<string, unknown> };
+        const draft = metadata.productCreation;
+        if (!draft) return [];
+        const fieldsPresent = ["title", "category", "description", "price", "stock", "imageUrl"]
+          .filter((field) => draft[field] !== undefined && draft[field] !== null && draft[field] !== "");
+        return [{
+          sessionId: session.id,
+          step: draft.step,
+          fieldsPresent,
+          fieldsMissing: ["title", "category", "description", "price", "stock"].filter((field) => !fieldsPresent.includes(field)),
+          pendingPhotoReview: Boolean(draft.pendingImageUrl),
+          readyForReview: ["title", "category", "description", "price", "stock"].every((field) => fieldsPresent.includes(field)),
+        }];
+      }),
       lifecycle,
       audit,
       orders: orders.map((order) => ({ ...order, buyerStatus: buyerOrderStatus(order.status) })),
@@ -952,11 +986,235 @@ async function waitForCapturedOutbound(
 }
 
 function renderLabPage(): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#126b8e"><title>Neo WhatsApp Lab</title><style>
-  :root{color-scheme:light;font-family:Inter,system-ui,sans-serif;background:#f6f4ef;color:#202621}body{margin:0}.shell{max-width:1440px;margin:auto;padding:24px}.intro{display:flex;justify-content:space-between;gap:24px;align-items:start}.lab-brand{display:flex;align-items:center;gap:12px;margin-bottom:8px}.lab-brand img{width:48px;height:48px;object-fit:contain}.intro h1{margin:0;font-size:28px}.intro p{max-width:760px;line-height:1.5}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:14px 0}.toolbar label{min-width:140px;font-size:13px}.toolbar button{align-self:end}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.card{background:#fff;border:1px solid #e0ddd6;border-radius:16px;padding:16px;box-shadow:0 4px 18px #342d210a}.card h2{font-size:18px;margin:0 0 12px}.messages{height:480px;overflow:auto;display:flex;flex-direction:column;gap:10px}.message{border-radius:12px;padding:10px;background:#f1f5ef}.message.outbound{background:#e9f5e7}.message small{display:block;color:#667269;margin-bottom:4px}.message button,.flow button{margin:4px 6px 0 0}.composer{display:flex;gap:8px;margin-top:12px}.composer input{flex:1}button{border:0;border-radius:8px;background:#14532d;color:#fff;padding:9px 12px;font:inherit;cursor:pointer}button.secondary{background:#e9ece7;color:#25342a}input,select,textarea{box-sizing:border-box;width:100%;padding:9px;border:1px solid #c9d0c6;border-radius:7px;font:inherit}.debug{margin-top:18px}.debug pre{max-height:280px;overflow:auto;background:#172019;color:#d5f2db;border-radius:10px;padding:12px;font-size:12px}.modal{position:fixed;inset:0;background:#17201988;display:flex;align-items:center;justify-content:center;padding:18px}.hidden{display:none}.flow{background:#fff;width:min(560px,100%);max-height:90vh;overflow:auto;border-radius:18px;padding:20px}.flow h3{margin-top:0}.flow label{display:block;margin:12px 0 5px}.option{display:flex;gap:8px;align-items:center;margin:6px 0}.option input{width:auto}.notice{padding:9px 12px;border-radius:8px;background:#fff3cd;color:#6b4f00}.status{font-size:13px;color:#526154}.image{max-width:100%;border-radius:10px}@media(max-width:900px){.grid{grid-template-columns:1fr}.shell{padding:12px}.messages{height:360px}}
-  </style></head><body><main class="shell"><section class="intro"><div><h1>Neo WhatsApp Lab</h1><p>Local test renderer. Messages enter Neo through a Meta-shaped signed webhook, then traverse the durable inbox, worker, Platform, Commerce, and capture-only provider. The Flow UI uses the canonical checkout asset and the encrypted Neo Flow endpoint; it is not proof of WhatsApp-client compatibility.</p></div><button id="payment-confirm" data-testid="lab-payment-confirm">Confirm latest test payment</button></section><section class="toolbar"><label>Scenario<select id="scenario" data-testid="lab-scenario"><option value="fresh">Fresh world</option><option value="commerce">Commerce</option><option value="homes">Homes</option></select></label><button id="scenario-select" data-testid="lab-select-scenario">Select scenario</button><button id="lab-reset" class="secondary" data-testid="lab-reset">Reset isolated Lab</button><label>Conversation<select id="conversation" data-testid="lab-conversation"><option value="all">All conversations</option><option value="buyer">Buyer</option><option value="seller">Seller</option><option value="homes-mover">Homes mover</option><option value="homes-seeker">Homes seeker</option><option value="homes-seeker-b">Homes seeker B</option></select></label><label>Inject diagnostic<select id="failure" data-testid="lab-failure"><option value="none">None</option><option value="provider_timeout">Provider timeout</option><option value="ambiguous_provider_result">Ambiguous provider result</option><option value="queue_retry">Queue retry</option><option value="dead_lettered_command">Dead-lettered command</option><option value="delivery_unavailable">Unavailable delivery quote</option></select></label><button id="failure-arm" data-testid="lab-arm-failure">Arm next real action</button></section><p id="status" class="status">Loading deterministic Lab world…</p><section class="grid"><article class="card conversation-card" data-conversation="buyer"><h2>Buyer</h2><div id="buyer-messages" class="messages" data-testid="lab-buyer-messages"></div><form class="composer" data-phone="+2348090000102"><input aria-label="Buyer message" data-testid="lab-buyer-input" placeholder="Try: I need black loafers size 42" required><button data-testid="lab-send-buyer">Send</button></form></article><article class="card conversation-card" data-conversation="seller"><h2>Seller</h2><div id="seller-messages" class="messages" data-testid="lab-seller-messages"></div><form class="composer" data-phone="+2348090000101"><input aria-label="Seller message" data-testid="lab-seller-input" placeholder="Try: View orders" required><button data-testid="lab-send-seller">Send</button></form></article></section><section class="card debug"><h2>Inspectable state</h2><label>Evidence filter<select id="inspector-filter" data-testid="lab-inspector-filter"><option value="all">All evidence</option><option value="inbound">Inbound</option><option value="outbound">Outbound</option><option value="flow">Flow</option><option value="state">State</option><option value="lifecycle">Lifecycle</option><option value="audit">Audit</option><option value="queue">Queue</option><option value="error">Errors</option></select></label><p class="status">Sanitized inbound/outbound payloads, Flow exchanges, sessions, lifecycle events, audit events, queue state, and injected diagnostic outcomes.</p><pre id="debug" data-testid="lab-debug"></pre></section></main><section id="flow-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="WhatsApp Flow test renderer"><div class="flow"><button id="flow-close" class="secondary">Close</button><button id="flow-back" class="secondary">Back</button><div id="flow-content" data-testid="lab-flow-screen"></div></div></section><script>
-  const state={snapshot:null,flow:null}; const $=s=>document.querySelector(s); const json=async(url,options={})=>{const r=await fetch(url,{headers:{'content-type':'application/json'},...options});const p=await r.json();if(!r.ok||p.ok===false)throw new Error(p.error||'Lab request failed');return p}; const setStatus=v=>$('#status').textContent=v;
-  function renderLabBrand(){const scenario=state.snapshot?.scenario||'fresh';const brand=scenario==='homes'?{name:'Neo Homes Lab',mark:'/assets/brand/homes/neo-homes-mark.png',color:'#10a99a'}:scenario==='commerce'?{name:'Neo Commerce Lab',mark:'/assets/brand/commerce/neo-commerce-mark.png',color:'#ef5b24'}:{name:'Neo WhatsApp Lab',mark:'/assets/brand/neo/neo-mark.png',color:'#126b8e'};const intro=document.querySelector('.intro>div');const title=intro?.querySelector('h1');if(!intro||!title)return;let mark=$('#lab-brand-mark');if(!mark){const wrap=document.createElement('div');wrap.className='lab-brand';wrap.dataset.testid='lab-brand';mark=document.createElement('img');mark.id='lab-brand-mark';mark.dataset.testid='lab-brand-mark';wrap.append(mark);title.before(wrap);wrap.append(title)}mark.src=brand.mark;mark.alt=brand.name;title.textContent=brand.name;document.title=brand.name;document.querySelector('meta[name="theme-color"]')?.setAttribute('content',brand.color)}
+  const baseBrand = neoBrand("neo");
+  const labBrands = {
+    fresh: { name: "Neo Lab", mark: baseBrand.markPath, color: baseBrand.themeColor, contrast: "#ffffff" },
+    commerce: { name: "Neo Commerce Lab", mark: neoBrand("commerce").markPath, color: neoBrand("commerce").themeColor, contrast: "#21130e" },
+    homes: { name: "Neo Homes Lab", mark: neoBrand("homes").markPath, color: neoBrand("homes").themeColor, contrast: "#082d29" },
+  };
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="${baseBrand.themeColor}">
+  <link rel="icon" type="image/png" href="${baseBrand.markPath}">
+  <title>Neo Lab</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --canvas: #c9c9c4;
+      --paper: #f3efe5;
+      --paper-light: #fffdf8;
+      --paper-deep: #e8e1d3;
+      --ink: #1b1b19;
+      --muted: #65645e;
+      --line: #d8d1c3;
+      --accent: #126b8e;
+      --accent-contrast: #fff;
+      --commerce: #ef5b24;
+      --homes: #10a99a;
+      --success: #327b43;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--canvas);
+      color: var(--ink);
+    }
+    * { box-sizing: border-box; }
+    html { min-width: 320px; background: var(--canvas); }
+    body { min-width: 320px; margin: 0; background: var(--canvas); }
+    button, input, select, textarea { font: inherit; }
+    button, select { cursor: pointer; }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 45%, white); outline-offset: 3px; }
+    button:disabled { cursor: not-allowed; opacity: .48; }
+    [hidden], .hidden { display: none !important; }
+
+    .site-frame { width: min(1760px, calc(100% - 28px)); min-height: calc(100vh - 40px); margin: 20px auto; overflow: hidden; border: 1px solid rgba(27,27,25,.1); border-radius: 34px; background: var(--paper); box-shadow: 0 28px 80px rgba(31,32,29,.15); }
+    .topbar { display: flex; min-height: 86px; align-items: center; justify-content: space-between; gap: 24px; border-bottom: 1px solid var(--line); padding: 16px clamp(20px, 3vw, 42px); background: rgba(255,253,248,.78); }
+    .lab-brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
+    .lab-brand img { width: 46px; height: 46px; flex: 0 0 auto; object-fit: contain; filter: drop-shadow(0 1px 1px rgba(27,27,25,.2)); }
+    .brand-kicker, .eyebrow, .panel-label, .card-kicker { margin: 0; color: var(--muted); font-size: .68rem; font-weight: 900; letter-spacing: .12em; text-transform: uppercase; }
+    .lab-brand h1 { margin: 3px 0 0; font-size: clamp(1.35rem, 2vw, 1.8rem); letter-spacing: -.035em; line-height: 1; }
+    .top-actions { display: flex; align-items: center; gap: 12px; }
+    .environment-pill { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--paper-light); color: var(--muted); font-size: .77rem; font-weight: 800; }
+    .environment-pill::before { width: 8px; height: 8px; border-radius: 50%; background: var(--success); content: ""; }
+
+    .lab-layout { display: grid; grid-template-columns: minmax(220px, 260px) minmax(480px, 1fr) minmax(320px, 390px); min-height: calc(100vh - 128px); }
+    .control-panel { position: sticky; top: 0; align-self: start; min-height: calc(100vh - 128px); border-right: 1px solid var(--line); padding: 28px 24px; background: rgba(255,253,248,.55); }
+    .control-group { display: grid; gap: 10px; padding: 0 0 24px; }
+    .control-group + .control-group { border-top: 1px solid var(--line); padding-top: 24px; }
+    .control-panel label, .debug label, .lab-location label, .lab-media label, .lab-product label, .flow label { display: grid; gap: 7px; color: var(--muted); font-size: .78rem; font-weight: 800; }
+    input, select, textarea { width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; background: var(--paper-light); color: var(--ink); }
+    input::placeholder, textarea::placeholder { color: #8b8981; }
+    .button, button { min-height: 42px; border: 1px solid transparent; border-radius: 10px; padding: 10px 13px; background: var(--accent); color: var(--accent-contrast); font-weight: 830; transition: transform .18s ease, filter .18s ease; }
+    button:hover { filter: brightness(.96); transform: translateY(-1px); }
+    button.secondary { border-color: var(--line); background: var(--paper-light); color: var(--ink); }
+    .control-panel button { width: 100%; }
+    .status-card { border: 1px solid var(--line); border-radius: 14px; padding: 14px; background: var(--paper-light); }
+    .status-card strong { display: flex; align-items: center; gap: 8px; font-size: .82rem; }
+    .status-card strong::before { width: 8px; height: 8px; border-radius: 50%; background: var(--success); content: ""; }
+    .status { margin: 7px 0 0; color: var(--muted); font-size: .78rem; line-height: 1.45; }
+    .context-key { display: grid; gap: 9px; margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: .78rem; }
+    .context-key li { display: flex; align-items: center; gap: 9px; }
+    .context-key span { width: 18px; height: 3px; border-radius: 999px; background: var(--commerce); }
+    .context-key li:last-child span { background: var(--homes); }
+
+    .workspace { min-width: 0; padding: clamp(26px, 3vw, 46px); }
+    .intro { display: grid; grid-template-columns: minmax(0, 1fr) minmax(230px, .55fr); gap: 32px; align-items: end; padding-bottom: 30px; }
+    .eyebrow { color: var(--accent); }
+    .intro h2 { max-width: 720px; margin: 12px 0 0; font-size: clamp(2.9rem, 4.6vw, 5.2rem); font-weight: 830; letter-spacing: -.071em; line-height: .89; }
+    .intro p:last-child { max-width: 420px; margin: 0; color: var(--muted); font-size: .92rem; line-height: 1.6; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .grid[data-view="single"] { grid-template-columns: minmax(0, 1fr); }
+    .card { min-width: 0; border: 1px solid var(--line); border-radius: 18px; background: var(--paper-light); box-shadow: 0 12px 30px rgba(39,37,32,.055); }
+    .conversation-card { --context: var(--commerce); display: flex; min-height: 360px; flex-direction: column; overflow: hidden; border-top: 4px solid var(--context); }
+    .conversation-card[data-domain="homes"] { --context: var(--homes); }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 17px 18px 14px; }
+    .card-head h3 { margin: 4px 0 0; font-size: 1.18rem; letter-spacing: -.025em; }
+    .card-kicker { color: var(--context); }
+    .presence { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: .72rem; font-weight: 750; }
+    .presence::before { width: 7px; height: 7px; border-radius: 50%; background: var(--success); content: ""; }
+    .messages { display: flex; min-height: 210px; max-height: 430px; flex: 1 1 auto; flex-direction: column; gap: 10px; overflow: auto; border-block: 1px solid var(--line); padding: 16px; background: rgba(232,225,211,.34); scrollbar-color: var(--line) transparent; }
+    .grid[data-view="single"] .messages { min-height: 420px; max-height: 58vh; }
+    .message { width: fit-content; max-width: 88%; align-self: flex-end; border: 1px solid #cadce5; border-radius: 14px 14px 4px 14px; padding: 11px 12px; background: #eaf3f7; line-height: 1.4; }
+    .message.outbound { align-self: flex-start; border-color: #ded8cd; border-radius: 14px 14px 14px 4px; background: var(--paper-light); }
+    .message small { display: block; margin-bottom: 5px; color: var(--muted); font-size: .68rem; font-weight: 750; }
+    .message button, .flow button { min-height: 35px; margin: 9px 6px 0 0; border-color: color-mix(in srgb, var(--context) 70%, black); background: var(--context); color: #171712; font-size: .78rem; }
+    .message a { display: inline-flex; margin-top: 8px; color: var(--context); font-weight: 850; }
+    .composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 14px 16px 16px; }
+    .composer button { background: var(--context); color: #171712; }
+    .utility-panel { display: grid; gap: 12px; border-top: 1px solid var(--line); padding: 14px 16px 16px; background: #faf7f0; }
+    .utility-title { margin: 0; color: var(--homes); font-size: .68rem; font-weight: 900; letter-spacing: .1em; text-transform: uppercase; }
+    .utility-grid { display: grid; grid-template-columns: 1.25fr .75fr; gap: 12px; }
+    .lab-location, .lab-media, .lab-product { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: end; }
+    .lab-location label:last-of-type, .lab-location button, .lab-media button, .lab-product label, .lab-product button { grid-column: 1 / -1; }
+    .lab-location input, .lab-media input, .lab-media select, .lab-product select { padding: 9px 10px; font-size: .78rem; }
+    .lab-location button, .lab-media button, .lab-product button { min-height: 36px; background: var(--homes); color: #082d29; font-size: .76rem; }
+    .lab-product button { background: var(--commerce); color: #171712; }
+
+    .debug { position: sticky; top: 0; align-self: start; min-width: 0; min-height: calc(100vh - 128px); border: 0; border-left: 1px solid #32322e; border-radius: 0; padding: 28px 24px; background: #1b1b19; color: #fffdf8; box-shadow: none; }
+    .debug-head { display: flex; align-items: end; justify-content: space-between; gap: 14px; }
+    .debug h2 { margin: 5px 0 0; font-size: 1.55rem; letter-spacing: -.04em; }
+    .debug .panel-label { color: #a8a69e; }
+    .debug label { color: #d5d2c9; }
+    .debug select { border-color: #4b4a45; background: #292925; color: #fffdf8; }
+    .debug .status { color: #aaa89f; }
+    .debug pre { max-height: calc(100vh - 310px); margin: 20px 0 0; overflow: auto; border-top: 1px solid #3c3c38; padding: 20px 0 40px; color: #d8f0c5; font: 11px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-color: #55554e transparent; }
+
+    .modal { position: fixed; z-index: 20; inset: 0; display: flex; align-items: center; justify-content: center; padding: 18px; background: rgba(27,27,25,.72); }
+    .flow { width: min(600px, 100%); max-height: 90vh; overflow: auto; border: 1px solid var(--line); border-radius: 26px; padding: 22px; background: var(--paper); box-shadow: 0 28px 80px rgba(0,0,0,.28); }
+    .flow h2 { margin: 18px 0; font-size: 2rem; letter-spacing: -.045em; }
+    .flow h3 { margin: 18px 0 0; }
+    .flow label { margin-top: 12px; }
+    .option { display: flex !important; grid-template-columns: auto 1fr; align-items: center; gap: 8px; margin: 8px 0; }
+    .option input { width: auto; }
+    .notice { border-radius: 10px; padding: 10px 12px; background: #fff3cd; color: #6b4f00; }
+    .image { max-width: 100%; border-radius: 12px; }
+
+    @media (max-width: 1320px) {
+      .lab-layout { grid-template-columns: 240px minmax(0, 1fr); }
+      .debug { position: relative; grid-column: 1 / -1; min-height: 0; border-top: 1px solid #32322e; border-left: 0; }
+      .debug pre { max-height: 380px; }
+    }
+    @media (max-width: 900px) {
+      .site-frame { width: min(calc(100% - 14px), 1760px); margin: 7px auto; border-radius: 25px; }
+      .topbar { align-items: flex-start; flex-direction: column; }
+      .top-actions { width: 100%; justify-content: space-between; }
+      .lab-layout { grid-template-columns: 1fr; }
+      .control-panel { position: relative; min-height: 0; border-right: 0; border-bottom: 1px solid var(--line); }
+      .control-panel { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+      .control-group, .control-group + .control-group { border: 0; padding: 0; }
+      .workspace { padding: 28px 20px; }
+      .intro { grid-template-columns: 1fr; gap: 16px; }
+      .intro h2 { font-size: clamp(3rem, 10vw, 4.6rem); }
+      .grid { grid-template-columns: 1fr; }
+      .debug { grid-column: auto; }
+    }
+    @media (max-width: 560px) {
+      .top-actions, .control-panel, .utility-grid { grid-template-columns: 1fr; }
+      .top-actions { display: grid; }
+      .environment-pill { justify-content: center; }
+      .control-panel { display: grid; grid-template-columns: 1fr; }
+      .intro h2 { font-size: clamp(2.8rem, 14vw, 3.65rem); }
+      .card-head { align-items: flex-start; }
+      .messages { min-height: 280px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="site-frame">
+    <header class="topbar">
+      <div id="lab-brand" class="lab-brand" data-testid="lab-brand">
+        <img id="lab-brand-mark" data-testid="lab-brand-mark" src="${baseBrand.markPath}" alt="Neo Lab">
+        <div><p class="brand-kicker">Journey workspace</p><h1 id="lab-brand-title">Neo Lab</h1></div>
+      </div>
+      <div class="top-actions">
+        <span class="environment-pill">Local · isolated</span>
+        <button id="payment-confirm" data-testid="lab-payment-confirm">Confirm test payment</button>
+      </div>
+    </header>
+
+    <main class="lab-layout">
+      <aside class="control-panel" aria-label="Lab controls">
+        <section class="control-group">
+          <p class="panel-label">Scenario</p>
+          <label>Test world<select id="scenario" data-testid="lab-scenario"><option value="fresh">Fresh world</option><option value="commerce">Commerce</option><option value="homes">Homes</option></select></label>
+          <button id="scenario-select" data-testid="lab-select-scenario">Select scenario</button>
+          <button id="lab-reset" class="secondary" data-testid="lab-reset">Reset isolated Lab</button>
+        </section>
+        <section class="control-group">
+          <p class="panel-label">Conversation</p>
+          <label>Visible participant<select id="conversation" data-testid="lab-conversation"><option value="all">All conversations</option><option value="buyer" data-domain="commerce">Buyer</option><option value="seller" data-domain="commerce">Seller</option><option value="homes-mover" data-domain="homes">Homes mover</option><option value="homes-seeker" data-domain="homes">Homes seeker</option><option value="homes-seeker-b" data-domain="homes">Homes seeker B</option></select></label>
+        </section>
+        <section class="control-group">
+          <p class="panel-label">Inject diagnostic</p>
+          <label>Next matching action<select id="failure" data-testid="lab-failure"><option value="none">None</option><option value="provider_timeout">Provider timeout</option><option value="ambiguous_provider_result">Ambiguous provider result</option><option value="queue_retry">Queue retry</option><option value="dead_lettered_command">Dead-lettered command</option><option value="delivery_unavailable">Unavailable delivery quote</option></select></label>
+          <button id="failure-arm" class="secondary" data-testid="lab-arm-failure">Arm next real action</button>
+        </section>
+        <section class="control-group">
+          <div class="status-card"><strong>Lab ready</strong><p id="status" class="status">Loading deterministic Lab world…</p></div>
+          <ul class="context-key" aria-label="Conversation colour key"><li data-domain="commerce"><span></span>Neo Commerce journey</li><li data-domain="homes"><span></span>Neo Homes journey</li></ul>
+        </section>
+      </aside>
+
+      <section class="workspace" aria-labelledby="workspace-title">
+        <header class="intro">
+          <div><p class="eyebrow">WhatsApp journey lab</p><h2 id="workspace-title">Test real journeys.<br>Inspect every outcome.</h2></div>
+          <p>Messages enter through a signed Meta-shaped webhook and traverse Neo’s real local runtime. The Flow renderer uses the canonical Commerce asset; Homes remains separately routed.</p>
+        </header>
+        <section class="grid" data-view="all">
+          <article class="card conversation-card" data-conversation="buyer" data-domain="commerce">
+            <header class="card-head"><div><p class="card-kicker">Neo Commerce</p><h3>Buyer</h3></div><span class="presence">Ready</span></header>
+            <div id="buyer-messages" class="messages" data-testid="lab-buyer-messages"></div>
+            <form class="composer" data-phone="+2348090000102"><input aria-label="Buyer message" data-testid="lab-buyer-input" placeholder="Try: I need black loafers size 42" required><button data-testid="lab-send-buyer">Send</button></form>
+          </article>
+          <article class="card conversation-card" data-conversation="seller" data-domain="commerce">
+            <header class="card-head"><div><p class="card-kicker">Neo Commerce</p><h3>Seller</h3></div><span class="presence">Ready</span></header>
+            <div id="seller-messages" class="messages" data-testid="lab-seller-messages"></div>
+            <form class="composer" data-phone="+2348090000101"><input aria-label="Seller message" data-testid="lab-seller-input" placeholder="Try: View orders" required><button data-testid="lab-send-seller">Send</button></form>
+            <section class="utility-panel"><p class="utility-title">Product creation test steps</p><form class="lab-product" data-phone="+2348090000101"><label>Real runtime input<select name="productStep" data-testid="lab-product-step"><option value="start">Start product draft</option><option value="stock">Send stock early</option><option value="description">Send description</option><option value="category">Send category</option><option value="price">Send price</option><option value="name">Send product name</option><option value="photo">Attach product photo</option></select></label><button type="submit" data-testid="lab-run-product-step">Send selected step</button></form></section>
+          </article>
+        </section>
+      </section>
+
+      <aside class="debug" aria-labelledby="evidence-title">
+        <div class="debug-head"><div><p class="panel-label">Inspectable evidence</p><h2 id="evidence-title">See the truth.</h2></div></div>
+        <label>Evidence filter<select id="inspector-filter" data-testid="lab-inspector-filter"><option value="all">All evidence</option><option value="inbound">Inbound</option><option value="outbound">Outbound</option><option value="flow">Flow</option><option value="state">State</option><option value="lifecycle">Lifecycle</option><option value="audit">Audit</option><option value="queues">Queue</option><option value="error">Errors</option></select></label>
+        <p class="status">Sanitized payloads, Flow exchanges, runtime state, lifecycle, audit, queue, and diagnostic outcomes.</p>
+        <pre id="debug" data-testid="lab-debug"></pre>
+      </aside>
+    </main>
+  </div>
+
+  <section id="flow-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="WhatsApp Flow test renderer">
+    <div class="flow"><button id="flow-close" class="secondary">Close</button> <button id="flow-back" class="secondary">Back</button><div id="flow-content" data-testid="lab-flow-screen"></div></div>
+  </section>
+  <script>
+  const labBrands=${JSON.stringify(labBrands)};
+  const state={snapshot:null,flow:null}; let scenarioSelectionDirty=false; const $=s=>document.querySelector(s); const json=async(url,options={})=>{const r=await fetch(url,{headers:{'content-type':'application/json'},...options});const p=await r.json();if(!r.ok||p.ok===false)throw new Error(p.error||'Lab request failed');return p}; const setStatus=v=>$('#status').textContent=v;
+  function renderLabBrand(){const scenario=state.snapshot?.scenario||'fresh';const brand=labBrands[scenario]||labBrands.fresh;const mark=$('#lab-brand-mark');const title=$('#lab-brand-title');mark.src=brand.mark;mark.alt=brand.name;title.textContent=brand.name;document.title=brand.name;document.documentElement.style.setProperty('--accent',brand.color);document.documentElement.style.setProperty('--accent-contrast',brand.contrast);document.querySelector('meta[name="theme-color"]')?.setAttribute('content',brand.color)}
   const value=(raw,data,form={})=>{if(typeof raw!=='string')return raw;const m=raw.match(/^\\$\\{(data|form)\\.([^}]+)\\}$/);if(m)return (m[1]==='data'?data:form)[m[2]]??'';return raw.replace(/\\$\\{data\\.([^}]+)\\}/g,(_,k)=>String(data[k]??''));};
   const appendText=(parent,tag,text)=>{if(!text)return;const e=document.createElement(tag);e.textContent=text;parent.append(e)};
   function controlsFor(message){const i=message.interactive;if(!i)return [];if(i.type==='button')return i.buttons.map(v=>({title:v.title,id:v.id}));if(i.type==='list')return i.sections.flatMap(s=>s.rows).map(v=>({title:v.title,id:v.id}));return []}
@@ -965,19 +1223,24 @@ function renderLabPage(): string {
   async function openFlow(outboundId){const result=await json('/api/flows/open',{method:'POST',body:JSON.stringify({outboundId})});state.flow={id:result.flowId,asset:result.asset,response:result.response};$('#flow-modal').classList.remove('hidden');renderFlow()}
   function renderMessage(message,target){const card=document.createElement('div');card.className='message outbound';appendText(card,'small',message.messageType+' · '+new Date(message.sentAt).toLocaleTimeString());appendText(card,'div',message.body);if(message.mediaUrl){const img=document.createElement('img');img.className='image';img.src=message.mediaUrl;img.alt='Neo media';card.append(img)}const i=message.interactive;if(i?.type==='flow'){const b=document.createElement('button');b.textContent=i.buttonText||'Open Flow';b.onclick=()=>openFlow(message.id);card.append(b)}else if(i?.type==='cta_url'){const a=document.createElement('a');a.href=i.url;a.textContent=i.buttonText;a.target='_blank';card.append(a)}else if(i?.type==='product'||i?.type==='product_list'){const entries=i.type==='product'?[i.productRetailerId]:i.sections.flatMap(s=>s.productRetailerIds);entries.forEach(id=>{const b=document.createElement('button');b.textContent='Select '+id;b.onclick=()=>product(message.id,i.catalogId,id);card.append(b)})}else controlsFor(message).forEach(control=>{const b=document.createElement('button');b.textContent=control.title;b.onclick=()=>action(message.id,control.id);card.append(b)});target.append(card)}
   const homesPeople=[{id:'homes-mover',phone:'+2348090000111',title:'Homes mover',placeholder:'Try: I’m moving out'},{id:'homes-seeker',phone:'+2348090000112',title:'Homes seeker',placeholder:'Try: i need a place'},{id:'homes-seeker-b',phone:'+2348090000113',title:'Homes seeker B',placeholder:'Try: looking for a two-bedroom flat'}];
-  function ensureLabParticipants(){const description=document.querySelector('.intro p');if(description)description.textContent='Local test renderer. Messages enter Neo through a Meta-shaped signed webhook, then traverse the durable inbox, worker, Platform, and the exact Commerce or separately routed Homes runtime. The Flow renderer remains for canonical Commerce assets; no Homes Flow asset is configured.';[['+2348090000102',$('#buyer-messages')],['+2348090000101',$('#seller-messages')]].forEach(([phone,target])=>target.dataset.messagesFor=phone);const grid=$('.grid');homesPeople.forEach(person=>{if($('#'+person.id+'-messages'))return;const card=document.createElement('article');card.className='card conversation-card';card.dataset.conversation=person.id;card.innerHTML='<h2>'+person.title+'</h2><div id="'+person.id+'-messages" class="messages" data-testid="lab-'+person.id+'-messages" data-messages-for="'+person.phone+'"></div><form class="composer" data-phone="'+person.phone+'"><input aria-label="'+person.title+' message" data-testid="lab-'+person.id+'-input" placeholder="'+person.placeholder+'" required><button data-testid="lab-send-'+person.id+'">Send</button></form><form class="lab-location" data-phone="'+person.phone+'"><label>Share location (latitude)<input name="latitude" type="number" step="0.000001" value="9.076500" required></label><label>Longitude<input name="longitude" type="number" step="0.000001" value="7.398600" required></label><label>Safe label<input name="name" value="Gwarinpa, Abuja"></label><button type="submit" data-testid="lab-share-location-'+person.id+'">Share location</button></form><form class="lab-media" data-phone="'+person.phone+'"><label>Attachment<select name="mediaType"><option value="image">Photo</option><option value="video">Walkthrough video</option></select></label><label>Caption<input name="caption" value="interior"></label><button type="submit" data-testid="lab-attach-media-'+person.id+'">Attach media</button></form>';grid.append(card)});}
+  function ensureLabParticipants(){[['+2348090000102',$('#buyer-messages')],['+2348090000101',$('#seller-messages')]].forEach(([phone,target])=>target.dataset.messagesFor=phone);const grid=$('.grid');homesPeople.forEach(person=>{if($('#'+person.id+'-messages'))return;const card=document.createElement('article');card.className='card conversation-card';card.dataset.conversation=person.id;card.dataset.domain='homes';card.innerHTML='<header class="card-head"><div><p class="card-kicker">Neo Homes</p><h3>'+person.title+'</h3></div><span class="presence">Ready</span></header><div id="'+person.id+'-messages" class="messages" data-testid="lab-'+person.id+'-messages" data-messages-for="'+person.phone+'"></div><form class="composer" data-phone="'+person.phone+'"><input aria-label="'+person.title+' message" data-testid="lab-'+person.id+'-input" placeholder="'+person.placeholder+'" required><button data-testid="lab-send-'+person.id+'">Send</button></form><section class="utility-panel"><p class="utility-title">Homes location & media</p><div class="utility-grid"><form class="lab-location" data-phone="'+person.phone+'"><label>Latitude<input name="latitude" type="number" step="0.000001" value="9.076500" required></label><label>Longitude<input name="longitude" type="number" step="0.000001" value="7.398600" required></label><label>Safe label<input name="name" value="Gwarinpa, Abuja"></label><button type="submit" data-testid="lab-share-location-'+person.id+'">Share location</button></form><form class="lab-media" data-phone="'+person.phone+'"><label>Attachment<select name="mediaType"><option value="image">Photo</option><option value="video">Walkthrough video</option></select></label><label>Caption<input name="caption" value="interior"></label><button type="submit" data-testid="lab-attach-media-'+person.id+'">Attach media</button></form></div></section>';grid.append(card)});}
   function inboundText(message){const raw=message.rawPayload.entry?.[0]?.changes?.[0]?.value?.messages?.[0]||{};return raw.text?.body||raw.image?.caption||raw.video?.caption||raw.location?.name||raw.location?.address||'interactive response'}
   function renderMessages(phone,target){target.replaceChildren();const inbound=(state.snapshot.inbound||[]).filter(m=>m.fromPhoneNumber===phone);const outbound=(state.snapshot.outbound||[]).filter(m=>m.toPhoneNumber===phone);[...inbound.map(m=>({...m,direction:'in'})),...outbound.map(m=>({...m,direction:'out'}))].sort((a,b)=>a.sentAt.localeCompare(b.sentAt)).forEach(m=>{if(m.direction==='out')renderMessage(m,target);else{const d=document.createElement('div');d.className='message';appendText(d,'small','inbound · '+m.kind);appendText(d,'div',inboundText(m));target.append(d)}});target.scrollTop=target.scrollHeight}
-  function applyConversationSelection(){const selected=$('#conversation').value;document.querySelectorAll('.conversation-card').forEach(card=>card.hidden=selected!=='all'&&card.dataset.conversation!==selected)}
+  const scenarioParticipants={fresh:['buyer','seller','homes-mover','homes-seeker','homes-seeker-b'],commerce:['buyer','seller'],homes:['homes-mover','homes-seeker','homes-seeker-b']};
+  const scenarioConversationLabels={fresh:'All conversations',commerce:'All Commerce',homes:'All Homes'};
+  function syncScenarioControls(){const scenario=state.snapshot?.scenario||'fresh';const allowed=new Set(scenarioParticipants[scenario]||scenarioParticipants.fresh);const select=$('#conversation');const allOption=select.querySelector('option[value="all"]');allOption.textContent=scenarioConversationLabels[scenario]||scenarioConversationLabels.fresh;select.querySelectorAll('option[data-domain]').forEach(option=>{const available=allowed.has(option.value);option.hidden=!available;option.disabled=!available});if(select.value!=='all'&&!allowed.has(select.value))select.value='all';$('#payment-confirm').hidden=scenario==='homes';document.querySelectorAll('.context-key [data-domain]').forEach(item=>item.hidden=scenario!=='fresh'&&item.dataset.domain!==scenario)}
+  function applyConversationSelection(){const scenario=state.snapshot?.scenario||'fresh';const selected=$('#conversation').value;$('.grid').dataset.view=selected==='all'?'all':'single';document.querySelectorAll('.conversation-card').forEach(card=>{const outsideScenario=scenario!=='fresh'&&card.dataset.domain!==scenario;card.hidden=outsideScenario||(selected!=='all'&&card.dataset.conversation!==selected)})}
   function inspectorRedact(value){if(Array.isArray(value))return value.map(inspectorRedact);if(!value||typeof value!=='object')return value;return Object.fromEntries(Object.entries(value).map(([key,nested])=>{if(/(?:token|secret|authorization|private_key|phone|wa_id|email|nin|address|recipient|landmark|instruction|mediaurl)/i.test(key)||/^(?:from|to|body|caption|name|text)$/i.test(key))return [key,'[redacted]'];if(/^(?:latitude|longitude)$/i.test(key))return [key,'[private]'];return [key,inspectorRedact(nested)]}))}
-  function inspectorSnapshot(){const s=state.snapshot;const filter=$('#inspector-filter').value;const all=inspectorRedact({diagnostics:s.diagnostics,inbound:s.inbound,outbound:s.outbound,flow:s.flow,sessions:s.sessions,lifecycle:s.lifecycle,audit:s.audit,orders:s.orders,payments:s.payments,homes:s.homes,queues:s.queues});if(filter==='all')return all;if(filter==='state')return {sessions:all.sessions,orders:all.orders,payments:all.payments,homes:all.homes};if(filter==='error')return {diagnostics:all.diagnostics,failedLifecycle:all.lifecycle.filter(e=>e.outcome==='failed'||e.outcome==='blocked'),queues:all.queues};return {[filter]:all[filter]}}
-  async function refresh(){ensureLabParticipants();bindLabControls();state.snapshot=await json('/api/snapshot');renderLabBrand();$('#scenario').value=state.snapshot.scenario;applyConversationSelection();document.querySelectorAll('[data-messages-for]').forEach(target=>renderMessages(target.dataset.messagesFor,target));$('#debug').textContent=JSON.stringify(inspectorSnapshot(),null,2);setStatus('Lab ready. '+state.snapshot.outbound.length+' captured outbound message(s).')}
+  function inspectorSnapshot(){const s=state.snapshot;const filter=$('#inspector-filter').value;const all=inspectorRedact({diagnostics:s.diagnostics,inbound:s.inbound,outbound:s.outbound,flow:s.flow,sessions:s.sessions,productDrafts:s.productDrafts,lifecycle:s.lifecycle,audit:s.audit,orders:s.orders,payments:s.payments,homes:s.homes,queues:s.queues});if(filter==='all')return all;if(filter==='state')return {sessions:all.sessions,productDrafts:all.productDrafts,orders:all.orders,payments:all.payments,homes:all.homes};if(filter==='error')return {diagnostics:all.diagnostics,failedLifecycle:all.lifecycle.filter(e=>e.outcome==='failed'||e.outcome==='blocked'),queues:all.queues};return {[filter]:all[filter]}}
+  async function refresh(){ensureLabParticipants();bindLabControls();state.snapshot=await json('/api/snapshot');renderLabBrand();if(!scenarioSelectionDirty)$('#scenario').value=state.snapshot.scenario;syncScenarioControls();applyConversationSelection();document.querySelectorAll('[data-messages-for]').forEach(target=>renderMessages(target.dataset.messagesFor,target));$('#debug').textContent=JSON.stringify(inspectorSnapshot(),null,2);setStatus('Lab ready. '+state.snapshot.outbound.length+' captured outbound message(s).')}
   function componentList(layout){return layout?.children||[]};function options(source,data){const v=value(source,data);return Array.isArray(v)?v:[]};function field(component,data,form){const label=document.createElement('label');label.textContent=value(component.label,data);const name=component.name;let input;if(component.type==='TextArea'){input=document.createElement('textarea')}else if(component.type==='Dropdown'){input=document.createElement('select');const blank=document.createElement('option');blank.value='';blank.textContent='Choose';input.append(blank);options(component['data-source'],data).forEach(o=>{const x=document.createElement('option');x.value=o.id;x.textContent=o.title;input.append(x)})}else{input=document.createElement('input');input.type=component['input-type']||'text'}input.name=name;input.value=value(component['init-value'],data);if(component.required)input.required=true;label.append(input);form.append(label)}
   function choice(component,data,form){const label=document.createElement('label');label.textContent=value(component.label,data);form.append(label);const selected=value(component['init-value'],data);options(component['data-source'],data).forEach(o=>{const wrap=document.createElement('label');wrap.className='option';const input=document.createElement('input');input.type=component.type==='CheckboxGroup'?'checkbox':'radio';input.name=component.name;input.value=o.id;input.checked=Array.isArray(selected)?selected.includes(o.id):selected===o.id;wrap.append(input,document.createTextNode(o.title));form.append(wrap)})}
   function renderFlow(){const {asset,response}=state.flow;const screen=asset.screens.find(s=>s.id===response.screen);const root=$('#flow-content');root.replaceChildren();if(!screen){appendText(root,'p','Unsupported Flow screen '+response.screen);return}$('#flow-back').disabled=!['OFFERS','COMPARE','DETAIL','PRODUCTS','CART','ADDRESS','DELIVERY','PAYMENT','REVIEW'].includes(screen.id);appendText(root,'p','TEST RENDERER · '+screen.id);appendText(root,'h2',screen.title||screen.id);const form=document.createElement('form');componentList(screen.layout).forEach(c=>renderComponent(c,response.data,form));form.onsubmit=async e=>{e.preventDefault();const footer=componentList(screen.layout).find(c=>c.type==='Footer');if(!footer)return;const values={};const fd=new FormData(form);for(const [k,v] of fd.entries()){if(Object.hasOwn(values,k))values[k]=[].concat(values[k],v);else values[k]=v}const payload={};for(const [k,v] of Object.entries(footer['on-click-action'].payload||{}))payload[k]=value(v,response.data,values);try{if(footer['on-click-action'].name==='complete'){await json('/api/flows/complete',{method:'POST',body:JSON.stringify({flowId:state.flow.id})});$('#flow-modal').classList.add('hidden');await refresh();return}const next=await json('/api/flows/exchange',{method:'POST',body:JSON.stringify({flowId:state.flow.id,action:'data_exchange',data:payload})});state.flow.response=next.response;renderFlow()}catch(error){appendText(root,'p',error.message)}};root.append(form)}
   function renderComponent(c,data,form){if(c.type==='If'){if(value(c.condition,data)) (c.then||[]).forEach(x=>renderComponent(x,data,form));return}if(['TextHeading','TextSubheading'].includes(c.type)){appendText(form,'h3',value(c.text,data));return}if(['TextBody','TextCaption'].includes(c.type)){appendText(form,'p',value(c.text,data));return}if(c.type==='Image'){const img=document.createElement('img');img.className='image';img.src=value(c.src,data);img.alt=value(c['alt-text'],data);form.append(img);return}if(['TextInput','TextArea','Dropdown'].includes(c.type)){field(c,data,form);return}if(['CheckboxGroup','RadioButtonsGroup'].includes(c.type)){choice(c,data,form);return}if(c.type==='Footer'){const b=document.createElement('button');b.type='submit';b.textContent=c.label;form.append(b);return}const error=document.createElement('p');error.className='notice';error.textContent='UNSUPPORTED TEST RENDERER COMPONENT: '+String(c.type||'unknown');form.append(error)}
-  function bindLabControls(){document.querySelectorAll('.composer:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const input=form.querySelector('input');try{setStatus('Sending a signed Meta-shaped inbound message…');await json('/api/messages',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,text:input.value})});input.value='';await refresh()}catch(error){setStatus(error.message)}}});document.querySelectorAll('.lab-location:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const values=new FormData(form);try{setStatus('Sharing a signed WhatsApp location…');await json('/api/locations',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,latitude:Number(values.get('latitude')),longitude:Number(values.get('longitude')),name:values.get('name')})});await refresh()}catch(error){setStatus(error.message)}}});document.querySelectorAll('.lab-media:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const values=new FormData(form);try{setStatus('Attaching capture-only WhatsApp media…');await json('/api/media',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,mediaType:values.get('mediaType'),caption:values.get('caption')})});await refresh()}catch(error){setStatus(error.message)}}})};$('#conversation').onchange=applyConversationSelection;$('#inspector-filter').onchange=()=>{$('#debug').textContent=JSON.stringify(inspectorSnapshot(),null,2)};$('#scenario-select').onclick=async()=>{try{await json('/api/scenario',{method:'POST',body:JSON.stringify({scenario:$('#scenario').value})});setStatus('Scenario selected. Use a conversation and send a real message to exercise it.');await refresh()}catch(error){setStatus(error.message)}};$('#lab-reset').onclick=async()=>{try{setStatus('Resetting only this validated idle Lab database…');await json('/api/reset',{method:'POST',body:'{}'});state.flow=null;await refresh()}catch(error){setStatus(error.message)}};$('#failure-arm').onclick=async()=>{try{await json('/api/failures',{method:'POST',body:JSON.stringify({failure:$('#failure').value})});setStatus('Diagnostic armed for the next matching real runtime action.');await refresh()}catch(error){setStatus(error.message)}};$('#payment-confirm').onclick=async()=>{try{setStatus('Emitting deterministic test payment confirmation…');await json('/api/payments/confirm',{method:'POST',body:'{}'});await refresh()}catch(error){setStatus(error.message)}};$('#flow-close').onclick=()=>$('#flow-modal').classList.add('hidden');$('#flow-back').onclick=async()=>{if(!state.flow)return;const root=$('#flow-content');try{const next=await json('/api/flows/exchange',{method:'POST',body:JSON.stringify({flowId:state.flow.id,action:'BACK',data:state.flow.response.data})});state.flow.response=next.response;renderFlow()}catch(error){appendText(root,'p',error.message)}};refresh().catch(error=>setStatus(error.message));setInterval(()=>void refresh().catch(error=>setStatus(error.message)),750);
-  </script></body></html>`;
+  function bindLabControls(){document.querySelectorAll('.composer:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const input=form.querySelector('input');try{setStatus('Sending a signed Meta-shaped inbound message…');await json('/api/messages',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,text:input.value})});input.value='';await refresh()}catch(error){setStatus(error.message)}}});document.querySelectorAll('.lab-product:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const step=new FormData(form).get('productStep');const text={start:'Add product',stock:'Stock: 30 packs',description:'Description: 50cl bottled table water',category:'Category: drinks',price:'Price: ₦1,000',name:'Elim Table Water 50cl'}[step];try{if(step==='photo'){setStatus('Attaching a capture-only product photo through the real media path…');await json('/api/media',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,mediaType:'image',caption:'product photo'})})}else{setStatus('Sending the selected product detail through the real webhook…');await json('/api/messages',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,text})})}await refresh()}catch(error){setStatus(error.message)}}});document.querySelectorAll('.lab-location:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const values=new FormData(form);try{setStatus('Sharing a signed WhatsApp location…');await json('/api/locations',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,latitude:Number(values.get('latitude')),longitude:Number(values.get('longitude')),name:values.get('name')})});await refresh()}catch(error){setStatus(error.message)}}});document.querySelectorAll('.lab-media:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const values=new FormData(form);try{setStatus('Attaching capture-only WhatsApp media…');await json('/api/media',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,mediaType:values.get('mediaType'),caption:values.get('caption')})});await refresh()}catch(error){setStatus(error.message)}}})};$('#conversation').onchange=applyConversationSelection;$('#inspector-filter').onchange=()=>{$('#debug').textContent=JSON.stringify(inspectorSnapshot(),null,2)};$('#scenario').onchange=()=>{scenarioSelectionDirty=true};$('#scenario-select').onclick=async()=>{try{const scenario=$('#scenario').value;await json('/api/scenario',{method:'POST',body:JSON.stringify({scenario})});scenarioSelectionDirty=false;setStatus('Scenario selected. Use a conversation and send a real message to exercise it.');await refresh()}catch(error){setStatus(error.message)}};$('#lab-reset').onclick=async()=>{try{setStatus('Resetting only this validated idle Lab database…');await json('/api/reset',{method:'POST',body:'{}'});state.flow=null;scenarioSelectionDirty=false;await refresh()}catch(error){setStatus(error.message)}};$('#failure-arm').onclick=async()=>{try{await json('/api/failures',{method:'POST',body:JSON.stringify({failure:$('#failure').value})});setStatus('Diagnostic armed for the next matching real runtime action.');await refresh()}catch(error){setStatus(error.message)}};$('#payment-confirm').onclick=async()=>{try{setStatus('Emitting deterministic test payment confirmation…');await json('/api/payments/confirm',{method:'POST',body:'{}'});await refresh()}catch(error){setStatus(error.message)}};$('#flow-close').onclick=()=>$('#flow-modal').classList.add('hidden');$('#flow-back').onclick=async()=>{if(!state.flow)return;const root=$('#flow-content');try{const next=await json('/api/flows/exchange',{method:'POST',body:JSON.stringify({flowId:state.flow.id,action:'BACK',data:state.flow.response.data})});state.flow.response=next.response;renderFlow()}catch(error){appendText(root,'p',error.message)}};refresh().catch(error=>setStatus(error.message));setInterval(()=>void refresh().catch(error=>setStatus(error.message)),750);
+  </script>
+</body>
+</html>`;
 }
 
 function redact(value: unknown): JsonRecord {
@@ -1064,5 +1327,10 @@ function sendJson(response: ServerResponse, status: number, payload: unknown): v
 
 function sendHtml(response: ServerResponse, status: number, body: string): void {
   response.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+  response.end(body);
+}
+
+function sendPng(response: ServerResponse, body: Buffer): void {
+  response.writeHead(200, { "content-type": "image/png", "cache-control": "public, max-age=3600" });
   response.end(body);
 }

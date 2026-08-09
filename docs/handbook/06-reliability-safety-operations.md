@@ -224,4 +224,6 @@ Start from the durable boundary closest to the symptom:
 | Wrong response | Decision trace, typed tool facts, grounded composition, replay |
 | Privacy appears complete | Category assessment and executable fulfilment evidence |
 
+The scheduled replay-quality loop is a guarded engineering workflow, not self-modifying production logic. It may reproduce a redacted finding, add a regression, fix the owning runtime, and deliver a candidate only after the complete diagnostic and exact WhatsApp release gates pass. See [Conversation replay operations](../CONVERSATION_REPLAY_OPERATIONS.md).
+
 Next: [How to extend Neo](07-extending-neo.md).

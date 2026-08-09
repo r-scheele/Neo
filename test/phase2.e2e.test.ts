@@ -83,7 +83,7 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     const reservedVariant = await getProductVariant(db, published.variant?.id ?? "");
 
     assert.equal(search.session.state, "buyer_discovery_results");
-    assert.equal(search.outboundMessage?.body, "You’re looking for these products. Here are the best current matches. Send “Show more”, “Compare”, or “Change filters” when needed.");
+    assert.equal(search.outboundMessage?.body, "You’re looking for these products. Here are the best current matches. Open View items to choose a current match.");
     assert.deepEqual(search.recommendations?.map((recommendation) => recommendation.title), ["Lagos Glow Wig"]);
     assert.equal(ordered.session.state, "buyer_order_payment_pending");
     assert.equal(order.status, "payment_pending");

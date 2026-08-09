@@ -320,11 +320,11 @@ This journey is implemented locally behind default-off flags and is not deployed
 
 ## 2. Complete store setup
 
-- **Best response display:** Persistent web checklist and progress; chat announces only the next incomplete step.
-- **What the seller sees:** Business/store details, completed steps, and next missing step
-- **How the seller interacts:** Complete one setup item at a time; saved progress updates the checklist
-- **Recommended writing:** “Your seller workspace is ready. Next, add your first product.”
-- **Primary action:** `Add product` or `View dashboard`
+- **Best response display:** Persistent web checklist and progress; chat announces only the next incomplete step. A generated shop name exposes one `Name shop` action, never a general edit menu.
+- **What the seller sees:** Business/store details, completed steps, the next missing step, and a clear warning that the shop name can be changed once
+- **How the seller interacts:** Send the desired name as plain text, review the exact old/new names, then choose `Confirm shop name` or `Cancel`. Confirmation updates the owner-bound merchant and store atomically, records an audit event, keeps the stable store URL, and permanently consumes the one allowed name change. Duplicate confirmation is harmless; a different later name is refused.
+- **Recommended writing:** **Prompt:** “Your shop is currently {generated_name}. Send the new name. You can change it only once.” **Review:** “Change your shop name from {old} to {new}? You can do this only once.” **Done:** “Your shop is now {new}. This was your one allowed name change.”
+- **Primary action:** `Name shop` until used; then only the highest-priority incomplete setup action
 
 ## 3. Verify identity
 
@@ -346,25 +346,25 @@ This journey is implemented locally behind default-off flags and is not deployed
 
 - **Best response display:** One prompt at a time in chat or one structured web form, with visible saved progress.
 - **What the seller sees:** Saved draft progress and the next missing required field
-- **How the seller interacts:** Type product details naturally, forward text/photo for extraction, review an imported Meta draft, or open the form; save after each valid answer. Forwarded/imported facts remain untrusted draft input until the buyer-facing review and separate publication confirmation.
+- **How the seller interacts:** Type product details naturally, forward text/photo for extraction, review an imported Meta draft, or open the form; save after each valid answer. Clearly labelled name, category, description, price, or stock facts are saved even when supplied before the requested field, and Neo still asks only for the actual next missing field. Forwarded/imported facts remain untrusted draft input until the buyer-facing review and separate publication confirmation.
 - **Recommended writing:** “Let’s add your product. First, what should buyers call it?”
-- **Primary action:** Answer the field, `Add photo`, or `Save and exit`
+- **Primary action:** Answer the field. Arbitrary text questions do not show reply buttons.
 
 ## 6. Add product details
 
 - **Best response display:** Inline form validation or one concise chat correction; keep all valid fields visible.
 - **What the seller sees:** Name, category, description, price, stock, variants, and validation messages
-- **How the seller interacts:** Fill/edit fields in any safe order; inline validation keeps valid work and focuses the next error
+- **How the seller interacts:** Fill/edit fields in any safe order; inline validation keeps valid work, remembers every clearly labelled required fact supplied early, and focuses the next error
 - **Recommended writing:** **Saved:** “Draft saved. Next, add {missing_field}.” **Invalid:** “Please enter the price in naira, for example ₦25,000.”
-- **Primary action:** Continue editing or `Save and exit`
+- **Primary action:** Send the requested value. Buttons appear only for a bounded decision such as review, photo choice, publication, or cancellation.
 
 ## 7. Add product images
 
 - **Best response display:** Show one image preview with replace/remove controls; avoid sending a gallery as separate chat messages.
 - **What the seller sees:** Image preview, upload progress, success/error, and current primary image
 - **How the seller interacts:** Attach/select an image, preview it, replace/remove if wrong, then choose the primary image
-- **Recommended writing:** “Add a clear photo that shows the product. You can change it before publishing.”
-- **Primary action:** `Add photo`, `Use this photo`, or `Remove`
+- **Recommended writing:** **Prompt:** “Add a clear photo that shows the product. You can change it before publishing.” **Failure:** “I couldn’t verify that photo, so I did not save it. Your other draft details are unchanged.” Never expose provider, hash, storage, or metadata diagnostics to the seller.
+- **Primary action:** `Add photo`, `Use this photo`, or `Remove`; after a failed upload, only `Try photo again` or `Continue without photo`
 
 ## 8. Review product
 

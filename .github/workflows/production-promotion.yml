@@ -6,13 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Authorize an attested immutable candidate, or record a fail-closed manual hold
+        description: Authorize an attested public candidate, authorize an exact closed-beta Lab candidate, or record a fail-closed manual hold
         required: true
         default: manual-hold
         type: choice
         options:
           - manual-hold
           - authorize-attested-candidate
+          - authorize-closed-beta-lab-candidate
 
 permissions:
   actions: read
@@ -302,6 +303,74 @@ jobs:
             echo "- Device artifact: \`neo-whatsapp-device-e2e-v1\`"
             echo
             echo "Only this immutable image is authorized. This workflow does not deploy it."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  authorize-closed-beta-lab-promotion:
+    name: Verify exact closed-beta Lab candidate
+    if: ${{ inputs.mode == 'authorize-closed-beta-lab-candidate' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production-promotion
+    env:
+      CLOSED_BETA_LAB_PROMOTION_ENABLED: ${{ vars.CLOSED_BETA_LAB_PROMOTION_ENABLED }}
+      PROMOTION_APPLICATION_RELEASE: ${{ vars.PROMOTION_APPLICATION_RELEASE }}
+      PROMOTION_COMMIT_SHA: ${{ vars.PROMOTION_COMMIT_SHA }}
+      PROMOTION_LAB_CI_RUN_ID: ${{ vars.PROMOTION_LAB_CI_RUN_ID }}
+      PROMOTION_LAB_CI_RUN_ATTEMPT: ${{ vars.PROMOTION_LAB_CI_RUN_ATTEMPT }}
+      CLOSED_BETA_LAB_PROMOTION_EVIDENCE_PATH: artifacts/closed-beta-lab-promotion/evidence.json
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out the exact closed-beta candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ vars.PROMOTION_COMMIT_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prove the checkout matches the protected commit
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require("node:child_process");
+          const actual = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim().toLowerCase();
+          if (actual !== process.env.PROMOTION_COMMIT_SHA) {
+            throw new Error("The checked-out commit does not match the protected closed-beta target.");
+          }
+          NODE
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.4.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install exact candidate dependencies
+        run: npm ci
+
+      - name: Verify exact main CI and Lab evidence
+        run: npm run release:verify:closed-beta-lab
+
+      - name: Upload bounded closed-beta authorization
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: neo-closed-beta-lab-promotion-v1
+          path: artifacts/closed-beta-lab-promotion/evidence.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: false
+
+      - name: Record the bounded closed-beta authorization result
+        run: |
+          {
+            echo "## Closed-beta Lab promotion authorized"
+            echo
+            echo "The exact main-branch candidate passed type, documentation, dependency, complete PostgreSQL, WhatsApp Flow, Lab integration, and Lab browser gates."
+            echo
+            echo "- Release: \`${PROMOTION_APPLICATION_RELEASE}\`"
+            echo "- Commit: \`${PROMOTION_COMMIT_SHA}\`"
+            echo "- CI run: \`${PROMOTION_LAB_CI_RUN_ID}\` attempt \`${PROMOTION_LAB_CI_RUN_ATTEMPT}\`"
+            echo "- Artifact: \`neo-closed-beta-lab-promotion-v1\`"
+            echo
+            echo "This authorization is closed-beta only. It does not authorize public promotion, provider activation, or real-money expansion. This workflow does not deploy it."
           } >> "${GITHUB_STEP_SUMMARY}"
 
   manual-promotion-hold:

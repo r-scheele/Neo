@@ -4,9 +4,13 @@ Neo can run as one container on a VPS while managed services provide durable inf
 
 ## Mandatory pre-production gate
 
-Do not deploy a WhatsApp release candidate directly to production. First deploy the exact immutable commit/image to an isolated Coolify staging application and pass [`npm run e2e:staging:whatsapp`](WHATSAPP_STAGING_E2E.md) against its separate Meta development app/test WABA, database, public endpoints, and sandbox/test providers.
+Do not deploy a public WhatsApp release candidate directly to production. First deploy the exact immutable commit/image to an isolated Coolify staging application and pass [`npm run e2e:staging:whatsapp`](WHATSAPP_STAGING_E2E.md) against its separate Meta development app/test WABA, database, public endpoints, and sandbox/test providers.
 
-Local tests and provider doubles are diagnostic only. Production promotion requires a passing `neo-whatsapp-staging-e2e-v2` artifact for the exact `APPLICATION_RELEASE` and `APPLICATION_IMAGE_DIGEST`, no more than 24 hours old. The deployed `/health` response must expose that same immutable lowercase `sha256:` digest. Verify the artifact with `npm run e2e:staging:verify-evidence` before promoting the same image. Any rebuild, commit change, image digest change, Flow asset change, provider-target change, credential-version change, or expired evidence returns the candidate to staging.
+Public production promotion requires a passing `neo-whatsapp-staging-e2e-v2` artifact for the exact `APPLICATION_RELEASE` and `APPLICATION_IMAGE_DIGEST`, no more than 24 hours old, plus the signed official-client artifact described in the staging runbook. The deployed `/health` response must expose that same immutable lowercase `sha256:` digest. Any rebuild, commit change, image digest change, Flow asset change, provider-target change, credential-version change, or expired evidence returns the candidate to staging.
+
+While Commerce remains closed beta, an explicitly authorized alternative uses the exact main-branch commit's complete PostgreSQL, Flow, dependency, type, documentation, Lab integration, and Lab browser CI results as its release gate. It produces `neo-closed-beta-lab-promotion-v1`, is valid for 24 hours, and authorizes only the existing allowlisted closed-beta surface. It cannot authorize public promotion, a provider or Homes activation, a broader tester boundary, real money, refund, payout, or courier expansion. Follow [`CLOSED_BETA_LAB_RELEASE.md`](CLOSED_BETA_LAB_RELEASE.md); the public signed staging and official-client path remains unchanged.
+
+The closed-beta Lab lane is commit-bound, not image-attested. It requires the exact full Coolify commit and `APPLICATION_RELEASE` to match the authorization artifact; an `unversioned` `APPLICATION_IMAGE_DIGEST` is a visible closed-beta limitation and can never satisfy the public promotion path.
 
 ## Current deployable topology
 

@@ -854,7 +854,7 @@ function composeGroundedBuyerDiscoveryResponseImpl(input:
       surface,
       body: joinAcknowledgment(
         acknowledgment,
-        `You’re looking for ${shortText(query, 80)}. Here are the best current matches.${deliveryBoundary} Send “Show more”, “Compare”, or “Change filters” when needed.`,
+        `You’re looking for ${shortText(query, 80)}. Here are the best current matches.${deliveryBoundary} Open the list to choose a current match.`,
       ),
     };
   }

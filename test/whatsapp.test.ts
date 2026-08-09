@@ -232,6 +232,36 @@ test("Meta WhatsApp media download authenticates both reads and enforces the dec
   }
 });
 
+test("Meta WhatsApp media download accepts equivalent hex and URL-safe SHA-256 encodings", async () => {
+  const originalFetch = globalThis.fetch;
+  const bytes = Buffer.from("seller product image bytes");
+  const digestBytes = createHash("sha256").update(bytes).digest();
+  const encodings = [digestBytes.toString("hex"), digestBytes.toString("base64url")];
+  try {
+    for (const [index, sha256] of encodings.entries()) {
+      let calls = 0;
+      globalThis.fetch = (async (url) => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(JSON.stringify({
+            url: `https://lookaside.fbsbx.com/whatsapp_business/attachments/product-${index}`,
+            mime_type: "image/jpeg",
+            file_size: bytes.length,
+            sha256,
+          }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        assert.match(String(url), /lookaside\.fbsbx\.com/);
+        return new Response(bytes, { status: 200, headers: { "content-type": "image/jpeg" } });
+      }) as typeof fetch;
+      const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone" });
+      const downloaded = await provider.downloadMedia!({ id: `product-${index}`, kind: "image", mimeType: "image/jpeg" });
+      assert.deepEqual(downloaded.data, bytes);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("buyer can attach a WhatsApp payment document without the receipt being treated as payment confirmation", async () => {
   await withWhatsAppDb(async (db) => {
     const buyer = await createUser(db, { phoneNumber: "+2348023456789", roles: ["buyer"] });
@@ -1291,7 +1321,7 @@ test("seller entry offers existing-shop or fresh setup and protects the Meta cat
       messageType: "interactive",
     });
     assert.equal(fresh.session.state, "seller_workspace_ready");
-    assert.match(fresh.outboundMessage?.body ?? "", /Your seller workspace is ready\. Next, add your first product\./);
+    assert.match(fresh.outboundMessage?.body ?? "", /Your seller workspace is ready\. Next, choose your shop name\. You can do this once\./);
     assert.doesNotMatch(fresh.outboundMessage?.body ?? "", /Welcome back/);
 
     const handoff = await ingestMockWhatsApp(db, "seller-catalog-connect", "Connect Existing Shop", phone, {
@@ -2128,7 +2158,7 @@ test("seller setup ignores planner chatter and never asks for repeated or sensit
     assert.equal(result.outboundMessage?.body, [
       "Let’s set up your store. We’ll start with the basics.",
       "Store: WhatsApp Shop 1111. Setup progress: 1 of 5 complete.",
-      "Your seller workspace is ready. Next, add your first product.",
+      "Your seller workspace is ready. Next, choose your shop name. You can do this once.",
     ].join("\n"));
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /wuna|wetin|register|phone|email|language|nin|bvn/i);
   });
@@ -2151,11 +2181,44 @@ test("idle seller greetings preserve the completed workspace without exposing pa
     assert.equal(result.outboundMessage?.body, [
       "Welcome back to WhatsApp Shop 1111. You have 0 items needing attention.",
       "Setup progress: 1 of 5 complete.",
-      "Recommendation: Add your first product.",
+      "Recommendation: Choose your shop name. You can do this once.",
     ].join("\n"));
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /payout|bank/i);
     assert.doesNotMatch(JSON.stringify(result.outboundMessage?.rawPayload), /cta_url|https:\/\/app\.example\.test\/seller/);
-    assert.match(JSON.stringify(result.outboundMessage?.rawPayload), /Add product/);
+    assert.match(JSON.stringify(result.outboundMessage?.rawPayload), /Name shop/);
+    assert.doesNotMatch(JSON.stringify(result.outboundMessage?.rawPayload), /Add product/);
+  });
+});
+
+test("seller can choose a shop name once through an exact confirmation boundary", async () => {
+  await withWhatsAppDb(async (db) => {
+    await ingestMockWhatsApp(db, "wa-event-shop-name-1", "I want to sell", "+2348011111111", { intent: "seller_registration", roleContext: "seller" });
+
+    const started = await ingestMockWhatsApp(db, "wa-event-shop-name-2", "Name shop");
+    assert.equal(started.session.state, "seller_shop_name_collect");
+    assert.equal(started.outboundMessage?.messageType, "text");
+    assert.match(started.outboundMessage?.body ?? "", /change it only once/i);
+
+    const reviewed = await ingestMockWhatsApp(db, "wa-event-shop-name-3", "Elim Water Store");
+    const buttons = (reviewed.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const confirmationId = buttons.find((button) => button.id.startsWith("confirm_shop_name:"))?.id;
+    assert.equal(reviewed.session.state, "seller_shop_name_confirm");
+    assert.ok(confirmationId);
+    assert.deepEqual(buttons.map((button) => button.id.replace(/^confirm_shop_name:.+$/, "confirm_shop_name:*")), ["confirm_shop_name:*", "Cancel shop name"]);
+
+    const changed = await ingestMockWhatsApp(db, "wa-event-shop-name-4", confirmationId!);
+    assert.equal(changed.session.state, "seller_shop_name_changed");
+    assert.equal(changed.store?.name, "Elim Water Store");
+    assert.ok(changed.store?.nameChangedAt);
+    assert.equal(changed.merchant?.businessName, "Elim Water Store");
+    assert.match(changed.outboundMessage?.body ?? "", /one allowed name change/i);
+    assert.match(JSON.stringify(changed.outboundMessage?.rawPayload), /Add product/);
+
+    const refused = await ingestMockWhatsApp(db, "wa-event-shop-name-5", "Change shop name");
+    assert.equal(refused.session.state, "seller_shop_name_change_already_used");
+    assert.match(refused.outboundMessage?.body ?? "", /already been used/i);
+    assert.equal((await storeForMerchant(db, changed.merchant!.id))?.name, "Elim Water Store");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'seller.shop_name_changed_once'"))?.count, 1);
   });
 });
 
@@ -2625,14 +2688,62 @@ test("product creation saves valid fields and asks for one missing detail at a t
     const invalidPrice = await ingestMockWhatsApp(db, "wa-event-product-missing-5", "twenty");
     assert.match(invalidPrice.outboundMessage?.body ?? "", /^Please enter the price in naira, for example ₦25,000\./);
     const stock = await ingestMockWhatsApp(db, "wa-event-product-missing-6", "₦25,000");
-    assert.equal(stock.outboundMessage?.body, "Draft saved. Next, how many are available?");
+    assert.equal(stock.outboundMessage?.body, "Price saved. Next, how many are available?");
     const completed = await ingestMockWhatsApp(db, "wa-event-product-missing-7", "3");
     assert.equal(completed.session.state, "product_creation_confirm");
     assert.match(completed.outboundMessage?.body ?? "", /Nice Dress/);
     assert.match(completed.outboundMessage?.body ?? "", /₦25,000/);
-    assert.equal(invalidPrice.outboundMessage?.messageType, "interactive");
+    assert.equal(invalidPrice.outboundMessage?.messageType, "text");
     assert.doesNotMatch(JSON.stringify(invalidPrice.outboundMessage?.rawPayload), /Shop products|Group deals|Track order/);
     assert.equal(await productCount(db), 0);
+  });
+});
+
+test("product creation remembers an explicit stock answer given before the product name", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "wa-event-product-stock-first-1", "Add product", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+
+    const stockFirst = await ingestMockWhatsApp(db, "wa-event-product-stock-first-2", "We have 30 packs in stock");
+    const metadata = stockFirst.session.metadata as { productCreation?: { title?: string; stock?: number } };
+
+    assert.equal(stockFirst.outboundMessage?.messageType, "text");
+    assert.equal(stockFirst.outboundMessage?.body, "Stock saved. Let’s add your product. First, what should buyers call it?");
+    assert.equal(metadata.productCreation?.stock, 30);
+    assert.equal(metadata.productCreation?.title, undefined);
+
+    const named = await ingestMockWhatsApp(db, "wa-event-product-stock-first-3", "Elim table water 50cl");
+    const namedMetadata = named.session.metadata as { productCreation?: { title?: string; stock?: number } };
+    assert.equal(namedMetadata.productCreation?.title, "Elim Table Water 50cl");
+    assert.equal(namedMetadata.productCreation?.stock, 30);
+    assert.match(named.outboundMessage?.body ?? "", /add the product category/i);
+  });
+});
+
+test("product creation remembers every clearly labelled detail before it is requested", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    const phoneNumber = "+2348011111111";
+    await ingestMockWhatsApp(db, "wa-event-product-all-early-1", "Add product", phoneNumber, { intent: "product_creation", roleContext: "seller" });
+
+    const early = await ingestMockWhatsApp(
+      db,
+      "wa-event-product-all-early-2",
+      "Description: 50cl bottled table water; Stock: 30 packs; Category: drinks; Price: ₦1,000",
+      phoneNumber,
+    );
+    assert.equal(early.session.state, "product_creation_collect_details");
+    assert.match(early.outboundMessage?.body ?? "", /category, description, price, and stock saved/i);
+    assert.match(early.outboundMessage?.body ?? "", /what should buyers call it/i);
+
+    const named = await ingestMockWhatsApp(db, "wa-event-product-all-early-3", "Elim table water 50cl", phoneNumber);
+    assert.equal(named.session.state, "product_creation_confirm");
+    assert.match(named.outboundMessage?.body ?? "", /Elim Table Water 50cl/);
+    assert.match(named.outboundMessage?.body ?? "", /Price: ₦1,000/);
+    assert.match(named.outboundMessage?.body ?? "", /Stock: 30/);
+    const metadata = named.session.metadata as { productCreation?: Record<string, unknown> };
+    assert.equal(metadata.productCreation?.category, "drinks");
+    assert.equal(metadata.productCreation?.description, "50cl bottled table water");
   });
 });
 
@@ -2691,8 +2802,8 @@ test("product detail collection uses text while bounded product decisions use bu
     });
 
     assert.equal(collecting.session.state, "product_creation_collect_details");
-    assert.equal(collecting.outboundMessage?.messageType, "interactive");
-    assert.deepEqual((collecting.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons?.map((button) => button.id), ["Add photo", "Save and exit"]);
+    assert.equal(collecting.outboundMessage?.messageType, "text");
+    assert.equal((collecting.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
 
     const confirming = await ingestMockWhatsApp(db, "wa-event-product-mode-2", "Ankara dress ₦25,000, 3 pieces", phoneNumber);
     const confirmingPayload = confirming.outboundMessage?.rawPayload as
@@ -2744,6 +2855,35 @@ test("product creation can use a mock AI draft from media metadata", async () =>
     assert.equal(drafted.session.state, "product_creation_confirm");
     assert.match(drafted.outboundMessage?.body ?? "", /Blue Bag/);
     assert.deepEqual(product.images, ["https://cdn.example/bag.jpg"]);
+  });
+});
+
+test("product photo verification failures hide provider details and offer only recovery choices", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "wa-event-product-photo-failure-1", "Add product", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    const provider: WhatsAppProvider = {
+      ...mockWhatsAppProvider,
+      async downloadMedia() { throw new Error("WhatsApp media hash did not match Meta metadata."); },
+    };
+    const uploadStorage: UploadStorage = {
+      async get() { throw new Error("not stored"); },
+      async put() {},
+      async remove() {},
+    };
+
+    const failed = await ingestMockWhatsApp(db, "wa-event-product-photo-failure-2", "", "+2348011111111", {
+      provider,
+      uploadStorage,
+      media: { id: "meta-image-failure", kind: "image", mimeType: "image/jpeg", sha256: "provider-hash" },
+      messageType: "image",
+    });
+    const buttons = (failed.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? [];
+
+    assert.equal(failed.outboundMessage?.messageType, "interactive");
+    assert.match(failed.outboundMessage?.body ?? "", /couldn’t verify that photo/i);
+    assert.doesNotMatch(failed.outboundMessage?.body ?? "", /hash|metadata|provider/i);
+    assert.deepEqual(buttons.map((button) => button.id), ["Add photo", "Continue without photo"]);
   });
 });
 
@@ -2861,7 +3001,7 @@ test("buyer recommendations keep variant and trust in one list without separate 
     const preview = events.find((event) => event.direction === "outbound" && event.messageType === "image");
 
     assert.match(result.outboundMessage?.body ?? "", /best current matches/i);
-    assert.match(result.outboundMessage?.body ?? "", /Show more/i);
+    assert.match(result.outboundMessage?.body ?? "", /Open View options/i);
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /https?:\/\//);
     assert.equal(preview, undefined);
     assert.match(rawPayload?.interactive?.sections?.[0]?.rows?.[0]?.description ?? "", /Color: Black, Size: 42/);
@@ -3391,6 +3531,16 @@ test("native catalog cart stages address and quote until its one-time action is 
     const replayDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [replay.message.id]);
     assert.ok(replayDecision);
     assert.deepEqual((JSON.parse(replayDecision.tool_results_json) as { missing: string[] }).missing, ["create_order", "initiate_payment"]);
+  });
+});
+
+test("native catalog carts bypass an unavailable planner and continue checkout deterministically", async () => {
+  await withWhatsAppDb(async (db) => {
+    const fixture = await stageNativeCheckout(db, { failCartPlanner: true });
+
+    assert.notEqual(fixture.cartResponse.session.state, "assistant_model_unavailable");
+    assert.doesNotMatch(fixture.cartResponse.outboundMessage?.body ?? "", /couldn't interpret|send the product search again/i);
+    assert.match(fixture.cartResponse.outboundMessage?.body ?? "", /cart is saved|delivery/i);
   });
 });
 
@@ -5015,7 +5165,7 @@ test("an explicit seller request interrupts buyer clarification", async () => {
     assert.equal(result.session.currentIntent, "seller_registration");
     assert.equal(result.session.roleContext, "seller");
     assert.equal(result.session.state, "seller_workspace_ready");
-    assert.match(result.outboundMessage?.body ?? "", /first product/i);
+    assert.match(result.outboundMessage?.body ?? "", /choose your shop name/i);
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /register|business name|nin|bvn/i);
   });
 });
@@ -7280,9 +7430,8 @@ test("bounded-choice and seller draft actions stay tappable while informational 
     const noStockInteractive = (noStock.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
     assert.equal(noStockInteractive?.type, "list");
     assert.deepEqual(noStockInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
-    assert.equal(productInput.outboundMessage?.messageType, "interactive");
-    const productButtons = (productInput.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? [];
-    assert.deepEqual(productButtons.map((button) => button.id), ["Add photo", "Save and exit"]);
+    assert.equal(productInput.outboundMessage?.messageType, "text");
+    assert.equal((productInput.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
     for (const response of [sellerOrdersDenied, sellerPayoutsDenied, sellerCustomersDenied]) {
       assert.equal(response.outboundMessage?.messageType, "text");
       assert.equal((response.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
@@ -8126,7 +8275,7 @@ async function registerSeller(db: AppDatabase): Promise<void> {
 
 async function stageNativeCheckout(
   db: AppDatabase,
-  options: { withPickup?: boolean; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; paymentDeliveryMode?: DeliveryMode; automatedCommerceWritesEnabled?: boolean; assistantGroundedResponseEnabled?: boolean } = {},
+  options: { withPickup?: boolean; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; paymentDeliveryMode?: DeliveryMode; automatedCommerceWritesEnabled?: boolean; assistantGroundedResponseEnabled?: boolean; failCartPlanner?: boolean } = {},
 ) {
   const withPickup = options.withPickup ?? true;
   const logisticsProvider = Object.hasOwn(options, "logisticsProvider") ? options.logisticsProvider : mockLogisticsProvider;
@@ -8147,7 +8296,13 @@ async function stageNativeCheckout(
     return ingestWhatsAppWebhook(db, {
       rawBody,
       signature: createMockWhatsAppSignature(rawBody),
-      conversationPlanner: testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer" }),
+      conversationPlanner: options.failCartPlanner ? {
+        name: "failing-cart-planner",
+        plan(input) {
+          if (input.messageType === "order") throw new Error("planner unavailable");
+          return testPlan({ intent: "buyer_discovery", roleContext: "buyer" });
+        },
+      } : testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer" }),
       metaCatalogId: "safety-catalog",
       addressFlowId: "safety-address-flow",
       logisticsProvider,

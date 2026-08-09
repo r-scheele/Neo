@@ -263,6 +263,12 @@ Action replay additionally checks bound result evidence. Seller actions require 
 
 If a model, prompt, tool schema, policy, or response composer changes, replay can show the first layer where behavior diverges without reproducing a real side effect.
 
+### Interval replay
+
+`npm run ai:replay:interval -- --candidate-release <immutable-release>` selects each conversation whose latest envelope has not yet been checked against that release. The audit validates the complete envelope chain, re-executes supported turns with frozen facts, ignores version-label-only changes, records the first behavioral difference, and performs zero provider calls and zero Commerce writes.
+
+An unsupported candidate route is recorded as a `coverage_gap`, not silently passed and not mislabelled as a user-facing bug. Divergence, invalid evidence, and unexpected candidate failure are blocking findings. The operating and repair procedure is in [Conversation replay operations](../CONVERSATION_REPLAY_OPERATIONS.md).
+
 ## Behavioral regression testing
 
 Neo’s quality loop has four levels:
