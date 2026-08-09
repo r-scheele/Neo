@@ -14,8 +14,10 @@ These documents define what a person should experience:
 
 - [User journeys](NEO_USER_JOURNEY.md): buyer, seller, creator, and operations interaction contracts.
 - [Product specification](NEO_SPEC.md): personas, product boundaries, and business rules.
+- [Neo Homes product strategy](NEO_HOMES_PRODUCT_STRATEGY.md): the four-job Homes MVP, WhatsApp/location/media rules, urgency-based monetisation, metrics, and explicit non-goals.
 - [Outcome messaging](NEO_OUTCOME_MESSAGING.md): what Neo may claim publicly.
 - [Retention contract](NEO_RETENTION_PLAN.md): guarded post-purchase, reorder, saved-intent, and personalisation rules.
+- [Brand system](NEO_BRAND_SYSTEM.md): parent/product identity map, approved assets, Meta account boundary, and review checklist.
 
 When source and a product contract disagree, do not quietly choose one. Verify the intended behavior, fix the mismatch, and update the contract in the same change.
 
@@ -24,6 +26,7 @@ When source and a product contract disagree, do not quietly choose one. Verify t
 Runbooks describe procedures, not architecture:
 
 - [Local development and deployment](DEPLOY_COOLIFY.md)
+- [Sanitized environment setup](ENVIRONMENT_SETUP.md)
 - [WhatsApp staging end-to-end release gate](WHATSAPP_STAGING_E2E.md)
 - [Provider certification](PROVIDER_CERTIFICATION.md)
 - [Production beta activation](NEO_PRODUCTION_BETA_ACTIVATION.md)
@@ -36,6 +39,8 @@ Operational status is time-sensitive. Repository prose cannot prove the current 
 - [Documentation audit](audits/documentation-rewrite-audit.md): contradictions found, missing coverage, and the remediation applied by this rewrite.
 - [Deprecated architecture](history/deprecated-architecture.md): why older designs existed, why they changed, and what replaced them.
 - [Systemic reliability audit](audits/neo-systemic-product-reliability-audit.md): the latest broad reliability investigation and open SPR programme.
+- [Multi-vertical platform audit](audits/neo-multi-vertical-platform-audit.md): current Core reuse, number-routing gap, Homes proving boundary, repository strategy, and migration slices.
+- [System audit, 8 August 2026](audits/neo-system-audit-2026-08-08.md): browser, Flow, provider, configuration, failure-boundary, and remediation evidence from the local end-to-end audit.
 - [Conversational commerce audit](audits/neo-conversational-commerce-architecture-audit.md): dated historical findings and their remediation record.
 
 Completed programme plans are decision records, not descriptions of the current runtime. Current architecture belongs in the handbook.

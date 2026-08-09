@@ -38,6 +38,8 @@ Missing or stale operational evidence must demote a claim to unproven. It must n
 | Privacy intake and completion guard | Registered local deletion/anonymisation, legal-hold orchestration, provider evidence gating and postconditions are implemented and locally verified | External provider fulfilment evidence and protected destructive-executor activation remain open. |
 | Retention features | Implemented behind independent flags | Alerts/personalisation need privacy, consent, template, target, opt-out, and reconciliation gates. |
 | Platform replay and quality loop | Runtime-wired for supported WhatsApp, privacy and queue paths, with exact persona drivers and observe-only outcome funnels | Reviewed production baselines and external alert delivery remain incomplete. |
+| Multi-vertical number routing | Implemented and deterministically verified for separate display/Meta numbers, exact signed WABA/phone routes, route-scoped sessions, credentials, provider sends, profiles, health, queues, metrics and certification targets | Production remains on the backward-compatible Commerce route; no Homes number, token, template, Flow, deployment, or qualification evidence has been configured or exercised. |
+| Neo Homes | MV-03–MV-07 locally implemented: free resumable supply, consented demand, selective alerts, mutual-consent introduction, privacy deletion, optional provider-neutral urgency grants, dedicated flags/allowlist, and exact qualification/rollback contracts | All flags and the route remain off; no real separate number, provider asset/call, deployment, protected evidence, certification, activation, or public product exists. |
 | Public engineering documentation | Generated and structurally validated against the conservative capability registry | Deployment observations and exact-target certifications remain external inputs. |
 
 ## The current reliability programme
@@ -54,6 +56,10 @@ These slices add enforceable proof around the current architecture. They do not 
 ## Deferred product work
 
 Product roadmap placement does not make a capability marketable.
+
+### Neo Homes
+
+The [Homes product strategy](../NEO_HOMES_PRODUCT_STRATEGY.md) narrows the MVP to free WhatsApp supply capture, consented structured demand, selective matching, and mutual-consent introduction. MV-03 through MV-07 are complete locally. Pay-to-browse access, mandatory subscriptions, broad broadcasts, escrow, rent collection, inspections, property management, and tenancy workflows remain excluded. The next step is not more product code: it is an explicitly authorized dedicated-number setup and exact protected staging/device qualification for the unchanged release candidate.
 
 ### Seller operations and monetisation
 

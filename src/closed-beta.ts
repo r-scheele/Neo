@@ -13,6 +13,7 @@ export type ClosedBetaPolicy = {
   whatsappPhoneNumber?: string;
   sandboxLogisticsEnabled: boolean;
   sandboxPayoutsEnabled: boolean;
+  allowDurableEnrollments?: boolean;
 };
 
 export type ClosedBetaInbound = {
@@ -33,6 +34,25 @@ export function closedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
   };
 }
 
+export function homesClosedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
+  return {
+    enabled: Boolean(env.HOMES_CLOSED_BETA_ENABLED),
+    phoneNumbers: new Set(env.HOMES_CLOSED_BETA_PHONE_NUMBERS ?? []),
+    sandboxLogisticsEnabled: false,
+    sandboxPayoutsEnabled: false,
+    allowDurableEnrollments: false,
+  };
+}
+
+export function closedBetaPolicyForDomain(
+  domain: string | undefined,
+  policies: { commerce: ClosedBetaPolicy; homes: ClosedBetaPolicy },
+): ClosedBetaPolicy | undefined {
+  if (domain === "commerce") return policies.commerce;
+  if (domain === "homes") return policies.homes;
+  return undefined;
+}
+
 export function isClosedBetaPhoneAllowed(policy: ClosedBetaPolicy | undefined, phoneNumber: string | undefined): boolean {
   if (!policy?.enabled || !phoneNumber) return false;
   try {
@@ -45,6 +65,7 @@ export function isClosedBetaPhoneAllowed(policy: ClosedBetaPolicy | undefined, p
 export async function isClosedBetaPhoneAuthorized(db: AppDatabase, policy: ClosedBetaPolicy | undefined, phoneNumber: string | undefined): Promise<boolean> {
   if (!policy?.enabled || !phoneNumber) return false;
   if (isClosedBetaPhoneAllowed(policy, phoneNumber)) return true;
+  if (policy.allowDurableEnrollments === false) return false;
   let canonicalPhone: string;
   try {
     canonicalPhone = normalizeNigerianWhatsAppPhone(phoneNumber);

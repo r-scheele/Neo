@@ -42,8 +42,8 @@ test("Meta catalog provider declares PRODUCT_ITEM for batch upserts", async () =
       availability: "in stock",
       condition: "new",
       price: "48000.00 NGN",
-      link: "https://shopwithneo.com/stores/abeni-bags",
-      imageUrl: "https://shopwithneo.com/assets/landing/seller-entry.png",
+      link: "https://shop.withneo.app/stores/abeni-bags",
+      imageUrl: "https://shop.withneo.app/assets/landing/seller-entry.png",
       brand: "Abeni Bags",
       inventory: 6,
     }]);
@@ -52,8 +52,8 @@ test("Meta catalog provider declares PRODUCT_ITEM for batch upserts", async () =
     const request = (requestBody?.requests as Array<{ data: Record<string, unknown> }>)[0];
     assert.equal(request.data.id, "SKU-1");
     assert.equal(request.data.title, "Structured Handbag");
-    assert.equal(request.data.image_link, "https://shopwithneo.com/assets/landing/seller-entry.png");
-    assert.equal(request.data.link, "https://shopwithneo.com/stores/abeni-bags");
+    assert.equal(request.data.image_link, "https://shop.withneo.app/assets/landing/seller-entry.png");
+    assert.equal(request.data.link, "https://shop.withneo.app/stores/abeni-bags");
     assert.equal("name" in request.data, false);
     assert.equal("image_url" in request.data, false);
     assert.equal(calls, 2);
@@ -106,8 +106,8 @@ function catalogItem(): MetaCatalogSyncItem {
     availability: "in stock",
     condition: "new",
     price: "48000.00 NGN",
-    link: "https://shopwithneo.com/stores/abeni-bags",
-    imageUrl: "https://shopwithneo.com/assets/landing/seller-entry.png",
+    link: "https://shop.withneo.app/stores/abeni-bags",
+    imageUrl: "https://shop.withneo.app/assets/landing/seller-entry.png",
     brand: "Abeni Bags",
     inventory: 6,
   };
@@ -120,14 +120,14 @@ test("Meta catalog sync uses Neo SKUs and skips unchanged items", async () => {
     const owner = await createUser(db, { phoneNumber: "+2348012345678", roles: ["merchant_owner"] });
     const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Abeni Bags", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active" });
     const store = await createStore(db, { merchantId: merchant.id, name: "Abeni Bags", slug: "abeni-bags", status: "active" });
-    const product = await createProduct(db, { storeId: store.id, title: "Structured Handbag", category: "fashion", description: "Dark brown leather handbag", images: ["https://shopwithneo.com/assets/landing/seller-entry.png"], basePrice: 4_800_000 });
+    const product = await createProduct(db, { storeId: store.id, title: "Structured Handbag", category: "fashion", description: "Dark brown leather handbag", images: ["https://shop.withneo.app/assets/landing/seller-entry.png"], basePrice: 4_800_000 });
     const variant = await createProductVariant(db, { productId: product.id, sku: "ABENI-BROWN-001", name: "Dark brown", price: 4_800_000, initialStock: 6 });
     await publishProduct(db, product.id);
     const calls: MetaCatalogSyncItem[][] = [];
     const provider: MetaCatalogProvider = { name: "mock", async upsert(items) { calls.push(items); return { handles: ["batch-1"] }; } };
 
-    const first = await syncMetaCommerceCatalog(db, { catalogId: "catalog-1", appUrl: "https://shopwithneo.com", provider });
-    const second = await syncMetaCommerceCatalog(db, { catalogId: "catalog-1", appUrl: "https://shopwithneo.com", provider });
+    const first = await syncMetaCommerceCatalog(db, { catalogId: "catalog-1", appUrl: "https://shop.withneo.app", provider });
+    const second = await syncMetaCommerceCatalog(db, { catalogId: "catalog-1", appUrl: "https://shop.withneo.app", provider });
 
     assert.deepEqual(first, { attempted: 1, synced: 1, failed: 0 });
     assert.deepEqual(second, { attempted: 0, synced: 0, failed: 0 });
@@ -152,13 +152,13 @@ test("Meta catalogue canary updates only one exact existing item and preserves i
       title: "Structured Handbag",
       category: "fashion",
       description: "Original description",
-      images: ["https://shopwithneo.com/assets/landing/seller-entry.png"],
+      images: ["https://shop.withneo.app/assets/landing/seller-entry.png"],
       basePrice: 4_800_000,
     });
     const variant = await createProductVariant(db, { productId: product.id, sku: "ABENI-BROWN-001", name: "Dark brown", price: 4_800_000, initialStock: 6 });
     await publishProduct(db, product.id);
     const initialProvider: MetaCatalogProvider = { name: "mock", async upsert() { return { handles: ["initial"] }; } };
-    await syncMetaCommerceCatalog(db, { catalogId: "catalog-1", appUrl: "https://shopwithneo.com", provider: initialProvider });
+    await syncMetaCommerceCatalog(db, { catalogId: "catalog-1", appUrl: "https://shop.withneo.app", provider: initialProvider });
     const initialMapping = await metaCatalogItemForVariant(db, variant.id, "catalog-1");
 
     await db.execute("UPDATE products SET description = $1 WHERE id = $2", ["Updated card description", product.id]);
@@ -172,7 +172,7 @@ test("Meta catalogue canary updates only one exact existing item and preserves i
     };
     const result = await syncMetaCommerceCatalogCanaryItem(db, {
       catalogId: "catalog-1",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
       productRetailerId: variant.sku,
       expectedSeller: "Abeni Bags",
       provider: canaryProvider,
@@ -189,7 +189,7 @@ test("Meta catalogue canary updates only one exact existing item and preserves i
     await assert.rejects(
       () => syncMetaCommerceCatalogCanaryItem(db, {
         catalogId: "catalog-1",
-        appUrl: "https://shopwithneo.com",
+        appUrl: "https://shop.withneo.app",
         productRetailerId: variant.sku,
         expectedSeller: "Abeni Bags",
         provider: { name: "mock", async upsert() { throw new Error("provider failed"); } },
@@ -200,7 +200,7 @@ test("Meta catalogue canary updates only one exact existing item and preserves i
     await assert.rejects(
       () => syncMetaCommerceCatalogCanaryItem(db, {
         catalogId: "catalog-1",
-        appUrl: "https://shopwithneo.com",
+        appUrl: "https://shop.withneo.app",
         productRetailerId: variant.sku,
         expectedSeller: "Different Seller",
         provider: canaryProvider,
@@ -210,7 +210,7 @@ test("Meta catalogue canary updates only one exact existing item and preserves i
     await assert.rejects(
       () => syncMetaCommerceCatalogCanaryItem(db, {
         catalogId: "catalog-1",
-        appUrl: "https://shopwithneo.com",
+        appUrl: "https://shop.withneo.app",
         productRetailerId: "OTHER-SKU",
         expectedSeller: "Abeni Bags",
         provider: canaryProvider,

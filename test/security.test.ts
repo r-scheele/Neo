@@ -69,7 +69,7 @@ test("rate limits auth and webhook boundaries", async () => {
           headers: { "content-type": "application/x-www-form-urlencoded" },
           body: "phoneNumber=%2B2348000000000",
         });
-        assert.equal(response.status, 400);
+        assert.equal(response.status, 202);
       }
 
       const authLimit = await fetch(`${baseUrl}/seller/claim`, {

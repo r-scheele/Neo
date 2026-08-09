@@ -73,10 +73,10 @@ async function runCanary(runtime: RuntimeEnv, input: CanaryOptions) {
       delivery = await provider.sendMessage({
         toPhoneNumber: recipient,
         messageType: "interactive",
-        body: `Neo buyer checkout device canary for “${input.query}”.`,
+        body: `Neo Commerce buyer checkout device canary for “${input.query}”.`,
         interactive: {
           type: "flow",
-          body: `Neo buyer checkout device canary for “${input.query}”.`,
+          body: `Neo Commerce buyer checkout device canary for “${input.query}”.`,
           footerText: "Draft test only. No order or payment is created.",
           buttonText: "View options",
           flowId,

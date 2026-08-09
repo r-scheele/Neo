@@ -33,6 +33,12 @@ import type { WhatsAppFlowEndpointRequest } from "../src/whatsapp-flow-endpoint"
 const FLOW_ASSET_PATH = resolve(process.cwd(), "assets/whatsapp-flows/buyer-checkout.json");
 const RUNNER_SOURCE_PATH = fileURLToPath(import.meta.url);
 const PRODUCTION_HOSTS = new Set([
+  "withneo.app",
+  "shop.withneo.app",
+  "homes.withneo.app",
+  "app.withneo.app",
+  "api.withneo.app",
+  "docs.withneo.app",
   "shopwithneo.com",
   "www.shopwithneo.com",
   "app.shopwithneo.com",
@@ -366,7 +372,7 @@ async function checkMetaTargets(
   assert(canonicalJson(remoteAsset) === canonicalJson(localAsset), "The Meta staging Flow asset does not match this checkout candidate.");
 
   return {
-    name: textValue(details.name) || "Neo buyer checkout",
+    name: textValue(details.name) || "Neo Commerce buyer checkout",
     status,
     health: textValue(details.health_status?.can_send_message) || "not_reported",
     previewExpiresAt: previewExpiresAt!,

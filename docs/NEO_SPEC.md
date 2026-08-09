@@ -2,13 +2,15 @@
 
 > **Document role:** current product and behaviour contract. For the current technical architecture and first-week onboarding path, start with the [engineering handbook](handbook/README.md).
 
+This document is the implemented Commerce product contract. The separate [Neo Homes product strategy](NEO_HOMES_PRODUCT_STRATEGY.md) defines the narrow Homes MVP, which is implemented locally behind default-off flags but not deployed, certified, activated, or publicly available. Commerce marketplace, order, payment, payout, delivery, retention, and seller-subscription rules must not be copied into Homes by default.
+
 ## 1. What Neo is
 
 Neo is a WhatsApp-native AI Commerce Operating System for Africa, starting with Nigeria.
 
 Neo is not primarily a consumer mobile app. Neo is not just a marketplace. Neo is the commerce layer that helps buyers and sellers complete trusted transactions where they already are: WhatsApp.
 
-The first client-facing surface is a single Neo WhatsApp number. Buyers use it to search, compare, ask questions, buy, pay, track orders, and resolve issues. Sellers use the same number to register, create catalogue items, update stock, check orders, receive payout updates, and get help from the merchant copilot.
+The first Commerce client-facing surface is one Neo Commerce WhatsApp number. Buyers use it to search, compare, ask questions, buy, pay, track orders, and resolve issues. Sellers use that same Commerce number to register, create catalogue items, update stock, check orders, receive payout updates, and get help from the merchant copilot. Neo Homes must use an entirely separate number and cannot receive Commerce sessions, tools, templates, Flows, or business state.
 
 When WhatsApp becomes too small for a task, Neo escalates the user to a lightweight web interface. Examples include checkout, product detail pages, seller dashboards, verification, dispute evidence upload, catalogue bulk editing, analytics, affiliate campaigns, and order tracking.
 
@@ -97,7 +99,7 @@ WhatsApp should use:
 - WhatsApp Flows where a structured form is better than chat, such as address capture, seller verification, checkout, or dispute evidence
 - Plain text should be reserved for arbitrary input such as business names, product descriptions, pickup areas, and customer search queries.
 
-New seller entry is goal-shaped. `Sell on Neo` may offer `Connect shop` and `Start fresh`; returning sellers receive the current highest-priority work instead. Connecting an existing shop always leaves chat through an owner-bound protected link. Meta Embedded Signup performs authorization, the seller chooses only from catalogs returned for that authorized business, and a persistent workspace shows the exact preview, missing data, conflicts and rejections before one confirmation creates unpublished Neo drafts. Disconnecting requires a second exact review; only confirmation revokes Meta access, cancels open previews, and purges the encrypted token while retaining imported Neo drafts. Neo does not silently discover catalogs, accept access tokens in chat/browser forms, publish imported items automatically, or promise continuous two-way synchronization.
+New seller entry is goal-shaped. The visible `Sell on Neo Commerce` action may offer `Connect shop` and `Start fresh`; its stable command identifier remains `Sell on Neo`. Returning sellers receive the current highest-priority work instead. Connecting an existing shop always leaves chat through an owner-bound protected link. Meta Embedded Signup performs authorization, the seller chooses only from catalogs returned for that authorized business, and a persistent workspace shows the exact preview, missing data, conflicts and rejections before one confirmation creates unpublished Neo drafts. Disconnecting requires a second exact review; only confirmation revokes Meta access, cancels open previews, and purges the encrypted token while retaining imported Neo drafts. Neo does not silently discover catalogs, accept access tokens in chat/browser forms, publish imported items automatically, or promise continuous two-way synchronization.
 
 Forwarded seller text or photos are extraction input for the existing draft/review path. A structured Meta product reference identifies only a catalog and retailer item; without an authorized connection it opens the protected catalog path and never becomes an automatic import or buyer-discovery request.
 

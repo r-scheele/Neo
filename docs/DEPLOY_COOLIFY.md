@@ -11,12 +11,22 @@ Local tests and provider doubles are diagnostic only. Production promotion requi
 ## Current deployable topology
 
 - Neo app: this repository's `Dockerfile`
-- Public HTTPS and certificates: Coolify proxy for `shopwithneo.com`, `app.shopwithneo.com`, `api.shopwithneo.com`, and `docs.shopwithneo.com`
+- Public HTTPS and certificates: Coolify proxy for `withneo.app`, `shop.withneo.app`, `homes.withneo.app`, `app.withneo.app`, `api.withneo.app`, and `docs.withneo.app`.
 - WhatsApp: Meta Cloud API
 - Conversation planning: OpenAI Responses API
 - Payments: Paystack hosted checkout and signed webhooks
 - Private uploads: MinIO-compatible object storage
 - Runtime database: managed Postgres
+
+## Canonical domain migration and isolated staging application
+
+Create a separate Coolify application from this repository and Dockerfile before changing a production or Meta callback. Its credential-free baseline is [`deploy/coolify/staging.env.example`](../deploy/coolify/staging.env.example); enter the required staging-only secrets in Coolify's protected environment, never in the repository. This application is the only target for the staging qualification workflow.
+
+Use these public HTTPS routes for the isolated application: `staging.withneo.app`, `staging-shop.withneo.app`, `staging-homes.withneo.app`, `staging-app.withneo.app`, `staging-api.withneo.app`, and `staging-docs.withneo.app`. Do not reuse the unqualified legacy staging deployment or copy a production WABA, number, Flow, recipient, database, callback secret, or credential into it.
+
+In Cloudflare, create each record only after Coolify exposes the new resource's exact target. Do not infer or reuse an old IP address. Verify DNS resolution, a valid certificate, and `https://staging-api.withneo.app/ready` before entering any provider callback. Because `.app` is HSTS-preloaded, do not use an HTTP first-contact test or an HTTP redirect as a migration step.
+
+For the final public routes, point `withneo.app`, `shop.withneo.app`, `homes.withneo.app`, `app.withneo.app`, `api.withneo.app`, and `docs.withneo.app` at the qualified Coolify application. Verify each HTTPS host, canonical metadata, `robots.txt`, sitemap, docs deep link, and API readiness before making `shopwithneo.com` a direct 308 redirect to `https://shop.withneo.app`; preserve path and query and do not add an intermediate hostname.
 
 Runtime validation requires a Postgres `DATABASE_URL`. The async-only database cutover is complete; separate `web` and `worker` roles are implemented, while broader scale-out remains subject to the later operational and production-readiness gates in the architecture audit.
 
@@ -28,7 +38,7 @@ Meta, OpenAI, Paystack, Flutterwave, MinIO, Paystack bank resolution/transfers, 
 2. Expose container port `3000`.
 3. Set the health check path to `/ready`.
 4. Configure managed Postgres. Mount `/app/data` only when local private-upload fallback is deliberately used; production uploads should use MinIO.
-5. Route all four Neo hostnames to the same container. They are product boundaries, not separate services.
+5. Route the parent, Commerce, Homes, app, API, and documentation hostnames to the same container. Keep the Homes route unavailable until its DNS and certificate verify. They are product boundaries, not separate services.
 6. Add provider credentials through Coolify secrets. Never bake `.env` into the image.
 
 Required production values:
@@ -36,11 +46,16 @@ Required production values:
 ```dotenv
 APP_ENV=production
 APPLICATION_RELEASE=neo-app@0.1.0-<git-commit>
+APPLICATION_COMMIT=<full-40-or-64-character-lowercase-commit>
 APPLICATION_IMAGE_DIGEST=sha256:<64-lowercase-hex-characters>
-PUBLIC_SITE_URL=https://shopwithneo.com
-APP_URL=https://app.shopwithneo.com
-API_URL=https://api.shopwithneo.com
-DOCS_URL=https://docs.shopwithneo.com
+PUBLIC_SITE_URL=https://shop.withneo.app
+APP_URL=https://app.withneo.app
+API_URL=https://api.withneo.app
+DOCS_URL=https://docs.withneo.app
+NEO_PARENT_SITE_URL=https://withneo.app
+NEO_COMMERCE_SITE_URL=https://shop.withneo.app
+NEO_HOMES_SITE_URL=https://homes.withneo.app
+NEO_LEGACY_COMMERCE_SITE_URL=https://shopwithneo.com
 DATABASE_URL=postgresql://neo:change-me@postgres.internal:5432/neo
 AUTH_SESSION_SECRET=
 PROCESS_ROLE=all
@@ -52,6 +67,16 @@ CLOSED_BETA_PROVIDER_WRITES_ENABLED=false
 CLOSED_BETA_PHONE_NUMBERS=
 CLOSED_BETA_INVITE_TOKEN=
 PUBLIC_WHATSAPP_PHONE_NUMBER=
+META_WHATSAPP_DISPLAY_PHONE_NUMBER=
+WHATSAPP_NUMBER_ROUTES=
+WHATSAPP_ROUTE_ACCESS_TOKENS=
+HOMES_ENABLED=false
+HOMES_SUPPLY_ENABLED=false
+HOMES_DEMAND_ENABLED=false
+HOMES_MATCHING_ENABLED=false
+HOMES_URGENCY_ACCESS_ENABLED=false
+HOMES_CLOSED_BETA_ENABLED=false
+HOMES_CLOSED_BETA_PHONE_NUMBERS=
 CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED=false
 CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=false
 CLOSED_BETA_REAL_MONEY_ENABLED=false
@@ -79,6 +104,22 @@ PAYOUT_PROVIDER=paystack
 When the Dojah agreement, credentials, seller consent notice, published verification Flow, or exact certification evidence is incomplete, deploy with `NIN_PROVIDER=disabled`, omit `DOJAH_APP_ID`, `DOJAH_PRIVATE_KEY`, `IDENTITY_CREDENTIAL_VERSION`, and `META_WHATSAPP_VERIFICATION_FLOW_ID`, and leave seller identity verification unavailable. This is the production fail-closed boundary; never use placeholder credentials or the mock NIN provider in production.
 
 Keep one `PROCESS_ROLE=all` instance. After the Postgres parity plus live callback drills pass in the deployed environment, web and worker replicas may be separated. Outside the explicit invite-only beta below, set the commerce-write kill switch to `true` only after live callback, provider-idempotency, and reconciliation drills pass. Keep `PAYOUT_TRANSFERS_ENABLED=false` until the Paystack payout target is certified and the funded real-money lane is explicitly enabled. Live refunds still require exact environment/provider/adapter/credential/callback certification.
+
+`WHATSAPP_NUMBER_ROUTES` is an optional JSON array that binds each exact Meta WABA and `phone_number_id` to one tenant, vertical, environment, display number, credential version, versioned event/turn contracts, and feature/template/Flow/evidence profiles. The route domain also derives its approved public identity: Commerce is `Neo Commerce`; Homes is `Neo Homes`. Commerce and Homes must declare different display numbers and different `phone_number_id` values; duplicates fail startup even when the WABAs differ. When the array is absent, the configured `META_WHATSAPP_BUSINESS_ACCOUNT_ID`, `META_WHATSAPP_PHONE_NUMBER_ID`, and optional `META_WHATSAPP_DISPLAY_PHONE_NUMBER` become the single backward-compatible Commerce route. That fallback can never activate Homes.
+
+Credentials never belong in route JSON. `WHATSAPP_ROUTE_ACCESS_TOKENS` is a secret JSON object keyed by `credentialProfileId`; each enabled non-legacy route must resolve its own key before startup can bind a provider. A disabled placeholder binds no sender and needs no token. Homes has no fallback to `META_WHATSAPP_ACCESS_TOKEN`. Change `credentialVersion` whenever its secret rotates so old certification cannot authorize the replacement. `/health/providers` reports redacted route identifiers plus exact per-route certification state. An unknown, disabled, conflicting, cross-environment, uncredentialled, or uncertified production route fails closed.
+
+Before deploying a release that changes a visible identity, run `npm run brand:meta:audit` in the protected environment. It is read-only and reports a stable route hash plus the expected display name, current verified name, profile-picture presence, and an explicit next status. Do not use deployment to request a name change: Meta requires the approved display-name process in WhatsApp Manager, and an approved name must be re-registered before it becomes active. Upload only the approved mark for that same vertical to the exact profile; retain the audit result and screenshot as protected release evidence. Missing Homes configuration or access is a blocker, never a reason to borrow the Commerce profile.
+
+For a reviewed missing-image remediation, `npm run brand:meta:profile-image -- --route=<route-id> --apply-profile-image` performs only the exact route's profile-image upload and reads Meta's returned profile picture. It emits `UPDATED_AND_ACTIVE` only after successful read-back; otherwise treat `REQUIRES_MANUAL_META_ACTION` as a stop condition. It cannot rename a sender or activate a vertical. Do not run it for an unconfigured/disabled Homes placeholder.
+
+### Neo Homes closed-beta profile
+
+Homes has its own activation boundary; the Commerce beta switch, allowlist, invite enrollments, sender, and certification cannot authorize it. All six `HOMES_*_ENABLED` capability flags default off. Enabling `HOMES_ENABLED` requires the dedicated Homes beta switch and non-empty `HOMES_CLOSED_BETA_PHONE_NUMBERS`, exactly one enabled Homes route, at least one enabled Commerce route, different Homes and Commerce display numbers and Meta `phone_number_id` values, the registered Homes contracts, a Homes-owned credential profile, and the exact environment. Matching additionally requires supply and demand. Production also requires outbox WhatsApp delivery plus immutable `APPLICATION_RELEASE`, `APPLICATION_COMMIT`, and `APPLICATION_IMAGE_DIGEST` values.
+
+Qualification uses `neo-homes-deployment-qualification-v1`. It binds the release, full commit, image digest, callback, route, hashed WABA, hashed Homes phone and display number, credential/profile versions, feature flags, and a hash of the Homes-only allowlist. Local code always reports this candidate as uncertified with no protected evidence. Do not enable or deploy it until signed staging/device/provider evidence is produced for that exact candidate.
+
+Rollback is configuration-first: set `HOMES_ENABLED=false` and every Homes capability flag false, disable the exact Homes route, stop Homes domain-notification delivery, and reconcile pending Homes commands. Preserve the Homes-owned records for audit and privacy fulfilment. Never redirect the Homes number, pending work, credential, or reply sender to Commerce. This rollback leaves Commerce running independently.
 
 `AUTH_SESSION_SECRET` authenticates delivery-address, payment-method, seller-identity, and buyer-checkout Flow tokens. Production requires the published delivery-address and payment-method Flow IDs; it requires the seller-identity Flow ID only when the Dojah NIN provider is enabled. The default-off buyer checkout additionally requires its published ID, encrypted endpoint key, and `WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS` containing only comma-separated exact product-image hostnames; unlisted, private-network, redirected, oversized, slow, or invalid images become the local Neo placeholder. Rotate the secret only with an explicit session/Flow migration plan because in-flight tokens expire after 15-30 minutes; no Flow ID or asset is published by application startup.
 
@@ -111,26 +152,26 @@ Add the selected Meta, payment, logistics, OpenAI, identity-resolution, and MinI
 
 Store a Meta system-user token as a Coolify secret for production. The temporary token created by Meta's dashboard is only for development checks; Meta does not rotate it or write a replacement into this application's environment.
 
-One-origin local environments keep using `APP_URL`. In production, if Coolify leaves any specialized origin equal to the public root, Neo derives the canonical `app.`, `api.`, or `docs.` subdomain from `PUBLIC_SITE_URL`; an explicitly distinct origin still wins. `shopwithneo.com` serves marketing and legal pages, `app.shopwithneo.com` is used for protected buyer/seller/admin links, `api.shopwithneo.com` is used for provider callbacks and service health, and `docs.shopwithneo.com` serves public integration guidance. The application root redirects to the public site; deep application routes remain directly accessible.
+One-origin local environments keep using `APP_URL`. In production, if Coolify leaves any specialized origin equal to the public root, Neo derives the canonical `app.`, `api.`, or `docs.` subdomain from `PUBLIC_SITE_URL`; an explicitly distinct origin still wins. `withneo.app` serves the Neo parent site, `shop.withneo.app` is the Neo Commerce site, `app.withneo.app` is used for protected buyer/seller/admin links, `api.withneo.app` is used for provider callbacks and service health, and `docs.withneo.app` serves public integration guidance. The application root redirects to the public site; deep application routes remain directly accessible. `shopwithneo.com` may redirect only after these replacements pass readiness and TLS checks.
 
 The docs host serves a complete public engineering portal from the same container. Its deep routes (for example `/system-architecture`, `/whatsapp`, `/financial-ledger`, and `/deployment-operations`) must be forwarded to the application rather than rewritten to `/`. Local one-origin development exposes equivalent paths beneath `/docs`. Deployment verification must check the docs homepage, a direct deep link, a documentation 404, Mermaid rendering, and mobile navigation.
 
 ## External callbacks
 
-- Meta callback: `https://api.shopwithneo.com/webhooks/whatsapp`
-- Meta Flow data exchange: `https://api.shopwithneo.com/webhooks/whatsapp/flows`
-- Paystack callback: `https://api.shopwithneo.com/webhooks/paystack`
-- Flutterwave callback: `https://api.shopwithneo.com/webhooks/flutterwave`
-- Kwik callback: `https://api.shopwithneo.com/webhooks/kwik`
+- Meta callback: candidate `https://api.withneo.app/webhooks/whatsapp`
+- Meta Flow data exchange: candidate `https://api.withneo.app/webhooks/whatsapp/flows`
+- Paystack callback: candidate `https://api.withneo.app/webhooks/paystack`
+- Flutterwave callback: candidate `https://api.withneo.app/webhooks/flutterwave`
+- Kwik callback: candidate `https://api.withneo.app/webhooks/kwik`
 - Sendbox callback: generated from `API_URL` at `/webhooks/sendbox`
-- Paystack payout events share `https://api.shopwithneo.com/webhooks/paystack`; `/webhooks/payout` remains the transfer-only endpoint for providers that support a separate callback URL
-- Meta privacy policy: `https://shopwithneo.com/privacy`
-- Meta terms of service: `https://shopwithneo.com/terms`
-- Meta user-data deletion instructions: `https://shopwithneo.com/data-deletion`
-- Liveness: `https://api.shopwithneo.com/health`
-- Readiness: `https://api.shopwithneo.com/ready`
-- Swagger API reference: `https://docs.shopwithneo.com/api-reference`
-- OpenAPI contract: `https://docs.shopwithneo.com/openapi.json`
+- Paystack payout events share candidate `https://api.withneo.app/webhooks/paystack`; `/webhooks/payout` remains the transfer-only endpoint for providers that support a separate callback URL
+- Meta privacy policy: candidate `https://shop.withneo.app/privacy`
+- Meta terms of service: candidate `https://shop.withneo.app/terms`
+- Meta user-data deletion instructions: candidate `https://shop.withneo.app/data-deletion`
+- Liveness: candidate `https://api.withneo.app/health`
+- Readiness: candidate `https://api.withneo.app/ready`
+- Swagger API reference: candidate `https://docs.withneo.app/api-reference`
+- OpenAPI contract: candidate `https://docs.withneo.app/openapi.json`
 
 Keep the same routes available on the root domain while provider dashboards are migrated. Change a provider callback only after the API hostname resolves, its certificate is valid, and its verification handshake passes; this avoids an event-delivery gap.
 
@@ -151,9 +192,9 @@ npm run providers:certify -- plan
 APPLICATION_RELEASE=neo-app@0.1.0-<git-commit> \
 WHATSAPP_E2E_EVIDENCE_PATH=<downloaded-protected-evidence.json> \
 npm run e2e:staging:verify-evidence
-curl -fsS https://api.shopwithneo.com/ready
-curl -fsS https://docs.shopwithneo.com/openapi.json | jq -e '.openapi == "3.1.0" and (.paths | length == 12)'
-curl -fsS https://docs.shopwithneo.com/api-reference | grep -q 'id="swagger-ui"'
+curl -fsS https://api.withneo.app/ready
+curl -fsS https://docs.withneo.app/openapi.json | jq -e '.openapi == "3.1.0" and (.paths | length == 12)'
+curl -fsS https://docs.withneo.app/api-reference | grep -q 'id="swagger-ui"'
 ```
 
 `npm run whatsapp:smoke:meta` performs only the legacy read-only Meta credential check and does not qualify a release. Its former `--send` path is disabled. The staging E2E gate owns pre-production buyer-journey evidence; `npm run providers:canary` remains the separately approved exact-target operational-certification tool.

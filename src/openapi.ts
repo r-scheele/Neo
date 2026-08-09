@@ -72,7 +72,7 @@ function callbackResponses(options: { rateLimited?: boolean } = {}): Record<stri
 export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
   const serverUrl = apiUrl(env).replace(/\/$/, "");
   const documentationUrl = openApiDocumentationUrl(env);
-  const logoUrl = new URL("/assets/neo-logo.svg", docsUrl(env)).toString();
+  const logoUrl = new URL("/assets/brand/neo/neo-logo.png", docsUrl(env)).toString();
 
   return {
     openapi: "3.1.0",

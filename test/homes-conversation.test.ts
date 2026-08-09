@@ -1,0 +1,134 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { openTestDatabase, runMigrations } from "../src/db";
+import type { UploadStorage } from "../src/uploads";
+import { processHomesSupplyConversation } from "../src/verticals/homes/homes-conversation";
+import { mockWhatsAppProvider, type WhatsAppInboundWebhookEvent, type WhatsAppProvider } from "../src/whatsapp";
+
+test("MV-03 WhatsApp supply resumes one private draft and publishes only the reviewed version", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const objects = new Map<string, Buffer>();
+  const storage: UploadStorage = {
+    async get(key) { const value = objects.get(key); if (!value) throw new Error("missing"); return value; },
+    async put(key, file) { objects.set(key, file.data); },
+    async remove(key) { objects.delete(key); },
+  };
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x01]);
+  const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from("ftypisom00000000")]);
+  const provider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    async downloadMedia(media) {
+      return media.kind === "video"
+        ? { data: mp4, contentType: "video/mp4", fileName: "walkthrough.mp4" }
+        : { data: jpeg, contentType: "image/jpeg", fileName: "home.jpg" };
+    },
+  };
+  let sequence = 0;
+  const turn = async (event: Partial<WhatsAppInboundWebhookEvent>) => {
+    sequence += 1;
+    const full: WhatsAppInboundWebhookEvent = {
+      eventId: `event-${sequence}`,
+      providerMessageId: `wamid-${sequence}`,
+      fromPhoneNumber: "+2348000000051",
+      messageType: "text",
+      rawPayload: {},
+      ...event,
+    };
+    return await processHomesSupplyConversation(db, {
+      tenantId: "neo-homes",
+      conversationIdentity: "homes-primary:+2348000000051",
+      routeId: "homes-primary",
+      sourceEventId: full.eventId,
+      traceId: `trace-${sequence}`,
+      event: full,
+      provider,
+      uploadStorage: storage,
+      now: new Date(Date.UTC(2026, 7, 3, 10, sequence)).toISOString(),
+    });
+  };
+
+  try {
+    assert.match((await turn({ body: "I'm moving out of my apartment" })).message.body ?? "", /location/i);
+    assert.equal((await turn({ body: "Gwarinpa, Abuja" })).outcome, "homes_listing_progress");
+    assert.match((await turn({ body: "hello" })).message.body ?? "", /location/i);
+    assert.equal((await turn({ messageType: "location", location: { latitude: 9.0765, longitude: 7.3986 } })).outcome, "homes_listing_progress");
+    await turn({ body: "Two-bedroom flat" });
+    await turn({ body: "₦3.5m annual" });
+    await turn({ body: "Service charge ₦250,000 annual" });
+    await turn({ body: "2026-09-01" });
+    const interior = await turn({ messageType: "video", body: "walkthrough", media: { id: "media-walkthrough", kind: "video", mimeType: "video/mp4" } });
+    assert.match(interior.message.body ?? "", /exterior|surroundings/i);
+    const review = await turn({ messageType: "image", body: "outside", media: { id: "media-exterior", kind: "image", mimeType: "image/jpeg" } });
+    assert.equal(review.outcome, "homes_listing_review_ready");
+    assert.equal(review.message.messageType, "interactive");
+    assert.doesNotMatch(review.message.body ?? "", /9\.0765|7\.3986|media-walkthrough|homes\//);
+    const publishToken = review.message.interactive?.type === "button" ? review.message.interactive.buttons[0]?.id : undefined;
+    assert.ok(publishToken);
+
+    const stale = `${publishToken!.slice(0, -1)}${publishToken!.endsWith("0") ? "1" : "0"}`;
+    assert.equal((await turn({ messageType: "interactive", body: stale })).outcome, "homes_listing_confirmation_rejected");
+    const published = await turn({ messageType: "interactive", body: publishToken });
+    assert.equal(published.outcome, "homes_listing_published");
+    assert.equal((await turn({ messageType: "interactive", body: publishToken })).outcome, "homes_entry_clarification");
+
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listings"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_media"))?.count, 2);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_events WHERE event_type = 'listing_published'"))?.count, 1);
+    assert.equal(objects.size, 2);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test("MV-03 private media retries are idempotent and never bind across owners", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xdb]);
+  const storage: UploadStorage = { async get() { return jpeg; }, async put() {}, async remove() {} };
+  const provider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    async downloadMedia() { return { data: jpeg, contentType: "image/jpeg", fileName: "inside.jpg" }; },
+  };
+  const invoke = async (phone: string, sourceEventId: string, event: Partial<WhatsAppInboundWebhookEvent>) => await processHomesSupplyConversation(db, {
+    tenantId: "neo-homes",
+    conversationIdentity: `homes-primary:${phone}`,
+    routeId: "homes-primary",
+    sourceEventId,
+    traceId: `trace:${sourceEventId}`,
+    event: { eventId: sourceEventId, providerMessageId: sourceEventId, fromPhoneNumber: phone, messageType: "text", rawPayload: {}, ...event },
+    provider,
+    uploadStorage: storage,
+    now: "2026-08-03T12:00:00.000Z",
+  });
+  try {
+    const owner = "+2348000000052";
+    await invoke(owner, "owner-start", { body: "I'm moving out" });
+    await invoke(owner, "owner-area", { body: "Wuse 2, Abuja" });
+    await invoke(owner, "owner-location", { messageType: "location", location: { latitude: 9.08, longitude: 7.48 } });
+    await invoke(owner, "owner-type", { body: "Studio" });
+    await invoke(owner, "owner-rent", { body: "₦500,000 monthly" });
+    await invoke(owner, "owner-fees", { body: "No fees" });
+    await invoke(owner, "owner-date", { body: "2026-10-01" });
+    const mediaEvent = { messageType: "image" as const, media: { id: "shared-media-id", kind: "image" as const }, body: "inside" };
+    await invoke(owner, "owner-media", mediaEvent);
+    await invoke(owner, "owner-media", mediaEvent);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_media"))?.count, 1);
+
+    const other = "+2348000000053";
+    await invoke(other, "other-start", { body: "I'm moving out" });
+    await invoke(other, "other-area", { body: "Wuse, Abuja" });
+    await invoke(other, "other-location", { messageType: "location", location: { latitude: 9.09, longitude: 7.49 } });
+    await invoke(other, "other-type", { body: "Studio" });
+    await invoke(other, "other-rent", { body: "₦500,000 monthly" });
+    await invoke(other, "other-fees", { body: "No fees" });
+    await invoke(other, "other-date", { body: "2026-10-01" });
+    assert.equal((await invoke(other, "other-media", mediaEvent)).outcome, "homes_listing_input_rejected");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_media"))?.count, 1);
+  } finally {
+    await db.close();
+  }
+});

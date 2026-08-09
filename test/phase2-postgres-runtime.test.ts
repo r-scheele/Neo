@@ -1073,7 +1073,7 @@ test("Meta Commerce catalogue sync and native mapping reads use the async-only d
 
     const first = await syncMetaCommerceCatalog(asyncOnly, {
       catalogId: "async-meta-catalog",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
       provider,
     });
     assert.deepEqual(first, { attempted: 2, synced: 2, failed: 0 });
@@ -1087,8 +1087,8 @@ test("Meta Commerce catalogue sync and native mapping reads use the async-only d
       availability: "in stock",
       condition: "new",
       price: "48000.00 NGN",
-      link: `https://shopwithneo.com/stores/${store.slug}`,
-      imageUrl: "https://shopwithneo.com/assets/structured-handbag.webp",
+      link: `https://shop.withneo.app/stores/${store.slug}`,
+      imageUrl: "https://shop.withneo.app/assets/structured-handbag.webp",
       brand: store.name,
       inventory: 4,
     });
@@ -1104,7 +1104,7 @@ test("Meta Commerce catalogue sync and native mapping reads use the async-only d
     assert.equal(await productVariantIdForRetailerId(asyncOnly, "other-catalog", variant.sku), undefined);
 
     assert.deepEqual(
-      await syncMetaCommerceCatalog(asyncOnly, { catalogId: "async-meta-catalog", appUrl: "https://shopwithneo.com", provider }),
+      await syncMetaCommerceCatalog(asyncOnly, { catalogId: "async-meta-catalog", appUrl: "https://shop.withneo.app", provider }),
       { attempted: 0, synced: 0, failed: 0 },
     );
     assert.equal(calls.length, 1);
@@ -1112,7 +1112,7 @@ test("Meta Commerce catalogue sync and native mapping reads use the async-only d
     await asyncOnly.execute("UPDATE product_variants SET price = $1, updated_at = $2 WHERE id = $3", [4_900_000, "2026-07-15T11:05:00.000Z", variant.id]);
     failProvider = true;
     assert.deepEqual(
-      await syncMetaCommerceCatalog(asyncOnly, { catalogId: "async-meta-catalog", appUrl: "https://shopwithneo.com", provider }),
+      await syncMetaCommerceCatalog(asyncOnly, { catalogId: "async-meta-catalog", appUrl: "https://shop.withneo.app", provider }),
       { attempted: 1, synced: 0, failed: 1 },
     );
     const failed = await metaCatalogItemForVariant(asyncOnly, variant.id, "async-meta-catalog");
@@ -1124,7 +1124,7 @@ test("Meta Commerce catalogue sync and native mapping reads use the async-only d
 
     failProvider = false;
     assert.deepEqual(
-      await syncMetaCommerceCatalog(asyncOnly, { catalogId: "async-meta-catalog", appUrl: "https://shopwithneo.com", provider }),
+      await syncMetaCommerceCatalog(asyncOnly, { catalogId: "async-meta-catalog", appUrl: "https://shop.withneo.app", provider }),
       { attempted: 1, synced: 1, failed: 0 },
     );
     assert.equal((await metaCatalogItemForVariant(asyncOnly, variant.id, "async-meta-catalog"))?.lastError, undefined);

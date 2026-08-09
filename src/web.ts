@@ -76,9 +76,10 @@ import {
 } from "./customers";
 import type { AppDatabase } from "./db";
 import { documentationResponseForPath } from "./documentation";
+import { isLegacyCommerceHostname, neoBrand, neoBrandForHostname, type NeoBrandHostnames } from "./brand";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "./domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "./disputes";
-import { apiUrl, applicationUrl, publicSiteUrl, type RuntimeEnv } from "./env";
+import { apiUrl, applicationUrl, docsUrl, neoCommerceSiteUrl, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "./env";
 import { assertClosedBetaPhoneAllowed } from "./closed-beta";
 import { groupDealPageByCode, joinGroupDeal, type GroupDealJoinResult, type GroupDealPage } from "./group-deals";
 import {
@@ -182,6 +183,7 @@ type BuyerOrderContinuation = {
 };
 
 type WebRequestContext = {
+  hostname?: string;
   contentType?: string;
   cookie?: string;
   uploadStorage?: UploadStorage;
@@ -250,12 +252,20 @@ type SellerWaitlistInput = {
 
 const OPS_ADMIN_ROLES: UserRole[] = ["ops_admin", "super_admin"];
 const CSRF_FIELD_NAME = "csrfToken";
-const NEO_LANDING_PAGE = readFileSync(new URL("../landing.html", import.meta.url), "utf8");
+const NEO_LANDING_PAGE = readFileSync(new URL("../landing-parent.html", import.meta.url), "utf8");
+const NEO_COMMERCE_LANDING_PAGE = readFileSync(new URL("../landing.html", import.meta.url), "utf8");
+const NEO_HOMES_LANDING_PAGE = `<!doctype html><html lang="en-NG"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Neo Homes is a private, consent-led home discovery experience in controlled qualification."><meta name="theme-color" content="#10a99a"><meta property="og:title" content="Neo Homes"><meta property="og:description" content="Private home discovery and introductions."><meta property="og:image" content="/assets/brand/homes/neo-homes-logo.png"><meta property="og:url" content="__NEO_HOMES_SITE_URL__"><link rel="canonical" href="__NEO_HOMES_SITE_URL__"><link rel="icon" type="image/png" href="/assets/brand/homes/neo-homes-mark.png"><title>Neo Homes | Controlled qualification</title><style>:root{font-family:Inter,ui-sans-serif,system-ui,sans-serif;color:#103a3a;background:#f4fcfa}*{box-sizing:border-box}body{margin:0}.wrap{width:min(900px,calc(100% - 36px));margin:auto;padding:28px 0 56px}.nav{display:flex;align-items:center;justify-content:space-between;gap:16px}.nav img{width:190px;height:86px;object-fit:contain}.nav a{color:#17675f;font-weight:800;text-decoration:none}.hero{display:grid;grid-template-columns:1fr .8fr;gap:38px;align-items:center;padding:86px 0}.hero h1{margin:10px 0 0;font-size:clamp(3rem,8vw,6rem);line-height:.9;letter-spacing:-.07em}.hero p{max-width:590px;color:#486b68;font-size:1.15rem;line-height:1.6}.hero>img{width:min(100%,360px);margin:auto;filter:drop-shadow(0 26px 35px rgba(9,141,127,.18))}.eyebrow{margin:0;color:#078b7c;font-size:.76rem;font-weight:900;letter-spacing:.14em;text-transform:uppercase}.notice{padding:23px;border:1px solid #bde8df;border-radius:18px;background:#e8faf5;color:#1a5953;line-height:1.6}.notice strong{color:#10443f}.footer{padding-top:25px;border-top:1px solid #cce7e2;color:#607a77;font-size:.88rem}@media(max-width:650px){.hero{grid-template-columns:1fr;padding:48px 0}.hero>img{order:-1;margin:0;width:240px}}</style></head><body><main class="wrap"><nav class="nav"><a href="__NEO_HOMES_SITE_URL__"><img src="/assets/brand/homes/neo-homes-logo.png" alt="Neo Homes"></a><a href="__NEO_PARENT_SITE_URL__">Neo</a></nav><section class="hero"><div><p class="eyebrow">Neo Homes</p><h1>Introductions with consent.</h1><p>Neo Homes is designed for private listings, relevant discovery, and mutual-consent introductions. It is still in controlled qualification.</p></div><img src="/assets/brand/homes/neo-homes-mark.png" alt=""></section><section class="notice"><strong>Not publicly available.</strong> Neo Homes has no public WhatsApp number, public listing route, or open onboarding. Its separate route, credentials, certification, and device evidence must be complete before any activation. <a href="__NEO_DOCS_URL__">Read the engineering guide</a>.</section><footer class="footer">© 2026 Neo Homes</footer></main></body></html>`;
 const SEED_CATALOGUE_ASSET_ROOT = resolve(fileURLToPath(new URL("../assets/seed/catalogue/", import.meta.url)));
 const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
-  ["/assets/neo-logo.png", { body: readFileSync(new URL("../assets/brand/neo-logo.png", import.meta.url)), contentType: "image/png" }],
-  ["/assets/neo-logo-mark.png", { body: readFileSync(new URL("../assets/brand/neo-logo-mark.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/neo-logo.png", { body: readFileSync(new URL("../assets/brand/neo/neo-logo.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/neo-logo-mark.png", { body: readFileSync(new URL("../assets/brand/neo/neo-mark.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/neo-logo.svg", { body: readFileSync(new URL("../assets/brand/neo-logo.svg", import.meta.url)), contentType: "image/svg+xml" }],
+  ["/assets/brand/neo/neo-logo.png", { body: readFileSync(new URL("../assets/brand/neo/neo-logo.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/brand/neo/neo-mark.png", { body: readFileSync(new URL("../assets/brand/neo/neo-mark.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/brand/commerce/neo-commerce-logo.png", { body: readFileSync(new URL("../assets/brand/commerce/neo-commerce-logo.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/brand/commerce/neo-commerce-mark.png", { body: readFileSync(new URL("../assets/brand/commerce/neo-commerce-mark.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/brand/homes/neo-homes-logo.png", { body: readFileSync(new URL("../assets/brand/homes/neo-homes-logo.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/brand/homes/neo-homes-mark.png", { body: readFileSync(new URL("../assets/brand/homes/neo-homes-mark.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/swagger-ui/swagger-ui.css", { body: readFileSync(new URL("../node_modules/swagger-ui-dist/swagger-ui.css", import.meta.url)), contentType: "text/css; charset=utf-8" }],
   ["/assets/swagger-ui/swagger-ui-bundle.js", { body: readFileSync(new URL("../node_modules/swagger-ui-dist/swagger-ui-bundle.js", import.meta.url)), contentType: "text/javascript; charset=utf-8" }],
   ["/assets/landing/buyer-entry.jpg", { body: readFileSync(new URL("../assets/landing/buyer-entry.jpg", import.meta.url)), contentType: "image/jpeg" }],
@@ -399,6 +409,15 @@ export async function webResponseForRequest(
   const url = new URL(requestUrl ?? "/", applicationUrl(env));
   const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
   const textBody = bodyText(rawBody);
+  const brandHosts = neoBrandHostnames(env);
+  const requestHostname = request?.hostname ?? url.hostname;
+
+  if (method === "GET" && isLegacyCommerceHostname(requestHostname, brandHosts)) {
+    return redirectResponse(new URL(`${url.pathname}${url.search}`, neoCommerceSiteUrl(env)).toString(), { "X-Robots-Tag": "noindex" }, 308);
+  }
+
+  if (method === "GET" && url.pathname === "/robots.txt") return textResponse(robotsText(env, requestHostname, brandHosts));
+  if (method === "GET" && url.pathname === "/sitemap.xml") return xmlResponse(sitemapXml(env, requestHostname, brandHosts));
 
   const publicAsset = method === "GET" ? PUBLIC_ASSETS.get(url.pathname) : undefined;
   if (publicAsset) {
@@ -416,7 +435,18 @@ export async function webResponseForRequest(
   }
 
   if (parts.length === 0 && method === "GET") {
-    return htmlResponse(NEO_LANDING_PAGE);
+    const brandId = neoBrandForHostname(requestHostname, brandHosts);
+    if (brandId === "commerce") return htmlResponse(commerceLandingPage(env));
+    if (brandId === "homes") return htmlResponse(homesLandingPage(env));
+    return htmlResponse(parentLandingPage(env));
+  }
+
+  if (method === "GET" && parts.length === 1 && parts[0] === "commerce") {
+    return htmlResponse(commerceLandingPage(env));
+  }
+
+  if (method === "GET" && parts.length === 1 && parts[0] === "homes") {
+    return htmlResponse(homesLandingPage(env));
   }
 
   if (method === "GET" && parts[0] === "docs") {
@@ -1056,6 +1086,9 @@ async function adminWebResponse(
       await sendAdminStepUpLink(db, env, challenge.phoneNumber, adminVerifyPath(challenge), challenge.id, request?.whatsappProvider);
       return { status: 202, contentType: "text/html; charset=utf-8", body: renderAdminStepUpSentPage(env, challenge.phoneNumber, adminVerifyPath(challenge)) };
     } catch (error) {
+      if (isUnlinkedClaimError(error)) {
+        return { status: 202, contentType: "text/html; charset=utf-8", body: renderAdminStepUpSentPage(env, "", "") };
+      }
       const message = error instanceof Error ? error.message : "Admin step-up failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminClaimPage(message) };
     }
@@ -1412,6 +1445,9 @@ async function sellerWebResponse(
       await sendSellerMagicLink(db, env, challenge.phoneNumber, sellerVerifyPath(challenge), challenge.id, injectedWhatsAppProvider);
       return { status: 202, contentType: "text/html; charset=utf-8", body: renderSellerMagicLinkSentPage(env, challenge.phoneNumber, sellerVerifyPath(challenge)) };
     } catch (error) {
+      if (isUnlinkedClaimError(error)) {
+        return { status: 202, contentType: "text/html; charset=utf-8", body: renderSellerMagicLinkSentPage(env, "", "") };
+      }
       const message = error instanceof Error ? error.message : "Seller claim failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerClaimPage(message) };
     }
@@ -1865,8 +1901,11 @@ async function creatorWebResponse(db: AppDatabase, env: RuntimeEnv, method: stri
       const phoneNumber = requiredPhone(new URLSearchParams(rawBody).get("phoneNumber") ?? undefined);
       const challenge = await createCreatorAuthChallenge(db, phoneNumber);
       await sendCreatorMagicLink(db, env, challenge.phoneNumber, creatorVerifyPath(challenge), challenge.id, request?.whatsappProvider);
-      return { status: 202, contentType: "text/html; charset=utf-8", body: pageShell("Check WhatsApp", `<main><p class="eyebrow">Creator access</p><h1>Check WhatsApp</h1><p>A secure creator payout link was sent to ${escapeHtml(challenge.phoneNumber)}.</p></main>`) };
+      return { status: 202, contentType: "text/html; charset=utf-8", body: renderCreatorClaimAcceptedPage() };
     } catch (error) {
+      if (isUnlinkedClaimError(error)) {
+        return { status: 202, contentType: "text/html; charset=utf-8", body: renderCreatorClaimAcceptedPage() };
+      }
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderCreatorClaimPage(error instanceof Error ? error.message : "Creator claim failed.") };
     }
   }
@@ -2005,6 +2044,10 @@ function renderSellerPayoutVerificationPage(page: { merchant: MerchantRecord; at
 
 function renderCreatorClaimPage(error?: string): string {
   return pageShell("Creator payout access", `<main><p class="eyebrow">Creator access</p><h1>Open creator payout setup</h1><p class="lede">We send a one-time link to the WhatsApp number already tied to the creator profile.</p>${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}<form class="checkout-form" method="post" action="/creator/claim"><label>WhatsApp number <input name="phoneNumber" autocomplete="tel" required></label><button class="primary" type="submit">Send secure link</button></form></main>`);
+}
+
+function renderCreatorClaimAcceptedPage(): string {
+  return pageShell("Check WhatsApp", `<main><p class="eyebrow">Creator access</p><h1>Check WhatsApp</h1><p>If that phone is linked to a creator profile, a short-lived payout setup link will arrive in WhatsApp.</p></main>`);
 }
 
 function renderCreatorPayoutVerificationPage(page: { creator: CreatorRecord; attempt?: PayoutVerificationAttempt; eligibility?: PayoutEligibilityRecord; recipient?: PayoutRecipientRecord; sandboxPayouts?: boolean }, error?: string, csrfToken?: string): string {
@@ -2248,9 +2291,7 @@ export function renderSellerClaimPage(error?: string): string {
   );
 }
 
-export function renderSellerMagicLinkSentPage(env: RuntimeEnv, phoneNumber: string, verifyPath: string): string {
-  const localLink = env.APP_ENV === "production" ? "" : `<p class="muted">Local test link: <a href="${escapeAttr(verifyPath)}">Open dashboard magic link</a></p>`;
-
+export function renderSellerMagicLinkSentPage(_env: RuntimeEnv, _phoneNumber: string, _verifyPath: string): string {
   return pageShell(
     "Seller magic link sent",
     `
@@ -2258,11 +2299,10 @@ export function renderSellerMagicLinkSentPage(env: RuntimeEnv, phoneNumber: stri
         <section class="store-head">
           <p class="eyebrow">Check WhatsApp</p>
           <h1>Magic link sent</h1>
-          <p class="lede">We sent a seller dashboard sign-in link to ${escapeHtml(phoneNumber)}. The link expires soon and opens only your merchant workspace.</p>
+          <p class="lede">If that phone is linked to a seller workspace, a short-lived dashboard sign-in link will arrive in WhatsApp.</p>
           <div class="actions">
             <a class="primary" href="/seller">Back to seller dashboard</a>
           </div>
-          ${localLink}
         </section>
       </main>
     `,
@@ -2291,9 +2331,7 @@ export function renderAdminClaimPage(error?: string): string {
   );
 }
 
-export function renderAdminStepUpSentPage(env: RuntimeEnv, phoneNumber: string, verifyPath: string): string {
-  const localLink = env.APP_ENV === "production" ? "" : `<p class="muted">Local test link: <a href="${escapeAttr(verifyPath)}">Open admin step-up link</a></p>`;
-
+export function renderAdminStepUpSentPage(_env: RuntimeEnv, _phoneNumber: string, _verifyPath: string): string {
   return pageShell(
     "Admin step-up sent",
     `
@@ -2301,11 +2339,10 @@ export function renderAdminStepUpSentPage(env: RuntimeEnv, phoneNumber: string, 
         <section class="store-head">
           <p class="eyebrow">Check WhatsApp</p>
           <h1>Step-up link sent</h1>
-          <p class="lede">We sent an admin access link to ${escapeHtml(phoneNumber)}. It is short-lived and only opens the operations workspace.</p>
+          <p class="lede">If that phone has admin access, a short-lived operations link will arrive in WhatsApp.</p>
           <div class="actions">
             <a class="primary" href="/admin">Back to admin</a>
           </div>
-          ${localLink}
         </section>
       </main>
     `,
@@ -3888,6 +3925,10 @@ function parseSellerClaimForm(rawBody: string): { phoneNumber: string } {
   };
 }
 
+function isUnlinkedClaimError(error: unknown): boolean {
+  return error instanceof Error && /^No (?:seller merchant|admin user|creator profile) is linked to that WhatsApp phone\.$/.test(error.message);
+}
+
 function parseBuyerOrderClaimForm(rawBody: string): { phoneNumber: string } {
   const form = new URLSearchParams(rawBody);
   return {
@@ -5442,21 +5483,85 @@ function formatRating(rating: number | undefined): string {
   return (rating ?? 0).toFixed(1);
 }
 
-function pageShell(title: string, body: string): string {
+function commerceLandingPage(env: RuntimeEnv): string {
+  const commerce = neoBrand("commerce");
+  const phone = env.PUBLIC_WHATSAPP_PHONE_NUMBER?.replace(/\D/g, "");
+  const url = phone ? `https://wa.me/${phone}` : "/commerce#availability";
+  const page = NEO_COMMERCE_LANDING_PAGE
+    .replaceAll("__COMMERCE_WHATSAPP_URL__", url)
+    .replaceAll("__NEO_COMMERCE_SITE_URL__", neoCommerceSiteUrl(env))
+    .replaceAll("__NEO_DOCS_URL__", docsUrl(env))
+    .replaceAll("/assets/neo-logo.svg", commerce.markPath)
+    .replaceAll("<span>Neo</span>", "<span>Neo Commerce</span>");
+  return phone ? page : page.replace(/\/commerce#availability\?text=[^"]*/g, "/commerce#availability");
+}
+
+function parentLandingPage(env: RuntimeEnv): string {
+  return NEO_LANDING_PAGE
+    .replaceAll("__NEO_PARENT_SITE_URL__", neoParentSiteUrl(env))
+    .replaceAll("__NEO_COMMERCE_SITE_URL__", neoCommerceSiteUrl(env))
+    .replaceAll("__NEO_HOMES_SITE_URL__", neoHomesSiteUrl(env))
+    .replaceAll("__NEO_DOCS_URL__", docsUrl(env));
+}
+
+function homesLandingPage(env: RuntimeEnv): string {
+  return NEO_HOMES_LANDING_PAGE
+    .replaceAll("__NEO_PARENT_SITE_URL__", neoParentSiteUrl(env))
+    .replaceAll("__NEO_HOMES_SITE_URL__", neoHomesSiteUrl(env))
+    .replaceAll("__NEO_DOCS_URL__", docsUrl(env));
+}
+
+function neoBrandHostnames(env: RuntimeEnv): NeoBrandHostnames {
+  return {
+    parent: new URL(neoParentSiteUrl(env)).hostname,
+    commerce: new URL(neoCommerceSiteUrl(env)).hostname,
+    homes: new URL(neoHomesSiteUrl(env)).hostname,
+    legacyCommerce: neoLegacyCommerceSiteUrl(env) ? new URL(neoLegacyCommerceSiteUrl(env)!).hostname : undefined,
+  };
+}
+
+function seoOrigin(env: RuntimeEnv, hostname: string | undefined, hosts: NeoBrandHostnames): string {
+  switch (neoBrandForHostname(hostname, hosts)) {
+    case "commerce": return neoCommerceSiteUrl(env);
+    case "homes": return neoHomesSiteUrl(env);
+    default: return neoParentSiteUrl(env);
+  }
+}
+
+function robotsText(env: RuntimeEnv, hostname: string | undefined, hosts: NeoBrandHostnames): string {
+  const origin = seoOrigin(env, hostname, hosts);
+  return `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`;
+}
+
+function sitemapXml(env: RuntimeEnv, hostname: string | undefined, hosts: NeoBrandHostnames): string {
+  const origin = seoOrigin(env, hostname, hosts);
+  const brand = neoBrandForHostname(hostname, hosts);
+  const paths = brand === "homes" ? ["/"] : ["/", "/privacy", "/terms", "/data-deletion"];
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${paths.map((path) => `<url><loc>${escapeHtml(new URL(path, `${origin}/`).toString())}</loc></url>`).join("")}</urlset>\n`;
+}
+
+function pageShell(title: string, body: string, brandId: "neo" | "commerce" = "commerce"): string {
+  const brand = neoBrand(brandId);
+  const description = `${brand.name}: ${title}`;
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${escapeHtml(title)}</title>
-  <link rel="icon" type="image/svg+xml" href="/assets/neo-logo.svg">
+  <meta name="description" content="${escapeAttr(description)}">
+  <meta property="og:title" content="${escapeAttr(brand.name)}">
+  <meta property="og:description" content="${escapeAttr(description)}">
+  <meta property="og:image" content="${brand.logoPath}">
+  <title>${escapeHtml(`${brand.name} | ${title}`)}</title>
+  <meta name="theme-color" content="${brand.themeColor}">
+  <link rel="icon" type="image/png" href="${brand.markPath}">
   <style>
     :root { color-scheme: light; --ink: #17211c; --muted: #5d665f; --line: #dfe5dd; --paper: #fbfcf8; --panel: #ffffff; --trust: #176b45; --sun: #b86b10; --soft: #eef4ef; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--ink); background: var(--paper); }
     .site-brand { width: min(1120px, 100%); margin: 0 auto; padding: 14px 16px 0; }
     .site-brand a { display: inline-flex; align-items: center; color: var(--ink); text-decoration: none; }
-    .neo-mark { width: 42px; height: 42px; overflow: hidden; border-radius: 50%; background: transparent; }
+    .neo-mark { width: 42px; height: 42px; overflow: hidden; border-radius: 8px; background: transparent; }
     .neo-mark img { width: 100%; height: 100%; object-fit: contain; }
     main { width: min(1120px, 100%); margin: 0 auto; padding: 16px; }
     h1, h2, p { margin: 0; }
@@ -5597,9 +5702,9 @@ function pageShell(title: string, body: string): string {
   </style>
 </head>
 <body>
-<header class="site-brand"><a href="/" aria-label="Neo home"><span class="neo-mark"><img src="/assets/neo-logo.svg" alt=""></span></a></header>
+<header class="site-brand"><a href="${brand.landingPath}" aria-label="${escapeAttr(brand.name)} home"><span class="neo-mark"><img src="${brand.markPath}" alt="${escapeAttr(brand.name)}"></span></a></header>
 ${body}
-<footer class="site-footer"><span>Neo</span><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></footer>
+<footer class="site-footer"><span>${escapeHtml(brand.name)}</span><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></footer>
 </body>
 </html>`;
 }
@@ -5626,6 +5731,7 @@ export function renderPrivacyPolicyPage(): string {
       <section><h2>Your choices and rights</h2><p>You may ask to access, correct, object to processing of, or delete your personal information. You may also withdraw optional marketing consent. Start a request using the instructions on our <a href="/data-deletion">data deletion page</a>. Some transaction or security records may be retained where the law requires or permits it.</p></section>
       <section><h2>Changes</h2><p>We may update this notice as Neo and its providers change. The effective date above identifies the current version.</p></section>
     </main>`,
+    "neo",
   );
 }
 
@@ -5643,6 +5749,7 @@ export function renderTermsPage(): string {
       <section><h2>Availability and liability</h2><p>Neo depends on third-party messaging, payment, hosting, storage, and delivery services. We work to keep the service reliable but cannot promise uninterrupted availability. Nothing in these terms removes rights or liabilities that cannot legally be excluded.</p></section>
       <section><h2>Privacy and changes</h2><p>Our <a href="/privacy">Privacy Policy</a> explains our data practices. We may update these terms as Neo changes and will identify the current version by its effective date.</p></section>
     </main>`,
+    "neo",
   );
 }
 
@@ -5662,6 +5769,7 @@ export function renderDataDeletionPage(): string {
       <section><h2>What happens next</h2><p>Neo will assess every required deletion and de-identification category after verification. Your request stays in progress or visibly blocked until every required postcondition is proved; Neo does not label a partial cleanup complete. We normally review requests within 30 days. We may retain limited transaction, dispute, fraud-prevention, audit, or legal records where required or permitted by law. Information held independently by Meta, payment providers, sellers, or other providers is governed by their own deletion processes.</p></section>
       <section><h2>Need another privacy request?</h2><p>Use the same verified WhatsApp conversation to request access or correction, object to processing, or withdraw optional marketing consent.</p></section>
     </main>`,
+    "neo",
   );
 }
 
@@ -5669,9 +5777,17 @@ function htmlResponse(body: string): WebResponse {
   return { status: 200, contentType: "text/html; charset=utf-8", body };
 }
 
-function redirectResponse(location: string, headers: Record<string, string> = {}): WebResponse {
+function textResponse(body: string): WebResponse {
+  return { status: 200, contentType: "text/plain; charset=utf-8", body };
+}
+
+function xmlResponse(body: string): WebResponse {
+  return { status: 200, contentType: "application/xml; charset=utf-8", body };
+}
+
+function redirectResponse(location: string, headers: Record<string, string> = {}, status = 303): WebResponse {
   return {
-    status: 303,
+    status,
     contentType: "text/html; charset=utf-8",
     headers: { Location: location, ...headers },
     body: pageShell("Redirecting", `<main><p class="empty">Redirecting to <a href="${escapeAttr(location)}">${escapeHtml(location)}</a>.</p></main>`),

@@ -71,7 +71,7 @@ test("rejects every changed candidate and CI dimension", async (t) => {
     ["release", (target) => { target.release = "neo-app@different"; }],
     ["commit", (target) => { target.commitSha = "c".repeat(40); }],
     ["image", (target) => { target.imageDigest = `sha256:${"d".repeat(64)}`; }],
-    ["endpoint", (target) => { target.endpointOrigin = "https://other-staging.shopwithneo.com"; }],
+    ["endpoint", (target) => { target.endpointOrigin = "https://other-staging.withneo.app"; }],
     ["staging artifact", (target) => { target.stagingQualificationEvidenceSha256 = "e".repeat(64); }],
     ["Flow asset", (target) => { target.flowAssetSha256 = "1".repeat(64); }],
     ["scenario manifest", (target) => { target.scenariosSha256 = "2".repeat(64); }],

@@ -31,6 +31,8 @@ A public claim is ready only when its complete path is implemented, reachable, a
 
 ## Do not market as working yet
 
+Do not advertise a Neo Homes WhatsApp number or imply that Homes is reachable. A dedicated number has been attached but is still unverified and pending; the route is disabled and no sender credential, provider asset, deployment, or qualification evidence exists.
+
 Do not currently promise automatic receipt matching, nearby/geospatial seller discovery, reliable live delivery ETAs, negotiation, saved size history, automatic reordering, low-stock alerts, status/caption/poster generation, broadcast campaigns, customer notes, business insights and sales reports, expense tracking, supplier discovery, buyer-request feeds, trust scores, shared wishlists, gift purchasing, automatic post-purchase follow-up, live logistics dispatch, live payout transfer execution, or fully automatic catalogue drafting. These remain partial, disabled, uncertified, or unimplemented paths in the current repo.
 
 Roadmap placement does not make a claim marketable. Payout/refund execution is implemented behind disabled Phase 3B kill switches, while live-provider certification and continuous financial reconciliation remain Phase 4 gates; assisted photo/voice catalogue drafting, low-stock alerts, seller analytics, broadcasts/templates/consent, and monetization belong to Phase 5; wishlists, gifts, negotiation, supplier discovery, and geospatial discovery belong to Phase 6. Keep each item in future-tense language until its complete path, failure handling, and end-to-end gate pass.

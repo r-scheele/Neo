@@ -50,7 +50,7 @@ Each check needs a safe observation timestamp and a concise result, trace ID, pr
     "provider": "paystack",
     "adapterVersion": "paystack:payments-v1",
     "credentialVersion": "paystack-2026-07-a",
-    "callbackUrl": "https://api.shopwithneo.com/webhooks/paystack"
+    "callbackUrl": "https://api.withneo.app/webhooks/paystack"
   },
   "startedAt": "2026-07-15T10:00:00.000Z",
   "completedAt": "2026-07-15T10:15:00.000Z",
@@ -219,7 +219,7 @@ Inspect immutable history:
 
 ```sh
 npm run providers:certify -- status production-lagos-1
-curl -fsS https://api.shopwithneo.com/health/providers
+curl -fsS https://api.withneo.app/health/providers
 ```
 
 The health route exposes only capability, provider, whether certification is required, current validity, and expiry. It does not expose credential versions or evidence.

@@ -91,7 +91,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "seller-journey",
         title: "A seller's journey",
-        body: `<ol><li>The seller chooses <strong>Sell on Neo</strong> in WhatsApp.</li><li>They start a new shop. When the Meta shop connection is switched on, an existing seller can choose to connect that shop instead.</li><li>They add products and decide when each product is ready to be published.</li><li>When a paid order arrives, the seller reviews it before accepting it.</li><li>The seller prepares the order and keeps its delivery status up to date.</li><li>They can return later to see products, orders, customers, earnings, and payout updates.</li></ol><p>Private setup, identity checks, and screens with many records open on a secure web page. Short everyday jobs stay in WhatsApp.</p>`,
+        body: `<ol><li>The seller chooses <strong>Sell on Neo Commerce</strong> in WhatsApp.</li><li>They start a new shop. When the Meta shop connection is switched on, an existing seller can choose to connect that shop instead.</li><li>They add products and decide when each product is ready to be published.</li><li>When a paid order arrives, the seller reviews it before accepting it.</li><li>The seller prepares the order and keeps its delivery status up to date.</li><li>They can return later to see products, orders, customers, earnings, and payout updates.</li></ol><p>Private setup, identity checks, and screens with many records open on a secure web page. Short everyday jobs stay in WhatsApp.</p>`,
       },
       {
         id: "other-people",
@@ -190,7 +190,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "hosts",
         title: "Host routing",
-        body: `<table><thead><tr><th>Origin</th><th>Purpose</th></tr></thead><tbody><tr><td><code>shopwithneo.com</code></td><td>Marketing, legal pages, and early access.</td></tr><tr><td><code>app.shopwithneo.com</code></td><td>Protected buyer, seller, creator, and operations pages.</td></tr><tr><td><code>api.shopwithneo.com</code></td><td>Provider callbacks, liveness, readiness, and safe health summaries.</td></tr><tr><td><code>docs.shopwithneo.com</code></td><td>This public engineering and operations guide.</td></tr></tbody></table><p>All four origins can route to one container. In production, specialized origins are derived from the public origin when a deployment console leaves them equal. Explicit distinct origins win. Local development remains one-origin and exposes documentation under <code>/docs</code>.</p>`,
+        body: `<table><thead><tr><th>Origin</th><th>Purpose</th></tr></thead><tbody><tr><td><code>withneo.app</code></td><td>Neo parent, shared navigation, and legal pages.</td></tr><tr><td><code>shop.withneo.app</code></td><td>Neo Commerce marketing and commerce legal pages.</td></tr><tr><td><code>homes.withneo.app</code></td><td>Neo Homes public-information page only; it stays unavailable until its separate route qualifies.</td></tr><tr><td><code>app.withneo.app</code></td><td>Protected buyer, seller, creator, and operations pages.</td></tr><tr><td><code>api.withneo.app</code></td><td>Provider callbacks, liveness, readiness, and safe health summaries.</td></tr><tr><td><code>docs.withneo.app</code></td><td>This public engineering and operations guide.</td></tr></tbody></table><p>All origins can route to one container. In production, specialized origins are derived from the public origin when a deployment console leaves them equal. Explicit distinct origins win. The legacy <code>shopwithneo.com</code> host permanently redirects only after the candidate route, DNS, and certificate are healthy. Local development remains one-origin and exposes documentation under <code>/docs</code>.</p>`,
       },
       {
         id: "health-shutdown",
@@ -724,7 +724,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "deployment",
         title: "Deployment topology",
-        body: `${diagram(["flowchart TB", "  Internet --> Proxy[Coolify HTTPS proxy]", "  Proxy --> Public[shopwithneo.com]", "  Proxy --> App[app.shopwithneo.com]", "  Proxy --> API[api.shopwithneo.com]", "  Proxy --> Docs[docs.shopwithneo.com]", "  Public --> Container[Neo Node 24 container]", "  App --> Container", "  API --> Container", "  Docs --> Container", "  Container --> PG[(Managed PostgreSQL)]", "  Container --> Object[Private object storage]", "  Container --> Providers[Certified provider adapters]"].join("\n"))}<p>The root Docker image runs as a non-root user, exposes port 3000, and uses <code>/ready</code> for health. All product hostnames may route to the same container.</p>`,
+        body: `${diagram(["flowchart TB", "  Internet --> Proxy[Coolify HTTPS proxy]", "  Proxy --> Parent[withneo.app]", "  Proxy --> Commerce[shop.withneo.app]", "  Proxy --> Homes[homes.withneo.app]", "  Proxy --> App[app.withneo.app]", "  Proxy --> API[api.withneo.app]", "  Proxy --> Docs[docs.withneo.app]", "  Parent --> Container[Neo Node 24 container]", "  Commerce --> Container", "  Homes --> Container", "  App --> Container", "  API --> Container", "  Docs --> Container", "  Container --> PG[(Managed PostgreSQL)]", "  Container --> Object[Private object storage]", "  Container --> Providers[Certified provider adapters]"].join("\n"))}<p>The root Docker image runs as a non-root user, exposes port 3000, and uses <code>/ready</code> for health. All product hostnames may route to the same container. The Homes experience stays unavailable until its distinct route qualifies.</p>`,
       },
       {
         id: "release-sequence",
@@ -892,8 +892,11 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="${escapeAttr(description)}">
   <meta name="theme-color" content="#0f6b4f">
+  <meta property="og:title" content="${escapeAttr(title)}">
+  <meta property="og:description" content="${escapeAttr(description)}">
+  <meta property="og:image" content="/assets/brand/neo/neo-logo.png">
   <link rel="canonical" href="${escapeAttr(canonical)}">
-  <link rel="icon" type="image/svg+xml" href="/assets/neo-logo.svg">
+  <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
   ${swaggerHead}
   <title>${escapeHtml(title)}</title>
   <style>${documentationStyles()}.brand-mark{width:40px;height:40px;border-radius:0;background:transparent}.brand-mark img{display:block;width:40px;height:40px;filter:none}.swagger-shell{margin-top:18px;overflow:hidden;border:1px solid #d8e3dd;border-radius:18px;background:#fff}.swagger-loading{padding:22px}.swagger-ui{font-family:Inter,ui-sans-serif,system-ui;color:#10251d}.swagger-ui .info{margin:24px 0}.swagger-ui .info .title,.swagger-ui .opblock-tag{font-family:Inter,ui-sans-serif,system-ui;color:#10251d}.swagger-ui .scheme-container{display:none}.swagger-ui .auth-wrapper,.swagger-ui .authorization__btn,.swagger-ui .try-out{display:none!important}.swagger-ui .opblock.opblock-get{border-color:#0f6b4f;background:rgba(15,107,79,.06)}.swagger-ui .opblock.opblock-post{border-color:#d39d23;background:rgba(211,157,35,.07)}.swagger-ui .btn{border-radius:8px}.swagger-ui .model-box{background:#f6f8f7}</style>
@@ -901,7 +904,7 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
 <body>
   <a class="skip-link" href="#docs-content">Skip to content</a>
   <header class="docs-header">
-    <a class="docs-brand" href="${escapeAttr(documentationPath(env))}" aria-label="Neo guide home"><span class="brand-mark"><img src="/assets/neo-logo.svg" alt=""></span><span>Neo <small>Guide</small></span></a>
+    <a class="docs-brand" href="${escapeAttr(documentationPath(env))}" aria-label="Neo guide home"><span class="brand-mark"><img src="/assets/brand/neo/neo-mark.png" alt=""></span><span>Neo <small>Guide</small></span></a>
     <div class="header-actions"><button class="search-button" type="button" data-open-search aria-keyshortcuts="/">Search <kbd>/</kbd></button><button class="nav-button" type="button" data-toggle-nav aria-expanded="false" aria-controls="docs-navigation">Menu</button><a href="${escapeAttr(publicSiteUrl(env))}">Neo home</a></div>
   </header>
   <div class="docs-shell">

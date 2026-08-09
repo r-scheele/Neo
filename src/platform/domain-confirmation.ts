@@ -102,7 +102,7 @@ export async function createDomainConfirmation<TDomain extends string, TAction e
     throw error;
   }
   const confirmation = await getDomainConfirmation(db, registration, { tenantId: input.tenantId, id });
-  return { confirmation, token: confirmationToken(confirmation) };
+  return { confirmation, token: domainConfirmationToken(confirmation) };
 }
 
 export async function claimDomainConfirmation<TDomain extends string, TAction extends string, TPayload>(
@@ -176,7 +176,45 @@ export async function getDomainConfirmation<TDomain extends string, TAction exte
   };
 }
 
-function confirmationToken(confirmation: PlatformConfirmation): string {
+export async function findOpenDomainConfirmation<TDomain extends string, TAction extends string, TPayload>(
+  db: AppDatabase,
+  registration: DomainConfirmationRegistration<TDomain, TAction, TPayload>,
+  input: { tenantId: string; actorId: string; subjectId: string; sessionId: string; actionType: TAction },
+): Promise<{ confirmation: PlatformConfirmation<TDomain, TAction, TPayload>; token: string } | undefined> {
+  const row = await db.queryOne<{ id: string }>(
+    `SELECT id FROM platform_pending_confirmations
+     WHERE tenant_id = $1 AND domain = $2 AND actor_id = $3 AND subject_id = $4 AND session_id = $5
+       AND action_type = $6 AND status = 'awaiting_confirmation'
+     ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [input.tenantId, registration.domain, input.actorId, input.subjectId, input.sessionId, input.actionType],
+  );
+  if (!row) return undefined;
+  const confirmation = await getDomainConfirmation(db, registration, { tenantId: input.tenantId, id: row.id });
+  return { confirmation, token: domainConfirmationToken(confirmation) };
+}
+
+export async function cancelDomainConfirmation<TDomain extends string, TAction extends string, TPayload>(
+  db: AppDatabase,
+  registration: DomainConfirmationRegistration<TDomain, TAction, TPayload>,
+  input: { tenantId: string; token: string; actorId: string; subjectId: string; sessionId: string; now?: string },
+): Promise<PlatformConfirmation<TDomain, TAction, TPayload>> {
+  const parsed = parseConfirmationToken(input.token);
+  if (!parsed || parsed.domain !== registration.domain) throw new PlatformDomainConfirmationError("invalid_token", "Confirmation token is invalid.");
+  const current = await getDomainConfirmation(db, registration, { tenantId: input.tenantId, id: parsed.id });
+  if (current.actorId !== input.actorId || current.subjectId !== input.subjectId || current.sessionId !== input.sessionId
+    || current.actionType !== parsed.actionType || !safeEqual(current.payloadDigest, parsed.payloadDigest)) {
+    throw new PlatformDomainConfirmationError("binding_mismatch", "Confirmation does not match the exact actor, subject, session, action, and payload.");
+  }
+  if (current.status !== "awaiting_confirmation") throw new PlatformDomainConfirmationError("not_open", "Confirmation is no longer open.");
+  const changed = await db.execute(
+    "UPDATE platform_pending_confirmations SET status = 'cancelled', updated_at = $1 WHERE id = $2 AND tenant_id = $3 AND domain = $4 AND status = 'awaiting_confirmation'",
+    [input.now ?? new Date().toISOString(), current.id, input.tenantId, registration.domain],
+  );
+  if (Number(changed.changes) !== 1) throw new PlatformDomainConfirmationError("not_open", "Confirmation is no longer open.");
+  return await getDomainConfirmation(db, registration, { tenantId: input.tenantId, id: current.id });
+}
+
+export function domainConfirmationToken(confirmation: PlatformConfirmation): string {
   return `confirm:${confirmation.domain}:${confirmation.actionType}:${confirmation.id}:${confirmation.payloadDigest}`;
 }
 

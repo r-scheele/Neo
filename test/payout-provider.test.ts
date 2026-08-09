@@ -20,14 +20,14 @@ test("Paystack payout adapter creates a verified recipient and keeps queued tran
   try {
     const provider = createPaystackPayoutProvider({ secretKey: "sk_live_test", baseUrl: "https://paystack.example" });
     const started = await provider.startHostedVerification({
-      callbackUrl: "https://api.shopwithneo.com/seller/payout-verification/callback",
+      callbackUrl: "https://api.withneo.app/seller/payout-verification/callback",
       idempotencyKey: "verification-1",
       ownerId: "merchant-1",
       ownerType: "merchant",
       destination: { accountName: "NEO SELLER", accountNumber: "0123456789", bankCode: "058", bankName: "Test Bank" },
     });
     assert.equal(started.providerReference, "RCP_verified");
-    assert.equal(new URL(started.hostedUrl).origin, "https://api.shopwithneo.com");
+    assert.equal(new URL(started.hostedUrl).origin, "https://api.withneo.app");
     assert.deepEqual(await provider.getHostedVerification({ ownerId: "merchant-1", ownerType: "merchant", providerReference: started.providerReference }), {
       status: "approved", accountName: "NEO SELLER", accountNumberLast4: "6789", bankName: "Test Bank", recipientReference: "RCP_verified",
     });

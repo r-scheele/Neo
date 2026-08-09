@@ -10,7 +10,7 @@ Example:
 
 Meta sends a signed webhook to Neo.
 
-The HTTP boundary verifies the request, normalizes and redacts the payload, and writes an inbox event before returning success to Meta. Planning does not happen inside the webhook response.
+The HTTP boundary verifies the request, accepts only a bounded safe request ID or creates one, resolves the signed receiving WABA and `phone_number_id` to one enabled vertical route, normalizes and redacts the payload, and writes an inbox event before returning success to Meta. The request ID is returned in `x-request-id`, appears in structured HTTP logs, and becomes the durable lifecycle trace at the inbox/queue handoff. It never contains payload text, credentials, phone numbers, addresses, coordinates, or private evidence. An unknown or disabled number is rejected before durable receipt. Planning does not happen inside the webhook response.
 
 ```mermaid
 sequenceDiagram
@@ -20,7 +20,7 @@ sequenceDiagram
     participant W as Worker
 
     M->>H: Signed webhook
-    H->>H: Verify, normalize, redact
+    H->>H: Verify, route, normalize, redact
     H->>DB: Insert inbox event
     DB-->>H: Committed or duplicate
     H-->>M: HTTP 200
@@ -33,7 +33,9 @@ Why this matters: OpenAI or another downstream dependency can be slow or unavail
 
 ## 2. Serialize the conversation
 
-The worker claims the inbox event and resolves the conversation identity from the canonical phone number.
+The worker claims the inbox event and resolves the conversation identity from the route ID plus canonical sender phone number. This prevents the same person using two Neo numbers from sharing one vertical conversation lock or checkpoint.
+
+The selected route also follows every outbound command. The worker resolves the route-specific provider credential and exact receiving `phone_number_id`; if either binding is absent, it sends nothing. Delivery lifecycle events include the non-secret route ID, while health and release evidence expose only hashes of Meta account, phone-number, and display-number identifiers.
 
 Neo processes one conversation in order. PostgreSQL advisory locks and state versions prevent two workers from safely believing they both own the same turn. Provider sequence and occurrence metadata identify late messages.
 
@@ -52,7 +54,7 @@ The worker wraps the event in a versioned Platform turn envelope:
 - contract version;
 - payload.
 
-The Platform composition root dispatches the turn to the registered `commerce` module. Unknown domains or mismatched contract versions fail before business handling.
+The Platform composition root dispatches the turn to the module named by the durable route. Commerce is the existing production product path. The default-off Homes runtime handles its resumable listing, search, matching, interest, and introduction flow only when the exact Homes route and Homes-specific beta gates pass. Unknown domains, mismatched contracts, disabled Homes flags, or a Commerce route carrying Homes intent fail before any Homes business write.
 
 This boundary prevents a channel branch from silently choosing a different runtime contract.
 

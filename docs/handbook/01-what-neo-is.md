@@ -1,6 +1,6 @@
 # 1. What Neo is
 
-Neo is a conversational commerce platform. It helps buyers and sellers complete a trusted transaction inside the communication channel they already use: WhatsApp.
+Neo is the parent brand for distinct products. Neo Commerce is the conversational commerce product: it helps buyers and sellers complete a trusted transaction inside the communication channel they already use, WhatsApp. Neo Homes is a separately branded, default-off product for private home discovery and mutual-consent introductions; it is not a public extension of the Commerce number.
 
 ## The problem Neo solves
 

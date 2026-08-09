@@ -10,10 +10,12 @@ const markdownFiles = [
   "README.md",
   "docs/README.md",
   "docs/ARCHITECTURE.md",
+  "docs/NEO_HOMES_PRODUCT_STRATEGY.md",
   "docs/NEO_SPEC.md",
   "docs/NEO_USER_JOURNEY.md",
   "docs/NEO_USER_JOURNEY_FLOWCHARTS.md",
   "docs/audits/documentation-rewrite-audit.md",
+  "docs/audits/neo-multi-vertical-platform-audit.md",
   "docs/history/deprecated-architecture.md",
   ...readdirSync(handbookDirectory)
     .filter((name) => extname(name) === ".md")

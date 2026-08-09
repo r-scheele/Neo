@@ -4,6 +4,10 @@ import type { AuditActor } from "./audit";
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "./commerce-conversation-domain";
 import type { AppDatabase } from "./db";
+import type { AppEnv } from "./env";
+import { HOMES_DOMAIN_MODULE } from "./verticals/homes/homes-domain";
+import { processHomesConversation } from "./verticals/homes/homes-conversation";
+import { deliverHomesDomainNotification, type HomesDomainNotificationCommandPayload } from "./verticals/homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
 import { AmbiguousProviderError, ProviderResponseError, enqueueOutboxCommand, getOutboxCommand, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
@@ -22,9 +26,11 @@ import {
   type DomainQueueRegistration,
 } from "./platform/domain-queue";
 import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn } from "./platform/domain-module";
+import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
 import {
   ingestWhatsAppWebhook,
   isMetaWhatsAppNonMessageWebhook,
+  metaWhatsAppChannelAddress,
   ensureWhatsAppShipmentMilestone,
   processWhatsAppPaymentEvent,
   redactSensitiveIdentityEvent,
@@ -35,10 +41,12 @@ import {
   type WhatsAppOutboundDelivery,
   type WhatsAppProvider,
 } from "./whatsapp";
+import { resolveWhatsAppNumberRoute } from "./whatsapp-routing";
 
 export type WhatsAppSendCommandPayload = {
   chatSessionId?: string;
   sourceEventId?: string;
+  routeId?: string;
   message: WhatsAppOutboundMessage;
   failureFallback?: WhatsAppOutboundMessage;
 };
@@ -82,13 +90,20 @@ export type RuntimeWorkerDependencies = {
   retentionAlertsEnabled?: boolean;
   retentionPersonalizationEnabled?: boolean;
   closedBeta?: ClosedBetaPolicy;
+  homesEnabled?: boolean;
+  homesSupplyEnabled?: boolean;
+  homesDemandEnabled?: boolean;
+  homesMatchingEnabled?: boolean;
+  homesUrgencyAccessEnabled?: boolean;
+  homesClosedBeta?: ClosedBetaPolicy;
+  whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>;
   domainQueueRegistrations?: DomainQueueRegistration[];
 };
 
 export function createOutboxWhatsAppProvider(
   db: AppDatabase,
   provider: WhatsAppProvider,
-  context: { sourceEventId: string; aggregateId: string; traceId: string },
+  context: { sourceEventId: string; aggregateId: string; traceId: string; tenantId?: string; domain?: string; commandContractVersion?: string },
 ): WhatsAppProvider {
   let sequence = 0;
   return {
@@ -100,13 +115,23 @@ export function createOutboxWhatsAppProvider(
       const orderingSequence = sequence++;
       const { deliveryFailureFallback, ...deliveryMessage } = message;
       const { command } = await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
+        tenantId: context.tenantId,
+        domain: context.domain,
+        commandContractVersion: context.commandContractVersion,
         commandType: "whatsapp_send",
         aggregateType: "conversation",
         aggregateId: context.aggregateId,
         payload: {
           message: deliveryMessage,
           sourceEventId: context.sourceEventId,
-          ...(deliveryFailureFallback ? { failureFallback: { ...deliveryFailureFallback, toPhoneNumber: message.toPhoneNumber } } : {}),
+          ...(message.channelAddress?.routeId ? { routeId: message.channelAddress.routeId } : {}),
+          ...(deliveryFailureFallback ? {
+            failureFallback: {
+              ...deliveryFailureFallback,
+              toPhoneNumber: message.toPhoneNumber,
+              ...(message.channelAddress ? { channelAddress: message.channelAddress } : {}),
+            },
+          } : {}),
         },
         idempotencyKey: `${context.sourceEventId}:whatsapp_response:${orderingSequence}`,
         orderingSequence,
@@ -117,6 +142,22 @@ export function createOutboxWhatsAppProvider(
         providerMessageId: `outbox:${command.id}`,
         rawPayload: { queued: true, commandId: command.id, idempotencyKey: command.idempotencyKey },
       };
+    },
+  };
+}
+
+export function createRoutedWhatsAppProvider(
+  provider: WhatsAppProvider,
+  channelAddress: NonNullable<WhatsAppInboundWebhookEvent["channelAddress"]>,
+  routeId?: string,
+): WhatsAppProvider {
+  return {
+    name: provider.name,
+    verifyWebhookSignature: provider.verifyWebhookSignature.bind(provider),
+    parseInboundWebhook: provider.parseInboundWebhook.bind(provider),
+    downloadMedia: provider.downloadMedia ? provider.downloadMedia.bind(provider) : undefined,
+    sendMessage(message) {
+      return provider.sendMessage({ ...message, channelAddress: { ...channelAddress, ...(routeId ? { routeId } : {}) } });
     },
   };
 }
@@ -192,6 +233,7 @@ async function enqueueWhatsAppFlowFailureFallback(
     payload: {
       message: fallback,
       sourceEventId: command.payload.sourceEventId,
+      ...(command.payload.routeId ? { routeId: command.payload.routeId } : {}),
       ...(queuedMessage ? { chatSessionId: queuedMessage.chat_session_id } : {}),
     },
     idempotencyKey: `${command.idempotencyKey}:flow_failure_fallback`,
@@ -286,20 +328,37 @@ export async function reconcileProviderCommandSucceeded(
 }
 
 export function inboxTraceId(event: InboxEvent): string {
-  return `inbox:${event.id}`;
+  return event.traceId;
 }
 
-export async function receiveWhatsAppCallback(db: AppDatabase, input: { provider: WhatsAppProvider; rawBody: string; signature?: string; now?: string; closedBeta?: ClosedBetaPolicy; prepareSensitiveEvent?: (event: WhatsAppInboundWebhookEvent) => Promise<WhatsAppInboundWebhookEvent> }) {
+export async function receiveWhatsAppCallback(db: AppDatabase, input: {
+  provider: WhatsAppProvider;
+  rawBody: string;
+  signature?: string;
+  traceId?: string;
+  now?: string;
+  closedBeta?: ClosedBetaPolicy;
+  prepareSensitiveEvent?: (event: WhatsAppInboundWebhookEvent) => Promise<WhatsAppInboundWebhookEvent>;
+  channelRoutes?: ChannelRouteDirectory;
+  environment?: AppEnv;
+}) {
   if (!input.provider.verifyWebhookSignature(input.rawBody, input.signature)) throw new WebhookReceiptError(401, "Invalid WhatsApp webhook signature.");
   if (input.provider.name === "meta" && isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
+    const statusRoute = input.channelRoutes
+      ? resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, { channelAddress: metaWhatsAppChannelAddress(input.rawBody) })
+      : undefined;
     const eventId = `status:${sha256(input.rawBody)}`;
     return await receiveInboxEvent(db, {
+      tenantId: statusRoute?.tenantId,
+      domain: statusRoute?.domain,
+      eventContractVersion: statusRoute?.eventContractVersion,
       provider: input.provider.name,
       eventType: "whatsapp_status",
       providerEventId: eventId,
-      conversationKey: "meta:status",
-      payload: { ignored: true, kind: "non_message_waba_update" },
+      conversationKey: statusRoute ? `${statusRoute.routeId}:status` : "meta:status",
+      payload: { ignored: true, kind: "non_message_waba_update", ...(statusRoute ? { channelRoute: statusRoute } : {}) },
       payloadHashSource: input.rawBody,
+      traceId: input.traceId,
       now: input.now,
     });
   }
@@ -311,21 +370,42 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: { provider
   } catch (error) {
     throw new WebhookReceiptError(400, safeMalformedMessage(error, "Malformed signed WhatsApp event."));
   }
+  const route = input.channelRoutes
+    ? resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, event)
+    : undefined;
+  if (route) event = { ...event, channelRoute: route };
   event = prepareClosedBetaInbound(input.closedBeta, event);
   return await receiveInboxEvent(db, {
+    tenantId: route?.tenantId,
+    domain: route?.domain,
+    eventContractVersion: route?.eventContractVersion,
     provider: input.provider.name,
     eventType: "whatsapp_message",
-    providerEventId: event.eventId,
-    conversationKey: event.fromPhoneNumber,
+    providerEventId: route ? `${route.routeId}:${event.eventId}` : event.eventId,
+    conversationKey: route ? `${route.routeId}:${event.fromPhoneNumber}` : event.fromPhoneNumber,
     occurredAt: event.occurredAt,
     providerSequence: event.providerSequence,
     payload: event,
     payloadHashSource: input.rawBody,
+    traceId: input.traceId,
     now: input.now,
   });
 }
 
-export async function receivePaymentCallback(db: AppDatabase, input: { provider: PaymentProvider; payload: unknown; rawBody: string; now?: string }) {
+function resolveInboundRoute(
+  directory: ChannelRouteDirectory,
+  provider: string,
+  environment: AppEnv | undefined,
+  event: Pick<WhatsAppInboundWebhookEvent, "channelAddress">,
+): ChannelRoute {
+  try {
+    return resolveWhatsAppNumberRoute(directory, provider, environment ?? "production", event);
+  } catch {
+    throw new WebhookReceiptError(400, "WhatsApp receiving number is not registered for this environment.");
+  }
+}
+
+export async function receivePaymentCallback(db: AppDatabase, input: { provider: PaymentProvider; payload: unknown; rawBody: string; traceId?: string; now?: string }) {
   let event: PaymentProviderEvent;
   try {
     event = input.provider.parseWebhook(input.payload);
@@ -342,11 +422,12 @@ export async function receivePaymentCallback(db: AppDatabase, input: { provider:
     occurredAt: event.kind === "adjustment" ? event.occurredAt : event.confirmedAt,
     payload: redacted,
     payloadHashSource: input.rawBody,
+    traceId: input.traceId,
     now: input.now,
   });
 }
 
-export async function receiveLogisticsCallback(db: AppDatabase, input: { provider: LogisticsProvider; rawBody: string; signature?: string; now?: string }) {
+export async function receiveLogisticsCallback(db: AppDatabase, input: { provider: LogisticsProvider; rawBody: string; signature?: string; traceId?: string; now?: string }) {
   if (!input.provider.verifyWebhook?.(input.rawBody, input.signature)) throw new WebhookReceiptError(401, `Invalid ${input.provider.name} webhook signature.`);
   let event: LogisticsTrackingWebhookEvent;
   try {
@@ -363,11 +444,12 @@ export async function receiveLogisticsCallback(db: AppDatabase, input: { provide
     occurredAt: event.occurredAt,
     payload: redacted,
     payloadHashSource: input.rawBody,
+    traceId: input.traceId,
     now: input.now,
   });
 }
 
-export async function receivePayoutCallback(db: AppDatabase, input: { provider: PayoutProvider; rawBody: string; signature?: string; now?: string }) {
+export async function receivePayoutCallback(db: AppDatabase, input: { provider: PayoutProvider; rawBody: string; signature?: string; traceId?: string; now?: string }) {
   if (!input.provider.verifyTransferCallback(input.rawBody, input.signature)) throw new WebhookReceiptError(401, "Invalid payout webhook signature.");
   let event: PayoutTransferProviderEvent;
   try {
@@ -384,6 +466,7 @@ export async function receivePayoutCallback(db: AppDatabase, input: { provider: 
     occurredAt: event.occurredAt,
     payload: redacted,
     payloadHashSource: input.rawBody,
+    traceId: input.traceId,
     now: input.now,
   });
 }
@@ -411,9 +494,13 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         });
         inbound = { ...inbound, identityVerification };
       }
-      const provider = dependencies.whatsappDeliveryMode === "outbox"
-        ? createOutboxWhatsAppProvider(db, dependencies.whatsappProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event) })
-        : dependencies.whatsappProvider;
+      const routeProvider = whatsappProviderForRoute(dependencies, inbound.channelRoute?.routeId);
+      const deliveryProvider = dependencies.whatsappDeliveryMode === "outbox"
+        ? createOutboxWhatsAppProvider(db, routeProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event), tenantId: event.tenantId })
+        : routeProvider;
+      const provider = inbound.channelAddress
+        ? createRoutedWhatsAppProvider(deliveryProvider, inbound.channelAddress, inbound.channelRoute?.routeId)
+        : deliveryProvider;
       const lateEvent = await isLateConversationEvent(db, event);
       if (lateEvent) await db.execute("UPDATE inbox_events SET write_eligible = 0 WHERE id = $1", [event.id]);
       const result = await ingestWhatsAppWebhook(db, {
@@ -446,7 +533,16 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         retentionSavedIntentsEnabled: dependencies.retentionSavedIntentsEnabled,
         retentionAlertsEnabled: dependencies.retentionAlertsEnabled,
         retentionPersonalizationEnabled: dependencies.retentionPersonalizationEnabled,
-        inboxEvent: { id: event.id, tenantId: event.tenantId, occurredAt: event.occurredAt, providerSequence: event.providerSequence, receiptOrder: event.receiptOrder },
+        inboxEvent: {
+          id: event.id,
+          tenantId: event.tenantId,
+          domain: event.domain,
+          conversationKey: event.conversationKey,
+          occurredAt: event.occurredAt,
+          providerSequence: event.providerSequence,
+          receiptOrder: event.receiptOrder,
+          traceId: event.traceId,
+        },
         lateEvent,
       });
       const outcome = betaAuthorization.enrolled ? "closed_beta_enrolled" : lateEvent ? "late_read_only" : "processed";
@@ -456,7 +552,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       };
     },
   });
-  const platformRoot = createPlatformCompositionRoot(commerceTurnModule);
+  const platformRoot = createPlatformCompositionRoot(commerceTurnModule, HOMES_DOMAIN_MODULE);
   const commerceQueue = defineDomainQueueRegistration({
     schemaVersion: "neo-domain-queue-registration-v1",
     domain: "commerce",
@@ -469,7 +565,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         const result = await executePlatformTurn<InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">, unknown>(platformRoot, {
           version: "neo-platform-turn-envelope-v1", tenantId: event.tenantId, domain: event.domain, channel: "whatsapp",
           actorId: event.payload.fromPhoneNumber, eventId: event.id, occurredAt: event.occurredAt,
-          contractVersion: "neo-commerce-whatsapp-turn-v1", payload: event,
+          contractVersion: event.payload.channelRoute?.turnContractVersion ?? "neo-commerce-whatsapp-turn-v1", payload: event,
         });
         return result.payload;
       },
@@ -494,7 +590,10 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       payout_callback: async (_database, event) => await processPayoutCallbackEvent(db, event as InboxEvent<PayoutTransferProviderEvent>),
     },
     outbox: {
-      whatsapp_send: async (_database, command) => await deliverWhatsAppOutboxCommand(db, command as OutboxCommand<WhatsAppSendCommandPayload>, dependencies.whatsappProvider),
+      whatsapp_send: async (_database, command) => {
+        const typed = command as OutboxCommand<WhatsAppSendCommandPayload>;
+        return await deliverWhatsAppOutboxCommand(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId));
+      },
       payment_initialize: async (_database, command) => await deliverPaymentInitializationCommand(db, command as OutboxCommand<PaymentInitializeCommandPayload>, dependencies.paymentProvider),
       payment_refund: async (_database, command) => await deliverPaymentRefundCommand(db, command as OutboxCommand<PaymentRefundCommandPayload>, dependencies.paymentProvider, dependencies.paymentRefundsEnabled ?? false),
       logistics_quote: async (_database, command) => await deliverShipmentQuoteCommand(db, command as OutboxCommand<LogisticsQuoteCommandPayload>, dependencies.logisticsProvider),
@@ -509,7 +608,72 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       },
     },
   });
-  const queueDirectory = createDomainQueueDirectory(commerceQueue, ...(dependencies.domainQueueRegistrations ?? []));
+  const homesQueue = defineDomainQueueRegistration({
+    schemaVersion: "neo-domain-queue-registration-v1",
+    domain: "homes",
+    eventContractVersion: "neo-homes-provider-events-v1",
+    commandContractVersion: "neo-homes-provider-commands-v1",
+    inbox: {
+      whatsapp_status: async () => ({ ignored: true }),
+      whatsapp_message: async (_database, queuedEvent) => {
+        const event = queuedEvent as InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">;
+        if (!dependencies.homesEnabled) return { outcome: "homes_disabled", ignored: true, writes: 0 };
+        const betaAuthorization = await authorizeClosedBetaInbound(db, dependencies.homesClosedBeta, event.payload, event.id, event.createdAt);
+        if (!betaAuthorization.authorized) return { outcome: "closed_beta_not_invited", ignored: true };
+        const routeId = event.payload.channelRoute?.routeId;
+        if (!routeId || event.payload.channelRoute?.domain !== "homes") {
+          throw new Error("Homes inbox event is missing its exact Homes WhatsApp route binding.");
+        }
+        const routeProvider = whatsappProviderForRoute(dependencies, routeId);
+        const result = await processHomesConversation(db, {
+          tenantId: event.tenantId,
+          conversationIdentity: event.conversationKey,
+          routeId,
+          sourceEventId: event.id,
+          traceId: inboxTraceId(event),
+          event: event.payload,
+          provider: routeProvider,
+          uploadStorage: dependencies.uploadStorage,
+          now: event.createdAt,
+          features: {
+            supply: Boolean(dependencies.homesSupplyEnabled),
+            demand: Boolean(dependencies.homesDemandEnabled),
+            matching: Boolean(dependencies.homesMatchingEnabled),
+          },
+        });
+        const deliveryProvider = dependencies.whatsappDeliveryMode === "outbox"
+          ? createOutboxWhatsAppProvider(db, routeProvider, {
+            sourceEventId: event.id,
+            aggregateId: event.conversationKey,
+            traceId: inboxTraceId(event),
+            tenantId: event.tenantId,
+            domain: "homes",
+            commandContractVersion: "neo-homes-provider-commands-v1",
+          })
+          : routeProvider;
+        const provider = event.payload.channelAddress
+          ? createRoutedWhatsAppProvider(deliveryProvider, event.payload.channelAddress, event.payload.channelRoute?.routeId)
+          : deliveryProvider;
+        await provider.sendMessage({
+          toPhoneNumber: event.payload.fromPhoneNumber,
+          ...result.message,
+        });
+        return { outcome: result.outcome, listingId: result.listingId, writes: result.writes };
+      },
+    },
+    outbox: {
+      whatsapp_send: async (_database, command) => {
+        const typed = command as OutboxCommand<WhatsAppSendCommandPayload>;
+        return await deliverWhatsAppOutboxCommand(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId));
+      },
+      domain_notification: async (_database, command) => {
+        if (!dependencies.homesEnabled || !dependencies.homesMatchingEnabled) return;
+        const typed = command as OutboxCommand<HomesDomainNotificationCommandPayload>;
+        return await deliverHomesDomainNotification(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId));
+      },
+    },
+  });
+  const queueDirectory = createDomainQueueDirectory(commerceQueue, homesQueue, ...(dependencies.domainQueueRegistrations ?? []));
   return {
     async inbox(event: InboxEvent) {
       return await dispatchDomainInbox(db, queueDirectory, event);
@@ -523,6 +687,15 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       }
     },
   };
+}
+
+function whatsappProviderForRoute(dependencies: RuntimeWorkerDependencies, routeId: string | undefined): WhatsAppProvider {
+  if (!routeId) return dependencies.whatsappProvider;
+  const provider = dependencies.whatsappProvidersByRouteId?.get(routeId);
+  if (dependencies.whatsappProvidersByRouteId && !provider) {
+    throw new Error(`WhatsApp route ${routeId} has no bound provider credential profile.`);
+  }
+  return provider ?? dependencies.whatsappProvider;
 }
 
 async function isLateConversationEvent(db: AppDatabase, event: InboxEvent): Promise<boolean> {

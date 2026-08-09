@@ -199,13 +199,13 @@ export async function processBuyerCheckoutFlowRequest(
   const flowToken = required(input.request.flow_token, "buyer_checkout flow token");
   let session = await buyerCheckoutFlowSessionByToken(db, flowToken);
   session = await requireCurrentDiscoveryState(db, session, input.now);
-  session = await requireOpenSession(db, session, input.now);
+  session = await requireOpenSession(db, session, input.now, input.request.action === "BACK");
   verifySessionToken(session, flowToken, input.tokenSecret, input.now);
 
   if (input.request.action === "INIT") return await initialResponse(db, session, input.imageAllowedHosts);
   if (input.request.action === "BACK") {
     const screen = requireCurrentScreen(session, input.request.screen);
-    return await backResponse(db, session, screen, input.imageAllowedHosts);
+    return await backResponse(db, session, screen, input.request.data ?? {}, input.imageAllowedHosts, input.now);
   }
   if (input.request.action !== "data_exchange") throw new BuyerCheckoutFlowError("invalid_data", "Unsupported buyer checkout Flow action.");
 
@@ -488,9 +488,14 @@ async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSessio
   return { screen: "SHOP", data: { query: session.state.query, shop_label: shopLabel(session.state.query), shops, shop_warning: "" } };
 }
 
-async function addressResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, screen: "ADDRESS" | "ADDRESS_ENTRY" = "ADDRESS"): Promise<BuyerCheckoutFlowEndpointResponse> {
+async function addressResponse(
+  db: AppDatabase,
+  session: BuyerCheckoutFlowSession,
+  screen: "ADDRESS" | "ADDRESS_ENTRY" = "ADDRESS",
+  staged?: StagedDeliveryAddress,
+): Promise<BuyerCheckoutFlowEndpointResponse> {
   await currentSessionItems(db, session);
-  const remembered = await rememberedCheckoutAddress(db, session);
+  const remembered = staged ?? await rememberedCheckoutAddress(db, session);
   return {
     screen,
     data: {
@@ -504,7 +509,9 @@ async function addressResponse(db: AppDatabase, session: BuyerCheckoutFlowSessio
       landmark: remembered?.landmark ?? "",
       delivery_instructions: remembered?.deliveryInstructions ?? "",
       delivery_window: remembered?.preferredDeliveryWindow ?? "earliest_available",
-      remembered_checkout_note: remembered
+      remembered_checkout_note: staged
+        ? "Your delivery details are ready to edit. Continue to request a fresh quote."
+        : remembered
         ? "Your last delivery details are ready. Review them and continue, or edit anything that changed."
         : "Add your delivery details once. Neo can prefill them on your next checkout.",
     },
@@ -565,7 +572,14 @@ async function rememberedCheckoutAddress(db: AppDatabase, session: BuyerCheckout
   };
 }
 
-async function backResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, current: BuyerCheckoutFlowScreen, imageAllowedHosts?: string[]): Promise<BuyerCheckoutFlowEndpointResponse> {
+async function backResponse(
+  db: AppDatabase,
+  session: BuyerCheckoutFlowSession,
+  current: BuyerCheckoutFlowScreen,
+  data: Record<string, unknown>,
+  imageAllowedHosts?: string[],
+  now?: string,
+): Promise<BuyerCheckoutFlowEndpointResponse> {
   if (current === "OFFERS") {
     const offerRead = await currentOffers(db, session.state);
     return await moveSession(db, session, "FILTERS", filtersResponse(session.state, offerRead.facets));
@@ -589,6 +603,23 @@ async function backResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, 
   });
   if (current === "CART") return await moveSession(db, session, "PRODUCTS", productsResponse((await currentCheckoutResults(db, session.state)).filter((result) => result.storeId === session.state.selectedStoreId), session, true));
   if (current === "ADDRESS") return await moveSession(db, session, "CART", await cartResponse(db, session));
+  if (current === "DELIVERY") {
+    const address = stagedAddress(data);
+    requireBoundAddress(session, address);
+    const next = await updateSession(db, session, { ...session.state, quote: undefined, addressDigest: undefined }, "ADDRESS", "open", undefined, now);
+    return await addressResponse(db, next, "ADDRESS", address);
+  }
+  if (current === "PAYMENT" || current === "REVIEW") {
+    const address = stagedAddress(data);
+    requireBoundAddress(session, address);
+    const quote = session.state.quote;
+    if (!quote) throw new BuyerCheckoutFlowError("quote_unavailable", "The delivery quote is unavailable. Return to the address screen for a new quote.");
+    const screen = current === "PAYMENT" ? "DELIVERY" : "PAYMENT";
+    return await moveSession(db, session, screen, {
+      screen,
+      data: completionData(session, address, quote, await currentSessionItems(db, session)),
+    }, now);
+  }
   throw new BuyerCheckoutFlowError("invalid_screen", "This checkout step cannot move back through the endpoint.");
 }
 
@@ -859,8 +890,8 @@ async function updateSession(
 }
 
 async function moveSession(db: AppDatabase, session: BuyerCheckoutFlowSession, screen: BuyerCheckoutFlowScreen, response: BuyerCheckoutFlowEndpointResponse, now?: string) {
-  const updated = await updateSession(db, session, session.state, screen, "open", undefined, now);
-  return { ...response, screen, data: { ...response.data, flow_session_id: updated.id } };
+  await updateSession(db, session, session.state, screen, "open", undefined, now);
+  return { ...response, screen };
 }
 
 function completionData(session: BuyerCheckoutFlowSession, address: StagedDeliveryAddress, quote: PendingDeliveryQuote, items: Awaited<ReturnType<typeof currentSessionItems>>) {

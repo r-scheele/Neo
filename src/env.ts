@@ -8,11 +8,16 @@ export type ProviderDeliveryMode = "direct" | "outbox";
 export type RuntimeEnv = {
   APP_ENV: AppEnv;
   APPLICATION_RELEASE?: string;
+  APPLICATION_COMMIT?: string;
   APPLICATION_IMAGE_DIGEST?: string;
   APP_URL: string;
   PUBLIC_SITE_URL?: string;
   API_URL?: string;
   DOCS_URL?: string;
+  NEO_PARENT_SITE_URL?: string;
+  NEO_COMMERCE_SITE_URL?: string;
+  NEO_HOMES_SITE_URL?: string;
+  NEO_LEGACY_COMMERCE_SITE_URL?: string;
   DATABASE_URL?: string;
   POSTGRES_DATABASE_URL?: string;
   RUN_LIVE_INTEGRATION_TESTS: boolean;
@@ -30,6 +35,13 @@ export type RuntimeEnv = {
   ASSISTANT_GROUNDED_RESPONSE_ENABLED?: boolean;
   WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED?: boolean;
   SELLER_CATALOG_IMPORT_ENABLED?: boolean;
+  HOMES_ENABLED?: boolean;
+  HOMES_SUPPLY_ENABLED?: boolean;
+  HOMES_DEMAND_ENABLED?: boolean;
+  HOMES_MATCHING_ENABLED?: boolean;
+  HOMES_URGENCY_ACCESS_ENABLED?: boolean;
+  HOMES_CLOSED_BETA_ENABLED?: boolean;
+  HOMES_CLOSED_BETA_PHONE_NUMBERS?: string[];
   WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS?: string[];
   RETENTION_SELLER_ATTENTION_ENABLED?: boolean;
   RETENTION_POST_PURCHASE_ENABLED?: boolean;
@@ -71,6 +83,9 @@ export type RuntimeEnv = {
   META_WHATSAPP_ACCESS_TOKEN?: string;
   META_WHATSAPP_BUSINESS_ACCOUNT_ID?: string;
   META_WHATSAPP_PHONE_NUMBER_ID?: string;
+  META_WHATSAPP_DISPLAY_PHONE_NUMBER?: string;
+  WHATSAPP_NUMBER_ROUTES?: string;
+  WHATSAPP_ROUTE_ACCESS_TOKENS?: string;
   META_WHATSAPP_TEST_RECIPIENT_PHONE?: string;
   META_WHATSAPP_WEBHOOK_VERIFY_TOKEN?: string;
   META_COMMERCE_CATALOG_ID?: string;
@@ -125,6 +140,7 @@ type BooleanField = (typeof BOOLEAN_FIELDS)[number];
 
 const OPTIONAL_STRING_FIELDS = [
   "APPLICATION_RELEASE",
+  "APPLICATION_COMMIT",
   "APPLICATION_IMAGE_DIGEST",
   "AUTH_SESSION_SECRET",
   "AUTH_OTP_PEPPER",
@@ -149,6 +165,9 @@ const OPTIONAL_STRING_FIELDS = [
   "META_WHATSAPP_ACCESS_TOKEN",
   "META_WHATSAPP_BUSINESS_ACCOUNT_ID",
   "META_WHATSAPP_PHONE_NUMBER_ID",
+  "META_WHATSAPP_DISPLAY_PHONE_NUMBER",
+  "WHATSAPP_NUMBER_ROUTES",
+  "WHATSAPP_ROUTE_ACCESS_TOKENS",
   "META_WHATSAPP_TEST_RECIPIENT_PHONE",
   "META_WHATSAPP_WEBHOOK_VERIFY_TOKEN",
   "META_COMMERCE_CATALOG_ID",
@@ -185,6 +204,10 @@ const OPTIONAL_URL_FIELDS = [
   "PUBLIC_SITE_URL",
   "API_URL",
   "DOCS_URL",
+  "NEO_PARENT_SITE_URL",
+  "NEO_COMMERCE_SITE_URL",
+  "NEO_HOMES_SITE_URL",
+  "NEO_LEGACY_COMMERCE_SITE_URL",
   "POSTGRES_DATABASE_URL",
   "AI_DRAFT_BASE_URL",
   "MINIO_ENDPOINT",
@@ -242,6 +265,13 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const assistantGroundedResponseEnabled = readBoolean(source.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false, "ASSISTANT_GROUNDED_RESPONSE_ENABLED", issues);
   const whatsappBuyerCheckoutFlowEnabled = readBoolean(source.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, false, "WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED", issues);
   const sellerCatalogImportEnabled = readBoolean(source.SELLER_CATALOG_IMPORT_ENABLED, false, "SELLER_CATALOG_IMPORT_ENABLED", issues);
+  const homesEnabled = readBoolean(source.HOMES_ENABLED, false, "HOMES_ENABLED", issues);
+  const homesSupplyEnabled = readBoolean(source.HOMES_SUPPLY_ENABLED, false, "HOMES_SUPPLY_ENABLED", issues);
+  const homesDemandEnabled = readBoolean(source.HOMES_DEMAND_ENABLED, false, "HOMES_DEMAND_ENABLED", issues);
+  const homesMatchingEnabled = readBoolean(source.HOMES_MATCHING_ENABLED, false, "HOMES_MATCHING_ENABLED", issues);
+  const homesUrgencyAccessEnabled = readBoolean(source.HOMES_URGENCY_ACCESS_ENABLED, false, "HOMES_URGENCY_ACCESS_ENABLED", issues);
+  const homesClosedBetaEnabled = readBoolean(source.HOMES_CLOSED_BETA_ENABLED, false, "HOMES_CLOSED_BETA_ENABLED", issues);
+  const homesClosedBetaPhoneNumbers = readClosedBetaPhoneNumbers(source.HOMES_CLOSED_BETA_PHONE_NUMBERS, issues, "HOMES_CLOSED_BETA_PHONE_NUMBERS");
   const whatsappFlowImageAllowedHosts = readAllowedHostnames(source.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS, "WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS", issues);
   const retentionSellerAttentionEnabled = readBoolean(source.RETENTION_SELLER_ATTENTION_ENABLED, false, "RETENTION_SELLER_ATTENTION_ENABLED", issues);
   const retentionPostPurchaseEnabled = readBoolean(source.RETENTION_POST_PURCHASE_ENABLED, false, "RETENTION_POST_PURCHASE_ENABLED", issues);
@@ -269,6 +299,12 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   if (optionalStrings.META_WHATSAPP_FLOW_PRIVATE_KEY) {
     optionalStrings.META_WHATSAPP_FLOW_PRIVATE_KEY = readFlowPrivateKey(optionalStrings.META_WHATSAPP_FLOW_PRIVATE_KEY, issues);
   }
+  if (optionalStrings.META_WHATSAPP_DISPLAY_PHONE_NUMBER && !/^\+[1-9]\d{7,14}$/.test(optionalStrings.META_WHATSAPP_DISPLAY_PHONE_NUMBER)) {
+    issues.push("META_WHATSAPP_DISPLAY_PHONE_NUMBER must be an E.164 phone number such as +2348012345678.");
+  }
+  if (optionalStrings.WHATSAPP_ROUTE_ACCESS_TOKENS) {
+    validateRouteAccessTokenMap(optionalStrings.WHATSAPP_ROUTE_ACCESS_TOKENS, issues);
+  }
   const optionalUrls = readOptionalUrls(source, issues);
   const env: RuntimeEnv = {
     APP_ENV: appEnv,
@@ -290,6 +326,13 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     ASSISTANT_GROUNDED_RESPONSE_ENABLED: assistantGroundedResponseEnabled,
     WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED: whatsappBuyerCheckoutFlowEnabled,
     SELLER_CATALOG_IMPORT_ENABLED: sellerCatalogImportEnabled,
+    HOMES_ENABLED: homesEnabled,
+    HOMES_SUPPLY_ENABLED: homesSupplyEnabled,
+    HOMES_DEMAND_ENABLED: homesDemandEnabled,
+    HOMES_MATCHING_ENABLED: homesMatchingEnabled,
+    HOMES_URGENCY_ACCESS_ENABLED: homesUrgencyAccessEnabled,
+    HOMES_CLOSED_BETA_ENABLED: homesClosedBetaEnabled,
+    HOMES_CLOSED_BETA_PHONE_NUMBERS: homesClosedBetaPhoneNumbers,
     WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: whatsappFlowImageAllowedHosts,
     RETENTION_SELLER_ATTENTION_ENABLED: retentionSellerAttentionEnabled,
     RETENTION_POST_PURCHASE_ENABLED: retentionPostPurchaseEnabled,
@@ -345,6 +388,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     if (!env.META_EMBEDDED_SIGNUP_CONFIG_ID) issues.push("SELLER_CATALOG_IMPORT_ENABLED requires META_EMBEDDED_SIGNUP_CONFIG_ID.");
     if (!env.AUTH_SESSION_SECRET) issues.push("SELLER_CATALOG_IMPORT_ENABLED requires AUTH_SESSION_SECRET.");
   }
+
+  validateHomesEnvironment(env, issues);
 
   if (appEnv === "production" && env.AUTOMATED_COMMERCE_WRITES_ENABLED
     && [env.WHATSAPP_DELIVERY_MODE, env.PAYMENT_DELIVERY_MODE, env.LOGISTICS_DELIVERY_MODE].some((mode) => mode !== "outbox")) {
@@ -406,6 +451,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   }
   if (env.APPLICATION_RELEASE && (!/^[A-Za-z0-9][A-Za-z0-9@._:/+-]*$/.test(env.APPLICATION_RELEASE) || env.APPLICATION_RELEASE.length > 120)) {
     issues.push("APPLICATION_RELEASE must be a non-secret immutable build or commit label.");
+  }
+  if (env.APPLICATION_COMMIT && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(env.APPLICATION_COMMIT)) {
+    issues.push("APPLICATION_COMMIT must be a full lowercase 40- or 64-character commit hash.");
   }
   if (env.APPLICATION_IMAGE_DIGEST && !/^sha256:[a-f0-9]{64}$/.test(env.APPLICATION_IMAGE_DIGEST)) {
     issues.push("APPLICATION_IMAGE_DIGEST must be an immutable lowercase sha256 container-image digest.");
@@ -522,17 +570,88 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   return env;
 }
 
-function readClosedBetaPhoneNumbers(value: string | undefined, issues: string[]): string[] {
+function readClosedBetaPhoneNumbers(value: string | undefined, issues: string[], label = "CLOSED_BETA_PHONE_NUMBERS"): string[] {
   if (!value?.trim()) return [];
   const values = Array.from(new Set(value.split(",").map((item) => item.trim()).filter(Boolean)));
-  if (values.length > 20) issues.push("CLOSED_BETA_PHONE_NUMBERS supports at most 20 testers.");
+  if (values.length > 20) issues.push(`${label} supports at most 20 testers.`);
   for (const phoneNumber of values) {
     if (!/^\+234[789]\d{9}$/.test(phoneNumber)) {
-      issues.push("CLOSED_BETA_PHONE_NUMBERS must contain canonical Nigerian WhatsApp numbers such as +2348012345678.");
+      issues.push(`${label} must contain canonical Nigerian WhatsApp numbers such as +2348012345678.`);
       break;
     }
   }
   return values;
+}
+
+type HomesEnvironmentRoute = {
+  routeId?: unknown;
+  businessAccountId?: unknown;
+  phoneNumberId?: unknown;
+  displayPhoneNumber?: unknown;
+  domain?: unknown;
+  environment?: unknown;
+  credentialProfileId?: unknown;
+  eventContractVersion?: unknown;
+  turnContractVersion?: unknown;
+  enabled?: unknown;
+};
+
+function validateHomesEnvironment(env: RuntimeEnv, issues: string[]): void {
+  const featureFlags = [
+    env.HOMES_SUPPLY_ENABLED,
+    env.HOMES_DEMAND_ENABLED,
+    env.HOMES_MATCHING_ENABLED,
+    env.HOMES_URGENCY_ACCESS_ENABLED,
+    env.HOMES_CLOSED_BETA_ENABLED,
+  ];
+  if (featureFlags.some(Boolean) && !env.HOMES_ENABLED) {
+    issues.push("Every Homes feature flag requires HOMES_ENABLED=true.");
+  }
+  if (env.HOMES_MATCHING_ENABLED && (!env.HOMES_SUPPLY_ENABLED || !env.HOMES_DEMAND_ENABLED)) {
+    issues.push("HOMES_MATCHING_ENABLED requires both HOMES_SUPPLY_ENABLED=true and HOMES_DEMAND_ENABLED=true.");
+  }
+  if (!env.HOMES_ENABLED) return;
+  if (!env.HOMES_CLOSED_BETA_ENABLED || (env.HOMES_CLOSED_BETA_PHONE_NUMBERS ?? []).length === 0) {
+    issues.push("HOMES_ENABLED requires HOMES_CLOSED_BETA_ENABLED=true and a non-empty Homes-specific HOMES_CLOSED_BETA_PHONE_NUMBERS allowlist.");
+  }
+  if (!env.WHATSAPP_NUMBER_ROUTES) {
+    issues.push("HOMES_ENABLED requires explicit WHATSAPP_NUMBER_ROUTES; the legacy Commerce route can never activate Homes.");
+    return;
+  }
+  let routes: HomesEnvironmentRoute[];
+  try {
+    const parsed = JSON.parse(env.WHATSAPP_NUMBER_ROUTES) as unknown;
+    if (!Array.isArray(parsed)) throw new Error();
+    routes = parsed as HomesEnvironmentRoute[];
+  } catch {
+    issues.push("HOMES_ENABLED requires WHATSAPP_NUMBER_ROUTES to be a valid JSON array.");
+    return;
+  }
+  const homesRoutes = routes.filter((route) => route.domain === "homes" && route.enabled === true);
+  const commerceRoutes = routes.filter((route) => route.domain === "commerce" && route.enabled === true);
+  if (homesRoutes.length !== 1) issues.push("HOMES_ENABLED requires exactly one enabled Homes WhatsApp route.");
+  if (commerceRoutes.length === 0) issues.push("HOMES_ENABLED requires an enabled Commerce route so the separate-number boundary can be proved.");
+  const homes = homesRoutes[0];
+  if (!homes) return;
+  if (homes.environment !== env.APP_ENV) issues.push("The enabled Homes WhatsApp route must target the exact APP_ENV.");
+  if (homes.eventContractVersion !== "neo-homes-provider-events-v1" || homes.turnContractVersion !== "neo-homes-whatsapp-turn-v1") {
+    issues.push("The enabled Homes route must use the registered Homes event and turn contracts.");
+  }
+  if (typeof homes.credentialProfileId !== "string" || !homes.credentialProfileId.startsWith("homes-")) {
+    issues.push("The enabled Homes route must use a Homes-owned credential profile.");
+  }
+  for (const commerce of commerceRoutes) {
+    if (homes.phoneNumberId === commerce.phoneNumberId || homes.displayPhoneNumber === commerce.displayPhoneNumber) {
+      issues.push("Homes must use a display number and Meta phone_number_id entirely separate from Commerce.");
+      break;
+    }
+  }
+  if (env.APP_ENV === "production") {
+    if (env.WHATSAPP_DELIVERY_MODE !== "outbox") issues.push("Production Homes requires WHATSAPP_DELIVERY_MODE=outbox.");
+    if (!env.APPLICATION_RELEASE) issues.push("Production Homes requires APPLICATION_RELEASE.");
+    if (!env.APPLICATION_COMMIT) issues.push("Production Homes requires APPLICATION_COMMIT.");
+    if (!env.APPLICATION_IMAGE_DIGEST) issues.push("Production Homes requires APPLICATION_IMAGE_DIGEST.");
+  }
 }
 
 function readAllowedHostnames(value: string | undefined, label: string, issues: string[]): string[] {
@@ -548,12 +667,40 @@ function readAllowedHostnames(value: string | undefined, label: string, issues: 
   return values;
 }
 
+function validateRouteAccessTokenMap(value: string, issues: string[]): void {
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length === 0) throw new Error();
+    for (const [profileId, token] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!/^[a-z][a-z0-9-]{0,63}$/.test(profileId) || typeof token !== "string" || !token.trim()) throw new Error();
+    }
+  } catch {
+    issues.push("WHATSAPP_ROUTE_ACCESS_TOKENS must be a non-empty JSON object of stable credential profile IDs to secret values.");
+  }
+}
+
 export function isFullyMocked(env: RuntimeEnv): boolean {
   return BOOLEAN_FIELDS.every((field) => env[field]);
 }
 
 export function publicSiteUrl(env: RuntimeEnv): string {
   return env.PUBLIC_SITE_URL ?? env.APP_URL;
+}
+
+export function neoParentSiteUrl(env: RuntimeEnv): string {
+  return env.NEO_PARENT_SITE_URL ?? publicSiteUrl(env);
+}
+
+export function neoCommerceSiteUrl(env: RuntimeEnv): string {
+  return env.NEO_COMMERCE_SITE_URL ?? publicSiteUrl(env);
+}
+
+export function neoHomesSiteUrl(env: RuntimeEnv): string {
+  return env.NEO_HOMES_SITE_URL ?? new URL("/homes", neoParentSiteUrl(env)).toString().replace(/\/$/, "");
+}
+
+export function neoLegacyCommerceSiteUrl(env: RuntimeEnv): string | undefined {
+  return env.NEO_LEGACY_COMMERCE_SITE_URL;
 }
 
 export function applicationUrl(env: RuntimeEnv): string {
@@ -649,7 +796,11 @@ function readUrl(value: string | undefined, appEnv: AppEnv, issues: string[]): s
   }
 
   try {
-    return new URL(appUrl).toString().replace(/\/$/, "");
+    const parsed = new URL(appUrl);
+    if (requiresHttps(parsed)) {
+      issues.push("APP_URL must use HTTPS for a .app hostname.");
+    }
+    return parsed.toString().replace(/\/$/, "");
   } catch {
     issues.push("APP_URL must be a valid URL.");
     return "";
@@ -713,13 +864,21 @@ function readOptionalUrls(source: EnvSource, issues: string[]): Partial<Pick<Run
     }
 
     try {
-      values[field] = new URL(value).toString().replace(/\/$/, "");
+      const parsed = new URL(value);
+      if (requiresHttps(parsed)) {
+        issues.push(`${field} must use HTTPS for a .app hostname.`);
+      }
+      values[field] = parsed.toString().replace(/\/$/, "");
     } catch {
       issues.push(`${field} must be a valid URL when set.`);
     }
   }
 
   return values;
+}
+
+function requiresHttps(url: URL): boolean {
+  return url.hostname.toLowerCase().endsWith(".app") && url.protocol !== "https:";
 }
 
 function readBoolean(value: string | undefined, defaultValue: boolean, field: string, issues: string[]): boolean {

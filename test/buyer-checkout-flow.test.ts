@@ -302,7 +302,7 @@ test("buyer_checkout Flow chooses a shop before building a multi-item cart and s
     assert.equal(address.data.delivery_window, "earliest_available");
     assert.match(String(address.data.remembered_checkout_note), /prefill them on your next checkout/i);
 
-    const delivery = await processBuyerCheckoutFlowRequest(db, {
+    let delivery = await processBuyerCheckoutFlowRequest(db, {
       request: {
         version: "3.0", action: "data_exchange", screen: "ADDRESS", flow_token: launch.flowToken,
         data: { recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos", country: "Nigeria", delivery_window: "afternoon" },
@@ -311,12 +311,44 @@ test("buyer_checkout Flow chooses a shop before building a multi-item cart and s
       logisticsProvider: mockLogisticsProvider,
     });
     assert.equal(delivery.screen, "DELIVERY");
-    const payment = await processBuyerCheckoutFlowRequest(db, {
+    const editedAddress = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "BACK", screen: "DELIVERY", flow_token: launch.flowToken, data: delivery.data },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(editedAddress.screen, "ADDRESS");
+    assert.equal(editedAddress.data.recipient_name, "Ada Buyer");
+    assert.equal(editedAddress.data.line1, "1 Buyer Street");
+    assert.match(String(editedAddress.data.remembered_checkout_note), /fresh quote/i);
+    delivery = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "ADDRESS", flow_token: launch.flowToken, data: editedAddress.data },
+      tokenSecret: TOKEN_SECRET,
+      logisticsProvider: mockLogisticsProvider,
+    });
+    let payment = await processBuyerCheckoutFlowRequest(db, {
       request: { version: "3.0", action: "data_exchange", screen: "DELIVERY", flow_token: launch.flowToken, data: delivery.data },
       tokenSecret: TOKEN_SECRET,
     });
     assert.equal(payment.screen, "PAYMENT");
-    const review = await processBuyerCheckoutFlowRequest(db, {
+    const reviewedDelivery = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "BACK", screen: "PAYMENT", flow_token: launch.flowToken, data: payment.data },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(reviewedDelivery.screen, "DELIVERY");
+    payment = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "DELIVERY", flow_token: launch.flowToken, data: reviewedDelivery.data },
+      tokenSecret: TOKEN_SECRET,
+    });
+    let review = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "PAYMENT", flow_token: launch.flowToken, data: { ...payment.data, payment_method: "bank_transfer" } },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(review.screen, "REVIEW");
+    payment = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "BACK", screen: "REVIEW", flow_token: launch.flowToken, data: review.data },
+      tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(payment.screen, "PAYMENT");
+    review = await processBuyerCheckoutFlowRequest(db, {
       request: { version: "3.0", action: "data_exchange", screen: "PAYMENT", flow_token: launch.flowToken, data: { ...payment.data, payment_method: "bank_transfer" } },
       tokenSecret: TOKEN_SECRET,
     });

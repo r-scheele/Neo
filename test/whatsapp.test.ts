@@ -80,6 +80,7 @@ test("Meta WhatsApp provider verifies and parses inbound text webhooks", () => {
           {
             field: "messages",
             value: {
+              metadata: { phone_number_id: "1165764879947784" },
               messages: [
                 {
                   id: "wamid.inbound-1",
@@ -103,6 +104,7 @@ test("Meta WhatsApp provider verifies and parses inbound text webhooks", () => {
   assert.equal(event.fromPhoneNumber, "+2349074721412");
   assert.equal(event.messageType, "text");
   assert.equal(event.body, "Register my shop");
+  assert.deepEqual(event.channelAddress, { businessAccountId: "1921704305211721", phoneNumberId: "1165764879947784" });
 });
 
 test("Meta WhatsApp provider parses native document and static-location messages", () => {
@@ -155,13 +157,14 @@ test("Meta WhatsApp provider sends outbound text through Graph messages API", as
     const provider = createMetaWhatsAppProvider({
       appSecret: "meta-app-secret",
       accessToken: "meta-access-token",
-      phoneNumberId: "1165764879947784",
+      phoneNumberId: "default-phone-number",
       graphApiVersion: "v25.0",
     });
     const delivery = await provider.sendMessage({
       toPhoneNumber: "+234 907 472 1412",
       messageType: "text",
       body: "Neo test message",
+      channelAddress: { businessAccountId: "1921704305211721", phoneNumberId: "1165764879947784" },
     });
     const headers = requestInit?.headers as Record<string, string>;
     const body = JSON.parse(String(requestInit?.body)) as { to: string; type: string; text: { body: string; preview_url: boolean } };
@@ -385,13 +388,13 @@ test("Meta WhatsApp provider sends product image previews with captions", async 
     const delivery = await provider.sendMessage({
       toPhoneNumber: "+234 907 472 1412",
       messageType: "image",
-      mediaUrl: "https://shopwithneo.com/assets/seed/catalogue/category-01/product-01.webp",
+      mediaUrl: "https://shop.withneo.app/assets/seed/catalogue/category-01/product-01.webp",
       body: "1. Black loafers\nNGN 45,000.00 · Verified seller",
     });
     const body = JSON.parse(String(requestInit?.body)) as { type: string; image: { link: string; caption: string } };
 
     assert.equal(body.type, "image");
-    assert.equal(body.image.link, "https://shopwithneo.com/assets/seed/catalogue/category-01/product-01.webp");
+    assert.equal(body.image.link, "https://shop.withneo.app/assets/seed/catalogue/category-01/product-01.webp");
     assert.match(body.image.caption, /Black loafers/);
     assert.equal(delivery.providerMessageId, "wamid.outbound-image-1");
   } finally {
@@ -413,7 +416,7 @@ test("Meta WhatsApp provider sends native product lists and Flows", async () => 
       toPhoneNumber: "+2349074721412",
       messageType: "interactive",
       body: "Choose a product.",
-      interactive: { type: "product_list", headerText: "Neo top picks", body: "Choose a product.", catalogId: "catalog-1", sections: [{ title: "In stock", productRetailerIds: ["SKU-1", "SKU-2"] }] },
+      interactive: { type: "product_list", headerText: "Neo Commerce top picks", body: "Choose a product.", catalogId: "catalog-1", sections: [{ title: "In stock", productRetailerIds: ["SKU-1", "SKU-2"] }] },
     });
     await provider.sendMessage({
       toPhoneNumber: "+2349074721412",
@@ -2346,7 +2349,7 @@ test("seller workspace status revalidates ownership without creating or mutating
     const status = await ingestMockWhatsApp(db, "workspace-status-read", "What is my shop verification status?", phone, {
       intent: "seller_registration",
       roleContext: "seller",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
     });
@@ -3126,7 +3129,7 @@ test("native catalog cart stages address and quote until its one-time action is 
     const pickup = await createAddress(db, { userId: owner.id, recipientName: "Neo Shoes", phoneNumber: owner.phoneNumber, line1: "20 Warehouse Road", city: "Ikeja", state: "Lagos" });
     const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Neo Shoes", category: "fashion", whatsappNumber: owner.phoneNumber, pickupAddressId: pickup.id, status: "active" });
     const store = await createStore(db, { merchantId: merchant.id, name: "Neo Shoes", slug: "neo-shoes", status: "active" });
-    const product = await createProduct(db, { storeId: store.id, title: "Black Leather Loafer", category: "fashion", images: ["https://shopwithneo.com/loafer.webp"], basePrice: 4_500_000 });
+    const product = await createProduct(db, { storeId: store.id, title: "Black Leather Loafer", category: "fashion", images: ["https://shop.withneo.app/loafer.webp"], basePrice: 4_500_000 });
     const variant = await createProductVariant(db, { productId: product.id, sku: "LOAFER-BLK-42", name: "Black / 42", attributes: { color: "black", size: "42" }, price: 4_500_000, initialStock: 2 });
     await publishProduct(db, product.id);
     const now = new Date().toISOString();
@@ -3161,7 +3164,7 @@ test("native catalog cart stages address and quote until its one-time action is 
         paymentFlowId: "flow-payment",
         paymentProvider: { ...mockPaymentProvider, name: "paystack" },
         logisticsProvider: mockLogisticsProvider,
-        appUrl: "https://shopwithneo.com",
+        appUrl: "https://shop.withneo.app",
         identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
       });
     };
@@ -3972,7 +3975,7 @@ test("catalogue product enquiries preserve the selected SKU and require selectio
         signature: createMockWhatsAppSignature(rawBody),
         conversationPlanner: testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer", needsClarification, clarificationQuestion: "Which product do you mean?" }),
         metaCatalogId: "catalog-context",
-        appUrl: "https://shopwithneo.com",
+        appUrl: "https://shop.withneo.app",
         assistantGroundedResponseEnabled: groundedResponseEnabled,
       });
     };
@@ -3986,7 +3989,7 @@ test("catalogue product enquiries preserve the selected SKU and require selectio
     assert.equal(selected.session.state, "buyer_product_selected");
     assert.equal(selected.selectedRecommendation?.variantId, variant.id);
     assert.equal(selected.outboundMessage?.messageType, "image");
-    assert.equal(selected.outboundMessage?.mediaUrl, "https://shopwithneo.com/assets/school-shoes.webp");
+    assert.equal(selected.outboundMessage?.mediaUrl, "https://shop.withneo.app/assets/school-shoes.webp");
     assert.match(selected.outboundMessage?.body ?? "", /add it to your cart/i);
     assert.equal((JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [selected.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "product_selected");
 
@@ -4011,13 +4014,13 @@ test("fallback recommendation selection stays in WhatsApp before creating an ord
     await ingestMockWhatsApp(db, "fallback-checkout-search", "black corporate shoe size 45", phoneNumber, {
       intent: "buyer_discovery",
       roleContext: "buyer",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
     });
     const selected = await ingestMockWhatsApp(db, "fallback-checkout-select", "1", phoneNumber, {
       intent: "buyer_discovery",
       roleContext: "buyer",
       selectionIndex: 1,
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
       assistantGroundedResponseEnabled: true,
     });
 
@@ -4064,7 +4067,7 @@ test("native Meta catalogue recommendations exclude cross-category substring mat
       signature: createMockWhatsAppSignature(rawBody),
       conversationPlanner: testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer" }),
       metaCatalogId: "catalog-relevance",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
     });
     const payload = search.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: { productRetailerIds?: string[] }[] } };
 
@@ -4134,7 +4137,7 @@ test("Nigerian price shorthand survives planning and constrains native catalogue
       signature: createMockWhatsAppSignature(rawBody),
       conversationPlanner: planner,
       metaCatalogId: "catalog-price-range",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
     });
     const payload = search.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: { productRetailerIds?: string[] }[] } };
     const commerceState = (search.session.metadata as { commerceState?: { buyer: { minimumPriceNaira?: number; maximumPriceNaira?: number } } }).commerceState;
@@ -4166,7 +4169,7 @@ test("Nigerian price shorthand survives planning and constrains native catalogue
       signature: createMockWhatsAppSignature(unavailableBody),
       conversationPlanner: planner,
       metaCatalogId: "catalog-price-range",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
     });
 
     assert.equal(unavailable.session.state, "buyer_discovery_no_results");
@@ -5245,7 +5248,7 @@ test("buyer recommendation selection never creates an order or payment", async (
     await createProductVariant(db, { productId: corporateShoe.id, sku: "CORP-BLK-45", name: "Black / 45", attributes: { color: "black", size: "45" }, price: 30_000_00, initialStock: 3 });
     await publishProduct(db, corporateShoe.id);
 
-    const search = await ingestMockWhatsApp(db, "wa-event-buyer-discovery-1", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer", appUrl: "https://shopwithneo.com" });
+    const search = await ingestMockWhatsApp(db, "wa-event-buyer-discovery-1", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer", appUrl: "https://shop.withneo.app" });
     const selectionPlanner: ConversationPlanner = {
       name: "test-llm",
       plan(input) {
@@ -5266,7 +5269,7 @@ test("buyer recommendation selection never creates an order or payment", async (
     };
     const selected = await ingestMockWhatsApp(db, "wa-event-buyer-discovery-2", "The first one looks good. How do I pay?", "+2348022222222", {
       conversationPlanner: selectionPlanner,
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
       buyerCheckoutFlowEnabled: true,
       buyerCheckoutFlowId: "buyer-checkout-flow",
     });
@@ -5306,16 +5309,16 @@ test("buyer recommendation selection never creates an order or payment", async (
       roleContext: "buyer",
       needsClarification: true,
       clarificationQuestion: "Which product do you mean?",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
     });
     assert.equal(picture.session.state, "buyer_product_selected");
     assert.equal(picture.outboundMessage?.messageType, "image");
-    assert.equal(picture.outboundMessage?.mediaUrl, "https://shopwithneo.com/assets/lagos-glow-wig.webp");
+    assert.equal(picture.outboundMessage?.mediaUrl, "https://shop.withneo.app/assets/lagos-glow-wig.webp");
 
     const newSearch = await ingestMockWhatsApp(db, "wa-event-buyer-discovery-new-search", "Can I get a corporate shoe, size 45 in black?", "+2348022222222", {
       intent: "buyer_discovery",
       roleContext: "buyer",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
     });
     assert.equal(newSearch.session.state, "buyer_discovery_results");
     assert.deepEqual(newSearch.recommendations?.map((recommendation) => recommendation.title), ["Black Corporate Shoe"]);
@@ -5347,7 +5350,7 @@ test("buyer can discover an active group deal through WhatsApp", async () => {
       "wa-event-group-search-1",
       "Is there a group buy on a 6-litre air fryer from any verified seller? I'm in Abuja.",
       "+2348022222222",
-      { intent: "buyer_discovery", roleContext: "buyer", appUrl: "https://shopwithneo.com", assistantGroundedResponseEnabled: true },
+      { intent: "buyer_discovery", roleContext: "buyer", appUrl: "https://shop.withneo.app", assistantGroundedResponseEnabled: true },
     );
 
     assert.equal(result.session.state, "buyer_discovery_group_deal");
@@ -5372,7 +5375,7 @@ test("buyer can discover an active group deal through WhatsApp", async () => {
       },
       conversationPlanner: testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer" }),
       addressFlowId: "group-address-flow",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
       identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
@@ -5563,7 +5566,7 @@ test("buyer can track a purchased item by name entirely in WhatsApp", async () =
     assert.match(tracking.outboundMessage?.body ?? "", new RegExp(order.orderNumber));
     assert.match(tracking.outboundMessage?.body ?? "", /Lagos Glow Wig/);
     assert.match(tracking.outboundMessage?.body ?? "", /Payment: Pending/);
-    assert.match(tracking.outboundMessage?.body ?? "", new RegExp(`Delivery: In Transit · ${trackingNumber}`));
+    assert.match(tracking.outboundMessage?.body ?? "", new RegExp(`Delivery: In transit · ${trackingNumber}`));
     assert.match(tracking.outboundMessage?.body ?? "", /Package reached the Lagos hub · Lagos hub/);
     assert.match(tracking.outboundMessage?.body ?? "", /Package collected from seller · Ikeja, Lagos/);
     assert.equal(tracking.outboundMessage?.messageType, "interactive");
@@ -5993,7 +5996,7 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     const preparing = await ingestMockWhatsApp(db, "wa-event-seller-orders-4", "Mark preparing");
     assert.equal((await getOrder(db, confirmed.order.id)).status, "preparing");
     assert.equal(preparing.session.state, "seller_orders_selected");
-    assert.match(preparing.outboundMessage?.body ?? "", /Marked preparing done/);
+    assert.match(preparing.outboundMessage?.body ?? "", new RegExp(`Order ${confirmed.order.orderNumber} is now being prepared\\.`));
     assert.match(preparing.outboundMessage?.body ?? "", /Next action: Mark ready/);
     const preparingMilestone = await db.queryOne<{ raw_payload: string }>(
       "SELECT raw_payload FROM message_events WHERE direction = 'outbound' AND body LIKE '% is preparing your order.' ORDER BY created_at DESC LIMIT 1",
@@ -6004,7 +6007,8 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.equal((await getOrder(db, confirmed.order.id)).status, "ready_for_dispatch");
     assert.equal(ready.session.state, "seller_orders_selected");
     assert.equal(ready.outboundMessage?.messageType, "interactive");
-    assert.match(ready.outboundMessage?.body ?? "", /Marked ready done/);
+    assert.match(ready.outboundMessage?.body ?? "", new RegExp(`Order ${confirmed.order.orderNumber} is ready for dispatch\\.`));
+    assert.match(ready.outboundMessage?.body ?? "", /Status: Ready for dispatch/);
     assert.match(ready.outboundMessage?.body ?? "", /merchant pickup address/);
     const readyMilestone = await db.queryOne<{ raw_payload: string }>(
       "SELECT raw_payload FROM message_events WHERE direction = 'outbound' AND body = $1 ORDER BY created_at DESC LIMIT 1",
@@ -6905,7 +6909,7 @@ test("seller verification and payout checkpoints resume read-only through suppor
     const verification = await ingestMockWhatsApp(db, "seller-registration-resume-start", "Verify my shop", phone, {
       intent: "seller_registration",
       roleContext: "seller",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
     });
     assert.equal(verification.session.state, "seller_verification_pending");
     assert.ok(verification.merchant);
@@ -6925,7 +6929,7 @@ test("seller verification and payout checkpoints resume read-only through suppor
     const registrationResumed = await ingestMockWhatsApp(db, "seller-registration-resume-open-support", "Resume seller verification", phone, {
       intent: "unknown",
       roleContext: "unknown",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
     });
     assert.equal(registrationResumed.session.automationStatus, "active");
     assert.equal(registrationResumed.supportCase, undefined);
@@ -6953,7 +6957,7 @@ test("seller verification and payout checkpoints resume read-only through suppor
     const payouts = await ingestMockWhatsApp(db, "seller-payout-resume-start", "View payouts", phone, {
       intent: "seller_payouts",
       roleContext: "seller",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
     });
@@ -6977,7 +6981,7 @@ test("seller verification and payout checkpoints resume read-only through suppor
     const payoutResumed = await ingestMockWhatsApp(db, "seller-payout-resume", "Resume seller payouts", phone, {
       intent: "unknown",
       roleContext: "unknown",
-      appUrl: "https://shopwithneo.com",
+      appUrl: "https://shop.withneo.app",
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
     });
@@ -7760,7 +7764,7 @@ test("bounded cart and order references resume through support and tracking depe
     const pickup = await createAddress(db, { userId: owner.id, recipientName: "Reference Home", phoneNumber: owner.phoneNumber, line1: "8 Warehouse Lane", city: "Ikeja", state: "Lagos" });
     const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Reference Home", category: "home", whatsappNumber: owner.phoneNumber, pickupAddressId: pickup.id, status: "active" });
     const store = await createStore(db, { merchantId: merchant.id, name: "Reference Home", slug: "reference-home", status: "active" });
-    const product = await createProduct(db, { storeId: store.id, title: "Reference Table Lamp", category: "home", images: ["https://shopwithneo.com/reference-lamp.webp"], basePrice: 18_000_00 });
+    const product = await createProduct(db, { storeId: store.id, title: "Reference Table Lamp", category: "home", images: ["https://shop.withneo.app/reference-lamp.webp"], basePrice: 18_000_00 });
     const variant = await createProductVariant(db, { productId: product.id, sku: "REF-LAMP-1", name: "Black", price: 18_000_00, initialStock: 3 });
     await publishProduct(db, product.id);
     const now = new Date().toISOString();
@@ -7788,7 +7792,7 @@ test("bounded cart and order references resume through support and tracking depe
         metaCatalogId: "reference-catalog",
         addressFlowId: "reference-address-flow",
         logisticsProvider: mockLogisticsProvider,
-        appUrl: "https://shopwithneo.com",
+        appUrl: "https://shop.withneo.app",
         assistantDialoguePolicyEnabled: true,
         identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
       });
@@ -7924,7 +7928,7 @@ test("bounded cart and order references resume through support and tracking depe
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_order_auth_challenges WHERE order_id = $1", [completed.order?.id]))?.count, 0);
 
     const otherPhone = "+2348022222422";
-    const isolated = await ingestMockWhatsApp(db, "bounded-workflow-other-session", "Track that order", otherPhone, { intent: "unknown", roleContext: "unknown", appUrl: "https://shopwithneo.com" });
+    const isolated = await ingestMockWhatsApp(db, "bounded-workflow-other-session", "Track that order", otherPhone, { intent: "unknown", roleContext: "unknown", appUrl: "https://shop.withneo.app" });
     assert.equal(isolated.session.state, "identified");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM buyer_order_auth_challenges WHERE order_id = $1", [completed.order?.id]))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 1);

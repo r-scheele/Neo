@@ -279,7 +279,7 @@ test("replays verified-buyer saved-cart recovery from exact frozen facts without
     const pickup = await createAddress(db, { userId: owner.id, recipientName: "Replay Seller", phoneNumber: owner.phoneNumber, line1: "8 Replay Lane", city: "Ikeja", state: "Lagos" });
     const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Replay Store", category: "home", whatsappNumber: owner.phoneNumber, pickupAddressId: pickup.id, status: "active" });
     const store = await createStore(db, { merchantId: merchant.id, name: "Replay Store", slug: "replay-store", status: "active" });
-    const product = await createProduct(db, { storeId: store.id, title: "Replay Lamp", category: "home", images: ["https://shopwithneo.com/replay-lamp.webp"], basePrice: 25_000_00 });
+    const product = await createProduct(db, { storeId: store.id, title: "Replay Lamp", category: "home", images: ["https://shop.withneo.app/replay-lamp.webp"], basePrice: 25_000_00 });
     const variant = await createProductVariant(db, { productId: product.id, sku: "REPLAY-LAMP-1", name: "Black", price: 25_000_00, initialStock: 4 });
     await publishProduct(db, product.id);
     const now = new Date().toISOString();
@@ -446,7 +446,7 @@ test("candidate runtime replays verified-buyer order tracking without database a
         signature: createMockWhatsAppSignature(rawBody),
         conversationPlanner: planner,
         applicationRelease: "tracking-production-v1",
-        appUrl: "https://shopwithneo.com",
+        appUrl: "https://shop.withneo.app",
         assistantGroundedResponseEnabled: true,
         assistantDialoguePolicyEnabled: true,
         automatedCommerceWritesEnabled: false,
@@ -1142,7 +1142,7 @@ test("candidate runtime reexecutes a direct result selection from the immediatel
         signature: createMockWhatsAppSignature(rawBody),
         conversationPlanner: planner,
         applicationRelease: "selection-production-v1",
-        appUrl: "https://shopwithneo.com",
+        appUrl: "https://shop.withneo.app",
         assistantDialoguePolicyEnabled: true,
         assistantGroundedResponseEnabled: true,
         automatedCommerceWritesEnabled: false,
@@ -1360,7 +1360,7 @@ test("candidate runtime replays exact public group-deal result and no-result fac
         signature: createMockWhatsAppSignature(rawBody),
         conversationPlanner: planner,
         applicationRelease: "group-production-v1",
-        appUrl: "https://shopwithneo.com",
+        appUrl: "https://shop.withneo.app",
         assistantGroundedResponseEnabled: true,
         assistantDialoguePolicyEnabled: true,
         automatedCommerceWritesEnabled: false,

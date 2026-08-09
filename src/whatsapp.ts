@@ -39,6 +39,7 @@ import {
 import { sellerCustomerForMerchant, sellerCustomersForMerchant, sellerFollowUpBody, sellerFollowUpPermission, type SellerCustomerRecord, type SellerFollowUpTemplate } from "./customers";
 import type { AppDatabase } from "./db";
 import { ProviderResponseError, type DeliveryMode } from "./durable-queue";
+import type { ChannelRoute } from "./platform/channel-routing";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { listBuyerSavedIntents, notificationConsentForBuyer, saveBuyerIntent, setBuyerNotificationConsent, type NotificationPurpose } from "./saved-intents";
 import type { RuntimeEnv } from "./env";
@@ -281,7 +282,7 @@ export type ChatIntent =
   | "privacy_request"
   | "unknown";
 export type MessageDirection = "inbound" | "outbound";
-export type MessageType = "text" | "image" | "audio" | "document" | "location" | "interactive" | "template" | "flow" | "order";
+export type MessageType = "text" | "image" | "video" | "audio" | "document" | "location" | "interactive" | "template" | "flow" | "order";
 
 type ChatSessionRow = {
   id: string;
@@ -534,12 +535,14 @@ export type WhatsAppInboundWebhookEvent = {
   catalogOrder?: { catalogId: string; items: { retailerId: string; quantity: number; itemPrice?: number; currency?: string }[] };
   flowResponse?: Record<string, string>;
   location?: { latitude: number; longitude: number; name?: string; address?: string };
-  media?: { id: string; kind: "image" | "audio" | "document"; mimeType?: string; fileName?: string; sha256?: string };
+  media?: { id: string; kind: "image" | "video" | "audio" | "document"; mimeType?: string; fileName?: string; sha256?: string };
   identityVerificationRequestId?: string;
   identityVerification?: MerchantNinVerificationOutcome;
   closedBetaInviteFingerprint?: string;
   buyerCheckoutFlowSessionId?: string;
   buyerCheckoutFlowResultDigest?: string;
+  channelAddress?: { businessAccountId: string; phoneNumberId: string };
+  channelRoute?: ChannelRoute;
 };
 
 export type WhatsAppInteractiveMessage =
@@ -610,6 +613,7 @@ export type WhatsAppOutboundMessagePayload = {
 
 export type WhatsAppOutboundMessage = WhatsAppOutboundMessagePayload & {
   toPhoneNumber: string;
+  channelAddress?: { businessAccountId: string; phoneNumberId: string; routeId?: string };
   commandContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string };
   deliveryFailureFallback?: WhatsAppOutboundMessagePayload;
 };
@@ -736,7 +740,7 @@ const DEFAULT_OPENAI_REQUEST_TIMEOUT_MS = 10_000;
 export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v2" as const;
 export const CONVERSATION_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v2" as const;
 const ACTIVE_CONVERSATION_TTL_MS = 30 * 60 * 1_000;
-const MESSAGE_TYPES: MessageType[] = ["text", "image", "audio", "document", "location", "interactive", "template", "flow", "order"];
+const MESSAGE_TYPES: MessageType[] = ["text", "image", "video", "audio", "document", "location", "interactive", "template", "flow", "order"];
 const CHAT_INTENTS: ChatIntent[] = ["seller_registration", "product_creation", "seller_payouts", "seller_orders", "seller_customers", "buyer_discovery", "order_tracking", "privacy_request", "unknown"];
 const CHAT_ROLE_CONTEXTS: ChatRoleContext[] = ["buyer", "seller", "unknown"];
 const CONVERSATION_REPLY_MODES: ConversationReplyMode[] = ["text", "button", "list", "cta_url"];
@@ -1061,6 +1065,7 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
       identityVerification: event.identityVerification,
       occurredAt: event.occurredAt,
       providerSequence: event.providerSequence,
+      channelAddress: whatsappChannelAddress(event.channelAddress),
       rawPayload: event.rawPayload ?? event,
     };
   },
@@ -1111,8 +1116,9 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
       return parseMetaInboundWebhook(rawBody);
     },
     async sendMessage(message) {
+      const outboundPhoneNumberId = message.channelAddress?.phoneNumberId ?? phoneNumberId;
       const response = await fetchWithTimeout(
-        `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(phoneNumberId)}/messages`,
+        `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(outboundPhoneNumberId)}/messages`,
         {
           method: "POST",
           headers: {
@@ -1293,7 +1299,7 @@ export async function ingestWhatsAppWebhook(
     privacyChannelAdapter?: PrivacyDeletionChannelAdapter;
     supportChannelAdapter?: SupportChannelAdapter;
     orderRemedyChannelAdapter?: OrderRemedyChannelAdapter;
-    inboxEvent?: { id: string; tenantId?: string; occurredAt: string; providerSequence?: string; receiptOrder: number };
+    inboxEvent?: { id: string; tenantId?: string; domain?: string; conversationKey?: string; occurredAt: string; providerSequence?: string; receiptOrder: number; traceId?: string };
     scenarioId?: string;
     lateEvent?: boolean;
   },
@@ -1336,9 +1342,9 @@ export async function ingestWhatsAppWebhook(
   const now = new Date().toISOString();
   const turnStartedAt = performance.now();
   const lifecycleRecorder = createPlatformLifecycleRecorder(db, {
-    traceId: input.inboxEvent ? `inbox:${input.inboxEvent.id}` : `whatsapp:${event.eventId}`,
+    traceId: input.inboxEvent?.traceId ?? (input.inboxEvent ? `inbox:${input.inboxEvent.id}` : `whatsapp:${event.eventId}`),
     tenantId: input.inboxEvent?.tenantId ?? "neo",
-    domain: "commerce",
+    domain: input.inboxEvent?.domain ?? "commerce",
     sourceType: input.inboxEvent ? "inbox_event" : "whatsapp_event",
     sourceId: input.inboxEvent?.id ?? event.eventId,
     provider: provider.name,
@@ -1355,7 +1361,8 @@ export async function ingestWhatsAppWebhook(
       ...(input.scenarioId ? { scenarioId: input.scenarioId } : {}),
     },
   });
-  const existingSession = await latestWhatsAppSession(db, event.fromPhoneNumber);
+  const routeConversationIdentity = input.inboxEvent?.conversationKey ? `whatsapp:${input.inboxEvent.conversationKey}` : undefined;
+  const existingSession = await latestWhatsAppSession(db, event.fromPhoneNumber, routeConversationIdentity);
   const existingSender = event.forwarded ? await findUserByPhoneNumber(db, event.fromPhoneNumber) : undefined;
   const existingSenderMerchant = existingSender ? await merchantForOwner(db, existingSender.id) : undefined;
   const sellerForwardedMessage = Boolean(event.forwarded && existingSenderMerchant);
@@ -1589,7 +1596,7 @@ export async function ingestWhatsAppWebhook(
       return { session, message, duplicate: true };
     }
 
-    const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now);
+    const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, routeConversationIdentity);
     const storedMetadata = readChatMetadata(session);
     const activeMetadata = pureGreetingRequested || categoryBrowseRequested
       ? storedMetadata
@@ -3566,7 +3573,7 @@ export async function ingestWhatsAppWebhook(
     const sessionLifecycleRecorder = createPlatformLifecycleRecorder(transaction, {
       traceId: input.inboxEvent ? `inbox:${input.inboxEvent.id}` : `whatsapp:${event.eventId}`,
       tenantId: input.inboxEvent?.tenantId ?? "neo",
-      domain: "commerce",
+      domain: input.inboxEvent?.domain ?? "commerce",
       sourceType: input.inboxEvent ? "inbox_event" : "whatsapp_event",
       sourceId: input.inboxEvent?.id ?? event.eventId,
       provider: provider.name,
@@ -8570,8 +8577,8 @@ export async function messageEventsForSession(db: AppDatabase, chatSessionId: st
   )).map(mapMessageEvent);
 }
 
-async function latestWhatsAppSession(db: AppDatabase, phoneNumber: string): Promise<ChatSessionRecord | undefined> {
-  const identity = `whatsapp:${required(phoneNumber, "Phone number")}`;
+async function latestWhatsAppSession(db: AppDatabase, phoneNumber: string, conversationIdentity?: string): Promise<ChatSessionRecord | undefined> {
+  const identity = conversationIdentity ?? `whatsapp:${required(phoneNumber, "Phone number")}`;
   const row = await db.queryOne<ChatSessionRow>(
     "SELECT * FROM chat_sessions WHERE conversation_identity = $1 ORDER BY last_message_at DESC, id DESC LIMIT 1",
     [identity],
@@ -8579,9 +8586,10 @@ async function latestWhatsAppSession(db: AppDatabase, phoneNumber: string): Prom
   return row ? mapChatSession(row) : undefined;
 }
 
-async function getOrCreateWhatsAppSession(db: AppDatabase, phoneNumber: string, now: string): Promise<ChatSessionRecord> {
+async function getOrCreateWhatsAppSession(db: AppDatabase, phoneNumber: string, now: string, conversationIdentity?: string): Promise<ChatSessionRecord> {
   const normalizedPhoneNumber = required(phoneNumber, "Phone number");
-  const existing = await latestWhatsAppSession(db, normalizedPhoneNumber);
+  const identity = conversationIdentity ?? `whatsapp:${normalizedPhoneNumber}`;
+  const existing = await latestWhatsAppSession(db, normalizedPhoneNumber, identity);
 
   if (existing) {
     return existing;
@@ -8594,7 +8602,7 @@ async function getOrCreateWhatsAppSession(db: AppDatabase, phoneNumber: string, 
       id, channel, user_id, phone_number, role_context, current_intent, state, metadata_json, started_at, last_message_at,
       conversation_identity, platform_conversation_id, state_version, state_schema_version, automation_status
     ) VALUES ($1, 'whatsapp', NULL, $2, 'unknown', NULL, 'new', NULL, $3, $4, $5, $6, 0, 1, 'active')`,
-    [sessionId, normalizedPhoneNumber, now, now, `whatsapp:${normalizedPhoneNumber}`, sessionId],
+    [sessionId, normalizedPhoneNumber, now, now, identity, sessionId],
   );
 
   return getChatSession(db, sessionId);
@@ -9160,7 +9168,7 @@ async function sellerReturnLaterRecapMessage(
         const order = await getOrder(db, reference.targetId);
         if (order.merchantId === merchant.id) {
           task = `reviewing order ${order.orderNumber}`;
-          changedFact = `It is now ${titleCase(order.status)}.`;
+          changedFact = `It is now ${statusLabel(order.status)}.`;
           path = `/seller/orders/${encodeURIComponent(order.orderNumber)}`;
         }
       } catch {
@@ -11808,7 +11816,8 @@ function parseJsonObject(text: string, label: string): Record<string, unknown> {
 
 function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
   const payload = JSON.parse(rawBody) as unknown;
-  const message = firstMetaMessage(payload);
+  const context = firstMetaMessageContext(payload);
+  const message = context?.message;
 
   if (!message) {
     throw new Error("Meta WhatsApp webhook does not contain a message event.");
@@ -11835,7 +11844,13 @@ function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
     rawPayload: payload,
     occurredAt: metaOccurredAt(message),
     providerSequence: stringValue(message.timestamp),
+    channelAddress: context?.channelAddress,
   };
+}
+
+export function metaWhatsAppChannelAddress(rawBody: string): WhatsAppInboundWebhookEvent["channelAddress"] {
+  const payload = JSON.parse(rawBody) as unknown;
+  return firstMetaChannelAddress(payload);
 }
 
 function metaOccurredAt(message: Record<string, unknown>): string | undefined {
@@ -11850,6 +11865,10 @@ function metaForwarded(message: Record<string, unknown>): boolean {
 }
 
 function firstMetaMessage(payload: unknown): Record<string, unknown> | undefined {
+  return firstMetaMessageContext(payload)?.message;
+}
+
+function firstMetaMessageContext(payload: unknown): { message: Record<string, unknown>; channelAddress?: NonNullable<WhatsAppInboundWebhookEvent["channelAddress"]> } | undefined {
   const root = recordValue(payload);
 
   for (const entry of arrayValue(root?.entry)) {
@@ -11862,12 +11881,41 @@ function firstMetaMessage(payload: unknown): Record<string, unknown> | undefined
       const messageRecord = recordValue(message);
 
       if (messageRecord) {
-        return messageRecord;
+        return { message: messageRecord, channelAddress: metaChannelAddress(entryRecord, valueRecord) };
       }
     }
   }
 
   return undefined;
+}
+
+function firstMetaChannelAddress(payload: unknown): WhatsAppInboundWebhookEvent["channelAddress"] {
+  const root = recordValue(payload);
+  for (const entry of arrayValue(root?.entry)) {
+    const entryRecord = recordValue(entry);
+    for (const change of arrayValue(entryRecord?.changes)) {
+      const valueRecord = recordValue(recordValue(change)?.value);
+      const address = metaChannelAddress(entryRecord, valueRecord);
+      if (address) return address;
+    }
+  }
+  return undefined;
+}
+
+function metaChannelAddress(
+  entry: Record<string, unknown> | undefined,
+  value: Record<string, unknown> | undefined,
+): WhatsAppInboundWebhookEvent["channelAddress"] {
+  const businessAccountId = stringValue(entry?.id)?.trim();
+  const phoneNumberId = stringValue(recordValue(value?.metadata)?.phone_number_id)?.trim();
+  return businessAccountId && phoneNumberId ? { businessAccountId, phoneNumberId } : undefined;
+}
+
+function whatsappChannelAddress(value: unknown): WhatsAppInboundWebhookEvent["channelAddress"] {
+  const record = recordValue(value);
+  const businessAccountId = stringValue(record?.businessAccountId)?.trim();
+  const phoneNumberId = stringValue(record?.phoneNumberId)?.trim();
+  return businessAccountId && phoneNumberId ? { businessAccountId, phoneNumberId } : undefined;
 }
 
 function metaMessageBody(message: Record<string, unknown>): string | undefined {
@@ -11877,8 +11925,8 @@ function metaMessageBody(message: Record<string, unknown>): string | undefined {
     return stringValue(recordValue(message.text)?.body);
   }
 
-  if (messageType === "image") {
-    return stringValue(recordValue(message.image)?.caption);
+  if (messageType === "image" || messageType === "video") {
+    return stringValue(recordValue(message[messageType])?.caption);
   }
 
   if (messageType === "document") {
@@ -11948,7 +11996,7 @@ function metaLocation(message: Record<string, unknown>): WhatsAppInboundWebhookE
 }
 
 function metaInboundMedia(message: Record<string, unknown>, messageType: MessageType): WhatsAppInboundWebhookEvent["media"] {
-  if (messageType !== "image" && messageType !== "audio" && messageType !== "document") return undefined;
+  if (messageType !== "image" && messageType !== "video" && messageType !== "audio" && messageType !== "document") return undefined;
   const media = recordValue(message[messageType]);
   const id = stringValue(media?.id);
   if (!id) return undefined;
@@ -11962,7 +12010,7 @@ function metaInboundMedia(message: Record<string, unknown>, messageType: Message
 }
 
 function metaMediaReference(message: Record<string, unknown>, messageType: MessageType): string | undefined {
-  if (messageType !== "image" && messageType !== "audio" && messageType !== "document") {
+  if (messageType !== "image" && messageType !== "video" && messageType !== "audio" && messageType !== "document") {
     return undefined;
   }
 
@@ -12040,6 +12088,19 @@ function metaOutboundPayload(message: WhatsAppOutboundMessage): Record<string, u
       ...base,
       type: "image",
       image: {
+        ...media,
+        ...(optional(message.body) ? { caption: optional(message.body) } : {}),
+      },
+    };
+  }
+
+  if (message.messageType === "video") {
+    const mediaUrl = required(message.mediaUrl, "WhatsApp video URL");
+    const media = mediaUrl.startsWith("meta:video:") ? { id: mediaUrl.slice("meta:video:".length) } : { link: mediaUrl };
+    return {
+      ...base,
+      type: "video",
+      video: {
         ...media,
         ...(optional(message.body) ? { caption: optional(message.body) } : {}),
       },
@@ -12551,7 +12612,8 @@ function titleCase(value: string): string {
 
 function statusLabel(value: string): string {
   if (value === "awaiting_payment" || value === "payment_pending") return "Awaiting payment";
-  return titleCase(value.replace(/_/g, " "));
+  const normalized = value.replace(/_/g, " ");
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
 }
 
 function guessProductCategory(text: string, fallback: string): string {
@@ -12684,7 +12746,7 @@ function sellerSetupCompleteMessage(): WhatsAppOutboundMessageContent {
 }
 
 function sellerOnboardingChoiceMessage(): WhatsAppOutboundMessageContent {
-  return interactiveButtons("Welcome 👋\n\nI’ll help you sell on WhatsApp. Bring in an authorized Meta catalog or start with a new Neo catalogue.", [
+  return interactiveButtons("Welcome 👋\n\nI’m Neo. I’ll help you sell on WhatsApp. Bring in an authorized Meta catalog or start with a new Neo Commerce catalogue.", [
     { id: "Connect Existing Shop", title: "Connect shop" },
     { id: "Start Fresh", title: "Start fresh" },
   ]);
@@ -12916,7 +12978,7 @@ async function sendBuyerRecommendationMessages(
         body,
         interactive: {
           type: "product_list",
-          headerText: "Neo top picks",
+          headerText: "Neo Commerce top picks",
           body,
           footerText: "Verified shops show a badge beside their name.",
           catalogId: input.metaCatalogId,
@@ -12960,7 +13022,7 @@ async function sendGroundedBuyerRecommendationMessages(
       body: response.body,
       interactive: {
         type: "product_list",
-        headerText: "Neo top picks",
+        headerText: "Neo Commerce top picks",
         body: response.body,
         footerText: "Verified shops show a badge beside their name.",
         catalogId: input.metaCatalogId,
@@ -13126,7 +13188,7 @@ async function sellerOrderListMessage(db: AppDatabase, orders: OrderRecord[]): P
         return {
           id: String(index + 1),
           title: shortText(`${index + 1}. ${order.orderNumber}`, 24),
-          description: shortText(`${action?.label ?? titleCase(order.status)} · ${firstItem} · ${formatNaira(order.total)}`, 72),
+          description: shortText(`${action?.label ?? statusLabel(order.status)} · ${firstItem} · ${formatNaira(order.total)}`, 72),
         };
       })),
     },
@@ -13140,7 +13202,7 @@ function sellerOrderFactListMessage(fact: SellerOrderListToolFact, body: string)
       rows: fact.orders.map((order, index) => ({
         id: String(index + 1),
         title: shortText(`${index + 1}. ${order.orderNumber}`, 24),
-        description: shortText(`${order.nextActionLabel ?? titleCase(order.orderStatus)} · ${order.itemTitle} · ${formatNaira(order.total)}`, 72),
+        description: shortText(`${order.nextActionLabel ?? statusLabel(order.orderStatus)} · ${order.itemTitle} · ${formatNaira(order.total)}`, 72),
       })),
     },
   ]);
@@ -13151,7 +13213,7 @@ function sellerOrderFactDetailBody(fact: SellerOrderDetailToolFact, prefix?: str
     prefix,
     fact.nextAction === "confirm_stock" ? `Review order ${fact.orderNumber} before accepting it.` : undefined,
     `${fact.orderNumber}: ${fact.itemTitle} · ${formatNaira(fact.total)}.`,
-    `Buyer: ${fact.buyerPhoneNumber}. Status: ${titleCase(fact.orderStatus)}.`,
+    `Buyer: ${fact.buyerPhoneNumber}. Status: ${statusLabel(fact.orderStatus)}.`,
     `Payment: ${fact.paymentStatus ? titleCase(fact.paymentStatus) : "No payment yet"}. Shipment: ${fact.shipmentTrackingNumber ?? (fact.shipmentStatus ? titleCase(fact.shipmentStatus) : "Not requested")}.`,
     fact.deliveryQuote ? `Delivery quote: ${formatNaira(fact.deliveryQuote.fee)} · ${fact.deliveryQuote.promisedDeliveryWindow}.` : undefined,
     fact.orderStatus === "in_transit" ? `Order ${fact.orderNumber} is on the way.` : undefined,
@@ -13407,7 +13469,7 @@ async function sellerOrderDetailMessage(db: AppDatabase, merchant: MerchantRecor
     prefix,
     action?.intent === "confirm_stock" ? `Review order ${order.orderNumber} before accepting it.` : undefined,
     `${order.orderNumber}: ${firstItem} · ${formatNaira(order.total)}.`,
-    `Buyer: ${buyer.phoneNumber}. Status: ${titleCase(order.status)}.`,
+    `Buyer: ${buyer.phoneNumber}. Status: ${statusLabel(order.status)}.`,
     `Payment: ${payment ? titleCase(payment.status) : "No payment yet"}. Shipment: ${shipment ? shipment.trackingNumber : "Not requested"}.`,
     quote ? `Delivery quote: ${formatNaira(quote.fee)} · ${quote.promisedDeliveryWindow}.` : undefined,
     order.status === "in_transit" ? `Order ${order.orderNumber} is on the way.` : undefined,
@@ -13545,7 +13607,11 @@ async function sellerOrderActionBody(db: AppDatabase, order: OrderRecord, action
     return `Dispatch requested for ${order.orderNumber}. Tracking: ${shipment.trackingNumber}.`;
   }
 
-  return `${sellerOrderActionLabel(action)} done for ${order.orderNumber}. Status is now ${titleCase(order.status)}.`;
+  if (action === "mark_preparing") return `Order ${order.orderNumber} is now being prepared.`;
+  if (action === "mark_ready") return `Order ${order.orderNumber} is ready for dispatch.`;
+  if (action === "complete_order") return `Order ${order.orderNumber} is complete.`;
+
+  return `${sellerOrderActionLabel(action)} for ${order.orderNumber}. Status: ${statusLabel(order.status)}.`;
 }
 
 function sellerOrderActionLabel(action: SellerOrderActionIntent): string {
@@ -13570,7 +13636,7 @@ function mainCommerceMenuMessage(body: string): WhatsAppOutboundMessageContent {
 function buyerEntryMenuMessage(body: string): WhatsAppOutboundMessageContent {
   return interactiveButtons(body, [
     { id: "Find a product", title: "Find a product" },
-    { id: "Sell on Neo", title: "Sell on Neo" },
+    { id: "Sell on Neo", title: "Sell on Neo Commerce" },
   ]);
 }
 

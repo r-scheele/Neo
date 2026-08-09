@@ -7,10 +7,10 @@ import { createOpenApiDocument, serializeOpenApiDocument, validateOpenApiDocumen
 
 const env = readEnv({
   APP_ENV: "test",
-  APP_URL: "https://app.shopwithneo.com",
-  PUBLIC_SITE_URL: "https://shopwithneo.com",
-  API_URL: "https://api.shopwithneo.com",
-  DOCS_URL: "https://docs.shopwithneo.com",
+  APP_URL: "https://app.withneo.app",
+  PUBLIC_SITE_URL: "https://shop.withneo.app",
+  API_URL: "https://api.withneo.app",
+  DOCS_URL: "https://docs.withneo.app",
   DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/neo_test",
 });
 
@@ -22,7 +22,7 @@ test("OpenAPI contract covers the public HTTP boundary with stable operation IDs
   assert.equal(result.operations, 13);
   assert.ok(result.schemas >= 10);
   assert.equal(document.jsonSchemaDialect, "https://spec.openapis.org/oas/3.1/dialect/base");
-  assert.deepEqual(document.servers, [{ url: "https://api.shopwithneo.com", description: "test API origin" }]);
+  assert.deepEqual(document.servers, [{ url: "https://api.withneo.app", description: "test API origin" }]);
   assert.equal(document.paths["/health"]?.get?.operationId, "getHealth");
   assert.equal(document.paths["/webhooks/whatsapp"]?.get?.operationId, "verifyWhatsAppWebhook");
   assert.equal(document.paths["/webhooks/whatsapp"]?.post?.operationId, "receiveWhatsAppWebhook");

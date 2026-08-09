@@ -2,6 +2,22 @@
 
 Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.md).
 
+This document is primarily the Commerce journey on the Neo Commerce WhatsApp number. Neo Homes uses an entirely separate display number and Meta `phone_number_id`; no Commerce session, action, template, Flow, credential, allowlist, confirmation, queue identity, or business record crosses between the two numbers.
+
+## Neo Homes local MVP journey
+
+This journey is implemented locally behind default-off flags and is not deployed or available publicly.
+
+1. On the dedicated Homes number, “I’m moving out” creates or resumes one private free listing draft. Neo asks for the most useful missing fact: shared/pinned location, apartment type, rent period/amount, disclosed fees, availability, safe area label, private interior/walkthrough media, and private exterior/surroundings media.
+2. Typed location is secondary. Publication remains blocked until canonical WhatsApp coordinates with source provenance exist. Chat and matched surfaces never show the exact coordinates.
+3. Neo shows the exact current listing review. Only its actor/owner/listing/conversation/state/version/digest-bound button publishes; corrections, return later, cancellation, withdrawal, stale input, and duplicate delivery remain safe.
+4. “I’m looking for…” creates or resumes a private search draft. Neo captures apartment type, area or private reference location, maximum rent period/amount and fee treatment, move window, distance or provider-evidenced travel preference, standard/instant preference, and explicit notification consent.
+5. Only exact review activates a search. The user can pause, resume, expire, or delete it; deletion clears private criteria and suppresses derived matching work.
+6. A published current listing is evaluated only against active, current, consented searches. A relevant deduplicated alert explains safe match facts, labels straight-line distance accurately, uses fresh provider travel evidence only when present, and rechecks eligibility immediately before the exact Homes-number send.
+7. The searcher reviews the listing and confirms interest. Neo asks the person moving out for exact consent. Only current mutual consent creates one idempotent introduction and shares the two contacts. The MVP ends there.
+8. Optional urgency grants are a separate default-off review flow. They may change alert timing or bounded access intensity, but cannot publish supply, paywall ordinary relevance, or make an irrelevant listing relevant.
+9. Unknown, disabled, conflicting, unallowlisted, or Commerce routes create no Homes business state. Rollback disables Homes and its route without moving any conversation or reply to Commerce.
+
 # Buyer journey
 
 ## 1. Enter Neo
@@ -10,7 +26,7 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 - **What the buyer sees:** A short welcome or an immediate response to their request
 - **How the buyer interacts:** Type a request freely or tap one of two or three starting actions
 - **Recommended writing:** **Greeting only:** “Hi, I’m Neo. Tell me what you want to buy, or choose an option below.” **Clear request:** “I’ll help you find that.”
-- **Primary action:** `Find a product`, `Sell on Neo`, or continue typing
+- **Primary action:** `Find a product`, `Sell on Neo Commerce`, or continue typing
 
 ## 2. Describe a need
 

@@ -6,16 +6,21 @@ This compatibility page exists because older links and audits reference `docs/AR
 
 ## Current mental model
 
-Neo is a WhatsApp-first conversational commerce platform implemented as a TypeScript modular monolith on PostgreSQL 17.
+Neo is the parent platform and brand, implemented as a TypeScript modular monolith on PostgreSQL 17. Neo Commerce is the current WhatsApp-first product. Neo Homes is a locally verified, default-off and separately branded vertical that proves the reusable boundary without making Homes deployed, reachable, or publicly available.
 
 ```mermaid
 flowchart LR
-    Person["Buyer or seller"] --> Channel["WhatsApp, Flow, or web"]
-    Channel --> Core["Platform Core"]
+    Person["Person"] --> Brand["Neo parent brand"]
+    Brand --> Channel["Vertical web surface or WhatsApp number"]
+    Channel --> Route["Exact tenant and vertical route"]
+    Route --> Core["Platform Core"]
     Core --> Commerce["Commerce adapters"]
-    Commerce --> Domain["Deterministic domain services"]
-    Domain --> PG[("PostgreSQL")]
-    Domain --> Outbox[("Durable outbox")]
+    Core --> Homes["Homes MV-03–MV-07 domain"]
+    Commerce --> Domain["Deterministic Commerce services"]
+    Commerce --> PG[("PostgreSQL")]
+    Homes --> PG
+    Commerce --> Outbox[("Durable outbox")]
+    Homes --> Outbox
     Outbox --> Provider["External provider"]
     Provider --> Inbox[("Verified inbox")]
     Inbox --> Core
@@ -39,7 +44,10 @@ The language model proposes meaning. Deterministic policy, typed tools, ownershi
 ## Durable boundaries
 
 - `src/platform/` owns domain-neutral conversation execution contracts.
+- `src/brand.ts` binds the parent, Commerce, and Homes names, approved asset paths, web entry routes, social metadata, and expected WhatsApp display names. Code may declare the expected identity; Meta approval and the actual profile remain protected external evidence.
+- Exact channel routes bind a distinct display number and Meta WABA/phone number to one tenant, vertical, brand identity, contract set, operational profiles, sender credential version, and certification target before durable processing.
 - Commerce registrations own business vocabulary, tools, policy, responses, replay, and provider meaning.
+- Homes has a disjoint proving registration and separate-number placeholder but no business persistence, registered number, or enabled product route.
 - Domain services own catalogue, inventory, order, payment, shipment, support, privacy, and finance state.
 - PostgreSQL owns durable truth, ordering, locks, constraints, inbox, outbox, and audit evidence.
 - Channels render and collect interactions; they do not own commerce truth.

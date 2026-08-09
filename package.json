@@ -9,6 +9,15 @@
   "scripts": {
     "dev": "tsx src/dev-server.ts",
     "start": "tsx src/dev-server.ts",
+    "whatsapp:lab": "npm run db:start && node --import tsx scripts/whatsapp-lab.ts",
+    "whatsapp:lab:resume": "npm run db:start && node --import tsx scripts/whatsapp-lab.ts --preserve",
+    "whatsapp:lab:reset": "npm run db:start && node --import tsx scripts/whatsapp-lab.ts --reset-only",
+    "test:flows:local": "npm run db:test:ensure && node --import tsx scripts/validate-whatsapp-flow-assets.ts && NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --test --test-concurrency=1 --import tsx --test-reporter=spec test/whatsapp-flow-contracts.test.ts test/whatsapp-flow-endpoint.test.ts test/buyer-checkout-flow.test.ts",
+    "test:flows:meta": "node --import tsx scripts/validate-meta-buyer-checkout.ts",
+    "test:whatsapp-lab": "npm run db:test:ensure && node --test --test-concurrency=1 --import tsx --test-reporter=spec test/whatsapp-lab.test.ts",
+    "test:e2e:whatsapp-lab": "npm run db:test:ensure && playwright test --config playwright.config.ts",
+    "test:e2e:whatsapp-lab:headed": "npm run db:test:ensure && playwright test --config playwright.config.ts --headed",
+    "test:e2e:whatsapp-lab:debug": "npm run db:test:ensure && playwright test --config playwright.config.ts --debug",
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "test": "npm run db:test:ensure && npm run test:postgres",
@@ -37,6 +46,10 @@
     "finance:backfill-ledger": "node --import tsx scripts/backfill-financial-ledger.ts",
     "seed:sellers": "node --import tsx scripts/seed-conversational-sellers.ts",
     "whatsapp:smoke:meta": "node --import tsx scripts/meta-whatsapp-smoke.ts",
+    "brand:meta:audit": "node --import tsx scripts/meta-whatsapp-brand-audit.ts",
+    "brand:meta:profile-image": "node --import tsx scripts/meta-whatsapp-profile-image.ts",
+    "brand:meta:profile-website": "node --import tsx scripts/meta-whatsapp-profile-website.ts",
+    "brand:meta:homes:provision": "node --import tsx scripts/meta-whatsapp-homes-provision.ts",
     "meta:catalog:sync": "node --import tsx scripts/meta-commerce-setup.ts --catalog-only",
     "meta:commerce:setup": "node --import tsx scripts/meta-commerce-setup.ts",
     "meta:buyer-checkout:validate": "node --import tsx scripts/meta-commerce-setup.ts --validate-buyer-checkout",
@@ -48,9 +61,12 @@
     "db:migrate": "node --import tsx src/migrate.ts",
     "db:migrate:postgres": "node --import tsx src/migrate-postgres.ts",
     "db:copy:postgres": "node --import tsx scripts/copy-sqlite-to-postgres.ts",
-    "test:postgres": "NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --test --test-concurrency=1 --import tsx --test-reporter=spec \"test/**/*.test.ts\""
+    "test:postgres": "NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --test --test-concurrency=1 --import tsx --test-reporter=spec \"test/**/*.test.ts\"",
+    "test:platform": "NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --test --test-concurrency=1 --import tsx --test-reporter=spec test/platform-*.test.ts",
+    "test:homes": "npm run db:test:ensure && NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --test --test-concurrency=1 --import tsx --test-reporter=spec test/homes-*.test.ts test/platform-channel-routing.test.ts"
   },
   "devDependencies": {
+    "@playwright/test": "^1.62.1",
     "@types/node": "latest",
     "@types/pg": "^8.20.0",
     "typescript": "latest"

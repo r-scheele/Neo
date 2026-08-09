@@ -134,7 +134,7 @@ For every operational claim:
 
 ## Observability
 
-Neo has structured logs, process-local counters, queue state, quality records, audit evidence, replay envelopes, support SLAs, provider certification, financial reconciliation records, and append-only correlated lifecycle events across WhatsApp and durable queues. Outcome funnels report completion, failure, abandonment and recovery from that evidence.
+Neo has structured logs, process-local counters, queue state, quality records, audit evidence, replay envelopes, support SLAs, provider certification, financial reconciliation records, and append-only correlated lifecycle events across WhatsApp and durable queues. A safe HTTP request ID becomes the inbox/queue lifecycle trace and remains stable through duplicate receipt, retry, and reconciliation; it is an identifier only, never customer or payload data. Outcome funnels report completion, failure, abandonment and recovery from that evidence.
 
 The remaining operational gaps are reviewed production baselines, an external alert-delivery service, and current exact-target evidence for every enabled provider capability.
 
@@ -142,7 +142,7 @@ Do not interpret a green test suite as proof of production completion, abandonme
 
 ## Health surfaces
 
-- `/health`: process liveness and conservative capability truth;
+- `/health`: process liveness and conservative capability truth. Each capability reports separately whether its flags are `configured`, the implementation is `enabled`, release-bound scenarios are `tested`, deployment observation is `deployed`, and exact-target provider evidence is `certified`; `status` remains the conservative combined decision;
 - `/ready`: database-backed readiness;
 - `/health/queues`: durable queue counts;
 - `/health/providers`: safe provider/certification and strict operational-closure view.

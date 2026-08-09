@@ -1,8 +1,8 @@
 # Neo
 
-![Neo](assets/brand/neo-logo.svg)
+![Neo](assets/brand/neo/neo-logo.png)
 
-Neo is a WhatsApp-first conversational commerce platform for Nigeria.
+Neo is the parent brand for distinct, carefully separated products. Neo Commerce is the current WhatsApp-first product for Nigeria. Neo Homes is an independently gated, consent-led homes product that remains in controlled qualification and is not publicly available.
 
 Buyers use one conversation to find products, compare offers, review a checkout, pay, track an order, and get help. Sellers use the same channel plus a protected workspace to manage their shop, catalogue, orders, customers, and payout status.
 
@@ -11,6 +11,16 @@ The important architectural rule is simple:
 > The language model helps Neo understand a person. It never decides what is true and it never authorizes a commerce effect.
 
 Prices, stock, ownership, payments, delivery, refunds, payouts, and user-facing claims come from deterministic backend services and verified provider evidence.
+
+## Brand system
+
+Use the approved assets and one typed source of truth in `src/brand.ts`:
+
+- **Neo** is the parent brand: `/` and shared documentation/legal surfaces.
+- **Neo Commerce** is the active commerce product: `/commerce`, Commerce web workspace, Commerce WhatsApp route, and Commerce Flow/template profile.
+- **Neo Homes** is a separate, unavailable-by-default product: `/homes`, the Homes Lab scenario, and only a distinct Homes WhatsApp route when its separate number, credential, profile, and qualification evidence exist.
+
+The asset paths are stable and deliberate: `assets/brand/neo/`, `assets/brand/commerce/`, and `assets/brand/homes/`. Do not copy a mark between verticals or make a provider/profile change from a code change alone. Run `npm run brand:meta:audit` for a read-only route/profile audit before any Meta work; it reports only non-sensitive route hashes and an explicit action status.
 
 ## Start here
 
@@ -41,6 +51,8 @@ npm run dev
 
 Open [http://localhost:3000](http://localhost:3000). Local development uses PostgreSQL 17 and safe provider doubles by default.
 
+Use the [sanitized environment setup reference](docs/ENVIRONMENT_SETUP.md) to map each provider, credential group, local stub, and affected feature before enabling anything outside the safe defaults.
+
 ## Verify a change
 
 ```sh
@@ -61,7 +73,9 @@ These are diagnostic checks, not release evidence. A WhatsApp release is eligibl
 | --- | --- |
 | `src/platform/` | Reusable, domain-neutral conversation execution contracts |
 | `src/commerce-conversation-*.ts` | Commerce registrations and adapters for Platform Core |
+| `src/verticals/homes/` | Isolated, default-off Neo Homes MV-03–MV-07 loop: free supply, consented demand, selective matching, mutual-consent introduction, optional urgency grants, privacy, and qualification |
 | `src/whatsapp.ts` | WhatsApp channel integration and conversation facade |
+| `src/whatsapp-routing.ts` | Exact Meta business-account and phone-number routing into registered verticals |
 | `src/web.ts` | Public and protected server-rendered web surfaces |
 | `src/provider-runtime.ts` | Verified callback receipt and durable provider dispatch |
 | `src/catalog.ts`, `src/orders.ts`, `src/payments.ts`, `src/shipments.ts` | Deterministic commerce authorities |
@@ -80,6 +94,7 @@ The repository proves a strong deterministic core and broad local PostgreSQL cov
 - General live refunds, payouts, and courier operation remain gated by kill switches, exact-target certification, and reconciliation evidence.
 - Registered cross-domain privacy deletion/anonymisation, exact legal holds and postconditions are implemented behind a default-off destructive-execution switch; external provider completion still requires reviewed evidence.
 - Durable redacted lifecycle instrumentation, exact journey drivers, convergence scanners and outcome funnels are implemented; production baselines, alert delivery and exact-target operational evidence remain incomplete.
+- Neo Homes MV-03 through MV-07 are locally implemented behind default-off flags. A completely separate WhatsApp display number and Meta `phone_number_id` must own the Homes route, sender credential, closed-beta allowlist, session, queue, profiles, health, and exact release/commit/image qualification target without borrowing Commerce. A dedicated number has been attached to the WABA but remains `NOT_VERIFIED` / `PENDING`; no Homes route credential, deployment, certification evidence, activation, or public product is configured.
 
 See [Capability status and roadmap](docs/handbook/08-capability-status-and-roadmap.md) for the evidence vocabulary and current boundaries.
 

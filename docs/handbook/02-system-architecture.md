@@ -1,6 +1,6 @@
 # 2. System architecture
 
-Neo is one Node.js and TypeScript application with several logical surfaces and one PostgreSQL source of truth.
+Neo is one Node.js and TypeScript application with several logical surfaces and one PostgreSQL source of truth. The parent brand and each product identity are centralized in `src/brand.ts`; the shared runtime never treats Commerce and Homes as the same Meta sender or public availability claim.
 
 The architecture is a modular monolith. That choice keeps transactions and business rules close while the product is still evolving. The important boundaries are enforced in code even though they run in one deployable process.
 
@@ -50,11 +50,11 @@ Core does not know what a product, cart, order, payment, shipment, refund, payou
 
 This separation solves a specific problem: conversation infrastructure should not need to be reinvented for every business domain. The obvious alternative—putting all conversation and commerce rules in one WhatsApp file—makes reuse difficult and lets channel branches bypass shared safety rules.
 
-Core currently has one production domain registration: Commerce. Neutral contract tests prove the boundary, but Neo does not claim that Finance, Healthcare, or another domain product exists.
+Core has one production product registration: Commerce. The complete local Neo Homes MVP is also registered behind default-off flags so an exact, entirely separate WhatsApp number can reach separate tools, state, policy, queue, sender, persistence, and response contracts without loading or writing Commerce state. The [Homes product strategy](../NEO_HOMES_PRODUCT_STRATEGY.md) limits it to free supply capture, consented demand, selective matching, and an introduction, with optional urgency access kept separate from relevance. Homes has local business schemas and workflows but no registered number, deployed route, protected qualification evidence, certification, activation, or public availability. Neo does not claim that Finance, Healthcare, or another vertical product exists.
 
-### 3. Commerce adapters
+### 3. Vertical adapters
 
-The `src/commerce-conversation-*.ts` modules teach Core what Commerce means.
+The `src/commerce-conversation-*.ts` modules teach Core what Commerce means. `src/verticals/homes/` owns all apartment, listing, search, match, consent, introduction, access-grant, privacy, metric, and qualification rules.
 
 They register:
 
@@ -67,6 +67,8 @@ They register:
 - provider event and command handlers.
 
 `src/commerce-conversation-domain.ts` is the composition point. Its registration binds exact versioned contracts for planner, goals, context, workflow, policy, responses, replay, persistence, telemetry, and evaluation.
+
+The WhatsApp boundary resolves the signed receiving Meta business account and `phone_number_id` through `src/whatsapp-routing.ts` before durable receipt. The route fixes the tenant, vertical, derived Neo Commerce/Neo Homes identity, event contract, turn contract, display number, credential version, feature/template/Flow/evidence profiles, conversation identity, queue identity, and reply sender. Duplicate display numbers or `phone_number_id` values are invalid even across WABAs. Unknown, disabled, conflicting, or missing-credential routes fail closed. When no explicit route registry is configured, the existing configured Commerce WABA and phone become the one backward-compatible Commerce route; that fallback is never available to Homes.
 
 ### 4. Domain authorities
 
@@ -92,7 +94,7 @@ A channel handler should compose these services. It should not invent a parallel
 flowchart LR
     Channel["Channel adapter"] --> Turn["Platform turn envelope"]
     Turn --> Core["Platform Core"]
-    Core --> Adapter["Commerce registration"]
+    Core --> Adapter["Registered vertical"]
     Adapter --> Authority["Domain authority"]
     Authority --> PG[("PostgreSQL")]
     Authority --> Outbox[("Outbox command")]
@@ -100,6 +102,8 @@ flowchart LR
     Provider --> Inbox[("Verified inbox event")]
     Inbox --> Channel
 ```
+
+Commerce and Homes share Core lifecycle machinery, confirmations, protected uploads, and the durable inbox/outbox. They do not share tool registrations or business persistence. Homes cannot execute a Commerce tool; every Homes write lands only in Homes-owned tables and every outbound command retains the exact Homes route.
 
 Dependencies point inward toward deterministic contracts and domain rules. Provider and UI details stay at the edges.
 
@@ -124,16 +128,18 @@ flowchart LR
 
 ## Host boundaries
 
-The public, app, API, and documentation hostnames may route to one container. They have different responsibilities:
+The parent, Commerce, app, API, and documentation hostnames may route to one container. They have different responsibilities:
 
 | Host | Purpose |
 | --- | --- |
-| `shopwithneo.com` | Marketing and legal pages |
-| `app.shopwithneo.com` | Protected buyer, seller, creator, and operations pages |
-| `api.shopwithneo.com` | Provider callbacks, health, and readiness |
-| `docs.shopwithneo.com` | Public-safe engineering and integration documentation |
+| `withneo.app` | Neo parent, shared navigation, and legal pages |
+| `shop.withneo.app` | Neo Commerce marketing and commerce legal pages |
+| `app.withneo.app` | Protected buyer, seller, creator, and operations pages |
+| `api.withneo.app` | Provider callbacks, health, and readiness |
+| `docs.withneo.app` | Public-safe engineering and integration documentation |
+| `homes.withneo.app` | Neo Homes public-information page only; no public WhatsApp activation |
 
-Local development uses one origin and exposes documentation beneath `/docs`.
+`shopwithneo.com` remains a legacy redirect target only after the replacement path is healthy. Local development uses one origin and exposes documentation beneath `/docs`.
 
 ## Persistence
 

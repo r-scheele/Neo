@@ -78,40 +78,58 @@ import {
 import { getOrder, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/orders";
 import { createPrivateUploadPath } from "./helpers/private-upload";
 
-test("routes public, app, API, and docs home pages by configured host", async () => {
+test("routes parent, shop, Homes, legacy, app, API, and docs hosts by configured brand domain", async () => {
   await withWebDbAsync(async (db) => {
     const env: RuntimeEnv = {
       ...testEnv,
-      PUBLIC_SITE_URL: "https://shopwithneo.com",
-      APP_URL: "https://app.shopwithneo.com",
-      API_URL: "https://api.shopwithneo.com",
-      DOCS_URL: "https://docs.shopwithneo.com",
+      PUBLIC_SITE_URL: "https://shop.withneo.app",
+      APP_URL: "https://app.withneo.app",
+      API_URL: "https://api.withneo.app",
+      DOCS_URL: "https://docs.withneo.app",
+      NEO_PARENT_SITE_URL: "https://withneo.app",
+      NEO_COMMERCE_SITE_URL: "https://shop.withneo.app",
+      NEO_HOMES_SITE_URL: "https://homes.withneo.app",
+      NEO_LEGACY_COMMERCE_SITE_URL: "https://shopwithneo.com",
     };
     const server = createAppServer({ db, env });
 
     try {
       const baseUrl = await listen(server);
-      const publicResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "shopwithneo.com" } });
-      const appResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "app.shopwithneo.com" }, redirect: "manual" });
-      const apiResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "api.shopwithneo.com" } });
-      const docsResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
-      const docsArchitectureResponse = await fetch(`${baseUrl}/system-architecture`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
-      const docsApiReferenceResponse = await fetch(`${baseUrl}/api-reference`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
-      const docsOpenApiResponse = await fetch(`${baseUrl}/openapi.json`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
-      const docsSwaggerAssetResponse = await fetch(`${baseUrl}/assets/swagger-ui/swagger-ui.css`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
-      const docsLogoResponse = await fetch(`${baseUrl}/assets/neo-logo.svg`, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
+      const parentResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "withneo.app" } });
+      const commerceResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "shop.withneo.app" } });
+      const homesResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "homes.withneo.app" } });
+      const retiredHomesResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "home.withneo.app" } });
+      const legacyResponse = await fetch(`${baseUrl}/stores/example?ref=legacy`, { headers: { "x-forwarded-host": "shopwithneo.com" }, redirect: "manual" });
+      const appResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "app.withneo.app" }, redirect: "manual" });
+      const apiResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "api.withneo.app" } });
+      const docsResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "docs.withneo.app" } });
+      const docsArchitectureResponse = await fetch(`${baseUrl}/system-architecture`, { headers: { "x-forwarded-host": "docs.withneo.app" } });
+      const docsApiReferenceResponse = await fetch(`${baseUrl}/api-reference`, { headers: { "x-forwarded-host": "docs.withneo.app" } });
+      const docsOpenApiResponse = await fetch(`${baseUrl}/openapi.json`, { headers: { "x-forwarded-host": "docs.withneo.app" } });
+      const docsSwaggerAssetResponse = await fetch(`${baseUrl}/assets/swagger-ui/swagger-ui.css`, { headers: { "x-forwarded-host": "docs.withneo.app" } });
+      const docsLogoResponse = await fetch(`${baseUrl}/assets/brand/neo/neo-logo.png`, { headers: { "x-forwarded-host": "docs.withneo.app" } });
 
-      assert.equal(publicResponse.status, 200);
-      assert.match(await publicResponse.text(), /Send Neo one message/);
+      assert.equal(parentResponse.status, 200);
+      assert.match(await parentResponse.text(), /One conversation\.\s*<br>Whatever you need\./);
+      assert.equal(commerceResponse.status, 200);
+      assert.match(await commerceResponse.text(), /Neo Commerce \| Buy and sell on WhatsApp/);
+      assert.equal(homesResponse.status, 200);
+      assert.match(await homesResponse.text(), /Neo Homes \| Controlled qualification/);
+      assert.match(await retiredHomesResponse.text(), /One conversation\.\s*<br>Whatever you need\./);
+      assert.equal(legacyResponse.status, 308);
+      assert.equal(legacyResponse.headers.get("location"), "https://shop.withneo.app/stores/example?ref=legacy");
+      assert.equal(legacyResponse.headers.get("x-robots-tag"), "noindex");
       assert.equal(appResponse.status, 302);
-      assert.equal(appResponse.headers.get("location"), "https://shopwithneo.com");
+      assert.equal(appResponse.headers.get("location"), "https://shop.withneo.app");
+      assert.equal(appResponse.headers.get("x-robots-tag"), "noindex, nofollow");
       assert.equal(apiResponse.status, 200);
+      assert.equal(apiResponse.headers.get("x-robots-tag"), "noindex, nofollow");
       assert.deepEqual(await apiResponse.json(), {
         name: "Neo API",
         status: "ok",
-        health: "https://api.shopwithneo.com/health",
-        ready: "https://api.shopwithneo.com/ready",
-        docs: "https://docs.shopwithneo.com",
+        health: "https://api.withneo.app/health",
+        ready: "https://api.withneo.app/ready",
+        docs: "https://docs.withneo.app",
       });
       assert.equal(docsResponse.status, 200);
       assert.match(await docsResponse.text(), /Learn how Neo works/);
@@ -122,10 +140,16 @@ test("routes public, app, API, and docs home pages by configured host", async ()
       assert.match(docsOpenApiResponse.headers.get("content-type") ?? "", /application\/json/);
       const openApi = await docsOpenApiResponse.json() as { openapi: string; servers: Array<{ url: string }> };
       assert.equal(openApi.openapi, "3.1.0");
-      assert.equal(openApi.servers[0]?.url, "https://api.shopwithneo.com");
+      assert.equal(openApi.servers[0]?.url, "https://api.withneo.app");
       assert.match(docsSwaggerAssetResponse.headers.get("content-type") ?? "", /text\/css/);
       assert.equal(docsLogoResponse.status, 200);
-      assert.match(docsLogoResponse.headers.get("content-type") ?? "", /image\/svg\+xml/);
+      assert.match(docsLogoResponse.headers.get("content-type") ?? "", /image\/png/);
+
+      const homesRobots = await fetch(`${baseUrl}/robots.txt`, { headers: { "x-forwarded-host": "homes.withneo.app" } });
+      const commerceSitemap = await fetch(`${baseUrl}/sitemap.xml`, { headers: { "x-forwarded-host": "shop.withneo.app" } });
+      assert.equal(await homesRobots.text(), "User-agent: *\nAllow: /\nSitemap: https://homes.withneo.app/sitemap.xml\n");
+      assert.match(commerceSitemap.headers.get("content-type") ?? "", /application\/xml/);
+      assert.match(await commerceSitemap.text(), /https:\/\/shop\.withneo\.app\/privacy/);
     } finally {
       await close(server);
     }
@@ -163,27 +187,27 @@ test("routes canonical production subdomains when deployment origins still equal
     const env: RuntimeEnv = {
       ...testEnv,
       APP_ENV: "production",
-      PUBLIC_SITE_URL: "https://shopwithneo.com",
-      APP_URL: "https://shopwithneo.com",
-      API_URL: "https://shopwithneo.com",
-      DOCS_URL: "https://shopwithneo.com",
+      PUBLIC_SITE_URL: "https://neo.example",
+      APP_URL: "https://neo.example",
+      API_URL: "https://neo.example",
+      DOCS_URL: "https://neo.example",
     };
     const server = createAppServer({ db, env });
 
     try {
       const baseUrl = await listen(server);
-      const appResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "app.shopwithneo.com" }, redirect: "manual" });
-      const apiResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "api.shopwithneo.com" } });
-      const docsResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "docs.shopwithneo.com" } });
+      const appResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "app.neo.example" }, redirect: "manual" });
+      const apiResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "api.neo.example" } });
+      const docsResponse = await fetch(baseUrl, { headers: { "x-forwarded-host": "docs.neo.example" } });
 
       assert.equal(appResponse.status, 302);
-      assert.equal(appResponse.headers.get("location"), "https://shopwithneo.com");
+      assert.equal(appResponse.headers.get("location"), "https://neo.example");
       assert.deepEqual(await apiResponse.json(), {
         name: "Neo API",
         status: "ok",
-        health: "https://api.shopwithneo.com/health",
-        ready: "https://api.shopwithneo.com/ready",
-        docs: "https://docs.shopwithneo.com",
+        health: "https://api.neo.example/health",
+        ready: "https://api.neo.example/ready",
+        docs: "https://docs.neo.example",
       });
       assert.match(await docsResponse.text(), /Learn how Neo works/);
     } finally {
@@ -197,7 +221,7 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
     const privacy = await webResponseForRequest(db, testEnv, "GET", "/privacy");
     const terms = await webResponseForRequest(db, testEnv, "GET", "/terms");
     const deletion = await webResponseForRequest(db, testEnv, "GET", "/data-deletion");
-    const logo = await webResponseForRequest(db, testEnv, "GET", "/assets/neo-logo.svg");
+    const logo = await webResponseForRequest(db, testEnv, "GET", "/assets/brand/neo/neo-mark.png");
 
     assert.equal(privacy?.status, 200);
     assert.match(String(privacy?.body), /Neo Privacy Policy/);
@@ -209,13 +233,13 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
     assert.match(String(deletion?.body), /Delete my Neo data/);
     assert.match(String(deletion?.body), /within 30 days/);
     assert.equal(logo?.status, 200);
-    assert.equal(logo?.contentType, "image/svg+xml");
+    assert.equal(logo?.contentType, "image/png");
     assert.ok(Buffer.isBuffer(logo?.body));
-    assert.ok((logo?.body.length ?? 0) > 500);
+    assert.ok((logo?.body.length ?? 0) > 1_000);
   });
 
   for (const page of [renderPrivacyPolicyPage(), renderTermsPage(), renderDataDeletionPage()]) {
-    assert.match(page, /src="\/assets\/neo-logo\.svg"/);
+    assert.match(page, /src="\/assets\/brand\/neo\/neo-mark\.png"/);
     assert.match(page, /rel="icon"/);
     assert.match(page, /href="\/privacy"/);
     assert.match(page, /href="\/terms"/);
@@ -224,38 +248,51 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
 
   assert.match(renderDocumentationHomePage({
     ...testEnv,
-    PUBLIC_SITE_URL: "https://shopwithneo.com",
-    APP_URL: "https://app.shopwithneo.com",
-    API_URL: "https://api.shopwithneo.com",
-    DOCS_URL: "https://docs.shopwithneo.com",
-  }), /https:\/\/api\.shopwithneo\.com\/ready/);
+    PUBLIC_SITE_URL: "https://shop.withneo.app",
+    APP_URL: "https://app.withneo.app",
+    API_URL: "https://api.withneo.app",
+    DOCS_URL: "https://docs.withneo.app",
+  }), /https:\/\/api\.withneo\.app\/ready/);
 });
 
-test("root explains Neo with only the essential native WhatsApp proofs and legal links", async () => {
+test("parent, Commerce, and Homes landing pages keep their distinct brand and availability boundaries", async () => {
   await withWebDbAsync(async (db) => {
     const landing = await webResponseForRequest(db, testEnv, "GET", "/");
+    const commerce = await webResponseForRequest(db, testEnv, "GET", "/commerce");
+    const homes = await webResponseForRequest(db, testEnv, "GET", "/homes");
     assert.equal(landing?.status, 200);
     const landingHtml = String(landing?.body);
-    assert.match(landingHtml, /Neo \| Buy and sell on WhatsApp/);
-    assert.match(landingHtml, /<meta name="facebook-domain-verification" content="mi9is5bze0zgayciwp798bgx633nmb">/);
-    assert.match(landingHtml, /© 2026 NEO COMMERCE LABS LIMITED/);
-    assert.match(landingHtml, /Just message Neo\./);
-    assert.match(landingHtml, /Buy what you need\. Sell what you have\. All inside WhatsApp\./);
-    assert.doesNotMatch(landingHtml, /[—–]/);
-    assert.doesNotMatch(landingHtml, /class="eyebrow"|AI commerce on WhatsApp/);
-    assert.match(landingHtml, /Buyers do not sign up\. Sellers start by sending one product\./);
-    assert.match(landingHtml, /Ask to buy\. Send to sell\./);
-    assert.match(landingHtml, /Send its photo, price and quantity\. Neo creates the shop and drafts the listing\./);
-    assert.match(landingHtml, /No new app to learn\./);
-    assert.match(landingHtml, /https:\/\/wa\.me\/2347041074812/);
+    assert.match(landingHtml, /Neo \| One conversation\. Whatever you need\./);
+    assert.match(landingHtml, /One conversation\.\s*<br>Whatever you need\./);
+    assert.match(landingHtml, /Neo Commerce/);
+    assert.match(landingHtml, /Neo Homes/);
+    assert.match(landingHtml, /rel="canonical" href="http:\/\/127\.0\.0\.1:3000"/);
+    assert.match(landingHtml, /not yet publicly available/i);
     assert.match(String(landing?.body), /href="\/privacy"/);
     assert.match(String(landing?.body), /href="\/terms"/);
     assert.match(String(landing?.body), /href="\/data-deletion"/);
+
+    assert.equal(commerce?.status, 200);
+    assert.match(String(commerce?.body), /Neo Commerce \| Buy and sell on WhatsApp/);
+    assert.match(String(commerce?.body), /Neo Commerce/);
+    assert.match(String(commerce?.body), /rel="canonical" href="http:\/\/127\.0\.0\.1:3000"/);
+    assert.doesNotMatch(String(commerce?.body), /2347041074812/);
+    assert.equal(homes?.status, 200);
+    assert.match(String(homes?.body), /Neo Homes \| Controlled qualification/);
+    assert.match(String(homes?.body), /rel="canonical" href="http:\/\/127\.0\.0\.1:3000\/homes"/);
+    assert.match(String(homes?.body), /Not publicly available\./);
+    assert.doesNotMatch(String(homes?.body), /wa\.me/);
 
     for (const path of [
       "/assets/neo-logo.png",
       "/assets/neo-logo-mark.png",
       "/assets/neo-logo.svg",
+      "/assets/brand/neo/neo-logo.png",
+      "/assets/brand/neo/neo-mark.png",
+      "/assets/brand/commerce/neo-commerce-logo.png",
+      "/assets/brand/commerce/neo-commerce-mark.png",
+      "/assets/brand/homes/neo-homes-logo.png",
+      "/assets/brand/homes/neo-homes-mark.png",
       "/assets/landing/buyer-entry.jpg",
       "/assets/landing/buyer-entry.png",
       "/assets/landing/seller-entry.jpg",
@@ -264,20 +301,23 @@ test("root explains Neo with only the essential native WhatsApp proofs and legal
       const asset = await webResponseForRequest(db, testEnv, "GET", path);
       assert.equal(asset?.status, 200, path);
       assert.ok(Buffer.isBuffer(asset?.body), path);
-      assert.ok((asset?.body.length ?? 0) > (path.endsWith(".svg") ? 500 : 1_000), path);
+      assert.ok((asset?.body.length ?? 0) > (path.endsWith(".svg") ? 150 : 1_000), path);
     }
+
+    const legacySvg = await webResponseForRequest(db, testEnv, "GET", "/assets/neo-logo.svg");
+    assert.match(Buffer.from(legacySvg?.body ?? "").toString("utf8"), /\/assets\/brand\/neo\/neo-mark\.png/);
+    assert.doesNotMatch(Buffer.from(legacySvg?.body ?? "").toString("utf8"), /Lowercase neo wordmark|#175642/);
 
     const optimizedBuyerEntry = await webResponseForRequest(db, testEnv, "GET", "/assets/landing/buyer-entry.jpg");
     assert.equal(optimizedBuyerEntry?.contentType, "image/jpeg");
-    assert.match(landingHtml, /loading="lazy" decoding="async"/);
-    assert.match(landingHtml, /buyer-entry\.jpg/);
-    assert.match(landingHtml, /seller-entry\.jpg/);
-    assert.match(landingHtml, /I%20want%20to%20buy/);
-    assert.match(landingHtml, /I%20want%20to%20sell%20a%20product/);
-    assert.equal(landingHtml.match(/<picture>/g)?.length, 2);
-    assert.doesNotMatch(landingHtml, /hero-whatsapp-start/);
-    assert.doesNotMatch(landingHtml, /buyer-native-catalog/);
-    assert.doesNotMatch(landingHtml, /seller-native-publish/);
+    assert.match(String(commerce?.body), /loading="lazy" decoding="async"/);
+    assert.match(String(commerce?.body), /buyer-entry\.jpg/);
+    assert.match(String(commerce?.body), /seller-entry\.jpg/);
+    assert.match(String(commerce?.body), /href="\/commerce#availability"/);
+    assert.equal(String(commerce?.body).match(/<picture>/g)?.length, 2);
+    assert.doesNotMatch(String(commerce?.body), /hero-whatsapp-start/);
+    assert.doesNotMatch(String(commerce?.body), /buyer-native-catalog/);
+    assert.doesNotMatch(String(commerce?.body), /seller-native-publish/);
     assert.doesNotMatch(landingHtml, /buyer-native-group-deal/);
     assert.doesNotMatch(landingHtml, /buyer-native-tracking-review/);
     assert.doesNotMatch(landingHtml, /seller-native-order/);
@@ -418,8 +458,8 @@ test("seller waitlist captures normalized WhatsApp phone idempotently", async ()
       assert.match(pageBody, /Bring customers back/);
       assert.match(pageBody, /Get early access/);
       assert.doesNotMatch(pageBody.replace(/<style>[\s\S]*?<\/style>/, ""), /\b(?:AI|LLM|automation|intelligent)\b/i);
-      assert.match(homeBody, /Just message Neo\./);
-      assert.match(homeBody, /Buy what you need\. Sell what you have\. All inside WhatsApp\./);
+      assert.match(homeBody, /One conversation\.<br>Whatever you need\./);
+      assert.match(homeBody, /Neo Commerce is an invite-only, controlled experience\./);
       assert.doesNotMatch(homeBody, /action="\/waitlist" method="post"/);
 
       const joined = await fetch(`${baseUrl}/waitlist`, {
@@ -3841,7 +3881,7 @@ test("admin dispute centre rejects unauthenticated decisions", async () => {
   });
 });
 
-test("admin claim rejects phones without an admin role", async () => {
+test("admin claim does not reveal whether a phone has an admin role", async () => {
   await withWebDbAsync(async (db) => {
     const fixture = await createStoreFixture(db);
     const server = createAppServer({ db, env: testEnv });
@@ -3855,8 +3895,10 @@ test("admin claim rejects phones without an admin role", async () => {
       });
       const body = await response.text();
 
-      assert.equal(response.status, 400);
-      assert.match(body, /No admin user is linked/);
+      assert.equal(response.status, 202);
+      assert.match(body, /If that phone has admin access/);
+      assert.doesNotMatch(body, /No admin user is linked/);
+      assert.equal(body.includes(fixture.sellerPhone), false);
     } finally {
       await close(server);
     }
@@ -3884,7 +3926,7 @@ test("seller catalogue POST requires a seller session", async () => {
   });
 });
 
-test("seller dashboard claim rejects phones without a merchant", async () => {
+test("seller dashboard claim does not reveal whether a phone has a merchant", async () => {
   await withWebDbAsync(async (db) => {
     const server = createAppServer({ db, env: testEnv });
 
@@ -3899,8 +3941,31 @@ test("seller dashboard claim rejects phones without a merchant", async () => {
       });
       const body = await response.text();
 
-      assert.equal(response.status, 400);
-      assert.match(body, /No seller merchant is linked/);
+      assert.equal(response.status, 202);
+      assert.match(body, /If that phone is linked to a seller workspace/);
+      assert.doesNotMatch(body, /No seller merchant is linked|2348000000000/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("creator claim does not reveal whether a phone has a creator profile", async () => {
+  await withWebDbAsync(async (db) => {
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const baseUrl = await listen(server);
+      const response = await fetch(`${baseUrl}/creator/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ phoneNumber: "+2348000000000" }),
+      });
+      const body = await response.text();
+
+      assert.equal(response.status, 202);
+      assert.match(body, /If that phone is linked to a creator profile/);
+      assert.doesNotMatch(body, /No creator profile is linked|2348000000000/);
     } finally {
       await close(server);
     }

@@ -231,7 +231,7 @@ test("strict schema rejects unknown fields, unknown evidence sources, and non-HT
   assert.throws(() => evaluateOperationalClosure(source, { now }), OperationalClosureSchemaError);
 
   const callback = closureInput("payment");
-  callback.targets[0]!.target.callbackUrl = "http://api.shopwithneo.com/webhooks/paystack";
+  callback.targets[0]!.target.callbackUrl = "http://api.withneo.app/webhooks/paystack";
   assert.throws(() => evaluateOperationalClosure(callback, { now }), OperationalClosureSchemaError);
 });
 
@@ -304,7 +304,7 @@ function targetFixture(capability: ProviderCapability): OperationalClosureTarget
     adapterVersion: `${provider}:${capability}-v1`,
     credentialVersion: `${provider}-production-2026-07`,
     callbackUrl: callbackCapabilities.has(capability)
-      ? `https://api.shopwithneo.com/webhooks/${provider}`
+      ? `https://api.withneo.app/webhooks/${provider}`
       : null,
   };
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import test from "node:test";
 
 import { ProviderResponseError, TransientProviderError, claimNextInboxEvent, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/durable-queue";
@@ -7,6 +8,7 @@ import { createOutboxWhatsAppProvider, createRuntimeWorkerHandlers, receiveWhats
 import { mockLogisticsProvider } from "../src/shipments";
 import { mockPaymentProvider } from "../src/payments";
 import type { NinVerificationProvider } from "../src/nin-verification";
+import { whatsappRouteDirectoryFromEnv } from "../src/whatsapp-routing";
 import {
   createMockWhatsAppSignature,
   createMetaWhatsAppProvider,
@@ -96,6 +98,463 @@ test("invalid and malformed signed WhatsApp callbacks fail before durable receip
       (error) => error instanceof WebhookReceiptError && error.status === 400 && error.message === "Malformed signed WhatsApp event.",
     );
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inbox_events"))?.count, 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test("signed Meta callbacks bind exact receiving numbers to durable vertical routes and reject unknown numbers", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const secret = "meta-route-secret";
+  const provider = createMetaWhatsAppProvider({ appSecret: secret, accessToken: "token", phoneNumberId: "phone-commerce" });
+  const channelRoutes = whatsappRouteDirectoryFromEnv({
+    APP_ENV: "test",
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify([{
+      routeId: "homes-primary",
+      businessAccountId: "waba-homes",
+      phoneNumberId: "phone-homes",
+      tenantId: "neo-homes",
+      domain: "homes",
+      environment: "test",
+      eventContractVersion: "neo-homes-provider-events-v1",
+      turnContractVersion: "neo-homes-whatsapp-turn-v1",
+      displayPhoneNumber: "+2348022222222",
+      credentialProfileId: "homes-meta-primary",
+      credentialVersion: "homes-meta-test-a",
+      featureProfileId: "homes-whatsapp-primary",
+      templateProfileId: "homes-templates-primary",
+      flowProfileId: "homes-flows-primary",
+      evidenceProfileId: "homes-release-primary",
+      enabled: true,
+    }, {
+      routeId: "commerce-primary",
+      businessAccountId: "waba-commerce",
+      phoneNumberId: "phone-commerce",
+      tenantId: "neo",
+      domain: "commerce",
+      environment: "test",
+      eventContractVersion: "neo-commerce-provider-events-v1",
+      turnContractVersion: "neo-commerce-whatsapp-turn-v1",
+      displayPhoneNumber: "+2348011111111",
+      credentialProfileId: "commerce-meta-primary",
+      credentialVersion: "commerce-meta-test-a",
+      featureProfileId: "commerce-whatsapp-primary",
+      templateProfileId: "commerce-templates-primary",
+      flowProfileId: "commerce-flows-primary",
+      evidenceProfileId: "commerce-release-primary",
+      enabled: true,
+    }]),
+  });
+  const body = (businessAccountId: string, phoneNumberId: string, messageId: string) => JSON.stringify({
+    object: "whatsapp_business_account",
+    entry: [{
+      id: businessAccountId,
+      changes: [{
+        field: "messages",
+        value: {
+          metadata: { phone_number_id: phoneNumberId },
+          messages: [{ id: messageId, from: "2348000000001", type: "text", text: { body: "I need a home" } }],
+        },
+      }],
+    }],
+  });
+  const signature = (rawBody: string) => `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+
+  try {
+    const knownBody = body("waba-homes", "phone-homes", "wamid.shared-route");
+    const receipt = await receiveWhatsAppCallback(db, {
+      provider,
+      rawBody: knownBody,
+      signature: signature(knownBody),
+      channelRoutes,
+      environment: "test",
+    });
+    assert.equal(receipt.event.tenantId, "neo-homes");
+    assert.equal(receipt.event.domain, "homes");
+    assert.equal(receipt.event.eventContractVersion, "neo-homes-provider-events-v1");
+    assert.equal(receipt.event.conversationKey, "homes-primary:+2348000000001");
+    const durableRoute = (receipt.event.payload as { channelRoute?: {
+      routeId: string;
+      turnContractVersion: string;
+      operationalProfile: {
+        featureProfileId: string;
+        templateProfileId: string;
+        flowProfileId: string;
+        evidenceProfileId: string;
+      };
+    } }).channelRoute;
+    assert.equal(durableRoute?.routeId, "homes-primary");
+    assert.equal(durableRoute?.turnContractVersion, "neo-homes-whatsapp-turn-v1");
+    assert.deepEqual(durableRoute?.operationalProfile, {
+      displayAddress: "+2348022222222",
+      credentialProfileId: "homes-meta-primary",
+      credentialVersion: "homes-meta-test-a",
+      featureProfileId: "homes-whatsapp-primary",
+      templateProfileId: "homes-templates-primary",
+      flowProfileId: "homes-flows-primary",
+      evidenceProfileId: "homes-release-primary",
+    });
+    assert.equal((await receiveWhatsAppCallback(db, {
+      provider,
+      rawBody: knownBody,
+      signature: signature(knownBody),
+      channelRoutes,
+      environment: "test",
+    })).duplicate, true);
+
+    const commerceBody = body("waba-commerce", "phone-commerce", "wamid.shared-route");
+    const commerceReceipt = await receiveWhatsAppCallback(db, {
+      provider,
+      rawBody: commerceBody,
+      signature: signature(commerceBody),
+      channelRoutes,
+      environment: "test",
+    });
+    assert.equal(commerceReceipt.duplicate, false);
+    assert.equal(commerceReceipt.event.domain, "commerce");
+    assert.notEqual(commerceReceipt.event.providerEventId, receipt.event.providerEventId);
+
+    const statusBody = JSON.stringify({
+      object: "whatsapp_business_account",
+      entry: [{
+        id: "waba-homes",
+        changes: [{ field: "messages", value: { metadata: { phone_number_id: "phone-homes" }, statuses: [{ id: "wamid.homes-reply", status: "delivered" }] } }],
+      }],
+    });
+    const statusReceipt = await receiveWhatsAppCallback(db, {
+      provider,
+      rawBody: statusBody,
+      signature: signature(statusBody),
+      channelRoutes,
+      environment: "test",
+    });
+    assert.equal(statusReceipt.event.domain, "homes");
+    assert.equal(statusReceipt.event.conversationKey, "homes-primary:status");
+
+    const unknownBody = body("waba-homes", "phone-unknown", "wamid.unknown-route");
+    await assert.rejects(() => receiveWhatsAppCallback(db, {
+      provider,
+      rawBody: unknownBody,
+      signature: signature(unknownBody),
+      channelRoutes,
+      environment: "test",
+    }), (error: Error) => error instanceof WebhookReceiptError && error.status === 400 && /not registered/.test(error.message));
+    await assert.rejects(() => receiveWhatsAppCallback(db, {
+      provider,
+      rawBody: knownBody,
+      signature: signature(knownBody),
+      channelRoutes,
+      environment: "production",
+    }), (error: Error) => error instanceof WebhookReceiptError && error.status === 400 && /not registered/.test(error.message));
+    const missingAddressBody = JSON.stringify({
+      object: "whatsapp_business_account",
+      entry: [{ id: "waba-homes", changes: [{ field: "messages", value: {
+        messages: [{ id: "wamid.missing-address", from: "2348000000001", type: "text", text: { body: "I need a home" } }],
+      } }] }],
+    });
+    await assert.rejects(() => receiveWhatsAppCallback(db, {
+      provider,
+      rawBody: missingAddressBody,
+      signature: signature(missingAddressBody),
+      channelRoutes,
+      environment: "test",
+    }), (error: Error) => error instanceof WebhookReceiptError && error.status === 400 && /not registered/.test(error.message));
+    const disabledRoutes = whatsappRouteDirectoryFromEnv({
+      APP_ENV: "test",
+      WHATSAPP_NUMBER_ROUTES: JSON.stringify([{
+        routeId: "homes-primary",
+        businessAccountId: "waba-homes",
+        phoneNumberId: "phone-homes",
+        displayPhoneNumber: "+2348022222222",
+        tenantId: "neo-homes",
+        domain: "homes",
+        environment: "test",
+        eventContractVersion: "neo-homes-provider-events-v1",
+        turnContractVersion: "neo-homes-whatsapp-turn-v1",
+        credentialProfileId: "homes-meta-primary",
+        credentialVersion: "homes-meta-test-a",
+        featureProfileId: "homes-whatsapp-primary",
+        templateProfileId: "homes-templates-primary",
+        flowProfileId: "homes-flows-primary",
+        evidenceProfileId: "homes-release-primary",
+        enabled: false,
+      }]),
+    });
+    await assert.rejects(() => receiveWhatsAppCallback(db, {
+      provider,
+      rawBody: knownBody,
+      signature: signature(knownBody),
+      channelRoutes: disabledRoutes,
+      environment: "test",
+    }), (error: Error) => error instanceof WebhookReceiptError && error.status === 400 && /not registered/.test(error.message));
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inbox_events"))?.count, 3);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a routed Homes message executes the Homes module and never creates Commerce state", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const secret = "meta-homes-runtime-secret";
+  const metaProvider = createMetaWhatsAppProvider({ appSecret: secret, accessToken: "token", phoneNumberId: "phone-commerce" });
+  let delivered: WhatsAppOutboundMessage | undefined;
+  let defaultProviderSends = 0;
+  const provider: WhatsAppProvider = {
+    ...metaProvider,
+    sendMessage(message) {
+      defaultProviderSends += 1;
+      return { providerMessageId: "wamid.wrong-default-reply", rawPayload: { accepted: true, message } };
+    },
+  };
+  const homesProvider: WhatsAppProvider = {
+    ...metaProvider,
+    sendMessage(message) {
+      delivered = message;
+      return { providerMessageId: "wamid.homes-reply", rawPayload: { accepted: true } };
+    },
+  };
+  const channelRoutes = whatsappRouteDirectoryFromEnv({
+    APP_ENV: "test",
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify([{
+      routeId: "homes-primary",
+      businessAccountId: "waba-homes",
+      phoneNumberId: "phone-homes",
+      tenantId: "neo-homes",
+      domain: "homes",
+      environment: "test",
+      eventContractVersion: "neo-homes-provider-events-v1",
+      turnContractVersion: "neo-homes-whatsapp-turn-v1",
+      displayPhoneNumber: "+2348022222222",
+      credentialProfileId: "homes-meta-primary",
+      credentialVersion: "homes-meta-test-a",
+      featureProfileId: "homes-whatsapp-primary",
+      templateProfileId: "homes-templates-primary",
+      flowProfileId: "homes-flows-primary",
+      evidenceProfileId: "homes-release-primary",
+      enabled: true,
+    }]),
+  });
+  const rawBody = JSON.stringify({
+    object: "whatsapp_business_account",
+    entry: [{
+      id: "waba-homes",
+      changes: [{
+        field: "messages",
+        value: {
+          metadata: { phone_number_id: "phone-homes" },
+          messages: [{ id: "wamid.homes-runtime", from: "2348000000001", type: "text", text: { body: "I am moving out of my apartment" } }],
+        },
+      }],
+    }],
+  });
+  const signature = `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+
+  try {
+    const receipt = await receiveWhatsAppCallback(db, {
+      provider,
+      rawBody,
+      signature,
+      channelRoutes,
+      environment: "test",
+    });
+    const result = await runDurableWorkerOnce(db, createRuntimeWorkerHandlers(db, {
+      whatsappProvider: provider,
+      paymentProvider: mockPaymentProvider,
+      logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner,
+      whatsappDeliveryMode: "outbox",
+      paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox",
+      automatedCommerceWritesEnabled: true,
+      homesEnabled: true,
+      homesSupplyEnabled: true,
+      homesDemandEnabled: true,
+      homesMatchingEnabled: true,
+      whatsappProvidersByRouteId: new Map([["homes-primary", homesProvider]]),
+    }));
+
+    assert.equal(result.inbox?.id, receipt.event.id);
+    assert.equal(result.inbox?.status, "completed");
+    assert.equal(result.outbox?.domain, "homes");
+    assert.equal(result.outbox?.tenantId, "neo-homes");
+    assert.equal(result.outbox?.commandContractVersion, "neo-homes-provider-commands-v1");
+    assert.equal(result.outbox?.status, "completed");
+    assert.equal((result.outbox?.payload as { routeId?: string }).routeId, "homes-primary");
+    assert.equal(defaultProviderSends, 0);
+    assert.equal(delivered?.channelAddress?.businessAccountId, "waba-homes");
+    assert.equal(delivered?.channelAddress?.phoneNumberId, "phone-homes");
+    assert.equal(delivered?.channelAddress?.routeId, "homes-primary");
+    assert.match(delivered?.body ?? "", /Share the property's WhatsApp location/);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listings"))?.count, 1);
+    const lifecycle = await db.query<{ metadata_json: string }>(
+      "SELECT metadata_json FROM platform_lifecycle_events WHERE domain = 'homes' ORDER BY occurred_at, id",
+    );
+    assert.equal(lifecycle.some((event) => JSON.parse(event.metadata_json).routeId === "homes-primary"), true);
+  } finally {
+    await db.close();
+  }
+});
+
+test("MV-07 disabled Homes flags consume the exact routed receipt with zero Homes mutation or reply", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const secret = "meta-homes-disabled-secret";
+  const provider = createMetaWhatsAppProvider({ appSecret: secret, accessToken: "homes-token", phoneNumberId: "phone-homes" });
+  const channelRoutes = whatsappRouteDirectoryFromEnv({
+    APP_ENV: "test",
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify([{
+      routeId: "homes-primary", businessAccountId: "waba-homes", phoneNumberId: "phone-homes", displayPhoneNumber: "+2348022222222",
+      tenantId: "neo-homes", domain: "homes", environment: "test", eventContractVersion: "neo-homes-provider-events-v1",
+      turnContractVersion: "neo-homes-whatsapp-turn-v1", credentialProfileId: "homes-meta-primary", credentialVersion: "homes-meta-test-a",
+      featureProfileId: "homes-whatsapp-primary", templateProfileId: "homes-templates-primary", flowProfileId: "homes-flows-primary",
+      evidenceProfileId: "homes-release-primary", enabled: true,
+    }]),
+  });
+  const rawBody = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: "waba-homes", changes: [{ field: "messages", value: {
+    metadata: { phone_number_id: "phone-homes" },
+    messages: [{ id: "wamid.homes-disabled", from: "2348000000001", type: "text", text: { body: "I am moving out" } }],
+  } }] }] });
+  try {
+    await receiveWhatsAppCallback(db, { provider, rawBody, signature: `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`, channelRoutes, environment: "test" });
+    const result = await runDurableWorkerOnce(db, createRuntimeWorkerHandlers(db, {
+      whatsappProvider: provider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true,
+    }));
+    assert.equal(result.inbox?.outcome, "homes_disabled");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_participants"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listings"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_search_subscriptions"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands"))?.count, 0);
+  } finally { await db.close(); }
+});
+
+test("the same phone has isolated Commerce and Homes conversations and replies through each receiving number", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const secret = "meta-cross-number-secret";
+  const baseProvider = createMetaWhatsAppProvider({ appSecret: secret, accessToken: "unused", phoneNumberId: "phone-commerce" });
+  const sends: Array<{ route: "commerce" | "homes"; message: WhatsAppOutboundMessage }> = [];
+  const commerceProvider: WhatsAppProvider = {
+    ...baseProvider,
+    sendMessage(message) {
+      sends.push({ route: "commerce", message });
+      return { providerMessageId: "wamid.commerce-cross-number", rawPayload: { accepted: true } };
+    },
+  };
+  const homesProvider: WhatsAppProvider = {
+    ...baseProvider,
+    sendMessage(message) {
+      sends.push({ route: "homes", message });
+      return { providerMessageId: "wamid.homes-cross-number", rawPayload: { accepted: true } };
+    },
+  };
+  const channelRoutes = whatsappRouteDirectoryFromEnv({
+    APP_ENV: "test",
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify([{
+      routeId: "commerce-primary",
+      businessAccountId: "waba-commerce",
+      phoneNumberId: "phone-commerce",
+      displayPhoneNumber: "+2348011111111",
+      tenantId: "neo",
+      domain: "commerce",
+      environment: "test",
+      eventContractVersion: "neo-commerce-provider-events-v1",
+      turnContractVersion: "neo-commerce-whatsapp-turn-v1",
+      credentialProfileId: "commerce-meta-primary",
+      credentialVersion: "commerce-meta-test-a",
+      featureProfileId: "commerce-whatsapp-primary",
+      templateProfileId: "commerce-templates-primary",
+      flowProfileId: "commerce-flows-primary",
+      evidenceProfileId: "commerce-release-primary",
+      enabled: true,
+    }, {
+      routeId: "homes-primary",
+      businessAccountId: "waba-homes",
+      phoneNumberId: "phone-homes",
+      displayPhoneNumber: "+2348022222222",
+      tenantId: "neo",
+      domain: "homes",
+      environment: "test",
+      eventContractVersion: "neo-homes-provider-events-v1",
+      turnContractVersion: "neo-homes-whatsapp-turn-v1",
+      credentialProfileId: "homes-meta-primary",
+      credentialVersion: "homes-meta-test-a",
+      featureProfileId: "homes-whatsapp-primary",
+      templateProfileId: "homes-templates-primary",
+      flowProfileId: "homes-flows-primary",
+      evidenceProfileId: "homes-release-primary",
+      enabled: true,
+    }]),
+  });
+  const body = (waba: string, phone: string, id: string, text: string) => JSON.stringify({
+    object: "whatsapp_business_account",
+    entry: [{
+      id: waba,
+      changes: [{
+        field: "messages",
+        value: {
+          metadata: { phone_number_id: phone },
+          messages: [{ id, from: "2348000000001", timestamp: id.endsWith("commerce") ? "1785758400" : "1785758401", type: "text", text: { body: text } }],
+        },
+      }],
+    }],
+  });
+  const signature = (rawBody: string) => `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+
+  try {
+    const commerceBody = body("waba-commerce", "phone-commerce", "wamid.same-user-commerce", "Hello Neo");
+    const commerceHomesIntentBody = body("waba-commerce", "phone-commerce", "wamid.homes-intent-commerce", "I am moving out of my apartment");
+    const homesBody = body("waba-homes", "phone-homes", "wamid.same-user-homes", "I need a two bedroom home");
+    await receiveWhatsAppCallback(db, { provider: commerceProvider, rawBody: commerceBody, signature: signature(commerceBody), channelRoutes, environment: "test" });
+    await receiveWhatsAppCallback(db, { provider: commerceProvider, rawBody: commerceHomesIntentBody, signature: signature(commerceHomesIntentBody), channelRoutes, environment: "test" });
+    await receiveWhatsAppCallback(db, { provider: commerceProvider, rawBody: homesBody, signature: signature(homesBody), channelRoutes, environment: "test" });
+
+    const handlers = createRuntimeWorkerHandlers(db, {
+      whatsappProvider: commerceProvider,
+      whatsappProvidersByRouteId: new Map([
+        ["commerce-primary", commerceProvider],
+        ["homes-primary", homesProvider],
+      ]),
+      paymentProvider: mockPaymentProvider,
+      logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner,
+      whatsappDeliveryMode: "outbox",
+      paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox",
+      automatedCommerceWritesEnabled: true,
+      homesEnabled: true,
+      homesSupplyEnabled: true,
+      homesDemandEnabled: true,
+      homesMatchingEnabled: true,
+    });
+    for (let index = 0; index < 8; index += 1) {
+      const result = await runDurableWorkerOnce(db, handlers);
+      if (!result.inbox && !result.outbox) break;
+    }
+
+    const sessions = await db.query<{ domain: string; conversation_identity: string }>(
+      "SELECT domain, conversation_identity FROM chat_sessions ORDER BY domain, conversation_identity",
+    );
+    assert.deepEqual(sessions, [{ domain: "commerce", conversation_identity: "whatsapp:commerce-primary:+2348000000001" }]);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 1);
+    assert.deepEqual(await db.query<{ domain: string; count: number }>(
+      "SELECT domain, COUNT(*) AS count FROM inbox_events WHERE event_type = 'whatsapp_message' GROUP BY domain ORDER BY domain",
+    ), [{ domain: "commerce", count: 2 }, { domain: "homes", count: 1 }]);
+    assert.deepEqual(sends.map((send) => [send.route, send.message.channelAddress?.routeId, send.message.channelAddress?.phoneNumberId]), [
+      ["commerce", "commerce-primary", "phone-commerce"],
+      ["commerce", "commerce-primary", "phone-commerce"],
+      ["homes", "homes-primary", "phone-homes"],
+    ]);
+    assert.equal(sends.filter((send) => send.route === "commerce").every((send) => !/share the property's whatsapp location|apartment type/i.test(send.message.body ?? "")), true);
+    assert.match(sends.find((send) => send.route === "homes")?.message.body ?? "", /area|reference location/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
   } finally {
     await db.close();
   }
@@ -244,6 +703,98 @@ test("an ambiguous WhatsApp timeout enters reconciliation instead of blind retry
 
     assert.equal((await getOutboxCommand(db, command.id)).status, "reconciling");
     assert.equal((await getOutboxCommand(db, command.id)).reconciliationStatus, "pending");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a Homes retry cannot block or borrow the Commerce sender for the same phone", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  let homesAttempts = 0;
+  let commerceSends = 0;
+  const homesProvider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    sendMessage() {
+      homesAttempts += 1;
+      throw new TransientProviderError("temporary Homes sender outage");
+    },
+  };
+  const commerceProvider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    sendMessage(message) {
+      commerceSends += 1;
+      assert.equal(message.channelAddress?.routeId, "commerce-primary");
+      assert.equal(message.channelAddress?.phoneNumberId, "phone-commerce");
+      return { providerMessageId: "wamid.commerce-during-homes-retry", rawPayload: { accepted: true } };
+    },
+  };
+  try {
+    const homes = (await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
+      tenantId: "neo",
+      domain: "homes",
+      commandContractVersion: "neo-homes-provider-commands-v1",
+      commandType: "whatsapp_send",
+      aggregateType: "conversation",
+      aggregateId: "homes-primary:+2348000000001",
+      payload: {
+        routeId: "homes-primary",
+        message: {
+          toPhoneNumber: "+2348000000001",
+          messageType: "text",
+          body: "Homes reply",
+          channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes", routeId: "homes-primary" },
+        },
+      },
+      idempotencyKey: "homes-primary:retry-isolation",
+      orderingSequence: 0,
+      provider: homesProvider.name,
+    })).command;
+    const commerce = (await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
+      tenantId: "neo",
+      domain: "commerce",
+      commandContractVersion: "neo-commerce-provider-commands-v1",
+      commandType: "whatsapp_send",
+      aggregateType: "conversation",
+      aggregateId: "commerce-primary:+2348000000001",
+      payload: {
+        routeId: "commerce-primary",
+        message: {
+          toPhoneNumber: "+2348000000001",
+          messageType: "text",
+          body: "Commerce reply",
+          channelAddress: { businessAccountId: "waba-commerce", phoneNumberId: "phone-commerce", routeId: "commerce-primary" },
+        },
+      },
+      idempotencyKey: "commerce-primary:retry-isolation",
+      orderingSequence: 0,
+      provider: commerceProvider.name,
+    })).command;
+    const handlers = createRuntimeWorkerHandlers(db, {
+      whatsappProvider: commerceProvider,
+      whatsappProvidersByRouteId: new Map([
+        ["homes-primary", homesProvider],
+        ["commerce-primary", commerceProvider],
+      ]),
+      paymentProvider: mockPaymentProvider,
+      logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner,
+      whatsappDeliveryMode: "outbox",
+      paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox",
+      automatedCommerceWritesEnabled: true,
+    });
+
+    await runDurableWorkerOnce(db, handlers);
+    assert.equal((await getOutboxCommand(db, homes.id)).status, "retry");
+    assert.equal(homesAttempts, 1);
+    assert.equal(commerceSends, 0);
+
+    await runDurableWorkerOnce(db, handlers);
+    assert.equal((await getOutboxCommand(db, homes.id)).status, "retry");
+    assert.equal((await getOutboxCommand(db, commerce.id)).status, "completed");
+    assert.equal(homesAttempts, 1);
+    assert.equal(commerceSends, 1);
   } finally {
     await db.close();
   }

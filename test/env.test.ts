@@ -129,11 +129,11 @@ test("decodes single-line base64 Flow private keys for production secret stores"
 
 test("buyer checkout Flow image hosts accept bounded hostnames and reject URLs or wildcards", () => {
   assert.deepEqual(
-    readEnv({ WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: "cdn.shopwithneo.com, images.example.com,cdn.shopwithneo.com" }).WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS,
-    ["cdn.shopwithneo.com", "images.example.com"],
+    readEnv({ WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: "cdn.withneo.app, images.example.com,cdn.withneo.app" }).WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS,
+    ["cdn.withneo.app", "images.example.com"],
   );
-  assert.throws(() => readEnv({ WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: "https://cdn.shopwithneo.com" }), /hostnames only/i);
-  assert.throws(() => readEnv({ WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: "*.shopwithneo.com" }), /hostnames only/i);
+  assert.throws(() => readEnv({ WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: "https://cdn.withneo.app" }), /hostnames only/i);
+  assert.throws(() => readEnv({ WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: "*.withneo.app" }), /hostnames only/i);
 });
 
 test("accepts an immutable application release label for replay evidence", () => {
@@ -167,13 +167,26 @@ test("parses dotenv files without exposing comments as values", () => {
   const source = parseDotEnv(`
     # local values
     export APP_URL="http://localhost:4000"
-    PUBLIC_SITE_URL=https://shopwithneo.com # safe public url
+    PUBLIC_SITE_URL=https://shop.withneo.app # safe public url
     AI_DRAFT_MODEL='openrouter/free'
   `);
 
   assert.equal(source.APP_URL, "http://localhost:4000");
-  assert.equal(source.PUBLIC_SITE_URL, "https://shopwithneo.com");
+  assert.equal(source.PUBLIC_SITE_URL, "https://shop.withneo.app");
   assert.equal(source.AI_DRAFT_MODEL, "openrouter/free");
+});
+
+test("validates non-secret WhatsApp display numbers and secret route credential maps", () => {
+  const env = readEnv({
+    META_WHATSAPP_DISPLAY_PHONE_NUMBER: "+2348012345678",
+    WHATSAPP_ROUTE_ACCESS_TOKENS: JSON.stringify({ "homes-meta-primary": "secret-token" }),
+  });
+  assert.equal(env.META_WHATSAPP_DISPLAY_PHONE_NUMBER, "+2348012345678");
+  assert.equal(env.WHATSAPP_ROUTE_ACCESS_TOKENS, JSON.stringify({ "homes-meta-primary": "secret-token" }));
+  assert.throws(() => readEnv({ META_WHATSAPP_DISPLAY_PHONE_NUMBER: "08012345678" }),
+    (error) => error instanceof EnvError && error.message.includes("E.164"));
+  assert.throws(() => readEnv({ WHATSAPP_ROUTE_ACCESS_TOKENS: JSON.stringify({ "Bad profile": "token" }) }),
+    (error) => error instanceof EnvError && error.message.includes("WHATSAPP_ROUTE_ACCESS_TOKENS"));
 });
 
 test("loads dotenv files while keeping shell env precedence", () => {
@@ -344,32 +357,32 @@ test("uses the Postgres migration URL as the runtime fallback", () => {
 
 test("normalizes separate public, app, API, and docs origins", () => {
   const env = readEnv({
-    PUBLIC_SITE_URL: "https://shopwithneo.com/",
-    APP_URL: "https://app.shopwithneo.com/",
-    API_URL: "https://api.shopwithneo.com/",
-    DOCS_URL: "https://docs.shopwithneo.com/",
+    PUBLIC_SITE_URL: "https://shop.withneo.app/",
+    APP_URL: "https://app.withneo.app/",
+    API_URL: "https://api.withneo.app/",
+    DOCS_URL: "https://docs.withneo.app/",
   });
 
-  assert.equal(env.PUBLIC_SITE_URL, "https://shopwithneo.com");
-  assert.equal(env.APP_URL, "https://app.shopwithneo.com");
-  assert.equal(env.API_URL, "https://api.shopwithneo.com");
-  assert.equal(env.DOCS_URL, "https://docs.shopwithneo.com");
+  assert.equal(env.PUBLIC_SITE_URL, "https://shop.withneo.app");
+  assert.equal(env.APP_URL, "https://app.withneo.app");
+  assert.equal(env.API_URL, "https://api.withneo.app");
+  assert.equal(env.DOCS_URL, "https://docs.withneo.app");
 });
 
 test("derives production service subdomains when a deployment keeps every origin on the public root", () => {
   const env = readEnv({
     ...productionEnv(),
-    PUBLIC_SITE_URL: "https://shopwithneo.com",
-    APP_URL: "https://shopwithneo.com",
-    API_URL: "https://shopwithneo.com",
-    DOCS_URL: "https://shopwithneo.com",
+    PUBLIC_SITE_URL: "https://neo.example",
+    APP_URL: "https://neo.example",
+    API_URL: "https://neo.example",
+    DOCS_URL: "https://neo.example",
   });
 
-  assert.equal(env.PUBLIC_SITE_URL, "https://shopwithneo.com");
-  assert.equal(env.APP_URL, "https://shopwithneo.com");
-  assert.equal(applicationUrl(env), "https://app.shopwithneo.com");
-  assert.equal(apiUrl(env), "https://api.shopwithneo.com");
-  assert.equal(docsUrl(env), "https://docs.shopwithneo.com");
+  assert.equal(env.PUBLIC_SITE_URL, "https://neo.example");
+  assert.equal(env.APP_URL, "https://neo.example");
+  assert.equal(applicationUrl(env), "https://app.neo.example");
+  assert.equal(apiUrl(env), "https://api.neo.example");
+  assert.equal(docsUrl(env), "https://docs.neo.example");
 });
 
 test("rejects invalid specialized origins", () => {
@@ -380,6 +393,17 @@ test("rejects invalid specialized origins", () => {
       error.message.includes("PUBLIC_SITE_URL must be a valid URL when set.") &&
       error.message.includes("API_URL must be a valid URL when set.") &&
       error.message.includes("DOCS_URL must be a valid URL when set."),
+  );
+});
+
+test("requires HTTPS for every .app runtime origin", () => {
+  assert.throws(
+    () => readEnv({ APP_URL: "http://shop.withneo.app" }),
+    (error) => error instanceof EnvError && error.message.includes("APP_URL must use HTTPS for a .app hostname."),
+  );
+  assert.throws(
+    () => readEnv({ NEO_HOMES_SITE_URL: "http://homes.withneo.app" }),
+    (error) => error instanceof EnvError && error.message.includes("NEO_HOMES_SITE_URL must use HTTPS for a .app hostname."),
   );
 });
 

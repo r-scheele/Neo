@@ -29,7 +29,7 @@ test("documentation renders home, every deep page, and a branded 404", () => {
   assert.equal(home.status, 200);
   assert.match(home.body, /Learn how Neo works/);
   assert.match(home.body, /One step at a time/);
-  assert.match(home.body, /src="\/assets\/neo-logo\.svg"/);
+  assert.match(home.body, /src="\/assets\/brand\/neo\/neo-mark\.png"/);
   assert.match(home.body, /window\.__NEO_DOCS_INDEX__/);
   assert.match(home.contentType, /^text\/html/);
 

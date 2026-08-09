@@ -42,10 +42,10 @@ async function execute(command: MetaCommerceSetupCommand): Promise<void> {
       await assertProviderCertification(db, providerCertificationGate(env, certificationTargets.whatsapp));
       const wabaId = required(env.META_WHATSAPP_BUSINESS_ACCOUNT_ID, "META_WHATSAPP_BUSINESS_ACCOUNT_ID");
       const allFlows = [
-        { envKey: "META_WHATSAPP_ADDRESS_FLOW_ID", name: "Neo delivery address", category: "OTHER", path: "assets/whatsapp-flows/address-capture.json" },
-        { envKey: "META_WHATSAPP_PAYMENT_FLOW_ID", name: "Neo payment method", category: "OTHER", path: "assets/whatsapp-flows/payment-method.json" },
-        { envKey: "META_WHATSAPP_VERIFICATION_FLOW_ID", name: "Neo seller verification", category: "SIGN_UP", path: "assets/whatsapp-flows/seller-verification.json" },
-        { envKey: "META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID", name: "Neo buyer checkout", category: "OTHER", path: "assets/whatsapp-flows/buyer-checkout.json", endpointPath: "/webhooks/whatsapp/flows" },
+        { envKey: "META_WHATSAPP_ADDRESS_FLOW_ID", name: "Neo Commerce delivery address", category: "OTHER", path: "assets/whatsapp-flows/address-capture.json" },
+        { envKey: "META_WHATSAPP_PAYMENT_FLOW_ID", name: "Neo Commerce payment method", category: "OTHER", path: "assets/whatsapp-flows/payment-method.json" },
+        { envKey: "META_WHATSAPP_VERIFICATION_FLOW_ID", name: "Neo Commerce seller verification", category: "SIGN_UP", path: "assets/whatsapp-flows/seller-verification.json" },
+        { envKey: "META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID", name: "Neo Commerce buyer checkout", category: "OTHER", path: "assets/whatsapp-flows/buyer-checkout.json", endpointPath: "/webhooks/whatsapp/flows" },
       ] as const;
       const flows = buyerCheckoutOnly ? [allFlows[3]] : allFlows;
 

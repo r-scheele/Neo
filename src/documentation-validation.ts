@@ -62,7 +62,7 @@ export function validateDocumentation(): DocumentationValidationResult {
     if (response.status !== 200) issues.push(`Render failed for ${pathname}`);
     if (!response.contentType.startsWith("text/html")) issues.push(`Unexpected documentation content type for ${pathname}`);
     if (!response.body.includes("<title>") || !response.body.includes("rel=\"canonical\"")) issues.push(`Missing metadata for ${pathname}`);
-    if (!response.body.includes('src="/assets/neo-logo.svg"')) issues.push(`Missing Neo company logo for ${pathname}`);
+    if (!response.body.includes('src="/assets/brand/neo/neo-mark.png"')) issues.push(`Missing Neo company logo for ${pathname}`);
     if (page && !response.body.includes('class="docs-toc"')) issues.push(`Missing table of contents for ${pathname}`);
     for (const match of response.body.matchAll(/href="([^"]+)"/g)) {
       const href = decodeEntities(match[1] ?? "");

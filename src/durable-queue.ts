@@ -3,17 +3,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
 import { createPlatformLifecycleRecorder, type PlatformLifecycleOutcome, type PlatformLifecycleStage } from "./platform/domain-observability";
+import { safeRequestId } from "./request-correlation";
 
 export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
 export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "dead_letter";
-export type OutboxCommandType = "whatsapp_send" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
+export type OutboxCommandType = "whatsapp_send" | "domain_notification" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
 export type OutboxStatus = "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled";
 export type DeliveryMode = "direct" | "outbox";
 
 type InboxRow = {
   id: string; tenant_id: string; domain: string; event_contract_version: string; provider: string; event_type: string; provider_event_id: string; conversation_key: string;
   occurred_at: string; provider_sequence: string | null; receipt_order: number; payload_json: string; payload_hash: string;
-  status: InboxStatus; attempts: number; max_attempts: number; next_attempt_at: string; lease_owner: string | null;
+  status: InboxStatus; attempts: number; max_attempts: number; next_attempt_at: string; trace_id: string; lease_owner: string | null;
   lease_expires_at: string | null; error_type: string | null; error_message: string | null; result_json: string | null;
   completed_at: string | null; outcome: string | null; write_eligible: number; created_at: string; updated_at: string;
 };
@@ -28,7 +29,7 @@ type OutboxRow = {
 
 export type InboxEvent<T = unknown, TEventType extends string = InboxEventType> = {
   id: string; tenantId: string; domain: string; eventContractVersion: string; provider: string; eventType: TEventType; providerEventId: string; conversationKey: string;
-  occurredAt: string; providerSequence?: string; receiptOrder: number; payload: T; payloadHash: string; status: InboxStatus;
+  occurredAt: string; providerSequence?: string; receiptOrder: number; traceId: string; payload: T; payloadHash: string; status: InboxStatus;
   attempts: number; maxAttempts: number; nextAttemptAt: string; leaseOwner?: string; leaseExpiresAt?: string;
   errorType?: string; errorMessage?: string; result?: unknown; outcome?: string; writeEligible: boolean;
   completedAt?: string; createdAt: string; updatedAt: string;
@@ -62,7 +63,7 @@ export class AmbiguousProviderError extends Error {
 
 export async function receiveInboxEvent<T, TEventType extends string = InboxEventType>(db: AppDatabase, input: {
   tenantId?: string; domain?: string; eventContractVersion?: string; provider: string; eventType: TEventType; providerEventId: string; conversationKey: string; occurredAt?: string;
-  providerSequence?: string; payload: T; payloadHashSource?: string; now?: string; maxAttempts?: number;
+  providerSequence?: string; payload: T; payloadHashSource?: string; traceId?: string; now?: string; maxAttempts?: number;
 }): Promise<{ event: InboxEvent<T, TEventType>; duplicate: boolean }> {
   const now = input.now ?? new Date().toISOString();
   const existing = await db.queryOne<InboxRow>("SELECT * FROM inbox_events WHERE provider = $1 AND event_type = $2 AND provider_event_id = $3", [input.provider, input.eventType, input.providerEventId]);
@@ -78,14 +79,15 @@ export async function receiveInboxEvent<T, TEventType extends string = InboxEven
       );
       if (!receipt) throw new Error("Inbox receipt sequence is unavailable.");
       const id = randomUUID();
+      const traceId = safeRequestId(input.traceId) ?? `inbox:${id}`;
       await transaction.execute(
         `INSERT INTO inbox_events (
           id, tenant_id, domain, event_contract_version, provider, event_type, provider_event_id, conversation_key, occurred_at, provider_sequence, receipt_order,
-          payload_json, payload_hash, status, attempts, max_attempts, next_attempt_at, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', 0, $14, $15, $16, $17)`,
+          payload_json, payload_hash, status, attempts, max_attempts, next_attempt_at, trace_id, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', 0, $14, $15, $16, $17, $18)`,
         [id, input.tenantId ?? "neo", input.domain ?? "commerce", input.eventContractVersion ?? "neo-commerce-provider-events-v1",
           input.provider, input.eventType, input.providerEventId, input.conversationKey, input.occurredAt ?? now,
-          input.providerSequence ?? null, receipt.next, payloadJson, sha256(input.payloadHashSource ?? payloadJson), input.maxAttempts ?? 8, now, now, now],
+          input.providerSequence ?? null, receipt.next, payloadJson, sha256(input.payloadHashSource ?? payloadJson), input.maxAttempts ?? 8, now, traceId, now, now],
       );
       const event = await getInboxEvent<T, TEventType>(transaction, id);
       await recordInboxQueueLifecycle(transaction, event, {
@@ -555,7 +557,7 @@ function mapInbox(row: InboxRow): InboxEvent {
   return { id: row.id, tenantId: row.tenant_id, domain: row.domain, eventContractVersion: row.event_contract_version,
     provider: row.provider, eventType: row.event_type as InboxEventType, providerEventId: row.provider_event_id,
     conversationKey: row.conversation_key, occurredAt: row.occurred_at, providerSequence: row.provider_sequence ?? undefined,
-    receiptOrder: row.receipt_order, payload: JSON.parse(row.payload_json), payloadHash: row.payload_hash, status: row.status,
+    receiptOrder: row.receipt_order, traceId: row.trace_id, payload: JSON.parse(row.payload_json), payloadHash: row.payload_hash, status: row.status,
     attempts: row.attempts, maxAttempts: row.max_attempts, nextAttemptAt: row.next_attempt_at, leaseOwner: row.lease_owner ?? undefined,
     leaseExpiresAt: row.lease_expires_at ?? undefined, errorType: row.error_type ?? undefined, errorMessage: row.error_message ?? undefined,
     result: row.result_json ? JSON.parse(row.result_json) : undefined, completedAt: row.completed_at ?? undefined,
@@ -585,7 +587,7 @@ type QueueLifecycleInput = {
 
 async function recordInboxQueueLifecycle(db: AppDatabase, event: InboxEvent<unknown, string>, input: QueueLifecycleInput): Promise<void> {
   const recorder = createPlatformLifecycleRecorder(db, {
-    traceId: `inbox:${event.id}`,
+    traceId: event.traceId,
     tenantId: event.tenantId,
     domain: event.domain,
     sourceType: "inbox_event",
@@ -604,6 +606,7 @@ async function recordInboxQueueLifecycle(db: AppDatabase, event: InboxEvent<unkn
       status: event.status,
       attempts: event.attempts,
       maxAttempts: event.maxAttempts,
+      ...(queueRouteId(event.payload) ? { routeId: queueRouteId(event.payload) } : {}),
       ...(input.errorType ? { errorType: input.errorType } : {}),
     },
   });
@@ -631,6 +634,7 @@ async function recordOutboxQueueLifecycle(db: AppDatabase, command: OutboxComman
       attempts: command.attempts,
       maxAttempts: command.maxAttempts,
       reconciliationStatus: command.reconciliationStatus,
+      ...(queueRouteId(command.payload) ? { routeId: queueRouteId(command.payload) } : {}),
       ...(input.errorType ? { errorType: input.errorType } : {}),
     },
   });
@@ -638,6 +642,26 @@ async function recordOutboxQueueLifecycle(db: AppDatabase, command: OutboxComman
 
 function queueLifecycleEventKey(kind: "inbox" | "outbox", id: string, code: string, attempts: number, occurredAt: string): string {
   return `${kind}:${id}:${code}:${attempts}:${occurredAt}`;
+}
+
+function queueRouteId(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  const record = payload as Record<string, unknown>;
+  if (typeof record.routeId === "string" && record.routeId.trim()) return record.routeId;
+  const channelRoute = record.channelRoute;
+  if (channelRoute && typeof channelRoute === "object" && !Array.isArray(channelRoute)) {
+    const routeId = (channelRoute as Record<string, unknown>).routeId;
+    if (typeof routeId === "string" && routeId.trim()) return routeId;
+  }
+  const message = record.message;
+  if (message && typeof message === "object" && !Array.isArray(message)) {
+    const channelAddress = (message as Record<string, unknown>).channelAddress;
+    if (channelAddress && typeof channelAddress === "object" && !Array.isArray(channelAddress)) {
+      const routeId = (channelAddress as Record<string, unknown>).routeId;
+      if (typeof routeId === "string" && routeId.trim()) return routeId;
+    }
+  }
+  return undefined;
 }
 
 function canonicalJson(value: unknown): string { return JSON.stringify(canonicalValue(value)); }

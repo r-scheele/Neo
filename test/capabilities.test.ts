@@ -125,8 +125,19 @@ test("health output exposes decisions without certification targets or evidence 
   input.certifications = [certification(input.expectedProviderTargets.whatsapp!)];
   const health = capabilityHealthSnapshot(evaluateCapabilityTruth(input));
   const serialized = JSON.stringify(health);
+  const buyerCheckout = health.capabilities.find((entry) => entry.id === "buyer_checkout_flow");
 
-  assert.equal(health.capabilities.find((entry) => entry.id === "buyer_checkout_flow")?.status, "available");
+  assert.equal(buyerCheckout?.status, "available");
+  assert.deepEqual(
+    {
+      configured: buyerCheckout?.configured,
+      enabled: buyerCheckout?.enabled,
+      tested: buyerCheckout?.tested,
+      deployed: buyerCheckout?.deployed,
+      certified: buyerCheckout?.certified,
+    },
+    { configured: true, enabled: true, tested: true, deployed: true, certified: true },
+  );
   assert.doesNotMatch(serialized, /credentialVersion|adapterVersion|callbackUrl|scenarioEvidence|evidencePayload/i);
   assert.doesNotMatch(serialized, /meta-2026-07-a|meta-graph-v25/);
 });

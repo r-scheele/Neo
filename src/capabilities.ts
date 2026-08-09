@@ -293,6 +293,11 @@ export function capabilityHealthSnapshot(snapshot: CapabilityTruthSnapshot): {
   capabilities: Array<{
     id: CapabilityId;
     status: CapabilityTruthEntry["status"];
+    configured: boolean;
+    enabled: boolean;
+    tested: boolean;
+    deployed: boolean;
+    certified: boolean;
     evidenceComplete: boolean;
     certification: CapabilityTruthEntry["certification"];
     issueCodes: CapabilityTruthIssueCode[];
@@ -310,6 +315,11 @@ export function capabilityHealthSnapshot(snapshot: CapabilityTruthSnapshot): {
     capabilities: snapshot.capabilities.map((entry) => ({
       id: entry.id,
       status: entry.status,
+      configured: entry.configuredEnabled,
+      enabled: entry.configuredEnabled && entry.status !== "unsupported",
+      tested: entry.evidenceComplete,
+      deployed: entry.deployedEnabled,
+      certified: entry.certification === "valid",
       evidenceComplete: entry.evidenceComplete,
       certification: entry.certification,
       issueCodes: entry.issues.map((candidate) => candidate.code),

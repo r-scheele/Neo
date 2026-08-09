@@ -1,0 +1,436 @@
+import type { AppDatabase } from "../../db";
+import { normalizeNigerianWhatsAppPhone } from "../../phone";
+import type { UploadStorage } from "../../uploads";
+import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload, WhatsAppProvider } from "../../whatsapp";
+import { processHomesDemandConversation } from "./homes-demand-conversation";
+import { processHomesConnectionConversation } from "./homes-connection-conversation";
+import { evaluateHomesListingMatches } from "./homes-matching";
+import {
+  addHomesListingMedia,
+  cancelHomesListingPublication,
+  createOrResumeHomesListingDraft,
+  findCurrentHomesListing,
+  findOpenHomesListing,
+  getHomesListingOwned,
+  listHomesListingFees,
+  listHomesListingMedia,
+  publishHomesListing,
+  replaceHomesListingFee,
+  setHomesListingLocation,
+  stageHomesListingPublication,
+  updateHomesListingDetails,
+  withdrawHomesListing,
+  type HomesListing,
+  type HomesListingMediaClassification,
+  type HomesListingScope,
+  type HomesParticipant,
+} from "./homes-listings";
+
+export const HOMES_SUPPLY_CONVERSATION_VERSION = "neo-homes-supply-conversation-v1" as const;
+
+export type HomesSupplyConversationResult = {
+  outcome: string;
+  message: WhatsAppOutboundMessagePayload;
+  listingId?: string;
+  writes: 0 | 1;
+};
+
+export type HomesConversationFeatures = {
+  supply: boolean;
+  demand: boolean;
+  matching: boolean;
+};
+
+export async function processHomesConversation(
+  db: AppDatabase,
+  input: Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures },
+): Promise<HomesSupplyConversationResult> {
+  const features = input.features ?? { supply: true, demand: true, matching: true };
+  if (features.matching) {
+    const connection = await processHomesConnectionConversation(db, input);
+    if (connection) return connection;
+  }
+  if (features.demand) {
+    const demand = await processHomesDemandConversation(db, input);
+    if (demand) return demand;
+  }
+  if (features.supply) return await processHomesSupplyConversation(db, input);
+  return result("homes_feature_disabled", text("Neo is not accepting this request on this number yet. Nothing was saved."), undefined, 0);
+}
+
+export async function processHomesSupplyConversation(
+  db: AppDatabase,
+  input: {
+    tenantId: string;
+    conversationIdentity: string;
+    routeId: string;
+    sourceEventId: string;
+    traceId: string;
+    event: WhatsAppInboundWebhookEvent;
+    provider: WhatsAppProvider;
+    uploadStorage?: UploadStorage;
+    now?: string;
+  },
+): Promise<HomesSupplyConversationResult> {
+  const now = input.now ?? new Date().toISOString();
+  const body = input.event.body?.trim() ?? "";
+  const existingParticipant = await findParticipant(db, input.tenantId, input.event.fromPhoneNumber);
+  let listing = existingParticipant
+    ? await (isWithdrawIntent(body) ? findCurrentHomesListing : findOpenHomesListing)(db, {
+      tenantId: input.tenantId,
+      ownerParticipantId: existingParticipant.id,
+      conversationIdentity: input.conversationIdentity,
+    })
+    : undefined;
+  let participant = existingParticipant;
+
+  if (!listing && isMovingOutIntent(body)) {
+    const created = await createOrResumeHomesListingDraft(db, {
+      tenantId: input.tenantId,
+      actorId: input.event.fromPhoneNumber,
+      phoneNumber: input.event.fromPhoneNumber,
+      conversationIdentity: input.conversationIdentity,
+      sourceRouteId: input.routeId,
+      sourceEventId: input.sourceEventId,
+      traceId: input.traceId,
+      now,
+    });
+    participant = created.participant;
+    listing = created.listing;
+    return result("homes_listing_started", nextPrompt(listing, []), listing.id, 1);
+  }
+
+  if (!participant || !listing) {
+    return result(
+      isLookingForHomeIntent(body) ? "homes_demand_entry" : "homes_entry_clarification",
+      text(isLookingForHomeIntent(body)
+        ? "Neo can help you find a place. Tell me the apartment type, preferred area, maximum annual rent, and move-in date. You can also share a reference location."
+        : "Neo can help you list a place you are moving out of. Send “I’m moving out” to begin for free."),
+      undefined,
+      0,
+    );
+  }
+
+  const scope = homesScope(input, participant, listing);
+  if (isWithdrawIntent(body)) {
+    const withdrawn = await withdrawHomesListing(db, { ...scope, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
+    return result("homes_listing_withdrawn", text("Your Neo Homes listing has been withdrawn. It is no longer available for matching."), withdrawn.id, 1);
+  }
+
+  const cancelToken = cancelConfirmationToken(body);
+  if (cancelToken) {
+    try {
+      const cancelled = await cancelHomesListingPublication(db, { ...scope, token: cancelToken, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
+      return result("homes_listing_review_cancelled", text("Publication cancelled. Your listing is still a private draft. Send the detail you want to change."), cancelled.id, 1);
+    } catch {
+      return result("homes_listing_confirmation_rejected", text("That publication action is no longer valid. I made no change. Send “resume” for the current listing."), listing.id, 0);
+    }
+  }
+
+  const confirmationToken = publicationConfirmationToken(body);
+  if (confirmationToken) {
+    try {
+      const published = await publishHomesListing(db, {
+        ...scope,
+        token: confirmationToken,
+        confirmationEventId: input.sourceEventId,
+        traceId: input.traceId,
+        now,
+      });
+      if ((input as typeof input & { features?: HomesConversationFeatures }).features?.matching !== false && input.event.channelAddress) {
+        await evaluateHomesListingMatches(db, {
+          tenantId: input.tenantId,
+          listingId: published.id,
+          routeId: input.routeId,
+          channelAddress: {
+            businessAccountId: input.event.channelAddress.businessAccountId,
+            phoneNumberId: input.event.channelAddress.phoneNumberId,
+          },
+          sourceEventId: input.sourceEventId,
+          traceId: input.traceId,
+          now,
+        });
+      }
+      return result("homes_listing_published", text("Your listing is published on Neo Homes for free. Your exact location and private media remain protected; Neo will only use approved listing details for relevant matching."), published.id, 1);
+    } catch {
+      return result("homes_listing_confirmation_rejected", text("That publication action is stale, expired, or not yours. Nothing was published. Send “resume” to review the current listing."), listing.id, 0);
+    }
+  }
+
+  try {
+    const corrected = await applyCorrection(db, scope, listing, body, input.sourceEventId, input.traceId, now);
+    if (corrected) listing = corrected;
+    if (input.event.messageType === "location" && input.event.location) {
+      listing = await setHomesListingLocation(db, {
+        ...scope,
+        expectedVersion: listing.version,
+        latitude: input.event.location.latitude,
+        longitude: input.event.location.longitude,
+        source: "whatsapp_shared_location",
+        sourceEventId: input.sourceEventId,
+        traceId: input.traceId,
+        now,
+      });
+    } else if ((input.event.messageType === "image" || input.event.messageType === "video") && input.event.media) {
+      if (!input.uploadStorage || !input.provider.downloadMedia) {
+        return result("homes_listing_media_unavailable", text("Private media capture is unavailable right now. Nothing was saved. Please try again later."), listing.id, 0);
+      }
+      const media = await listHomesListingMedia(db, scope);
+      const classification = mediaClassification(input.event, media.map((item) => item.classification));
+      const downloaded = await input.provider.downloadMedia(input.event.media);
+      const added = await addHomesListingMedia(db, input.uploadStorage, {
+        ...scope,
+        expectedVersion: listing.version,
+        classification,
+        provider: input.provider.name,
+        providerMediaId: input.event.media.id,
+        providerMessageId: input.event.providerMessageId,
+        sourceEventId: input.sourceEventId,
+        traceId: input.traceId,
+        file: downloaded,
+        now,
+      });
+      listing = added.listing;
+    } else if (!corrected && body && !isResumeIntent(body) && !(await applyCurrentAnswer(db, scope, listing, body, input.sourceEventId, input.traceId, now))) {
+      return result("homes_listing_answer_invalid", text(invalidAnswerPrompt(await currentMissingField(db, scope))), listing.id, 0);
+    } else if (!corrected && body && !isResumeIntent(body)) {
+      listing = await getHomesListingOwned(db, scope);
+    }
+  } catch (error) {
+    return result("homes_listing_input_rejected", text(safeInputError(error)), listing.id, 0);
+  }
+
+  const missing = await missingFields(db, scope);
+  if (missing.length > 0) return result("homes_listing_progress", nextPrompt(listing, missing), listing.id, 1);
+
+  try {
+    const expiresAt = new Date(Date.parse(now) + 15 * 60_000).toISOString();
+    const staged = await stageHomesListingPublication(db, {
+      ...scope,
+      expectedVersion: listing.version,
+      sourceEventId: `${input.sourceEventId}:review`,
+      traceId: input.traceId,
+      expiresAt,
+      now,
+    });
+    return result("homes_listing_review_ready", {
+      messageType: "interactive",
+      body: `${staged.summary}\n\nPublish this listing?`,
+      interactive: {
+        type: "button",
+        body: `${staged.summary}\n\nPublish this listing?`,
+        footerText: "Exact location and media remain private.",
+        buttons: [
+          { id: staged.token, title: "Confirm publish" },
+          { id: `cancel:${staged.token}`, title: "Keep private" },
+        ],
+      },
+    }, listing.id, 1);
+  } catch {
+    return result("homes_listing_review_unavailable", text("I could not open the current review safely. Nothing was published. Send “resume” to try again."), listing.id, 0);
+  }
+}
+
+async function applyCurrentAnswer(
+  db: AppDatabase,
+  scope: HomesListingScope,
+  listing: HomesListing,
+  body: string,
+  sourceEventId: string,
+  traceId: string,
+  now: string,
+): Promise<boolean> {
+  const missing = await currentMissingField(db, scope);
+  if (missing === "canonical location") {
+    await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, areaLabel: body, sourceEventId, traceId, now });
+    return true;
+  }
+  if (missing === "apartment type") {
+    await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, apartmentType: body, sourceEventId, traceId, now });
+    return true;
+  }
+  if (missing === "rent and period") {
+    const rent = parseRent(body);
+    if (!rent) return false;
+    await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, ...rent, sourceEventId, traceId, now });
+    return true;
+  }
+  if (missing === "associated fees") {
+    if (/^(?:no|none|no fees?|none known)$/i.test(body.trim())) {
+      await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, feesConfirmed: true, sourceEventId, traceId, now });
+      return true;
+    }
+    const fee = parseFee(body);
+    if (!fee) return false;
+    await replaceHomesListingFee(db, { ...scope, expectedVersion: listing.version, ...fee, sourceEventId, traceId, now });
+    return true;
+  }
+  if (missing === "availability date") {
+    const availabilityDate = parseDate(body);
+    if (!availabilityDate) return false;
+    await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, availabilityDate, sourceEventId, traceId, now });
+    return true;
+  }
+  if (missing === "safe area label") {
+    await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, areaLabel: body, sourceEventId, traceId, now });
+    return true;
+  }
+  return false;
+}
+
+async function applyCorrection(
+  db: AppDatabase,
+  scope: HomesListingScope,
+  listing: HomesListing,
+  body: string,
+  sourceEventId: string,
+  traceId: string,
+  now: string,
+): Promise<HomesListing | undefined> {
+  const rentMatch = body.match(/^(?:change|update|correct)\s+(?:the\s+)?rent\s+(?:to\s+)?(.+)$/i);
+  if (rentMatch) {
+    const rent = parseRent(rentMatch[1]);
+    if (!rent) throw new Error("Send the corrected rent with monthly or annual, for example ₦3,500,000 annual.");
+    return await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, ...rent, sourceEventId, traceId, now });
+  }
+  const areaMatch = body.match(/^(?:change|update|correct)\s+(?:the\s+)?area\s+(?:to\s+)?(.+)$/i);
+  if (areaMatch) return await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, areaLabel: areaMatch[1].trim(), sourceEventId, traceId, now });
+  const typeMatch = body.match(/^(?:change|update|correct)\s+(?:the\s+)?(?:type|apartment type)\s+(?:to\s+)?(.+)$/i);
+  if (typeMatch) return await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, apartmentType: typeMatch[1].trim(), sourceEventId, traceId, now });
+  const dateMatch = body.match(/^(?:change|update|correct)\s+(?:the\s+)?(?:date|availability)\s+(?:to\s+)?(.+)$/i);
+  if (dateMatch) {
+    const availabilityDate = parseDate(dateMatch[1]);
+    if (!availabilityDate) throw new Error("Send the corrected availability as YYYY-MM-DD.");
+    return await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, availabilityDate, sourceEventId, traceId, now });
+  }
+  return undefined;
+}
+
+async function missingFields(db: AppDatabase, scope: HomesListingScope): Promise<string[]> {
+  const listing = await getHomesListingOwned(db, scope);
+  const media = await listHomesListingMedia(db, scope);
+  const missing: string[] = [];
+  if (listing.latitude === undefined || listing.longitude === undefined) missing.push("canonical location");
+  if (!listing.apartmentType) missing.push("apartment type");
+  if (!listing.rentMinorUnits || !listing.rentPeriod) missing.push("rent and period");
+  if (!listing.feesConfirmed) missing.push("associated fees");
+  if (!listing.availabilityDate) missing.push("availability date");
+  if (!listing.areaLabel) missing.push("safe area label");
+  if (!media.some((item) => item.classification === "interior" || item.classification === "walkthrough")) missing.push("interior photo or walkthrough");
+  if (!media.some((item) => item.classification === "exterior" || item.classification === "surroundings")) missing.push("exterior or surroundings media");
+  return missing;
+}
+
+async function currentMissingField(db: AppDatabase, scope: HomesListingScope): Promise<string> {
+  return (await missingFields(db, scope))[0] ?? "review";
+}
+
+function nextPrompt(listing: HomesListing, missing: string[]): WhatsAppOutboundMessagePayload {
+  const field = missing[0] ?? (listing.latitude === undefined ? "canonical location" : "review");
+  return text({
+    "canonical location": "Share the property's WhatsApp location while you are at the property, or pin it on the map. The exact coordinates stay private.",
+    "apartment type": "What type of home is it? For example: two-bedroom flat, self-contained room, or detached house.",
+    "rent and period": "What is the rent and period? For example: ₦3,500,000 annual or ₦450,000 monthly.",
+    "associated fees": "Are there associated fees? Reply “No fees” or give one fee, for example: Service charge ₦250,000 annual.",
+    "availability date": "When is it available? Send the date as YYYY-MM-DD.",
+    "safe area label": "What area can Neo show to seekers? Give an area only, such as Gwarinpa, Abuja. Do not send the exact address.",
+    "interior photo or walkthrough": "Send a private interior photo or short walkthrough video. It will not be echoed back into chat.",
+    "exterior or surroundings media": "Now send a private exterior or surroundings photo/video. It will not be echoed back into chat.",
+    review: "Send “resume” to review your listing.",
+  }[field] ?? "Send “resume” to continue your listing.");
+}
+
+function invalidAnswerPrompt(field: string): string {
+  if (field === "canonical location") return "Please use WhatsApp’s location attachment to share or pin the property location.";
+  if (field === "rent and period") return "Send the rent with monthly or annual, for example ₦3,500,000 annual.";
+  if (field === "associated fees") return "Reply “No fees” or send a fee like Service charge ₦250,000 annual.";
+  if (field === "availability date") return "Send the availability date as YYYY-MM-DD.";
+  if (field.includes("media") || field.includes("walkthrough")) return "Please attach the requested photo or video.";
+  return `Please send the ${field}.`;
+}
+
+function homesScope(
+  input: { tenantId: string; conversationIdentity: string; event: WhatsAppInboundWebhookEvent },
+  participant: HomesParticipant,
+  listing: HomesListing,
+): HomesListingScope {
+  return {
+    tenantId: input.tenantId,
+    actorId: input.event.fromPhoneNumber,
+    ownerParticipantId: participant.id,
+    listingId: listing.id,
+    conversationIdentity: input.conversationIdentity,
+  };
+}
+
+async function findParticipant(db: AppDatabase, tenantId: string, phoneNumber: string): Promise<HomesParticipant | undefined> {
+  const phone = normalizeNigerianWhatsAppPhone(phoneNumber);
+  const row = await db.queryOne<{ id: string; tenant_id: string; canonical_phone: string; created_at: string; updated_at: string }>(
+    "SELECT id, tenant_id, canonical_phone, created_at, updated_at FROM homes_participants WHERE tenant_id = $1 AND canonical_phone = $2",
+    [tenantId, phone],
+  );
+  return row ? { id: row.id, tenantId: row.tenant_id, canonicalPhone: row.canonical_phone, createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
+}
+
+function mediaClassification(event: WhatsAppInboundWebhookEvent, existing: HomesListingMediaClassification[]): HomesListingMediaClassification {
+  const caption = event.body?.toLowerCase() ?? "";
+  if (/exterior|outside|building|compound/.test(caption)) return "exterior";
+  if (/surrounding|street|neighbourhood|neighborhood/.test(caption)) return "surroundings";
+  if (/walkthrough|tour/.test(caption) || event.messageType === "video" && !existing.some((item) => item === "interior" || item === "walkthrough")) return "walkthrough";
+  if (!existing.some((item) => item === "interior" || item === "walkthrough")) return "interior";
+  return event.messageType === "video" ? "surroundings" : "exterior";
+}
+
+function parseRent(value: string): { rentMinorUnits: number; rentPeriod: "monthly" | "annual" } | undefined {
+  const period = /\b(?:month|monthly|per month)\b/i.test(value) ? "monthly" : /\b(?:year|annual|annually|per year)\b/i.test(value) ? "annual" : undefined;
+  const amount = parseNaira(value);
+  return period && amount ? { rentMinorUnits: amount * 100, rentPeriod: period } : undefined;
+}
+
+function parseFee(value: string): { label: string; amountMinorUnits: number; cadence: "one_time" | "monthly" | "annual" } | undefined {
+  const amount = parseNaira(value);
+  if (!amount) return undefined;
+  const cadence = /\b(?:month|monthly|per month)\b/i.test(value) ? "monthly" : /\b(?:year|annual|annually|per year)\b/i.test(value) ? "annual" : "one_time";
+  const numberIndex = value.search(/[₦\d]/);
+  const label = (numberIndex > 0 ? value.slice(0, numberIndex) : "Associated fee").replace(/[:=-]+$/g, "").trim() || "Associated fee";
+  return { label, amountMinorUnits: amount * 100, cadence };
+}
+
+function parseNaira(value: string): number | undefined {
+  const match = value.replace(/,/g, "").match(/(?:₦|ngn\s*)?(\d+(?:\.\d+)?)\s*([km])?/i);
+  if (!match) return undefined;
+  const multiplier = match[2]?.toLowerCase() === "m" ? 1_000_000 : match[2]?.toLowerCase() === "k" ? 1_000 : 1;
+  const amount = Math.round(Number(match[1]) * multiplier);
+  return Number.isSafeInteger(amount) && amount > 0 ? amount : undefined;
+}
+
+function parseDate(value: string): string | undefined {
+  const exact = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!exact) return undefined;
+  const date = new Date(`${exact[1]}-${exact[2]}-${exact[3]}T00:00:00.000Z`);
+  return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value.trim() ? undefined : value.trim();
+}
+
+function publicationConfirmationToken(value: string): string | undefined {
+  const trimmed = value.trim();
+  return /^confirm:homes:publish_listing:[0-9a-f-]{36}:[0-9a-f]{64}$/i.test(trimmed) ? trimmed : undefined;
+}
+
+function cancelConfirmationToken(value: string): string | undefined {
+  const trimmed = value.trim();
+  const token = trimmed.startsWith("cancel:") ? trimmed.slice("cancel:".length) : undefined;
+  return token && publicationConfirmationToken(token) ? token : undefined;
+}
+
+function isMovingOutIntent(value: string): boolean { return /\b(?:moving|move)\s+out\b|\blist\b[\s\S]*\b(?:flat|house|home|place|apartment)\b/i.test(value); }
+function isLookingForHomeIntent(value: string): boolean { return /\b(?:(?:looking|searching)\s+for|need|find)\b[\s\S]*\b(?:flat|house|home|place|apartment)\b/i.test(value); }
+function isWithdrawIntent(value: string): boolean { return /^(?:withdraw|remove|delete)(?: my)? listing$/i.test(value.trim()); }
+function isResumeIntent(value: string): boolean { return /^(?:resume|continue|hi|hello|hey|menu)$/i.test(value.trim()); }
+function safeInputError(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  return /Homes|media|listing|rent|date|fee|changed/i.test(message) ? `${message} Nothing else was changed.` : "I could not save that safely. Nothing else was changed; please try again.";
+}
+function text(body: string): WhatsAppOutboundMessagePayload { return { messageType: "text", body }; }
+function result(outcome: string, message: WhatsAppOutboundMessagePayload, listingId: string | undefined, writes: 0 | 1): HomesSupplyConversationResult {
+  return { outcome, message, ...(listingId ? { listingId } : {}), writes };
+}

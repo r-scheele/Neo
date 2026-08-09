@@ -55,6 +55,46 @@ test("durable inbox deduplicates receipt, leases once, and recovers an expired c
   }
 });
 
+test("inbox correlation remains stable through duplicate receipt and retry lifecycle events", async () => {
+  const db = await queueDb();
+  try {
+    const first = await receiveInboxEvent(db, {
+      provider: "meta",
+      eventType: "whatsapp_message",
+      providerEventId: "wamid-correlation-retry",
+      conversationKey: "+2348000000099",
+      payload: { body: "retry safely" },
+      traceId: "queue_request_20260809",
+      now: "2026-08-09T10:00:00.000Z",
+    });
+    const duplicate = await receiveInboxEvent(db, {
+      provider: "meta",
+      eventType: "whatsapp_message",
+      providerEventId: "wamid-correlation-retry",
+      conversationKey: "+2348000000099",
+      payload: { body: "ignored duplicate body" },
+      traceId: "replacement_request_20260809",
+      now: "2026-08-09T10:00:01.000Z",
+    });
+    const retried = await runDurableWorkerOnce(db, {
+      inbox: () => { throw new TransientProviderError("captured timeout"); },
+      outbox: () => undefined,
+    }, { now: "2026-08-09T10:00:02.000Z" });
+    const lifecycle = await db.query<{ trace_id: string; code: string }>(
+      "SELECT trace_id, code FROM platform_lifecycle_events WHERE source_id = $1 ORDER BY occurred_at, id",
+      [first.event.id],
+    );
+
+    assert.equal(first.event.traceId, "queue_request_20260809");
+    assert.equal(duplicate.event.traceId, "queue_request_20260809");
+    assert.equal(retried.inbox?.status, "retry");
+    assert.equal(lifecycle.every((event) => event.trace_id === "queue_request_20260809"), true);
+    assert.equal(lifecycle.some((event) => event.code === "queue.retry_scheduled"), true);
+  } finally {
+    await db.close();
+  }
+});
+
 test("worker restart reuses the stable outbox key so the provider can deduplicate the command", async () => {
   const db = await queueDb();
   try {

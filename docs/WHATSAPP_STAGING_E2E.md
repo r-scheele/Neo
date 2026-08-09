@@ -36,7 +36,7 @@ Staging is a separate system, not a flag on production:
 
 | Boundary | Staging requirement |
 |---|---|
-| App | Separate Coolify application and public HTTPS host, such as `staging-api.shopwithneo.com` |
+| App | Separate Coolify application and public HTTPS host, such as `staging-api.withneo.app` |
 | Database | Separate PostgreSQL database containing only staging/test records |
 | Meta | Separate development app, test WABA, test phone-number ID, access token, app secret, webhook token, Flow ID, and Flow RSA key |
 | Recipient | Dedicated Meta test recipient allowlisted in both Meta and `CLOSED_BETA_PHONE_NUMBERS` |
@@ -59,10 +59,14 @@ Use `APP_ENV=production` so staging exercises production security, cookies, prov
 ```dotenv
 APP_ENV=production
 APPLICATION_RELEASE=neo-app@0.1.0-<candidate-commit>
-PUBLIC_SITE_URL=https://staging.shopwithneo.com
-APP_URL=https://staging-app.shopwithneo.com
-API_URL=https://staging-api.shopwithneo.com
-DOCS_URL=https://staging-docs.shopwithneo.com
+PUBLIC_SITE_URL=https://staging-shop.withneo.app
+APP_URL=https://staging-app.withneo.app
+API_URL=https://staging-api.withneo.app
+DOCS_URL=https://staging-docs.withneo.app
+NEO_PARENT_SITE_URL=https://staging.withneo.app
+NEO_COMMERCE_SITE_URL=https://staging-shop.withneo.app
+NEO_HOMES_SITE_URL=https://staging-homes.withneo.app
+NEO_LEGACY_COMMERCE_SITE_URL=https://shopwithneo.com
 PROVIDER_CERTIFICATION_ENVIRONMENT=staging-lagos-1
 RUN_LIVE_INTEGRATION_TESTS=true
 
@@ -95,7 +99,7 @@ Record exact-target staging certification for the real sandbox/test logistics qu
 Configure these only in the staging job or protected staging secret store:
 
 ```dotenv
-WHATSAPP_E2E_BASE_URL=https://staging-api.shopwithneo.com
+WHATSAPP_E2E_BASE_URL=https://staging-api.withneo.app
 WHATSAPP_E2E_QUALIFICATION_RUN_ID=<UUID precommitted by the protected CI coordinator>
 WHATSAPP_E2E_EXPECTED_RELEASE=neo-app@0.1.0-<candidate-commit>
 WHATSAPP_E2E_EXPECTED_COMMIT_SHA=<full Git commit SHA>
@@ -174,7 +178,7 @@ WHATSAPP_E2E_EXPECTED_NOT_BEFORE=<canonical ISO time recorded before qualificati
 APPLICATION_RELEASE=neo-app@0.1.0-<candidate-commit>
 WHATSAPP_E2E_EXPECTED_COMMIT_SHA=<full Git commit SHA>
 WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST=sha256:<immutable image digest selected for promotion>
-WHATSAPP_E2E_EXPECTED_BASE_URL=https://staging-api.shopwithneo.com
+WHATSAPP_E2E_EXPECTED_BASE_URL=https://staging-api.withneo.app
 WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256=<approved staging database identity hash>
 WHATSAPP_E2E_EXPECTED_PROVIDER_ENVIRONMENT=staging-lagos-1
 

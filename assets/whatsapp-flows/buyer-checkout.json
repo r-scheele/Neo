@@ -365,8 +365,12 @@
         "quote_service": { "type": "string", "__example__": "Standard" }, "quote_fee": { "type": "string", "__example__": "250000" },
         "quote_currency": { "type": "string", "__example__": "NGN" }, "quote_delivery_window": { "type": "string", "__example__": "2-4 business days" },
         "quote_pickup_address_id": { "type": "string", "__example__": "address-1" }, "quote_expires_at": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
-        "delivery_summary": { "type": "string", "__example__": "₦2,500" }, "delivery_service_summary": { "type": "string", "__example__": "Standard · 2-4 business days" }, "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
-        "quote_notice_summary": { "type": "string", "__example__": "Quote expires at 2026-07-20T16:00:00.000Z. No rider is booked by continuing." }
+        "shop_summary": { "type": "string", "__example__": "Example Shop" }, "cart_summary": { "type": "string", "__example__": "1 × Example product" },
+        "subtotal_summary": { "type": "string", "__example__": "₦10,000" }, "delivery_summary": { "type": "string", "__example__": "₦2,500" },
+        "delivery_service_summary": { "type": "string", "__example__": "Standard · 2-4 business days" }, "total_summary": { "type": "string", "__example__": "₦12,500" },
+        "payment_summary": { "type": "string", "__example__": "Bank transfer" }, "address_summary": { "type": "string", "__example__": "1 Buyer Street, Lekki, Lagos" },
+        "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }, "total_breakdown_summary": { "type": "string", "__example__": "Items ₦10,000\nDelivery ₦2,500\nTotal ₦12,500" },
+        "address_delivery_summary": { "type": "string", "__example__": "Deliver to 1 Buyer Street, Lekki, Lagos" }, "quote_notice_summary": { "type": "string", "__example__": "Quote expires at 2026-07-20T16:00:00.000Z. No rider is booked by continuing." }
       },
       "layout": {
         "type": "SingleColumnLayout",
@@ -402,7 +406,13 @@
         "quote_provider": { "type": "string", "__example__": "sendbox" }, "quote_provider_reference": { "type": "string", "__example__": "quote-1" },
         "quote_service": { "type": "string", "__example__": "Standard" }, "quote_fee": { "type": "string", "__example__": "250000" },
         "quote_currency": { "type": "string", "__example__": "NGN" }, "quote_delivery_window": { "type": "string", "__example__": "2-4 business days" },
-        "quote_pickup_address_id": { "type": "string", "__example__": "address-1" }, "quote_expires_at": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }
+        "quote_pickup_address_id": { "type": "string", "__example__": "address-1" }, "quote_expires_at": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
+        "shop_summary": { "type": "string", "__example__": "Example Shop" }, "cart_summary": { "type": "string", "__example__": "1 × Example product" },
+        "subtotal_summary": { "type": "string", "__example__": "₦10,000" }, "delivery_summary": { "type": "string", "__example__": "₦2,500" },
+        "delivery_service_summary": { "type": "string", "__example__": "Standard · 2-4 business days" }, "total_summary": { "type": "string", "__example__": "₦12,500" },
+        "payment_summary": { "type": "string", "__example__": "Bank transfer" }, "address_summary": { "type": "string", "__example__": "1 Buyer Street, Lekki, Lagos" },
+        "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }, "total_breakdown_summary": { "type": "string", "__example__": "Items ₦10,000\nDelivery ₦2,500\nTotal ₦12,500" },
+        "address_delivery_summary": { "type": "string", "__example__": "Deliver to 1 Buyer Street, Lekki, Lagos" }, "quote_notice_summary": { "type": "string", "__example__": "Quote expires at 2026-07-20T16:00:00.000Z. No rider is booked by continuing." }
       },
       "layout": {
         "type": "SingleColumnLayout",
@@ -446,7 +456,9 @@
         "payment_summary": { "type": "string", "__example__": "Bank transfer" },
         "address_summary": { "type": "string", "__example__": "1 Buyer Street, Lekki, Lagos" }, "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" },
         "total_breakdown_summary": { "type": "string", "__example__": "Items ₦10,000\nDelivery ₦2,500\nTotal ₦12,500" },
-        "address_delivery_summary": { "type": "string", "__example__": "Deliver to 1 Buyer Street, Lekki, Lagos" }
+        "address_delivery_summary": { "type": "string", "__example__": "Deliver to 1 Buyer Street, Lekki, Lagos" },
+        "quote_notice_summary": { "type": "string", "__example__": "This quote expires at 4:00 PM. No rider is booked by continuing." },
+        "result_digest": { "type": "string", "__example__": "sha256-review-digest" }
       },
       "layout": {
         "type": "SingleColumnLayout",

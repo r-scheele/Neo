@@ -28,7 +28,7 @@ export type ProviderHealthRecord = {
 export type Observability = {
   log: (event: StructuredLogEvent) => void;
   providerHealth: () => ProviderHealthRecord[];
-  recordHttpRequest: (input: { durationMs: number; method: string; path: string; status: number }) => void;
+  recordHttpRequest: (input: { durationMs: number; method: string; path: string; requestId: string; status: number }) => void;
   recordProviderEvent: (input: ProviderEventInput) => void;
 };
 
@@ -54,6 +54,7 @@ export function createObservability(input: { enabled?: boolean; write?: (line: s
         durationMs: request.durationMs,
         method: request.method,
         path: request.path,
+        requestId: request.requestId,
         status: request.status,
       });
     },

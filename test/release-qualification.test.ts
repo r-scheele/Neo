@@ -160,7 +160,7 @@ test("rejects every changed release target dimension even when the artifact has 
     ["release", (target) => { target.release = "neo-app@different"; }],
     ["commit", (target) => { target.commitSha = "c".repeat(40); }],
     ["image", (target) => { target.imageDigest = `sha256:${"d".repeat(64)}`; }],
-    ["endpoint", (target) => { target.endpointOrigin = "https://other-staging.shopwithneo.com"; }],
+    ["endpoint", (target) => { target.endpointOrigin = "https://other-staging.withneo.app"; }],
     ["database", (target) => { target.databaseTargetSha256 = "e".repeat(64); }],
     ["provider environment", (target) => { target.providerEnvironment = "staging-lagos-2"; }],
     ["Meta WABA", (target) => { target.meta.wabaIdSha256 = "1".repeat(64); }],
@@ -170,7 +170,7 @@ test("rejects every changed release target dimension even when the artifact has 
     ["provider", (target) => { target.providerTargets[0]!.provider = "other-provider"; }],
     ["adapter version", (target) => { target.providerTargets[1]!.adapterVersion = "adapter-v99"; }],
     ["credential version", (target) => { target.providerTargets[2]!.credentialVersion = "credential-v99"; }],
-    ["callback", (target) => { target.providerTargets[3]!.callbackUrl = "https://other-staging.shopwithneo.com/callback"; }],
+    ["callback", (target) => { target.providerTargets[3]!.callbackUrl = "https://other-staging.withneo.app/callback"; }],
     ["runner source", (target) => { target.runner.sourceSha256 = "5".repeat(64); }],
     ["CI repository", (target) => { target.ci.repository = "other/neo-app"; }],
     ["CI workflow", (target) => { target.ci.workflow = "Untrusted workflow"; }],
@@ -349,12 +349,12 @@ function payloadFixture(target = targetFixture()): ReleaseQualificationPayload {
 }
 
 function targetFixture(): ReleaseQualificationTarget {
-  const callback = (capability: string) => `https://staging-api.shopwithneo.com/webhooks/${capability}`;
+  const callback = (capability: string) => `https://staging-api.withneo.app/webhooks/${capability}`;
   return {
     release: "neo-app@0.1.0-aaaaaaaa",
     commitSha: "a".repeat(40),
     imageDigest: `sha256:${"b".repeat(64)}`,
-    endpointOrigin: "https://staging-api.shopwithneo.com",
+    endpointOrigin: "https://staging-api.withneo.app",
     databaseTargetSha256: digest("staging-database-target"),
     providerEnvironment: "staging-lagos-1",
     meta: {

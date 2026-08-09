@@ -15,7 +15,7 @@ Do not paste secrets into chat, tickets, screenshots or this repository. Put the
 - `META_APP_ID`, `META_APP_SECRET`, a long-lived system-user `META_WHATSAPP_ACCESS_TOKEN`, `META_WHATSAPP_BUSINESS_ACCOUNT_ID`, `META_WHATSAPP_PHONE_NUMBER_ID` and `META_WHATSAPP_WEBHOOK_VERIFY_TOKEN`.
 - Permission for Neo to create/update and publish the four assets with `npm run meta:commerce:setup -- --publish`.
 - The resulting published IDs for `META_WHATSAPP_ADDRESS_FLOW_ID`, `META_WHATSAPP_PAYMENT_FLOW_ID`, `META_WHATSAPP_VERIFICATION_FLOW_ID`, and `META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID`.
-- A generated Flow endpoint RSA key pair: register only its public key with Meta, store `META_WHATSAPP_FLOW_PRIVATE_KEY` and any `META_WHATSAPP_FLOW_PRIVATE_KEY_PASSPHRASE` in the production secret manager, and certify encrypted exchange plus key rotation against `https://api.shopwithneo.com/webhooks/whatsapp/flows`.
+- A generated Flow endpoint RSA key pair: register only its public key with Meta, store `META_WHATSAPP_FLOW_PRIVATE_KEY` and any `META_WHATSAPP_FLOW_PRIVATE_KEY_PASSPHRASE` in the production secret manager, and certify encrypted exchange plus key rotation against the candidate `https://api.withneo.app/webhooks/whatsapp/flows`. Do not change the live Meta endpoint until the new hostname resolves, its certificate is valid, and the verification handshake passes.
 - One approved canary recipient in `META_WHATSAPP_TEST_RECIPIENT_PHONE`, the exact tester phone allowlist, and any approved templates required outside the 24-hour customer-service window.
 - A non-secret `META_CREDENTIAL_VERSION` rotation label.
 
@@ -37,7 +37,7 @@ References: [Dojah NIN lookup](https://docs.dojah.io/docs/nigeria/lookup-nin), [
 ### 3. Buyer payments, refunds and seller payouts through Paystack
 
 - A Paystack **registered business** with Transfers enabled. Paystack does not permit Starter businesses to use Transfers.
-- A live `PAYSTACK_SECRET_KEY`, the Paystack production webhook set to `https://api.shopwithneo.com/webhooks/paystack` (Neo routes signed charge and transfer events from that one endpoint), and a funded Paystack NGN balance. `/webhooks/payout` remains a compatible transfer-only callback endpoint for providers that support a separate URL.
+- A live `PAYSTACK_SECRET_KEY`, the Paystack production webhook set to the candidate `https://api.withneo.app/webhooks/paystack` (Neo routes signed charge and transfer events from that one endpoint), and a funded Paystack NGN balance. Do not change the live endpoint before DNS, certificate, and callback verification complete. `/webhooks/payout` remains a compatible transfer-only callback endpoint for providers that support a separate URL.
 - Paystack Dashboard transfer confirmation disabled for automated single transfers, or a separate engineering change to implement OTP/finalization or URL approval. The current adapter intentionally does not accept an OTP in WhatsApp or Neo Flow.
 - A balance cap covering the maximum simultaneous buyer collections, provider fees, approved refunds and seller payouts. Provide the permitted per-order amount, per-tester daily amount, total beta exposure, refund reserve and payout ceiling.
 - A non-secret `PAYMENT_CREDENTIAL_VERSION` and separate `PAYOUT_CREDENTIAL_VERSION`.

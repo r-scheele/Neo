@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { openTestDatabase, runMigrations } from "../src/db";
+import { processHomesConversation } from "../src/verticals/homes/homes-conversation";
+import {
+  confirmHomesSearchAction,
+  createOrResumeHomesSearchDraft,
+  getHomesSearchOwned,
+  homesSearchMissingFields,
+  setHomesSearchReferenceLocation,
+  stageHomesSearchAction,
+  updateHomesSearch,
+} from "../src/verticals/homes/homes-searches";
+import { mockWhatsAppProvider, type WhatsAppInboundWebhookEvent } from "../src/whatsapp";
+
+test("MV-04 search subscriptions are private, consented, version-bound, pausable, resumable, and deletable", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const created = await createOrResumeHomesSearchDraft(db, {
+      tenantId: "neo-homes", actorId: "+2348000000061", phoneNumber: "+2348000000061",
+      conversationIdentity: "homes-primary:+2348000000061", sourceRouteId: "homes-primary",
+      sourceEventId: "search-start", traceId: "trace-search-start", now: "2026-08-03T10:00:00.000Z",
+    });
+    const scope = { tenantId: "neo-homes", actorId: "+2348000000061", participantId: created.participant.id, subscriptionId: created.subscription.id, conversationIdentity: "homes-primary:+2348000000061" };
+    let search = await updateHomesSearch(db, {
+      ...scope, expectedVersion: 1, apartmentType: "Two-bedroom flat", areaLabel: "Wuse 2, Abuja",
+      maxRentMinorUnits: 4_000_000_00, maxRentPeriod: "annual", feeTreatment: "rent_plus_disclosed_fees", moveInStart: "2026-09-01", moveInEnd: "2026-09-30",
+      maxDistanceKm: 15, mobilityPreferenceConfirmed: true, notificationPreference: "standard", notificationConsent: true,
+      expiresAt: "2026-10-03T10:00:00.000Z", sourceEventId: "search-details", traceId: "trace-search-details", now: "2026-08-03T10:01:00.000Z",
+    });
+    search = await setHomesSearchReferenceLocation(db, {
+      ...scope, expectedVersion: search.version, latitude: 9.0579, longitude: 7.4951, source: "whatsapp_shared_location",
+      sourceEventId: "search-location", traceId: "trace-search-location", now: "2026-08-03T10:02:00.000Z",
+    });
+    assert.deepEqual(await homesSearchMissingFields(db, scope), []);
+    const staged = await stageHomesSearchAction(db, { ...scope, action: "activate_search", expectedVersion: search.version, sourceEventId: "search-review", traceId: "trace-search-review", expiresAt: "2026-08-03T10:20:00.000Z", now: "2026-08-03T10:03:00.000Z" });
+    assert.doesNotMatch(staged.summary, /9\.0579|7\.4951/);
+    await assert.rejects(() => confirmHomesSearchAction(db, { ...scope, actorId: "+2348000000099", action: "activate_search", token: staged.token, confirmationEventId: "wrong-owner", traceId: "trace-wrong", now: "2026-08-03T10:04:00.000Z" }), /does not match/);
+    search = await confirmHomesSearchAction(db, { ...scope, action: "activate_search", token: staged.token, confirmationEventId: "activate", traceId: "trace-activate", now: "2026-08-03T10:05:00.000Z" });
+    assert.equal(search.status, "active");
+    await assert.rejects(() => confirmHomesSearchAction(db, { ...scope, action: "activate_search", token: staged.token, confirmationEventId: "activate-retry", traceId: "trace-retry" }), /no longer open/);
+
+    const pause = await stageHomesSearchAction(db, { ...scope, action: "pause_search", expectedVersion: search.version, sourceEventId: "pause-review", traceId: "trace-pause", expiresAt: "2026-08-03T10:30:00.000Z", now: "2026-08-03T10:06:00.000Z" });
+    search = await confirmHomesSearchAction(db, { ...scope, action: "pause_search", token: pause.token, confirmationEventId: "pause", traceId: "trace-pause-confirm", now: "2026-08-03T10:07:00.000Z" });
+    assert.equal(search.status, "paused");
+    const resume = await stageHomesSearchAction(db, { ...scope, action: "resume_search", expectedVersion: search.version, sourceEventId: "resume-review", traceId: "trace-resume", expiresAt: "2026-08-03T10:40:00.000Z", now: "2026-08-03T10:08:00.000Z" });
+    search = await confirmHomesSearchAction(db, { ...scope, action: "resume_search", token: resume.token, confirmationEventId: "resume", traceId: "trace-resume-confirm", now: "2026-08-03T10:09:00.000Z" });
+    assert.equal(search.status, "active");
+    const deletion = await stageHomesSearchAction(db, { ...scope, action: "delete_search", expectedVersion: search.version, sourceEventId: "delete-review", traceId: "trace-delete", expiresAt: "2026-08-03T10:50:00.000Z", now: "2026-08-03T10:10:00.000Z" });
+    search = await confirmHomesSearchAction(db, { ...scope, action: "delete_search", token: deletion.token, confirmationEventId: "delete", traceId: "trace-delete-confirm", now: "2026-08-03T10:11:00.000Z" });
+    assert.equal(search.status, "deleted");
+    assert.equal(search.notificationConsent, false);
+    assert.equal(search.referenceLatitude, undefined);
+    assert.equal(search.areaLabel, undefined);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_search_events WHERE subscription_id = $1", [search.id]))!.count >= 8, true);
+    await assert.rejects(() => db.execute("UPDATE homes_search_events SET event_type = 'changed' WHERE subscription_id = $1", [search.id]), /immutable/);
+  } finally { await db.close(); }
+});
+
+test("MV-04 natural WhatsApp demand capture activates one consented search and resumes after interruption", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  let sequence = 0;
+  const turn = async (body: string, extra: Partial<WhatsAppInboundWebhookEvent> = {}) => {
+    sequence += 1;
+    const event: WhatsAppInboundWebhookEvent = { eventId: `demand-${sequence}`, providerMessageId: `demand-${sequence}`, fromPhoneNumber: "+2348000000062", messageType: "text", body, rawPayload: {}, ...extra };
+    return await processHomesConversation(db, { tenantId: "neo-homes", conversationIdentity: "homes-primary:+2348000000062", routeId: "homes-primary", sourceEventId: event.eventId, traceId: `trace-${sequence}`, event, provider: mockWhatsAppProvider, now: new Date(Date.UTC(2026, 7, 3, 11, sequence)).toISOString() });
+  };
+  try {
+    assert.match((await turn("I need a two-bedroom home in Gwarinpa, Abuja under ₦4m")).message.body ?? "", /fees/i);
+    assert.match((await turn("hello")).message.body ?? "", /fees/i);
+    await turn("include fees");
+    await turn("2026-09-01 to 2026-09-30");
+    await turn("30 minutes driving");
+    await turn("standard");
+    const review = await turn("Yes, notify me");
+    assert.equal(review.outcome, "homes_search_review_ready");
+    assert.equal(review.message.messageType, "interactive");
+    const token = review.message.interactive?.type === "button" ? review.message.interactive.buttons[0]?.id : undefined;
+    assert.ok(token);
+    const kept = await turn("homes:search:keep", { messageType: "interactive" });
+    assert.equal(kept.outcome, "homes_search_review_kept");
+    assert.match(kept.message.body ?? "", /No change was made/i);
+    const active = await turn(token!, { messageType: "interactive" });
+    assert.equal(active.outcome, "homes_search_active");
+    const row = await db.queryOne<{ status: string; notification_consent: boolean; desired_travel_minutes: number; reference_latitude: number | null; area_label: string }>("SELECT status, notification_consent, desired_travel_minutes, reference_latitude, area_label FROM homes_search_subscriptions");
+    assert.deepEqual(row, { status: "active", notification_consent: true, desired_travel_minutes: 30, reference_latitude: null, area_label: "Gwarinpa, Abuja" });
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+  } finally { await db.close(); }
+});
+
+test("MV-04 does not treat an unexpected media caption as a search answer", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const turn = async (event: WhatsAppInboundWebhookEvent) => await processHomesConversation(db, {
+    tenantId: "neo-homes",
+    conversationIdentity: "homes-primary:+2348000000063",
+    routeId: "homes-primary",
+    sourceEventId: event.eventId,
+    traceId: `trace-${event.eventId}`,
+    event,
+    provider: mockWhatsAppProvider,
+    now: "2026-08-03T12:00:00.000Z",
+  });
+  try {
+    await turn({ eventId: "demand-media-1", providerMessageId: "demand-media-1", fromPhoneNumber: "+2348000000063", messageType: "text", body: "I need a two-bedroom home under ₦4m", rawPayload: {} });
+    const media = await turn({
+      eventId: "demand-media-2",
+      providerMessageId: "demand-media-2",
+      fromPhoneNumber: "+2348000000063",
+      messageType: "video",
+      body: "interior",
+      media: { id: "video-1", kind: "video", mimeType: "video/mp4" },
+      rawPayload: {},
+    });
+    assert.equal(media.outcome, "homes_search_input_unsupported");
+    assert.match(media.message.body ?? "", /Which area/i);
+    const saved = await db.queryOne<{ area_label: string | null }>("SELECT area_label FROM homes_search_subscriptions");
+    assert.equal(saved?.area_label, null);
+  } finally { await db.close(); }
+});

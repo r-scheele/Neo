@@ -18,6 +18,7 @@ import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from 
 import { createAppServer } from "../src/dev-server";
 import type { RuntimeEnv } from "../src/env";
 import { createObservability, type ProviderHealthRecord, type StructuredLogEvent } from "../src/observability";
+import { createMockWhatsAppSignature } from "../src/whatsapp";
 
 test("provider health records webhook failures and structured logs", async () => {
   await withObservabilityDb(async (db) => {
@@ -102,6 +103,59 @@ test("successful provider logs do not repeat an earlier error", () => {
   assert.equal(logs[0]?.error, "payload-schema-error");
   assert.equal(logs[1]?.error, undefined);
   assert.equal(observability.providerHealth()[0]?.lastError, "payload-schema-error");
+});
+
+test("HTTP request correlation is safe in logs and persists through a duplicate WhatsApp receipt", async () => {
+  await withObservabilityDb(async (db) => {
+    const logs: StructuredLogEvent[] = [];
+    const observability = createObservability({ enabled: true, write: (line) => logs.push(JSON.parse(line) as StructuredLogEvent) });
+    const server = createAppServer({ db, env: testEnv, observability });
+    const rawBody = JSON.stringify({
+      eventId: "correlation-inbound-1",
+      providerMessageId: "wamid.correlation-inbound-1",
+      fromPhoneNumber: "+2348090000199",
+      messageType: "text",
+      body: "hello",
+    });
+
+    try {
+      const baseUrl = await listen(server);
+      const first = await fetch(`${baseUrl}/webhooks/whatsapp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-neo-whatsapp-signature": createMockWhatsAppSignature(rawBody),
+          "x-request-id": "audit_request_20260809",
+        },
+        body: rawBody,
+      });
+      const firstPayload = await first.json() as { inboxEventId: string };
+      const persisted = await db.queryOne<{ trace_id: string }>("SELECT trace_id FROM inbox_events WHERE id = $1", [firstPayload.inboxEventId]);
+      const lifecycle = await db.query<{ trace_id: string }>("SELECT trace_id FROM platform_lifecycle_events WHERE source_id = $1", [firstPayload.inboxEventId]);
+
+      const duplicate = await fetch(`${baseUrl}/webhooks/whatsapp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-neo-whatsapp-signature": createMockWhatsAppSignature(rawBody),
+          "x-request-id": "second_request_20260809",
+        },
+        body: rawBody,
+      });
+      const unsafe = await fetch(`${baseUrl}/ready`, { headers: { "x-request-id": "buyer phone +2348090000199" } });
+
+      assert.equal(first.headers.get("x-request-id"), "audit_request_20260809");
+      assert.equal(persisted?.trace_id, "audit_request_20260809");
+      assert.equal(lifecycle.every((event) => event.trace_id === "audit_request_20260809"), true);
+      assert.equal((await duplicate.json() as { duplicate: boolean }).duplicate, true);
+      assert.equal(unsafe.headers.get("x-request-id")?.startsWith("req_"), true);
+      assert.ok(logs.some((event) => event.event === "http.request" && event.requestId === "audit_request_20260809"));
+      assert.ok(logs.some((event) => event.event === "http.request" && event.requestId === unsafe.headers.get("x-request-id")));
+      assert.equal(JSON.stringify(logs).includes("buyer phone +2348090000199"), false);
+    } finally {
+      await close(server);
+    }
+  });
 });
 
 test("Flow endpoint acknowledges and records Meta client-error notifications that omit request routing fields", async () => {
