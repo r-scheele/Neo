@@ -52,7 +52,7 @@ import {
   type WhatsAppProvider,
 } from "./whatsapp";
 import { resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget, whatsappNumberRouteHealth, whatsappRouteDirectoryFromEnv } from "./whatsapp-routing";
-import type { ChannelRouteDirectory } from "./platform/channel-routing";
+import { channelRoutesById, type ChannelRouteDirectory } from "./platform/channel-routing";
 import { REQUEST_ID_HEADER, requestCorrelationId } from "./request-correlation";
 
 const MAX_REQUEST_BODY_BYTES = 6_000_000;
@@ -62,6 +62,7 @@ const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
   const env = input.env ?? readEnv();
   const whatsappChannelRoutes = whatsappRouteDirectoryFromEnv(env);
+  const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
   const rawUploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
@@ -86,7 +87,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const whatsappProvider = createCertifiedWhatsAppProvider(db, rawWhatsAppProvider, providerCertificationGate(env, certificationTargets.whatsapp), betaPolicy);
   const rawWhatsAppProvidersByRouteId = input.whatsappProvidersByRouteId
     ?? createWhatsAppRouteProviders(env, whatsappChannelRoutes, rawWhatsAppProvider, Boolean(input.whatsappProvider));
-  const whatsappCertificationTargetsByRouteId = new Map([...(whatsappChannelRoutes?.values() ?? [])].map((route) => {
+  const whatsappCertificationTargetsByRouteId = new Map([...whatsappRoutesById.values()].map((route) => {
     const provider = rawWhatsAppProvidersByRouteId.get(route.routeId);
     return [route.routeId, whatsappNumberRouteCertificationTarget(route, {
       ...certificationTargets.whatsapp,
@@ -94,7 +95,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     })];
   }));
   const whatsappProvidersByRouteId = new Map([...rawWhatsAppProvidersByRouteId.entries()].map(([routeId, provider]) => {
-    const route = whatsappChannelRoutes?.get(routeId);
+    const route = whatsappRoutesById.get(routeId);
     return [
       routeId,
       createCertifiedWhatsAppProvider(

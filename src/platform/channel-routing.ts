@@ -77,6 +77,10 @@ export function createChannelRouteDirectory(...routes: ChannelRoute[]): ChannelR
   return directory;
 }
 
+export function channelRoutesById(directory: ChannelRouteDirectory | undefined): ReadonlyMap<string, ChannelRoute> {
+  return new Map([...(directory?.values() ?? [])].map((route) => [route.routeId, route]));
+}
+
 export function resolveChannelRoute(directory: ChannelRouteDirectory, address: ChannelAddress): ChannelRoute {
   if (![address.channel, address.provider, address.accountId, address.addressId, address.environment].every(isBoundedValue)) {
     throw new PlatformChannelRouteError("unknown_route", "Channel address is incomplete.");

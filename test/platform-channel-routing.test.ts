@@ -7,6 +7,7 @@ import type { RuntimeEnv } from "../src/env";
 import {
   CHANNEL_ROUTE_SCHEMA_VERSION,
   PlatformChannelRouteError,
+  channelRoutesById,
   createChannelRouteDirectory,
   defineChannelRoute,
   resolveChannelRoute,
@@ -67,6 +68,10 @@ test("channel routes resolve exact addresses and reject unknown disabled or dupl
     turnContractVersion: "neo-homes-whatsapp-turn-v1",
   });
   const directory = createChannelRouteDirectory(commerceRoute, homesRoute);
+  const routesById = channelRoutesById(directory);
+  assert.equal(directory.get("commerce-primary"), undefined);
+  assert.equal(routesById.get("commerce-primary")?.domain, "commerce");
+  assert.equal(routesById.get("homes-primary")?.domain, "homes");
   assert.equal(resolveChannelRoute(directory, {
     channel: "whatsapp", provider: "meta", accountId: "waba-homes", addressId: "phone-homes", environment: "test",
   }).domain, "homes");
