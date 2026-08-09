@@ -88,7 +88,7 @@ export function neoBrandForHostname(hostname: string | undefined, hosts: NeoBran
 export function isLegacyCommerceHostname(hostname: string | undefined, hosts: NeoBrandHostnames = DEFAULT_NEO_BRAND_HOSTNAMES): boolean {
   const normalized = normalizeHostname(hostname);
   const legacy = normalizeHostname(hosts.legacyCommerce);
-  return Boolean(normalized && legacy && normalized === legacy);
+  return Boolean(normalized && legacy && (normalized === legacy || normalized === `www.${legacy}`));
 }
 
 function normalizeHostname(hostname: string | undefined): string | undefined {
