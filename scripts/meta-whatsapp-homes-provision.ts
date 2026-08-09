@@ -12,9 +12,12 @@ const requestSms = process.argv.includes("--request-sms");
 const verifySms = process.argv.includes("--verify-sms");
 const disabledRouteConfigPath = argument("--write-disabled-route-config");
 const disabledRouteEnvironment = disabledRouteConfigPath ? routeEnvironment(argument("--route-environment")) : undefined;
+const homesCredentialVersion = disabledRouteConfigPath
+  ? routeCredentialVersion(argument("--homes-credential-version"))
+  : "homes-meta-unconfigured";
 
 if (!requestedPhone) {
-  throw new Error("Usage: npm run brand:meta:homes:provision -- --phone=<Nigerian-number> [--add-phone] [--request-sms|--verify-sms] [--write-disabled-route-config=/tmp/neo-homes-route.json --route-environment=production]");
+  throw new Error("Usage: npm run brand:meta:homes:provision -- --phone=<Nigerian-number> [--add-phone] [--request-sms|--verify-sms] [--write-disabled-route-config=/tmp/neo-homes-route.json --route-environment=production --homes-credential-version=homes-meta-YYYY-MM-x]");
 }
 
 if (requestSms && verifySms) {
@@ -127,7 +130,7 @@ if (disabledRouteConfigPath) {
       turnContractVersion: "neo-homes-whatsapp-turn-v1",
       displayPhoneNumber: normalizedPhone,
       credentialProfileId: "homes-meta-primary",
-      credentialVersion: "homes-meta-unconfigured",
+      credentialVersion: homesCredentialVersion,
       featureProfileId: "homes-whatsapp-primary",
       templateProfileId: "homes-templates-primary",
       flowProfileId: "homes-flows-primary",
@@ -151,13 +154,13 @@ console.log(JSON.stringify({
   verificationStatus,
   numberStatus,
   qualityRating,
-  ...(disabledRouteConfigPath ? { disabledRouteConfigWritten: true } : {}),
+  ...(disabledRouteConfigPath ? { disabledRouteConfigWritten: true, homesCredentialVersion } : {}),
   nextAction: requestSms
     ? "Enter the one-time SMS code directly in WhatsApp Manager for this exact Neo Homes number. Do not paste an OTP or registration PIN into chat, source control, or a shell command. Then create a separate Homes credential profile, disabled route, and protected release evidence."
     : verifySms
       ? "Verification was submitted through Meta. Confirm the returned code-verification status before creating a separate Homes credential profile, disabled route, and protected release evidence."
       : action === "READ_ONLY" && verificationStatus === "VERIFIED" && numberStatus === "PENDING"
-        ? "SMS verification is complete, but Meta still reports this number as PENDING. Keep the separate Homes route disabled until Meta reports CONNECTED and a Homes-only credential token can be stored in the protected route profile."
+        ? "SMS verification is complete, but Meta still reports this number as PENDING. Keep the separate Homes route disabled until Meta reports CONNECTED and exact release qualification evidence is recorded."
       : action === "READ_ONLY"
       ? "Read-only status only. Enter the one-time SMS code directly in WhatsApp Manager when it is available; do not paste it into chat, source control, or a shell command."
       : "No SMS was requested. Use --request-sms only when the number owner is ready to enter the code directly in WhatsApp Manager.",
@@ -243,6 +246,12 @@ function temporaryRouteConfigPath(value: string): string {
 function routeEnvironment(value: string | undefined): "local" | "test" | "production" {
   if (value === "local" || value === "test" || value === "production") return value;
   throw new Error("--write-disabled-route-config requires --route-environment=local, test, or production.");
+}
+
+function routeCredentialVersion(value: string | undefined): string {
+  const version = value?.trim() || "homes-meta-unconfigured";
+  if (/^homes-meta-(?:unconfigured|\d{4}-\d{2}-[a-z0-9]+)$/.test(version)) return version;
+  throw new Error("--homes-credential-version must be homes-meta-unconfigured or homes-meta-YYYY-MM-x.");
 }
 
 async function readSmsCode(): Promise<string> {
