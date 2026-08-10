@@ -433,8 +433,12 @@ test("queued transfer initialization sends verified account details inside Whats
       ["chat-transfer-1"],
     );
     const payload = JSON.parse(notification?.canonical_payload_json ?? "{}") as { message?: { body?: string } };
+    const order = await getOrder(db, fixture.orderId);
+    assert.match(payload.message?.body ?? "", /Payment instructions for Ankara Dress/);
     assert.match(payload.message?.body ?? "", /Paystack-Titan 1260257501/);
     assert.match(payload.message?.body ?? "", /NEO-COLLECTIONS/);
+    assert.match(payload.message?.body ?? "", new RegExp(`Payment reference: ${order.orderNumber}`));
+    assert.doesNotMatch(payload.message?.body ?? "", new RegExp(`checkout ${order.orderNumber}`, "i"));
     assert.match(payload.message?.body ?? "", /Neo will confirm your payment and order here after the provider webhook verifies the transfer/);
     assert.doesNotMatch(payload.message?.body ?? "", /order .* is now confirmed|payment confirmed/i);
     assert.doesNotMatch(payload.message?.body ?? "", /open|link|tracking/i);

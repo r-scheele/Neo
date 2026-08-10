@@ -21,7 +21,7 @@ import {
   assertOperationalEffectClear,
   executeOperationalEffect,
 } from "./operations/convergence-scanner";
-import { type OrderRecord, getOrder } from "./orders";
+import { type OrderRecord, getOrder, orderDisplayName } from "./orders";
 import { privateUploadPath, requirePrivateUpload } from "./uploads";
 
 type PaymentRow = {
@@ -1070,16 +1070,17 @@ async function persistQueuedPaymentInitialization(
       await insertAuditLogAsync(transaction, { actor: command.payload.actor, action: "payment.initiated", entityType: "payment", entityId: before.id, before, after });
     }
     if (command.payload.notification) {
+      const displayName = orderDisplayName(order);
       const paymentBody = providerPayment.checkoutUrl
-        ? `Your secure payment link for checkout ${order.orderNumber} is ready: ${providerPayment.checkoutUrl}`
+        ? `Your secure payment link for ${displayName} is ready: ${providerPayment.checkoutUrl}`
         : providerPayment.virtualAccountNumber && providerPayment.bankName && providerPayment.accountName
           ? [
-              `Payment instructions for checkout ${order.orderNumber}.`,
+              `Payment instructions for ${displayName}.`,
               `Pay exactly ${formatPaymentAmount(order.total, order.currency)} to ${providerPayment.bankName} ${providerPayment.virtualAccountNumber}.`,
-              `Account name: ${providerPayment.accountName}. Reference: ${order.orderNumber}.`,
+              `Account name: ${providerPayment.accountName}. Payment reference: ${order.orderNumber}.`,
               "Neo will confirm your payment and order here after the provider webhook verifies the transfer. Do not pay a different account or amount.",
             ].join("\n")
-          : `Payment instructions for checkout ${order.orderNumber} are not ready. Do not pay until Neo sends verified provider details here.`;
+          : `Payment instructions for ${displayName} are not ready. Do not pay until Neo sends verified provider details here.`;
       await enqueueOutboxCommand(transaction, {
         commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: command.payload.notification.chatSessionId,
         payload: { chatSessionId: command.payload.notification.chatSessionId,
