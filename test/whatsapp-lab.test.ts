@@ -22,6 +22,7 @@ test("WhatsApp Lab runs the signed buyer checkout path and keeps confirmation/pa
   const snapshot = async () => await (await fetch(`${lab.url}/api/snapshot`)).json() as {
     inbound: Array<Record<string, unknown>>;
     outbound: Array<{ id: string; toPhoneNumber: string; body?: string; interactive?: Record<string, unknown> }>;
+    catalogueProducts: Array<{ retailerId: string; title: string; imageUrl?: string }>;
     flow: Array<{ status: number; responseScreen?: string }>;
     orders: Array<{ status: string; buyerStatus: string }>;
   };
@@ -35,6 +36,7 @@ test("WhatsApp Lab runs the signed buyer checkout path and keeps confirmation/pa
   assert.equal((duplicate.payload.payload as Record<string, unknown>).duplicate, true);
 
   let state = await snapshot();
+  assert.ok(state.catalogueProducts.some((product) => product.title === "Black Leather Loafers" && product.imageUrl), "Lab catalogue cards must resolve internal retailer IDs to a visible title and public image");
   const results = state.outbound.at(-1)!;
   assert.equal(results.interactive?.type, "list");
   const resultAction = ((results.interactive?.sections as Array<{ rows: Array<{ id: string }> }>)[0]?.rows[0]?.id);
@@ -247,7 +249,7 @@ test("WhatsApp Lab scenario, reset, evidence filters, and faults operate through
   const reset = await post("/api/reset", {});
   assert.equal(reset.response.status, 200, JSON.stringify(reset.payload));
   const afterReset = await (await fetch(`${lab.url}/api/snapshot`)).json() as { scenario: string; inbound: unknown[]; outbound: unknown[]; diagnostics: { failures: unknown[] } };
-  assert.equal(afterReset.scenario, "fresh");
+  assert.equal(afterReset.scenario, "commerce");
   assert.deepEqual(afterReset.inbound, []);
   assert.deepEqual(afterReset.outbound, []);
   assert.deepEqual(afterReset.diagnostics.failures, []);
@@ -270,14 +272,40 @@ test("WhatsApp Lab exposes its separate, capture-only Homes route in provider he
   const page = await fetch(lab.url);
   assert.equal(page.status, 200);
   const html = await page.text();
-  assert.match(html, /Test real journeys\.<br>Inspect every outcome\./);
+  assert.match(html, /Test the conversation\.<\/h2>[\s\S]*Real messages, images, actions, and Flows\./);
   assert.match(html, /data-testid="lab-brand-mark" src="\/assets\/brand\/neo\/neo-mark\.png"/);
   assert.match(html, /class="debug" aria-labelledby="evidence-title"/);
+  assert.match(html, /class="neo-web neo-lab"/);
+  assert.match(html, /href="\/assets\/web\/neo-web-system\.css(?:\?[^\"]*)?"/);
+  assert.match(html, /class="flow-appbar"/);
+  assert.match(html, /\/api\/conversations/);
 
   const brandMark = await fetch(`${lab.url}/assets/brand/neo/neo-mark.png`);
   assert.equal(brandMark.status, 200);
   assert.equal(brandMark.headers.get("content-type"), "image/png");
   assert.ok((await brandMark.arrayBuffer()).byteLength > 1_000);
+
+  const designSystem = await fetch(`${lab.url}/assets/web/neo-web-system.css`);
+  assert.equal(designSystem.status, 200);
+  assert.match(designSystem.headers.get("content-type") ?? "", /text\/css/);
+  assert.match(await designSystem.text(), /--neo-commerce:\s*#ef5b24/);
+
+  const geist = await fetch(`${lab.url}/assets/fonts/geist/Geist-Variable.woff2`);
+  assert.equal(geist.status, 200);
+  assert.equal(geist.headers.get("content-type"), "font/woff2");
+  assert.ok((await geist.arrayBuffer()).byteLength > 50_000);
+
+  const media = await fetch(`${lab.url}/api/media`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ phoneNumber: "+2348090000101", mediaType: "image", caption: "product photo" }),
+  });
+  assert.equal(media.status, 200);
+  const conversation = await (await fetch(`${lab.url}/api/conversations`)).json() as { messages: Array<{ displayBody: string; mediaPreviewUrl?: string }> };
+  assert.ok(conversation.messages.some((message) => message.displayBody === "product photo" && message.mediaPreviewUrl === "/assets/lab/sample-product.webp"));
+  const sampleImage = await fetch(`${lab.url}/assets/lab/sample-product.webp`);
+  assert.equal(sampleImage.status, 200);
+  assert.equal(sampleImage.headers.get("content-type"), "image/webp");
 
   const response = await fetch(`${lab.appUrl}/health/providers`);
   assert.equal(response.status, 200);

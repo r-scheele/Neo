@@ -257,6 +257,9 @@ const NEO_COMMERCE_LANDING_PAGE = readFileSync(new URL("../landing.html", import
 const NEO_HOMES_LANDING_PAGE = readFileSync(new URL("../landing-homes.html", import.meta.url), "utf8");
 const SEED_CATALOGUE_ASSET_ROOT = resolve(fileURLToPath(new URL("../assets/seed/catalogue/", import.meta.url)));
 const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
+  ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
+  ["/assets/fonts/geist/GeistMono-Variable.woff2", { body: readFileSync(new URL("../assets/fonts/geist/GeistMono-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
+  ["/assets/web/neo-web-system.css", { body: readFileSync(new URL("../assets/web/neo-web-system.css", import.meta.url)), contentType: "text/css; charset=utf-8" }],
   ["/assets/brand/neo/neo-logo.png", { body: readFileSync(new URL("../assets/brand/neo/neo-logo.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/brand/neo/neo-mark.png", { body: readFileSync(new URL("../assets/brand/neo/neo-mark.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/brand/commerce/neo-commerce-logo.png", { body: readFileSync(new URL("../assets/brand/commerce/neo-commerce-logo.png", import.meta.url)), contentType: "image/png" }],
@@ -5559,6 +5562,7 @@ function sitemapXml(env: RuntimeEnv, hostname: string | undefined, hosts: NeoBra
 
 function pageShell(title: string, body: string, brandId: "neo" | "commerce" = "commerce"): string {
   const brand = neoBrand(brandId);
+  const webProductLabel = brandId === "neo" ? "" : brand.name.replace(/^Neo\s*/, "");
   const description = `${brand.name}: ${title}`;
   return `<!doctype html>
 <html lang="en">
@@ -5568,10 +5572,11 @@ function pageShell(title: string, body: string, brandId: "neo" | "commerce" = "c
   <meta name="description" content="${escapeAttr(description)}">
   <meta property="og:title" content="${escapeAttr(brand.name)}">
   <meta property="og:description" content="${escapeAttr(description)}">
-  <meta property="og:image" content="${brand.logoPath}">
+  <meta property="og:image" content="/assets/brand/neo/neo-logo.png">
   <title>${escapeHtml(`${brand.name} | ${title}`)}</title>
   <meta name="theme-color" content="${brand.themeColor}">
-  <link rel="icon" type="image/png" href="${brand.markPath}">
+  <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
+  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-3">
   <style>
     :root { color-scheme: light; --ink: #17211c; --muted: #5d665f; --line: #dfe5dd; --paper: #fbfcf8; --panel: #ffffff; --trust: #176b45; --sun: #b86b10; --soft: #eef4ef; }
     * { box-sizing: border-box; }
@@ -5737,8 +5742,8 @@ function pageShell(title: string, body: string, brandId: "neo" | "commerce" = "c
     }
   </style>
 </head>
-<body>
-<header class="site-brand"><a href="${brand.landingPath}" aria-label="${escapeAttr(brand.name)} home"><span class="neo-mark"><img src="${brand.markPath}" alt="${escapeAttr(brand.name)}"></span></a></header>
+<body class="neo-web neo-app-shell">
+<header class="site-brand"><a class="neo-web-lockup" href="${brand.landingPath}" aria-label="${escapeAttr(brand.name)} home"><span class="neo-mark"><img src="/assets/brand/neo/neo-mark.png" alt=""></span><span>Neo${webProductLabel ? ` <small>${escapeHtml(webProductLabel)}</small>` : ""}</span></a></header>
 ${body}
 <footer class="site-footer"><span>Neo Commerce Labs Ltd</span><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></footer>
 </body>

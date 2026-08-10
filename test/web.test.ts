@@ -111,12 +111,12 @@ test("routes parent, shop, Homes, legacy, app, API, and docs hosts by configured
       const docsLogoResponse = await fetch(`${baseUrl}/assets/brand/neo/neo-logo.png`, { headers: { "x-forwarded-host": "docs.withneo.app" } });
 
       assert.equal(parentResponse.status, 200);
-      assert.match(await parentResponse.text(), /<span>One conversation\.<\/span><span>Whatever you<\/span><span>need\.<\/span>/);
+      assert.match(await parentResponse.text(), /<span>One conversation\.<\/span><span>Products or homes\.<\/span>/);
       assert.equal(commerceResponse.status, 200);
       assert.match(await commerceResponse.text(), /Neo Commerce \| Buy and sell on WhatsApp/);
       assert.equal(homesResponse.status, 200);
       assert.match(await homesResponse.text(), /Neo Homes \| Find a home privately/);
-      assert.match(await retiredHomesResponse.text(), /<span>One conversation\.<\/span><span>Whatever you<\/span><span>need\.<\/span>/);
+      assert.match(await retiredHomesResponse.text(), /<span>One conversation\.<\/span><span>Products or homes\.<\/span>/);
       assert.equal(legacyResponse.status, 308);
       assert.equal(legacyResponse.headers.get("location"), "https://shop.withneo.app/stores/example?ref=legacy");
       assert.equal(legacyResponse.headers.get("x-robots-tag"), "noindex");
@@ -247,6 +247,8 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
     assert.match(page, /href="\/data-deletion"/);
     assert.match(page, /Neo Commerce Labs Ltd/);
     assert.match(page, /body:has\(\.legal\)/);
+    assert.match(page, /class="neo-web neo-app-shell"/);
+    assert.match(page, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-3"/);
   }
 
   assert.match(renderDocumentationHomePage({
@@ -276,19 +278,21 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
     const homes = await webResponseForRequest(db, testEnv, "GET", "/homes");
     assert.equal(landing?.status, 200);
     const landingHtml = String(landing?.body);
-    assert.match(landingHtml, /Neo \| One conversation\. Whatever you need\./);
-    assert.match(landingHtml, /<span>One conversation\.<\/span><span>Whatever you<\/span><span>need\.<\/span>/);
+    assert.match(landingHtml, /Neo \| One conversation\. Products or homes\./);
+    assert.match(landingHtml, /<span>One conversation\.<\/span><span>Products or homes\.<\/span>/);
     assert.match(landingHtml, /Neo Commerce/);
     assert.match(landingHtml, /Neo Homes/);
     assert.match(landingHtml, /rel="canonical" href="\/"/);
     assert.match(landingHtml, /href="\/commerce"/);
     assert.match(landingHtml, /href="\/homes"/);
     assert.match(landingHtml, /href="\/docs"/);
-    assert.match(landingHtml, /Use Neo mainly on WhatsApp\./);
-    assert.match(landingHtml, /Most Neo journeys happen in WhatsApp\./);
-    assert.match(landingHtml, /Shop and manage orders on WhatsApp\./);
-    assert.match(landingHtml, /Find a home without sharing too much\./);
-    assert.match(landingHtml, /Connect only when both people agree/);
+    assert.match(landingHtml, /Tell Neo what you need on WhatsApp\./);
+    assert.match(landingHtml, /class="neo-web neo-grid-canvas"/);
+    assert.match(landingHtml, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-3"/);
+    assert.match(landingHtml, /Shop and sell on WhatsApp\./);
+    assert.match(landingHtml, /Find a home privately\./);
+    assert.match(landingHtml, /Connect privately/);
+    assert.doesNotMatch(landingHtml, /neo-(?:commerce|homes)-logo\.png/);
     assert.doesNotMatch(landingHtml, /Neo for Nigeria/);
     assert.match(landingHtml, /Neo Commerce Labs Ltd/);
     assert.doesNotMatch(landingHtml, /not public|invite-only|controlled qualification/i);
@@ -299,14 +303,16 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
     assert.equal(commerce?.status, 200);
     const commerceHtml = String(commerce?.body);
     assert.match(commerceHtml, /Neo Commerce \| Buy and sell on WhatsApp/);
-    assert.match(commerceHtml, /<span>Shop and sell<\/span><span>on WhatsApp\.<\/span>/);
-    assert.match(commerceHtml, /Neo Commerce conversations happen mainly on WhatsApp\./);
-    assert.match(commerceHtml, /Find products and check sellers/);
-    assert.match(commerceHtml, /Add and update products/);
+    assert.match(commerceHtml, /<span>Buy or sell\.<\/span><span>On WhatsApp\.<\/span>/);
+    assert.match(commerceHtml, /Find products/);
+    assert.match(commerceHtml, /Add products/);
     assert.match(commerceHtml, /Neo Commerce Labs Ltd/);
     assert.match(commerceHtml, /rel="canonical" href="\/commerce"/);
     assert.match(commerceHtml, /href="\/docs"/);
-    assert.match(commerceHtml, /Tell Neo what you want to buy or sell\./);
+    assert.match(commerceHtml, /Start on WhatsApp\./);
+    assert.match(commerceHtml, /class="brand-link neo-web-lockup"/);
+    assert.doesNotMatch(commerceHtml, /neo-commerce-mark\.png/);
+    assert.match(commerceHtml, /class="neo-web neo-marketing-product neo-marketing-product--commerce"/);
     assert.doesNotMatch(commerceHtml, /Hi%20Neo%20Commerce|Tell Neo Commerce/);
     assert.doesNotMatch(commerceHtml, /2347041074812/);
     assert.equal(commerceWithPhone?.status, 200);
@@ -316,19 +322,23 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
     assert.equal(homes?.status, 200);
     const homesHtml = String(homes?.body);
     assert.match(homesHtml, /Neo Homes \| Find a home privately/);
-    assert.match(homesHtml, /<span>Find a home\.<\/span><span>Share less\.<\/span>/);
-    assert.match(homesHtml, /private conversations mainly on WhatsApp/);
+    assert.match(homesHtml, /<span>Find a home\.<\/span><span>Stay private\.<\/span>/);
     assert.match(homesHtml, /See relevant homes/);
-    assert.match(homesHtml, /Agree before an introduction/);
-    assert.match(homesHtml, /It is not open to the public yet\./);
+    assert.match(homesHtml, /Approve introductions/);
+    assert.match(homesHtml, /Neo Homes is not public yet\./);
+    assert.doesNotMatch(homesHtml, /neo-homes-mark\.png/);
     assert.match(homesHtml, /Neo Commerce Labs Ltd/);
     assert.match(homesHtml, /rel="canonical" href="\/homes"/);
     assert.match(homesHtml, /href="\/"/);
     assert.match(homesHtml, /href="\/docs"/);
+    assert.match(homesHtml, /class="neo-web neo-marketing-product neo-marketing-product--homes"/);
     assert.doesNotMatch(homesHtml, /wa\.me/);
     assert.doesNotMatch(`${landingHtml}${commerceHtml}${homesHtml}`, /shopwithneo\.com/);
 
     for (const path of [
+      "/assets/web/neo-web-system.css",
+      "/assets/fonts/geist/Geist-Variable.woff2",
+      "/assets/fonts/geist/GeistMono-Variable.woff2",
       "/assets/brand/neo/neo-logo.png",
       "/assets/brand/neo/neo-mark.png",
       "/assets/brand/commerce/neo-commerce-logo.png",
@@ -359,7 +369,7 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
 
     assert.match(commerceHtml, /neo-commerce-conversation-v2-800\.jpg/);
     assert.match(homesHtml, /neo-homes-conversation-v2-800\.jpg/);
-    assert.match(commerceHtml, /href="\/commerce#availability/);
+    assert.match(commerceHtml, /font\/geist\/Geist-Variable\.woff2|neo-web-lockup/);
     assert.equal(commerceHtml.match(/<picture>/g)?.length, 1);
     assert.equal(homesHtml.match(/<picture>/g)?.length, 1);
     assert.doesNotMatch(commerceHtml, /hero-whatsapp-start/);
@@ -506,8 +516,8 @@ test("seller waitlist captures normalized WhatsApp phone idempotently", async ()
       assert.match(pageBody, /Bring customers back/);
       assert.match(pageBody, /Get early access/);
       assert.doesNotMatch(pageBody.replace(/<style>[\s\S]*?<\/style>/, ""), /\b(?:AI|LLM|automation|intelligent)\b/i);
-      assert.match(homeBody, /<span>One conversation\.<\/span><span>Whatever you<\/span><span>need\.<\/span>/);
-      assert.match(homeBody, /Use Neo mainly on WhatsApp\./);
+      assert.match(homeBody, /<span>One conversation\.<\/span><span>Products or homes\.<\/span>/);
+      assert.match(homeBody, /Tell Neo what you need on WhatsApp\./);
       assert.doesNotMatch(homeBody, /invite-only, controlled experience/i);
       assert.doesNotMatch(homeBody, /action="\/waitlist" method="post"/);
 

@@ -12,9 +12,9 @@ The legal company remains **Neo Commerce Labs Ltd**. `withneo.app` is a domain, 
 | Neo Commerce | Buying and selling workflows | `https://shop.withneo.app` | `Neo Commerce` | Controlled/invite-only; exact runtime evidence governs claims |
 | Neo Homes | Private listing, matching, and mutual-consent introductions | `https://homes.withneo.app` | `Neo Homes` | Controlled qualification; no verified or active public number or product activation |
 
-## Approved assets
+## Approved provider assets
 
-Use the assets exactly as supplied. Do not redraw, recolour, combine, or reuse a vertical mark on another product.
+Use the supplied vertical assets exactly as provided for Meta profiles, provider audits, and other channel-specific identity boundaries. Do not redraw, recolour, combine, or reuse one vertical's provider mark on another product.
 
 | Identity | Horizontal logo | Mark / square use |
 | --- | --- | --- |
@@ -22,7 +22,25 @@ Use the assets exactly as supplied. Do not redraw, recolour, combine, or reuse a
 | Neo Commerce | `assets/brand/commerce/neo-commerce-logo.png` | `assets/brand/commerce/neo-commerce-mark.png` |
 | Neo Homes | `assets/brand/homes/neo-homes-logo.png` | `assets/brand/homes/neo-homes-mark.png` |
 
-`src/brand.ts` is the executable source of truth for names, routes, asset URLs, theme colours, and expected WhatsApp display names. Web pages, the Lab, provider-route health, metadata, and the Meta audit consume that map instead of maintaining separate labels.
+`src/brand.ts` is the executable source of truth for names, routes, provider asset URLs, theme colours, and expected WhatsApp display names. Provider-route health and the Meta audit consume that map instead of maintaining separate labels.
+
+Neo-owned web surfaces use one separate web lockup: `assets/brand/neo/neo-mark.png` beside the text `Neo`, `Neo Commerce`, `Neo Homes`, `Neo Docs`, or `Neo Lab`. The product name carries the accent colour; the mark, mark size, and wordmark construction do not change. This web-only rule removes unrelated bag/house silhouettes from site navigation without changing any approved Meta profile asset.
+
+## Web design language
+
+Every Neo-owned HTML surface uses the shared primitives in `assets/web/neo-web-system.css`. This includes the Neo parent page, Neo Commerce, Neo Homes, public documentation, protected buyer/seller/operations pages, legal pages, and the local WhatsApp Lab. Each surface keeps its own information architecture and functional controls; the shared file owns the cross-product visual contract.
+
+The contract is:
+
+- bright white and soft-grey surfaces with fine neutral borders and restrained shadows;
+- self-hosted Geist Sans and Geist Mono under the SIL Open Font License, medium-weight headings, compact uppercase labels, and a clear hierarchy;
+- pill navigation and actions where the control is short, with larger cards reserved for real product proof or working tools;
+- Neo blue, Commerce orange, and Homes teal used as identity signals rather than full-page decoration;
+- functional screenshots, conversations, state, and evidence instead of decorative mock dashboards or invented proof;
+- generous whitespace and responsive layouts that remove framing before they compress content, plus visible focus and reduced-motion support;
+- staggered rise-ins, slow marquee rails, proof-card clip reveals, a single bright scan, and view-based section reveals using the same restrained spring easing; reduced-motion users receive the static composition.
+
+Reference sites may inform spacing, restraint, and interaction patterns, but their assets, code, copy, and distinctive compositions must not be copied. Neo's canonical marks, honest availability language, WhatsApp-first promise, and product boundaries always win.
 
 ## Hostname migration boundary
 
