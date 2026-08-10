@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { processBuyerCheckoutFlowRequest } from "../src/buyer-checkout-flow";
 import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant, publishProduct, type CatalogueSearchResult } from "../src/catalog";
-import { createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, merchantForOwner, storeForMerchant } from "../src/commerce";
+import { createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, merchantForOwner, setMerchantPickupAddress, storeForMerchant } from "../src/commerce";
 import { createCreatorProfile } from "../src/creators";
 import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { ProviderResponseError, type DeliveryMode } from "../src/durable-queue";
@@ -2145,6 +2145,23 @@ test("a seller action silently creates a phone-linked workspace without registra
   });
 });
 
+test("the same WhatsApp user can become a buyer without borrowing the shop handoff address", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    const before = await findUserByPhoneNumber(db, "+2348011111111");
+    const merchant = before ? await merchantForOwner(db, before.id) : undefined;
+    assert.ok(before && merchant);
+    assert.equal(merchant.pickupAddressId, undefined);
+
+    const buyerTurn = await ingestMockWhatsApp(db, "seller-also-buyer-1", "I want to buy black shoes", "+2348011111111", { intent: "buyer_discovery", roleContext: "buyer" });
+    const after = await findUserByPhoneNumber(db, "+2348011111111");
+    assert.equal(buyerTurn.session.roleContext, "buyer");
+    assert.ok(after?.roles.includes("merchant_owner"));
+    assert.ok(after?.roles.includes("buyer"));
+    assert.equal((await merchantForOwner(db, after!.id))?.pickupAddressId, undefined);
+  });
+});
+
 test("seller setup ignores planner chatter and never asks for repeated or sensitive identity details", async () => {
   await withWhatsAppDb(async (db) => {
     const result = await ingestMockWhatsApp(db, "wa-event-register-concise-1", "I want to register as a seller", "+2348011111111", {
@@ -2157,7 +2174,7 @@ test("seller setup ignores planner chatter and never asks for repeated or sensit
     assert.equal(result.session.state, "seller_workspace_ready");
     assert.equal(result.outboundMessage?.body, [
       "Let’s set up your store. We’ll start with the basics.",
-      "Store: WhatsApp Shop 1111. Setup progress: 1 of 5 complete.",
+      "Store: WhatsApp Shop 1111. Setup progress: 1 of 6 complete.",
       "Your seller workspace is ready. Next, choose your shop name. You can do this once.",
     ].join("\n"));
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /wuna|wetin|register|phone|email|language|nin|bvn/i);
@@ -2180,7 +2197,7 @@ test("idle seller greetings preserve the completed workspace without exposing pa
     assert.deepEqual((metadata.sellerRegistration as { step?: string } | undefined)?.step, "completed");
     assert.equal(result.outboundMessage?.body, [
       "Welcome back to WhatsApp Shop 1111. You have 0 items needing attention.",
-      "Setup progress: 1 of 5 complete.",
+      "Setup progress: 1 of 6 complete.",
       "Recommendation: Choose your shop name. You can do this once.",
     ].join("\n"));
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /payout|bank/i);
@@ -2212,7 +2229,16 @@ test("seller can choose a shop name once through an exact confirmation boundary"
     assert.ok(changed.store?.nameChangedAt);
     assert.equal(changed.merchant?.businessName, "Elim Water Store");
     assert.match(changed.outboundMessage?.body ?? "", /one allowed name change/i);
-    assert.match(JSON.stringify(changed.outboundMessage?.rawPayload), /Add product/);
+    assert.match(JSON.stringify(changed.outboundMessage?.rawPayload), /Add handoff/);
+
+    const handoff = await ingestMockWhatsApp(db, "wa-event-shop-name-handoff", "Add handoff", "+2348011111111", {
+      intent: "unknown",
+      roleContext: "unknown",
+      appUrl: "https://app.example.test",
+    });
+    assert.equal(handoff.session.state, "seller_handoff_setup");
+    assert.match(handoff.outboundMessage?.body ?? "", /private courier handoff point/i);
+    assert.match(JSON.stringify(handoff.outboundMessage?.rawPayload), /returnTo=%2Fseller%2Fhandoff/);
 
     const refused = await ingestMockWhatsApp(db, "wa-event-shop-name-5", "Change shop name");
     assert.equal(refused.session.state, "seller_shop_name_change_already_used");
@@ -6071,6 +6097,10 @@ test("payment webhook retry does not resend confirmations already recorded befor
 test("seller can process paid orders through WhatsApp guided actions", async () => {
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
+    const sellerUser = await findUserByPhoneNumber(db, "+2348011111111");
+    const sellerMerchant = sellerUser ? await merchantForOwner(db, sellerUser.id) : undefined;
+    assert.ok(sellerUser && sellerMerchant);
+    await setMerchantPickupAddress(db, { actorUserId: sellerUser.id, merchantId: sellerMerchant.id, recipientName: "Lagos Glow Store", phoneNumber: sellerUser.phoneNumber, line1: "20 Warehouse Road", city: "Ikeja", state: "Lagos" });
     await ingestMockWhatsApp(db, "wa-event-seller-orders-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
     await confirmDraftPublication(db, "wa-event-seller-orders-product-2");
 
@@ -6116,12 +6146,13 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.ok(acceptanceCancellation);
     assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
     assert.match(acceptanceReview.outboundMessage?.body ?? "", /Accept Lagos Glow Wig and start preparing it\?/);
-    assert.deepEqual(acceptanceButtons.map((button) => button.title), ["Confirm acceptance", "Not now"]);
+    assert.match(acceptanceReview.outboundMessage?.body ?? "", /Current courier handoff: 20 Warehouse Road, Ikeja, Lagos/);
+    assert.deepEqual(acceptanceButtons.map((button) => button.title), ["Confirm acceptance", "Update handoff", "Not now"]);
 
     const acceptanceGreeting = await ingestMockWhatsApp(db, "wa-event-seller-orders-3-greeting", "Hello Neo");
     const greetingButtons = (acceptanceGreeting.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
     assert.equal(acceptanceGreeting.session.state, "seller_order_acceptance_confirmation");
-    assert.deepEqual(greetingButtons.map((button) => button.title), ["Confirm acceptance", "Not now"]);
+    assert.deepEqual(greetingButtons.map((button) => button.title), ["Confirm acceptance", "Update handoff", "Not now"]);
     assert.equal(greetingButtons[0]?.id, acceptanceConfirmation.id);
     assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
 
@@ -6183,7 +6214,7 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.equal(ready.outboundMessage?.messageType, "interactive");
     assert.match(ready.outboundMessage?.body ?? "", /Lagos Glow Wig is ready for dispatch\./);
     assert.match(ready.outboundMessage?.body ?? "", /Status: Ready for dispatch/);
-    assert.match(ready.outboundMessage?.body ?? "", /merchant pickup address/);
+    assert.match(ready.outboundMessage?.body ?? "", /Next action: Request dispatch/);
     const readyMilestone = await db.queryOne<{ raw_payload: string }>(
       "SELECT raw_payload FROM message_events WHERE direction = 'outbound' AND body = $1 ORDER BY created_at DESC LIMIT 1",
       ["Your order is ready for dispatch."],

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { neoBrandForDomain } from "../src/brand";
 import { envSourceFromDotEnv } from "../src/env";
 import { whatsappBusinessProfile } from "../src/meta-whatsapp-profile";
-import { parseWhatsAppNumberRoutes } from "../src/whatsapp-routing";
+import { parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "../src/whatsapp-routing";
 
 const env = envSourceFromDotEnv();
 const routeId = argument("--route");
@@ -17,7 +17,7 @@ const route = configuredRoutes().find((candidate) => candidate.routeId === route
 if (!route) throw new Error(`No configured WhatsApp route exists with routeId ${routeId}.`);
 const brand = neoBrandForDomain(route.domain);
 if (!brand.whatsappDisplayName) throw new Error(`Route ${route.routeId} has no product-scoped WhatsApp identity.`);
-const token = required(env.META_WHATSAPP_ACCESS_TOKEN, "META_WHATSAPP_ACCESS_TOKEN");
+const token = required(routeToken(route), `access token for WhatsApp route ${route.routeId}`);
 const appId = required(env.META_APP_ID, "META_APP_ID");
 const version = env.META_GRAPH_API_VERSION?.trim() || "v25.0";
 const asset = await readFile(new URL(`../${brand.markPath.replace(/^\//, "")}`, import.meta.url));
@@ -59,11 +59,17 @@ console.log(JSON.stringify({
     : "Meta accepted the profile-picture mutation but its read-back did not expose an active image. Confirm the exact phone profile in WhatsApp Manager before retrying; do not assume the upload is live.",
 }, null, 2));
 
-function configuredRoutes(): Array<{ routeId: string; domain: string; phoneNumberId: string }> {
+function configuredRoutes(): Array<{ routeId: string; domain: string; phoneNumberId: string; credentialProfileId?: string }> {
   const configured = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES);
-  if (configured?.length) return configured.map((item) => ({ routeId: item.routeId, domain: item.domain, phoneNumberId: item.phoneNumberId }));
+  if (configured?.length) return configured.map((item) => ({ routeId: item.routeId, domain: item.domain, phoneNumberId: item.phoneNumberId, credentialProfileId: item.credentialProfileId }));
   const phoneNumberId = required(env.META_WHATSAPP_PHONE_NUMBER_ID, "META_WHATSAPP_PHONE_NUMBER_ID");
   return [{ routeId: "commerce-primary", domain: "commerce", phoneNumberId }];
+}
+
+function routeToken(route: { domain: string; credentialProfileId?: string }): string | undefined {
+  const scoped = route.credentialProfileId ? parseWhatsAppRouteAccessTokens(env.WHATSAPP_ROUTE_ACCESS_TOKENS).get(route.credentialProfileId) : undefined;
+  if (scoped) return scoped;
+  return route.domain === "commerce" ? env.META_WHATSAPP_ACCESS_TOKEN?.trim() : undefined;
 }
 
 async function graph(path: string, input: {

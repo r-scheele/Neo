@@ -407,7 +407,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           if (decrypted && error instanceof BuyerCheckoutFlowError) {
             const status = ["expired", "not_found", "not_open", "tampered"].includes(error.code) ? 427 : 400;
             observability.recordProviderEvent({ ok: false, operation: "flow.endpoint", provider: "meta", status, error });
-            send(status, "text/plain; charset=utf-8", encryptWhatsAppFlowResponse({ error_msg: error.message }, decrypted.aesKey, decrypted.initialVector));
+            send(status, "text/plain; charset=utf-8", encryptWhatsAppFlowResponse({ error_message: error.message }, decrypted.aesKey, decrypted.initialVector));
             return;
           }
           throw error;

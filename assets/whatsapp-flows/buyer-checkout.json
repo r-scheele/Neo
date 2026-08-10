@@ -248,6 +248,7 @@
         "landmark": { "type": "string", "__example__": "" },
         "delivery_instructions": { "type": "string", "__example__": "" },
         "delivery_window": { "type": "string", "__example__": "earliest_available" },
+        "checkout_error": { "type": "string", "__example__": "" },
         "remembered_checkout_note": { "type": "string", "__example__": "Your last delivery details are ready. Review them and continue, or edit anything that changed." }
       },
       "layout": {
@@ -255,6 +256,7 @@
         "children": [
           { "type": "TextCaption", "text": "Checkout · Step 1 of 4" },
           { "type": "TextHeading", "text": "Where should this order be delivered?" },
+          { "type": "TextBody", "text": "${data.checkout_error}" },
           { "type": "TextCaption", "text": "${data.remembered_checkout_note}" },
           { "type": "TextInput", "name": "recipient_name", "label": "Recipient name", "required": true, "init-value": "${data.recipient_name}" },
           { "type": "TextInput", "name": "line1", "label": "Street address", "required": true, "init-value": "${data.line1}" },
@@ -305,6 +307,7 @@
         "landmark": { "type": "string", "__example__": "" },
         "delivery_instructions": { "type": "string", "__example__": "" },
         "delivery_window": { "type": "string", "__example__": "earliest_available" },
+        "checkout_error": { "type": "string", "__example__": "" },
         "remembered_checkout_note": { "type": "string", "__example__": "Your last delivery details are ready. Review them and continue, or edit anything that changed." }
       },
       "layout": {
@@ -312,6 +315,7 @@
         "children": [
           { "type": "TextCaption", "text": "Checkout · Step 1 of 4" },
           { "type": "TextHeading", "text": "Where should this order be delivered?" },
+          { "type": "TextBody", "text": "${data.checkout_error}" },
           { "type": "TextCaption", "text": "${data.remembered_checkout_note}" },
           { "type": "TextInput", "name": "recipient_name", "label": "Recipient name", "required": true, "init-value": "${data.recipient_name}" },
           { "type": "TextInput", "name": "line1", "label": "Street address", "required": true, "init-value": "${data.line1}" },
@@ -370,12 +374,14 @@
         "delivery_service_summary": { "type": "string", "__example__": "Standard · 2-4 business days" }, "total_summary": { "type": "string", "__example__": "₦12,500" },
         "payment_summary": { "type": "string", "__example__": "Bank transfer" }, "address_summary": { "type": "string", "__example__": "1 Buyer Street, Lekki, Lagos" },
         "quote_expiry_summary": { "type": "string", "__example__": "2026-07-20T16:00:00.000Z" }, "total_breakdown_summary": { "type": "string", "__example__": "Items ₦10,000\nDelivery ₦2,500\nTotal ₦12,500" },
-        "address_delivery_summary": { "type": "string", "__example__": "Deliver to 1 Buyer Street, Lekki, Lagos" }, "quote_notice_summary": { "type": "string", "__example__": "Quote expires at 2026-07-20T16:00:00.000Z. No rider is booked by continuing." }
+        "address_delivery_summary": { "type": "string", "__example__": "Deliver to 1 Buyer Street, Lekki, Lagos" }, "quote_notice_summary": { "type": "string", "__example__": "Quote expires at 2026-07-20T16:00:00.000Z. No rider is booked by continuing." },
+        "checkout_error": { "type": "string", "__example__": "" }
       },
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
           { "type": "TextCaption", "text": "Checkout · Step 2 of 4" },
+          { "type": "TextBody", "text": "${data.checkout_error}" },
           { "type": "TextHeading", "text": "${data.delivery_summary}" },
           { "type": "TextBody", "text": "${data.delivery_service_summary}" },
           { "type": "TextCaption", "text": "${data.quote_notice_summary}" },

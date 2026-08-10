@@ -63,7 +63,7 @@ import {
   updateProductForStore,
   updateProductVariantForStore,
 } from "./catalog";
-import { addUserRole, createAddress, createUser, findUserByPhoneNumber, getMerchant, getStore, getUser, storeForMerchant, type MerchantRecord, type StoreRecord, type UserRecord } from "./commerce";
+import { addUserRole, addressForUser, createAddress, createUser, findUserByPhoneNumber, getMerchant, getStore, getUser, setMerchantPickupAddress, storeForMerchant, type AddressRecord, type MerchantRecord, type StoreRecord, type UserRecord } from "./commerce";
 import {
   sellerCustomerForMerchant,
   sellerCustomersForMerchant,
@@ -299,6 +299,7 @@ export type OrderDisputePage = OrderTrackingPage & {
 export type SellerDashboardPage = {
   catalogue: StoreCatalogueSummary;
   merchant: MerchantRecord;
+  pickupAddress?: AddressRecord;
   store?: StoreRecord;
   user: UserRecord;
   payoutAccount?: MerchantPayoutAccount;
@@ -1471,9 +1472,8 @@ async function sellerWebResponse(
 
     try {
       const verifiedSession = await verifySellerAuthChallenge(db, url.searchParams.get("token") ?? "");
-      const returnTo = url.searchParams.get("returnTo") === "/seller/catalogue/connect"
-        ? "/seller/catalogue/connect"
-        : "/seller";
+      const requestedReturn = url.searchParams.get("returnTo");
+      const returnTo = requestedReturn === "/seller/catalogue/connect" || requestedReturn === "/seller/handoff" ? requestedReturn : "/seller";
       return redirectResponse(returnTo, {
         "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
       });
@@ -1489,6 +1489,33 @@ async function sellerWebResponse(
       ownerUserId: session.user.id,
       purpose: "seller_product_image",
     });
+  }
+
+  if (parts.length === 2 && parts[1] === "handoff") {
+    if (!session) return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as the shop owner to manage the courier handoff point.");
+    const page = async () => await getSellerDashboardPage(db, session);
+    if (method === "GET") return htmlResponse(renderSellerHandoffPage(await page(), undefined, csrfToken, url.searchParams.get("saved") === "1" ? "Private courier handoff point saved." : undefined));
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET, contentType);
+    if (csrfError) return csrfError;
+    try {
+      const form = parseIncomingForm(rawBody, contentType);
+      await setMerchantPickupAddress(db, {
+        actorUserId: session.user.id,
+        merchantId: session.merchant.id,
+        recipientName: required(form.get("recipientName") ?? undefined, "Handoff contact name"),
+        phoneNumber: requiredPhone(form.get("phoneNumber") ?? undefined),
+        line1: required(form.get("line1") ?? undefined, "Street or pickup point"),
+        line2: form.get("line2") ?? undefined,
+        city: required(form.get("city") ?? undefined, "City or area"),
+        state: required(form.get("state") ?? undefined, "State"),
+        country: "Nigeria",
+        landmark: form.get("landmark") ?? undefined,
+        deliveryInstructions: form.get("deliveryInstructions") ?? undefined,
+      });
+      return redirectResponse("/seller/handoff?saved=1");
+    } catch (error) {
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerHandoffPage(await page(), error instanceof Error ? error.message : "The private courier handoff point could not be saved.", csrfToken) };
+    }
   }
 
   if (parts.length >= 2 && parts[1] === "orders") {
@@ -2000,6 +2027,7 @@ export async function getSellerDashboardPage(
 
   return {
     merchant: session.merchant,
+    pickupAddress: session.merchant.pickupAddressId ? await addressForUser(db, session.merchant.pickupAddressId, session.user.id) : undefined,
     store,
     user: session.user,
     payoutAccount: await activePayoutAccountForMerchant(db, session.merchant.id),
@@ -2254,6 +2282,9 @@ export function sellerOrderAcceptanceToken(page: SellerOrderDetailPage, sessionI
   if (nextSellerOrderAction(page.order, page.pendingQuote)?.intent !== "confirm_stock") {
     throw new Error("Only a currently paid order can enter acceptance review.");
   }
+  if (!page.pickupAddress || page.pickupAddress.id !== page.merchant.pickupAddressId) {
+    throw new Error("Add a private courier handoff point before accepting this order.");
+  }
   return createHmac("sha256", required(secret, "AUTH_SESSION_SECRET"))
     .update(sellerOrderAcceptanceBinding(page, sessionId))
     .digest("base64url");
@@ -2277,6 +2308,7 @@ function sellerOrderAcceptanceBinding(page: SellerOrderDetailPage, sessionId: st
     page.order.orderNumber,
     page.order.status,
     page.order.updatedAt,
+    page.pickupAddress?.id ?? "missing-handoff",
   ].join(":");
 }
 
@@ -2676,6 +2708,34 @@ export function renderSellerDashboardPage(page: SellerDashboardPage, neoWhatsApp
         </section>
       </main>
     `,
+  );
+}
+
+export function renderSellerHandoffPage(page: SellerDashboardPage, error?: string, csrfToken?: string, notice?: string): string {
+  const address = page.pickupAddress;
+  return pageShell(
+    `${page.merchant.businessName} courier handoff`,
+    `<main class="seller-shell">
+      ${sellerSidebar("handoff")}
+      <section class="seller-main">
+        <div class="seller-topline"><div><p class="eyebrow">Private delivery setup</p><h1>Courier handoff point</h1><p class="lede">This can be your home, workspace, warehouse, an agreed rider pickup point, or a drop-off point. It is used privately for delivery quotes and is never shown as a public shop location.</p></div></div>
+        ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
+        ${notice ? `<p class="success" role="status">${escapeHtml(notice)}</p>` : ""}
+        ${address ? `<section class="seller-panel"><h2>Current handoff point</h2><p><strong>${escapeHtml(address.recipientName)}</strong><br>${escapeHtml(address.line1)}${address.line2 ? `<br>${escapeHtml(address.line2)}` : ""}<br>${escapeHtml(address.city)}, ${escapeHtml(address.state)}</p><p class="muted">Private courier use only. Buyers see only their own delivery address.</p></section>` : `<section class="seller-panel"><h2>No handoff point yet</h2><p>Buyers can save a delivery address, but checkout cannot calculate delivery for this shop until you add a private courier handoff point.</p></section>`}
+        <form class="seller-panel catalogue-form" method="post" action="/seller/handoff">
+          ${csrfInput(csrfToken)}
+          <h2>${address ? "Update handoff point" : "Add handoff point"}</h2>
+          <label>Handoff contact name <input name="recipientName" autocomplete="name" required value="${escapeAttr(address?.recipientName ?? page.user.name ?? "")}"></label>
+          <label>Contact phone <input name="phoneNumber" autocomplete="tel" inputmode="tel" required value="${escapeAttr(address?.phoneNumber ?? page.merchant.whatsappNumber)}"></label>
+          <label>Street or pickup point <input name="line1" autocomplete="street-address" required value="${escapeAttr(address?.line1 ?? "")}"></label>
+          <label>Address line 2 (optional) <input name="line2" value="${escapeAttr(address?.line2 ?? "")}"></label>
+          <div class="field-row"><label>City or area <input name="city" required value="${escapeAttr(address?.city ?? "")}"></label><label>State <input name="state" required value="${escapeAttr(address?.state ?? "")}"></label></div>
+          <label>Landmark (optional) <input name="landmark" value="${escapeAttr(address?.landmark ?? "")}"></label>
+          <label>Courier instructions (optional) <textarea name="deliveryInstructions">${escapeHtml(address?.deliveryInstructions ?? "")}</textarea></label>
+          <button class="primary submit" type="submit">Save private handoff point</button>
+        </form>
+      </section>
+    </main>`,
   );
 }
 
@@ -3601,19 +3661,26 @@ export function renderBuyerOrderClaimPage(orderNumber: string, error?: string, n
 
 export function renderOrderTrackingPage(page: OrderTrackingPage, error?: string, csrfToken?: string, neoWhatsAppPhoneNumber?: string): string {
   const order = page.order;
+  const orderTitle = sellerOrderTitle(order);
+  const productImage = safeImageUrl(order.items[0]?.imageSnapshot);
   const supportHref = neoWhatsAppLink(neoWhatsAppPhoneNumber, `I need help with order ${order.orderNumber}`);
   const disputeHref = orderDisputePath(order);
   const shipment = page.shipment;
 
   return pageShell(
-    `Track ${order.orderNumber}`,
+    `Track ${orderTitle}`,
     `
       <main>
         <nav class="crumb"><a href="/stores/${escapeAttr(page.store.slug)}">Back to ${escapeHtml(page.store.name)}</a></nav>
         <section class="store-head">
           <p class="eyebrow">Order tracking</p>
-          <h1>${escapeHtml(order.orderNumber)}</h1>
-          <p class="lede">${escapeHtml(trackingLead(page))}</p>
+          <section class="product-detail">
+            ${productImage ? `<img class="hero-image" src="${escapeAttr(productImage)}" alt="${escapeAttr(orderTitle)}">` : `<div class="image-fallback">Neo</div>`}
+            <div class="detail-copy">
+              <h1>${escapeHtml(orderTitle)}</h1>
+              <p class="lede">${escapeHtml(trackingLead(page))}</p>
+            </div>
+          </section>
           ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
           <div class="badges">${trustBadges(page)}</div>
           <div class="actions">
@@ -4799,8 +4866,8 @@ function sellerMetric(label: string, value: string): string {
   return `<article><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></article>`;
 }
 
-function sellerSidebar(active: "overview" | "attention" | "catalogue" | "orders" | "payouts" | "payout-account" | "payout-verification" | "customers"): string {
-  const link = (href: string, key: "overview" | "attention" | "catalogue" | "orders" | "payouts" | "payout-account" | "payout-verification" | "customers", label: string) =>
+function sellerSidebar(active: "overview" | "attention" | "catalogue" | "orders" | "handoff" | "payouts" | "payout-account" | "payout-verification" | "customers"): string {
+  const link = (href: string, key: "overview" | "attention" | "catalogue" | "orders" | "handoff" | "payouts" | "payout-account" | "payout-verification" | "customers", label: string) =>
     `<a href="${href}"${active === key ? ` aria-current="page"` : ""}>${label}</a>`;
 
   return `
@@ -4810,6 +4877,7 @@ function sellerSidebar(active: "overview" | "attention" | "catalogue" | "orders"
       ${link("/seller/attention", "attention", "Attention")}
       ${link("/seller/catalogue", "catalogue", "Catalogue")}
       ${link("/seller/orders", "orders", "Orders")}
+      ${link("/seller/handoff", "handoff", "Courier handoff")}
       ${link("/seller/payouts", "payouts", "Payouts")}
       ${link("/seller/payout-account", "payout-account", "Payout account")}
       ${link("/seller/payout-verification", "payout-verification", "Payout verification")}
@@ -5073,7 +5141,8 @@ function sellerOrderCard(item: SellerOrderListItem, detail = false, csrfToken?: 
   const order = item.order;
   const firstItem = order.items[0];
   const detailHref = `/seller/orders/${encodeURIComponent(order.orderNumber)}`;
-  const heading = detail ? escapeHtml(order.orderNumber) : `<a href="${escapeAttr(detailHref)}">${escapeHtml(order.orderNumber)}</a>`;
+  const orderTitle = sellerOrderTitle(order);
+  const heading = detail ? escapeHtml(orderTitle) : `<a href="${escapeAttr(detailHref)}">${escapeHtml(orderTitle)}</a>`;
   const quote = detail ? (item as SellerOrderDetailPage).pendingQuote : undefined;
 
   return `
@@ -5095,10 +5164,10 @@ function sellerOrderCard(item: SellerOrderListItem, detail = false, csrfToken?: 
         <span>Shipment: ${escapeHtml(sellerShipmentSummary(item.shipment))}</span>
         <span>Updated: ${escapeHtml(formatDateTime(order.updatedAt))}</span>
       </div>
-      ${detail && order.status === "paid" ? `<p><strong>Review order ${escapeHtml(order.orderNumber)} before accepting it.</strong></p>` : ""}
+      ${detail && order.status === "paid" ? `<p><strong>Review ${escapeHtml(orderTitle)} before accepting it.</strong></p>` : ""}
       ${detail ? sellerFulfilmentStepper(order) : ""}
       ${quote ? `<p><strong>Delivery quote:</strong> ${formatPrice(quote.fee, quote.currency)} · ${escapeHtml(quote.promisedDeliveryWindow)} · expires ${escapeHtml(formatDateTime(quote.expiresAt))}</p>` : ""}
-      ${detail ? sellerOrderActionForm(order, csrfToken, quote, acceptanceToken, dispatchToken, (item as SellerOrderDetailPage).dispatchAddresses, (item as SellerOrderDetailPage).dispatchBookingState) : ""}
+      ${detail ? sellerOrderActionForm(order, csrfToken, quote, acceptanceToken, dispatchToken, (item as SellerOrderDetailPage).dispatchAddresses, (item as SellerOrderDetailPage).dispatchBookingState, (item as SellerOrderDetailPage).pickupAddress) : ""}
       ${detail ? "" : `<a class="secondary order-detail-link" href="${escapeAttr(detailHref)}">View detail</a>`}
     </article>
   `;
@@ -5125,8 +5194,10 @@ function sellerOrderActionForm(
   dispatchToken?: string,
   dispatchAddresses?: { pickup: LogisticsAddress; delivery: LogisticsAddress },
   dispatchBookingState?: Awaited<ReturnType<typeof shipmentBookingStateForQuote>>,
+  pickupAddress?: AddressRecord,
 ): string {
   const action = nextSellerOrderAction(order, quote);
+  const orderTitle = sellerOrderTitle(order);
 
   if (dispatchBookingState && ["pending", "processing", "retry", "reconciling"].includes(dispatchBookingState.status)) {
     return `<section class="seller-panel" aria-label="Delivery booking status"><h3>We’re checking this delivery. Don’t book it again.</h3><p>Latest courier update ${escapeHtml(formatDateTime(dispatchBookingState.updatedAt))}.</p><div class="inline-actions"><a class="secondary" href="/seller/orders/${escapeAttr(encodeURIComponent(order.orderNumber))}">View tracking</a><a class="secondary" href="${escapeAttr(neoWhatsAppLink(undefined, `I need help with delivery for order ${order.orderNumber}`))}">Get help</a></div></section>`;
@@ -5136,11 +5207,16 @@ function sellerOrderActionForm(
     return `<p class="muted">${escapeHtml(sellerOrderNoActionCopy(order))}</p>`;
   }
 
-  if (action.intent === "confirm_stock" && acceptanceToken) {
+  if (action.intent === "confirm_stock" && !pickupAddress) {
+    return `<section class="seller-panel" aria-label="Courier handoff required"><h3>Add a private courier handoff point before accepting this order.</h3><p>This can be a home, workspace, warehouse, agreed rider pickup point, or drop-off point. Buyers will not see it as a public shop address.</p><a class="primary" href="/seller/handoff">Add handoff point</a></section>`;
+  }
+
+  if (action.intent === "confirm_stock" && acceptanceToken && pickupAddress) {
     return `
       <section class="seller-panel" aria-label="Order acceptance confirmation">
-        <h3>Accept order ${escapeHtml(order.orderNumber)} and start preparing it?</h3>
-        <p>Nothing changes until you confirm this exact order.</p>
+        <h3>Accept ${escapeHtml(orderTitle)} and start preparing it?</h3>
+        <p><strong>Current courier handoff:</strong> ${escapeHtml(pickupAddress.line1)}, ${escapeHtml(pickupAddress.city)}, ${escapeHtml(pickupAddress.state)}.</p>
+        <p>Nothing changes until you confirm this exact order and current handoff point.</p>
         <div class="order-action-bar">
           <form method="post" action="/seller/orders/${escapeAttr(encodeURIComponent(order.orderNumber))}">
             ${csrfInput(csrfToken)}
@@ -5148,6 +5224,7 @@ function sellerOrderActionForm(
             <input type="hidden" name="acceptanceToken" value="${escapeAttr(acceptanceToken)}">
             <button class="primary" type="submit">Confirm acceptance</button>
           </form>
+          <a class="secondary" href="/seller/handoff">Update handoff</a>
           <a class="secondary" href="/seller/orders/${escapeAttr(encodeURIComponent(order.orderNumber))}">Not now</a>
         </div>
       </section>
@@ -5157,7 +5234,7 @@ function sellerOrderActionForm(
   if (action.intent === "confirm_dispatch" && quote && dispatchToken) {
     return `
       <section class="seller-panel" aria-label="Protected dispatch confirmation">
-        <h3>Review the delivery details before dispatching order ${escapeHtml(order.orderNumber)}.</h3>
+        <h3>Review the delivery details before dispatching ${escapeHtml(orderTitle)}.</h3>
         <div class="order-status-strip">
           <span>Courier quote: ${formatPrice(quote.fee, quote.currency)}</span>
           <span>Window: ${escapeHtml(quote.promisedDeliveryWindow)}</span>
@@ -5180,7 +5257,7 @@ function sellerOrderActionForm(
   }
 
   const preparationCopy = action.intent === "mark_ready"
-    ? `<p>Order ${escapeHtml(order.orderNumber)} is being prepared. Mark it ready only when it is packed.</p>`
+    ? `<p>${escapeHtml(orderTitle)} is being prepared. Mark it ready only when it is packed.</p>`
     : "";
 
   return `
@@ -5191,6 +5268,11 @@ function sellerOrderActionForm(
       <a class="secondary" href="/seller/orders/${escapeAttr(encodeURIComponent(order.orderNumber))}">View order</a>
     </form>
   `;
+}
+
+function sellerOrderTitle(order: OrderRecord): string {
+  const first = order.items[0]?.titleSnapshot?.trim() || "Order item";
+  return order.items.length > 1 ? `${first} and ${order.items.length - 1} more` : first;
 }
 
 function sellerPaymentSummary(payment: PaymentRecord | undefined): string {
@@ -5220,6 +5302,12 @@ function sellerChecklist(page: SellerDashboardPage): Array<{ done: boolean; curr
       href: "/seller",
       label: "Store profile",
       value: page.store ? titleCase(page.store.status) : "Missing",
+    },
+    {
+      done: Boolean(page.pickupAddress),
+      href: "/seller/handoff",
+      label: "Courier handoff",
+      value: page.pickupAddress ? `${page.pickupAddress.city}, ${page.pickupAddress.state}` : "Add a private pickup or drop-off point",
     },
     {
       done: page.catalogue.publishedProducts > 0,

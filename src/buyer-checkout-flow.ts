@@ -341,34 +341,47 @@ export async function processBuyerCheckoutFlowRequest(
     return await addressResponse(db, session);
   }
   if (screen === "ADDRESS") {
-    if (!input.logisticsProvider) throw new BuyerCheckoutFlowError("quote_unavailable", "A current courier quote is unavailable.");
     const address = stagedAddress(data);
+    const addressScreen = requestedScreen === "ADDRESS_ENTRY" ? "ADDRESS_ENTRY" : "ADDRESS";
+    if (!input.logisticsProvider) {
+      return await addressResponse(db, session, addressScreen, address, "Delivery pricing is unavailable right now. Your cart and delivery details are saved. Close checkout and ask Neo for help in chat, or try again shortly.");
+    }
     const items = await currentSessionItems(db, session);
     const first = items[0];
     if (!first) throw new BuyerCheckoutFlowError("invalid_data", "The checkout cart is empty.");
     const merchant = await getMerchant(db, first.merchantId);
-    if (!merchant.pickupAddressId) throw new BuyerCheckoutFlowError("quote_unavailable", "The selected shop has no certified pickup address.");
-    const quote = await quotePendingOrderDelivery(db, {
-      provider: input.logisticsProvider,
-      actionReference: `buyer-checkout-flow:${session.id}:${session.stateVersion}`,
-      pickupAddressId: merchant.pickupAddressId,
-      delivery: address,
-      productVariantId: first.variant.id,
-      quantity: session.state.items[0]!.quantity,
-      items: items.map((item) => ({ productVariantId: item.variant.id, quantity: item.quantity })),
-      subtotal: items.reduce((total, item) => total + item.variant.price * item.quantity, 0),
-      currency: "NGN",
-      now: input.now,
-    });
+    if (!merchant.pickupAddressId) {
+      return await addressResponse(db, session, addressScreen, address, "Delivery is not ready for this shop because the seller has not confirmed a private courier handoff point. Your cart and delivery details are saved. Close checkout and choose another shop, or try again after the seller updates it.");
+    }
+    let quote: PendingDeliveryQuote;
+    try {
+      quote = await quotePendingOrderDelivery(db, {
+        provider: input.logisticsProvider,
+        actionReference: `buyer-checkout-flow:${session.id}:${session.stateVersion}`,
+        pickupAddressId: merchant.pickupAddressId,
+        delivery: address,
+        productVariantId: first.variant.id,
+        quantity: session.state.items[0]!.quantity,
+        items: items.map((item) => ({ productVariantId: item.variant.id, quantity: item.quantity })),
+        subtotal: items.reduce((total, item) => total + item.variant.price * item.quantity, 0),
+        currency: "NGN",
+        now: input.now,
+      });
+    } catch {
+      return await addressResponse(db, session, addressScreen, address, "We could not get a courier price for this address right now. Your cart and delivery details are saved. Check the address and try again, or close checkout and ask Neo for help in chat.");
+    }
     const addressDigest = digestAddress(address);
     session = await updateSession(db, session, { ...session.state, quote, addressDigest }, "DELIVERY", "open", undefined, input.now);
-    return { screen: "DELIVERY", data: completionData(session, address, quote, items) };
+    return { screen: "DELIVERY", data: { ...completionData(session, address, quote, items), checkout_error: "" } };
   }
   if (screen === "DELIVERY") {
     const address = stagedAddress(data);
     requireBoundAddress(session, address);
     const quote = session.state.quote;
-    if (!quote || Date.parse(quote.expiresAt) <= Date.parse(input.now ?? new Date().toISOString())) throw new BuyerCheckoutFlowError("quote_unavailable", "The delivery quote expired. Return to the address screen for a new quote.");
+    if (!quote) throw new BuyerCheckoutFlowError("quote_unavailable", "The delivery quote is unavailable. Go back to the delivery address and request a new price.");
+    if (Date.parse(quote.expiresAt) <= Date.parse(input.now ?? new Date().toISOString())) {
+      return { screen: "DELIVERY", data: { ...completionData(session, address, quote, await currentSessionItems(db, session)), checkout_error: "This courier quote expired. Go back to Delivery address and tap Continue to get a fresh price. Your cart and address are saved." } };
+    }
     session = await updateSession(db, session, session.state, "PAYMENT", "open", undefined, input.now);
     return { screen: "PAYMENT", data: completionData(session, address, quote, await currentSessionItems(db, session)) };
   }
@@ -493,6 +506,7 @@ async function addressResponse(
   session: BuyerCheckoutFlowSession,
   screen: "ADDRESS" | "ADDRESS_ENTRY" = "ADDRESS",
   staged?: StagedDeliveryAddress,
+  errorMessage = "",
 ): Promise<BuyerCheckoutFlowEndpointResponse> {
   await currentSessionItems(db, session);
   const remembered = staged ?? await rememberedCheckoutAddress(db, session);
@@ -509,6 +523,7 @@ async function addressResponse(
       landmark: remembered?.landmark ?? "",
       delivery_instructions: remembered?.deliveryInstructions ?? "",
       delivery_window: remembered?.preferredDeliveryWindow ?? "earliest_available",
+      checkout_error: errorMessage,
       remembered_checkout_note: staged
         ? "Your delivery details are ready to edit. Continue to request a fresh quote."
         : remembered
@@ -615,9 +630,10 @@ async function backResponse(
     const quote = session.state.quote;
     if (!quote) throw new BuyerCheckoutFlowError("quote_unavailable", "The delivery quote is unavailable. Return to the address screen for a new quote.");
     const screen = current === "PAYMENT" ? "DELIVERY" : "PAYMENT";
+    const completion = completionData(session, address, quote, await currentSessionItems(db, session));
     return await moveSession(db, session, screen, {
       screen,
-      data: completionData(session, address, quote, await currentSessionItems(db, session)),
+      data: screen === "DELIVERY" ? { ...completion, checkout_error: "" } : completion,
     }, now);
   }
   throw new BuyerCheckoutFlowError("invalid_screen", "This checkout step cannot move back through the endpoint.");

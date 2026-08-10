@@ -158,6 +158,10 @@ test("buyer-checkout Meta asset matches the signed dynamic runtime contract", ()
   assert.equal((delivery?.layout.children.find((child) => child.type === "Footer") as { label?: string } | undefined)?.label, "Continue");
   assert.equal(address?.layout.children.find((child) => child.name === "recipient_name")?.["init-value"], "${data.recipient_name}");
   assert.equal(address?.layout.children.find((child) => child.name === "delivery_window")?.["init-value"], "${data.delivery_window}");
+  assert.ok(address?.data?.checkout_error);
+  assert.equal(address?.layout.children.some((child) => child.text === "${data.checkout_error}"), true);
+  assert.ok(delivery?.data?.checkout_error);
+  assert.equal(delivery?.layout.children.some((child) => child.text === "${data.checkout_error}"), true);
   const review = asset.screens.find((screen) => screen.id === "REVIEW");
   assert.equal(review?.layout.children.at(-2)?.text, "This does not place your order. You’ll review the full summary in chat, then choose Pay Now, Edit Checkout, or Cancel.");
   assert.equal((review?.layout.children.at(-1) as { label?: string } | undefined)?.label, "Review in WhatsApp");

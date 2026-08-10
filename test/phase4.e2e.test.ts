@@ -76,7 +76,7 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
       const refreshedDashboardResponse = await fetch(`${baseUrl}/seller`, { headers: { cookie } });
       const refreshedDashboardBody = await refreshedDashboardResponse.text();
       assert.equal(refreshedDashboardResponse.status, 200);
-      assert.match(refreshedDashboardBody, /4 of 5 complete/);
+      assert.match(refreshedDashboardBody, /5 of 6 complete/);
       assert.match(refreshedDashboardBody, /1 live product/);
 
       const checkoutResponse = await fetch(`${baseUrl}/stores/${fixture.storeSlug}/products/${product.id}/checkout`, {
@@ -156,7 +156,7 @@ test("Phase 4 seller dashboard flow creates product, processes order, views payo
       const dispatchToken = dispatchReviewBody.match(/name="dispatchToken" value="([^"]+)"/)?.[1];
       assert.equal(dispatchReviewResponse.status, 200);
       assert.ok(dispatchToken);
-      assert.match(dispatchReviewBody, new RegExp(`Review the delivery details before dispatching order ${order.orderNumber}`));
+      assert.match(dispatchReviewBody, /Review the delivery details before dispatching Phase Four Dress/);
       const dispatchResponse = await fetch(`${baseUrl}/seller/orders/${order.orderNumber}`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", cookie },

@@ -267,6 +267,8 @@ Fields:
 - created_at
 - updated_at
 
+Roles are additive: the same user may be a seller and a buyer. Buyer delivery addresses belong to that user's checkout/order journey; `merchant.pickup_address_id` is a separate private courier handoff point for selling and must never be inferred from or overwrite a buyer address. A seller does not need a public physical storefront.
+
 ### Merchant
 
 Represents the business seller.
