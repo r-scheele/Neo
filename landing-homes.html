@@ -7,10 +7,12 @@
   <meta name="theme-color" content="#10a99a">
   <meta property="og:title" content="Neo Homes">
   <meta property="og:description" content="Private home discovery and introductions.">
-  <meta property="og:image" content="/assets/brand/homes/neo-homes-logo.png">
+  <meta property="og:image" content="/assets/brand/neo/neo-logo.png">
   <meta property="og:url" content="__NEO_HOMES_SITE_URL__">
   <link rel="canonical" href="__NEO_HOMES_SITE_URL__">
-  <link rel="icon" type="image/png" href="/assets/brand/homes/neo-homes-mark.png">
+  <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
+  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-4">
+  <script src="/assets/web/neo-scroll-motion.js?v=20260810-1" defer></script>
   <title>Neo Homes | Find a home privately</title>
   <style>
     :root {
@@ -168,12 +170,12 @@
     }
   </style>
 </head>
-<body>
+<body class="neo-web neo-marketing-product neo-marketing-product--homes">
   <a class="skip-link" href="#main-content">Skip to content</a>
   <div class="site-frame">
     <header class="shell">
       <nav class="nav" aria-label="Neo Homes navigation">
-        <a class="brand-link" href="__NEO_HOMES_SITE_URL__" aria-label="Neo Homes home"><img src="/assets/brand/homes/neo-homes-mark.png" alt="Neo Homes"></a>
+        <a class="brand-link neo-web-lockup" href="__NEO_HOMES_SITE_URL__" aria-label="Neo Homes home"><img src="/assets/brand/neo/neo-mark.png" alt=""><span>Neo <small>Homes</small></span></a>
         <div class="nav-links"><a href="#how-it-works">How it works</a><a href="__NEO_DOCS_URL__">Engineering guide</a></div>
         <a class="nav-button" href="__NEO_PARENT_SITE_URL__">Back to Neo</a>
       </nav>
@@ -183,11 +185,10 @@
       <section class="hero shell" aria-labelledby="hero-title">
         <div class="hero-copy">
           <p class="kicker">Neo Homes</p>
-          <h1 id="hero-title"><span>Find a home.</span><span>Share less.</span></h1>
-          <p class="hero-lede"><strong>Start with what matters.</strong> Share the area, home type and budget. See relevant homes and connect only when both people agree.</p>
+          <h1 id="hero-title"><span>Find a home.</span><span>Stay private.</span></h1>
+          <p class="hero-lede">Share what you need. Connect only when both people agree.</p>
           <div class="actions">
             <a class="button primary" href="#how-it-works">See how it works <span aria-hidden="true">↓</span></a>
-            <a class="button secondary" href="__NEO_PARENT_SITE_URL__">Back to Neo <span aria-hidden="true">↗</span></a>
           </div>
         </div>
 
@@ -200,15 +201,34 @@
         </figure>
       </section>
 
-      <aside class="channel-note shell" aria-label="How people use Neo Homes">
-        <img src="/assets/brand/homes/neo-homes-mark.png" alt="">
-        <p><strong>Neo Homes is designed for private conversations mainly on WhatsApp.</strong> It is not open to the public yet.</p>
-      </aside>
+      <div class="neo-motion-rail" aria-hidden="true"><div class="neo-motion-track"><span>Share needs</span><i></i><span>See homes</span><i></i><span>Show interest</span><i></i><span>Connect privately</span><i></i><span>Share needs</span><i></i><span>See homes</span><i></i><span>Show interest</span><i></i><span>Connect privately</span><i></i></div></div>
+
+      <section id="homes-motion" class="neo-motion-story" data-neo-motion data-motion-theme="homes" aria-labelledby="homes-motion-title">
+        <div class="neo-motion-pin">
+          <div class="neo-motion-copy">
+            <p class="neo-motion-kicker">Scroll the conversation</p>
+            <h2 id="homes-motion-title">Ask. Match. Agree.</h2>
+            <div class="neo-motion-steps" aria-label="Homes stages">
+              <span class="neo-motion-step">Share needs</span>
+              <span class="neo-motion-step">Neo matches</span>
+              <span class="neo-motion-step">Agree privately</span>
+            </div>
+          </div>
+          <figure class="neo-motion-stage">
+            <img class="neo-motion-scene" src="/assets/landing/neo-homes-conversation-v2.jpg" width="1600" height="1066" alt="A private home request moves from WhatsApp to relevant options and a consented introduction." loading="lazy" decoding="async">
+            <span class="neo-motion-focus" aria-hidden="true"></span>
+            <span class="neo-motion-bubble neo-motion-bubble--start">Two-bedroom in Lekki.</span>
+            <span class="neo-motion-bubble neo-motion-bubble--middle">Neo is checking relevant homes</span>
+            <span class="neo-motion-result"><img src="/assets/landing/neo-homes-conversation-v2-800.jpg" alt="Relevant home options"><span><strong>Relevant homes</strong><span>Private by default</span></span></span>
+          </figure>
+          <span class="neo-motion-progress" aria-hidden="true"></span>
+        </div>
+      </section>
 
       <section id="how-it-works" class="section shell" aria-labelledby="work-title">
         <div class="section-head">
           <p class="kicker">For home seekers and listers</p>
-          <div><h2 id="work-title">Useful matches. Private introductions.</h2><p>Neo Homes keeps preferences and interest clear before people are introduced.</p></div>
+          <div><h2 id="work-title">Relevant homes. Private introductions.</h2></div>
         </div>
 
         <div class="audience-grid">
@@ -216,40 +236,31 @@
             <p class="kicker">For home seekers</p>
             <h3>Say what you need.</h3>
             <ul class="feature-list">
-              <li><span>01</span><strong>Share your area, home type and budget</strong></li>
+              <li><span>01</span><strong>Share what you need</strong></li>
               <li><span>02</span><strong>See relevant homes</strong></li>
               <li><span>03</span><strong>Show interest privately</strong></li>
             </ul>
           </article>
           <article class="audience-card">
             <p class="kicker">For home listers</p>
-            <h3>Share with more control.</h3>
+            <h3>List with control.</h3>
             <ul class="feature-list">
-              <li><span>01</span><strong>Add a private home listing</strong></li>
-              <li><span>02</span><strong>Receive relevant interest</strong></li>
-              <li><span>03</span><strong>Agree before an introduction</strong></li>
+              <li><span>01</span><strong>Add a private listing</strong></li>
+              <li><span>02</span><strong>See relevant interest</strong></li>
+              <li><span>03</span><strong>Approve introductions</strong></li>
             </ul>
           </article>
         </div>
       </section>
 
-      <section class="journey-strip" aria-label="A private home discovery journey">
-        <div class="journey-grid shell">
-          <div class="journey-step"><span>01</span><strong>Share preferences</strong></div>
-          <div class="journey-step"><span>02</span><strong>See relevant homes</strong></div>
-          <div class="journey-step"><span>03</span><strong>Show interest</strong></div>
-          <div class="journey-step"><span>04</span><strong>Connect with consent</strong></div>
-        </div>
-      </section>
-
       <section class="closing shell" aria-labelledby="status-title">
-        <h2 id="status-title">Private from the first step.</h2>
-        <div class="closing-copy"><p>Neo Homes is not open to the public yet. Visit Neo to explore what is available now.</p><a class="button primary" href="__NEO_PARENT_SITE_URL__">Back to Neo <span aria-hidden="true">↗</span></a></div>
+        <h2 id="status-title">Coming soon.</h2>
+        <div class="closing-copy"><p>Neo Homes is not public yet.</p><a class="button primary" href="__NEO_PARENT_SITE_URL__">Back to Neo <span aria-hidden="true">↗</span></a></div>
       </section>
     </main>
 
     <footer class="shell footer">
-      <span class="footer-brand"><img src="/assets/brand/homes/neo-homes-mark.png" alt=""><span>© 2026 Neo Commerce Labs Ltd</span></span>
+      <span class="footer-brand"><img src="/assets/brand/neo/neo-mark.png" alt=""><span>© 2026 Neo Commerce Labs Ltd</span></span>
       <nav class="footer-nav" aria-label="Legal navigation"><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></nav>
     </footer>
   </div>

@@ -6,39 +6,35 @@
   <meta name="description" content="Neo helps people shop and find homes through clear conversations built mainly for WhatsApp.">
   <meta name="theme-color" content="#126b8e">
   <meta property="og:title" content="Neo">
-  <meta property="og:description" content="One conversation. Whatever you need.">
+  <meta property="og:description" content="One conversation. Products or homes.">
   <meta property="og:image" content="/assets/brand/neo/neo-logo.png">
   <meta property="og:url" content="__NEO_PARENT_SITE_URL__">
   <link rel="canonical" href="__NEO_PARENT_SITE_URL__">
   <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
-  <title>Neo | One conversation. Whatever you need.</title>
+  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-4">
+  <script src="/assets/web/neo-scroll-motion.js?v=20260810-1" defer></script>
+  <title>Neo | One conversation. Products or homes.</title>
   <style>
     :root {
-      --paper: #f3efe5;
-      --paper-light: #fffdf8;
-      --paper-deep: #e8e1d3;
-      --ink: #1b1b19;
-      --muted: #65645e;
-      --line: #d8d1c3;
+      --paper: var(--neo-surface);
+      --paper-light: var(--neo-surface);
+      --paper-deep: var(--neo-surface-soft);
+      --ink: var(--neo-ink);
+      --muted: var(--neo-muted);
+      --line: var(--neo-line);
       --blue: #126b8e;
       --blue-deep: #0d526e;
       --orange: #ef5b24;
       --teal: #10a99a;
-      --green: #79a84b;
-      --radius-xl: 34px;
-      --radius-lg: 26px;
-      --radius-md: 17px;
-      --max: 1240px;
-      --shell: 1120px;
-      --gutter: clamp(22px, 4vw, 48px);
-      color: var(--ink);
-      background: #c9c9c4;
-      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --radius-xl: var(--neo-radius-lg);
+      --radius-lg: var(--neo-radius-md);
+      --radius-md: var(--neo-radius-sm);
+      --max: 100%;
+      --shell: var(--neo-shell);
+      --gutter: var(--neo-gutter);
     }
 
     * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
-    body { min-width: 320px; margin: 0; background: #c9c9c4; }
     a { color: inherit; text-decoration: none; }
     img { display: block; max-width: 100%; }
     h1, h2, h3, p, figure, ul { margin: 0; }
@@ -50,83 +46,86 @@
       top: 12px;
       left: 12px;
       padding: 11px 15px;
-      border-radius: 9px;
+      border-radius: 999px;
       background: var(--ink);
       color: white;
       transform: translateY(-180%);
     }
 
     .skip-link:focus { transform: translateY(0); }
-    .site-frame { width: min(var(--max), calc(100% - 28px)); margin: 20px auto; overflow: hidden; border-radius: var(--radius-xl); background: var(--paper); box-shadow: 0 28px 80px rgba(31, 32, 29, .15); }
+    .site-frame { width: 100%; overflow: hidden; background: var(--paper); }
     .shell { width: min(calc(100% - (var(--gutter) * 2)), var(--shell)); margin-inline: auto; }
 
-    .nav { display: flex; min-height: 86px; align-items: center; justify-content: space-between; gap: 28px; }
+    header { position: sticky; z-index: 20; top: 0; border-bottom: 1px solid var(--line); background: rgba(255, 255, 255, .94); backdrop-filter: blur(16px); }
+    .nav { display: flex; min-height: 72px; align-items: center; justify-content: space-between; gap: 28px; }
     .brand-link { display: inline-flex; align-items: center; flex: 0 0 auto; }
-    .brand-link img { width: 42px; height: 42px; object-fit: contain; filter: drop-shadow(0 1px 1px rgba(27, 27, 25, .2)); }
-    .nav-links { display: flex; align-items: center; gap: clamp(18px, 2.5vw, 34px); color: #45453f; font-size: .83rem; font-weight: 760; }
-    .nav-links a, .mobile-nav-link { border-bottom: 1px solid transparent; padding: 9px 0; }
-    .nav-links a:hover, .nav-links a:focus-visible, .mobile-nav-link:hover, .mobile-nav-link:focus-visible { border-color: currentColor; color: var(--blue); }
-    .mobile-nav-link { display: none; font-size: .78rem; font-weight: 800; }
+    .brand-link img { width: 38px; height: 38px; object-fit: contain; }
+    .nav-links { display: flex; align-items: center; gap: 3px; border: 1px solid var(--line); border-radius: 999px; padding: 4px; background: var(--paper); box-shadow: var(--neo-shadow-sm); color: var(--muted); font-size: .78rem; font-weight: 550; }
+    .nav-links a, .mobile-nav-link { border-radius: 999px; padding: 8px 13px; }
+    .nav-links a:hover, .nav-links a:focus-visible, .mobile-nav-link:hover, .mobile-nav-link:focus-visible { background: var(--paper-deep); color: var(--ink); }
+    .mobile-nav-link { display: none; font-size: .78rem; font-weight: 650; }
 
-    .hero { display: grid; grid-template-columns: minmax(0, .88fr) minmax(480px, 1.12fr); gap: clamp(36px, 5vw, 76px); align-items: center; padding: clamp(58px, 7vw, 94px) 0 34px; }
-    .section-kicker, .product-kicker { font-size: .69rem; font-weight: 900; letter-spacing: .13em; text-transform: uppercase; }
-    .hero h1 { max-width: 610px; font-size: clamp(4.4rem, 7vw, 6.85rem); font-weight: 820; letter-spacing: -.076em; line-height: .88; }
+    .hero { display: grid; grid-template-columns: minmax(0, .92fr) minmax(440px, 1.08fr); gap: clamp(42px, 6vw, 84px); align-items: center; min-height: 610px; padding: clamp(72px, 9vw, 116px) 0 64px; }
+    .section-kicker, .product-kicker { font-size: .69rem; font-weight: 650; letter-spacing: .1em; text-transform: uppercase; }
+    .hero h1 { max-width: 650px; font-size: clamp(3.9rem, 6vw, 5.4rem); font-weight: 480; letter-spacing: -.058em; line-height: .98; }
     .hero h1 span { display: block; }
-    .hero h1 span:last-child { color: var(--blue); }
-    .hero-lede { max-width: 520px; margin-top: 28px; color: #55564f; font-size: clamp(1rem, 1.4vw, 1.15rem); line-height: 1.6; }
-    .hero-lede strong { color: var(--ink); font-weight: 820; }
+    .hero h1 span:last-child { color: var(--ink); }
+    .hero-lede { max-width: 520px; margin-top: 28px; color: var(--muted); font-size: 1rem; line-height: 1.55; }
+    .hero-lede strong { color: var(--ink); font-weight: 650; }
     .hero-actions { display: flex; flex-wrap: wrap; gap: 11px; margin-top: 29px; }
-    .button { display: inline-flex; min-height: 47px; align-items: center; justify-content: center; gap: 9px; border: 1.5px solid var(--ink); border-radius: 11px; padding: 11px 16px; font-size: .82rem; font-weight: 820; transition: transform .2s ease, background .2s ease, color .2s ease, border-color .2s ease; }
-    .button:hover { transform: translateY(-2px); }
-    .button.commerce { border-color: var(--orange); background: var(--orange); color: #21130e; }
-    .button.homes { border-color: var(--teal); background: var(--teal); color: #082d29; }
+    .button { display: inline-flex; min-height: 44px; align-items: center; justify-content: center; gap: 9px; border: 1px solid var(--line); border-radius: 999px; padding: 10px 17px; background: var(--paper); box-shadow: var(--neo-shadow-sm); font-size: .8rem; font-weight: 600; transition: background .18s ease, transform .18s ease; }
+    .button::before { width: 8px; height: 8px; border-radius: 50%; content: ""; }
+    .button:hover { background: var(--paper-deep); transform: translateY(-1px); }
+    .button.commerce::before { background: var(--orange); }
+    .button.homes::before { background: var(--teal); }
     .arrow { font-size: 1.04em; line-height: 1; }
 
-    .hero-figure { position: relative; overflow: hidden; border: 1px solid #ddd5c7; border-radius: 30px; background: #faf6ed; box-shadow: 0 22px 60px rgba(37, 36, 32, .1); }
+    .hero-figure { position: relative; overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--paper-deep); box-shadow: var(--neo-shadow-lg); }
     .hero-figure picture,
     .product-visual picture { display: block; }
     .hero-figure img { width: 100%; height: auto; object-fit: contain; }
-    .hero-route { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; gap: 8px; align-items: center; padding: 15px 17px; border-top: 1px solid #ddd5c7; background: rgba(255, 253, 248, .96); color: #45453f; font-size: .68rem; font-weight: 850; letter-spacing: .01em; text-align: center; }
+    .hero-route { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; gap: 8px; align-items: center; padding: 14px 17px; border-top: 1px solid var(--line); background: rgba(255, 255, 255, .96); color: var(--muted); font-size: .66rem; font-weight: 600; text-align: center; }
     .hero-route .route-arrow { color: var(--blue); font-size: .95rem; }
     .hero-branches { position: absolute; top: 16px; right: 16px; display: flex; gap: 7px; }
-    .hero-branch { padding: 7px 9px; border-radius: 999px; background: var(--paper-light); font-size: .63rem; font-weight: 900; box-shadow: 0 5px 16px rgba(25, 25, 23, .12); }
+    .hero-branch { border: 1px solid var(--line); padding: 7px 10px; border-radius: 999px; background: rgba(255,255,255,.94); font-size: .62rem; font-weight: 650; box-shadow: var(--neo-shadow-sm); }
     .hero-branch.commerce { color: #bb3f12; }
     .hero-branch.homes { color: #087c72; }
 
-    .channel-note { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 15px; align-items: center; margin-top: 34px; border: 1px solid #cfc7b8; border-radius: var(--radius-md); padding: 19px 22px; background: var(--paper-light); }
-    .channel-note img { width: 42px; height: 42px; object-fit: contain; }
-    .channel-note p { color: #5a5a54; font-size: .91rem; line-height: 1.5; }
+    .channel-note { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 15px; align-items: center; margin-top: 0; border-block: 1px solid var(--line); padding: 22px 0; background: var(--paper); }
+    .channel-note img { width: 34px; height: 34px; object-fit: contain; }
+    .channel-note p { color: var(--muted); font-size: .86rem; line-height: 1.5; }
     .channel-note strong { color: var(--ink); }
 
-    .products-intro { display: grid; grid-template-columns: .7fr 1.3fr; gap: 34px; align-items: start; padding: clamp(78px, 10vw, 138px) 0 clamp(42px, 6vw, 70px); }
+    .products-intro { display: grid; justify-items: center; gap: 20px; padding: clamp(84px, 10vw, 136px) 0 62px; text-align: center; }
     .section-kicker { display: inline-block; color: var(--blue); }
-    .products-intro h2 { max-width: 720px; font-size: clamp(2.9rem, 6vw, 5.5rem); font-weight: 820; letter-spacing: -.071em; line-height: .92; }
-    .products-intro p { max-width: 560px; margin-top: 19px; color: var(--muted); font-size: 1rem; line-height: 1.58; }
+    .products-intro h2 { max-width: 760px; font-size: clamp(2.8rem, 5vw, 4.4rem); font-weight: 560; letter-spacing: -.052em; line-height: 1; }
+    .products-intro p { max-width: 560px; margin: 16px auto 0; color: var(--muted); font-size: .96rem; line-height: 1.58; }
 
-    .product-section { padding: clamp(34px, 5vw, 62px) 0; border-top: 1px solid var(--line); }
+    .product-section { padding: clamp(72px, 9vw, 118px) 0; border-top: 1px solid var(--line); }
+    .product-section.homes { background: var(--paper-deep); }
     .product-layout { display: grid; grid-template-columns: minmax(0, .9fr) minmax(450px, 1.1fr); gap: clamp(38px, 6vw, 78px); align-items: center; }
     .product-section.homes .product-visual { order: -1; }
-    .product-logo { width: min(235px, 70%); height: 80px; object-fit: contain; object-position: left center; filter: drop-shadow(0 1px 1px rgba(27, 27, 25, .25)); }
+    .product-logo { width: min(220px, 70%); height: 68px; object-fit: contain; object-position: left center; }
     .product-kicker { margin-top: 18px; }
     .product-section.commerce .product-kicker { color: #bd4216; }
     .product-section.homes .product-kicker { color: #087c72; }
-    .product-copy h2 { max-width: 520px; margin-top: 11px; font-size: clamp(2.7rem, 5vw, 4.7rem); font-weight: 820; letter-spacing: -.068em; line-height: .93; }
+    .product-copy h2 { max-width: 560px; margin-top: 11px; font-size: clamp(2.65rem, 4.7vw, 4.25rem); font-weight: 560; letter-spacing: -.052em; line-height: 1; }
     .product-copy > p { max-width: 510px; margin-top: 20px; color: var(--muted); font-size: .98rem; line-height: 1.58; }
-    .product-copy > p strong { color: var(--ink); }
+    .product-copy > p strong { color: var(--ink); font-weight: 650; }
     .feature-list { display: grid; gap: 8px; margin-top: 25px; padding: 0; list-style: none; }
-    .feature-list li { display: grid; grid-template-columns: 32px 1fr; gap: 10px; align-items: center; min-height: 56px; border-radius: 13px; padding: 12px 14px; background: var(--ink); color: #fffdf8; }
-    .feature-list .feature-index { display: block; color: var(--orange); font-size: .63rem; font-weight: 900; letter-spacing: .09em; }
+    .feature-list li { display: grid; grid-template-columns: 32px 1fr; gap: 10px; align-items: center; min-height: 54px; border: 1px solid var(--line); border-radius: var(--radius-md); padding: 11px 14px; background: var(--paper); color: var(--ink); }
+    .feature-list .feature-index { display: block; color: var(--orange); font-size: .62rem; font-weight: 700; letter-spacing: .08em; }
     .homes .feature-list .feature-index { color: var(--teal); }
-    .feature-list strong { display: block; font-size: .88rem; line-height: 1.25; }
+    .feature-list strong { display: block; font-size: .86rem; font-weight: 600; line-height: 1.3; }
     .product-link { display: inline-flex; align-items: center; gap: 8px; margin-top: 25px; border-bottom: 1px solid currentColor; padding-bottom: 5px; font-size: .82rem; font-weight: 850; }
     .commerce .product-link { color: #bd4216; }
     .homes .product-link { color: #087c72; }
     .product-link:hover { gap: 12px; }
 
-    .product-visual { overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--paper-light); box-shadow: 0 20px 50px rgba(39, 37, 32, .09); }
+    .product-visual { overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--paper-light); box-shadow: var(--neo-shadow-md); }
     .product-visual img { width: 100%; height: auto; object-fit: contain; }
 
-    .footer { display: flex; align-items: center; justify-content: space-between; gap: 28px; padding: 28px 0 34px; color: #66655f; font-size: .77rem; }
+    .footer { display: flex; align-items: center; justify-content: space-between; gap: 28px; border-top: 1px solid var(--line); padding: 32px 0 36px; color: var(--muted); font-size: .75rem; }
     .footer-brand { display: flex; align-items: center; gap: 12px; color: var(--ink); font-weight: 820; }
     .footer-brand img { width: 28px; height: 28px; object-fit: contain; }
     .footer-nav { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 17px; }
@@ -151,7 +150,6 @@
 
     @media (max-width: 760px) {
       :root { --gutter: 22px; }
-      .site-frame { width: min(calc(100% - 14px), var(--max)); margin: 7px auto; border-radius: 25px; }
       .nav { min-height: 76px; }
       .brand-link img { width: 38px; height: 38px; }
       .nav-links { display: none; }
@@ -171,7 +169,6 @@
 
     @media (max-width: 460px) {
       :root { --gutter: 18px; }
-      .site-frame { width: calc(100% - 10px); margin: 5px auto; border-radius: 22px; }
       .hero { padding-top: 32px; }
       .hero h1 { font-size: clamp(3.1rem, 14vw, 3.65rem); letter-spacing: -.069em; line-height: .9; }
       .hero-lede { font-size: .95rem; }
@@ -195,12 +192,12 @@
     }
   </style>
 </head>
-<body>
+<body class="neo-web neo-grid-canvas">
   <a class="skip-link" href="#main-content">Skip to content</a>
   <div class="site-frame">
     <header class="shell">
       <nav class="nav" aria-label="Neo navigation">
-        <a class="brand-link" href="__NEO_PARENT_SITE_URL__" aria-label="Neo home"><img src="/assets/brand/neo/neo-mark.png" alt="Neo"></a>
+        <a class="brand-link neo-web-lockup" href="__NEO_PARENT_SITE_URL__" aria-label="Neo home"><img src="/assets/brand/neo/neo-mark.png" alt=""><span>Neo</span></a>
         <div class="nav-links">
           <a href="#how-neo-works">How Neo works</a>
           <a href="__NEO_COMMERCE_SITE_URL__">Neo Commerce</a>
@@ -214,11 +211,11 @@
     <main id="main-content">
       <section class="hero shell" aria-labelledby="hero-title">
         <div class="hero-copy">
-          <h1 id="hero-title"><span>One conversation.</span><span>Whatever you</span><span>need.</span></h1>
-          <p class="hero-lede"><strong>Use Neo mainly on WhatsApp.</strong> Tell Neo what you want to buy or the kind of home you need. Neo gives you the next step.</p>
+          <h1 id="hero-title"><span>One conversation.</span><span>Products or homes.</span></h1>
+          <p class="hero-lede">Tell Neo what you need on WhatsApp. Get a clear next step.</p>
           <div class="hero-actions">
-            <a class="button commerce" href="__NEO_COMMERCE_SITE_URL__">Explore Neo Commerce <span class="arrow" aria-hidden="true">↗</span></a>
-            <a class="button homes" href="__NEO_HOMES_SITE_URL__">Explore Neo Homes <span class="arrow" aria-hidden="true">↗</span></a>
+            <a class="button commerce" href="__NEO_COMMERCE_SITE_URL__">Shop or sell <span class="arrow" aria-hidden="true">↗</span></a>
+            <a class="button homes" href="__NEO_HOMES_SITE_URL__">Find a home <span class="arrow" aria-hidden="true">↗</span></a>
           </div>
         </div>
 
@@ -232,17 +229,35 @@
         </figure>
       </section>
 
-      <aside class="channel-note shell" aria-label="How people use Neo">
-        <img src="/assets/brand/neo/neo-mark.png" alt="">
-        <p><strong>Most Neo journeys happen in WhatsApp.</strong> A web page opens only when the task needs more room.</p>
-      </aside>
+      <div class="neo-motion-rail" aria-hidden="true"><div class="neo-motion-track"><span>Ask Neo</span><i></i><span>Shop</span><i></i><span>Sell</span><i></i><span>Find a home</span><i></i><span>Ask Neo</span><i></i><span>Shop</span><i></i><span>Sell</span><i></i><span>Find a home</span><i></i></div></div>
+
+      <section id="neo-motion" class="neo-motion-story" data-neo-motion data-motion-theme="neo" aria-labelledby="neo-motion-title">
+        <div class="neo-motion-pin">
+          <div class="neo-motion-copy">
+            <p class="neo-motion-kicker">Scroll the conversation</p>
+            <h2 id="neo-motion-title">Ask. Watch Neo move.</h2>
+            <div class="neo-motion-steps" aria-label="Conversation stages">
+              <span class="neo-motion-step">Ask</span>
+              <span class="neo-motion-step">Neo routes it</span>
+              <span class="neo-motion-step">Take the next step</span>
+            </div>
+          </div>
+          <figure class="neo-motion-stage">
+            <img class="neo-motion-scene" src="/assets/landing/neo-conversation-hero-v3.jpg" width="1600" height="900" alt="A phone connects a product request and a home search to useful next steps." loading="lazy" decoding="async">
+            <span class="neo-motion-focus" aria-hidden="true"></span>
+            <span class="neo-motion-bubble neo-motion-bubble--start">I need something.</span>
+            <span class="neo-motion-bubble neo-motion-bubble--middle">Neo is finding the right path</span>
+            <span class="neo-motion-result"><img src="/assets/landing/neo-conversation-hero-v3-800.jpg" alt=""><span><strong>Products or homes</strong><span>One clear next step</span></span></span>
+          </figure>
+          <span class="neo-motion-progress" aria-hidden="true"></span>
+        </div>
+      </section>
 
       <section id="products" class="shell" aria-labelledby="products-title">
         <div class="products-intro">
           <p class="section-kicker">Neo products</p>
           <div>
-            <h2 id="products-title">Shop or find a home.</h2>
-            <p>Choose the product that fits what you need.</p>
+            <h2 id="products-title">Choose a Neo product.</h2>
           </div>
         </div>
       </section>
@@ -250,14 +265,14 @@
       <article class="product-section commerce" aria-labelledby="commerce-title">
         <div class="product-layout shell">
           <div class="product-copy">
-            <img class="product-logo" src="/assets/brand/commerce/neo-commerce-logo.png" alt="Neo Commerce">
+            <div class="product-logo neo-web-lockup" aria-label="Neo Commerce"><img src="/assets/brand/neo/neo-mark.png" alt=""><span>Neo <small>Commerce</small></span></div>
             <p class="product-kicker">Buyers and sellers</p>
-            <h2 id="commerce-title">Shop and manage orders on WhatsApp.</h2>
-            <p>Buyers find products and follow orders. Sellers manage products, stock and orders.</p>
+            <h2 id="commerce-title">Shop and sell on WhatsApp.</h2>
+            <p>Find products. Manage orders.</p>
             <ul class="feature-list" aria-label="Neo Commerce capabilities">
-              <li><span class="feature-index">01</span><strong>Find products and check sellers</strong></li>
-              <li><span class="feature-index">02</span><strong>Confirm payment, track orders and get help</strong></li>
-              <li><span class="feature-index">03</span><strong>Manage products, stock and orders</strong></li>
+              <li><span class="feature-index">01</span><strong>Find products</strong></li>
+              <li><span class="feature-index">02</span><strong>Track orders</strong></li>
+              <li><span class="feature-index">03</span><strong>Run your shop</strong></li>
             </ul>
             <a class="product-link" href="__NEO_COMMERCE_SITE_URL__">Explore Neo Commerce <span class="arrow" aria-hidden="true">↗</span></a>
           </div>
@@ -274,14 +289,14 @@
       <article class="product-section homes" aria-labelledby="homes-title">
         <div class="product-layout shell">
           <div class="product-copy">
-            <img class="product-logo" src="/assets/brand/homes/neo-homes-logo.png" alt="Neo Homes">
+            <div class="product-logo neo-web-lockup" aria-label="Neo Homes"><img src="/assets/brand/neo/neo-mark.png" alt=""><span>Neo <small>Homes</small></span></div>
             <p class="product-kicker">Home seekers and listers</p>
-            <h2 id="homes-title">Find a home without sharing too much.</h2>
-            <p>Share the area, home type and budget. See relevant homes and connect when both people agree.</p>
+            <h2 id="homes-title">Find a home privately.</h2>
+            <p>See relevant homes. Connect by consent.</p>
             <ul class="feature-list" aria-label="Neo Homes capabilities">
-              <li><span class="feature-index">01</span><strong>Share area, home type and budget</strong></li>
-              <li><span class="feature-index">02</span><strong>See relevant homes and show interest</strong></li>
-              <li><span class="feature-index">03</span><strong>Connect only when both people agree</strong></li>
+              <li><span class="feature-index">01</span><strong>Share what you need</strong></li>
+              <li><span class="feature-index">02</span><strong>See relevant homes</strong></li>
+              <li><span class="feature-index">03</span><strong>Connect privately</strong></li>
             </ul>
             <a class="product-link" href="__NEO_HOMES_SITE_URL__">Explore Neo Homes <span class="arrow" aria-hidden="true">↗</span></a>
           </div>
