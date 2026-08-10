@@ -3509,7 +3509,8 @@ test("native catalog cart stages address and quote until its one-time action is 
 
     const completed = await ingest({ eventId: "native-confirm", providerMessageId: "native-confirm", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: confirmationId });
     assert.equal(completed.session.state, "buyer_order_payment_pending");
-    assert.match(completed.outboundMessage?.body ?? "", /Order NEO-.* is awaiting payment/i);
+    assert.match(completed.outboundMessage?.body ?? "", /Black Leather Loafer is awaiting payment/i);
+    assert.doesNotMatch(completed.outboundMessage?.body ?? "", /NEO-/i);
     assert.match(completed.outboundMessage?.body ?? "", /preparing a temporary bank-transfer account/i);
     assert.match(completed.outboundMessage?.body ?? "", /order will be confirmed after the provider confirms payment/i);
     assert.doesNotMatch(completed.outboundMessage?.body ?? "", /order .* is now confirmed|order .* has been confirmed|processed successfully/i);
@@ -4120,7 +4121,8 @@ test("confirmed checkout queues real-provider initialization even when direct de
     assert.equal(providerCalls, 0);
     assert.ok(confirmed.order && confirmed.payment);
     assert.match(confirmed.payment.providerReference, /^outbox:/);
-    assert.match(confirmed.outboundMessage?.body ?? "", /Order NEO-.* is awaiting payment/i);
+    assert.match(confirmed.outboundMessage?.body ?? "", /Safety Loafer is awaiting payment/i);
+    assert.doesNotMatch(confirmed.outboundMessage?.body ?? "", /NEO-/i);
     assert.match(confirmed.outboundMessage?.body ?? "", /preparing a temporary bank-transfer account/i);
     assert.match(confirmed.outboundMessage?.body ?? "", /order will be confirmed after the provider confirms payment/i);
     assert.doesNotMatch(confirmed.outboundMessage?.body ?? "", /order .* is now confirmed|processed successfully/i);
@@ -5969,8 +5971,8 @@ test("confirmed mock payment webhook sends WhatsApp confirmation", async () => {
     assert.equal(confirmed.payment.status, "confirmed");
     assert.equal(confirmed.order.status, "paid");
     assert.match(confirmed.outboundMessage?.body ?? "", /Payment confirmed/);
-    assert.match(confirmed.outboundMessage?.body ?? "", /Your order .* is now confirmed/i);
-    assert.match(confirmed.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
+    assert.match(confirmed.outboundMessage?.body ?? "", /Lagos Glow Wig is now confirmed/i);
+    assert.doesNotMatch(confirmed.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
     const confirmationButtons = (confirmed.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
     assert.deepEqual(confirmationButtons.map((button) => button.title), ["Track order", "Shop products"]);
     assert.equal(confirmationButtons[0]?.id, `Track order ${confirmed.order.orderNumber}`);

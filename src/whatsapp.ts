@@ -177,6 +177,7 @@ import {
   createOrderFromVariant,
   getBuyerCart,
   getOrder,
+  orderDisplayName,
   ordersForMerchant,
   replaceActiveBuyerCart,
   requestOrderRefundByBuyer,
@@ -9315,8 +9316,9 @@ function hasActiveGreetingWorkflow(session: ChatSessionRecord, metadata: ChatMet
 
 function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: ChatMetadata): WhatsAppOutboundMessageContent {
   const discovery = metadata.buyerDiscovery;
+  const selectedTitle = discovery?.recommendations?.find((item) => item.variantId === discovery.selectedVariantId)?.title;
   const body = session.state === "buyer_order_payment_pending" && discovery?.orderNumber
-    ? `Welcome back. Order ${discovery.orderNumber} is awaiting payment.`
+    ? `Welcome back. ${selectedTitle ?? "Your order"} is awaiting payment.`
     : discovery?.query
       ? `Welcome back. You were looking for ${discovery.query}. Current results will be refreshed before you continue.`
       : "Welcome back. Your unfinished shopping task is still available and will be refreshed before you continue.";
@@ -14032,8 +14034,7 @@ async function sellerOrderActionBody(db: AppDatabase, order: OrderRecord, action
 }
 
 function sellerOrderName(order: OrderRecord): string {
-  const firstItem = order.items[0]?.titleSnapshot?.trim() || "Order item";
-  return order.items.length > 1 ? `${firstItem} +${order.items.length - 1} more` : firstItem;
+  return orderDisplayName(order);
 }
 
 function sellerOrderActionLabel(action: SellerOrderActionIntent): string {
@@ -14336,7 +14337,7 @@ function paymentInstructionMessage(recommendation: BuyerRecommendation, order: O
 }
 
 function paymentInitializationQueuedMessage(order: OrderRecord): WhatsAppOutboundMessageContent {
-  return `Order ${order.orderNumber} is awaiting payment. Neo is preparing a temporary bank-transfer account through the selected provider. We will send the verified account and exact amount here; do not pay any account sent elsewhere. Your order will be confirmed after the provider confirms payment.`;
+  return `${orderDisplayName(order)} is awaiting payment. Neo is preparing a temporary bank-transfer account through the selected provider. We will send the verified account and exact amount here; do not pay any account sent elsewhere. Your order will be confirmed after the provider confirms payment.`;
 }
 
 function repeatPaymentInstructionMessage(order: OrderRecord, payment: PaymentRecord): WhatsAppOutboundMessageContent {
@@ -15006,20 +15007,21 @@ function paymentExpiry(now: string): string {
 }
 
 function paymentInstructionBody(recommendation: BuyerRecommendation, order: OrderRecord, payment: PaymentRecord, expiresAt: string): string {
+  const displayName = orderDisplayName(order);
   if (payment.checkoutUrl) {
     return [
-      `Order ${order.orderNumber} is awaiting payment.`,
+      `${displayName} is awaiting payment.`,
       `We’re waiting for your payment of ${formatNaira(payment.amount)}.`,
-      `Checkout: ${order.orderNumber}. ${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
+      `${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
       `Pay through Neo's secure checkout before ${formatPaymentExpiry(expiresAt)}.`,
       `Reference: ${payment.neoReference}. We'll confirm your payment and order here once the provider verifies it.`,
     ].join("\n");
   }
 
   return [
-    `Order ${order.orderNumber} is awaiting payment.`,
+    `${displayName} is awaiting payment.`,
     `We’re waiting for your payment of ${formatNaira(payment.amount)}.`,
-    `Checkout: ${order.orderNumber}. ${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
+    `${recommendation.title} from ${shopTrustLabel(recommendation)}.`,
     `Pay by bank transfer before ${formatPaymentExpiry(expiresAt)}.`,
     `Bank: ${payment.bankName ?? "Neo collections"}. Account: ${payment.virtualAccountNumber ?? payment.providerReference}. Name: ${payment.accountName ?? "Neo"}.`,
     `Use reference ${payment.neoReference}. We'll confirm your payment and order here once the provider verifies it.`,
@@ -15027,23 +15029,25 @@ function paymentInstructionBody(recommendation: BuyerRecommendation, order: Orde
 }
 
 function repeatPaymentInstructionBody(order: OrderRecord, payment: PaymentRecord): string {
+  const displayName = orderDisplayName(order);
   if (payment.checkoutUrl) {
     return [
       `We’re waiting for your payment of ${formatNaira(payment.amount)}.`,
-      `Order: ${order.orderNumber}. Pay through Neo's secure checkout.`,
+      `${displayName}. Pay through Neo's secure checkout.`,
       `Use reference ${payment.neoReference}.`,
     ].join("\n");
   }
 
   return [
     `We’re waiting for your payment of ${formatNaira(payment.amount)}.`,
-    `Order: ${order.orderNumber}. Pay to ${payment.bankName ?? "Neo collections"} ${payment.virtualAccountNumber ?? payment.providerReference}.`,
+    `${displayName}. Pay to ${payment.bankName ?? "Neo collections"} ${payment.virtualAccountNumber ?? payment.providerReference}.`,
     `Use reference ${payment.neoReference}.`,
   ].join("\n");
 }
 
 function paymentConfirmationBody(order: OrderRecord, payment: PaymentRecord): string {
-  return `Payment confirmed. We received ${formatNaira(payment.amount)} for checkout ${order.orderNumber}.\nYour order ${order.orderNumber} is now confirmed. We’ll update you when the seller accepts it.`;
+  const displayName = orderDisplayName(order);
+  return `Payment confirmed. We received ${formatNaira(payment.amount)} for ${displayName}.\n${displayName} is now confirmed. We’ll update you when the seller accepts it.`;
 }
 
 function sellerPaymentConfirmationBody(order: OrderRecord, payment: PaymentRecord): string {

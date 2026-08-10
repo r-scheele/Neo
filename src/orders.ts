@@ -154,6 +154,11 @@ export type OrderRecord = {
   items: OrderItemRecord[];
 };
 
+export function orderDisplayName(order: Pick<OrderRecord, "items">): string {
+  const firstItem = order.items[0]?.titleSnapshot?.trim() || "Your order";
+  return order.items.length > 1 ? `${firstItem} +${order.items.length - 1} more` : firstItem;
+}
+
 export type OrderPaymentSnapshot = { id: string; status: PaymentStatus };
 
 type LinkedPayoutRow = { id: string; payment_id: string | null; status: string };
