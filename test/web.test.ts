@@ -10,6 +10,7 @@ import { auditLogsForEntity } from "../src/audit";
 import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../src/admin-auth";
 import { createProduct, createProductVariant, getProduct, getProductVariant, getPublicProductPage, getPublicStorefront, hideProduct, publishProduct } from "../src/catalog";
 import {
+  addressForUser,
   createAddress,
   createMerchant,
   createStore,
@@ -1008,7 +1009,7 @@ test("order tracking page renders payment status, shipment milestones, and Whats
     assert.ok(trackingPage);
     const html = renderOrderTrackingPage(trackingPage);
 
-    assert.match(html, new RegExp(checkout.order.orderNumber));
+    assert.match(html, new RegExp(checkout.order.items[0]!.titleSnapshot));
     assert.match(html, /Payment confirmed/);
     assert.match(html, /Package is moving through Lagos/);
     assert.match(html, /Tracking NEO-MOCK-/);
@@ -1050,10 +1051,48 @@ test("seller dashboard page renders shell and onboarding progress", async () => 
     assert.match(html, /Neo Seller/);
     assert.match(html, /Ada Beauty Store/);
     assert.match(html, /Onboarding checklist/);
-    assert.match(html, /4 of 5 complete/);
+    assert.match(html, /5 of 6 complete/);
+    assert.match(html, /Courier handoff/);
     assert.match(html, /Payout setup/);
     assert.equal(html.match(/class="current"/g)?.length, 1);
     assert.match(html, /href="\/seller\/payout-account"/);
+  });
+});
+
+test("seller saves a private courier handoff point without changing buyer delivery addresses", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = await createStoreFixture(db);
+    const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
+    assert.ok(owner);
+    const merchant = await merchantForOwner(db, owner.id);
+    assert.ok(merchant);
+    await db.execute("UPDATE merchants SET pickup_address_id = NULL WHERE id = $1", [merchant.id]);
+    const buyerAddress = await createAddress(db, { userId: owner.id, label: "My delivery address", recipientName: "Seller Buying", phoneNumber: owner.phoneNumber, line1: "9 Buyer Close", city: "Abuja", state: "FCT" });
+    const server = createAppServer({ db, env: testEnv });
+    try {
+      const baseUrl = await listen(server);
+      const cookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
+      const initial = await fetch(`${baseUrl}/seller/handoff`, { headers: { cookie } });
+      const initialBody = await initial.text();
+      const csrfToken = extractCsrfToken(initialBody);
+      assert.match(initialBody, /No handoff point yet/);
+      assert.match(initialBody, /never shown as a public shop location/i);
+
+      const saved = await fetch(`${baseUrl}/seller/handoff`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ csrfToken, recipientName: "Warehouse Lead", phoneNumber: fixture.sellerPhone, line1: "22 Rider Collection Road", city: "Ikeja", state: "Lagos", landmark: "Blue gate" }),
+        redirect: "manual",
+      });
+      assert.equal(saved.status, 303);
+      const updated = await getMerchant(db, merchant.id);
+      assert.ok(updated.pickupAddressId);
+      assert.notEqual(updated.pickupAddressId, buyerAddress.id);
+      assert.equal((await addressForUser(db, buyerAddress.id, owner.id))?.line1, "9 Buyer Close");
+      assert.equal((await addressForUser(db, updated.pickupAddressId, owner.id))?.line1, "22 Rider Collection Road");
+    } finally {
+      await close(server);
+    }
   });
 });
 
@@ -1203,9 +1242,11 @@ test("seller order actions quote then confirm dispatch", async () => {
     assert.equal((await getOrder(db, checkout.order.id)).status, "paid");
     const acceptanceToken = sellerOrderAcceptanceToken(page, acceptanceSessionId, acceptanceSecret);
     const acceptanceHtml = renderSellerOrderDetailPage(page, undefined, "csrf", acceptanceToken);
-    assert.match(acceptanceHtml, new RegExp(`Review order ${checkout.order.orderNumber} before accepting it\\.`));
-    assert.match(acceptanceHtml, new RegExp(`Accept order ${checkout.order.orderNumber} and start preparing it\\?`));
+    assert.match(acceptanceHtml, new RegExp(`Review ${checkout.order.items[0]!.titleSnapshot} before accepting it\\.`));
+    assert.match(acceptanceHtml, new RegExp(`Accept ${checkout.order.items[0]!.titleSnapshot} and start preparing it\\?`));
     assert.match(acceptanceHtml, /Confirm acceptance/);
+    assert.match(acceptanceHtml, /Current courier handoff/);
+    assert.match(acceptanceHtml, /Update handoff/);
     assert.match(acceptanceHtml, /Not now/);
     await submitSellerOrderAction(
       db,
@@ -1244,7 +1285,7 @@ test("seller order actions quote then confirm dispatch", async () => {
     const dispatchSecret = "seller-dispatch-secret";
     const dispatchToken = sellerOrderDispatchToken(page, dispatchSessionId, dispatchSecret);
     const dispatchHtml = renderSellerOrderDetailPage(page, undefined, "csrf", undefined, dispatchToken);
-    assert.match(dispatchHtml, new RegExp(`Review the delivery details before dispatching order ${checkout.order.orderNumber}`));
+    assert.match(dispatchHtml, new RegExp(`Review the delivery details before dispatching ${checkout.order.items[0]!.titleSnapshot}`));
     assert.match(dispatchHtml, /Pickup: 12 Beauty Market Road/);
     assert.match(dispatchHtml, /Delivery:/);
     assert.match(dispatchHtml, /Confirm dispatch/);
@@ -1286,6 +1327,26 @@ test("seller order actions quote then confirm dispatch", async () => {
     const html = renderSellerOrderDetailPage((await getSellerOrderDetailPage(db, session, checkout.order.orderNumber))!);
     assert.match(html, /Dispatch has been requested/);
     assert.match(html, /NEO-MOCK-/);
+  });
+});
+
+test("seller cannot accept an order until a private courier handoff point is configured", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
+    const owner = await findUserByPhoneNumber(db, fixture.sellerPhone);
+    assert.ok(owner);
+    const merchant = await merchantForOwner(db, owner.id);
+    assert.ok(merchant);
+    await db.execute("UPDATE merchants SET pickup_address_id = NULL WHERE id = $1", [merchant.id]);
+    const currentMerchant = await getMerchant(db, merchant.id);
+    const page = await getSellerOrderDetailPage(db, { merchant: currentMerchant, user: owner }, checkout.order.orderNumber);
+    assert.ok(page);
+
+    const html = renderSellerOrderDetailPage(page, undefined, "csrf");
+    assert.match(html, /Add a private courier handoff point before accepting this order/);
+    assert.match(html, /href="\/seller\/handoff"/);
+    assert.throws(() => sellerOrderAcceptanceToken(page, "session", "secret"), /private courier handoff point/i);
+    assert.equal((await getOrder(db, checkout.order.id)).status, "paid");
   });
 });
 
@@ -2525,7 +2586,7 @@ test("seller orders inbox processes a paid order through the HTTP server", async
       const inboxBody = await inboxResponse.text();
 
       assert.equal(inboxResponse.status, 200);
-      assert.match(inboxBody, new RegExp(checkout.order.orderNumber));
+      assert.match(inboxBody, new RegExp(checkout.order.items[0]!.titleSnapshot));
       assert.match(inboxBody, /View detail/);
       assert.doesNotMatch(inboxBody, /Accept order|Confirm acceptance/);
       const detailReview = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { headers: { cookie } });
@@ -2543,8 +2604,10 @@ test("seller orders inbox processes a paid order through the HTTP server", async
       const acceptanceToken = acceptanceBody.match(/name="acceptanceToken" value="([^"]+)"/)?.[1];
       assert.equal(acceptanceReview.status, 200);
       assert.ok(acceptanceToken);
-      assert.match(acceptanceBody, new RegExp(`Accept order ${checkout.order.orderNumber} and start preparing it\\?`));
+      assert.match(acceptanceBody, new RegExp(`Accept ${checkout.order.items[0]!.titleSnapshot} and start preparing it\\?`));
       assert.match(acceptanceBody, /Confirm acceptance/);
+      assert.match(acceptanceBody, /Current courier handoff/);
+      assert.match(acceptanceBody, /Update handoff/);
       assert.match(acceptanceBody, /Not now/);
       assert.equal((await getOrder(db, checkout.order.id)).status, "paid");
 
@@ -2564,7 +2627,7 @@ test("seller orders inbox processes a paid order through the HTTP server", async
       });
       assert.equal(preparing.status, 303);
       const preparingBody = await (await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { headers: { cookie } })).text();
-      assert.match(preparingBody, new RegExp(`Order ${checkout.order.orderNumber} is being prepared\. Mark it ready only when it is packed\.`));
+      assert.match(preparingBody, new RegExp(`${checkout.order.items[0]!.titleSnapshot} is being prepared\. Mark it ready only when it is packed\.`));
       assert.match(preparingBody, /Fulfilment progress/);
       assert.match(preparingBody, /value="mark_ready"/);
       assert.doesNotMatch(preparingBody, /value="confirm_dispatch"/);
@@ -2587,7 +2650,7 @@ test("seller orders inbox processes a paid order through the HTTP server", async
       const dispatchReviewBody = await dispatchReview.text();
       const dispatchToken = dispatchReviewBody.match(/name="dispatchToken" value="([^"]+)"/)?.[1];
       assert.ok(dispatchToken);
-      assert.match(dispatchReviewBody, new RegExp(`Review the delivery details before dispatching order ${checkout.order.orderNumber}`));
+      assert.match(dispatchReviewBody, new RegExp(`Review the delivery details before dispatching ${checkout.order.items[0]!.titleSnapshot}`));
       assert.match(dispatchReviewBody, /Pickup:/);
       assert.match(dispatchReviewBody, /Delivery:/);
       const unprotectedDispatch = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, {

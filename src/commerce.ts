@@ -43,6 +43,24 @@ type MerchantRow = {
   updated_at: string;
 };
 
+type AddressRow = {
+  id: string;
+  user_id: string;
+  label: string | null;
+  recipient_name: string;
+  phone_number: string;
+  line_1: string;
+  line_2: string | null;
+  city: string;
+  state: string;
+  country: string;
+  landmark: string | null;
+  delivery_instructions: string | null;
+  preferred_delivery_window: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 type StoreRow = {
   id: string;
   merchant_id: string;
@@ -186,6 +204,78 @@ export async function createAddress(
   );
 
   return { id, userId: input.userId, createdAt: now, updatedAt: now };
+}
+
+export type AddressRecord = {
+  id: string;
+  userId: string;
+  label?: string;
+  recipientName: string;
+  phoneNumber: string;
+  line1: string;
+  line2?: string;
+  city: string;
+  state: string;
+  country: string;
+  landmark?: string;
+  deliveryInstructions?: string;
+  preferredDeliveryWindow?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export async function addressForUser(db: AppDatabase, addressId: string, userId: string): Promise<AddressRecord | undefined> {
+  const row = await db.queryOne<AddressRow>("SELECT * FROM addresses WHERE id = $1 AND user_id = $2", [required(addressId, "Address id"), required(userId, "Address owner")]);
+  return row ? mapAddress(row) : undefined;
+}
+
+export async function setMerchantPickupAddress(
+  db: AppDatabase,
+  input: {
+    actorUserId: string;
+    merchantId: string;
+    recipientName: string;
+    phoneNumber: string;
+    line1: string;
+    line2?: string;
+    city: string;
+    state: string;
+    country?: string;
+    landmark?: string;
+    deliveryInstructions?: string;
+  },
+): Promise<{ merchant: MerchantRecord; address: AddressRecord }> {
+  return await db.transaction(async (transaction) => {
+    const before = await getMerchant(transaction, input.merchantId);
+    if (before.ownerUserId !== input.actorUserId) throw new Error("Only the shop owner can change its private courier handoff point.");
+    const created = await createAddress(transaction, {
+      userId: input.actorUserId,
+      label: "Private courier handoff",
+      recipientName: input.recipientName,
+      phoneNumber: input.phoneNumber,
+      line1: input.line1,
+      line2: input.line2,
+      city: input.city,
+      state: input.state,
+      country: input.country,
+      landmark: input.landmark,
+      deliveryInstructions: input.deliveryInstructions,
+    });
+    const now = new Date().toISOString();
+    await transaction.execute("UPDATE merchants SET pickup_address_id = $1, updated_at = $2 WHERE id = $3 AND owner_user_id = $4", [created.id, now, before.id, input.actorUserId]);
+    const after = await getMerchant(transaction, before.id);
+    await insertAuditLogAsync(transaction, {
+      actor: { actorType: "user", actorId: input.actorUserId },
+      action: "merchant.private_handoff_updated",
+      entityType: "merchant",
+      entityId: before.id,
+      before: { pickupAddressConfigured: Boolean(before.pickupAddressId) },
+      after: { pickupAddressConfigured: true },
+    });
+    const address = await addressForUser(transaction, created.id, input.actorUserId);
+    if (!address) throw new Error("The private courier handoff point could not be saved.");
+    return { merchant: after, address };
+  });
 }
 
 export async function createMerchant(
@@ -387,6 +477,26 @@ function mapUser(row: UserRow): UserRecord {
     name: row.name,
     roles: normalizeRoles(JSON.parse(row.roles_json) as string[]),
     defaultLocation: row.default_location ?? undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapAddress(row: AddressRow): AddressRecord {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    label: row.label ?? undefined,
+    recipientName: row.recipient_name,
+    phoneNumber: row.phone_number,
+    line1: row.line_1,
+    line2: row.line_2 ?? undefined,
+    city: row.city,
+    state: row.state,
+    country: row.country,
+    landmark: row.landmark ?? undefined,
+    deliveryInstructions: row.delivery_instructions ?? undefined,
+    preferredDeliveryWindow: row.preferred_delivery_window ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

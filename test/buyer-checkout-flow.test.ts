@@ -45,6 +45,41 @@ test("buyer_checkout acknowledges a Meta client-error notification without readi
   assert.deepEqual(response, { data: { acknowledged: true } });
 });
 
+test("buyer_checkout keeps the cart and entered delivery address when the seller has not set a private handoff point", async () => {
+  await withCheckoutDb(async (db) => {
+    const [fixture] = await createMultiShopFixtures(db, { shopNames: ["Mobile Seller"], productsPerShop: 1 });
+    await db.execute("UPDATE merchants SET pickup_address_id = NULL WHERE id = $1", [fixture!.merchant.id]);
+    const buyer = await createBuyerSession(db, "Mobile Seller product");
+    const launch = await createBuyerCheckoutFlowSession(db, {
+      actorUserId: buyer.session.userId!,
+      chatSessionId: buyer.session.id,
+      query: fixture!.products[0]!.title,
+      checkoutItems: [{ productVariantId: fixture!.variants[0]!.id, quantity: 1 }],
+      tokenSecret: TOKEN_SECRET,
+    });
+
+    const response = await processBuyerCheckoutFlowRequest(db, {
+      request: {
+        version: "3.0",
+        action: "data_exchange",
+        screen: "ADDRESS_ENTRY",
+        flow_token: launch.flowToken,
+        data: { recipient_name: "Seller Buying Too", line1: "63 Berry Street", city: "Abuja", state: "FCT", country: "Nigeria", delivery_window: "earliest_available" },
+      },
+      tokenSecret: TOKEN_SECRET,
+      logisticsProvider: mockLogisticsProvider,
+    });
+
+    assert.equal(response.screen, "ADDRESS_ENTRY");
+    assert.equal(response.data.recipient_name, "Seller Buying Too");
+    assert.equal(response.data.line1, "63 Berry Street");
+    assert.match(String(response.data.checkout_error), /seller has not confirmed a private courier handoff point/i);
+    assert.match(String(response.data.checkout_error), /cart and delivery details are saved/i);
+    assert.deepEqual(await commerceWriteCounts(db), { carts: 0, orders: 0, payments: 0, pendingActions: 0, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
+    assert.equal((await getBuyerCheckoutFlowSession(db, launch.session.id)).currentScreen, "ADDRESS_ENTRY");
+  });
+});
+
 test("buyer_checkout opens twelve cross-seller offers, compares up to three, shows grounded detail, and locks one seller without commerce writes", async () => {
   await withCheckoutDb(async (db) => {
     const fixtures = await createMultiShopFixtures(db, {

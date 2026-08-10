@@ -15,6 +15,7 @@ import {
 } from "./catalog";
 import {
   addUserRole,
+  addressForUser,
   createAddress,
   createMerchant,
   createStore,
@@ -410,6 +411,7 @@ type SellerOrdersMetadata = {
     orderId: string;
     orderNumber: string;
     expectedStatus: "paid";
+    pickupAddressId: string;
   };
   dispatchConfirmation?: {
     token: string;
@@ -1433,6 +1435,7 @@ export async function ingestWhatsAppWebhook(
   const returnLaterCloseRequested = isReturnLaterCloseRequest(event.body);
   const categoryBrowseRequested = isExplicitCategoryBrowseRequest(event.body ?? "");
   const sellerEntryRequested = isSellerEntryRequest(event.body);
+  const sellerHandoffRequested = isSellerHandoffRequest(event.body);
   const activeShopNameChange = existingSession
     ? ["shop_name", "shop_name_confirm"].includes(activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now).sellerRegistration?.step ?? "")
     : false;
@@ -1462,7 +1465,7 @@ export async function ingestWhatsAppWebhook(
     planned = groundForwardedSellerProductPlan();
   } else if (categoryBrowseRequested) {
     planned = groundCategoryBrowsePlan(planningSession);
-  } else if (sellerEntryRequested) {
+  } else if (sellerEntryRequested || sellerHandoffRequested) {
     planned = groundSellerEntryPlan(planningSession);
   } else if (activeShopNameChange || event.catalogOrder) {
     planned = activeShopNameChange ? groundSellerEntryPlan(planningSession) : groundGreetingPlan(planningSession);
@@ -3117,6 +3120,7 @@ export async function ingestWhatsAppWebhook(
             user,
             body: sellerForwardedMetaReference ? "Connect Existing Shop" : event.body,
             provider,
+            handoffRequest: sellerHandoffRequested,
             verificationRequest: sellerProtectedHandoffAction,
             verificationConsentMissing: verificationFlowWithoutConsent,
             sensitiveIdentityMessage: hasSensitiveIdentityEvent(event),
@@ -4322,6 +4326,7 @@ async function advanceSellerOrders(
       const bindingIsCurrent = acceptance.orderId === order.id
         && acceptance.orderNumber === order.orderNumber
         && acceptance.expectedStatus === order.status
+        && acceptance.pickupAddressId === merchant.pickupAddressId
         && nextAction?.intent === "confirm_stock";
       if (!bindingIsCurrent) {
         return sellerOrderSelectedReply(
@@ -4335,6 +4340,22 @@ async function advanceSellerOrders(
       if (isBoundSellerOrderAcceptanceCancellation(answer, acceptance)) {
         return sellerOrderSelectedReply(db, input, merchant, order, "Not accepted. The order is still waiting for your decision.");
       }
+      if (answer.trim().toLowerCase() === "update handoff") {
+        const challenge = await createSellerAuthChallenge(db, input.user.phoneNumber);
+        const { acceptanceConfirmation: _acceptanceConfirmation, ...withoutAcceptance } = existing;
+        return {
+          sellerOrders: withoutAcceptance,
+          state: "seller_order_handoff_update",
+          outboundMessage: await insertOrderContextMessage(db, input, order, securePageMessage(
+            `Current acceptance review for ${sellerOrderName(order)} is paused. Update the private courier handoff point, then return and choose Accept order again so Neo can show the current point before confirmation.`,
+            "Update handoff",
+            sellerVerifyPath(challenge, { returnTo: "/seller/handoff" }),
+            input.appUrl,
+          )),
+          merchant,
+          order,
+        };
+      }
       if (isBoundSellerOrderAcceptanceConfirmation(answer, acceptance)) {
         action = "confirm_stock";
       } else {
@@ -4345,18 +4366,39 @@ async function advanceSellerOrders(
             db,
             input,
             order,
-            sellerOrderAcceptanceConfirmationMessage(order, acceptance.token, "Use Confirm acceptance or Not now below. Nothing was accepted."),
+            await sellerOrderAcceptanceConfirmationMessage(db, merchant, order, acceptance.token, "Use Confirm acceptance, Update handoff, or Not now below. Nothing was accepted."),
           ),
           merchant,
           order,
         };
       }
     } else if (action === "confirm_stock" && nextAction?.intent === "confirm_stock") {
+      if (!merchant.pickupAddressId) {
+        const challenge = await createSellerAuthChallenge(db, input.user.phoneNumber);
+        return {
+          sellerOrders: existing,
+          state: "seller_order_handoff_required",
+          outboundMessage: await insertOrderContextMessage(
+            db,
+            input,
+            order,
+            securePageMessage(
+              `Before accepting ${sellerOrderName(order)}, add a private courier handoff point. It can be a home, workspace, warehouse, agreed rider pickup point, or drop-off point. Buyers will not see it as a public shop address.`,
+              "Add handoff point",
+              sellerVerifyPath(challenge, { returnTo: "/seller/handoff" }),
+              input.appUrl,
+            ),
+          ),
+          merchant,
+          order,
+        };
+      }
       const acceptanceConfirmation: NonNullable<SellerOrdersMetadata["acceptanceConfirmation"]> = {
         token: randomUUID(),
         orderId: order.id,
         orderNumber: order.orderNumber,
         expectedStatus: "paid",
+        pickupAddressId: merchant.pickupAddressId,
       };
       return {
         sellerOrders: { ...existing, acceptanceConfirmation },
@@ -4365,7 +4407,7 @@ async function advanceSellerOrders(
           db,
           input,
           order,
-          sellerOrderAcceptanceConfirmationMessage(order, acceptanceConfirmation.token),
+          await sellerOrderAcceptanceConfirmationMessage(db, merchant, order, acceptanceConfirmation.token),
         ),
         merchant,
         order,
@@ -4513,6 +4555,7 @@ async function sellerOrderReadReply(
       && acceptanceConfirmation.orderId === context.detail.orderId
       && acceptanceConfirmation.orderNumber === context.detail.orderNumber
       && acceptanceConfirmation.expectedStatus === context.detail.orderStatus
+      && acceptanceConfirmation.pickupAddressId === context.merchant.pickupAddressId
       && context.detail.nextAction === "confirm_stock"
       && context.order);
     const dispatchConfirmation = input.metadata.sellerOrders?.dispatchConfirmation;
@@ -4548,7 +4591,7 @@ async function sellerOrderReadReply(
         input,
         context.order,
         canResumeAcceptance
-          ? sellerOrderAcceptanceConfirmationMessage(context.order!, acceptanceConfirmation!.token, responseComposition?.body ?? detailBody)
+          ? await sellerOrderAcceptanceConfirmationMessage(db, context.merchant, context.order!, acceptanceConfirmation!.token, responseComposition?.body ?? detailBody)
           : canResumeDispatch
             ? await sellerOrderDispatchConfirmationMessage(db, context.order!, currentQuote!, dispatchConfirmation!.token, responseComposition?.body ?? detailBody)
           : currentBooking && ["pending", "processing", "retry", "reconciling"].includes(currentBooking.status)
@@ -8774,6 +8817,8 @@ async function findOrCreateWhatsAppUser(db: AppDatabase, phoneNumber: string, ro
   const existing = await findUserByPhoneNumber(db, normalizedPhoneNumber);
 
   if (existing) {
+    if (roleContext === "buyer" && !existing.roles.includes("buyer")) return await addUserRole(db, existing.id, "buyer");
+    if (roleContext === "seller" && !existing.roles.includes("merchant_owner") && !existing.roles.includes("merchant_staff")) return await addUserRole(db, existing.id, "merchant_owner");
     return existing;
   }
 
@@ -8791,6 +8836,7 @@ async function advanceSellerRegistration(
     user: UserRecord;
     body: string | undefined;
     provider: WhatsAppProvider;
+    handoffRequest?: boolean;
     verificationRequest?: boolean;
     verificationConsentMissing?: boolean;
     sensitiveIdentityMessage?: boolean;
@@ -8814,6 +8860,23 @@ async function advanceSellerRegistration(
   toolExecution?: ConversationToolExecution;
 }> {
   const existingMerchant = await merchantForOwner(db, input.user.id);
+  if (input.handoffRequest) {
+    const { merchant, store } = await ensureSellerWorkspaceViaTypedAction(db, input.user, new Date(input.now));
+    const challenge = await createSellerAuthChallenge(db, input.user.phoneNumber);
+    const current = merchant.pickupAddressId ? "Review or update your current private courier handoff point." : "Add a private courier handoff point so buyers can get a delivery price.";
+    return {
+      sellerRegistration: { step: "completed", merchantId: merchant.id, storeId: store.id },
+      state: "seller_handoff_setup",
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, securePageMessage(
+        `${current} It can be your home, workspace, warehouse, an agreed rider pickup point, or a drop-off point. Buyers will not see it as a public shop address.`,
+        merchant.pickupAddressId ? "Review handoff" : "Add handoff",
+        sellerVerifyPath(challenge, { returnTo: "/seller/handoff" }),
+        input.appUrl,
+      ), input.now),
+      merchant,
+      store,
+    };
+  }
   if (input.verificationConsentMissing) {
     return {
       sellerRegistration: input.metadata.sellerRegistration ?? { step: "completed" },
@@ -9362,8 +9425,9 @@ async function activeWorkflowGreetingMessage(
         && acceptance.orderId === order.id
         && acceptance.orderNumber === order.orderNumber
         && acceptance.expectedStatus === order.status
+        && acceptance.pickupAddressId === merchant.pickupAddressId
         && nextSellerOrderAction(order, await latestPendingShipmentQuote(db, order.id))?.intent === "confirm_stock") {
-        return sellerOrderAcceptanceConfirmationMessage(order, acceptance.token, input.prefix);
+        return await sellerOrderAcceptanceConfirmationMessage(db, merchant, order, acceptance.token, input.prefix);
       }
       const dispatch = input.metadata.sellerOrders.dispatchConfirmation;
       const quote = await latestPendingShipmentQuote(db, order.id);
@@ -9627,11 +9691,13 @@ function sellerOrdersCheckpoint(data: Record<string, unknown> | undefined, targe
     && confirmation.orderId === checkpoint.selectedOrderId
     && typeof confirmation.orderNumber === "string"
     && confirmation.expectedStatus === "paid"
+    && typeof confirmation.pickupAddressId === "string" && confirmation.pickupAddressId.trim()
       ? {
           token: confirmation.token,
           orderId: confirmation.orderId as string,
           orderNumber: confirmation.orderNumber,
           expectedStatus: "paid" as const,
+          pickupAddressId: confirmation.pickupAddressId,
         }
       : undefined;
   const dispatchValue = checkpoint.dispatchConfirmation;
@@ -9920,6 +9986,11 @@ function isSellerVerificationRequest(body: string | undefined): boolean {
   const value = body?.trim() ?? "";
   return /^(?:verify(?: my)? shop|start verification|verify seller|verify business)$/i.test(value)
     || /\b(?:verified badge|verify|verification)\b[\s\S]*\b(?:shop|store|seller|business)\b|\b(?:shop|store|seller|business)\b[\s\S]*\b(?:verified badge|verify|verification)\b/i.test(value);
+}
+
+function isSellerHandoffRequest(body: string | undefined): boolean {
+  const value = body?.trim() ?? "";
+  return /^(?:add|review|update|change|set)(?: my)? (?:private )?(?:courier )?(?:handoff|pickup)(?: point| address)?$/i.test(value);
 }
 
 function isSellerWorkspaceStatusReadRequest(body: string | undefined): boolean {
@@ -13102,17 +13173,21 @@ async function sellerWorkspaceEntryMessage(
     merchant.verificationStatus === "verified",
     Boolean(merchant.whatsappNumber),
     store.status === "active",
+    Boolean(merchant.pickupAddressId),
     catalogue.publishedProducts > 0,
     Boolean(payoutAccount),
   ];
   const completed = setupSteps.filter(Boolean).length;
   const attentionCount = attention?.total ?? 0;
   const needsShopName = !store.nameChangedAt;
+  const needsHandoff = !merchant.pickupAddressId;
   const needsProduct = catalogue.totalProducts === 0;
   const recommendation = attentionCount > 0
     ? "Open the highest-priority item first."
     : needsShopName
       ? "Choose your shop name. You can do this once."
+    : needsHandoff
+      ? "Add a private courier handoff point so buyers can get a delivery price. You do not need a public shop."
     : needsProduct
       ? "Add your first product."
       : !payoutAccount
@@ -13131,13 +13206,17 @@ async function sellerWorkspaceEntryMessage(
         `Store: ${store.name}. Setup progress: ${completed} of ${setupSteps.length} complete.`,
         needsShopName
           ? "Your seller workspace is ready. Next, choose your shop name. You can do this once."
-          : "Your seller workspace is ready. Next, add your first product.",
+          : needsHandoff
+            ? "Next, add a private courier handoff point. It can be your home, workspace, warehouse, an agreed rider pickup point, or a drop-off point; buyers will not see it."
+            : "Your seller workspace is ready. Next, add your first product.",
       ].join("\n");
 
   const next = attentionCount > 0
     ? { label: "View attention", id: "View attention", path: "/seller/attention" }
     : needsShopName
       ? { label: "Name shop", id: "Name shop", path: "/seller" }
+    : needsHandoff
+      ? { label: "Add handoff", id: "Add handoff", path: "/seller/handoff" }
     : needsProduct
       ? { label: "Add product", id: "Add product", path: "/seller/catalogue" }
       : completed < setupSteps.length
@@ -13826,10 +13905,18 @@ async function sellerOrderDetailMessage(db: AppDatabase, merchant: MerchantRecor
   ]);
 }
 
-function sellerOrderAcceptanceConfirmationMessage(order: OrderRecord, token: string, prefix?: string): WhatsAppOutboundMessageContent {
-  const body = `${prefix ? `${prefix}\n\n` : ""}Accept ${sellerOrderName(order)} and start preparing it?`;
+async function sellerOrderAcceptanceConfirmationMessage(db: AppDatabase, merchant: MerchantRecord, order: OrderRecord, token: string, prefix?: string): Promise<WhatsAppOutboundMessageContent> {
+  const pickup = merchant.pickupAddressId ? await addressForUser(db, merchant.pickupAddressId, merchant.ownerUserId) : undefined;
+  if (!pickup) throw new Error("Add a private courier handoff point before accepting this order.");
+  const body = [
+    prefix,
+    `Accept ${sellerOrderName(order)} and start preparing it?`,
+    `Current courier handoff: ${pickup.line1}, ${pickup.city}, ${pickup.state}.`,
+    "Confirm this point or update it before accepting. Buyers will not see it as a public shop address.",
+  ].filter(Boolean).join("\n\n");
   return interactiveButtons(body, [
     { id: sellerOrderAcceptanceConfirmationId(token), title: "Confirm acceptance" },
+    { id: "Update handoff", title: "Update handoff" },
     { id: sellerOrderAcceptanceCancellationId(token), title: "Not now" },
   ]);
 }

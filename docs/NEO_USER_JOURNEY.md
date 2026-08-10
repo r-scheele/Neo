@@ -282,6 +282,7 @@ This journey is implemented locally behind default-off flags and is not deployed
 - **Best response display:** Use one single-column form with a progress label, large field labels, prefilled values, and optional fields last.
 - **What appears:** Delivery form
 - **How the buyer interacts:** Complete required address fields and optional instructions, then request a quote
+- **Recovery:** If the seller has not confirmed a private courier handoff point or the courier cannot quote, keep the cart and entered buyer address on this screen and show the exact human-readable reason. Never replace it with a generic “Something went wrong” message.
 - **Image guidance:** No image needed
 
 ## `ADDRESS_ENTRY`
@@ -327,10 +328,11 @@ This journey is implemented locally behind default-off flags and is not deployed
 ## 2. Complete store setup
 
 - **Best response display:** Persistent web checklist and progress; chat announces only the next incomplete step. A generated shop name exposes one `Name shop` action, never a general edit menu.
-- **What the seller sees:** Business/store details, completed steps, the next missing step, and a clear warning that the shop name can be changed once
+- **What the seller sees:** Business/store details, completed steps, the next missing step, a private courier handoff setup, and a clear warning that the shop name can be changed once
 - **How the seller interacts:** Send the desired name as plain text, review the exact old/new names, then choose `Confirm shop name` or `Cancel`. Confirmation updates the owner-bound merchant and store atomically, records an audit event, keeps the stable store URL, and permanently consumes the one allowed name change. Duplicate confirmation is harmless; a different later name is refused.
 - **Recommended writing:** **Prompt:** “Your shop is currently {generated_name}. Send the new name. You can change it only once.” **Review:** “Change your shop name from {old} to {new}? You can do this only once.” **Done:** “Your shop is now {new}. This was your one allowed name change.”
 - **Primary action:** `Name shop` until used; then only the highest-priority incomplete setup action
+- **Private handoff rule:** A seller does not need a public physical shop. Before delivery can be quoted, they add a private home, workspace, warehouse, agreed rider pickup point, or drop-off point. This address is never shown to buyers and never replaces that same user's buyer delivery addresses.
 
 ## 3. Verify identity
 
@@ -414,11 +416,11 @@ This journey is implemented locally behind default-off flags and is not deployed
 
 ## 13. Accept order
 
-- **Best response display:** Show one exact order confirmation with accept/not-now buttons.
-- **What the seller sees:** Exact order and effect of acceptance
-- **How the seller interacts:** Tap one explicit acceptance button after review; stale/free-text actions cannot accept it
-- **Recommended writing:** “Accept {product name} and start preparing it?” Keep the internal order reference in the bound action only.
-- **Primary action:** `Confirm acceptance` or `Not now`
+- **Best response display:** Show one exact order confirmation with the current private courier handoff point and accept/update/not-now actions.
+- **What the seller sees:** Exact order, current handoff point, and effect of acceptance
+- **How the seller interacts:** Confirm the current handoff point, open the protected update page, or defer. A missing, changed, stale, or free-text action cannot accept the order.
+- **Recommended writing:** “Accept {product name} and start preparing it? Current courier handoff: {private_handoff}.” Keep the internal order reference in the bound action only.
+- **Primary action:** `Confirm acceptance`, `Update handoff`, or `Not now`
 
 ## 14. Prepare order
 
