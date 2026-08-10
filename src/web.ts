@@ -5577,7 +5577,7 @@ function pageShell(title: string, body: string, brandId: "neo" | "commerce" = "c
   <title>${escapeHtml(`${brand.name} | ${title}`)}</title>
   <meta name="theme-color" content="${brand.themeColor}">
   <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
-  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-4">
+  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-5">
   <style>
     :root { color-scheme: light; --ink: #17211c; --muted: #5d665f; --line: #dfe5dd; --paper: #fbfcf8; --panel: #ffffff; --trust: #176b45; --sun: #b86b10; --soft: #eef4ef; }
     * { box-sizing: border-box; }

@@ -248,7 +248,7 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
     assert.match(page, /Neo Commerce Labs Ltd/);
     assert.match(page, /body:has\(\.legal\)/);
     assert.match(page, /class="neo-web neo-app-shell"/);
-    assert.match(page, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-4"/);
+    assert.match(page, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-5"/);
   }
 
   assert.match(renderDocumentationHomePage({
@@ -288,7 +288,7 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
     assert.match(landingHtml, /href="\/docs"/);
     assert.match(landingHtml, /Tell Neo what you need on WhatsApp\./);
     assert.match(landingHtml, /class="neo-web neo-grid-canvas"/);
-    assert.match(landingHtml, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-4"/);
+    assert.match(landingHtml, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-5"/);
     assert.match(landingHtml, /src="\/assets\/web\/neo-scroll-motion\.js\?v=20260810-1" defer/);
     assert.match(landingHtml, /class="neo-motion-story" data-neo-motion data-motion-theme="neo"/);
     assert.match(landingHtml, /Shop and sell on WhatsApp\./);

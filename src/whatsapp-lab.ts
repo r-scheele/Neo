@@ -1215,7 +1215,7 @@ function renderLabPage(): string {
       *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
     }
   </style>
-  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-4">
+  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-5">
 </head>
 <body class="neo-web neo-lab">
   <div class="site-frame">

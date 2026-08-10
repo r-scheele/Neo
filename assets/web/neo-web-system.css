@@ -174,7 +174,7 @@ body.neo-web {
   line-height: 1;
   text-decoration: none;
 }
-.neo-web-lockup img { width: 38px; height: 38px; flex: 0 0 38px; object-fit: contain; }
+.neo-web-lockup img { width: 38px; height: 38px; flex: 0 0 38px; object-fit: contain; transform: scale(1.35); transform-origin: center; }
 .neo-web-lockup small { color: var(--neo-product-accent, var(--neo-muted)); font: inherit; }
 .product-logo.neo-web-lockup { width: auto; height: 48px; max-width: none; }
 .product-logo.neo-web-lockup img { width: 48px; height: 48px; flex-basis: 48px; }
@@ -303,7 +303,7 @@ body.neo-app-shell:has(.legal) .legal h1 { font-size:clamp(3.4rem,7vw,5.5rem); f
 body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-light:var(--neo-surface); --paper-deep:var(--neo-surface-soft); --ink:var(--neo-ink); --muted:var(--neo-muted); --line:var(--neo-line); background:var(--neo-canvas); }
 .neo-lab .site-frame { width:100%; min-height:100vh; margin:0; border:0; border-radius:0; background:var(--neo-surface); box-shadow:none; }
 .neo-lab .topbar { position:sticky; z-index:20; top:0; min-height:72px; border-color:var(--neo-line); padding:12px clamp(20px,3vw,42px); background:rgba(255,255,255,.94); backdrop-filter:blur(16px); }
-.neo-lab .lab-brand img { width:38px; height:38px; filter:none; }
+.neo-lab .lab-brand img { width:38px; height:38px; filter:none; transform:scale(1.35); transform-origin:center; }
 .neo-lab .brand-kicker,
 .neo-lab .eyebrow,
 .neo-lab .panel-label,
@@ -324,7 +324,7 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
 .neo-lab .card { border-color:var(--neo-line); border-radius:16px; background:var(--neo-surface); box-shadow:var(--neo-shadow-sm); }
 .neo-lab .conversation-card { border-top:1px solid var(--neo-line); }
 .neo-lab .card-head { min-height:68px; justify-content:flex-start; gap:11px; background:#f0f2f5; }
-.neo-lab .chat-avatar { width:40px; height:40px; flex:0 0 40px; object-fit:contain; }
+.neo-lab .chat-avatar { width:40px; height:40px; flex:0 0 40px; object-fit:contain; transform:scale(1.35); transform-origin:center; }
 .neo-lab .chat-title { min-width:0; margin-right:auto; }
 .neo-lab .card-head h3 { margin:0; font-weight:600; }
 .neo-lab .chat-title p { margin:3px 0 0; color:var(--neo-muted); font-size:.72rem; }
