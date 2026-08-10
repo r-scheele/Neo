@@ -14,17 +14,17 @@ The legal company remains **Neo Commerce Labs Ltd**. `withneo.app` is a domain, 
 
 ## Approved provider assets
 
-Use the supplied vertical assets exactly as provided for Meta profiles, provider audits, and other channel-specific identity boundaries. Do not redraw, recolour, combine, or reuse one vertical's provider mark on another product.
+Use the canonical parent Neo artwork exactly as provided for Meta profiles, provider audits, and other channel-specific identity boundaries. Do not redraw or recolour it. Product identity stays explicit in the approved display name, product copy, route, and accent colour.
 
 | Identity | Horizontal logo | Mark / square use |
 | --- | --- | --- |
 | Neo | `assets/brand/neo/neo-logo.png` | `assets/brand/neo/neo-mark.png` |
-| Neo Commerce | `assets/brand/commerce/neo-commerce-logo.png` | `assets/brand/commerce/neo-commerce-mark.png` |
-| Neo Homes | `assets/brand/homes/neo-homes-logo.png` | `assets/brand/homes/neo-homes-mark.png` |
+| Neo Commerce | `assets/brand/neo/neo-logo.png` | `assets/brand/neo/neo-mark.png` |
+| Neo Homes | `assets/brand/neo/neo-logo.png` | `assets/brand/neo/neo-mark.png` |
 
 `src/brand.ts` is the executable source of truth for names, routes, provider asset URLs, theme colours, and expected WhatsApp display names. Provider-route health and the Meta audit consume that map instead of maintaining separate labels.
 
-Neo-owned web surfaces use one separate web lockup: `assets/brand/neo/neo-mark.png` beside the text `Neo`, `Neo Commerce`, `Neo Homes`, `Neo Docs`, or `Neo Lab`. The product name carries the accent colour; the mark, mark size, and wordmark construction do not change. This web-only rule removes unrelated bag/house silhouettes from site navigation without changing any approved Meta profile asset.
+All Neo-owned surfaces use the same parent Neo logo and mark. The adjacent product name (`Neo Commerce` or `Neo Homes`), product accent colour, route, and WhatsApp display name distinguish the product; the logo artwork does not change. Legacy Commerce and Homes image files remain served only so older cached clients do not break, and are not selected by the executable brand map.
 
 ## Web design language
 

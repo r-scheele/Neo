@@ -3,12 +3,13 @@ import { createHash } from "node:crypto";
 import { canonicalNeoBrandSiteUrl, neoBrandForDomain } from "../src/brand";
 import { envSourceFromDotEnv } from "../src/env";
 import { whatsappBusinessProfile } from "../src/meta-whatsapp-profile";
-import { parseWhatsAppNumberRoutes } from "../src/whatsapp-routing";
+import { parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "../src/whatsapp-routing";
 
 type Route = {
   routeId: string;
   domain: string;
   phoneNumberId: string;
+  credentialProfileId?: string;
 };
 
 const env = envSourceFromDotEnv();
@@ -24,7 +25,7 @@ console.log(JSON.stringify({
 
 function configuredRoutes(): Route[] {
   const configured = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES);
-  if (configured?.length) return configured.map((route) => ({ routeId: route.routeId, domain: route.domain, phoneNumberId: route.phoneNumberId }));
+  if (configured?.length) return configured.map((route) => ({ routeId: route.routeId, domain: route.domain, phoneNumberId: route.phoneNumberId, credentialProfileId: route.credentialProfileId }));
   if (env.META_WHATSAPP_PHONE_NUMBER_ID?.trim()) return [{ routeId: "commerce-primary", domain: "commerce", phoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID.trim() }];
   return [{ routeId: "commerce-primary", domain: "commerce", phoneNumberId: "", }];
 }
@@ -40,7 +41,7 @@ async function auditRoute(route: Route) {
     phoneNumberIdSha256: route.phoneNumberId ? sha256(route.phoneNumberId) : undefined,
   };
   if (!route.phoneNumberId) return { ...base, status: "BLOCKED_BY_MISSING_CONFIG", reason: "No configured Meta phone_number_id exists for this route." };
-  const token = env.META_WHATSAPP_ACCESS_TOKEN?.trim();
+  const token = routeToken(route);
   if (!token) return { ...base, status: "BLOCKED_BY_MISSING_CONFIG", reason: "META_WHATSAPP_ACCESS_TOKEN is not configured." };
 
   const number = await graph(`/${encodeURIComponent(route.phoneNumberId)}?fields=verified_name,display_phone_number,status,quality_rating,code_verification_status`, token);
@@ -68,6 +69,12 @@ async function auditRoute(route: Route) {
       ? undefined
       : "Complete the exact Meta display-name approval, upload the approved brand mark, and set only the route's canonical website through the guarded profile command. Re-register only after Meta approves a name change.",
   };
+}
+
+function routeToken(route: Route): string | undefined {
+  const scoped = route.credentialProfileId ? parseWhatsAppRouteAccessTokens(env.WHATSAPP_ROUTE_ACCESS_TOKENS).get(route.credentialProfileId) : undefined;
+  if (scoped) return scoped;
+  return route.domain === "commerce" ? env.META_WHATSAPP_ACCESS_TOKEN?.trim() : undefined;
 }
 
 async function graph(path: string, token: string): Promise<{ payload: Record<string, unknown> } | { error: { status: "BLOCKED_BY_PERMISSION" | "REQUIRES_MANUAL_META_ACTION"; reason: string } }> {
