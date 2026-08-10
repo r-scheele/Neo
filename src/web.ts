@@ -3661,19 +3661,26 @@ export function renderBuyerOrderClaimPage(orderNumber: string, error?: string, n
 
 export function renderOrderTrackingPage(page: OrderTrackingPage, error?: string, csrfToken?: string, neoWhatsAppPhoneNumber?: string): string {
   const order = page.order;
+  const orderTitle = sellerOrderTitle(order);
+  const productImage = safeImageUrl(order.items[0]?.imageSnapshot);
   const supportHref = neoWhatsAppLink(neoWhatsAppPhoneNumber, `I need help with order ${order.orderNumber}`);
   const disputeHref = orderDisputePath(order);
   const shipment = page.shipment;
 
   return pageShell(
-    `Track ${order.orderNumber}`,
+    `Track ${orderTitle}`,
     `
       <main>
         <nav class="crumb"><a href="/stores/${escapeAttr(page.store.slug)}">Back to ${escapeHtml(page.store.name)}</a></nav>
         <section class="store-head">
           <p class="eyebrow">Order tracking</p>
-          <h1>${escapeHtml(order.orderNumber)}</h1>
-          <p class="lede">${escapeHtml(trackingLead(page))}</p>
+          <section class="product-detail">
+            ${productImage ? `<img class="hero-image" src="${escapeAttr(productImage)}" alt="${escapeAttr(orderTitle)}">` : `<div class="image-fallback">Neo</div>`}
+            <div class="detail-copy">
+              <h1>${escapeHtml(orderTitle)}</h1>
+              <p class="lede">${escapeHtml(trackingLead(page))}</p>
+            </div>
+          </section>
           ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
           <div class="badges">${trustBadges(page)}</div>
           <div class="actions">

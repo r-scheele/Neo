@@ -1010,6 +1010,7 @@ test("order tracking page renders payment status, shipment milestones, and Whats
     const html = renderOrderTrackingPage(trackingPage);
 
     assert.match(html, new RegExp(checkout.order.items[0]!.titleSnapshot));
+    assert.match(html, /<img class="hero-image" src="https:\/\/cdn\.example\/wig\.jpg" alt="Lagos Glow Wig">/);
     assert.match(html, /Payment confirmed/);
     assert.match(html, /Package is moving through Lagos/);
     assert.match(html, /Tracking NEO-MOCK-/);
