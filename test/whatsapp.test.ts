@@ -5971,8 +5971,8 @@ test("confirmed mock payment webhook sends WhatsApp confirmation", async () => {
     assert.equal(confirmed.payment.status, "confirmed");
     assert.equal(confirmed.order.status, "paid");
     assert.match(confirmed.outboundMessage?.body ?? "", /Payment confirmed/);
-    assert.match(confirmed.outboundMessage?.body ?? "", /Your order .* is now confirmed/i);
-    assert.match(confirmed.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
+    assert.match(confirmed.outboundMessage?.body ?? "", /Lagos Glow Wig is now confirmed/i);
+    assert.doesNotMatch(confirmed.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
     const confirmationButtons = (confirmed.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
     assert.deepEqual(confirmationButtons.map((button) => button.title), ["Track order", "Shop products"]);
     assert.equal(confirmationButtons[0]?.id, `Track order ${confirmed.order.orderNumber}`);
