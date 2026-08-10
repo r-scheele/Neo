@@ -350,7 +350,7 @@ async function seedLabWorld(db: AppDatabase): Promise<void> {
     title: "Black Leather Loafers",
     category: "fashion",
     description: "Black leather loafers for work and occasions.",
-    images: ["https://shop.withneo.app/assets/seed/catalogue/category-01/product-01.webp"],
+    images: ["https://shop.withneo.app/assets/seed/catalogue/category-03/product-01.webp"],
     basePrice: 4_250_000,
     status: "published",
   });

@@ -36,7 +36,8 @@ test("WhatsApp Lab runs the signed buyer checkout path and keeps confirmation/pa
   assert.equal((duplicate.payload.payload as Record<string, unknown>).duplicate, true);
 
   let state = await snapshot();
-  assert.ok(state.catalogueProducts.some((product) => product.title === "Black Leather Loafers" && product.imageUrl), "Lab catalogue cards must resolve internal retailer IDs to a visible title and public image");
+  assert.ok(state.catalogueProducts.some((product) => product.title === "Black Leather Loafers"
+    && product.imageUrl === "https://shop.withneo.app/assets/seed/catalogue/category-03/product-01.webp"), "Lab catalogue cards must pair the visible loafer title with the matching footwear image");
   const results = state.outbound.at(-1)!;
   assert.equal(results.interactive?.type, "list");
   const resultAction = ((results.interactive?.sections as Array<{ rows: Array<{ id: string }> }>)[0]?.rows[0]?.id);
