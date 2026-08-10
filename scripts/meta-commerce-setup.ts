@@ -62,11 +62,12 @@ async function execute(command: MetaCommerceSetupCommand): Promise<void> {
         if (buyerCheckoutOnly) {
           const current = await graph(`/${flowId}?fields=id,name,status,validation_errors,health_status`);
           if (replaceBuyerCheckout && current.status === "PUBLISHED") {
+            const available = await waitForPublishedFlow(flowId);
             console.log(JSON.stringify({
               envKey: flow.envKey,
               id: flowId,
               name: flowName,
-              status: current.status,
+              status: available.status,
               assetSha256,
               replacementFor: configuredId,
               reused: true,
