@@ -918,7 +918,7 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
   <meta property="og:image" content="/assets/brand/neo/neo-logo.png">
   <link rel="canonical" href="${escapeAttr(canonical)}">
   <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
-  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-3">
+  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-4">
   ${swaggerHead}
   <title>${escapeHtml(title)}</title>
   <style>${documentationStyles()}${documentationBrandStyles()}${documentationProductStyles()}.brand-mark{width:38px;height:38px;border-radius:0;background:transparent}.brand-mark img{display:block;width:38px;height:38px;filter:none}.swagger-shell{margin-top:18px;overflow:hidden;border:1px solid var(--line);border-radius:16px;background:#fff}.swagger-loading{padding:22px}.swagger-ui{font-family:var(--neo-font-sans);color:var(--ink)}.swagger-ui .info{margin:24px 0}.swagger-ui .info .title,.swagger-ui .opblock-tag{font-family:var(--neo-font-sans);color:var(--ink)}.swagger-ui .scheme-container{display:none}.swagger-ui .auth-wrapper,.swagger-ui .authorization__btn,.swagger-ui .try-out{display:none!important}.swagger-ui .opblock.opblock-get{border-color:#126b8e;background:rgba(18,107,142,.06)}.swagger-ui .opblock.opblock-post{border-color:#ce6d2e;background:rgba(206,109,46,.07)}.swagger-ui .btn{border-radius:999px}.swagger-ui .model-box{background:#f4f5f9}</style>

@@ -40,6 +40,8 @@ The contract is:
 - generous whitespace and responsive layouts that remove framing before they compress content, plus visible focus and reduced-motion support;
 - staggered rise-ins, slow marquee rails, proof-card clip reveals, a single bright scan, and view-based section reveals using the same restrained spring easing; reduced-motion users receive the static composition.
 
+The three marketing pages also use one scroll-scrubbed outcome sequence in `assets/web/neo-scroll-motion.js`. It defines an exact start, middle, and end state, maps page scroll to continuous progress through a damped animation loop, performs one style write per rendered frame, stops outside the viewport, and falls back to the final static composition for reduced-motion users. It reuses already-sized Neo scene assets rather than shipping an oversized sprite atlas or decorative autoplay video. The interaction model is adapted from the MIT-licensed [Oil Motion](https://github.com/oil-oil/oil-motion) runtime; its copyright and permission notice are retained in the source file.
+
 Reference sites may inform spacing, restraint, and interaction patterns, but their assets, code, copy, and distinctive compositions must not be copied. Neo's canonical marks, honest availability language, WhatsApp-first promise, and product boundaries always win.
 
 ## Hostname migration boundary
