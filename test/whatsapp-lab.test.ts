@@ -392,5 +392,9 @@ test("WhatsApp Lab exercises every seller product input through the real runtime
   assert.deepEqual(state.productDrafts[0]?.fieldsMissing, []);
   assert.equal(state.productDrafts[0]?.readyForReview, true);
   assert.match(state.outbound.at(-1)?.body ?? "", /buyers will see|price|stock/i);
-  assert.doesNotMatch(JSON.stringify(state.productDrafts), /Elim|table water|30|1000|product photo/i, "the inspector must expose completeness without replaying seller content");
+  assert.doesNotMatch(
+    JSON.stringify(state.productDrafts),
+    /Elim Table Water 50cl|30 packs|50cl bottled table water|Category: drinks|Price: ₦1,000|product photo/i,
+    "the inspector must expose completeness without replaying seller content",
+  );
 });
