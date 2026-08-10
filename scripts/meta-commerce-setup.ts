@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { openDatabase, runMigrations } from "../src/db";
 import { apiUrl, readEnv } from "../src/env";
 import { createMetaCatalogProviderFromEnv, syncMetaCommerceCatalog } from "../src/meta-commerce";
-import { metaCommerceSetupUsage, parseMetaCommerceSetupCommand, type MetaCommerceSetupCommand } from "../src/meta-commerce-setup-command";
+import { assertBuyerCheckoutReplacementAuthorization, metaCommerceSetupUsage, parseMetaCommerceSetupCommand, type MetaCommerceSetupCommand } from "../src/meta-commerce-setup-command";
 import { assertProviderCertification, providerCertificationGate, providerCertificationTargetsFromEnv } from "../src/provider-certification";
 
 let graphVersion = "";
@@ -40,7 +40,15 @@ async function execute(command: MetaCommerceSetupCommand): Promise<void> {
 
   try {
     if (!catalogOnly) {
-      await assertProviderCertification(db, providerCertificationGate(env, certificationTargets.whatsapp));
+      if (replaceBuyerCheckout) {
+        assertBuyerCheckoutReplacementAuthorization({
+          appEnv: env.APP_ENV,
+          providerEnvironment: env.PROVIDER_CERTIFICATION_ENVIRONMENT,
+          confirmedEnvironment: command.confirmedEnvironment,
+        });
+      } else {
+        await assertProviderCertification(db, providerCertificationGate(env, certificationTargets.whatsapp));
+      }
       const wabaId = required(env.META_WHATSAPP_BUSINESS_ACCOUNT_ID, "META_WHATSAPP_BUSINESS_ACCOUNT_ID");
       const allFlows = [
         { envKey: "META_WHATSAPP_ADDRESS_FLOW_ID", name: "Neo Commerce delivery address", category: "OTHER", path: "assets/whatsapp-flows/address-capture.json" },
