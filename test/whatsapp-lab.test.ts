@@ -22,6 +22,7 @@ test("WhatsApp Lab runs the signed buyer checkout path and keeps confirmation/pa
   const snapshot = async () => await (await fetch(`${lab.url}/api/snapshot`)).json() as {
     inbound: Array<Record<string, unknown>>;
     outbound: Array<{ id: string; toPhoneNumber: string; body?: string; interactive?: Record<string, unknown> }>;
+    catalogueProducts: Array<{ retailerId: string; title: string; imageUrl?: string }>;
     flow: Array<{ status: number; responseScreen?: string }>;
     orders: Array<{ status: string; buyerStatus: string }>;
   };
@@ -35,6 +36,7 @@ test("WhatsApp Lab runs the signed buyer checkout path and keeps confirmation/pa
   assert.equal((duplicate.payload.payload as Record<string, unknown>).duplicate, true);
 
   let state = await snapshot();
+  assert.ok(state.catalogueProducts.some((product) => product.title === "Black Leather Loafers" && product.imageUrl));
   const results = state.outbound.at(-1)!;
   assert.equal(results.interactive?.type, "list");
   const resultAction = ((results.interactive?.sections as Array<{ rows: Array<{ id: string }> }>)[0]?.rows[0]?.id);

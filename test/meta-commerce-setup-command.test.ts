@@ -9,6 +9,7 @@ test("Meta setup help is an isolated no-operation command", () => {
     publish: false,
     validateBuyerCheckoutOnly: false,
     publishBuyerCheckoutOnly: false,
+    replaceBuyerCheckout: false,
     help: true,
   });
   assert.match(metaCommerceSetupUsage(), /without reading runtime configuration or contacting providers/i);
@@ -22,6 +23,7 @@ test("Meta setup rejects unknown, duplicate, and conflicting flags before execut
   assert.throws(() => parseMetaCommerceSetupCommand(["--catalog-only", "--publish"]), /cannot be combined/);
   assert.throws(() => parseMetaCommerceSetupCommand(["--publish", "--validate-buyer-checkout"]), /never publishes/);
   assert.throws(() => parseMetaCommerceSetupCommand(["--publish-buyer-checkout", "--publish"]), /used by itself/);
+  assert.throws(() => parseMetaCommerceSetupCommand(["--replace-buyer-checkout", "--publish"]), /used by itself/);
 });
 
 test("Meta setup preserves each explicit provider-operation mode", () => {
@@ -30,10 +32,13 @@ test("Meta setup preserves each explicit provider-operation mode", () => {
     publish: false,
     validateBuyerCheckoutOnly: false,
     publishBuyerCheckoutOnly: false,
+    replaceBuyerCheckout: false,
     help: false,
   });
   assert.equal(parseMetaCommerceSetupCommand(["--publish"]).publish, true);
   assert.equal(parseMetaCommerceSetupCommand(["--catalog-only"]).catalogOnly, true);
   assert.equal(parseMetaCommerceSetupCommand(["--validate-buyer-checkout"]).validateBuyerCheckoutOnly, true);
   assert.equal(parseMetaCommerceSetupCommand(["--publish-buyer-checkout"]).publishBuyerCheckoutOnly, true);
+  assert.equal(parseMetaCommerceSetupCommand(["--replace-buyer-checkout"]).replaceBuyerCheckout, true);
+  assert.match(metaCommerceSetupUsage(), /hash-named buyer-checkout replacement/i);
 });

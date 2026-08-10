@@ -93,6 +93,9 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     assert.match(ordered.outboundMessage?.body ?? "", new RegExp(order.orderNumber));
     assert.match(ordered.outboundMessage?.body ?? "", /We’re waiting for your payment of NGN 21,000\.00/);
 
+    await db.execute("UPDATE chat_sessions SET conversation_identity = $1 WHERE id = $2", [`whatsapp:commerce-primary:${buyerPhone}`, ordered.session.id]);
+    await db.execute("UPDATE chat_sessions SET conversation_identity = $1 WHERE id = $2", [`whatsapp:commerce-primary:${sellerPhone}`, published.session.id]);
+
     const confirmed = await processWhatsAppPaymentWebhook(db, {
       payload: {
         eventId: "phase2-payment-confirmed",
@@ -112,10 +115,14 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     assert.equal(confirmed.order.status, "paid");
     assert.equal(buyerSession.state, "buyer_order_paid");
     assert.equal(sellerSession.state, "seller_order_paid");
+    assert.equal(sellerSession.currentIntent, "seller_orders");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions WHERE phone_number IN ($1, $2)", [buyerPhone, sellerPhone]))?.count, 2);
     assert.equal(confirmed.outboundMessage?.chatSessionId, buyerSession.id);
     assert.equal(confirmed.sellerOutboundMessage?.chatSessionId, sellerSession.id);
     assert.match(confirmed.outboundMessage?.body ?? "", /Payment confirmed/);
-    assert.match(confirmed.sellerOutboundMessage?.body ?? "", /Prepare the order for dispatch/);
+    assert.match(confirmed.sellerOutboundMessage?.body ?? "", /Lagos Glow Wig.*Prepare it for dispatch/s);
+    assert.match(confirmed.sellerOutboundMessage?.body ?? "", /Lagos Glow Wig/);
+    assert.doesNotMatch(confirmed.sellerOutboundMessage?.body ?? "", new RegExp(order.orderNumber));
     assert.equal(buyerEvents.at(-1)?.id, confirmed.outboundMessage?.id);
     assert.equal(sellerEvents.at(-1)?.id, confirmed.sellerOutboundMessage?.id);
   });

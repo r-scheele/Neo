@@ -574,7 +574,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         const provider = dependencies.whatsappDeliveryMode === "outbox"
           ? createOutboxWhatsAppProvider(db, dependencies.whatsappProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event) })
           : dependencies.whatsappProvider;
-        const result = await processWhatsAppPaymentEvent(db, { provider: dependencies.paymentProvider.name, event: event.payload, whatsappProvider: provider });
+        const result = await processWhatsAppPaymentEvent(db, { provider: dependencies.paymentProvider.name, event: event.payload, whatsappProvider: provider, appUrl: dependencies.appUrl });
         return { duplicate: result.duplicate, orderNumber: result.order.orderNumber, paymentId: result.payment.id };
       },
       payment_adjustment_callback: async (_database, event) => await processPaymentAdjustmentInboxEvent(db, event as InboxEvent<PaymentAdjustmentWebhookEvent>, dependencies.whatsappProvider.name),
@@ -584,7 +584,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         const provider = dependencies.whatsappDeliveryMode === "outbox"
           ? createOutboxWhatsAppProvider(db, dependencies.whatsappProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event) })
           : dependencies.whatsappProvider;
-        await ensureWhatsAppShipmentMilestone(db, { order: result.order, shipmentStatus: result.shipment.status, provider, now: event.occurredAt });
+        await ensureWhatsAppShipmentMilestone(db, { order: result.order, shipmentStatus: result.shipment.status, provider, appUrl: dependencies.appUrl, now: event.occurredAt });
         return { duplicate: result.duplicate, orderNumber: result.order.orderNumber, shipmentId: result.shipment.id };
       },
       payout_callback: async (_database, event) => await processPayoutCallbackEvent(db, event as InboxEvent<PayoutTransferProviderEvent>),

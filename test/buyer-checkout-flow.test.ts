@@ -839,9 +839,18 @@ test("buyer_checkout completion returns a full WhatsApp review and creates one a
     assert.equal(staged.session.state, "buyer_order_confirmation_pending");
     assert.match(staged.outboundMessage?.body ?? "", /Order summary/i);
     assert.match(staged.outboundMessage?.body ?? "", /Delivery[\s\S]*Payment[\s\S]*Total/i);
+    assert.doesNotMatch(staged.outboundMessage?.body ?? "", /Total: NGN[^\n]+\sNGN(?:\n|$)/i);
     assert.match(staged.outboundMessage?.body ?? "", /No order, stock reservation, or payment request exists until you tap Pay Now/i);
     const stagedButtons = (staged.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? [];
     assert.deepEqual(stagedButtons.map((button) => button.title), ["Pay Now", "Edit Checkout", "Cancel"]);
+    assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 0, payments: 0, pendingActions: 1, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
+    const impatient = await ingest({
+      eventId: "buyer-flow-complete-impatient", providerMessageId: "buyer-flow-complete-impatient", fromPhoneNumber: phone, messageType: "text", body: "pay now now abeg",
+    });
+    const impatientButtons = (impatient.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.equal(impatient.session.state, "buyer_order_confirmation_pending");
+    assert.match(impatient.outboundMessage?.body ?? "", /free-form reply cannot place an order/i);
+    assert.deepEqual(impatientButtons.map((button) => button.title), ["Pay Now", "Edit Checkout", "Cancel"]);
     assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 0, payments: 0, pendingActions: 1, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
     const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'");
     assert.ok(action);
@@ -1013,7 +1022,7 @@ test("unified checkout continues through payment confirmation, seller fulfilment
     assert.equal(confirmed.payment.status, "confirmed");
     assert.equal(confirmed.order.status, "paid");
     assert.match(confirmed.outboundMessage?.body ?? "", /Payment confirmed/);
-    assert.match(confirmed.sellerOutboundMessage?.body ?? "", /Prepare the order for dispatch/);
+    assert.match(confirmed.sellerOutboundMessage?.body ?? "", /Complete Journey Air Fryer.*Prepare it for dispatch/s);
 
     const seller = await getUser(db, target.merchant.ownerUserId);
     const accepted = await applySellerOrderAction(db, {

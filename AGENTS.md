@@ -17,6 +17,10 @@ This file contains the durable rules and current state needed to continue work s
 
 Use the repository and tests as executable truth, the handbook as the current mental model, product documents as interaction contracts, and protected runtime evidence for deployed claims. Work on the highest-priority incomplete systemic finding that can be delivered as one coherent slice, verify it, then record the next slice.
 
+## Branch and worktree rule
+
+Every new feature, bug fix, or product addition must start on a new dedicated branch and a new linked Git worktree before implementation begins. Do not reuse the currently open worktree, switch its checked-out branch, or mix another task's staged or unstaged changes into the new slice. Keep each worktree scoped to one deliverable through verification, commit, push, and deployment.
+
 ## Bare continuation protocol
 
 AQ6 and Conversational Execution Platform Core extraction PX-00 through PX-14 are complete and have no next slice. SPR-00 and the currently scoped repository-side SPR-01 through SPR-09 slices are complete; SPR-10 has three parity-tested strangler slices and remains intentionally incremental rather than a facade rewrite. A bare `continue` returns first to the external operational-closure and promotion-activation gaps recorded under SPR-04/05, then to the next bounded SPR-10 route extraction if protected external evidence is still unavailable; do not manufacture evidence in code. The removed SQLite isolated-test adapter must not be restored to satisfy stale verification wording. Do not redeploy or run live providers unless explicitly requested.

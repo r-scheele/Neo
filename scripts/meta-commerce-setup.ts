@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { createHash } from "node:crypto";
 
 import { openDatabase, runMigrations } from "../src/db";
 import { apiUrl, readEnv } from "../src/env";
@@ -19,10 +20,10 @@ if (command.help) {
 
 async function execute(command: MetaCommerceSetupCommand): Promise<void> {
   const env = readEnv();
-  const { catalogOnly, publish, validateBuyerCheckoutOnly, publishBuyerCheckoutOnly } = command;
-  const buyerCheckoutOnly = validateBuyerCheckoutOnly || publishBuyerCheckoutOnly;
+  const { catalogOnly, publish, validateBuyerCheckoutOnly, publishBuyerCheckoutOnly, replaceBuyerCheckout } = command;
+  const buyerCheckoutOnly = validateBuyerCheckoutOnly || publishBuyerCheckoutOnly || replaceBuyerCheckout;
 
-  if (buyerCheckoutOnly && !env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID) {
+  if (buyerCheckoutOnly && !replaceBuyerCheckout && !env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID) {
     throw new Error("META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID is required for an exact buyer-checkout operation; this command never creates a Flow.");
   }
 
@@ -50,11 +51,28 @@ async function execute(command: MetaCommerceSetupCommand): Promise<void> {
       const flows = buyerCheckoutOnly ? [allFlows[3]] : allFlows;
 
       for (const flow of flows) {
+        const json = await readFile(resolve(process.cwd(), flow.path));
+        const assetSha256 = createHash("sha256").update(json).digest("hex");
+        const flowName = replaceBuyerCheckout ? `${flow.name} ${assetSha256.slice(0, 12)}` : flow.name;
         const configuredId = env[flow.envKey];
-        const existing = configuredId ? { id: configuredId } : await findFlow(wabaId, flow.name);
-        const flowId = existing?.id ?? (await graph(`/${wabaId}/flows`, { method: "POST", form: { name: flow.name, categories: JSON.stringify([flow.category]) } })).id;
+        const existing = replaceBuyerCheckout
+          ? await findFlow(wabaId, flowName)
+          : configuredId ? { id: configuredId } : await findFlow(wabaId, flowName);
+        const flowId = existing?.id ?? (await graph(`/${wabaId}/flows`, { method: "POST", form: { name: flowName, categories: JSON.stringify([flow.category]) } })).id;
         if (buyerCheckoutOnly) {
           const current = await graph(`/${flowId}?fields=id,name,status,validation_errors,health_status`);
+          if (replaceBuyerCheckout && current.status === "PUBLISHED") {
+            console.log(JSON.stringify({
+              envKey: flow.envKey,
+              id: flowId,
+              name: flowName,
+              status: current.status,
+              assetSha256,
+              replacementFor: configuredId,
+              reused: true,
+            }));
+            continue;
+          }
           if (current.status !== "DRAFT") {
             throw new Error(`Buyer checkout Flow ${flowId} must be DRAFT for this exact operation; received ${String(current.status ?? "unknown")}.`);
           }
@@ -62,7 +80,6 @@ async function execute(command: MetaCommerceSetupCommand): Promise<void> {
         if ("endpointPath" in flow && !validateBuyerCheckoutOnly) {
           await graph(`/${flowId}`, { method: "POST", form: { endpoint_uri: new URL(flow.endpointPath, apiUrl(env)).toString() } });
         }
-        const json = await readFile(resolve(process.cwd(), flow.path));
         const form = new FormData();
         form.set("name", "flow.json");
         form.set("asset_type", "FLOW_JSON");
@@ -73,16 +90,23 @@ async function execute(command: MetaCommerceSetupCommand): Promise<void> {
         }
         const details = await graph(`/${flowId}?fields=id,name,status,validation_errors,health_status`);
         if (Array.isArray(details.validation_errors) && details.validation_errors.length > 0) throw new Error(`${flow.name} has validation errors.`);
-        const shouldPublish = publish || publishBuyerCheckoutOnly;
+        const shouldPublish = publish || publishBuyerCheckoutOnly || replaceBuyerCheckout;
         if (shouldPublish && details.status !== "PUBLISHED") await graph(`/${flowId}/publish`, { method: "POST" });
-        const finalDetails = publishBuyerCheckoutOnly
+        const finalDetails = publishBuyerCheckoutOnly || replaceBuyerCheckout
           ? await waitForPublishedFlow(flowId)
           : shouldPublish
             ? await graph(`/${flowId}?fields=id,name,status,validation_errors,health_status`)
             : details;
         if (shouldPublish && finalDetails.status !== "PUBLISHED") throw new Error(`${flow.name} did not reach PUBLISHED status.`);
         if (Array.isArray(finalDetails.validation_errors) && finalDetails.validation_errors.length > 0) throw new Error(`${flow.name} has validation errors after publication.`);
-        console.log(JSON.stringify({ envKey: flow.envKey, id: flowId, name: flow.name, status: finalDetails.status }));
+        console.log(JSON.stringify({
+          envKey: flow.envKey,
+          id: flowId,
+          name: flowName,
+          status: finalDetails.status,
+          ...(buyerCheckoutOnly ? { assetSha256 } : {}),
+          ...(replaceBuyerCheckout ? { replacementFor: configuredId } : {}),
+        }));
       }
     }
 

@@ -38,7 +38,7 @@ test("buyer can complete checkout and the seller can accept the paid order", asy
   await expect(seller).toContainText(/payment confirmed|prepare the order/i);
   await page.getByTestId("lab-seller-input").fill("What orders do I have today?");
   await page.getByTestId("lab-send-seller").click();
-  await seller.getByRole("button", { name: /^1\. NEO-/ }).click();
+  await seller.getByRole("button", { name: /^1\. Black Leather Loafers/ }).click();
   await expect(seller).toContainText(/review order|accept order/i);
   await seller.getByRole("button", { name: "Accept order" }).click();
   await seller.getByRole("button", { name: "Confirm acceptance" }).click();
@@ -67,10 +67,12 @@ test("seller can test out-of-order product facts, photo review, and exact public
   await seller.getByRole("button", { name: "Use this photo" }).click();
   await runStep("name");
 
-  await expect(seller.getByRole("button", { name: "Publish" })).toBeVisible();
-  await seller.getByRole("button", { name: "Publish" }).click();
-  await expect(seller.getByRole("button", { name: "Confirm publish" })).toBeVisible();
-  await seller.getByRole("button", { name: "Confirm publish" }).click();
+  const publish = seller.getByRole("button", { name: "Publish", exact: true }).last();
+  await expect(publish).toBeVisible();
+  await publish.click();
+  const confirmPublish = seller.getByRole("button", { name: "Confirm publish", exact: true }).last();
+  await expect(confirmPublish).toBeVisible();
+  await confirmPublish.click();
   await expect(seller).toContainText(/is now published/i);
 
   await page.getByTestId("lab-inspector-filter").selectOption("state");
@@ -78,6 +80,145 @@ test("seller can test out-of-order product facts, photo review, and exact public
   await expect(inspector).toContainText('"productDrafts"');
   await expect(inspector).toContainText('"readyForReview": true');
   await expect(inspector).not.toContainText("Elim Table Water");
+});
+
+test("an impatient seller can publish an exact product and the buyer can complete its full checkout", async ({ page }) => {
+  await page.goto("/");
+  await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith("/api/reset") && response.request().method() === "POST"),
+    page.getByTestId("lab-reset").click(),
+  ]);
+
+  const seller = page.getByTestId("lab-seller-messages");
+  const sellerProductImages = seller.locator(".message.outbound img");
+  const sellerInput = page.getByTestId("lab-seller-input");
+  const expectImageCountToIncrease = async (locator: ReturnType<typeof seller.locator>, before: number) => {
+    await expect.poll(async () => await locator.count()).toBeGreaterThan(before);
+    await expect.poll(async () => await locator.last().evaluate((image) => image instanceof HTMLImageElement ? image.naturalWidth : 0)).toBeGreaterThan(0);
+  };
+  const sendSeller = async (text: string) => {
+    await sellerInput.fill(text);
+    await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith("/api/messages") && response.request().method() === "POST"),
+      page.getByTestId("lab-send-seller").click(),
+    ]);
+  };
+  await sendSeller("abeg i wan sell product now now");
+  await expect(seller).toContainText(/what should buyers call it/i);
+  await sendSeller("Title: Plugged Clear Protective Phone Case. Category: phone accessories. Description: clear protective phone case. Price: ₦7,500. Stock: 12.");
+  const publish = seller.getByRole("button", { name: "Publish", exact: true }).last();
+  await expect(publish).toBeVisible();
+  await page.getByTestId("lab-product-step").selectOption("photo");
+  await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith("/api/media") && response.request().method() === "POST"),
+    page.getByTestId("lab-run-product-step").click(),
+  ]);
+  const usePhoto = seller.getByRole("button", { name: "Use this photo", exact: true }).last();
+  await expect(usePhoto).toBeVisible();
+  await usePhoto.click();
+  await expect(publish).toBeVisible();
+
+  await sendSeller("publish am now now why all this");
+  await expect(seller).toContainText(/Nothing has been published/i);
+  await expect(publish).toBeVisible();
+  await publish.click();
+  const confirmPublish = seller.getByRole("button", { name: "Confirm publish", exact: true }).last();
+  await expect(confirmPublish).toBeVisible();
+  await sendSeller("confirm publish na");
+  await expect(confirmPublish).toBeVisible();
+  await confirmPublish.click();
+  await expect(seller).toContainText(/Plugged Clear Protective Phone Case is now published/i);
+  await expectImageCountToIncrease(sellerProductImages, 0);
+
+  const buyer = page.getByTestId("lab-buyer-messages");
+  const buyerProductImages = buyer.locator(".message.outbound img");
+  await page.getByTestId("lab-buyer-input").fill("where this Plugged Clear Protective Phone Case abeg i need am now");
+  await page.getByTestId("lab-send-buyer").click();
+  await expect(buyer).toContainText(/You’re looking for Plugged Clear Protective Phone Case/i);
+  const exactProduct = buyer.getByRole("button", { name: /^1\. Plugged Clear Prot/ }).last();
+  await expect(exactProduct).toBeVisible();
+  const buyerImagesBeforeSelection = await buyerProductImages.count();
+  await exactProduct.click();
+  await expectImageCountToIncrease(buyerProductImages, buyerImagesBeforeSelection);
+  await buyer.getByRole("button", { name: "View options" }).click();
+
+  const flow = page.getByTestId("lab-flow-screen");
+  await expect(flow).toContainText("Products from this shop");
+  await flow.locator('input[type="radio"]').first().check();
+  await flow.locator('input[name="quantity"]').fill("1");
+  await flow.getByRole("button", { name: "Add to cart" }).click();
+  await expect(flow).toContainText("Your cart is ready to review");
+  await flow.locator('input[value="checkout"]').check();
+  await flow.getByRole("button", { name: "Continue" }).click();
+  await expect(flow).toContainText("Where should this order be delivered?");
+  await flow.locator('input[name="recipient_name"]').fill("Tunde");
+  await flow.locator('input[name="line1"]').fill("12 Admiralty Way");
+  await flow.locator('input[name="city"]').fill("Lekki");
+  await flow.locator('input[name="state"]').fill("Lagos");
+  await flow.locator('input[name="landmark"]').fill("Near the gate");
+  await flow.locator('[name="delivery_instructions"]').fill("Call me, no waste time abeg");
+  await flow.getByRole("button", { name: "Continue" }).click();
+  await expect(flow).toContainText("Step 2 of 4");
+  await flow.getByRole("button", { name: "Continue" }).click();
+  await expect(flow).toContainText("How would you like to pay?");
+  await flow.getByRole("button", { name: "Continue" }).click();
+  await expect(flow).toContainText("Review your checkout");
+  const buyerImagesBeforeCheckoutReview = await buyerProductImages.count();
+  await flow.getByRole("button", { name: "Review in WhatsApp" }).click();
+  await expectImageCountToIncrease(buyerProductImages, buyerImagesBeforeCheckoutReview);
+  await expect(buyer).toContainText("Total: NGN 10,000.00");
+  await expect(buyer).not.toContainText(/Total: NGN 10,000\.00 NGN/);
+
+  await page.getByTestId("lab-buyer-input").fill("pay now now abeg");
+  await page.getByTestId("lab-send-buyer").click();
+  await expect(buyer).toContainText(/Use the action-specific button below/i);
+  await buyer.getByRole("button", { name: "Pay Now", exact: true }).last().click();
+  await expect(buyer).toContainText(/awaiting payment/i);
+  const buyerImagesBeforePayment = await buyerProductImages.count();
+  const sellerImagesBeforePayment = await sellerProductImages.count();
+  await page.getByTestId("lab-payment-confirm").click();
+  await expectImageCountToIncrease(buyerProductImages, buyerImagesBeforePayment);
+  await expectImageCountToIncrease(sellerProductImages, sellerImagesBeforePayment);
+  const viewOrders = seller.getByRole("button", { name: "View orders", exact: true }).last();
+  await expect(viewOrders).toBeVisible();
+  await viewOrders.click();
+  await expect(seller).not.toContainText(/NEO-\d{8}-[A-Z0-9]+/);
+  const sellerImagesBeforeOrderDetail = await sellerProductImages.count();
+  await seller.getByRole("button", { name: /^1\. Plugged Clear Prot/ }).last().click();
+  await expectImageCountToIncrease(sellerProductImages, sellerImagesBeforeOrderDetail);
+  await seller.getByRole("button", { name: "Accept order" }).click();
+  const sellerImagesBeforeAcceptance = await sellerProductImages.count();
+  const buyerImagesBeforeAcceptance = await buyerProductImages.count();
+  await seller.getByRole("button", { name: "Confirm acceptance" }).click();
+  await expectImageCountToIncrease(sellerProductImages, sellerImagesBeforeAcceptance);
+  await expectImageCountToIncrease(buyerProductImages, buyerImagesBeforeAcceptance);
+  await expect(seller).toContainText(/is accepted|mark preparing/i);
+  await expect(buyer).toContainText(/accepted|preparing/i);
+  await expect(seller).toContainText("Plugged Clear Protective Phone Case");
+  await expect(seller).not.toContainText(/NEO-\d{8}-[A-Z0-9]+/);
+
+  let sellerImagesBeforeAction = await sellerProductImages.count();
+  let buyerImagesBeforeAction = await buyerProductImages.count();
+  await seller.getByRole("button", { name: "Mark preparing", exact: true }).last().click();
+  await expectImageCountToIncrease(sellerProductImages, sellerImagesBeforeAction);
+  await expectImageCountToIncrease(buyerProductImages, buyerImagesBeforeAction);
+  await expect(seller).toContainText(/Plugged Clear Protective Phone Case is now being prepared/i);
+
+  sellerImagesBeforeAction = await sellerProductImages.count();
+  buyerImagesBeforeAction = await buyerProductImages.count();
+  await seller.getByRole("button", { name: "Mark ready", exact: true }).last().click();
+  await expectImageCountToIncrease(sellerProductImages, sellerImagesBeforeAction);
+  await expectImageCountToIncrease(buyerProductImages, buyerImagesBeforeAction);
+  await expect(seller).toContainText(/Plugged Clear Protective Phone Case is ready for dispatch/i);
+
+  sellerImagesBeforeAction = await sellerProductImages.count();
+  await seller.getByRole("button", { name: "Request dispatch", exact: true }).last().click();
+  await expectImageCountToIncrease(sellerProductImages, sellerImagesBeforeAction);
+  await expect(seller).toContainText(/Dispatch quote request for Plugged Clear Protective Phone Case is queued/i);
+  await expect(seller).toContainText(/courier quote is not available yet/i);
+  await expect(seller).toContainText("Plugged Clear Protective Phone Case");
+  await expect(seller.getByRole("button", { name: "Confirm dispatch", exact: true })).toHaveCount(0);
+  await expect(seller).not.toContainText(/NEO-\d{8}-[A-Z0-9]+/);
 });
 
 test("Homes publishes a mover's listing, finds it for an eligible seeker, and requires mutual consent before introduction", async ({ page }) => {

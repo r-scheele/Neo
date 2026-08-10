@@ -97,7 +97,7 @@ npm run test:flows:local
 npm run test:flows:meta
 ```
 
-The integration test proves duplicate receipt idempotency, the full signed buyer checkout/payment/seller-notification path, exact `Pay Now` confirmation boundary, refusal of an invalid Flow mutation, and out-of-order seller product details plus photo review. The Playwright suite proves the buyer, seller-product, Homes, and diagnostic-control browser paths. CI runs the browser check in a dedicated PostgreSQL/Chromium job with no provider credentials.
+The integration test proves duplicate receipt idempotency, the full signed buyer checkout/payment/seller-notification path, exact `Pay Now` confirmation boundary, refusal of an invalid Flow mutation, and out-of-order seller product details plus photo review. The Playwright suite additionally publishes an exact seller product, searches for and buys that same product with impatient Nigerian-English inputs, completes address/delivery/payment/review, confirms the isolated test payment, and returns the seller to the paid-order acceptance path. It also proves the separate buyer, seller-product, Homes, and diagnostic-control browser paths. CI runs the browser check in a dedicated PostgreSQL/Chromium job with no provider credentials.
 
 Existing PostgreSQL and Flow contract tests remain the broader coverage for stale/tampered/expired Flow tokens, provider retries and confirmation-boundary recovery cases. The Lab browser tests cover scenario selection, conversation switching, the retry control, evidence filtering, and reset; focused integration tests cover the lease and durable-state consequences. The Inspector exposes errors as sanitized evidence rather than treating them as a successful demo.
 
@@ -119,6 +119,8 @@ The E2E command starts its own reset-on-start `neo_lab_e2e` database on local po
 2. Patch the Neo runtime or canonical Flow asset—not the Lab to mask a product defect.
 3. Stop the Lab, run `npm run whatsapp:lab:reset`, restart it, then repeat the same browser journey.
 4. Run `npm run test:whatsapp-lab`, `npm run test:e2e:whatsapp-lab`, and the smallest relevant Flow contract tests. CI runs the browser path again on Chromium.
+
+For Commerce product/order turns, the Lab resolves native catalogue references to the visible product title and current public product image. Internal product, variant, retailer, and order identifiers remain available only in the redacted diagnostic/binding path, never as the user-facing label.
 
 ## Certification boundary
 

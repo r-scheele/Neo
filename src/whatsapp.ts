@@ -2749,12 +2749,11 @@ export async function ingestWhatsAppWebhook(
             reorderCandidateToken: candidate.candidateToken,
           },
         };
-        outboundMessage = await insertOutboundWhatsAppMessage(
+        outboundMessage = await insertOrderContextMessage(
           transaction,
-          session,
-          provider,
+          { session, provider, appUrl: input.appUrl, now },
+          await getOrder(transaction, candidate.order.orderId),
           reorderCartCreatedMessage(candidate, reordered.value.cart),
-          now,
         );
       } else {
         if (candidate?.order) {
@@ -2768,13 +2767,14 @@ export async function ingestWhatsAppWebhook(
             },
           };
         }
-        outboundMessage = await insertOutboundWhatsAppMessage(
-          transaction,
-          session,
-          provider,
-          reorderCandidateMessage(candidate),
-          now,
-        );
+        outboundMessage = candidate?.order
+          ? await insertOrderContextMessage(
+              transaction,
+              { session, provider, appUrl: input.appUrl, now },
+              await getOrder(transaction, candidate.order.orderId),
+              reorderCandidateMessage(candidate),
+            )
+          : await insertOutboundWhatsAppMessage(transaction, session, provider, reorderCandidateMessage(candidate), now);
       }
     } else if (buyerOrderHistoryRequested) {
       const orders = readPlan.buyerOrderHistoryContext?.orders ?? [];
@@ -2809,13 +2809,14 @@ export async function ingestWhatsAppWebhook(
         state = "buyer_return_claim_pending";
         content = buyerReturnClaimPromptMessage(selected, returnIssueChoice);
       }
-      outboundMessage = await insertOutboundWhatsAppMessage(
-        transaction,
-        session,
-        provider,
-        content,
-        now,
-      );
+      outboundMessage = selected
+        ? await insertOrderContextMessage(
+            transaction,
+            { session, provider, appUrl: input.appUrl, now },
+            await getOrder(transaction, selected.orderId),
+            content,
+          )
+        : await insertOutboundWhatsAppMessage(transaction, session, provider, content, now);
     } else if (isGeneralHelp) {
       nextMetadata = resetEphemeralConversationMetadata(metadata);
       currentIntent = "unknown";
@@ -3155,6 +3156,7 @@ export async function ingestWhatsAppWebhook(
         user,
         event,
         provider,
+        appUrl: input.appUrl,
         aiProvider,
         uploadStorage: input.uploadStorage,
         now,
@@ -3205,6 +3207,7 @@ export async function ingestWhatsAppWebhook(
         session,
         metadata,
         user,
+        appUrl: input.appUrl,
         body: sellerWorkflowReference?.request.operation === "resume" ? undefined : event.body,
         provider,
         logisticsProvider: input.logisticsProvider,
@@ -3709,7 +3712,7 @@ async function selectedBuyerRecommendation(db: AppDatabase, discovery: BuyerDisc
 
 async function ensureBuyerOrderMilestoneNotification(
   db: AppDatabase,
-  input: { order: OrderRecord; action: SellerOrderActionIntent; provider: WhatsAppProvider; now: string },
+  input: { order: OrderRecord; action: SellerOrderActionIntent; provider: WhatsAppProvider; appUrl?: string; now: string },
 ): Promise<MessageEventRecord | undefined> {
   const merchant = await getMerchant(db, input.order.merchantId);
   const buyer = await getUser(db, input.order.buyerId);
@@ -3721,8 +3724,10 @@ async function ensureBuyerOrderMilestoneNotification(
   };
   const body = milestoneBodies[input.action];
   if (!body) return undefined;
-  const buyerSession = await getOrCreateWhatsAppSession(db, buyer.phoneNumber, input.now);
+  const buyerSession = await latestWhatsAppDomainSession(db, buyer.phoneNumber, "commerce")
+    ?? await getOrCreateWhatsAppSession(db, buyer.phoneNumber, input.now);
   if (await existingOutboundMessageByBody(db, buyerSession.id, body)) return undefined;
+  await insertOrderProductImage(db, buyerSession, input.provider, input.order, input.appUrl, input.now);
   return await insertOutboundWhatsAppMessage(
     db,
     buyerSession,
@@ -3734,7 +3739,7 @@ async function ensureBuyerOrderMilestoneNotification(
 
 export async function ensureWhatsAppShipmentMilestone(
   db: AppDatabase,
-  input: { order: OrderRecord; shipmentStatus: string; provider: WhatsAppProvider; now?: string },
+  input: { order: OrderRecord; shipmentStatus: string; provider: WhatsAppProvider; appUrl?: string; now?: string },
 ): Promise<MessageEventRecord | undefined> {
   const body = {
     picked_up: "Your order is on the way.",
@@ -3746,8 +3751,10 @@ export async function ensureWhatsAppShipmentMilestone(
   if (!body) return undefined;
   const now = input.now ?? new Date().toISOString();
   const buyer = await getUser(db, input.order.buyerId);
-  const buyerSession = await getOrCreateWhatsAppSession(db, buyer.phoneNumber, now);
+  const buyerSession = await latestWhatsAppDomainSession(db, buyer.phoneNumber, "commerce")
+    ?? await getOrCreateWhatsAppSession(db, buyer.phoneNumber, now);
   if (await existingOutboundMessageByBody(db, buyerSession.id, body)) return undefined;
+  await insertOrderProductImage(db, buyerSession, input.provider, input.order, input.appUrl, now);
   const content = input.shipmentStatus === "delivered"
     ? interactiveList(body, "Review or get help", [
       {
@@ -3804,7 +3811,7 @@ export async function processWhatsAppPaymentWebhook(
 
 export async function processWhatsAppPaymentEvent(
   db: AppDatabase,
-  input: { provider: PaymentProvider["name"]; event: PaymentWebhookEvent; whatsappProvider?: WhatsAppProvider },
+  input: { provider: PaymentProvider["name"]; event: PaymentWebhookEvent; whatsappProvider?: WhatsAppProvider; appUrl?: string },
 ): Promise<{ payment: PaymentRecord; order: OrderRecord; duplicate: boolean; outboundMessage?: MessageEventRecord; sellerOutboundMessage?: MessageEventRecord }> {
   const result = await processPaymentWebhookEvent(db, { provider: input.provider, event: input.event });
   if (result.payment.status !== "confirmed" || result.order.status !== "paid") return result;
@@ -3812,6 +3819,7 @@ export async function processWhatsAppPaymentEvent(
     order: result.order,
     payment: result.payment,
     provider: input.whatsappProvider ?? mockWhatsAppProvider,
+    appUrl: input.appUrl,
   });
   return { ...result, ...notifications };
 }
@@ -3822,6 +3830,7 @@ async function ensureWhatsAppPaymentConfirmations(
     order: OrderRecord;
     payment: PaymentRecord;
     provider: WhatsAppProvider;
+    appUrl?: string;
     logisticsProvider?: LogisticsProvider;
   },
 ): Promise<{ outboundMessage?: MessageEventRecord; sellerOutboundMessage?: MessageEventRecord }> {
@@ -3835,8 +3844,10 @@ async function ensureWhatsAppPaymentConfirmations(
   let sellerMessage: MessageEventRecord | undefined;
 
   const { session, sellerSession } = await db.transaction(async (transaction) => {
-    const session = await getOrCreateWhatsAppSession(transaction, user.phoneNumber, now);
-    const sellerSession = await getOrCreateWhatsAppSession(transaction, merchant.whatsappNumber, now);
+    const session = await latestWhatsAppDomainSession(transaction, user.phoneNumber, "commerce")
+      ?? await getOrCreateWhatsAppSession(transaction, user.phoneNumber, now);
+    const sellerSession = await latestWhatsAppDomainSession(transaction, merchant.whatsappNumber, "commerce")
+      ?? await getOrCreateWhatsAppSession(transaction, merchant.whatsappNumber, now);
     const metadata = readChatMetadata(session);
     const nextMetadata: ChatMetadata = {
       ...metadata,
@@ -3859,7 +3870,7 @@ async function ensureWhatsAppPaymentConfirmations(
     );
     await transaction.execute(
       `UPDATE chat_sessions
-       SET user_id = $1, role_context = 'seller', current_intent = 'buyer_discovery', state = 'seller_order_paid',
+       SET user_id = $1, role_context = 'seller', current_intent = 'seller_orders', state = 'seller_order_paid',
            last_message_at = $2
        WHERE id = $3`,
       [merchantOwner.id, now, sellerSession.id],
@@ -3869,10 +3880,12 @@ async function ensureWhatsAppPaymentConfirmations(
   });
 
   if (!await existingOutboundMessageByBody(db, session.id, buyerBody)) {
+    await insertOrderProductImage(db, session, input.provider, input.order, input.appUrl, now);
     buyerMessage = await insertOutboundWhatsAppMessage(db, session, input.provider, buyerPaymentConfirmationMessage(buyerBody, input.order.orderNumber), now);
   }
 
   if (!await existingOutboundMessageByBody(db, sellerSession.id, sellerBody)) {
+    await insertOrderProductImage(db, sellerSession, input.provider, input.order, input.appUrl, now);
     sellerMessage = await insertOutboundWhatsAppMessage(db, sellerSession, input.provider, sellerPaymentConfirmationMessage(sellerBody), now);
   }
 
@@ -4238,6 +4251,7 @@ async function advanceSellerOrders(
     session: ChatSessionRecord;
     metadata: ChatMetadata;
     user: UserRecord;
+    appUrl?: string;
     body: string | undefined;
     provider: WhatsAppProvider;
     logisticsProvider?: LogisticsProvider;
@@ -4327,12 +4341,11 @@ async function advanceSellerOrders(
         return {
           sellerOrders: existing,
           state: "seller_order_acceptance_confirmation",
-          outboundMessage: await insertOutboundWhatsAppMessage(
+          outboundMessage: await insertOrderContextMessage(
             db,
-            input.session,
-            input.provider,
+            input,
+            order,
             sellerOrderAcceptanceConfirmationMessage(order, acceptance.token, "Use Confirm acceptance or Not now below. Nothing was accepted."),
-            input.now,
           ),
           merchant,
           order,
@@ -4348,12 +4361,11 @@ async function advanceSellerOrders(
       return {
         sellerOrders: { ...existing, acceptanceConfirmation },
         state: "seller_order_acceptance_confirmation",
-        outboundMessage: await insertOutboundWhatsAppMessage(
+        outboundMessage: await insertOrderContextMessage(
           db,
-          input.session,
-          input.provider,
+          input,
+          order,
           sellerOrderAcceptanceConfirmationMessage(order, acceptanceConfirmation.token),
-          input.now,
         ),
         merchant,
         order,
@@ -4390,12 +4402,11 @@ async function advanceSellerOrders(
         return {
           sellerOrders: existing,
           state: "seller_order_dispatch_confirmation",
-          outboundMessage: await insertOutboundWhatsAppMessage(
+          outboundMessage: await insertOrderContextMessage(
             db,
-            input.session,
-            input.provider,
+            input,
+            order,
             await sellerOrderDispatchConfirmationMessage(db, order, currentQuote, dispatchConfirmation.token, "Use Confirm dispatch or Get help below. Nothing was dispatched."),
-            input.now,
           ),
           merchant,
           order,
@@ -4413,12 +4424,11 @@ async function advanceSellerOrders(
       return {
         sellerOrders: { ...existing, dispatchConfirmation: confirmation },
         state: "seller_order_dispatch_confirmation",
-        outboundMessage: await insertOutboundWhatsAppMessage(
+        outboundMessage: await insertOrderContextMessage(
           db,
-          input.session,
-          input.provider,
+          input,
+          order,
           await sellerOrderDispatchConfirmationMessage(db, order, currentQuote, confirmation.token),
-          input.now,
         ),
         merchant,
         order,
@@ -4446,7 +4456,7 @@ async function advanceSellerOrders(
       logisticsDeliveryMode: input.logisticsDeliveryMode,
       traceId: input.traceId,
     });
-    await ensureBuyerOrderMilestoneNotification(db, { order: result.order, action, provider: input.provider, now: input.now });
+    await ensureBuyerOrderMilestoneNotification(db, { order: result.order, action, provider: input.provider, appUrl: input.appUrl, now: input.now });
     const reply = await sellerOrderActionReply(db, input, merchant, result.order, action, result.fact);
     const body = await sellerOrderActionBody(db, result.order, action, result.fact);
     return {
@@ -4461,7 +4471,7 @@ async function advanceSellerOrders(
 
 async function sellerOrderReadReply(
   db: AppDatabase,
-  input: { session: ChatSessionRecord; metadata: ChatMetadata; provider: WhatsAppProvider; now: string; groundedResponseEnabled?: boolean; sellerOrderResume?: boolean },
+  input: { session: ChatSessionRecord; metadata: ChatMetadata; provider: WhatsAppProvider; appUrl?: string; now: string; groundedResponseEnabled?: boolean; sellerOrderResume?: boolean },
   readPlan: ConversationReadPlanResult,
 ): Promise<{
   sellerOrders: SellerOrdersMetadata;
@@ -4519,7 +4529,7 @@ async function sellerOrderReadReply(
       && currentQuote
       && !currentBooking);
     const presentedBody = currentBooking && ["pending", "processing", "retry", "reconciling"].includes(currentBooking.status)
-      ? `${context.detail.orderNumber}: ${context.detail.itemTitle} · ${formatNaira(context.detail.total)}.\nWe’re checking this delivery. Don’t book it again.`
+      ? `${context.detail.itemTitle} · ${formatNaira(context.detail.total)}.\nWe’re checking this delivery. Don’t book it again.`
       : detailBody;
     const responseComposition = input.groundedResponseEnabled
       ? composeGroundedSellerOrderResponse({ purpose: "seller_order_detail", fact: context.detail, body: presentedBody })
@@ -4533,10 +4543,10 @@ async function sellerOrderReadReply(
         ...(canResumeDispatch ? { dispatchConfirmation } : {}),
       },
       state: canResumeAcceptance ? "seller_order_acceptance_confirmation" : canResumeDispatch ? "seller_order_dispatch_confirmation" : "seller_orders_selected",
-      outboundMessage: await insertOutboundWhatsAppMessage(
+      outboundMessage: context.order ? await insertOrderContextMessage(
         db,
-        input.session,
-        input.provider,
+        input,
+        context.order,
         canResumeAcceptance
           ? sellerOrderAcceptanceConfirmationMessage(context.order!, acceptanceConfirmation!.token, responseComposition?.body ?? detailBody)
           : canResumeDispatch
@@ -4547,8 +4557,7 @@ async function sellerOrderReadReply(
                 { id: "Get help", title: "Get help" },
               ])
             : sellerOrderFactDetailMessage(context.detail, responseComposition?.body ?? presentedBody),
-        input.now,
-      ),
+      ) : await insertOutboundWhatsAppMessage(db, input.session, input.provider, sellerOrderFactDetailMessage(context.detail, responseComposition?.body ?? presentedBody), input.now),
       merchant: context.merchant,
       order: context.order,
       responseComposition,
@@ -4609,7 +4618,7 @@ async function sellerOrderListReply(
 
 async function sellerOrderSelectedReply(
   db: AppDatabase,
-  input: { session: ChatSessionRecord; provider: WhatsAppProvider; now: string },
+  input: { session: ChatSessionRecord; provider: WhatsAppProvider; appUrl?: string; now: string },
   merchant: MerchantRecord,
   order: OrderRecord,
   prefix?: string,
@@ -4617,7 +4626,7 @@ async function sellerOrderSelectedReply(
   return {
     sellerOrders: { step: "selected", selectedOrderId: order.id, selectedOrderNumber: order.orderNumber },
     state: "seller_orders_selected",
-    outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, await sellerOrderDetailMessage(db, merchant, order, prefix), input.now),
+    outboundMessage: await insertOrderContextMessage(db, input, order, await sellerOrderDetailMessage(db, merchant, order, prefix)),
     merchant,
     order,
   };
@@ -4625,7 +4634,7 @@ async function sellerOrderSelectedReply(
 
 async function sellerOrderActionReply(
   db: AppDatabase,
-  input: { session: ChatSessionRecord; provider: WhatsAppProvider; now: string },
+  input: { session: ChatSessionRecord; provider: WhatsAppProvider; appUrl?: string; now: string },
   merchant: MerchantRecord,
   order: OrderRecord,
   action: SellerOrderActionIntent,
@@ -4643,14 +4652,13 @@ async function sellerOrderActionReply(
       lastAction: action,
     },
     state: nextAction || checkingDelivery ? "seller_orders_selected" : "seller_orders_completed",
-    outboundMessage: await insertOutboundWhatsAppMessage(
+    outboundMessage: await insertOrderContextMessage(
       db,
-      input.session,
-      input.provider,
+      input,
+      order,
       fact.providerOutcome === "queued"
         ? textInputPrompt(body)
         : nextAction ? await sellerOrderDetailMessage(db, merchant, order, body) : sellerOrderCompletedMessage(body),
-      input.now,
     ),
     merchant,
     order,
@@ -5695,6 +5703,7 @@ async function advanceBuyerDiscovery(
       surface: "buttons",
       body: pendingOrderConfirmationBody(action),
     });
+    await sendSelectedProductImage(db, input, selected, undefined, `${selected.title} · ${formatNaira(selected.price)}`, recommendations.length);
     return {
       buyerDiscovery: {
         step: "confirm",
@@ -6387,6 +6396,7 @@ async function advanceBuyerDiscovery(
         surface: responseSurfaceForContent(paymentReply),
         body: responseBodyForContent(paymentReply),
       });
+      await insertOrderProductImage(db, input.session, input.provider, order, input.appUrl, input.now);
       return {
         buyerDiscovery: existing,
         state: "buyer_order_payment_pending",
@@ -6406,6 +6416,7 @@ async function advanceBuyerDiscovery(
       surface: responseSurfaceForContent(repeatPayment),
       body: responseBodyForContent(repeatPayment),
     });
+    await insertOrderProductImage(db, input.session, input.provider, order, input.appUrl, input.now);
     return {
       buyerDiscovery: existing,
       state: "buyer_order_payment_pending",
@@ -6452,6 +6463,7 @@ async function advanceBuyerDiscovery(
 
     const checkoutBody = selectedProductCheckoutBody(selected);
     if (input.buyerCheckoutFlowEnabled) {
+      await sendSelectedProductImage(db, input, selected, undefined, `${selected.title} · ${formatNaira(selected.price)}`, existing.recommendations?.length ?? 0);
       const flow = await sendBuyerCheckoutFlowLaunch(db, input, existing.query ?? selected.title, [selected], {
         body: checkoutBody,
         recoveryItems: [{ productVariantId: selected.variantId, quantity: 1 }],
@@ -7209,7 +7221,7 @@ function pendingOrderSummary(payload: PendingPlaceOrderPayload): string {
     "Payment",
     "Bank transfer",
     "",
-    `Total: ${formatNaira(payload.total)} ${payload.currency}`,
+    `Total: ${formatNaira(payload.total)}`,
     `Quote expires ${formatPendingActionExpiry(payload.expiresAt)}.`,
     "No order, stock reservation, or payment request exists until you tap Pay Now.",
   ].join("\n");
@@ -7254,7 +7266,9 @@ function formatPendingActionExpiry(expiresAt: string): string {
 }
 
 function isGenericOrWrongActionConfirmation(body: string | undefined): boolean {
-  return /^(?:yes|confirm|confirmed|proceed|go ahead|place (?:the )?order|buy it|order it|confirm_[a-z0-9:_-]+)[.!]?$/i.test(body?.trim() ?? "");
+  const value = body?.trim() ?? "";
+  return /^(?:yes|confirm|confirmed|proceed|go ahead|place (?:the )?order|buy it|order it|confirm_[a-z0-9:_-]+)[.!]?$/i.test(value)
+    || /^pay(?:\s+now)?(?:\s+(?:now|please|pls|abeg|na))*[.!]?$/i.test(value);
 }
 
 function safeDeliveryQuoteError(error: unknown): string {
@@ -7315,7 +7329,7 @@ async function advanceBuyerReturnIntake(
     if (!claim || input.event.media) {
       return {
         state: "buyer_return_claim_pending",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerReturnClaimPromptMessageFromMetadata(intake), input.now),
+        outboundMessage: await insertOrderContextMessage(db, input, context.order, buyerReturnClaimPromptMessageFromMetadata(intake)),
         order: context.order,
         payment: context.payment,
         buyerReturn: intake,
@@ -7324,7 +7338,7 @@ async function advanceBuyerReturnIntake(
     const next: BuyerReturnMetadata = { ...intake, step: "evidence", buyerClaim: shortText(claim, 1_000) };
     return {
       state: "buyer_return_evidence_pending",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerReturnEvidencePromptMessage(next), input.now),
+      outboundMessage: await insertOrderContextMessage(db, input, context.order, buyerReturnEvidencePromptMessage(next)),
       order: context.order,
       payment: context.payment,
       buyerReturn: next,
@@ -7336,7 +7350,7 @@ async function advanceBuyerReturnIntake(
     const submitted = { ...intake, step: "submitted" as const, returnCaseId: existing.id };
     return {
       state: "buyer_return_submitted",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerReturnCaseConfirmationMessage(submitted), input.now),
+      outboundMessage: await insertOrderContextMessage(db, input, context.order, buyerReturnCaseConfirmationMessage(submitted)),
       order: context.order,
       payment: context.payment,
       buyerReturn: submitted,
@@ -7347,7 +7361,7 @@ async function advanceBuyerReturnIntake(
   if (!media || (input.event.messageType !== "image" && input.event.messageType !== "document")) {
     return {
       state: "buyer_return_evidence_pending",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerReturnEvidencePromptMessage(intake), input.now),
+      outboundMessage: await insertOrderContextMessage(db, input, context.order, buyerReturnEvidencePromptMessage(intake)),
       order: context.order,
       payment: context.payment,
       buyerReturn: intake,
@@ -7403,7 +7417,7 @@ async function advanceBuyerReturnIntake(
     const submitted = { ...intake, step: "submitted" as const, returnCaseId: returnCase.id };
     return {
       state: "buyer_return_submitted",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, buyerReturnCaseConfirmationMessage(submitted), input.now),
+      outboundMessage: await insertOrderContextMessage(db, input, context.order, buyerReturnCaseConfirmationMessage(submitted)),
       order: context.order,
       payment: context.payment,
       buyerReturn: submitted,
@@ -7792,7 +7806,12 @@ async function advanceOrderTracking(
 
   return {
     state: "order_tracking_shared",
-    outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, orderTrackingMessage(input.plannedOrderStatus.fact, responseComposition?.body), input.now),
+    outboundMessage: await insertOrderContextMessage(
+      db,
+      input,
+      order,
+      orderTrackingMessage(input.plannedOrderStatus.fact, responseComposition?.body),
+    ),
     order,
     payment,
     responseComposition,
@@ -7980,6 +7999,7 @@ async function advanceProductCreation(
     user: UserRecord;
     event: WhatsAppInboundWebhookEvent;
     provider: WhatsAppProvider;
+    appUrl?: string;
     aiProvider: CatalogueAiProvider;
     uploadStorage?: UploadStorage;
     now: string;
@@ -8089,6 +8109,14 @@ async function advanceProductCreation(
       mediaAvailable: async (imageUrl) => await sellerProductMediaAvailable(db, input.uploadStorage, input.user.id, imageUrl),
       now: new Date(input.now),
     });
+    const publishedImageUrl = publicMediaUrl(created.product.images[0], input.appUrl);
+    if (publishedImageUrl) {
+      await insertOutboundWhatsAppMessage(db, input.session, input.provider, {
+        messageType: "image",
+        mediaUrl: publishedImageUrl,
+        body: created.product.title,
+      }, input.now);
+    }
     const outboundMessage = await insertOutboundWhatsAppMessage(
       db,
       input.session,
@@ -8188,7 +8216,17 @@ async function advanceProductCreation(
     );
   }
 
-  return await draftProductCreation(db, input, merchant, store);
+  return await promptProductCreation(
+    db,
+    input,
+    existing,
+    productDraftConfirmationMessage(
+      requireProductCreationDraft(existing),
+      "Use Publish, Edit details, or Keep as draft below. Nothing has been published.",
+    ),
+    "product_creation_confirm",
+    { merchant, store },
+  );
 }
 
 async function captureSellerProductImage(
@@ -8543,7 +8581,7 @@ async function promptProductDraftField(
 }
 
 function explicitProductDraftValues(value: string): Pick<ProductCreationMetadata, "title" | "category" | "description" | "price" | "stock"> {
-  const title = labelledProductDraftValue(value, "(?:(?:product|item)\\s+name|name|title)", 120);
+  const title = labelledProductDraftValue(value, "(?:(?:product|item)\\s+name|name|title)", 120)?.replace(/[.!?]+$/, "").trim();
   const category = labelledProductDraftValue(value, "category", 60)?.toLowerCase();
   const description = labelledProductDraftValue(value, "(?:description|details)", 500);
   const price = /(?:₦|#\s*\d|\b\d+(?:\.\d+)?k\b|\b(?:ngn|naira|price|cost)\b|\b(?:sells?|selling|goes?)\s+for\b)/i.test(value)
@@ -8576,7 +8614,14 @@ function conciseProductField(value: string, maxLength: number): string | undefin
 }
 
 function isStartProductDraftAction(value: string): boolean {
-  return /^(?:add|sell|create|list)(?:\s+(?:a|this|new))?\s+(?:product|item)$/i.test(value.trim());
+  const intentWords = new Set(["abeg", "i", "me", "my", "wan", "want", "wanna", "to", "please", "pls", "now", "sharp", "o", "na", "a", "this", "new"]);
+  const meaningful = value
+    .toLowerCase()
+    .replace(/[^a-z]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word && !intentWords.has(word));
+  return /^(?:add|sell|create|list) (?:product|item)$/.test(meaningful.join(" "));
 }
 
 async function promptProductCreation(
@@ -8681,6 +8726,23 @@ async function latestWhatsAppSession(db: AppDatabase, phoneNumber: string, conve
   const row = await db.queryOne<ChatSessionRow>(
     "SELECT * FROM chat_sessions WHERE conversation_identity = $1 ORDER BY last_message_at DESC, id DESC LIMIT 1",
     [identity],
+  );
+  return row ? mapChatSession(row) : undefined;
+}
+
+async function latestWhatsAppDomainSession(
+  db: AppDatabase,
+  phoneNumber: string,
+  domain: "commerce" | "homes",
+): Promise<ChatSessionRecord | undefined> {
+  const normalizedPhoneNumber = required(phoneNumber, "Phone number");
+  const row = await db.queryOne<ChatSessionRow>(
+    `SELECT * FROM chat_sessions
+     WHERE channel = 'whatsapp' AND phone_number = $1 AND tenant_id = 'neo' AND domain = $2
+     ORDER BY CASE WHEN conversation_identity = 'whatsapp:' || phone_number THEN 1 ELSE 0 END,
+              last_message_at DESC, id DESC
+     LIMIT 1`,
+    [normalizedPhoneNumber, domain],
   );
   return row ? mapChatSession(row) : undefined;
 }
@@ -9090,6 +9152,33 @@ async function insertOutboundWhatsAppMessage(
   return getMessageEvent(db, messageId);
 }
 
+async function insertOrderProductImage(
+  db: AppDatabase,
+  session: ChatSessionRecord,
+  provider: WhatsAppProvider,
+  order: OrderRecord,
+  appUrl: string | undefined,
+  now: string,
+): Promise<MessageEventRecord | undefined> {
+  const mediaUrl = publicMediaUrl(order.items[0]?.imageSnapshot, appUrl);
+  if (!mediaUrl) return undefined;
+  return await insertOutboundWhatsAppMessage(db, session, provider, {
+    messageType: "image",
+    mediaUrl,
+    body: sellerOrderName(order),
+  }, now);
+}
+
+async function insertOrderContextMessage(
+  db: AppDatabase,
+  input: { session: ChatSessionRecord; provider: WhatsAppProvider; appUrl?: string; now: string },
+  order: OrderRecord,
+  message: WhatsAppOutboundMessageContent,
+): Promise<MessageEventRecord> {
+  await insertOrderProductImage(db, input.session, input.provider, order, input.appUrl, input.now);
+  return await insertOutboundWhatsAppMessage(db, input.session, input.provider, message, input.now);
+}
+
 function readChatMetadata(session: ChatSessionRecord): ChatMetadata {
   return (session.metadata ?? {}) as ChatMetadata;
 }
@@ -9364,7 +9453,7 @@ async function sellerReturnLaterRecapMessage(
       try {
         const order = await getOrder(db, reference.targetId);
         if (order.merchantId === merchant.id) {
-          task = `reviewing order ${order.orderNumber}`;
+          task = `reviewing ${sellerOrderName(order)}`;
           changedFact = `It is now ${statusLabel(order.status)}.`;
           path = `/seller/orders/${encodeURIComponent(order.orderNumber)}`;
         }
@@ -13424,12 +13513,11 @@ async function sellerOrderListMessage(db: AppDatabase, orders: OrderRecord[]): P
       title: "Needs action",
       rows: await Promise.all(orders.map(async (order, index) => {
         const action = nextSellerOrderAction(order, await latestPendingShipmentQuote(db, order.id));
-        const firstItem = order.items[0]?.titleSnapshot ?? "Order item";
 
         return {
           id: String(index + 1),
-          title: shortText(`${index + 1}. ${order.orderNumber}`, 24),
-          description: shortText(`${action?.label ?? statusLabel(order.status)} · ${firstItem} · ${formatNaira(order.total)}`, 72),
+          title: shortText(`${index + 1}. ${sellerOrderName(order)}`, 24),
+          description: shortText(`${action?.label ?? statusLabel(order.status)} · ${formatNaira(order.total)}`, 72),
         };
       })),
     },
@@ -13442,8 +13530,8 @@ function sellerOrderFactListMessage(fact: SellerOrderListToolFact, body: string)
       title: "Needs action",
       rows: fact.orders.map((order, index) => ({
         id: String(index + 1),
-        title: shortText(`${index + 1}. ${order.orderNumber}`, 24),
-        description: shortText(`${order.nextActionLabel ?? statusLabel(order.orderStatus)} · ${order.itemTitle} · ${formatNaira(order.total)}`, 72),
+        title: shortText(`${index + 1}. ${order.itemTitle}`, 24),
+        description: shortText(`${order.nextActionLabel ?? statusLabel(order.orderStatus)} · ${formatNaira(order.total)}`, 72),
       })),
     },
   ]);
@@ -13452,13 +13540,13 @@ function sellerOrderFactListMessage(fact: SellerOrderListToolFact, body: string)
 function sellerOrderFactDetailBody(fact: SellerOrderDetailToolFact, prefix?: string): string {
   return [
     prefix,
-    fact.nextAction === "confirm_stock" ? `Review order ${fact.orderNumber} before accepting it.` : undefined,
-    `${fact.orderNumber}: ${fact.itemTitle} · ${formatNaira(fact.total)}.`,
+    fact.nextAction === "confirm_stock" ? `Review ${fact.itemTitle} before accepting it.` : undefined,
+    `${fact.itemTitle} · ${formatNaira(fact.total)}.`,
     `Buyer: ${fact.buyerPhoneNumber}. Status: ${statusLabel(fact.orderStatus)}.`,
     `Payment: ${fact.paymentStatus ? titleCase(fact.paymentStatus) : "No payment yet"}. Shipment: ${fact.shipmentTrackingNumber ?? (fact.shipmentStatus ? titleCase(fact.shipmentStatus) : "Not requested")}.`,
     fact.deliveryQuote ? `Delivery quote: ${formatNaira(fact.deliveryQuote.fee)} · ${fact.deliveryQuote.promisedDeliveryWindow}.` : undefined,
-    fact.orderStatus === "in_transit" ? `Order ${fact.orderNumber} is on the way.` : undefined,
-    fact.orderStatus === "preparing" ? `Order ${fact.orderNumber} is being prepared. Mark it ready only when it is packed.` : undefined,
+    fact.orderStatus === "in_transit" ? `${fact.itemTitle} is on the way.` : undefined,
+    fact.orderStatus === "preparing" ? `${fact.itemTitle} is being prepared. Mark it ready only when it is packed.` : undefined,
     fact.nextActionLabel ? `Next action: ${fact.nextActionLabel}.` : "No seller action is available for this order right now.",
   ].filter(Boolean).join("\n");
 }
@@ -13705,17 +13793,17 @@ async function sellerOrderDetailMessage(db: AppDatabase, merchant: MerchantRecor
   const bookingState = quote ? await shipmentBookingStateForQuote(db, quote.id) : undefined;
   const action = nextSellerOrderAction(order, quote);
   const blockedDispatch = action?.intent === "request_dispatch" && !canRequestSellerDispatch(merchant, order);
-  const firstItem = order.items[0]?.titleSnapshot ?? "Order item";
+  const orderName = sellerOrderName(order);
   const body = [
     prefix,
-    action?.intent === "confirm_stock" ? `Review order ${order.orderNumber} before accepting it.` : undefined,
-    `${order.orderNumber}: ${firstItem} · ${formatNaira(order.total)}.`,
+    action?.intent === "confirm_stock" ? `Review ${orderName} before accepting it.` : undefined,
+    `${orderName} · ${formatNaira(order.total)}.`,
     `Buyer: ${buyer.phoneNumber}. Status: ${statusLabel(order.status)}.`,
     `Payment: ${payment ? titleCase(payment.status) : "No payment yet"}. Shipment: ${shipment ? shipment.trackingNumber : "Not requested"}.`,
     quote ? `Delivery quote: ${formatNaira(quote.fee)} · ${quote.promisedDeliveryWindow}.` : undefined,
-    order.status === "in_transit" ? `Order ${order.orderNumber} is on the way.` : undefined,
+    order.status === "in_transit" ? `${orderName} is on the way.` : undefined,
     bookingState && ["pending", "processing", "retry", "reconciling"].includes(bookingState.status) ? "We’re checking this delivery. Don’t book it again." : undefined,
-    order.status === "preparing" ? `Order ${order.orderNumber} is being prepared. Mark it ready only when it is packed.` : undefined,
+    order.status === "preparing" ? `${orderName} is being prepared. Mark it ready only when it is packed.` : undefined,
     action && !blockedDispatch ? `Next action: ${action.label}.` : blockedDispatch ? sellerDispatchBlockedCopy(merchant, order) : sellerOrderNoActionCopy(order),
   ]
     .filter(Boolean)
@@ -13739,7 +13827,7 @@ async function sellerOrderDetailMessage(db: AppDatabase, merchant: MerchantRecor
 }
 
 function sellerOrderAcceptanceConfirmationMessage(order: OrderRecord, token: string, prefix?: string): WhatsAppOutboundMessageContent {
-  const body = `${prefix ? `${prefix}\n\n` : ""}Accept order ${order.orderNumber} and start preparing it?`;
+  const body = `${prefix ? `${prefix}\n\n` : ""}Accept ${sellerOrderName(order)} and start preparing it?`;
   return interactiveButtons(body, [
     { id: sellerOrderAcceptanceConfirmationId(token), title: "Confirm acceptance" },
     { id: sellerOrderAcceptanceCancellationId(token), title: "Not now" },
@@ -13756,7 +13844,7 @@ async function sellerOrderDispatchConfirmationMessage(
   const addresses = await shipmentQuoteAddresses(db, quote);
   const body = [
     prefix,
-    `Review the delivery details before dispatching order ${order.orderNumber}.`,
+    `Review the delivery details before dispatching ${sellerOrderName(order)}.`,
     `Courier quote: ${formatNaira(quote.fee)} · ${quote.promisedDeliveryWindow}.`,
     `Pickup: ${addresses.pickup.line1}, ${addresses.pickup.city}, ${addresses.pickup.state}.`,
     `Delivery: ${addresses.delivery.line1}, ${addresses.delivery.city}, ${addresses.delivery.state}.`,
@@ -13827,32 +13915,38 @@ function sellerFollowUpTemplateLabel(template: SellerFollowUpTemplate): string {
 
 async function sellerOrderActionBody(db: AppDatabase, order: OrderRecord, action: SellerOrderActionIntent, fact: SellerOrderFulfilmentActionFact): Promise<string> {
   const shipment = await shipmentForOrder(db, order.id);
+  const orderName = sellerOrderName(order);
 
   if (action === "confirm_stock") {
-    return `Order ${order.orderNumber} is accepted. Mark it preparing when work begins.`;
+    return `${orderName} is accepted. Mark it preparing when work begins.`;
   }
 
   if (action === "confirm_dispatch" && fact.providerOutcome === "queued") {
-    return `Dispatch booking for ${order.orderNumber} is queued. Courier confirmation and tracking are not available yet.`;
+    return `Dispatch booking for ${orderName} is queued. Courier confirmation and tracking are not available yet.`;
   }
 
   if (action === "request_dispatch" && fact.providerOutcome === "queued") {
-    return `Dispatch quote request for ${order.orderNumber} is queued. A courier quote is not available yet; refresh the order after provider confirmation.`;
+    return `Dispatch quote request for ${orderName} is queued. A courier quote is not available yet; refresh the order after provider confirmation.`;
   }
 
   if (action === "confirm_dispatch" && fact.providerOutcome === "confirmed" && shipment) {
-    return `Courier dispatch is confirmed for ${order.orderNumber}. Tracking: ${shipment.trackingNumber}.`;
+    return `Courier dispatch is confirmed for ${orderName}. Tracking: ${shipment.trackingNumber}.`;
   }
 
   if (action === "request_dispatch" && shipment) {
-    return `Dispatch requested for ${order.orderNumber}. Tracking: ${shipment.trackingNumber}.`;
+    return `Dispatch requested for ${orderName}. Tracking: ${shipment.trackingNumber}.`;
   }
 
-  if (action === "mark_preparing") return `Order ${order.orderNumber} is now being prepared.`;
-  if (action === "mark_ready") return `Order ${order.orderNumber} is ready for dispatch.`;
-  if (action === "complete_order") return `Order ${order.orderNumber} is complete.`;
+  if (action === "mark_preparing") return `${orderName} is now being prepared.`;
+  if (action === "mark_ready") return `${orderName} is ready for dispatch.`;
+  if (action === "complete_order") return `${orderName} is complete.`;
 
-  return `${sellerOrderActionLabel(action)} for ${order.orderNumber}. Status: ${statusLabel(order.status)}.`;
+  return `${sellerOrderActionLabel(action)} for ${orderName}. Status: ${statusLabel(order.status)}.`;
+}
+
+function sellerOrderName(order: OrderRecord): string {
+  const firstItem = order.items[0]?.titleSnapshot?.trim() || "Order item";
+  return order.items.length > 1 ? `${firstItem} +${order.items.length - 1} more` : firstItem;
 }
 
 function sellerOrderActionLabel(action: SellerOrderActionIntent): string {
@@ -14866,7 +14960,7 @@ function paymentConfirmationBody(order: OrderRecord, payment: PaymentRecord): st
 }
 
 function sellerPaymentConfirmationBody(order: OrderRecord, payment: PaymentRecord): string {
-  return `Payment confirmed for order ${order.orderNumber}: ${formatNaira(payment.amount)} received. Prepare the order for dispatch.`;
+  return `Payment confirmed for ${sellerOrderName(order)}: ${formatNaira(payment.amount)} received. Prepare it for dispatch.`;
 }
 
 function formatPaymentExpiry(expiresAt: string): string {

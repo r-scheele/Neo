@@ -83,7 +83,7 @@ const LAB_PARTICIPANTS = [
 ] as const;
 
 const LAB_HOMES_PHONE_NUMBERS = LAB_PARTICIPANTS.filter((participant) => participant.domain === "homes").map((participant) => participant.phoneNumber);
-const LAB_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x01]);
+const LAB_PRODUCT_IMAGE = readFileSync(new URL("../assets/seed/catalogue/category-08/product-04.webp", import.meta.url));
 const LAB_MP4 = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from("ftypisom00000000")]);
 const LAB_BRAND_ASSETS = new Map<string, Buffer>([
   ["/assets/brand/neo/neo-mark.png", readFileSync(new URL("../assets/brand/neo/neo-mark.png", import.meta.url))],
@@ -439,7 +439,7 @@ function createCapture(env: RuntimeEnv) {
     async downloadMedia(media) {
       return media.kind === "video"
         ? { data: LAB_MP4, contentType: "video/mp4", fileName: "homes-walkthrough.mp4" }
-        : { data: LAB_JPEG, contentType: "image/jpeg", fileName: "homes-photo.jpg" };
+        : { data: LAB_PRODUCT_IMAGE, contentType: "image/webp", fileName: "lab-product.webp" };
     },
   };
   const paymentProvider: PaymentProvider = {
@@ -505,16 +505,17 @@ const labConversationPlanner: ConversationPlanner = {
     const body = (input.body ?? "").toLowerCase();
     const buyerTracking = (/\b(?:track|where\s+is|view)\b[\s\S]*\b(?:order|delivery|package)\b|\bNEO-\d{8}-[A-Z0-9]+\b/i.test(input.body ?? ""))
       && input.session?.roleContext !== "seller";
+    const sellerOrders = /\borders?\b/.test(body) || input.session?.currentIntent === "seller_orders";
     const sellerProduct = /\b(?:add|create|list|sell)\b[\s\S]*\b(?:product|item)\b/.test(body)
-      || input.session?.currentIntent === "product_creation";
+      || (!sellerOrders && input.session?.currentIntent === "product_creation");
     const seller = !buyerTracking && (
       /\b(sell|seller|orders?|earnings|payout|catalogue)\b/.test(body)
       || sellerProduct
       || input.session?.roleContext === "seller"
     );
-    const sellerOrders = /\borders?\b/.test(body) || input.session?.currentIntent === "seller_orders";
     const buyerDiscovery = /\b(need|want|find|show|black|loafers|shoe|fashion|buy)\b/.test(body)
       || input.session?.currentIntent === "buyer_discovery";
+    const productQuery = buyerDiscovery ? labBuyerProductQuery(input.body) : undefined;
     return {
       intent: buyerTracking ? "order_tracking" : seller ? (sellerProduct ? "product_creation" : sellerOrders ? "seller_orders" : "seller_registration") : buyerDiscovery ? "buyer_discovery" : "unknown",
       roleContext: buyerTracking ? "buyer" : seller ? "seller" : buyerDiscovery ? "buyer" : input.session?.roleContext ?? "unknown",
@@ -526,9 +527,23 @@ const labConversationPlanner: ConversationPlanner = {
       clarificationQuestion: "",
       language: "en-NG",
       reason: "Lab deterministic fixture planner; the production runtime remains the executor.",
+      ...(productQuery ? { extractedEntities: { productQuery } } : {}),
     };
   },
 };
+
+function labBuyerProductQuery(value: string | undefined): string | undefined {
+  const words = (value ?? "")
+    .replace(/[^a-z0-9₦#-]+/gi, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((word) => !new Set([
+      "abeg", "please", "pls", "sharp", "now", "i", "me", "my", "need", "want", "buy", "get", "show", "find",
+      "where", "this", "the", "am", "make", "you", "help", "something",
+    ]).has(word.toLowerCase()));
+  const query = words.join(" ").trim();
+  return query || undefined;
+}
 
 class LabController {
   private readonly activeFlows = new Map<string, ActiveFlow>();
@@ -612,7 +627,7 @@ class LabController {
         type: mediaType,
         [mediaType]: {
           id: `lab-${mediaType}-${randomUUID()}`,
-          mime_type: mediaType === "video" ? "video/mp4" : "image/jpeg",
+          mime_type: mediaType === "video" ? "video/mp4" : "image/webp",
           caption,
         },
       }, mediaType));
@@ -816,6 +831,14 @@ class LabController {
     const payments = await this.input.db.query<{ provider: string; method: string; status: string; amount: number; currency: string; created_at: string }>(
       "SELECT provider, method, status, amount, currency, created_at FROM payments ORDER BY created_at DESC LIMIT 12",
     );
+    const catalogueProducts = await this.input.db.query<{ product_retailer_id: string; title: string; images_json: string }>(
+      `SELECT COALESCE(mapping.product_retailer_id, variant.sku) AS product_retailer_id, product.title, product.images_json
+       FROM product_variants variant
+       INNER JOIN products product ON product.id = variant.product_id
+       LEFT JOIN meta_catalog_items mapping ON mapping.product_variant_id = variant.id
+       WHERE product.status = 'published'
+       ORDER BY product.title, mapping.product_retailer_id`,
+    );
     const homesListings = await this.input.db.query<{ status: string; apartment_type: string | null; area_label: string | null; rent_period: string | null; availability_date: string | null; version: number; updated_at: string }>(
       "SELECT status, apartment_type, area_label, rent_period, availability_date, version, updated_at FROM homes_listings ORDER BY updated_at DESC LIMIT 12",
     );
@@ -856,9 +879,24 @@ class LabController {
       audit,
       orders: orders.map((order) => ({ ...order, buyerStatus: buyerOrderStatus(order.status) })),
       payments,
+      catalogueProducts: catalogueProducts.map((product) => ({
+        retailerId: product.product_retailer_id,
+        title: product.title,
+        imageUrl: labPublicProductImage(product.images_json, this.input.appUrl),
+      })),
       homes: { listings: homesListings, searches: homesSearches, matches: homesMatches, introductions: homesIntroductions },
       queues: await queueSnapshot(this.input.db),
     };
+  }
+}
+
+function labPublicProductImage(imagesJson: string, appUrl: string): string | undefined {
+  try {
+    const first = (JSON.parse(imagesJson) as unknown[]).find((value): value is string => typeof value === "string" && value.trim().length > 0);
+    if (!first) return undefined;
+    return /^https:\/\//i.test(first) ? first : new URL(first, appUrl).toString();
+  } catch {
+    return undefined;
   }
 }
 
@@ -1221,7 +1259,9 @@ function renderLabPage(): string {
   async function action(outboundId,actionId){setStatus('Sending the actual interactive reply…');await json('/api/interactions',{method:'POST',body:JSON.stringify({outboundId,actionId})});await refresh()}
   async function product(outboundId,catalogId,retailerId){setStatus('Selecting the actual product reference…');await json('/api/products',{method:'POST',body:JSON.stringify({outboundId,catalogId,retailerId})});await refresh()}
   async function openFlow(outboundId){const result=await json('/api/flows/open',{method:'POST',body:JSON.stringify({outboundId})});state.flow={id:result.flowId,asset:result.asset,response:result.response};$('#flow-modal').classList.remove('hidden');renderFlow()}
-  function renderMessage(message,target){const card=document.createElement('div');card.className='message outbound';appendText(card,'small',message.messageType+' · '+new Date(message.sentAt).toLocaleTimeString());appendText(card,'div',message.body);if(message.mediaUrl){const img=document.createElement('img');img.className='image';img.src=message.mediaUrl;img.alt='Neo media';card.append(img)}const i=message.interactive;if(i?.type==='flow'){const b=document.createElement('button');b.textContent=i.buttonText||'Open Flow';b.onclick=()=>openFlow(message.id);card.append(b)}else if(i?.type==='cta_url'){const a=document.createElement('a');a.href=i.url;a.textContent=i.buttonText;a.target='_blank';card.append(a)}else if(i?.type==='product'||i?.type==='product_list'){const entries=i.type==='product'?[i.productRetailerId]:i.sections.flatMap(s=>s.productRetailerIds);entries.forEach(id=>{const b=document.createElement('button');b.textContent='Select '+id;b.onclick=()=>product(message.id,i.catalogId,id);card.append(b)})}else controlsFor(message).forEach(control=>{const b=document.createElement('button');b.textContent=control.title;b.onclick=()=>action(message.id,control.id);card.append(b)});target.append(card)}
+  function catalogueProduct(retailerId){return (state.snapshot?.catalogueProducts||[]).find(product=>product.retailerId===retailerId)}
+  function appendMessageImage(card,src,alt){if(!src)return;const img=document.createElement('img');img.className='image message-image';img.src=src;img.alt=alt;card.append(img)}
+  function renderMessage(message,target){const card=document.createElement('div');card.className='message outbound';appendText(card,'small',message.messageType+' · '+new Date(message.sentAt).toLocaleTimeString());appendText(card,'div',message.body);if(message.mediaUrl)appendMessageImage(card,message.mediaUrl,'Image sent by Neo');const i=message.interactive;if(i?.type==='flow'){const b=document.createElement('button');b.textContent=i.buttonText||'Open Flow';b.onclick=()=>openFlow(message.id);card.append(b)}else if(i?.type==='cta_url'){const a=document.createElement('a');a.href=i.url;a.textContent=i.buttonText;a.target='_blank';card.append(a)}else if(i?.type==='product'||i?.type==='product_list'){const entries=i.type==='product'?[i.productRetailerId]:i.sections.flatMap(s=>s.productRetailerIds);const products=entries.map(catalogueProduct);const firstProduct=products.find(Boolean);appendMessageImage(card,products.find(product=>product?.imageUrl)?.imageUrl,firstProduct?.title||'Product preview');entries.forEach((id,index)=>{const productEntry=products[index];const b=document.createElement('button');b.textContent=productEntry?.title||'View product';b.onclick=()=>product(message.id,i.catalogId,id);card.append(b)})}else controlsFor(message).forEach(control=>{const b=document.createElement('button');b.textContent=control.title;b.onclick=()=>action(message.id,control.id);card.append(b)});target.append(card)}
   const homesPeople=[{id:'homes-mover',phone:'+2348090000111',title:'Homes mover',placeholder:'Try: I’m moving out'},{id:'homes-seeker',phone:'+2348090000112',title:'Homes seeker',placeholder:'Try: i need a place'},{id:'homes-seeker-b',phone:'+2348090000113',title:'Homes seeker B',placeholder:'Try: looking for a two-bedroom flat'}];
   function ensureLabParticipants(){[['+2348090000102',$('#buyer-messages')],['+2348090000101',$('#seller-messages')]].forEach(([phone,target])=>target.dataset.messagesFor=phone);const grid=$('.grid');homesPeople.forEach(person=>{if($('#'+person.id+'-messages'))return;const card=document.createElement('article');card.className='card conversation-card';card.dataset.conversation=person.id;card.dataset.domain='homes';card.innerHTML='<header class="card-head"><div><p class="card-kicker">Neo Homes</p><h3>'+person.title+'</h3></div><span class="presence">Ready</span></header><div id="'+person.id+'-messages" class="messages" data-testid="lab-'+person.id+'-messages" data-messages-for="'+person.phone+'"></div><form class="composer" data-phone="'+person.phone+'"><input aria-label="'+person.title+' message" data-testid="lab-'+person.id+'-input" placeholder="'+person.placeholder+'" required><button data-testid="lab-send-'+person.id+'">Send</button></form><section class="utility-panel"><p class="utility-title">Homes location & media</p><div class="utility-grid"><form class="lab-location" data-phone="'+person.phone+'"><label>Latitude<input name="latitude" type="number" step="0.000001" value="9.076500" required></label><label>Longitude<input name="longitude" type="number" step="0.000001" value="7.398600" required></label><label>Safe label<input name="name" value="Gwarinpa, Abuja"></label><button type="submit" data-testid="lab-share-location-'+person.id+'">Share location</button></form><form class="lab-media" data-phone="'+person.phone+'"><label>Attachment<select name="mediaType"><option value="image">Photo</option><option value="video">Walkthrough video</option></select></label><label>Caption<input name="caption" value="interior"></label><button type="submit" data-testid="lab-attach-media-'+person.id+'">Attach media</button></form></div></section>';grid.append(card)});}
   function inboundText(message){const raw=message.rawPayload.entry?.[0]?.changes?.[0]?.value?.messages?.[0]||{};return raw.text?.body||raw.image?.caption||raw.video?.caption||raw.location?.name||raw.location?.address||'interactive response'}

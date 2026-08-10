@@ -2273,11 +2273,34 @@ test("a first product action creates the seller workspace and drafts immediately
   });
 });
 
+test("an impatient product-start request is not saved as the product title", async () => {
+  await withWhatsAppDb(async (db) => {
+    const result = await ingestMockWhatsApp(db, "wa-event-product-impatient-start", "abeg i wan sell product now now", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    const draft = (result.session.metadata as { productCreation?: { title?: string; step?: string } }).productCreation;
+
+    assert.equal(result.session.state, "product_creation_collect_details");
+    assert.deepEqual(draft, { step: "details", checkpointId: `whatsapp-product-draft:${result.session.id}:wa-event-product-impatient-start` });
+    assert.match(result.outboundMessage?.body ?? "", /what should buyers call it/i);
+    assert.doesNotMatch(JSON.stringify(result.session.metadata), /abeg i wan sell/i);
+    assert.equal(await productCount(db), 0);
+  });
+});
+
 test("seller can publish a product through mock WhatsApp", async () => {
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);
 
     const drafted = await ingestMockWhatsApp(db, "wa-event-product-1", "Add product: Linen Co-ord Set — Black, ₦25,000, 3 pieces available.", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    const impatient = await ingestMockWhatsApp(db, "wa-event-product-impatient", "publish am now now why all this");
+    const impatientButtons = (impatient.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const impatientDraft = (impatient.session.metadata as { productCreation?: { title?: string; price?: number; stock?: number; step?: string } }).productCreation;
+    assert.equal(impatient.session.state, "product_creation_confirm");
+    assert.deepEqual(impatientDraft && { title: impatientDraft.title, price: impatientDraft.price, stock: impatientDraft.stock, step: impatientDraft.step }, {
+      title: "Linen Co-ord Set — Black", price: 25_000_00, stock: 3, step: "confirm",
+    });
+    assert.deepEqual(impatientButtons.map((button) => button.title), ["Publish", "Edit details", "Keep as draft"]);
+    assert.match(impatient.outboundMessage?.body ?? "", /Nothing has been published/i);
+    assert.equal(await productCount(db), 0);
     const publicationReview = await ingestMockWhatsApp(db, "wa-event-product-2", "publish");
     const publicationButtons = (publicationReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
     const confirmation = publicationButtons.find((button) => button.title === "Confirm publish");
@@ -5983,7 +6006,7 @@ test("duplicate payment webhook retries missing WhatsApp confirmations", async (
 
     assert.equal(retry.duplicate, true);
     assert.match(retry.outboundMessage?.body ?? "", /Payment confirmed/);
-    assert.match(retry.sellerOutboundMessage?.body ?? "", /Prepare the order/);
+    assert.match(retry.sellerOutboundMessage?.body ?? "", /Lagos Glow Wig.*Prepare it for dispatch/s);
     assert.equal(await messageCount(db), beforeMessages + 2);
 
     const afterSuccessfulRetry = await messageCount(db);
@@ -6040,7 +6063,7 @@ test("payment webhook retry does not resend confirmations already recorded befor
 
     assert.equal(retry.duplicate, true);
     assert.equal(retry.outboundMessage, undefined);
-    assert.match(retry.sellerOutboundMessage?.body ?? "", /Prepare the order/);
+    assert.match(retry.sellerOutboundMessage?.body ?? "", /Lagos Glow Wig.*Prepare it for dispatch/s);
     assert.equal(await messageCount(db), beforeMessages + 2);
   });
 });
@@ -6074,14 +6097,15 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.equal(listed.session.state, "seller_orders_list");
     assert.equal(listed.outboundMessage?.messageType, "interactive");
     assert.equal(listRawPayload?.interactive?.type, "list");
-    assert.match(JSON.stringify(listRawPayload?.interactive), new RegExp(confirmed.order.orderNumber));
+    assert.match(JSON.stringify(listRawPayload?.interactive), /Lagos Glow Wig/);
+    assert.doesNotMatch(JSON.stringify(listRawPayload?.interactive), new RegExp(confirmed.order.orderNumber));
     assert.match(JSON.stringify(listRawPayload?.interactive), /Accept order/);
 
     const selected = await ingestMockWhatsApp(db, "wa-event-seller-orders-2", "1");
     assert.equal(selected.session.state, "seller_orders_selected");
     assert.equal(selected.outboundMessage?.messageType, "interactive");
-    assert.match(selected.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
-    assert.match(selected.outboundMessage?.body ?? "", new RegExp(`Review order ${confirmed.order.orderNumber} before accepting it\\.`));
+    assert.match(selected.outboundMessage?.body ?? "", /Review Lagos Glow Wig before accepting it\./);
+    assert.doesNotMatch(selected.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
     assert.match(selected.outboundMessage?.body ?? "", /Next action: Accept order/);
 
     const acceptanceReview = await ingestMockWhatsApp(db, "wa-event-seller-orders-3", "Accept order");
@@ -6091,7 +6115,7 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.ok(acceptanceConfirmation);
     assert.ok(acceptanceCancellation);
     assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
-    assert.match(acceptanceReview.outboundMessage?.body ?? "", new RegExp(`Accept order ${confirmed.order.orderNumber} and start preparing it\\?`));
+    assert.match(acceptanceReview.outboundMessage?.body ?? "", /Accept Lagos Glow Wig and start preparing it\?/);
     assert.deepEqual(acceptanceButtons.map((button) => button.title), ["Confirm acceptance", "Not now"]);
 
     const acceptanceGreeting = await ingestMockWhatsApp(db, "wa-event-seller-orders-3-greeting", "Hello Neo");
@@ -6103,7 +6127,7 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
 
     const freeTextAcceptance = await ingestMockWhatsApp(db, "wa-event-seller-orders-3-free-text", "confirm acceptance");
     assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
-    assert.match(freeTextAcceptance.outboundMessage?.body ?? "", new RegExp(`Accept order ${confirmed.order.orderNumber} and start preparing it\\?`));
+    assert.match(freeTextAcceptance.outboundMessage?.body ?? "", /Accept Lagos Glow Wig and start preparing it\?/);
 
     const notNow = await ingestMockWhatsApp(db, "wa-event-seller-orders-3-not-now", acceptanceCancellation.id, "+2348011111111", { messageType: "interactive" });
     assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
@@ -6123,7 +6147,7 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     const stockDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string; semantic_delta_json: string; response_composition_json: string }>("SELECT required_tools_json, tool_results_json, semantic_delta_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [stockConfirmed.message.id]);
     assert.equal((await getOrder(db, confirmed.order.id)).status, "accepted");
     assert.equal(stockConfirmed.session.state, "seller_orders_selected");
-    assert.match(stockConfirmed.outboundMessage?.body ?? "", new RegExp(`Order ${confirmed.order.orderNumber} is accepted`));
+    assert.match(stockConfirmed.outboundMessage?.body ?? "", /Lagos Glow Wig is accepted/);
     assert.match(stockConfirmed.outboundMessage?.body ?? "", /Next action: Mark preparing/);
     assert.deepEqual(JSON.parse(stockDecision!.required_tools_json), ["seller_order_confirm_stock"]);
     assert.equal((JSON.parse(stockDecision!.semantic_delta_json) as { goal: { type: string } }).goal.type, "seller_order_fulfilment_action");
@@ -6146,7 +6170,7 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     const preparing = await ingestMockWhatsApp(db, "wa-event-seller-orders-4", "Mark preparing");
     assert.equal((await getOrder(db, confirmed.order.id)).status, "preparing");
     assert.equal(preparing.session.state, "seller_orders_selected");
-    assert.match(preparing.outboundMessage?.body ?? "", new RegExp(`Order ${confirmed.order.orderNumber} is now being prepared\\.`));
+    assert.match(preparing.outboundMessage?.body ?? "", /Lagos Glow Wig is now being prepared\./);
     assert.match(preparing.outboundMessage?.body ?? "", /Next action: Mark ready/);
     const preparingMilestone = await db.queryOne<{ raw_payload: string }>(
       "SELECT raw_payload FROM message_events WHERE direction = 'outbound' AND body LIKE '% is preparing your order.' ORDER BY created_at DESC LIMIT 1",
@@ -6157,7 +6181,7 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     assert.equal((await getOrder(db, confirmed.order.id)).status, "ready_for_dispatch");
     assert.equal(ready.session.state, "seller_orders_selected");
     assert.equal(ready.outboundMessage?.messageType, "interactive");
-    assert.match(ready.outboundMessage?.body ?? "", new RegExp(`Order ${confirmed.order.orderNumber} is ready for dispatch\\.`));
+    assert.match(ready.outboundMessage?.body ?? "", /Lagos Glow Wig is ready for dispatch\./);
     assert.match(ready.outboundMessage?.body ?? "", /Status: Ready for dispatch/);
     assert.match(ready.outboundMessage?.body ?? "", /merchant pickup address/);
     const readyMilestone = await db.queryOne<{ raw_payload: string }>(
@@ -6196,7 +6220,8 @@ test("seller can process paid orders through WhatsApp guided actions", async () 
     const dispatchConfirmation = dispatchButtons.find((button) => button.title === "Confirm dispatch");
     assert.ok(dispatchConfirmation);
     assert.equal(dispatchReview.session.state, "seller_order_dispatch_confirmation");
-    assert.match(dispatchReview.outboundMessage?.body ?? "", new RegExp(`Review the delivery details before dispatching order ${confirmed.order.orderNumber}`));
+    assert.match(dispatchReview.outboundMessage?.body ?? "", /Review the delivery details before dispatching Lagos Glow Wig/);
+    assert.doesNotMatch(dispatchReview.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
     assert.match(dispatchReview.outboundMessage?.body ?? "", /Pickup: 1 Seller Street, Ikeja, Lagos/);
     assert.match(dispatchReview.outboundMessage?.body ?? "", /Delivery:/);
     assert.match(JSON.stringify(dispatchReview.outboundMessage?.rawPayload), /Get help/);
@@ -6758,7 +6783,7 @@ test("seller order and customer goals resume safely and close without accidental
 
     const returnLaterRecap = await ingestMockWhatsApp(db, "seller-return-later-orders-recap", "Hello", sellerPhone, { appUrl: "https://app.example.test" });
     assert.equal(returnLaterRecap.session.state, "seller_orders_selected");
-    assert.match(returnLaterRecap.outboundMessage?.body ?? "", new RegExp(`Welcome back\\. You were reviewing order ${confirmed.order.orderNumber}\\. It is now Paid\\.`));
+    assert.match(returnLaterRecap.outboundMessage?.body ?? "", /Welcome back\. You were reviewing Lagos Glow Wig\. It is now Paid\./);
     assert.match(returnLaterRecap.outboundMessage?.body ?? "", new RegExp(`https://app\\.example\\.test/seller/orders/${confirmed.order.orderNumber}`));
     assert.match(JSON.stringify(returnLaterRecap.outboundMessage?.rawPayload), /Continue/);
     assert.match(JSON.stringify(returnLaterRecap.outboundMessage?.rawPayload), /Close this task/);
@@ -6766,7 +6791,8 @@ test("seller order and customer goals resume safely and close without accidental
 
     const continuedFromRecap = await ingestMockWhatsApp(db, "seller-return-later-orders-continue", "Continue current task", sellerPhone, { intent: "unknown", roleContext: "unknown" });
     assert.equal(continuedFromRecap.session.state, "seller_orders_selected");
-    assert.match(continuedFromRecap.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
+    assert.match(continuedFromRecap.outboundMessage?.body ?? "", /Lagos Glow Wig/);
+    assert.doesNotMatch(continuedFromRecap.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
     assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
 
     const buyerMessagesBeforeResume = await messageEventsForSession(db, ordered.session.id);
@@ -6777,7 +6803,8 @@ test("seller order and customer goals resume safely and close without accidental
     const resumed = await ingestMockWhatsApp(db, "seller-resume-orders", "Resume my seller orders", sellerPhone, { intent: "unknown", roleContext: "unknown" });
     assert.equal(resumed.session.state, "seller_orders_selected");
     assert.match(resumed.outboundMessage?.body ?? "", /Resumed after checking the current order state/);
-    assert.match(resumed.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
+    assert.match(resumed.outboundMessage?.body ?? "", /Lagos Glow Wig/);
+    assert.doesNotMatch(resumed.outboundMessage?.body ?? "", new RegExp(confirmed.order.orderNumber));
     assert.equal((await getOrder(db, confirmed.order.id)).status, "paid");
     assert.equal((await messageEventsForSession(db, ordered.session.id)).length, buyerMessagesBeforeResume.length);
 

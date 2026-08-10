@@ -838,7 +838,7 @@ test("Paystack webhook confirms payment and sends Meta WhatsApp updates when moc
       });
       await waitUntil(async () => {
         const outboundCount = await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events WHERE direction = 'outbound'");
-        return (await paymentForOrder(db, order.id))?.status === "confirmed" && metaMessages.length === 2 && Number(outboundCount?.count ?? 0) === 2;
+        return (await paymentForOrder(db, order.id))?.status === "confirmed" && metaMessages.length === 4 && Number(outboundCount?.count ?? 0) === 4;
       });
       const confirmedOrder = await getOrder(db, order.id);
       const confirmedPayment = await paymentForOrder(db, order.id);
@@ -847,13 +847,13 @@ test("Paystack webhook confirms payment and sends Meta WhatsApp updates when moc
       assert.equal(webhookResponse.status, 200);
       assert.equal(confirmedPayment?.status, "confirmed");
       assert.equal(confirmedOrder.status, "paid");
-      assert.equal(metaMessages.length, 2);
+      assert.equal(metaMessages.length, 4);
       assert.deepEqual(
         outbound.map((message) => message.provider),
-        ["meta", "meta"],
+        ["meta", "meta", "meta", "meta"],
       );
-      assert.match(outbound[0]?.body ?? "", /Payment confirmed/);
-      assert.match(outbound[1]?.body ?? "", /Prepare the order for dispatch/);
+      assert.match(outbound[1]?.body ?? "", /Payment confirmed/);
+      assert.match(outbound[3]?.body ?? "", /Prepare it for dispatch/);
 
       const transferBody = JSON.stringify({
         event: "transfer.pending",
@@ -939,10 +939,10 @@ test("Flutterwave webhook confirms payment once and sends Meta WhatsApp updates"
       assert.equal(first.status, 200);
       assert.equal(second.status, 200);
       assert.equal(secondBody.duplicate, true);
-      await waitUntil(async () => (await paymentForOrder(db, order.id))?.status === "confirmed" && metaMessages.length === 2);
+      await waitUntil(async () => (await paymentForOrder(db, order.id))?.status === "confirmed" && metaMessages.length === 4);
       assert.equal((await paymentForOrder(db, order.id))?.status, "confirmed");
       assert.equal((await getOrder(db, order.id)).status, "paid");
-      assert.equal(metaMessages.length, 2);
+      assert.equal(metaMessages.length, 4);
     } finally {
       globalThis.fetch = originalFetch;
       await close(server);

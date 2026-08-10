@@ -4,6 +4,12 @@ Companion diagrams: [Neo User Journey Flowcharts](./NEO_USER_JOURNEY_FLOWCHARTS.
 
 This document is primarily the Commerce journey on the Neo Commerce WhatsApp number. Neo Homes uses an entirely separate display number and Meta `phone_number_id`; no Commerce session, action, template, Flow, credential, allowlist, confirmation, queue identity, or business record crosses between the two numbers.
 
+## Commerce product continuity
+
+- When a buyer or seller turn is about one selected product or one order, show that product's current public image immediately before the text/actions when an image is available. Keep non-product tasks such as address entry, provider errors, identity, payout, and private evidence focused; never add decorative or unrelated imagery.
+- User-facing copy and action labels identify products and seller orders by product title. Product IDs, variant IDs, retailer IDs, SKUs, and internal order references remain hidden binding/audit/provider values; they must not replace the product title in visible chat, Flow, Lab, or web labels.
+- A missing or temporarily unreachable public image must not block the task. Continue with the product title and facts, while private draft, payment-evidence, return-evidence, and identity files remain private and are never echoed as product imagery.
+
 ## Neo Homes local MVP journey
 
 This journey is implemented locally behind default-off flags and is not deployed or available publicly.
@@ -94,7 +100,7 @@ This journey is implemented locally behind default-off flags and is not deployed
 
 ## 10. Review and choose whether to pay
 
-- **Best response display:** Return to WhatsApp with one scannable final checkout summary in this order: items, delivery service/window/fee, address, payment method, total. Show exactly three buttons: `Pay Now`, `Edit Checkout`, and `Cancel`. After `Pay Now`, show the payment request—not an order-confirmed receipt. No image or extra menu.
+- **Best response display:** Return to WhatsApp with the selected product image, then one scannable final checkout summary in this order: items, delivery service/window/fee, address, payment method, total. Show exactly three buttons: `Pay Now`, `Edit Checkout`, and `Cancel`. After `Pay Now`, show the product image with the payment request—not an order-confirmed receipt. No extra menu.
 - **What the buyer sees:** The current items, address, delivery quote, total, and an explicit boundary before Neo creates the payment-pending checkout
 - **How the buyer interacts:** Tap `Pay Now` to create the awaiting-payment order, `Edit Checkout` to reopen the same Flow with the staged details prefilled, or `Cancel`; free text cannot create the pending checkout or reserve stock
 - **Recommended writing:** **Before:** “Please check this checkout. No order, stock reservation, or payment request exists until you tap Pay Now.” **After:** “Order {reference} is awaiting payment.”
@@ -304,7 +310,7 @@ This journey is implemented locally behind default-off flags and is not deployed
 - **Best response display:** Show one grouped vertical summary with the total prominent and the separate-confirmation warning immediately above the button.
 - **What appears:** Shop, cart, total, address, and separate-confirmation warning
 - **How the buyer interacts:** Review everything, go back if needed, then leave the Flow for separate confirmation
-- **Image guidance:** No image if it pushes totals or the warning below the fold
+- **Image guidance:** In WhatsApp, send the selected product image immediately before the summary so totals and the warning remain together in the action message.
 
 # Seller journey
 
@@ -403,7 +409,7 @@ This journey is implemented locally behind default-off flags and is not deployed
 - **Best response display:** Use an order list first, then one full detail view with only valid next actions.
 - **What the seller sees:** Order items, buyer-safe details, payment readiness, delivery need, timeline, and allowed actions
 - **How the seller interacts:** Choose an order from the list, inspect full detail, then select one currently allowed action
-- **Recommended writing:** “Review order {reference} before accepting it.”
+- **Recommended writing:** “Review {product name} before accepting it.” Keep the internal order reference out of normal seller copy.
 - **Primary action:** `Accept order`, permitted alternative, or `Get help`
 
 ## 13. Accept order
@@ -411,7 +417,7 @@ This journey is implemented locally behind default-off flags and is not deployed
 - **Best response display:** Show one exact order confirmation with accept/not-now buttons.
 - **What the seller sees:** Exact order and effect of acceptance
 - **How the seller interacts:** Tap one explicit acceptance button after review; stale/free-text actions cannot accept it
-- **Recommended writing:** “Accept order {reference} and start preparing it?”
+- **Recommended writing:** “Accept {product name} and start preparing it?” Keep the internal order reference in the bound action only.
 - **Primary action:** `Confirm acceptance` or `Not now`
 
 ## 14. Prepare order
