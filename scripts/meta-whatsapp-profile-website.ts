@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { canonicalNeoBrandSiteUrl, neoBrandForDomain } from "../src/brand";
 import { envSourceFromDotEnv } from "../src/env";
 import { whatsappBusinessProfile } from "../src/meta-whatsapp-profile";
-import { parseWhatsAppNumberRoutes } from "../src/whatsapp-routing";
+import { parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "../src/whatsapp-routing";
 
 const env = envSourceFromDotEnv();
 const routeId = argument("--route");
@@ -19,7 +19,7 @@ if (!route) throw new Error(`No configured WhatsApp route exists with routeId ${
 const brand = neoBrandForDomain(route.domain);
 if (!brand.whatsappDisplayName) throw new Error(`Route ${route.routeId} has no product-scoped WhatsApp identity.`);
 const website = canonicalNeoBrandSiteUrl(brand.id);
-const token = required(env.META_WHATSAPP_ACCESS_TOKEN, "META_WHATSAPP_ACCESS_TOKEN");
+const token = required(routeToken(route), `access token for WhatsApp route ${route.routeId}`);
 const version = env.META_GRAPH_API_VERSION?.trim() || "v25.0";
 const current = await graph(`/${encodeURIComponent(route.phoneNumberId)}/whatsapp_business_profile?fields=websites`, { token, version });
 const profile = whatsappBusinessProfile(current);
@@ -58,11 +58,17 @@ if (websites.some((value: string) => normalizeUrl(value) === normalizeUrl(websit
   }, null, 2));
 }
 
-function configuredRoutes(): Array<{ routeId: string; domain: string; phoneNumberId: string }> {
+function configuredRoutes(): Array<{ routeId: string; domain: string; phoneNumberId: string; credentialProfileId?: string }> {
   const configured = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES);
-  if (configured?.length) return configured.map((item) => ({ routeId: item.routeId, domain: item.domain, phoneNumberId: item.phoneNumberId }));
+  if (configured?.length) return configured.map((item) => ({ routeId: item.routeId, domain: item.domain, phoneNumberId: item.phoneNumberId, credentialProfileId: item.credentialProfileId }));
   const phoneNumberId = required(env.META_WHATSAPP_PHONE_NUMBER_ID, "META_WHATSAPP_PHONE_NUMBER_ID");
   return [{ routeId: "commerce-primary", domain: "commerce", phoneNumberId }];
+}
+
+function routeToken(route: { domain: string; credentialProfileId?: string }): string | undefined {
+  const scoped = route.credentialProfileId ? parseWhatsAppRouteAccessTokens(env.WHATSAPP_ROUTE_ACCESS_TOKENS).get(route.credentialProfileId) : undefined;
+  if (scoped) return scoped;
+  return route.domain === "commerce" ? env.META_WHATSAPP_ACCESS_TOKEN?.trim() : undefined;
 }
 
 async function graph(path: string, input: { token: string; version: string; method?: "GET" | "POST"; form?: Record<string, string> }): Promise<Record<string, unknown>> {
