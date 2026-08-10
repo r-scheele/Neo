@@ -248,7 +248,7 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
     assert.match(page, /Neo Commerce Labs Ltd/);
     assert.match(page, /body:has\(\.legal\)/);
     assert.match(page, /class="neo-web neo-app-shell"/);
-    assert.match(page, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-3"/);
+    assert.match(page, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-4"/);
   }
 
   assert.match(renderDocumentationHomePage({
@@ -288,7 +288,9 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
     assert.match(landingHtml, /href="\/docs"/);
     assert.match(landingHtml, /Tell Neo what you need on WhatsApp\./);
     assert.match(landingHtml, /class="neo-web neo-grid-canvas"/);
-    assert.match(landingHtml, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-3"/);
+    assert.match(landingHtml, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-4"/);
+    assert.match(landingHtml, /src="\/assets\/web\/neo-scroll-motion\.js\?v=20260810-1" defer/);
+    assert.match(landingHtml, /class="neo-motion-story" data-neo-motion data-motion-theme="neo"/);
     assert.match(landingHtml, /Shop and sell on WhatsApp\./);
     assert.match(landingHtml, /Find a home privately\./);
     assert.match(landingHtml, /Connect privately/);
@@ -313,6 +315,7 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
     assert.match(commerceHtml, /class="brand-link neo-web-lockup"/);
     assert.doesNotMatch(commerceHtml, /neo-commerce-mark\.png/);
     assert.match(commerceHtml, /class="neo-web neo-marketing-product neo-marketing-product--commerce"/);
+    assert.match(commerceHtml, /data-neo-motion data-motion-theme="commerce"/);
     assert.doesNotMatch(commerceHtml, /Hi%20Neo%20Commerce|Tell Neo Commerce/);
     assert.doesNotMatch(commerceHtml, /2347041074812/);
     assert.equal(commerceWithPhone?.status, 200);
@@ -332,11 +335,13 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
     assert.match(homesHtml, /href="\/"/);
     assert.match(homesHtml, /href="\/docs"/);
     assert.match(homesHtml, /class="neo-web neo-marketing-product neo-marketing-product--homes"/);
+    assert.match(homesHtml, /data-neo-motion data-motion-theme="homes"/);
     assert.doesNotMatch(homesHtml, /wa\.me/);
     assert.doesNotMatch(`${landingHtml}${commerceHtml}${homesHtml}`, /shopwithneo\.com/);
 
     for (const path of [
       "/assets/web/neo-web-system.css",
+      "/assets/web/neo-scroll-motion.js",
       "/assets/fonts/geist/Geist-Variable.woff2",
       "/assets/fonts/geist/GeistMono-Variable.woff2",
       "/assets/brand/neo/neo-logo.png",

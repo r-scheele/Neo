@@ -260,6 +260,7 @@ const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
   ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/geist/GeistMono-Variable.woff2", { body: readFileSync(new URL("../assets/fonts/geist/GeistMono-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/web/neo-web-system.css", { body: readFileSync(new URL("../assets/web/neo-web-system.css", import.meta.url)), contentType: "text/css; charset=utf-8" }],
+  ["/assets/web/neo-scroll-motion.js", { body: readFileSync(new URL("../assets/web/neo-scroll-motion.js", import.meta.url)), contentType: "text/javascript; charset=utf-8" }],
   ["/assets/brand/neo/neo-logo.png", { body: readFileSync(new URL("../assets/brand/neo/neo-logo.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/brand/neo/neo-mark.png", { body: readFileSync(new URL("../assets/brand/neo/neo-mark.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/brand/commerce/neo-commerce-logo.png", { body: readFileSync(new URL("../assets/brand/commerce/neo-commerce-logo.png", import.meta.url)), contentType: "image/png" }],
@@ -5576,7 +5577,7 @@ function pageShell(title: string, body: string, brandId: "neo" | "commerce" = "c
   <title>${escapeHtml(`${brand.name} | ${title}`)}</title>
   <meta name="theme-color" content="${brand.themeColor}">
   <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
-  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-3">
+  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-4">
   <style>
     :root { color-scheme: light; --ink: #17211c; --muted: #5d665f; --line: #dfe5dd; --paper: #fbfcf8; --panel: #ffffff; --trust: #176b45; --sun: #b86b10; --soft: #eef4ef; }
     * { box-sizing: border-box; }
