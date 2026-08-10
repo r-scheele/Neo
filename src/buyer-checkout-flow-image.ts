@@ -7,7 +7,7 @@ const MAX_FLOW_IMAGE_BYTES = 300_000;
 const FLOW_IMAGE_TIMEOUT_MS = 2_000;
 const CACHE_TTL_MS = 10 * 60_000;
 const CACHE_LIMIT = 100;
-const PLACEHOLDER = readFileSync(new URL("../assets/brand/commerce/neo-commerce-mark.png", import.meta.url)).toString("base64");
+const PLACEHOLDER = readFileSync(new URL("../assets/brand/neo/neo-mark.png", import.meta.url)).toString("base64");
 const cache = new Map<string, { expiresAt: number; value: string }>();
 
 export async function buyerCheckoutFlowImage(source: string | undefined, allowedHosts: string[] = []): Promise<string> {
