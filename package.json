@@ -71,7 +71,7 @@
   "devDependencies": {
     "@playwright/test": "^1.62.1",
     "@types/node": "latest",
-    "@types/pg": "^8.20.0",
+    "@types/pg": "^8.21.0",
     "typescript": "latest"
   },
   "dependencies": {
