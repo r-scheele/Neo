@@ -93,6 +93,48 @@ test("MV-04 natural WhatsApp demand capture activates one consented search and r
   } finally { await db.close(); }
 });
 
+test("MV-04 keeps every clear criterion in a follow-up and asks only about ambiguous details", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  let sequence = 0;
+  const turn = async (body: string) => {
+    sequence += 1;
+    const event: WhatsAppInboundWebhookEvent = {
+      eventId: `combined-demand-${sequence}`,
+      providerMessageId: `combined-demand-${sequence}`,
+      fromPhoneNumber: "+2348000000065",
+      messageType: "text",
+      body,
+      rawPayload: {},
+    };
+    return await processHomesConversation(db, {
+      tenantId: "neo-homes",
+      conversationIdentity: "homes-primary:+2348000000065",
+      routeId: "homes-primary",
+      sourceEventId: event.eventId,
+      traceId: `trace-combined-${sequence}`,
+      event,
+      provider: mockWhatsAppProvider,
+      now: new Date(Date.UTC(2026, 7, 3, 13, sequence)).toISOString(),
+    });
+  };
+  try {
+    assert.match((await turn("Find an apartment")).message.body ?? "", /What type of apartment/i);
+    const clarification = await turn("1 bedroom flat in Jabi. It shouldn't be more than 2m, it should be close to FMC");
+
+    assert.equal(clarification.outcome, "homes_search_clarification_needed");
+    assert.doesNotMatch(clarification.message.body ?? "", /Which area do you want/i);
+    assert.match(clarification.message.body ?? "", /1 bedroom flat.*Jabi/i);
+    assert.match(clarification.message.body ?? "", /₦2m.*annual or monthly/i);
+    assert.match(clarification.message.body ?? "", /FMC.*share.*WhatsApp location/i);
+
+    const saved = await db.queryOne<{ apartment_type: string | null; area_label: string | null; max_rent_minor_units: number | null }>(
+      "SELECT apartment_type, area_label, max_rent_minor_units FROM homes_search_subscriptions",
+    );
+    assert.deepEqual(saved, { apartment_type: "1 bedroom flat", area_label: "Jabi", max_rent_minor_units: null });
+  } finally { await db.close(); }
+});
+
 test("MV-04 does not treat an unexpected media caption as a search answer", async () => {
   const db = openTestDatabase();
   await runMigrations(db);
