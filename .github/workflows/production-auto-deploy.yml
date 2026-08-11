@@ -1,0 +1,205 @@
+name: Production Automatic Deployment
+
+run-name: Production deployment / ${{ github.event.workflow_run.head_sha }}
+
+on:
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: production-promotion-authorization
+  cancel-in-progress: false
+
+jobs:
+  authorize-and-deploy-closed-beta:
+    name: Authorize and deploy exact main candidate
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production-promotion
+    env:
+      PRODUCTION_AUTOMATIC_DEPLOY_ENABLED: ${{ vars.PRODUCTION_AUTOMATIC_DEPLOY_ENABLED }}
+      CLOSED_BETA_LAB_PROMOTION_ENABLED: ${{ vars.CLOSED_BETA_LAB_PROMOTION_ENABLED }}
+      PROMOTION_APPLICATION_RELEASE: neo-app@0.1.0-${{ github.event.workflow_run.head_sha }}
+      PROMOTION_COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+      PROMOTION_LAB_CI_RUN_ID: ${{ github.event.workflow_run.id }}
+      PROMOTION_LAB_CI_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      CLOSED_BETA_LAB_PROMOTION_EVIDENCE_PATH: artifacts/closed-beta-lab-promotion/evidence.json
+      COOLIFY_API_BASE_URL: ${{ vars.COOLIFY_API_BASE_URL }}
+      COOLIFY_APPLICATION_UUID: ${{ vars.COOLIFY_APPLICATION_UUID }}
+      PRODUCTION_HEALTH_URL: ${{ vars.PRODUCTION_HEALTH_URL }}
+      PRODUCTION_READY_URL: ${{ vars.PRODUCTION_READY_URL }}
+      PRODUCTION_PROVIDER_HEALTH_URL: ${{ vars.PRODUCTION_PROVIDER_HEALTH_URL }}
+      COOLIFY_API_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check automatic deployment control
+        id: control
+        shell: bash
+        run: |
+          if [ "${PRODUCTION_AUTOMATIC_DEPLOY_ENABLED}" = "true" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          echo "Automatic production deployment is disabled by the protected environment control."
+
+      - name: Validate protected deployment configuration
+        if: steps.control.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in COOLIFY_API_BASE_URL COOLIFY_APPLICATION_UUID PRODUCTION_HEALTH_URL PRODUCTION_READY_URL PRODUCTION_PROVIDER_HEALTH_URL COOLIFY_API_TOKEN; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Protected deployment input ${name} is required."
+              exit 1
+            fi
+          done
+          if [ "${CLOSED_BETA_LAB_PROMOTION_ENABLED}" != "true" ]; then
+            echo "::error::The closed-beta Lab promotion lane is disabled."
+            exit 1
+          fi
+
+      - name: Check out the exact main candidate
+        if: steps.control.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prove the checkout matches the completed CI run
+        if: steps.control.outputs.enabled == 'true'
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "${PROMOTION_COMMIT_SHA}"
+
+      - name: Set up Node.js
+        if: steps.control.outputs.enabled == 'true'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.4.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install exact candidate dependencies
+        if: steps.control.outputs.enabled == 'true'
+        run: npm ci
+
+      - name: Verify exact main CI and Lab evidence
+        if: steps.control.outputs.enabled == 'true'
+        run: npm run release:verify:closed-beta-lab
+
+      - name: Upload bounded closed-beta authorization
+        if: steps.control.outputs.enabled == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: neo-closed-beta-lab-promotion-v1
+          path: artifacts/closed-beta-lab-promotion/evidence.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: false
+
+      - name: Trigger the exact Coolify deployment
+        if: steps.control.outputs.enabled == 'true'
+        id: deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+          response_file="$(mktemp)"
+          http_status="$(curl --silent --show-error --output "${response_file}" --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: Bearer ${COOLIFY_API_TOKEN}" \
+            --header "Content-Type: application/json" \
+            --data "{\"uuid\":\"${COOLIFY_APPLICATION_UUID}\",\"force\":false}" \
+            "${COOLIFY_API_BASE_URL%/}/api/v1/deploy")"
+          if [ "${http_status}" -lt 200 ] || [ "${http_status}" -ge 300 ]; then
+            echo "::error::Coolify rejected the deployment request with HTTP ${http_status}."
+            jq -c '{message}' "${response_file}" || true
+            exit 1
+          fi
+          deployment_uuid="$(jq -er '.deployments[0].deployment_uuid // .deployment_uuid' "${response_file}")"
+          echo "deployment_uuid=${deployment_uuid}" >> "${GITHUB_OUTPUT}"
+          echo "Coolify queued deployment ${deployment_uuid}."
+
+      - name: Wait for the exact Coolify deployment
+        if: steps.control.outputs.enabled == 'true'
+        shell: bash
+        env:
+          DEPLOYMENT_UUID: ${{ steps.deploy.outputs.deployment_uuid }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 240); do
+            deployment="$(curl --fail --silent --show-error \
+              --header "Authorization: Bearer ${COOLIFY_API_TOKEN}" \
+              "${COOLIFY_API_BASE_URL%/}/api/v1/deployments/${DEPLOYMENT_UUID}")"
+            status="$(jq -er '.status' <<< "${deployment}")"
+            case "${status}" in
+              finished|completed|success)
+                deployed_commit="$(jq -er '.commit' <<< "${deployment}")"
+                if [ "${deployed_commit}" != "${PROMOTION_COMMIT_SHA}" ]; then
+                  echo "::error::Coolify completed the wrong commit: ${deployed_commit}."
+                  exit 1
+                fi
+                echo "Coolify completed exact commit ${deployed_commit}."
+                exit 0
+                ;;
+              failed|cancelled|canceled)
+                echo "::error::Coolify deployment ${DEPLOYMENT_UUID} ended with status ${status}."
+                exit 1
+                ;;
+            esac
+            sleep 5
+          done
+          echo "::error::Coolify deployment ${DEPLOYMENT_UUID} did not finish within 20 minutes."
+          exit 1
+
+      - name: Verify the live release and safety endpoints
+        if: steps.control.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 120); do
+            if health="$(curl --fail --silent --show-error "${PRODUCTION_HEALTH_URL}")" \
+              && [ "$(jq -r '.ok' <<< "${health}")" = "true" ] \
+              && [ "$(jq -r '.applicationRelease' <<< "${health}")" = "${PROMOTION_APPLICATION_RELEASE}" ]; then
+              image_digest="$(jq -er '.applicationImageDigest' <<< "${health}")"
+              ready="$(curl --fail --silent --show-error "${PRODUCTION_READY_URL}")"
+              providers="$(curl --fail --silent --show-error "${PRODUCTION_PROVIDER_HEALTH_URL}")"
+              test "$(jq -r '.ok' <<< "${ready}")" = "true"
+              test "$(jq -r '.ok' <<< "${providers}")" = "true"
+              echo "Verified ${PROMOTION_APPLICATION_RELEASE} at ${PRODUCTION_HEALTH_URL}."
+              echo "Image digest: ${image_digest}"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The live service did not expose ${PROMOTION_APPLICATION_RELEASE} within 10 minutes."
+          exit 1
+
+      - name: Record the automatic deployment result
+        if: steps.control.outputs.enabled == 'true'
+        shell: bash
+        env:
+          DEPLOYMENT_UUID: ${{ steps.deploy.outputs.deployment_uuid }}
+        run: |
+          {
+            echo "## Production deployment complete"
+            echo
+            echo "The exact successful main CI candidate was authorized through the closed-beta Lab gate and deployed through Coolify."
+            echo
+            echo "- Release: \`${PROMOTION_APPLICATION_RELEASE}\`"
+            echo "- Commit: \`${PROMOTION_COMMIT_SHA}\`"
+            echo "- CI run: \`${PROMOTION_LAB_CI_RUN_ID}\` attempt \`${PROMOTION_LAB_CI_RUN_ATTEMPT}\`"
+            echo "- Coolify deployment: \`${DEPLOYMENT_UUID}\`"
+            echo
+            echo "No provider, beta-boundary, payment, payout, refund, courier, or Homes activation setting was changed."
+          } >> "${GITHUB_STEP_SUMMARY}"

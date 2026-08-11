@@ -32,6 +32,23 @@ PROMOTION_LAB_CI_RUN_ATTEMPT=<successful-run-attempt>
 
 Dispatch `Production Promotion Authorization` from the exact main commit with mode `authorize-closed-beta-lab-candidate`. Archive the fixed artifact and deploy that exact commit. The authorization workflow never deploys by itself.
 
+## Automatic exact-main deployment
+
+The default delivery path is `.github/workflows/production-auto-deploy.yml`. After a successful `CI` push run on `main`, it derives the release, commit, run ID, and attempt directly from that completed run, repeats the closed-beta authorization verification, archives the bounded artifact, deploys the exact commit through the Coolify API, and verifies the live health, readiness, provider-health, release, and image-digest responses. Pull-request, branch, cancelled, and failed CI runs cannot enter this job.
+
+Keep `PRODUCTION_AUTOMATIC_DEPLOY_ENABLED=false` until all protected configuration is installed. The `production-promotion` environment requires these additional values:
+
+```dotenv
+PRODUCTION_AUTOMATIC_DEPLOY_ENABLED=true
+COOLIFY_API_BASE_URL=<Coolify dashboard origin>
+COOLIFY_APPLICATION_UUID=<production application UUID>
+PRODUCTION_HEALTH_URL=https://api.withneo.app/health
+PRODUCTION_READY_URL=https://api.withneo.app/ready
+PRODUCTION_PROVIDER_HEALTH_URL=https://api.withneo.app/health/providers
+```
+
+Store `COOLIFY_API_TOKEN` only as an environment secret. It must be scoped to the owning Coolify team with only `read` and `deploy` permissions. Do not grant `read:sensitive`, `write`, or `root`. Keep Coolify's raw push auto-deploy disabled because it would deploy before the exact-main CI and promotion checks complete. The manual workflow above remains the fallback when automatic deployment is disabled.
+
 ## Deployment and verification
 
 1. Keep `CLOSED_BETA_PROVIDER_WRITES_ENABLED=true`, the tester boundary active, public promotion disabled, and every unsupported capability off.
