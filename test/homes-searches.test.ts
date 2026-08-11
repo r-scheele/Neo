@@ -69,13 +69,14 @@ test("MV-04 natural WhatsApp demand capture activates one consented search and r
     return await processHomesConversation(db, { tenantId: "neo-homes", conversationIdentity: "homes-primary:+2348000000062", routeId: "homes-primary", sourceEventId: event.eventId, traceId: `trace-${sequence}`, event, provider: mockWhatsAppProvider, now: new Date(Date.UTC(2026, 7, 3, 11, sequence)).toISOString() });
   };
   try {
-    assert.match((await turn("I need a two-bedroom home in Gwarinpa, Abuja under ₦4m")).message.body ?? "", /fees/i);
-    assert.match((await turn("hello")).message.body ?? "", /fees/i);
-    await turn("include fees");
-    await turn("2026-09-01 to 2026-09-30");
-    await turn("30 minutes driving");
-    await turn("standard");
-    const review = await turn("Yes, notify me");
+    const started = await turn("Abeg I need 2 bedroom around Gwarinpa, nothing pass ₦4m.");
+    assert.equal(started.message.messageType, "interactive");
+    assert.match(started.message.body ?? "", /When do you need it/i);
+    assert.match((await turn("Help")).message.body ?? "", /When do you need it/i);
+    const consent = await turn("This month", { messageType: "interactive" });
+    assert.equal(consent.message.messageType, "interactive");
+    assert.match(consent.message.body ?? "", /notify you/i);
+    const review = await turn("Notify me", { messageType: "interactive" });
     assert.equal(review.outcome, "homes_search_review_ready");
     assert.equal(review.message.messageType, "interactive");
     const token = review.message.interactive?.type === "button" ? review.message.interactive.buttons[0]?.id : undefined;
@@ -85,8 +86,8 @@ test("MV-04 natural WhatsApp demand capture activates one consented search and r
     assert.match(kept.message.body ?? "", /No change was made/i);
     const active = await turn(token!, { messageType: "interactive" });
     assert.equal(active.outcome, "homes_search_active");
-    const row = await db.queryOne<{ status: string; notification_consent: boolean; desired_travel_minutes: number; reference_latitude: number | null; area_label: string }>("SELECT status, notification_consent, desired_travel_minutes, reference_latitude, area_label FROM homes_search_subscriptions");
-    assert.deepEqual(row, { status: "active", notification_consent: true, desired_travel_minutes: 30, reference_latitude: null, area_label: "Gwarinpa, Abuja" });
+    const row = await db.queryOne<{ status: string; apartment_type: string; max_rent_minor_units: number; notification_consent: boolean; notification_preference: string; desired_travel_minutes: number | null; reference_latitude: number | null; area_label: string; move_in_start: string; move_in_end: string }>("SELECT status, apartment_type, max_rent_minor_units, notification_consent, notification_preference, desired_travel_minutes, reference_latitude, area_label, move_in_start, move_in_end FROM homes_search_subscriptions");
+    assert.deepEqual(row, { status: "active", apartment_type: "2 bedroom", max_rent_minor_units: 400_000_000, notification_consent: true, notification_preference: "standard", desired_travel_minutes: null, reference_latitude: null, area_label: "Gwarinpa", move_in_start: "2026-08-03", move_in_end: "2026-08-31" });
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
   } finally { await db.close(); }
@@ -120,5 +121,25 @@ test("MV-04 does not treat an unexpected media caption as a search answer", asyn
     assert.match(media.message.body ?? "", /Which area/i);
     const saved = await db.queryOne<{ area_label: string | null }>("SELECT area_label FROM homes_search_subscriptions");
     assert.equal(saved?.area_label, null);
+  } finally { await db.close(); }
+});
+
+test("MV-04 declining match alerts keeps the captured search private and inactive", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  let sequence = 0;
+  const turn = async (body: string, messageType: WhatsAppInboundWebhookEvent["messageType"] = "text") => {
+    sequence += 1;
+    const event: WhatsAppInboundWebhookEvent = { eventId: `no-alert-${sequence}`, providerMessageId: `no-alert-${sequence}`, fromPhoneNumber: "+2348000000064", messageType, body, rawPayload: {} };
+    return await processHomesConversation(db, { tenantId: "neo-homes", conversationIdentity: "homes-primary:+2348000000064", routeId: "homes-primary", sourceEventId: event.eventId, traceId: `trace-no-alert-${sequence}`, event, provider: mockWhatsAppProvider, now: "2026-08-11T12:00:00.000Z" });
+  };
+  try {
+    await turn("I need a studio in Wuse under ₦2m");
+    await turn("Immediately", "interactive");
+    const declined = await turn("No thanks", "interactive");
+    assert.equal(declined.outcome, "homes_search_saved_private");
+    assert.match(declined.message.body ?? "", /not active/i);
+    assert.deepEqual(await db.queryOne("SELECT status, notification_consent FROM homes_search_subscriptions"), { status: "draft", notification_consent: false });
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM platform_pending_confirmations"))?.count, 0);
   } finally { await db.close(); }
 });

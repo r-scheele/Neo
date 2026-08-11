@@ -18,6 +18,7 @@ import {
 } from "./homes-searches";
 import { evaluateHomesSearchMatches } from "./homes-matching";
 import type { HomesParticipant } from "./homes-listings";
+import { extractHomesInitialDemandCriteria, isHomesDemandIntent } from "./homes-language";
 
 export async function processHomesDemandConversation(
   db: AppDatabase,
@@ -80,7 +81,7 @@ export async function processHomesDemandConversation(
     return await stageAction(db, input, participant, search, verb, now);
   }
 
-  if (!draft && !isDemandIntent(body)) {
+  if (!draft && !isHomesDemandIntent(body)) {
     if (!participant) return undefined;
     const searches = await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id });
     const current = searches.find((item) => item.status === "active" || item.status === "paused");
@@ -96,7 +97,7 @@ export async function processHomesDemandConversation(
     });
     participant = created.participant;
     draft = created.subscription;
-    const extracted = extractInitialCriteria(body);
+    const extracted = /^find an apartment$/i.test(body) ? {} : extractHomesInitialDemandCriteria(body, now);
     if (Object.keys(extracted).length > 0) {
       draft = await updateHomesSearch(db, { ...searchScope(input, participant, draft), expectedVersion: draft.version, ...extracted, sourceEventId: `${input.sourceEventId}:criteria`, traceId: input.traceId, now });
     }
@@ -109,9 +110,13 @@ export async function processHomesDemandConversation(
       ...scope, expectedVersion: draft.version, latitude: input.event.location.latitude, longitude: input.event.location.longitude,
       source: "whatsapp_shared_location", sourceEventId: input.sourceEventId, traceId: input.traceId, now,
     });
-  } else if (input.event.messageType !== "text") {
+  } else if (input.event.messageType !== "text" && input.event.messageType !== "interactive") {
     return response("homes_search_input_unsupported", demandPrompt((await homesSearchMissingFields(db, scope))[0]), 0, draft.id);
-  } else if (!/^(?:resume|continue|hi|hello|hey)$/i.test(body)) {
+  } else if (!/^(?:resume|continue|hi|hello|hey|help|menu)$/i.test(body)) {
+    const missing = (await homesSearchMissingFields(db, scope))[0];
+    if (missing === "notification consent" && /^(?:no|no thanks|not now|don't notify me|do not notify me)$/i.test(body)) {
+      return response("homes_search_saved_private", "Okay. Your search is saved privately but is not active, and Neo will not send match alerts. Send “resume” whenever you want to continue.", 0, draft.id);
+    }
     try {
       const applied = await applyAnswer(db, scope, draft, body, input.sourceEventId, input.traceId, now);
       if (!applied) return response("homes_search_answer_invalid", demandPrompt((await homesSearchMissingFields(db, scope))[0]), 0, draft.id);
@@ -138,39 +143,15 @@ async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: Hom
     const amount = parseNaira(body); if (!amount) return false;
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, maxRentMinorUnits: amount * 100, maxRentPeriod: /month/i.test(body) ? "monthly" : "annual", sourceEventId, traceId, now }); return true;
   }
-  if (missing === "fee treatment") {
-    const feeTreatment = /(?:include|including|total|plus).*(?:fee)|fees?.*(?:include|total|fit)/i.test(body) ? "rent_plus_disclosed_fees" : /rent only|exclude fees|before fees/i.test(body) ? "rent_only" : undefined;
-    if (!feeTreatment) return false;
-    await updateHomesSearch(db, { ...scope, expectedVersion: search.version, feeTreatment, sourceEventId, traceId, now }); return true;
-  }
   if (missing === "move-in date") {
-    const dates = [...body.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)].map((match) => match[0]);
-    if (!dates[0]) return false;
-    await updateHomesSearch(db, { ...scope, expectedVersion: search.version, moveInStart: dates[0], ...(dates[1] ? { moveInEnd: dates[1] } : {}), sourceEventId, traceId, now }); return true;
-  }
-  if (missing === "distance or travel preference") {
-    const distance = body.match(/(?:within|max(?:imum)?\s*)?\s*(\d+(?:\.\d+)?)\s*km\b/i);
-    const travel = body.match(/(\d+)\s*(?:minutes?|mins?)\s*(driving|walking|transit)?/i);
-    if (/^(?:skip|none|no limit|not important)$/i.test(body)) {
-      await updateHomesSearch(db, { ...scope, expectedVersion: search.version, mobilityPreferenceConfirmed: true, sourceEventId, traceId, now }); return true;
-    }
-    if (distance) {
-      await updateHomesSearch(db, { ...scope, expectedVersion: search.version, maxDistanceKm: Number(distance[1]), mobilityPreferenceConfirmed: true, sourceEventId, traceId, now }); return true;
-    }
-    if (travel) {
-      await updateHomesSearch(db, { ...scope, expectedVersion: search.version, desiredTravelMinutes: Number(travel[1]), travelMode: (travel[2]?.toLowerCase() as "driving" | "walking" | "transit") ?? "driving", mobilityPreferenceConfirmed: true, sourceEventId, traceId, now }); return true;
-    }
-    return false;
-  }
-  if (missing === "notification preference") {
-    const preference = /instant/i.test(body) ? "instant" : /standard|normal/i.test(body) ? "standard" : undefined;
-    if (!preference) return false;
-    await updateHomesSearch(db, { ...scope, expectedVersion: search.version, notificationPreference: preference, sourceEventId, traceId, now }); return true;
+    const window = extractHomesInitialDemandCriteria(body, now);
+    if (!window.moveInStart) return false;
+    await updateHomesSearch(db, { ...scope, expectedVersion: search.version, moveInStart: window.moveInStart, ...(window.moveInEnd ? { moveInEnd: window.moveInEnd } : {}), sourceEventId, traceId, now }); return true;
   }
   if (missing === "notification consent") {
     if (!/^(?:yes|i agree|consent|notify me|yes,? notify me)$/i.test(body)) return false;
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, notificationConsent: true,
-      notificationPreference: search.notificationPreference, expiresAt: new Date(Date.parse(now) + 30 * 24 * 60 * 60_000).toISOString(), sourceEventId, traceId, now }); return true;
+      notificationPreference: search.notificationPreference ?? "standard", expiresAt: new Date(Date.parse(now) + 30 * 24 * 60 * 60_000).toISOString(), sourceEventId, traceId, now }); return true;
   }
   return false;
 }
@@ -193,28 +174,28 @@ async function stageAction(db: AppDatabase, input: { tenantId: string; conversat
   }
 }
 
-function demandPrompt(field?: string): string {
-  return ({
-    "apartment type": "What type of home do you need? For example: two-bedroom flat.",
+function demandPrompt(field?: string): WhatsAppOutboundMessagePayload {
+  if (field === "move-in date") {
+    const body = "When do you need it? You can also type a date.";
+    return { messageType: "interactive", body, interactive: { type: "button", body, buttons: [
+      { id: "Immediately", title: "Immediately" },
+      { id: "This month", title: "This month" },
+      { id: "Just looking", title: "Just looking" },
+    ] } };
+  }
+  if (field === "notification consent") {
+    const body = "Should Neo notify you only when a relevant apartment appears?";
+    return { messageType: "interactive", body, interactive: { type: "button", body, buttons: [
+      { id: "Notify me", title: "Notify me" },
+      { id: "No thanks", title: "No thanks" },
+    ] } };
+  }
+  const body = ({
+    "apartment type": "What type of apartment do you need? For example: two-bedroom flat.",
     "desired area or reference location": "Which area do you want? You can type a neighbourhood or privately share a WhatsApp reference location.",
-    "maximum rent": "What is your maximum rent? For example: ₦3,500,000 annual.",
-    "fee treatment": "Should disclosed fees fit inside that maximum? Reply “include fees” or “rent only”.",
-    "move-in date": "When can you move? Send YYYY-MM-DD, or a window like 2026-09-01 to 2026-09-30.",
-    "distance or travel preference": "Any useful limit? Reply “within 10 km”, “30 minutes driving”, or “skip”. Travel is used only with supported provider evidence.",
-    "notification preference": "Do you prefer standard or instant notifications? Ordinary relevant matching is free either way.",
-    "notification consent": "May Neo notify you only about relevant matches for this search? Reply “Yes, notify me” to consent.",
-  } as Record<string, string>)[field ?? ""] ?? "Send “resume” to continue your Homes search.";
-}
-
-function extractInitialCriteria(body: string): Partial<Pick<HomesSearchSubscription, "apartmentType" | "areaLabel" | "maxRentMinorUnits">> {
-  const result: Partial<Pick<HomesSearchSubscription, "apartmentType" | "areaLabel" | "maxRentMinorUnits">> = {};
-  const apartment = body.match(/\b((?:studio|self[- ]contained|one|two|three|four|1|2|3|4)[- ]?(?:bedroom)?\s*(?:flat|apartment|house|home)|(?:flat|apartment|house))\b/i);
-  if (apartment) result.apartmentType = apartment[1].trim();
-  const area = body.match(/\bin\s+([A-Za-z][A-Za-z, .'-]{2,60}?)(?=\s+(?:under|below|for|max|by|from)\b|$)/i);
-  if (area) result.areaLabel = area[1].trim();
-  const amount = parseNaira(body);
-  if (amount && /₦|ngn|\b(?:under|below|max(?:imum)?|budget)\b/i.test(body)) { result.maxRentMinorUnits = amount * 100; (result as { maxRentPeriod?: "monthly" | "annual" }).maxRentPeriod = /month/i.test(body) ? "monthly" : "annual"; }
-  return result;
+    "maximum rent": "What is the most you want to pay for rent? For example: ₦3.5m a year.",
+  } as Record<string, string>)[field ?? ""] ?? "Send “resume” to continue your apartment search.";
+  return { messageType: "text", body };
 }
 
 function searchScope(input: { tenantId: string; conversationIdentity: string; event: WhatsAppInboundWebhookEvent }, participant: HomesParticipant, search: HomesSearchSubscription): HomesSearchScope {
@@ -225,12 +206,11 @@ async function findParticipant(db: AppDatabase, tenantId: string, phoneNumber: s
   return row ? { id: row.id, tenantId: row.tenant_id, canonicalPhone: row.canonical_phone, createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
 }
 function searchActionToken(body: string): HomesSearchAction | undefined { return body.match(/^confirm:homes:(activate_search|pause_search|resume_search|delete_search):/)?.[1] as HomesSearchAction | undefined; }
-function isDemandIntent(body: string): boolean { return /\b(?:(?:looking|searching)\s+for|need|find|new home search)\b[\s\S]*\b(?:flat|house|home|place|apartment)\b/i.test(body); }
 function parseNaira(value: string): number | undefined {
   const match = value.replace(/,/g, "").match(/(?:₦|ngn\s*)?(\d+(?:\.\d+)?)\s*([km])?/i); if (!match) return undefined;
   const multiplier = match[2]?.toLowerCase() === "m" ? 1_000_000 : match[2]?.toLowerCase() === "k" ? 1_000 : 1;
   const amount = Math.round(Number(match[1]) * multiplier); return Number.isSafeInteger(amount) && amount > 0 ? amount : undefined;
 }
-function response(outcome: string, body: string, writes: 0 | 1, id?: string): HomesSupplyConversationResult {
-  return { outcome, message: { messageType: "text", body } satisfies WhatsAppOutboundMessagePayload, writes, ...(id ? { listingId: id } : {}) };
+function response(outcome: string, message: string | WhatsAppOutboundMessagePayload, writes: 0 | 1, id?: string): HomesSupplyConversationResult {
+  return { outcome, message: typeof message === "string" ? { messageType: "text", body: message } : message, writes, ...(id ? { listingId: id } : {}) };
 }

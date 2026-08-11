@@ -10,14 +10,14 @@ This document is primarily the Commerce journey on the Neo Commerce WhatsApp num
 - User-facing copy and action labels identify products and seller orders by product title. Product IDs, variant IDs, retailer IDs, SKUs, and internal order references remain hidden binding/audit/provider values; they must not replace the product title in visible chat, Flow, Lab, or web labels.
 - A missing or temporarily unreachable public image must not block the task. Continue with the product title and facts, while private draft, payment-evidence, return-evidence, and identity files remain private and are never echoed as product imagery.
 
-## Neo Homes local MVP journey
+## Neo Homes controlled MVP journey
 
-This journey is implemented locally behind default-off flags and is not deployed or available publicly.
+This journey is implemented for the dedicated Homes route inside its controlled beta boundary. It is not public availability or provider certification.
 
-1. On the dedicated Homes number, “I’m moving out” creates or resumes one private free listing draft. Neo asks for the most useful missing fact: shared/pinned location, apartment type, rent period/amount, disclosed fees, availability, safe area label, private interior/walkthrough media, and private exterior/surroundings media.
+1. A greeting or `Help` shows exactly `Find an apartment`, `List an apartment`, and `Help`; a clear free-text request skips the menu. `List an apartment` covers a mover or an agent and creates or resumes one private free listing draft without registration or a role-selection detour. Neo asks for the most useful missing fact: shared/pinned location, apartment type, rent period/amount, disclosed fees, availability, safe area label, private interior/walkthrough media, and private exterior/surroundings media.
 2. Typed location is secondary. Publication remains blocked until canonical WhatsApp coordinates with source provenance exist. Chat and matched surfaces never show the exact coordinates.
 3. Neo shows the exact current listing review. Only its actor/owner/listing/conversation/state/version/digest-bound button publishes; corrections, return later, cancellation, withdrawal, stale input, and duplicate delivery remain safe.
-4. “I’m looking for…” creates or resumes a private search draft. Neo captures apartment type, area or private reference location, maximum rent period/amount and fee treatment, move window, distance or provider-evidenced travel preference, standard/instant preference, and explicit notification consent.
+4. `Find an apartment` or a natural request creates or resumes a private search draft. Neo extracts apartment type, area or private reference location, and maximum rent from the message—including Pidgin budget phrases—then asks only for the next missing initial fact: apartment type, area/location, maximum rent, move timing, and explicit notification consent. Fee treatment, distance/provider-evidenced travel, and alert speed are optional later refinements rather than mandatory onboarding questions.
 5. Only exact review activates a search. The user can pause, resume, expire, or delete it; deletion clears private criteria and suppresses derived matching work.
 6. A published current listing is evaluated only against active, current, consented searches. A relevant deduplicated alert explains safe match facts, labels straight-line distance accurately, uses fresh provider travel evidence only when present, and rechecks eligibility immediately before the exact Homes-number send.
 7. The searcher reviews the listing and confirms interest. Neo asks the person moving out for exact consent. Only current mutual consent creates one idempotent introduction and shares the two contacts. The MVP ends there.

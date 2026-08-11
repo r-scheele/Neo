@@ -3,8 +3,38 @@ import test from "node:test";
 
 import { openTestDatabase, runMigrations } from "../src/db";
 import type { UploadStorage } from "../src/uploads";
-import { processHomesSupplyConversation } from "../src/verticals/homes/homes-conversation";
+import { processHomesConversation, processHomesSupplyConversation } from "../src/verticals/homes/homes-conversation";
 import { mockWhatsAppProvider, type WhatsAppInboundWebhookEvent, type WhatsAppProvider } from "../src/whatsapp";
+
+test("Homes entry gives seekers, movers, and agents one plain-language starting point", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const invoke = async (phone: string, sourceEventId: string, body: string) => await processHomesConversation(db, {
+    tenantId: "neo-homes",
+    conversationIdentity: `homes-primary:${phone}`,
+    routeId: "homes-primary",
+    sourceEventId,
+    traceId: `trace:${sourceEventId}`,
+    event: { eventId: sourceEventId, providerMessageId: sourceEventId, fromPhoneNumber: phone, messageType: "text", body, rawPayload: {} },
+    provider: mockWhatsAppProvider,
+    now: "2026-08-11T10:00:00.000Z",
+  });
+  try {
+    const menu = await invoke("+2348000000048", "entry-help", "Help");
+    assert.equal(menu.outcome, "homes_entry_menu");
+    assert.equal(menu.message.messageType, "interactive");
+    assert.deepEqual(menu.message.interactive?.type === "button" ? menu.message.interactive.buttons.map((button) => button.title) : [], ["Find an apartment", "List an apartment", "Help"]);
+
+    const seeker = await invoke("+2348000000049", "entry-find", "Find an apartment");
+    assert.equal(seeker.outcome, "homes_search_started");
+    assert.match(seeker.message.body ?? "", /type of apartment/i);
+
+    const agent = await invoke("+2348000000050", "entry-list", "List an apartment");
+    assert.equal(agent.outcome, "homes_listing_started");
+    assert.match(agent.message.body ?? "", /location/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 0);
+  } finally { await db.close(); }
+});
 
 test("MV-03 WhatsApp supply resumes one private draft and publishes only the reviewed version", async () => {
   const db = openTestDatabase();

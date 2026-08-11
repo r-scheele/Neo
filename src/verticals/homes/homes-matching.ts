@@ -64,6 +64,13 @@ type MatchRow = {
   annual_total_minor_units: string | number; distance_km: string | number | null; distance_evidence_type: "great_circle" | null;
   travel_evidence_id: string | null; created_at: string; updated_at: string;
 };
+type MatchAlertListing = {
+  apartment_type: string | null;
+  area_label: string | null;
+  rent_minor_units: string | number | null;
+  rent_period: "monthly" | "annual" | null;
+  availability_date: string | null;
+};
 type InterestPayload = { matchId: string; listingId: string; listingVersion: number; subscriptionId: string; subscriptionVersion: number; seekerParticipantId: string; eligibilityDigest: string };
 type ConsentPayload = { matchId: string; interestId: string; listingId: string; listingVersion: number; listerParticipantId: string; eligibilityDigest: string };
 
@@ -149,7 +156,12 @@ export async function deliverHomesMatchAlert(db: AppDatabase, command: OutboxCom
     await db.execute("UPDATE homes_match_alerts SET status = 'suppressed', error_code = 'ineligible_before_delivery', updated_at = $1 WHERE id = $2", [new Date().toISOString(), command.payload.alertId]);
     return { providerReference: `homes-alert:${command.payload.alertId}:suppressed` };
   }
-  const message = matchAlertMessage(current);
+  const listing = await db.queryOne<MatchAlertListing>(
+    "SELECT apartment_type, area_label, rent_minor_units, rent_period, availability_date FROM homes_listings WHERE id = $1 AND tenant_id = $2",
+    [current.listingId, command.tenantId],
+  );
+  if (!listing) throw new Error("Homes match listing is unavailable before delivery.");
+  const message = matchAlertMessage(current, listing);
   const delivery = await provider.sendMessage({
     toPhoneNumber: command.payload.toPhoneNumber,
     ...message,
@@ -411,9 +423,19 @@ async function currentMatchEligibility(db: AppDatabase, matchId: string, now: st
   return mapMatch(row);
 }
 async function getMatch(db: AppDatabase, id: string): Promise<HomesMatch> { const row = await db.queryOne<MatchRow>("SELECT * FROM homes_matches WHERE id = $1", [id]); if (!row) throw new Error("Homes match was not found."); return mapMatch(row); }
-function matchAlertMessage(match: HomesMatch): Pick<WhatsAppOutboundMessage, "messageType" | "body" | "interactive"> {
-  const distance = match.distanceKm !== undefined ? ` ${match.distanceKm.toFixed(1)} km straight-line from your private reference.` : "";
-  const body = `Neo found a relevant listing. Why: ${match.reasons.join(", ")}.${distance} Exact apartment coordinates and contact details stay private. Travel time is shown only from fresh provider evidence and is never guaranteed.`;
+function matchAlertMessage(match: HomesMatch, listing: MatchAlertListing): Pick<WhatsAppOutboundMessage, "messageType" | "body" | "interactive"> {
+  const distance = match.distanceKm !== undefined ? ` It is ${match.distanceKm.toFixed(1)} km straight-line from your private reference.` : "";
+  const rent = listing.rent_minor_units && listing.rent_period ? `${formatNaira(Number(listing.rent_minor_units))} ${listing.rent_period}` : "Ask before connecting";
+  const body = [
+    "One apartment matches your search.",
+    "",
+    `${listing.apartment_type ?? "Apartment"} • ${listing.area_label ?? "Area shared privately"}`,
+    `Rent: ${rent}`,
+    `Available: ${listing.availability_date ?? "Ask before connecting"}`,
+    `Why it matches: ${match.reasons.join(", ")}.${distance}`,
+    "",
+    "The exact address and contact details stay private until both people agree to connect. Travel time appears only with fresh provider evidence and is never guaranteed.",
+  ].join("\n");
   return { messageType: "interactive", body, interactive: { type: "button", body, buttons: [{ id: `homes:interest:${match.id}`, title: "I'm interested" }, { id: `homes:decline:${match.id}`, title: "Not for me" }] } };
 }
 async function deliverListerConsentNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "lister_consent" }>>, provider: WhatsAppProvider): Promise<{ providerReference: string; response?: unknown }> {
@@ -447,3 +469,4 @@ function sameArea(listingArea: string | null, searchArea: string | null): boolea
 function haversine(lat1: number, lon1: number, lat2: number, lon2: number): number { const rad = Math.PI / 180; const a = Math.sin((lat2 - lat1) * rad / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin((lon2 - lon1) * rad / 2) ** 2; return Math.round(6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 1000) / 1000; }
 async function connectionEvent(db: AppDatabase, input: { tenantId: string; subjectType: "match" | "alert" | "interest" | "consent" | "introduction"; subjectId: string; actorId: string; eventType: string; sourceEventId: string; traceId: string; metadata: Record<string, unknown>; now: string }): Promise<void> { await db.execute(`INSERT INTO homes_connection_events (id,tenant_id,subject_type,subject_id,actor_id,event_type,source_event_id,trace_id,metadata_json,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`, [randomUUID(), input.tenantId, input.subjectType, input.subjectId, input.actorId, input.eventType, input.sourceEventId, input.traceId, JSON.stringify(input.metadata), input.now]); }
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
+function formatNaira(minorUnits: number): string { return new Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN", maximumFractionDigits: 0 }).format(minorUnits / 100); }

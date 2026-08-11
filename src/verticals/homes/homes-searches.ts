@@ -223,10 +223,7 @@ export async function homesSearchMissingFields(db: AppDatabase, scope: HomesSear
   if (!search.apartmentType) missing.push("apartment type");
   if (!search.areaLabel && (search.referenceLatitude === undefined || search.referenceLongitude === undefined)) missing.push("desired area or reference location");
   if (!search.maxRentMinorUnits || !search.maxRentPeriod) missing.push("maximum rent");
-  if (!search.feeTreatment) missing.push("fee treatment");
   if (!search.moveInStart) missing.push("move-in date");
-  if (!search.mobilityPreferenceConfirmed) missing.push("distance or travel preference");
-  if (!search.notificationPreference) missing.push("notification preference");
   if (!search.notificationConsent) missing.push("notification consent");
   return missing;
 }
@@ -328,9 +325,9 @@ export function searchReviewSummary(search: HomesSearchSubscription, action: Hom
     `Type: ${search.apartmentType ?? "not set"}`,
     `Area: ${search.areaLabel ?? (search.referenceLatitude !== undefined ? "private reference location" : "not set")}`,
     `Maximum: ${search.maxRentMinorUnits ? `${formatNaira(search.maxRentMinorUnits)} ${search.maxRentPeriod}` : "not set"}`,
-    `Fees: ${search.feeTreatment === "rent_plus_disclosed_fees" ? "must fit total budget" : "rent only"}`,
+    `Fees: ${search.feeTreatment === "rent_plus_disclosed_fees" ? "must fit total budget" : search.feeTreatment === "rent_only" ? "rent only" : "not specified; disclose separately"}`,
     `Move-in: ${search.moveInStart ?? "not set"}${search.moveInEnd ? ` to ${search.moveInEnd}` : ""}`,
-    `Notifications: ${search.notificationPreference ?? "not set"}; consent ${search.notificationConsent ? "given" : "not given"}`,
+    `Notifications: ${search.notificationPreference ?? "standard"}; consent ${search.notificationConsent ? "given" : "not given"}`,
     ...(search.maxDistanceKm ? [`Maximum distance: ${search.maxDistanceKm} km straight-line boundary`] : []),
     ...(search.desiredTravelMinutes ? [`Travel preference: ${search.desiredTravelMinutes} minutes ${search.travelMode}; used only with supported provider evidence`] : []),
   ].join("\n");
