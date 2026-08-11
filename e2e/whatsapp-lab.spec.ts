@@ -299,7 +299,10 @@ test("Lab controls select an isolated scenario, filter sanitized evidence, injec
   await page.getByTestId("lab-inspector-filter").selectOption("error");
   await expect(page.getByTestId("lab-debug")).toContainText("queue_retry");
   await expect(page.getByTestId("lab-debug")).toContainText("retry");
-  await page.getByTestId("lab-reset").click();
+  await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith("/api/reset") && response.request().method() === "POST"),
+    page.getByTestId("lab-reset").click(),
+  ]);
   await expect(page.getByTestId("lab-debug")).not.toContainText("queue_retry");
 });
 

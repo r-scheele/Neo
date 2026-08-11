@@ -13174,6 +13174,7 @@ async function sellerWorkspaceEntryMessage(
   const setupSteps = [
     merchant.verificationStatus === "verified",
     Boolean(merchant.whatsappNumber),
+    Boolean(store.nameChangedAt),
     store.status === "active",
     Boolean(merchant.pickupAddressId),
     catalogue.publishedProducts > 0,

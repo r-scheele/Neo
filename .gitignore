@@ -12,6 +12,11 @@ data/*.db-*
 artifacts/
 graphify-out/
 supabase/.temp/
+.idea/
+docs/Neo User Journey.docx
+output/
+test-results/
+tmp/
 
 .env
 .env.*

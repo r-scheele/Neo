@@ -21,6 +21,8 @@ Use the repository and tests as executable truth, the handbook as the current me
 
 Every new feature, bug fix, or product addition must start on a new dedicated branch and a new linked Git worktree before implementation begins. Do not reuse the currently open worktree, switch its checked-out branch, or mix another task's staged or unstaged changes into the new slice. Keep each worktree scoped to one deliverable through verification, commit, push, and deployment.
 
+Before handing work back, commit and push every task-owned source, test, documentation, and configuration change, and verify the task worktree is clean with `git status --short`. Do not leave task-owned files staged, unstaged, or untracked. Never satisfy this rule by committing unrelated user work; keep approved local or generated artifacts in `.gitignore` and report any user-owned change that prevents a clean handoff.
+
 ## Bare continuation protocol
 
 AQ6 and Conversational Execution Platform Core extraction PX-00 through PX-14 are complete and have no next slice. SPR-00 and the currently scoped repository-side SPR-01 through SPR-09 slices are complete; SPR-10 has three parity-tested strangler slices and remains intentionally incremental rather than a facade rewrite. A bare `continue` returns first to the external operational-closure and promotion-activation gaps recorded under SPR-04/05, then to the next bounded SPR-10 route extraction if protected external evidence is still unavailable; do not manufacture evidence in code. The removed SQLite isolated-test adapter must not be restored to satisfy stale verification wording. Do not redeploy or run live providers unless explicitly requested.
