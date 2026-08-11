@@ -18,7 +18,12 @@ import {
 } from "./homes-searches";
 import { evaluateHomesSearchMatches } from "./homes-matching";
 import type { HomesParticipant } from "./homes-listings";
-import { extractHomesInitialDemandCriteria, isHomesDemandIntent } from "./homes-language";
+import {
+  extractHomesFollowUpDemandCriteria,
+  extractHomesInitialDemandCriteria,
+  isHomesDemandIntent,
+  type HomesDemandCriteriaExtraction,
+} from "./homes-language";
 
 export async function processHomesDemandConversation(
   db: AppDatabase,
@@ -118,9 +123,25 @@ export async function processHomesDemandConversation(
       return response("homes_search_saved_private", "Okay. Your search is saved privately but is not active, and Neo will not send match alerts. Send “resume” whenever you want to continue.", 0, draft.id);
     }
     try {
-      const applied = await applyAnswer(db, scope, draft, body, input.sourceEventId, input.traceId, now);
-      if (!applied) return response("homes_search_answer_invalid", demandPrompt((await homesSearchMissingFields(db, scope))[0]), 0, draft.id);
-      draft = await getHomesSearchOwned(db, scope);
+      const extracted = extractHomesFollowUpDemandCriteria(body, now, { allowBareBudget: missing === "maximum rent" });
+      const captured = Object.keys(extracted.criteria).length > 0;
+      if (captured) {
+        draft = await updateHomesSearch(db, {
+          ...scope,
+          expectedVersion: draft.version,
+          ...extracted.criteria,
+          sourceEventId: `${input.sourceEventId}:criteria`,
+          traceId: input.traceId,
+          now,
+        });
+      }
+      const clarification = clarificationPrompt(extracted);
+      if (clarification) return response("homes_search_clarification_needed", clarification, captured ? 1 : 0, draft.id);
+      if (!captured) {
+        const applied = await applyAnswer(db, scope, draft, body, input.sourceEventId, input.traceId, now);
+        if (!applied) return response("homes_search_answer_invalid", demandPrompt((await homesSearchMissingFields(db, scope))[0]), 0, draft.id);
+        draft = await getHomesSearchOwned(db, scope);
+      }
     } catch (error) {
       return response("homes_search_input_rejected", `${error instanceof Error ? error.message : "I could not save that safely."} Nothing else changed.`, 0, draft.id);
     }
@@ -172,6 +193,19 @@ async function stageAction(db: AppDatabase, input: { tenantId: string; conversat
   } catch (error) {
     return response("homes_search_review_unavailable", `${error instanceof Error ? error.message : "The search could not be reviewed."} Nothing changed.`, 0, search.id);
   }
+}
+
+function clarificationPrompt(extracted: HomesDemandCriteriaExtraction): string | undefined {
+  const questions: string[] = [];
+  if (extracted.ambiguousRentBudget) {
+    questions.push(`Is ${extracted.ambiguousRentBudget.display} your annual or monthly maximum? Reply with the amount and period, for example “${extracted.ambiguousRentBudget.display} per year”.`);
+  }
+  if (extracted.proximityReference) {
+    questions.push(`To use “close to ${extracted.proximityReference}”, please share that place as a WhatsApp location and tell me the maximum distance or travel time you would accept.`);
+  }
+  if (questions.length === 0) return undefined;
+  const saved = [extracted.criteria.apartmentType, extracted.criteria.areaLabel].filter((value): value is string => Boolean(value));
+  return `${saved.length > 0 ? `I saved ${saved.join(", ")}. ` : ""}${questions.join(" ")}`;
 }
 
 function demandPrompt(field?: string): WhatsAppOutboundMessagePayload {

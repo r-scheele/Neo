@@ -25,7 +25,7 @@ Before handing work back, commit and push every task-owned source, test, documen
 
 ## Bare continuation protocol
 
-AQ6 and Conversational Execution Platform Core extraction PX-00 through PX-14 are complete and have no next slice. SPR-00 and the currently scoped repository-side SPR-01 through SPR-09 slices are complete; SPR-10 has three parity-tested strangler slices and remains intentionally incremental rather than a facade rewrite. A bare `continue` returns first to the external operational-closure and promotion-activation gaps recorded under SPR-04/05, then to the next bounded SPR-10 route extraction if protected external evidence is still unavailable; do not manufacture evidence in code. The removed SQLite isolated-test adapter must not be restored to satisfy stale verification wording. Do not redeploy or run live providers unless explicitly requested.
+AQ6 and Conversational Execution Platform Core extraction PX-00 through PX-14 are complete and have no next slice. SPR-00 and the currently scoped repository-side SPR-01 through SPR-09 slices are complete; SPR-10 has three parity-tested strangler slices and remains intentionally incremental rather than a facade rewrite. A bare `continue` returns first to the external operational-closure and promotion-activation gaps recorded under SPR-04/05, then to the next bounded SPR-10 route extraction if protected external evidence is still unavailable; do not manufacture evidence in code. The removed SQLite isolated-test adapter must not be restored to satisfy stale verification wording. Deployment after an implementation follows the delivery discipline below; do not run separate live-provider canaries or mutations without explicit authorization.
 
 ## Current state
 
@@ -202,5 +202,8 @@ Live checks such as `npm run ai:smoke:openai`, `npm run ai:smoke:conversation`, 
 - Preserve unrelated local changes.
 - Add or update tests for every changed behavior.
 - Run focused tests during implementation, then the full quality gate before completion.
+- Never add assistant-origin branding such as `Codex`, `AI`, `assistant`, `agent`, `bot`, or similar authorship markers to branch names, commit messages, tags, pull-request titles or bodies, release notes, or any other Git metadata. Use neutral product and engineering language.
+- An implementation task is incomplete until its verified changes are committed with neutral Git metadata, pushed, merged to `main`, and the exact merged commit is deployed immediately. Do not stop at a local branch or pull request and do not wait for a separate merge/deploy prompt. The required exact-main CI, protected promotion, and provider-safety gates remain mandatory and must never be bypassed; if a gate is unavailable or fails, keep the task open and report the exact blocker. An explicit user instruction not to merge or deploy overrides this default.
+- After deployment, verify the live commit, `APPLICATION_RELEASE`, `APPLICATION_COMMIT`, image digest, readiness, and affected public/runtime route. A healthy container alone is not deployment proof.
 - Update `docs/ARCHITECTURE.md` and this file when a decision changes.
 - Leave the development server running for inspection unless explicitly asked to stop it.
