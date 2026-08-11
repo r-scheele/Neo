@@ -59,7 +59,7 @@ Product roadmap placement does not make a capability marketable.
 
 ### Neo Homes
 
-The [Homes product strategy](../NEO_HOMES_PRODUCT_STRATEGY.md) narrows the MVP to free WhatsApp supply capture, consented structured demand, selective matching, and mutual-consent introduction. MV-03 through MV-07 are complete locally. Pay-to-browse access, mandatory subscriptions, broad broadcasts, escrow, rent collection, inspections, property management, and tenancy workflows remain excluded. The next step is not more product code: it is an explicitly authorized dedicated-number setup and exact protected staging/device qualification for the unchanged release candidate.
+The [Homes product strategy](../NEO_HOMES_PRODUCT_STRATEGY.md) narrows the MVP to free WhatsApp supply capture, consented structured demand, selective matching, and mutual-consent introduction. MV-03 through MV-07 are complete locally. Pay-to-browse access, mandatory subscriptions, broad broadcasts, escrow, rent collection, inspections, property management, and tenancy workflows remain excluded. Homes has its own number and Meta accepted a bounded outbound test on 11 August 2026; the application route remains disabled until an explicitly authorized Homes beta activation binds the sender and proves one inbound reply. Official-client checks may use an owner-approved physical Android and are release evidence, not a prerequisite unique to Homes.
 
 ### Seller operations and monetisation
 

@@ -12,8 +12,8 @@ import {
   type ReleaseQualificationCiTarget,
 } from "./release-qualification";
 
-export const DEVICE_RELEASE_EVIDENCE_VERSION = "neo-whatsapp-device-e2e-v1" as const;
-export const DEVICE_RELEASE_RUNNER_VERSION = "neo-whatsapp-browserstack-runner-v1" as const;
+export const DEVICE_RELEASE_EVIDENCE_VERSION = "neo-whatsapp-device-e2e-v2" as const;
+export const DEVICE_RELEASE_RUNNER_VERSION = "neo-whatsapp-physical-android-runner-v1" as const;
 export const DEVICE_RELEASE_SIGNATURE_ALGORITHM = "Ed25519" as const;
 export const DEVICE_RELEASE_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 export const DEVICE_RELEASE_MAX_FUTURE_SKEW_MS = 5 * 60 * 1_000;
@@ -59,19 +59,23 @@ export type DeviceReleasePayload = {
   completedAt: string;
   durationMs: number;
   target: DeviceReleaseTarget;
-  browserStack: {
+  physicalAndroid: {
     sessionIdSha256: string;
-    buildIdSha256: string;
-    deviceIdSha256: string;
+    deviceSerialSha256: string;
+    usbPathSha256: string;
+    manufacturer: string;
     deviceName: string;
     osVersion: string;
-    realMobile: true;
-    dedicatedDevice: true;
+    realHardware: true;
+    ownerApprovedDevice: true;
+    usbConnected: true;
     simPhoneSha256: string;
+    simOwnershipConfirmed: true;
     appPackage: "com.whatsapp" | "com.whatsapp.w4b";
     appVersion: string;
-    appStatePersisted: true;
+    appStatePreserved: true;
     accountAuthenticated: true;
+    personalDataProtected: true;
     sessionStatus: "passed";
   };
   assertions: {
@@ -212,7 +216,7 @@ export function verifyDeviceReleaseEvidence(
 
 function parsePayload(value: unknown, label: string): DeviceReleasePayload {
   const payload = exactRecord(value, label, [
-    "outcome", "qualificationRunId", "startedAt", "completedAt", "durationMs", "target", "browserStack", "assertions",
+    "outcome", "qualificationRunId", "startedAt", "completedAt", "durationMs", "target", "physicalAndroid", "assertions",
   ]);
   if (payload.outcome !== "passed") throw schemaError(`${label}.outcome must be passed.`);
   const startedAt = timestamp(payload.startedAt, `${label}.startedAt`);
@@ -228,7 +232,7 @@ function parsePayload(value: unknown, label: string): DeviceReleasePayload {
     completedAt,
     durationMs,
     target: parseTarget(payload.target, `${label}.target`),
-    browserStack: parseBrowserStack(payload.browserStack, `${label}.browserStack`),
+    physicalAndroid: parsePhysicalAndroid(payload.physicalAndroid, `${label}.physicalAndroid`),
     assertions: parseAssertions(payload.assertions, `${label}.assertions`),
   };
 }
@@ -266,13 +270,16 @@ function parseTarget(value: unknown, label: string): DeviceReleaseTarget {
   };
 }
 
-function parseBrowserStack(value: unknown, label: string): DeviceReleasePayload["browserStack"] {
+function parsePhysicalAndroid(value: unknown, label: string): DeviceReleasePayload["physicalAndroid"] {
   const device = exactRecord(value, label, [
-    "sessionIdSha256", "buildIdSha256", "deviceIdSha256", "deviceName", "osVersion", "realMobile",
-    "dedicatedDevice", "simPhoneSha256", "appPackage", "appVersion", "appStatePersisted",
-    "accountAuthenticated", "sessionStatus",
+    "sessionIdSha256", "deviceSerialSha256", "usbPathSha256", "manufacturer", "deviceName", "osVersion",
+    "realHardware", "ownerApprovedDevice", "usbConnected", "simPhoneSha256", "simOwnershipConfirmed",
+    "appPackage", "appVersion", "appStatePreserved", "accountAuthenticated", "personalDataProtected", "sessionStatus",
   ]);
-  for (const field of ["realMobile", "dedicatedDevice", "appStatePersisted", "accountAuthenticated"] as const) {
+  for (const field of [
+    "realHardware", "ownerApprovedDevice", "usbConnected", "simOwnershipConfirmed", "appStatePreserved",
+    "accountAuthenticated", "personalDataProtected",
+  ] as const) {
     if (device[field] !== true) throw schemaError(`${label}.${field} must be true.`);
   }
   if (device.appPackage !== "com.whatsapp" && device.appPackage !== "com.whatsapp.w4b") {
@@ -281,17 +288,21 @@ function parseBrowserStack(value: unknown, label: string): DeviceReleasePayload[
   if (device.sessionStatus !== "passed") throw schemaError(`${label}.sessionStatus must be passed.`);
   return {
     sessionIdSha256: sha256(device.sessionIdSha256, `${label}.sessionIdSha256`),
-    buildIdSha256: sha256(device.buildIdSha256, `${label}.buildIdSha256`),
-    deviceIdSha256: sha256(device.deviceIdSha256, `${label}.deviceIdSha256`),
+    deviceSerialSha256: sha256(device.deviceSerialSha256, `${label}.deviceSerialSha256`),
+    usbPathSha256: sha256(device.usbPathSha256, `${label}.usbPathSha256`),
+    manufacturer: safeText(device.manufacturer, `${label}.manufacturer`, 120),
     deviceName: safeText(device.deviceName, `${label}.deviceName`, 120),
     osVersion: safeIdentifier(stringValue(device.osVersion, `${label}.osVersion`), `${label}.osVersion`, 40, true),
-    realMobile: true,
-    dedicatedDevice: true,
+    realHardware: true,
+    ownerApprovedDevice: true,
+    usbConnected: true,
     simPhoneSha256: sha256(device.simPhoneSha256, `${label}.simPhoneSha256`),
+    simOwnershipConfirmed: true,
     appPackage: device.appPackage,
     appVersion: safeIdentifier(stringValue(device.appVersion, `${label}.appVersion`), `${label}.appVersion`, 80, true),
-    appStatePersisted: true,
+    appStatePreserved: true,
     accountAuthenticated: true,
+    personalDataProtected: true,
     sessionStatus: "passed",
   };
 }

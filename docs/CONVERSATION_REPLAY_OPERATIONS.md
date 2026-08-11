@@ -65,4 +65,4 @@ The Inspector's State view shows only product-draft completeness, missing fields
 
 ## Boundaries
 
-Offline replay and the Lab are diagnostics. They do not prove official-client rendering, deployed webhook reachability, provider credentials, or external effects. Any WhatsApp-visible production release still requires the signed staging and dedicated-device artifacts in [the WhatsApp release gate](WHATSAPP_STAGING_E2E.md).
+Offline replay and the Lab are diagnostics. They do not prove official-client rendering, deployed webhook reachability, provider credentials, or external effects. Any WhatsApp-visible production release still requires the signed staging and owner-approved physical-Android artifacts in [the WhatsApp release gate](WHATSAPP_STAGING_E2E.md).

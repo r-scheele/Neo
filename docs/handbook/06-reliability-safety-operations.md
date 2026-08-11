@@ -175,7 +175,7 @@ Recorded planner output runs through the real conversation runtime. It must prod
 
 ### Real staging end to end
 
-WhatsApp release authority has two mandatory parts. The production-like backend gate deploys the exact candidate to separate infrastructure, uses a separate Meta development app/test WABA and real sandbox/test providers, crosses public HTTPS endpoints, runs the durable worker, sends one real Meta reply, asserts a quiet period with no duplicate/delayed reply, and proves no money-moving or fulfilment effect occurred. The release-device gate then drives buyer, seller, Flow, Pidgin, unclear-grammar, and non-commerce journeys in the official client on a persistent dedicated BrowserStack phone and captures signed screenshots/session evidence. Neither artifact can substitute for the other.
+WhatsApp release authority has two mandatory parts. The production-like backend gate deploys the exact candidate to separate infrastructure, uses a separate Meta development app/test WABA and real sandbox/test providers, crosses public HTTPS endpoints, runs the durable worker, sends one real Meta reply, asserts a quiet period with no duplicate/delayed reply, and proves no money-moving or fulfilment effect occurred. The release-device gate then drives buyer, seller, Flow, Pidgin, unclear-grammar, and non-commerce journeys in the official client on an owner-approved USB-connected physical Android and captures signed screenshots/session evidence. Appium uses `noReset`; the phone's existing app and account state remain intact. Neither artifact can substitute for the other.
 
 See [WhatsApp staging end-to-end release gate](../WHATSAPP_STAGING_E2E.md).
 

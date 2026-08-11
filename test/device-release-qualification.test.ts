@@ -16,13 +16,15 @@ const otherKeys = generateKeyPairSync("ed25519");
 const privateKey = keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 const publicKey = keys.publicKey.export({ type: "spki", format: "pem" }).toString();
 const otherPublicKey = otherKeys.publicKey.export({ type: "spki", format: "pem" }).toString();
-const keyId = "browserstack-device-qualification-2026-08";
+const keyId = "physical-android-device-qualification-2026-08";
 const qualificationRunId = "019fa68b-dd1c-7ea0-ac72-907cd4b9d527";
 
-test("accepts fresh signed dedicated-device evidence for the exact candidate", () => {
+test("accepts fresh signed owner-approved physical Android evidence for the exact candidate", () => {
   const accepted = verify(evidenceFixture());
   assert.equal(accepted.version, DEVICE_RELEASE_EVIDENCE_VERSION);
-  assert.equal(accepted.payload.browserStack.dedicatedDevice, true);
+  assert.equal(accepted.payload.physicalAndroid.realHardware, true);
+  assert.equal(accepted.payload.physicalAndroid.ownerApprovedDevice, true);
+  assert.equal(accepted.payload.physicalAndroid.appStatePreserved, true);
   assert.equal(accepted.payload.assertions.scenarios.length, 2);
 });
 
@@ -49,10 +51,13 @@ test("rejects forged, replayed, expired, future, and wrong-key device evidence",
   }), "invalid_signature");
 });
 
-test("rejects non-dedicated devices, weakened zero-write assertions, and incomplete journey coverage", () => {
+test("rejects emulators, unapproved devices, unsafe capture, weakened zero-write assertions, and incomplete journey coverage", () => {
   for (const weaken of [
-    (payload: DeviceReleasePayload) => { payload.browserStack.dedicatedDevice = false as true; },
-    (payload: DeviceReleasePayload) => { payload.browserStack.appStatePersisted = false as true; },
+    (payload: DeviceReleasePayload) => { payload.physicalAndroid.realHardware = false as true; },
+    (payload: DeviceReleasePayload) => { payload.physicalAndroid.ownerApprovedDevice = false as true; },
+    (payload: DeviceReleasePayload) => { payload.physicalAndroid.usbConnected = false as true; },
+    (payload: DeviceReleasePayload) => { payload.physicalAndroid.personalDataProtected = false as true; },
+    (payload: DeviceReleasePayload) => { payload.physicalAndroid.appStatePreserved = false as true; },
     (payload: DeviceReleasePayload) => { payload.assertions.noOrderCreated = false as true; },
     (payload: DeviceReleasePayload) => { payload.assertions.noGenericError = false as true; },
     (payload: DeviceReleasePayload) => { payload.assertions.scenarios[0]!.screenshotSha256 = []; },
@@ -116,19 +121,23 @@ function payloadFixture(): DeviceReleasePayload {
     completedAt: "2026-08-03T10:01:00.000Z",
     durationMs: 60_000,
     target: targetFixture(),
-    browserStack: {
+    physicalAndroid: {
       sessionIdSha256: "4".repeat(64),
-      buildIdSha256: "5".repeat(64),
-      deviceIdSha256: "6".repeat(64),
+      deviceSerialSha256: "5".repeat(64),
+      usbPathSha256: "6".repeat(64),
+      manufacturer: "Samsung",
       deviceName: "Samsung Galaxy S24",
       osVersion: "14.0",
-      realMobile: true,
-      dedicatedDevice: true,
+      realHardware: true,
+      ownerApprovedDevice: true,
+      usbConnected: true,
       simPhoneSha256: "7".repeat(64),
+      simOwnershipConfirmed: true,
       appPackage: "com.whatsapp.w4b",
       appVersion: "2.26.29.73",
-      appStatePersisted: true,
+      appStatePreserved: true,
       accountAuthenticated: true,
+      personalDataProtected: true,
       sessionStatus: "passed",
     },
     assertions: {
@@ -171,11 +180,11 @@ function targetFixture(): DeviceReleaseTarget {
     stagingQualificationEvidenceSha256: "c".repeat(64),
     flowAssetSha256: "d".repeat(64),
     scenariosSha256: "e".repeat(64),
-    runner: { version: "neo-whatsapp-browserstack-runner-v1", sourceSha256: "f".repeat(64) },
+    runner: { version: "neo-whatsapp-physical-android-runner-v1", sourceSha256: "f".repeat(64) },
     ci: {
       provider: "github-actions",
       repository: "neo/neo-app",
-      workflow: "WhatsApp BrowserStack Device Qualification",
+      workflow: "WhatsApp Physical Android Device Qualification",
       runId: "9001",
       runAttempt: 1,
       job: "qualify-whatsapp-device",
