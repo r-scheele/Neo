@@ -10,7 +10,7 @@ The legal company remains **Neo Commerce Labs Ltd**. `withneo.app` is a domain, 
 | --- | --- | --- | --- | --- |
 | Neo | Parent, shared legal, documentation, and navigation | `https://withneo.app` | None | Public information only |
 | Neo Commerce | Buying and selling workflows | `https://shop.withneo.app` | `Neo Commerce` | Controlled/invite-only; exact runtime evidence governs claims |
-| Neo Homes | Private listing, matching, and mutual-consent introductions | `https://homes.withneo.app` | `Neo Homes` | Controlled qualification; no verified or active public number or product activation |
+| Neo Homes | Private listing, matching, and mutual-consent introductions | `https://homes.withneo.app` | `Neo Homes` | Open testing on the dedicated Homes route; not a certified public launch |
 
 ## Approved provider assets
 
@@ -48,11 +48,13 @@ Reference sites may inform spacing, restraint, and interaction patterns, but the
 
 `withneo.app` is the registered Cloudflare zone for the Neo parent site and `shop.withneo.app` is the canonical Neo Commerce host. The legacy `shopwithneo.com` host may issue a permanent redirect only after the replacement container, DNS record, and certificate are healthy.
 
-`homes.withneo.app` is the confirmed Neo Homes host in the same Cloudflare zone. It serves only the controlled-qualification information page until the separate Homes number, credential, route, certificate, and device evidence qualify. Existing `/homes` routing remains a compatibility path and is not a Homes public launch.
+`homes.withneo.app` is the confirmed Neo Homes host in the same Cloudflare zone. The dedicated `+2349165853918` number is connected to the isolated `homes-primary` beta route. When `HOMES_OPEN_BETA_ENABLED=true`, any valid WhatsApp sender may test Homes without an allowlist or invite token; provider, payment, logistics, admin, and public-launch gates remain separate. Existing `/homes` routing remains a compatibility path.
 
 ## WhatsApp and Meta boundary
 
 The code can state that a Commerce route expects `Neo Commerce` and a Homes route expects `Neo Homes`. It cannot approve a Meta name or prove that a profile renders on a real device. The separately approved, exact-route image command below can submit a profile-picture update, but its read-back is not device-rendering proof.
+
+The sender routes are exact and non-interchangeable: Commerce uses `+2347041074812`; Homes uses `+2349165853918`. The closed-beta tester `+2349074721412` is a recipient/allowlist identity only. A WhatsApp client may show a locally saved contact name above Meta's business identity; server-side profile settings cannot rename that personal address-book entry.
 
 The two conversations have one self-reference: **Neo**. A person sees `Neo Commerce` or `Neo Homes` where the product/display identity is relevant, while the assistant says “I’m Neo” or “Neo can help.” This keeps one conversational identity without merging the two routes, credentials, data, availability, or Meta display names.
 

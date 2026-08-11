@@ -14059,7 +14059,7 @@ function mainCommerceMenuMessage(body: string): WhatsAppOutboundMessageContent {
 function buyerEntryMenuMessage(body: string): WhatsAppOutboundMessageContent {
   return interactiveButtons(body, [
     { id: "Find a product", title: "Find a product" },
-    { id: "Sell on Neo", title: "Sell on Neo Commerce" },
+    { id: "Sell on Neo", title: "Sell on Neo" },
   ]);
 }
 

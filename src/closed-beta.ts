@@ -14,6 +14,7 @@ export type ClosedBetaPolicy = {
   sandboxLogisticsEnabled: boolean;
   sandboxPayoutsEnabled: boolean;
   allowDurableEnrollments?: boolean;
+  allowAnyPhone?: boolean;
 };
 
 export type ClosedBetaInbound = {
@@ -41,6 +42,7 @@ export function homesClosedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
     sandboxLogisticsEnabled: false,
     sandboxPayoutsEnabled: false,
     allowDurableEnrollments: false,
+    allowAnyPhone: Boolean(env.HOMES_OPEN_BETA_ENABLED),
   };
 }
 
@@ -55,6 +57,7 @@ export function closedBetaPolicyForDomain(
 
 export function isClosedBetaPhoneAllowed(policy: ClosedBetaPolicy | undefined, phoneNumber: string | undefined): boolean {
   if (!policy?.enabled || !phoneNumber) return false;
+  if (policy.allowAnyPhone) return /^\+[1-9]\d{7,14}$/.test(phoneNumber.trim());
   try {
     return policy.phoneNumbers.has(normalizeNigerianWhatsAppPhone(phoneNumber));
   } catch {

@@ -1251,13 +1251,14 @@ test("natural greeting variants receive the friendly commerce introduction", asy
         needsClarification: true,
         clarificationQuestion: "What product should I look for?",
       });
-      const interactive = result.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined;
+      const interactive = result.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined;
 
       assert.equal(result.session.currentIntent, "unknown");
       assert.equal(result.session.state, "new");
       assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
       assert.equal(result.outboundMessage?.messageType, "interactive");
       assert.deepEqual(interactive?.interactive?.buttons?.map((button) => button.id), ["Find a product", "Sell on Neo"]);
+      assert.deepEqual(interactive?.interactive?.buttons?.map((button) => button.title), ["Find a product", "Sell on Neo"]);
     });
   }
 });
@@ -1387,14 +1388,17 @@ test("idle greetings repeat the short buyer entry without a menu dump", async ()
     const first = await ingestMockWhatsApp(db, "idle-greeting-1", "Good afternoon, Neo", phone);
     const second = await ingestMockWhatsApp(db, "idle-greeting-2", "Hello Neo", phone);
     const third = await ingestMockWhatsApp(db, "idle-greeting-3", "How you dey, Neo?", phone);
-    const buttonIds = (result: typeof first) => ((result.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.id);
+    const buttons = (result: typeof first) => (result.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
 
     assert.equal(first.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
     assert.equal(second.outboundMessage?.body, first.outboundMessage?.body);
     assert.equal(third.outboundMessage?.body, first.outboundMessage?.body);
-    assert.deepEqual(buttonIds(first), ["Find a product", "Sell on Neo"]);
-    assert.deepEqual(buttonIds(second), ["Find a product", "Sell on Neo"]);
-    assert.deepEqual(buttonIds(third), ["Find a product", "Sell on Neo"]);
+    assert.deepEqual(buttons(first).map((button) => button.id), ["Find a product", "Sell on Neo"]);
+    assert.deepEqual(buttons(second).map((button) => button.id), ["Find a product", "Sell on Neo"]);
+    assert.deepEqual(buttons(third).map((button) => button.id), ["Find a product", "Sell on Neo"]);
+    assert.deepEqual(buttons(first).map((button) => button.title), ["Find a product", "Sell on Neo"]);
+    assert.deepEqual(buttons(second).map((button) => button.title), ["Find a product", "Sell on Neo"]);
+    assert.deepEqual(buttons(third).map((button) => button.title), ["Find a product", "Sell on Neo"]);
     assert.equal((third.session.metadata as { presentation?: { greetingSequence?: number } }).presentation?.greetingSequence, 3);
   });
 });
