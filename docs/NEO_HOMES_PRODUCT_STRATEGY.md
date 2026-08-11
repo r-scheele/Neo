@@ -4,7 +4,7 @@
 
 ## Product in one sentence
 
-Neo Homes is a WhatsApp-first apartment discovery and distribution network that connects people moving out with people actively looking to move in.
+Neo Homes is a WhatsApp-first apartment discovery and distribution network that connects apartment seekers with people moving out and agents listing real available homes.
 
 It is not a general property marketplace. The MVP optimises one narrow loop: capture a real apartment, find relevant demand quickly, and introduce the two people.
 
@@ -12,7 +12,7 @@ It is not a general property marketplace. The MVP optimises one narrow loop: cap
 
 ### 1. Capture supply
 
-A person can start with “I’m moving out.” Neo then collects, conversationally and resumably:
+A mover or agent can start with `List an apartment` or describe the listing in their own words. Both use the same simple supply path; Neo does not require role selection or registration before collecting, conversationally and resumably:
 
 - a shared or pinned WhatsApp location from the apartment;
 - apartment type, rent, fees, and availability;
@@ -26,9 +26,9 @@ The supply path is free. It requires no user dashboard, mandatory plan, or agent
 
 ### 2. Capture demand
 
-A person can describe what they need naturally, including apartment type, area, maximum rent, move-in date, or desired travel time from a reference location.
+A person can tap `Find an apartment` or describe what they need naturally, including apartment type, area, maximum rent, and move timing. Nigerian budget language such as “nothing pass ₦4m” is accepted without treating a bedroom count as the price.
 
-Neo converts the conversation into a structured, consented Homes search subscription. A user does not have to browse a large undifferentiated listing feed.
+Neo extracts facts already supplied, asks for only the next important missing fact, and then asks separately whether it may send relevant match alerts. Fee treatment, distance, travel mode, and alert speed remain optional refinements; they do not lengthen the first search. Neo converts the conversation into a structured, consented Homes search subscription. A user does not have to browse a large undifferentiated listing feed.
 
 ### 3. Match selectively
 
@@ -51,6 +51,8 @@ That introduction is the MVP terminal outcome. Neo does not continue into rent c
 ## WhatsApp-first interaction contract
 
 Normal users should not need another application. The primary surfaces are WhatsApp text, images, video, voice notes, shared locations, buttons, lists, and narrowly scoped WhatsApp Flows where structured review is materially clearer than chat.
+
+A greeting or `Help` shows exactly `Find an apartment`, `List an apartment`, and `Help`. A clear free-text request bypasses that menu. `List an apartment` covers both someone moving out and an agent representing the listing; Neo asks which situation only if a later answer genuinely depends on it.
 
 Web surfaces are reserved for protected operations or evidence that WhatsApp cannot safely handle. A web dashboard is not part of normal listing or search onboarding.
 
@@ -132,7 +134,7 @@ Facade extraction and a reusable future-vertical template follow only after this
 MV-03 through MV-07 are locally implemented behind default-off flags.
 
 - MV-03 owns resumable free listing drafts, canonical private location provenance, clear fees, classified private interior/walkthrough/exterior/surroundings media, exact publication review, expiry/withdrawal/rejection, append-only history, and abuse intake.
-- MV-04 owns resumable natural-language search subscriptions, private reference location, total-budget/fee treatment, move window, distance or evidenced travel preference, standard/instant preference, explicit notification consent, review, pause/resume/expiry/deletion, and derived-state privacy deletion.
+- MV-04 owns the three-choice Homes entry, resumable natural-language search subscriptions, Pidgin-aware rent extraction, private reference location, the four initial search facts, optional fee/distance/travel/alert-speed refinements, explicit notification consent, review, pause/resume/expiry/deletion, and derived-state privacy deletion.
 - MV-05 evaluates only current published listings against current active consented searches; records great-circle distance and can consume fresh provider travel evidence without conflating the two; queues deduplicated Homes alerts; rechecks before delivery; requires exact seeker interest and lister consent; and stops at one idempotent mutual-consent introduction. Counts, rates, and completion/connection timing are Homes-owned and redact sensitive values.
 - MV-06 owns versioned provider-neutral access products, evidence, and deterministic grants for bounded example durations and benefits. It is default off, requires exact activation review, has no billing mutation, and is never read by relevance matching.
 - MV-07 owns independent Homes flags, a Homes-only beta allowlist, exact route/environment validation, release/commit/image/WABA/phone qualification fingerprints, false-until-evidenced certification, lifecycle/queue monitoring, and a rollback that disables Homes without redirecting anything to Commerce.

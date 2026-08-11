@@ -29,8 +29,8 @@ test("Homes handles moving-out and search entry through the shared composition r
   });
   assert.equal(movingOut.payload.goal, "moving_out");
   assert.deepEqual(movingOut.payload.requiredTools, ["request_listing_location"]);
-  assert.match(movingOut.payload.message.body, /share the property's WhatsApp location/i);
-  assert.match(movingOut.payload.message.body, /Neo will review/i);
+  assert.match(movingOut.payload.message.body, /share its WhatsApp location/i);
+  assert.match(movingOut.payload.message.body, /exact location stays private/i);
   assert.equal(movingOut.payload.writes, 0);
 
   const looking = await executePlatformTurn<HomesConversationTurnInput, HomesConversationTurnOutput>(root, {
@@ -42,11 +42,11 @@ test("Homes handles moving-out and search entry through the shared composition r
     eventId: "event-2",
     occurredAt: "2026-08-03T00:00:01.000Z",
     contractVersion: HOMES_DOMAIN_MANIFEST.turnContractVersion,
-    payload: { messageType: "text" as const, body: "I need a two-bedroom home in Wuse" },
+    payload: { messageType: "text" as const, body: "Abeg I need 2 bedroom around Wuse, nothing pass ₦4m" },
   });
   assert.equal(looking.payload.goal, "looking_for_home");
   assert.deepEqual(looking.payload.requiredTools, ["request_search_preferences"]);
-  assert.match(looking.payload.message.body, /Neo can help/i);
+  assert.match(looking.payload.message.body, /own words/i);
   assert.doesNotMatch(looking.payload.message.body, /Neo Homes can help/i);
   assert.equal(looking.payload.writes, 0);
 
@@ -61,7 +61,7 @@ test("Homes handles moving-out and search entry through the shared composition r
     contractVersion: HOMES_DOMAIN_MANIFEST.turnContractVersion,
     payload: { messageType: "text" as const, body: "Hello" },
   });
-  assert.match(unknown.payload.message.body, /Neo can help/i);
+  assert.match(unknown.payload.message.body, /Find an apartment, list an apartment, or ask for help/i);
   assert.doesNotMatch(unknown.payload.message.body, /Neo Homes can help/i);
 });
 

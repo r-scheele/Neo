@@ -258,19 +258,18 @@ test("Homes publishes a mover's listing, finds it for an eligible seeker, and re
   await expect(mover).toContainText(/listing is published/i);
 
   for (const [answer, expectedReply] of [
-    ["I need a place", /What type of home do you need/i],
+    ["I need a place", /What type of apartment do you need/i],
     ["2 bed", /Which area do you want/i],
-    ["Gwarinpa", /What is your maximum rent/i],
-    ["3.5m annual", /Should disclosed fees fit inside/i],
-    ["include fees", /When can you move/i],
-    ["2026-09-01 to 2026-09-30", /Any useful limit/i],
-    ["skip", /Do you prefer standard or instant/i],
-    ["standard", /May Neo notify you/i],
-    ["Yes, notify me", /Confirm this action/i],
+    ["Gwarinpa", /What is the most you want to pay/i],
+    ["3.5m annual", /When do you need it/i],
   ] as const) await seekerSend(answer, expectedReply);
+  await seeker.getByRole("button", { name: "Just looking", exact: true }).click();
+  await expect(seeker).toContainText(/Should Neo notify you/i, { timeout: 8_000 });
+  await seeker.getByRole("button", { name: "Notify me", exact: true }).click();
+  await expect(seeker).toContainText(/Confirm this action/i, { timeout: 8_000 });
   await expect(seeker.getByRole("button", { name: "Confirm" })).toBeVisible();
   await seeker.getByRole("button", { name: "Confirm" }).click();
-  await expect(seeker).toContainText(/Neo found a relevant listing/i, { timeout: 8_000 });
+  await expect(seeker).toContainText(/One apartment matches your search/i, { timeout: 8_000 });
 
   await seeker.getByRole("button", { name: "I'm interested" }).click();
   await seeker.getByRole("button", { name: "Confirm interest" }).click();

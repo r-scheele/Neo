@@ -63,6 +63,10 @@ test("MV-05 matching queues only relevant consented alerts and rechecks eligibil
     assert.equal(delivered[0]?.channelAddress?.routeId, "homes-primary");
     assert.equal(delivered[0]?.channelAddress?.phoneNumberId, "phone-homes");
     assert.doesNotMatch(delivered[0]?.body ?? "", /9\.0765|7\.3986|2348000000071/);
+    assert.match(delivered[0]?.body ?? "", /Two-bedroom flat/i);
+    assert.match(delivered[0]?.body ?? "", /Gwarinpa, Abuja/i);
+    assert.match(delivered[0]?.body ?? "", /₦3,500,000 annual/i);
+    assert.match(delivered[0]?.body ?? "", /2026-09-01/i);
     assert.match(delivered[0]?.body ?? "", /straight-line|area/i);
     assert.match(delivered[0]?.body ?? "", /never guaranteed/i);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_match_alerts"))?.count, 1);

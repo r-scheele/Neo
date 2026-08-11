@@ -1,6 +1,7 @@
 import { defineDomainModule } from "../../platform/domain-module";
 import { dispatchDomainRead, defineDomainRuntimeRegistration } from "../../platform/domain-runtime";
 import { compileDomainToolPlan, defineDomainToolRegistration } from "../../platform/domain-tools";
+import { isHomesDemandIntent, isHomesSupplyIntent } from "./homes-language";
 
 export const HOMES_DOMAIN_MANIFEST = Object.freeze({
   schemaVersion: "neo-vertical-manifest-v1",
@@ -119,8 +120,8 @@ export const HOMES_DOMAIN_RUNTIME = defineDomainRuntimeRegistration<
       return {
         tool: input.tool,
         body: input.tool === "request_listing_location"
-          ? "Share the property's WhatsApp location while you are at the property. Neo will review the location before any listing can be published."
-          : "Neo can help you find a place. Tell me the apartment type, preferred area, maximum annual rent, and move-in date. You can also share a reference location.",
+          ? "To list an apartment, share its WhatsApp location while you are at the property. The exact location stays private."
+          : "Tell me the apartment you need, in your own words. Neo will ask only for the next important missing detail.",
       };
     },
   },
@@ -158,7 +159,7 @@ export const HOMES_DOMAIN_MODULE = defineDomainModule<HomesConversationTurnInput
         requiredTools: [...requiredTools],
         message: {
           messageType: "text",
-          body: fact?.body ?? "Neo can help you list a place you're moving out of or look for a home. Which one do you want?",
+          body: fact?.body ?? "Find an apartment, list an apartment, or ask for help. You can also tell me what you need in your own words.",
         },
         writes: 0,
       },
@@ -168,10 +169,10 @@ export const HOMES_DOMAIN_MODULE = defineDomainModule<HomesConversationTurnInput
 
 function homesGoal(input: HomesConversationTurnInput): HomesGoal {
   const body = input.body?.trim() ?? "";
-  if (/\b(?:moving|move)\s+out\b|\blist\b[\s\S]*\b(?:apartment|flat|house|place|home)\b|\bleaving\b[\s\S]*\b(?:apartment|flat|house|place|home)\b/i.test(body)) {
+  if (isHomesSupplyIntent(body) || /\bleaving\b[\s\S]*\b(?:apartment|flat|house|place|home)\b/i.test(body)) {
     return "moving_out";
   }
-  if (/\b(?:looking|searching)\s+for\b[\s\S]*\b(?:apartment|flat|house|place|home)\b|\bneed\b[\s\S]*\b(?:apartment|flat|house|place|home)\b|\bfind\b[\s\S]*\b(?:apartment|flat|house|place|home)\b/i.test(body)) {
+  if (isHomesDemandIntent(body)) {
     return "looking_for_home";
   }
   return "unknown";

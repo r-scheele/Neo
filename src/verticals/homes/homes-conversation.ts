@@ -25,6 +25,7 @@ import {
   type HomesListingScope,
   type HomesParticipant,
 } from "./homes-listings";
+import { isHomesDemandIntent, isHomesSupplyIntent } from "./homes-language";
 
 export const HOMES_SUPPLY_CONVERSATION_VERSION = "neo-homes-supply-conversation-v1" as const;
 
@@ -84,7 +85,7 @@ export async function processHomesSupplyConversation(
     : undefined;
   let participant = existingParticipant;
 
-  if (!listing && isMovingOutIntent(body)) {
+  if (!listing && isHomesSupplyIntent(body)) {
     const created = await createOrResumeHomesListingDraft(db, {
       tenantId: input.tenantId,
       actorId: input.event.fromPhoneNumber,
@@ -101,11 +102,14 @@ export async function processHomesSupplyConversation(
   }
 
   if (!participant || !listing) {
+    if (/^(?:hi|hello|hey|help|menu)$/i.test(body)) {
+      return result("homes_entry_menu", homesEntryMenu(), undefined, 0);
+    }
     return result(
-      isLookingForHomeIntent(body) ? "homes_demand_entry" : "homes_entry_clarification",
-      text(isLookingForHomeIntent(body)
-        ? "Neo can help you find a place. Tell me the apartment type, preferred area, maximum annual rent, and move-in date. You can also share a reference location."
-        : "Neo can help you list a place you are moving out of. Send “I’m moving out” to begin for free."),
+      isHomesDemandIntent(body) ? "homes_demand_entry" : "homes_entry_clarification",
+      text(isHomesDemandIntent(body)
+        ? "Tell me the apartment you need, in your own words. For example: “2 bedroom around Gwarinpa, nothing pass ₦4m.”"
+        : "I can help you find an apartment or list one you are moving out of or represent. Tap a choice or tell me what you need."),
       undefined,
       0,
     );
@@ -422,15 +426,21 @@ function cancelConfirmationToken(value: string): string | undefined {
   return token && publicationConfirmationToken(token) ? token : undefined;
 }
 
-function isMovingOutIntent(value: string): boolean { return /\b(?:moving|move)\s+out\b|\blist\b[\s\S]*\b(?:flat|house|home|place|apartment)\b/i.test(value); }
-function isLookingForHomeIntent(value: string): boolean { return /\b(?:(?:looking|searching)\s+for|need|find)\b[\s\S]*\b(?:flat|house|home|place|apartment)\b/i.test(value); }
 function isWithdrawIntent(value: string): boolean { return /^(?:withdraw|remove|delete)(?: my)? listing$/i.test(value.trim()); }
-function isResumeIntent(value: string): boolean { return /^(?:resume|continue|hi|hello|hey|menu)$/i.test(value.trim()); }
+function isResumeIntent(value: string): boolean { return /^(?:resume|continue|hi|hello|hey|help|menu)$/i.test(value.trim()); }
 function safeInputError(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
   return /Homes|media|listing|rent|date|fee|changed/i.test(message) ? `${message} Nothing else was changed.` : "I could not save that safely. Nothing else was changed; please try again.";
 }
 function text(body: string): WhatsAppOutboundMessagePayload { return { messageType: "text", body }; }
+function homesEntryMenu(): WhatsAppOutboundMessagePayload {
+  const body = "Hi 👋🏾 What would you like to do? You can also type what you need in your own words.";
+  return { messageType: "interactive", body, interactive: { type: "button", body, buttons: [
+    { id: "Find an apartment", title: "Find an apartment" },
+    { id: "List an apartment", title: "List an apartment" },
+    { id: "help", title: "Help" },
+  ] } };
+}
 function result(outcome: string, message: WhatsAppOutboundMessagePayload, listingId: string | undefined, writes: 0 | 1): HomesSupplyConversationResult {
   return { outcome, message, ...(listingId ? { listingId } : {}), writes };
 }
