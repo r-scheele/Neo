@@ -304,8 +304,17 @@ test("production closed beta accepts a private share-link instead of a phone all
   );
   assert.throws(
     () => readEnv({ ...productionEnv(), AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true", CLOSED_BETA_INVITE_TOKEN: "invite_token_12345678901234567890" }),
-    (error) => error instanceof EnvError && error.message.includes("configured together"),
+    (error) => error instanceof EnvError && error.message.includes("requires PUBLIC_WHATSAPP_PHONE_NUMBER"),
   );
+  const withoutInviteLink = readEnv({
+    ...productionEnv(),
+    AUTOMATED_COMMERCE_WRITES_ENABLED: "true",
+    CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true",
+    CLOSED_BETA_PHONE_NUMBERS: "+2348000000001",
+    PUBLIC_WHATSAPP_PHONE_NUMBER: "+2347041074812",
+  });
+  assert.equal(withoutInviteLink.CLOSED_BETA_INVITE_TOKEN, undefined);
+  assert.equal(withoutInviteLink.PUBLIC_WHATSAPP_PHONE_NUMBER, "+2347041074812");
 });
 
 test("process roles and provider delivery modes are validated", () => {

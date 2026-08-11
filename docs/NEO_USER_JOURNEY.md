@@ -32,7 +32,7 @@ This journey is implemented locally behind default-off flags and is not deployed
 - **What the buyer sees:** A short welcome or an immediate response to their request
 - **How the buyer interacts:** Type a request freely or tap one of two or three starting actions
 - **Recommended writing:** **Greeting only:** “Hi, I’m Neo. Tell me what you want to buy, or choose an option below.” **Clear request:** “I’ll help you find that.”
-- **Primary action:** `Find a product`, `Sell on Neo Commerce`, or continue typing
+- **Primary action:** `Find a product`, `Sell on Neo`, or continue typing
 
 ## 2. Describe a need
 

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { ChannelRoute } from "../../platform/channel-routing";
 import { whatsappNumberRouteReleaseTarget, type WhatsAppNumberRouteReleaseTarget } from "../../whatsapp-routing";
 
-export const HOMES_DEPLOYMENT_QUALIFICATION_VERSION = "neo-homes-deployment-qualification-v1" as const;
+export const HOMES_DEPLOYMENT_QUALIFICATION_VERSION = "neo-homes-deployment-qualification-v2" as const;
 
 export type HomesDeploymentQualificationTarget = {
   schemaVersion: typeof HOMES_DEPLOYMENT_QUALIFICATION_VERSION;
@@ -19,7 +19,9 @@ export type HomesDeploymentQualificationTarget = {
     matching: true;
     urgencyAccess: boolean;
     closedBeta: true;
+    openBeta: boolean;
   };
+  betaAccessMode: "allowlist" | "open";
   closedBetaAllowlistCount: number;
   closedBetaAllowlistSha256: string;
   candidateSha256: string;
@@ -35,6 +37,7 @@ export function homesDeploymentQualificationTarget(input: {
   applicationImageDigest: string;
   callbackUrl: string;
   closedBetaPhoneNumbers: readonly string[];
+  openBetaEnabled: boolean;
   urgencyAccessEnabled: boolean;
 }): HomesDeploymentQualificationTarget {
   if (input.homesRoute.domain !== "homes" || input.commerceRoute.domain !== "commerce") {
@@ -54,8 +57,13 @@ export function homesDeploymentQualificationTarget(input: {
     throw new Error("Homes qualification requires a full lowercase immutable application commit.");
   }
   const allowlist = [...new Set(input.closedBetaPhoneNumbers)].sort();
-  if (allowlist.length === 0 || allowlist.some((phone) => !/^\+234[789]\d{9}$/.test(phone))) {
-    throw new Error("Homes qualification requires a non-empty canonical Homes-only closed-beta allowlist.");
+  if (allowlist.some((phone) => !/^\+234[789]\d{9}$/.test(phone))) {
+    throw new Error("Homes qualification requires canonical Homes-only beta phone numbers.");
+  }
+  if (input.openBetaEnabled ? allowlist.length > 0 : allowlist.length === 0) {
+    throw new Error(input.openBetaEnabled
+      ? "Homes open-beta qualification requires an empty allowlist."
+      : "Homes allowlist qualification requires at least one beta phone number.");
   }
   const route = whatsappNumberRouteReleaseTarget(input.homesRoute, {
     applicationRelease: input.applicationRelease,
@@ -69,6 +77,7 @@ export function homesDeploymentQualificationTarget(input: {
     callbackUrl: route.callbackUrl,
     route,
     urgencyAccessEnabled: input.urgencyAccessEnabled,
+    betaAccessMode: input.openBetaEnabled ? "open" as const : "allowlist" as const,
     closedBetaAllowlistSha256: sha256(allowlist.join("\n")),
   };
   return Object.freeze({
@@ -85,7 +94,9 @@ export function homesDeploymentQualificationTarget(input: {
       matching: true as const,
       urgencyAccess: input.urgencyAccessEnabled,
       closedBeta: true as const,
+      openBeta: input.openBetaEnabled,
     },
+    betaAccessMode: stableCandidate.betaAccessMode,
     closedBetaAllowlistCount: allowlist.length,
     closedBetaAllowlistSha256: stableCandidate.closedBetaAllowlistSha256,
     candidateSha256: sha256(JSON.stringify(stableCandidate)),

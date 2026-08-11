@@ -41,6 +41,7 @@ export type RuntimeEnv = {
   HOMES_MATCHING_ENABLED?: boolean;
   HOMES_URGENCY_ACCESS_ENABLED?: boolean;
   HOMES_CLOSED_BETA_ENABLED?: boolean;
+  HOMES_OPEN_BETA_ENABLED?: boolean;
   HOMES_CLOSED_BETA_PHONE_NUMBERS?: string[];
   WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS?: string[];
   RETENTION_SELLER_ATTENTION_ENABLED?: boolean;
@@ -271,6 +272,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const homesMatchingEnabled = readBoolean(source.HOMES_MATCHING_ENABLED, false, "HOMES_MATCHING_ENABLED", issues);
   const homesUrgencyAccessEnabled = readBoolean(source.HOMES_URGENCY_ACCESS_ENABLED, false, "HOMES_URGENCY_ACCESS_ENABLED", issues);
   const homesClosedBetaEnabled = readBoolean(source.HOMES_CLOSED_BETA_ENABLED, false, "HOMES_CLOSED_BETA_ENABLED", issues);
+  const homesOpenBetaEnabled = readBoolean(source.HOMES_OPEN_BETA_ENABLED, false, "HOMES_OPEN_BETA_ENABLED", issues);
   const homesClosedBetaPhoneNumbers = readClosedBetaPhoneNumbers(source.HOMES_CLOSED_BETA_PHONE_NUMBERS, issues, "HOMES_CLOSED_BETA_PHONE_NUMBERS");
   const whatsappFlowImageAllowedHosts = readAllowedHostnames(source.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS, "WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS", issues);
   const retentionSellerAttentionEnabled = readBoolean(source.RETENTION_SELLER_ATTENTION_ENABLED, false, "RETENTION_SELLER_ATTENTION_ENABLED", issues);
@@ -332,6 +334,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     HOMES_MATCHING_ENABLED: homesMatchingEnabled,
     HOMES_URGENCY_ACCESS_ENABLED: homesUrgencyAccessEnabled,
     HOMES_CLOSED_BETA_ENABLED: homesClosedBetaEnabled,
+    HOMES_OPEN_BETA_ENABLED: homesOpenBetaEnabled,
     HOMES_CLOSED_BETA_PHONE_NUMBERS: homesClosedBetaPhoneNumbers,
     WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS: whatsappFlowImageAllowedHosts,
     RETENTION_SELLER_ATTENTION_ENABLED: retentionSellerAttentionEnabled,
@@ -410,8 +413,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     if (env.PUBLIC_WHATSAPP_PHONE_NUMBER && !/^\+234[789]\d{9}$/.test(env.PUBLIC_WHATSAPP_PHONE_NUMBER)) {
       issues.push("PUBLIC_WHATSAPP_PHONE_NUMBER must be Neo's canonical Nigerian WhatsApp number, such as +2348012345678.");
     }
-    if (Boolean(env.CLOSED_BETA_INVITE_TOKEN) !== Boolean(env.PUBLIC_WHATSAPP_PHONE_NUMBER)) {
-      issues.push("CLOSED_BETA_INVITE_TOKEN and PUBLIC_WHATSAPP_PHONE_NUMBER must be configured together.");
+    if (env.CLOSED_BETA_INVITE_TOKEN && !env.PUBLIC_WHATSAPP_PHONE_NUMBER) {
+      issues.push("CLOSED_BETA_INVITE_TOKEN requires PUBLIC_WHATSAPP_PHONE_NUMBER.");
     }
     if ((env.PAYMENT_PROVIDER ?? "paystack") !== "paystack") {
       issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires PAYMENT_PROVIDER=paystack.");
@@ -603,6 +606,7 @@ function validateHomesEnvironment(env: RuntimeEnv, issues: string[]): void {
     env.HOMES_MATCHING_ENABLED,
     env.HOMES_URGENCY_ACCESS_ENABLED,
     env.HOMES_CLOSED_BETA_ENABLED,
+    env.HOMES_OPEN_BETA_ENABLED,
   ];
   if (featureFlags.some(Boolean) && !env.HOMES_ENABLED) {
     issues.push("Every Homes feature flag requires HOMES_ENABLED=true.");
@@ -611,8 +615,14 @@ function validateHomesEnvironment(env: RuntimeEnv, issues: string[]): void {
     issues.push("HOMES_MATCHING_ENABLED requires both HOMES_SUPPLY_ENABLED=true and HOMES_DEMAND_ENABLED=true.");
   }
   if (!env.HOMES_ENABLED) return;
-  if (!env.HOMES_CLOSED_BETA_ENABLED || (env.HOMES_CLOSED_BETA_PHONE_NUMBERS ?? []).length === 0) {
-    issues.push("HOMES_ENABLED requires HOMES_CLOSED_BETA_ENABLED=true and a non-empty Homes-specific HOMES_CLOSED_BETA_PHONE_NUMBERS allowlist.");
+  if (!env.HOMES_CLOSED_BETA_ENABLED) {
+    issues.push("HOMES_ENABLED requires HOMES_CLOSED_BETA_ENABLED=true.");
+  }
+  if (!env.HOMES_OPEN_BETA_ENABLED && (env.HOMES_CLOSED_BETA_PHONE_NUMBERS ?? []).length === 0) {
+    issues.push("HOMES_ENABLED requires either HOMES_OPEN_BETA_ENABLED=true or a non-empty Homes-specific HOMES_CLOSED_BETA_PHONE_NUMBERS allowlist.");
+  }
+  if (env.HOMES_OPEN_BETA_ENABLED && (env.HOMES_CLOSED_BETA_PHONE_NUMBERS ?? []).length > 0) {
+    issues.push("HOMES_OPEN_BETA_ENABLED requires an empty HOMES_CLOSED_BETA_PHONE_NUMBERS allowlist.");
   }
   if (!env.WHATSAPP_NUMBER_ROUTES) {
     issues.push("HOMES_ENABLED requires explicit WHATSAPP_NUMBER_ROUTES; the legacy Commerce route can never activate Homes.");

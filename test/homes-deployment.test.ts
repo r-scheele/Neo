@@ -58,6 +58,7 @@ function target(overrides: Partial<Parameters<typeof homesDeploymentQualificatio
     applicationImageDigest: `sha256:${"b".repeat(64)}`,
     callbackUrl: "https://api.homes-staging.example/webhooks/whatsapp",
     closedBetaPhoneNumbers: ["+2348000000001"],
+    openBetaEnabled: false,
     urgencyAccessEnabled: false,
     ...overrides,
   });
@@ -70,6 +71,8 @@ test("MV-07 qualification binds exact release, commit, image, WABA, separate pho
   assert.equal(candidate.route.domain, "homes");
   assert.equal(candidate.route.routeId, "homes-primary");
   assert.equal(candidate.featureFlags.closedBeta, true);
+  assert.equal(candidate.featureFlags.openBeta, false);
+  assert.equal(candidate.betaAccessMode, "allowlist");
   assert.equal(candidate.closedBetaAllowlistCount, 1);
   assert.equal(JSON.stringify(candidate).includes("phone-homes"), false);
   assert.equal(JSON.stringify(candidate).includes("+2348000000001"), false);
@@ -90,6 +93,15 @@ test("MV-07 qualification binds exact release, commit, image, WABA, separate pho
   assert.match(rollback.steps.join(" "), /Disable route homes-primary/);
 });
 
+test("MV-07 qualification binds an explicit open-beta candidate without an allowlist", () => {
+  const candidate = target({ closedBetaPhoneNumbers: [], openBetaEnabled: true });
+  assert.equal(candidate.featureFlags.openBeta, true);
+  assert.equal(candidate.betaAccessMode, "open");
+  assert.equal(candidate.closedBetaAllowlistCount, 0);
+  assert.throws(() => target({ openBetaEnabled: true }), /empty allowlist/);
+  assert.throws(() => target({ closedBetaPhoneNumbers: [] }), /at least one beta phone/);
+});
+
 test("MV-07 Homes flags default off and reject missing, shared, or incomplete dedicated routes", () => {
   const base = { APP_ENV: "test", DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/neo_test" };
   const defaults = readEnv(base);
@@ -98,6 +110,7 @@ test("MV-07 Homes flags default off and reject missing, shared, or incomplete de
   assert.equal(defaults.HOMES_DEMAND_ENABLED, false);
   assert.equal(defaults.HOMES_MATCHING_ENABLED, false);
   assert.equal(defaults.HOMES_URGENCY_ACCESS_ENABLED, false);
+  assert.equal(defaults.HOMES_OPEN_BETA_ENABLED, false);
   assert.throws(() => readEnv({ ...base, HOMES_SUPPLY_ENABLED: "true" }), /requires HOMES_ENABLED/);
   assert.throws(() => readEnv({ ...base, HOMES_ENABLED: "true" }), /WHATSAPP_NUMBER_ROUTES/);
 
@@ -131,6 +144,27 @@ test("MV-07 Homes flags default off and reject missing, shared, or incomplete de
   });
   assert.equal(enabled.HOMES_MATCHING_ENABLED, true);
   assert.deepEqual(enabled.HOMES_CLOSED_BETA_PHONE_NUMBERS, ["+2348000000001"]);
+  const openBeta = readEnv({
+    ...base,
+    HOMES_ENABLED: "true",
+    HOMES_SUPPLY_ENABLED: "true",
+    HOMES_DEMAND_ENABLED: "true",
+    HOMES_MATCHING_ENABLED: "true",
+    HOMES_CLOSED_BETA_ENABLED: "true",
+    HOMES_OPEN_BETA_ENABLED: "true",
+    HOMES_CLOSED_BETA_PHONE_NUMBERS: "",
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify(routes),
+  });
+  assert.equal(openBeta.HOMES_OPEN_BETA_ENABLED, true);
+  assert.deepEqual(openBeta.HOMES_CLOSED_BETA_PHONE_NUMBERS, []);
+  assert.throws(() => readEnv({
+    ...base,
+    HOMES_ENABLED: "true",
+    HOMES_CLOSED_BETA_ENABLED: "true",
+    HOMES_OPEN_BETA_ENABLED: "true",
+    HOMES_CLOSED_BETA_PHONE_NUMBERS: "+2348000000001",
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify(routes),
+  }), /requires an empty/);
   assert.throws(() => readEnv({
     ...base,
     HOMES_ENABLED: "true",
@@ -150,4 +184,11 @@ test("MV-07 Homes and Commerce closed-beta authorization cannot cross routes", (
   assert.equal(isClosedBetaPhoneAllowed(closedBetaPolicyForDomain("commerce", policies), "+2348000000001"), true);
   assert.equal(isClosedBetaPhoneAllowed(closedBetaPolicyForDomain("commerce", policies), "+2348000000002"), false);
   assert.equal(closedBetaPolicyForDomain("unknown", policies), undefined);
+});
+
+test("Homes open beta accepts any valid WhatsApp sender without an allowlist or invite token", () => {
+  const homes = { enabled: true, phoneNumbers: new Set<string>(), sandboxLogisticsEnabled: false, sandboxPayoutsEnabled: false, allowDurableEnrollments: false, allowAnyPhone: true };
+  assert.equal(isClosedBetaPhoneAllowed(homes, "+2349165853918"), true);
+  assert.equal(isClosedBetaPhoneAllowed(homes, "+447700900123"), true);
+  assert.equal(isClosedBetaPhoneAllowed(homes, "not-a-phone"), false);
 });
