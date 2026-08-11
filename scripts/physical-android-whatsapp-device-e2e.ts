@@ -1,3 +1,5 @@
+import { execFile as execFileCallback } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,11 +20,10 @@ import { sha256ReleaseQualificationJson } from "../src/release-qualification";
 const SCENARIOS_PATH = resolve(process.cwd(), "assets/whatsapp-device-e2e/scenarios.json");
 const FLOW_ASSET_PATH = resolve(process.cwd(), "assets/whatsapp-flows/buyer-checkout.json");
 const RUNNER_SOURCE_PATH = fileURLToPath(import.meta.url);
-const BROWSERSTACK_API_ORIGIN = "https://api-cloud.browserstack.com";
-const BROWSERSTACK_WEBDRIVER_ORIGIN = "https://hub-cloud.browserstack.com";
 const GENERIC_ERROR = "Something went wrong. Try again later.";
 const POLL_INTERVAL_MS = 1_000;
 const RESPONSE_TIMEOUT_MS = 45_000;
+const execFile = promisify(execFileCallback);
 
 type ScenarioFile = {
   version: "neo-whatsapp-device-scenarios-v1";
@@ -54,30 +55,21 @@ type ScenarioStep =
   | { action: "screenshot"; name: string }
   | { action: "back" };
 
-type DedicatedDevice = {
-  os?: unknown;
-  os_version?: unknown;
-  device?: unknown;
-  realMobile?: unknown;
-  real_mobile?: unknown;
-  sim_details?: unknown;
-  state?: unknown;
-  udid?: unknown;
-};
-
 type Options = {
-  username: string;
-  accessKey: string;
-  deviceId: string;
+  adbPath: string;
+  deviceSerial: string;
+  manufacturer: string;
   deviceName: string;
   osVersion: string;
   simPhone: string;
+  simOwnershipConfirmed: boolean;
+  ownerApprovedDevice: boolean;
+  personalDataProtected: boolean;
   neoPhone: string;
   appPackage: "com.whatsapp" | "com.whatsapp.w4b";
   appActivity: string;
   appVersion: string;
-  appiumVersion: string;
-  persistenceConfirmed: boolean;
+  appiumServerUrl: URL;
   baseUrl: URL;
   qualificationRunId: string;
   expectedRelease: string;
@@ -90,16 +82,12 @@ type Options = {
   attestationKeyId: string;
 };
 
-type SessionDetails = {
-  automation_session?: {
-    hashed_id?: unknown;
-    build_hashed_id?: unknown;
-    build_id?: unknown;
-    build_name?: unknown;
-    device?: unknown;
-    os_version?: unknown;
-    status?: unknown;
-  };
+type PhysicalAndroid = {
+  usbPath: string;
+  manufacturer: string;
+  deviceName: string;
+  osVersion: string;
+  appVersion: string;
 };
 
 type CommerceCounts = {
@@ -127,34 +115,19 @@ assert(stagingEvidence.payload?.target?.release === options.expectedRelease, "Th
 assert(stagingEvidence.payload?.target?.commitSha === options.expectedCommitSha, "The staging artifact commit does not match the device candidate.");
 assert(stagingEvidence.payload?.target?.imageDigest === options.expectedImageDigest, "The staging artifact image does not match the device candidate.");
 assert(stagingEvidence.payload?.target?.endpointOrigin === options.baseUrl.origin, "The staging artifact endpoint does not match the device candidate.");
-assert(options.persistenceConfirmed, "BrowserStack device persistence must be confirmed in the protected environment.");
+assert(options.ownerApprovedDevice, "The owner must approve this physical Android for qualification.");
+assert(options.simOwnershipConfirmed, "The owner must confirm the test SIM is installed and available.");
+assert(options.personalDataProtected, "Hide notifications and prepare the active Neo chat before capturing evidence.");
 await assertRuntimeHealth(options);
-
-const devices = await browserStackJson<DedicatedDevice[]>(options, "/app-automate/dedicated_devices");
-assert(Array.isArray(devices), "BrowserStack did not return a dedicated-device list.");
-const device = devices.find((candidate) => text(candidate.udid) === options.deviceId);
-assert(device, "The protected BrowserStack dedicated device is unavailable to this account.");
-assert(String(device.os).toLowerCase() === "android", "The release client must be an Android Custom Device Lab device.");
-assert(device.realMobile === true || device.real_mobile === true, "BrowserStack did not identify the device as real hardware.");
-assert(text(device.device) === options.deviceName, "The dedicated device name does not match the protected target.");
-assert(text(device.os_version) === options.osVersion, "The dedicated device OS does not match the protected target.");
-assert(["available", "blocked"].includes(text(device.state).toLowerCase()), `BrowserStack device state is ${text(device.state) || "missing"}.`);
-const simDetails = Array.isArray(device.sim_details)
-  ? device.sim_details
-  : Object.keys(record(device.sim_details)).length > 0 ? [device.sim_details] : [];
-const simPhones = simDetails.map((entry) => {
-  const details = record(entry);
-  return text(details.phone_number) || text(details.phoneNumber) || text(details.number);
-}).filter(Boolean);
-assert(simPhones.some((phone) => normalizedPhone(phone) === options.simPhone), "The dedicated device does not expose the protected Nigerian SIM.");
+const device = await inspectPhysicalAndroid(options);
 assert(options.simPhone === normalizeNigerianWhatsAppPhone(required(env.META_WHATSAPP_TEST_RECIPIENT_PHONE, "META_WHATSAPP_TEST_RECIPIENT_PHONE")),
-  "The BrowserStack SIM must be the allowlisted Meta staging recipient.");
+  "The phone's confirmed SIM must be the allowlisted Meta staging recipient.");
 
 const db = openDatabase(required(env.DATABASE_URL, "DATABASE_URL"));
-let session: BrowserStackSession | null = null;
+let session: PhysicalAndroidSession | null = null;
 try {
   const before = await commerceCounts(db);
-  session = await BrowserStackSession.start(options);
+  session = await PhysicalAndroidSession.start(options);
   await session.openChat(options.neoPhone, options.appPackage);
   const initialSource = await session.source();
   assertAuthenticatedOfficialClient(initialSource, options.appPackage);
@@ -173,12 +146,6 @@ try {
   assert(after.payments === before.payments, "The device release gate created a payment.");
   assert(after.shipments === before.shipments, "The device release gate created a shipment.");
   assert(after.inventoryReservations === before.inventoryReservations, "The device release gate reserved inventory.");
-
-  await session.setStatus("passed", "All protected Neo WhatsApp device scenarios passed.");
-  const sessionDetails = await browserStackJson<SessionDetails>(options, `/app-automate/sessions/${encodeURIComponent(session.id)}.json`);
-  const observed = record(sessionDetails.automation_session);
-  const sessionStatus = text(observed.status).toLowerCase();
-  assert(["passed", "done", "running"].includes(sessionStatus), `BrowserStack session status is ${sessionStatus || "missing"}.`);
 
   const completedAt = new Date().toISOString();
   const target = normalizeDeviceReleaseTarget({
@@ -203,8 +170,6 @@ try {
       ref: required(source.GITHUB_REF, "GITHUB_REF"),
     },
   });
-  const buildId = text(observed.build_hashed_id) || text(observed.build_id) || text(observed.build_name);
-  assert(buildId, "BrowserStack session details did not include a build identity.");
   const evidence = signDeviceReleaseEvidence({
     outcome: "passed",
     qualificationRunId: options.qualificationRunId,
@@ -212,19 +177,23 @@ try {
     completedAt,
     durationMs: Date.parse(completedAt) - Date.parse(startedAt),
     target,
-    browserStack: {
+    physicalAndroid: {
       sessionIdSha256: hashDeviceReleaseValue(session.id),
-      buildIdSha256: hashDeviceReleaseValue(buildId),
-      deviceIdSha256: hashDeviceReleaseValue(options.deviceId),
-      deviceName: options.deviceName,
-      osVersion: options.osVersion,
-      realMobile: true,
-      dedicatedDevice: true,
+      deviceSerialSha256: hashDeviceReleaseValue(options.deviceSerial),
+      usbPathSha256: hashDeviceReleaseValue(device.usbPath),
+      manufacturer: device.manufacturer,
+      deviceName: device.deviceName,
+      osVersion: device.osVersion,
+      realHardware: true,
+      ownerApprovedDevice: true,
+      usbConnected: true,
       simPhoneSha256: hashDeviceReleaseValue(options.simPhone),
+      simOwnershipConfirmed: true,
       appPackage: options.appPackage,
-      appVersion: options.appVersion,
-      appStatePersisted: true,
+      appVersion: device.appVersion,
+      appStatePreserved: true,
       accountAuthenticated: true,
+      personalDataProtected: true,
       sessionStatus: "passed",
     },
     assertions: {
@@ -250,12 +219,9 @@ try {
     evidenceVersion: evidence.version,
     evidencePath: options.evidencePath,
     evidenceSha256: sha256ReleaseQualificationJson(evidence),
-    sessionIdSha256: evidence.payload.browserStack.sessionIdSha256,
+    sessionIdSha256: evidence.payload.physicalAndroid.sessionIdSha256,
     scenarios: scenarioEvidence.map((scenario) => scenario.id),
   }, null, 2));
-} catch (error) {
-  if (session) await session.setStatus("failed", boundedError(error)).catch(() => undefined);
-  throw error;
 } finally {
   if (session) await session.close().catch(() => undefined);
   await db.close();
@@ -263,7 +229,7 @@ try {
 }
 
 async function runScenario(
-  session: BrowserStackSession,
+  session: PhysicalAndroidSession,
   options: Options,
   scenario: Scenario,
 ): Promise<{ evidence: DeviceReleaseScenarioEvidence; genericErrorObserved: boolean }> {
@@ -309,7 +275,7 @@ async function runScenario(
 }
 
 async function waitForStepResult(
-  session: BrowserStackSession,
+  session: PhysicalAndroidSession,
   before: string,
   step: Extract<ScenarioStep, { action: "send" | "tap" }>,
 ): Promise<void> {
@@ -334,13 +300,13 @@ async function waitForStepResult(
   throw new Error(`Timed out waiting for ${step.action} result. Expected ${[...expectedAll, ...expectedAny].join(", ") || "a new reply"}.`);
 }
 
-class BrowserStackSession {
+class PhysicalAndroidSession {
   private constructor(
     readonly id: string,
     private readonly options: Options,
   ) {}
 
-  static async start(options: Options): Promise<BrowserStackSession> {
+  static async start(options: Options): Promise<PhysicalAndroidSession> {
     const response = await webdriverJson(options, "/wd/hub/session", {
       method: "POST",
       body: JSON.stringify({
@@ -350,30 +316,19 @@ class BrowserStackSession {
             "appium:deviceName": options.deviceName,
             "appium:platformVersion": options.osVersion,
             "appium:automationName": "UiAutomator2",
-            "appium:app": "preinstalled.app",
+            "appium:udid": options.deviceSerial,
             "appium:appPackage": options.appPackage,
             "appium:appActivity": options.appActivity,
             "appium:noReset": true,
+            "appium:skipDeviceInitialization": false,
             "appium:newCommandTimeout": 300,
-            "bstack:options": {
-              dedicatedDevice: true,
-              deviceId: options.deviceId,
-              appiumVersion: options.appiumVersion,
-              projectName: "Neo WhatsApp release qualification",
-              buildName: options.expectedRelease,
-              sessionName: `device-e2e-${options.qualificationRunId}`,
-              video: true,
-              debug: true,
-              appiumLogs: true,
-              deviceLogs: true,
-            },
           },
         },
       }),
     });
     const sessionId = text(response.sessionId) || text(record(response.value).sessionId);
-    assert(sessionId, "BrowserStack did not create an Appium session.");
-    return new BrowserStackSession(sessionId, options);
+    assert(sessionId, "The local Appium server did not create a physical Android session.");
+    return new PhysicalAndroidSession(sessionId, options);
   }
 
   async openChat(phone: string, appPackage: string): Promise<void> {
@@ -413,13 +368,6 @@ class BrowserStackSession {
     await this.command("/back", "POST", {});
   }
 
-  async setStatus(status: "passed" | "failed", reason: string): Promise<void> {
-    await this.command("/execute/sync", "POST", {
-      script: `browserstack_executor: ${JSON.stringify({ action: "setSessionStatus", arguments: { status, reason: reason.slice(0, 240) } })}`,
-      args: [],
-    });
-  }
-
   async close(): Promise<void> {
     await this.command("", "DELETE");
   }
@@ -449,10 +397,12 @@ class BrowserStackSession {
 }
 
 async function webdriverJson(options: Options, path: string, init: RequestInit): Promise<Record<string, unknown>> {
-  const response = await fetch(`${BROWSERSTACK_WEBDRIVER_ORIGIN}${path}`, {
+  const relativePath = path.replace(/^\/wd\/hub/, "");
+  const basePath = options.appiumServerUrl.pathname.replace(/\/$/, "");
+  const endpoint = new URL(`${basePath}${relativePath}`, options.appiumServerUrl);
+  const response = await fetch(endpoint, {
     ...init,
     headers: {
-      authorization: basicAuth(options),
       "content-type": "application/json",
       ...(init.headers ?? {}),
     },
@@ -461,18 +411,9 @@ async function webdriverJson(options: Options, path: string, init: RequestInit):
   const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
   const error = text(record(payload.value).error);
   if (!response.ok || error) {
-    throw new Error(`BrowserStack WebDriver ${init.method ?? "GET"} ${path} failed (${response.status}): ${error || text(record(payload.value).message) || "unknown error"}`);
+    throw new Error(`Local Appium ${init.method ?? "GET"} ${path} failed (${response.status}): ${error || text(record(payload.value).message) || "unknown error"}`);
   }
   return payload;
-}
-
-async function browserStackJson<T>(options: Options, path: string): Promise<T> {
-  const response = await fetch(`${BROWSERSTACK_API_ORIGIN}${path}`, {
-    headers: { authorization: basicAuth(options) },
-    signal: AbortSignal.timeout(30_000),
-  });
-  assert(response.ok, `BrowserStack API ${path} failed with HTTP ${response.status}.`);
-  return await response.json() as T;
 }
 
 async function assertRuntimeHealth(options: Options): Promise<void> {
@@ -485,6 +426,52 @@ async function assertRuntimeHealth(options: Options): Promise<void> {
   assert(health.mockProvidersEnabled === false, "Staging reports mocked providers.");
   const ready = await fetch(new URL("/ready", options.baseUrl), { signal: AbortSignal.timeout(15_000) });
   assert(ready.ok, `Staging /ready failed with HTTP ${ready.status}.`);
+}
+
+async function inspectPhysicalAndroid(options: Options): Promise<PhysicalAndroid> {
+  const state = await adb(options, "get-state");
+  assert(state === "device", "The approved Android is not connected and authorized over ADB.");
+  const observedSerial = await adb(options, "get-serialno");
+  assert(observedSerial === options.deviceSerial, "ADB is controlling a different Android device.");
+  const usbPath = await adb(options, "get-devpath");
+  assert(/^usb:/i.test(usbPath), "The approved Android must be connected to the qualification runner by USB.");
+
+  const [qemu, bootQemu, hardware, manufacturer, deviceName, osVersion, installedPackage, packageDetails, dndMode] = await Promise.all([
+    adbShell(options, "getprop", "ro.kernel.qemu"),
+    adbShell(options, "getprop", "ro.boot.qemu"),
+    adbShell(options, "getprop", "ro.hardware"),
+    adbShell(options, "getprop", "ro.product.manufacturer"),
+    adbShell(options, "getprop", "ro.product.model"),
+    adbShell(options, "getprop", "ro.build.version.release"),
+    adbShell(options, "pm", "path", options.appPackage),
+    adbShell(options, "dumpsys", "package", options.appPackage),
+    adbShell(options, "settings", "get", "global", "zen_mode"),
+  ]);
+  assert(qemu !== "1" && bootQemu !== "1" && !/(?:ranchu|goldfish)/i.test(hardware),
+    "Emulators cannot produce physical-device release evidence.");
+  assert(Boolean(manufacturer && deviceName && osVersion), "Android did not expose its physical device identity.");
+  assert(manufacturer === options.manufacturer, "The connected Android manufacturer does not match the protected target.");
+  assert(deviceName === options.deviceName, "The connected Android model does not match the protected target.");
+  assert(osVersion === options.osVersion, "The connected Android version does not match the protected target.");
+  assert(installedPackage.startsWith("package:"), "The configured official WhatsApp package is not installed.");
+  assert(["1", "2", "3"].includes(dndMode), "Enable Android Do Not Disturb before qualification to protect personal notifications.");
+  const appVersion = packageDetails.match(/^\s*versionName=([^\s]+)\s*$/m)?.[1]?.trim() ?? "";
+  assert(Boolean(appVersion), "Android did not expose the installed WhatsApp version.");
+  assert(appVersion === options.appVersion, "The installed WhatsApp version does not match the protected target.");
+  return { usbPath, manufacturer, deviceName, osVersion, appVersion };
+}
+
+async function adb(options: Options, ...args: string[]): Promise<string> {
+  const result = await execFile(options.adbPath, ["-s", options.deviceSerial, ...args], {
+    encoding: "utf8",
+    maxBuffer: 2_000_000,
+    timeout: 30_000,
+  });
+  return result.stdout.trim();
+}
+
+async function adbShell(options: Options, ...args: string[]): Promise<string> {
+  return adb(options, "shell", ...args);
 }
 
 async function commerceCounts(db: AppDatabase): Promise<CommerceCounts> {
@@ -579,22 +566,27 @@ function readOptions(source: Record<string, string | undefined>): Options {
   baseUrl.hash = "";
   assert(baseUrl.protocol === "https:" && /(?:^|[.-])(?:staging|stage|preprod|sandbox|test)(?:[.-]|$)/i.test(baseUrl.hostname),
     "The device gate requires an explicit staging HTTPS endpoint.");
-  const appPackage = required(source.BROWSERSTACK_WHATSAPP_APP_PACKAGE, "BROWSERSTACK_WHATSAPP_APP_PACKAGE");
+  const appiumServerUrl = new URL(source.ANDROID_DEVICE_APPIUM_SERVER_URL?.trim() || "http://127.0.0.1:4723/wd/hub");
+  assert(appiumServerUrl.protocol === "http:" && ["127.0.0.1", "localhost", "::1"].includes(appiumServerUrl.hostname),
+    "The physical-device gate requires a loopback Appium server.");
+  const appPackage = required(source.ANDROID_DEVICE_WHATSAPP_APP_PACKAGE, "ANDROID_DEVICE_WHATSAPP_APP_PACKAGE");
   assert(appPackage === "com.whatsapp" || appPackage === "com.whatsapp.w4b", "Use an official WhatsApp Android package.");
-  const simPhone = normalizeNigerianWhatsAppPhone(required(source.BROWSERSTACK_DEVICE_SIM_PHONE, "BROWSERSTACK_DEVICE_SIM_PHONE"));
+  const simPhone = normalizeNigerianWhatsAppPhone(required(source.ANDROID_DEVICE_SIM_PHONE, "ANDROID_DEVICE_SIM_PHONE"));
   return {
-    username: required(source.BROWSERSTACK_USERNAME, "BROWSERSTACK_USERNAME"),
-    accessKey: required(source.BROWSERSTACK_ACCESS_KEY, "BROWSERSTACK_ACCESS_KEY"),
-    deviceId: required(source.BROWSERSTACK_DEVICE_ID, "BROWSERSTACK_DEVICE_ID"),
-    deviceName: required(source.BROWSERSTACK_DEVICE_NAME, "BROWSERSTACK_DEVICE_NAME"),
-    osVersion: required(source.BROWSERSTACK_DEVICE_OS_VERSION, "BROWSERSTACK_DEVICE_OS_VERSION"),
+    adbPath: source.ANDROID_DEVICE_ADB_PATH?.trim() || "adb",
+    deviceSerial: required(source.ANDROID_DEVICE_SERIAL, "ANDROID_DEVICE_SERIAL"),
+    manufacturer: required(source.ANDROID_DEVICE_MANUFACTURER, "ANDROID_DEVICE_MANUFACTURER"),
+    deviceName: required(source.ANDROID_DEVICE_NAME, "ANDROID_DEVICE_NAME"),
+    osVersion: required(source.ANDROID_DEVICE_OS_VERSION, "ANDROID_DEVICE_OS_VERSION"),
     simPhone,
+    simOwnershipConfirmed: requiredTrue(source.ANDROID_DEVICE_SIM_OWNERSHIP_CONFIRMED, "ANDROID_DEVICE_SIM_OWNERSHIP_CONFIRMED"),
+    ownerApprovedDevice: requiredTrue(source.ANDROID_DEVICE_OWNER_APPROVED, "ANDROID_DEVICE_OWNER_APPROVED"),
+    personalDataProtected: requiredTrue(source.ANDROID_DEVICE_PERSONAL_DATA_PROTECTED, "ANDROID_DEVICE_PERSONAL_DATA_PROTECTED"),
     neoPhone: normalizeNigerianWhatsAppPhone(required(source.WHATSAPP_DEVICE_E2E_NEO_PHONE, "WHATSAPP_DEVICE_E2E_NEO_PHONE")),
     appPackage,
-    appActivity: required(source.BROWSERSTACK_WHATSAPP_APP_ACTIVITY, "BROWSERSTACK_WHATSAPP_APP_ACTIVITY"),
-    appVersion: required(source.BROWSERSTACK_WHATSAPP_APP_VERSION, "BROWSERSTACK_WHATSAPP_APP_VERSION"),
-    appiumVersion: source.BROWSERSTACK_APPIUM_VERSION?.trim() || "3.3.0",
-    persistenceConfirmed: source.BROWSERSTACK_DEVICE_PERSISTENCE_CONFIRMED?.trim().toLowerCase() === "true",
+    appActivity: required(source.ANDROID_DEVICE_WHATSAPP_APP_ACTIVITY, "ANDROID_DEVICE_WHATSAPP_APP_ACTIVITY"),
+    appVersion: required(source.ANDROID_DEVICE_WHATSAPP_APP_VERSION, "ANDROID_DEVICE_WHATSAPP_APP_VERSION"),
+    appiumServerUrl,
     baseUrl,
     qualificationRunId: uuid(required(source.WHATSAPP_DEVICE_E2E_QUALIFICATION_RUN_ID, "WHATSAPP_DEVICE_E2E_QUALIFICATION_RUN_ID")),
     expectedRelease: required(source.WHATSAPP_DEVICE_E2E_EXPECTED_RELEASE, "WHATSAPP_DEVICE_E2E_EXPECTED_RELEASE"),
@@ -617,13 +609,9 @@ function assertAuthenticatedOfficialClient(source: string, appPackage: string): 
   for (const blocked of [
     "Agree and continue", "Enter your phone number", "Download official WhatsApp", "Link as companion device", "Account in review",
   ]) {
-    assert(!source.includes(blocked), `The dedicated WhatsApp client is not release-ready: ${blocked}.`);
+    assert(!source.includes(blocked), `The approved WhatsApp client is not release-ready: ${blocked}.`);
   }
-  assert(source.includes(`${appPackage}:id/entry`), "The dedicated WhatsApp account is not inside the Neo chat.");
-}
-
-function basicAuth(options: Options): string {
-  return `Basic ${Buffer.from(`${options.username}:${options.accessKey}`).toString("base64")}`;
+  assert(source.includes(`${appPackage}:id/entry`), "The approved WhatsApp account is not inside the Neo chat.");
 }
 
 function messageNodeCount(source: string): number {
@@ -684,6 +672,11 @@ function required(value: string | undefined, label: string): string {
   return result;
 }
 
+function requiredTrue(value: string | undefined, label: string): true {
+  if (value?.trim().toLowerCase() !== "true") throw new Error(`${label} must be true.`);
+  return true;
+}
+
 function positiveInteger(value: string, label: string): number {
   const parsed = Number(value);
   assert(Number.isSafeInteger(parsed) && parsed > 0, `${label} must be a positive integer.`);
@@ -709,22 +702,10 @@ function imageDigest(value: string): string {
   return result;
 }
 
-function normalizedPhone(value: string): string {
-  try {
-    return normalizeNigerianWhatsAppPhone(value);
-  } catch {
-    return "";
-  }
-}
-
 function safeFileName(value: string): string {
   const result = value.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
   assert(Boolean(result && result.length <= 120), "Screenshot/scenario name is invalid.");
   return result;
-}
-
-function boundedError(error: unknown): string {
-  return (error instanceof Error ? error.message : "Unknown device E2E failure").replace(/[\r\n]+/g, " ").slice(0, 240);
 }
 
 function assert(condition: unknown, message: string): asserts condition {

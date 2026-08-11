@@ -93,7 +93,7 @@ No secret value is recorded here.
 | `KWIK_CLIENT_ID`, `KWIK_CLIENT_SECRET`, `KWIK_WEBHOOK_SECRET` | Alternative logistics | Not configured or selected | Adapter tests | Configure only if Kwik becomes the chosen logistics provider |
 | `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, bucket/region | Real private media/evidence | Mock upload provider is selected | Deterministic private upload provider | Provision a private bucket, lifecycle/CORS policy, credential rotation, and protected readback evidence |
 | `DOJAH_APP_ID`, `DOJAH_PRIVATE_KEY`, exact target | Live NIN verification | Mock/disabled boundary; production path fails closed | Mock/disabled provider | Certify the exact Dojah target and purge/retry/rotation behaviour before enabling verification |
-| BrowserStack Custom Device Lab fixed Nigerian-SIM phone | Official WhatsApp regression | Not locally satisfiable | Android emulator is diagnostic only | Provision the dedicated device and run the signed six-journey qualification |
+| Owner-approved physical Android with Nigerian SIM | Official WhatsApp regression | Owner device offered; protected USB runner setup and signed run remain | Android emulator is diagnostic only | Connect the approved phone and run the signed six-journey qualification without resetting it |
 
 ## 6. EXTERNAL INTEGRATION MATRIX
 
@@ -114,7 +114,7 @@ The configuration status column uses only the audit's required classifications. 
 | MinIO/private object storage | Private evidence/media in `src/uploads.ts` | Endpoint/key/secret/bucket/region | MISSING | Private local double | Yes locally | Local PASS; missing selected-provider keys fail startup | Real receipts, returns, seller/Homes media | Provision and certify lifecycle/private readback |
 | Dojah | Seller NIN verification in `src/nin-verification.ts` | App/private key/base/evidence | MISSING | Mock/disabled provider | Yes locally | Disabled path fails closed without a provider call | Live identity/payout eligibility | Provision and certify exact target |
 | Signed-link authentication | Buyer/seller/admin/creator auth modules | `AUTH_SESSION_SECRET`; optional OTP pepper | READY | Real local HMAC/session boundary | Yes | PASS; missing required secret fails startup | Protected web and Flow/session links | Keep secret in managed deployment storage |
-| BrowserStack Custom Device Lab | Protected device qualification workflow | Dedicated account/device/job secrets | MISSING | Emulator diagnostic only | No real device | BLOCKED_EXTERNAL; local emulator is not accepted evidence | Promotion authorization | Provision fixed Nigerian-SIM Android device |
+| Owner-held physical Android | Protected device qualification workflow | Approved USB device, protected self-hosted runner, phone/app target and job secrets | SETUP_PENDING | Emulator diagnostic only | Owner device available; no signed run yet | READY_FOR_OWNER_DEVICE_SETUP; emulator remains unacceptable | Promotion authorization | Connect the approved phone and run the signed exact-candidate workflow |
 | Maps/route-time provider | Optional future Homes travel-evidence collector | No client/config contract exists | OPTIONAL | None | No | The controlled MVP makes no route-time claim and does not call a maps provider; matching uses area/distance | Travel-time scoring evidence only | Add a privacy-safe adapter only after an explicit product decision |
 | Email and SMS | No Neo runtime integration | None | OPTIONAL | None | Not applicable | No hidden fallback or workflow dependency found | Nothing in current product | Do not add without a product requirement |
 | Redis, external cache, search, vector store | No Neo runtime integration; PostgreSQL owns queue/search/cache facts | None | OPTIONAL | PostgreSQL | Not applicable | No hidden dependency found | Nothing in current architecture | Keep absent unless scale evidence requires it |
@@ -187,13 +187,13 @@ Label: **REAL PLATFORM VERIFICATION REQUIRED**.
 | Media/location send and protected evidence receipt | Official payload shapes, privacy, upload, and rejection behaviour |
 | One controlled provider outage/recovery without money movement | Retry/reconciliation copy and exactly-once outbound behaviour |
 
-These must use the protected staging and dedicated-device evidence workflows. A local AVD, Meta preview, or public shared cloud phone is diagnostic only.
+These must use the protected staging and owner-approved physical-Android evidence workflows. A local AVD or Meta preview is diagnostic only. The physical phone may be the owner's existing authenticated phone; qualification must preserve its app state and personal data.
 
 ## 12. ENVIRONMENT SETUP GAPS
 
 - The sanitized variable-by-variable reference now exists at `docs/ENVIRONMENT_SETUP.md`, and `README.md` links to it.
 - `.env.example` already groups provider selection, protected activation, Flow, Homes, and qualification fields; no credential was added to documentation.
-- Missing live setup is operational rather than a hidden local variable: exact provider accounts, callbacks, credential versions, protected evidence, a separate Homes route, Meta review, and a dedicated physical device.
+- Missing live setup is operational rather than a hidden local variable: exact provider accounts, callbacks, credential versions, protected evidence, a separate Homes route, Meta review, and one owner-approved physical-Android qualification run.
 - The environment validator fails fast for a missing selected-provider key and for unsafe production combinations. Database startup also fails clearly when PostgreSQL is unavailable.
 - Neo intentionally has no Redis, vector database, email, SMS, or general maps/geocoding runtime. PostgreSQL owns durable queue/search/cache state. Homes route-time collection is an intentionally deferred product capability, not a missing current-MVP provider dependency.
 
@@ -212,7 +212,7 @@ No duplicate Commerce runtime, hidden Redis/vector dependency, or silent live-pr
 
 ### NEXT
 
-1. Provision the fixed BrowserStack Custom Device Lab Android phone with the Nigerian SIM and run the protected six-journey official-client qualification against one exact candidate.
+1. Connect the owner-approved physical Android with its Nigerian SIM to the protected self-hosted runner and run the protected six-journey official-client qualification against one exact candidate without resetting or clearing the phone.
 2. Deploy the isolated staging target and complete the signed Meta callback/Flow/queue/provider staging artifact without money movement.
 3. Review and record the exact payment/logistics/storage/identity recovery cases before enabling any live effect switch.
 

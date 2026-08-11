@@ -1,6 +1,6 @@
-name: WhatsApp BrowserStack Device Qualification
+name: WhatsApp Physical Android Device Qualification
 
-run-name: WhatsApp device qualification / ${{ github.sha }}
+run-name: WhatsApp physical Android qualification / ${{ github.sha }}
 
 on:
   workflow_dispatch:
@@ -10,13 +10,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: whatsapp-browserstack-device-qualification
+  group: whatsapp-physical-android-device-qualification
   cancel-in-progress: false
 
 jobs:
   qualify-whatsapp-device:
-    name: Qualify exact candidate on dedicated BrowserStack phone
-    runs-on: ubuntu-latest
+    name: Qualify exact candidate on owner-approved physical Android
+    runs-on: [self-hosted, neo-whatsapp-device]
     timeout-minutes: 45
     environment: staging-device-qualification
     env:
@@ -33,17 +33,19 @@ jobs:
       WHATSAPP_DEVICE_E2E_ARTIFACT_DIR: artifacts/whatsapp-device-e2e/screenshots
       WHATSAPP_DEVICE_E2E_ATTESTATION_KEY_ID: ${{ vars.DEVICE_QUALIFICATION_ATTESTATION_KEY_ID }}
       WHATSAPP_DEVICE_E2E_ATTESTATION_PRIVATE_KEY: ${{ secrets.DEVICE_QUALIFICATION_ATTESTATION_PRIVATE_KEY }}
-      BROWSERSTACK_USERNAME: ${{ secrets.BROWSERSTACK_USERNAME }}
-      BROWSERSTACK_ACCESS_KEY: ${{ secrets.BROWSERSTACK_ACCESS_KEY }}
-      BROWSERSTACK_DEVICE_ID: ${{ vars.BROWSERSTACK_DEVICE_ID }}
-      BROWSERSTACK_DEVICE_NAME: ${{ vars.BROWSERSTACK_DEVICE_NAME }}
-      BROWSERSTACK_DEVICE_OS_VERSION: ${{ vars.BROWSERSTACK_DEVICE_OS_VERSION }}
-      BROWSERSTACK_DEVICE_SIM_PHONE: ${{ secrets.BROWSERSTACK_DEVICE_SIM_PHONE }}
-      BROWSERSTACK_DEVICE_PERSISTENCE_CONFIRMED: ${{ vars.BROWSERSTACK_DEVICE_PERSISTENCE_CONFIRMED }}
-      BROWSERSTACK_WHATSAPP_APP_PACKAGE: ${{ vars.BROWSERSTACK_WHATSAPP_APP_PACKAGE }}
-      BROWSERSTACK_WHATSAPP_APP_ACTIVITY: ${{ vars.BROWSERSTACK_WHATSAPP_APP_ACTIVITY }}
-      BROWSERSTACK_WHATSAPP_APP_VERSION: ${{ vars.BROWSERSTACK_WHATSAPP_APP_VERSION }}
-      BROWSERSTACK_APPIUM_VERSION: ${{ vars.BROWSERSTACK_APPIUM_VERSION }}
+      ANDROID_DEVICE_ADB_PATH: ${{ vars.ANDROID_DEVICE_ADB_PATH }}
+      ANDROID_DEVICE_SERIAL: ${{ secrets.ANDROID_DEVICE_SERIAL }}
+      ANDROID_DEVICE_MANUFACTURER: ${{ vars.ANDROID_DEVICE_MANUFACTURER }}
+      ANDROID_DEVICE_NAME: ${{ vars.ANDROID_DEVICE_NAME }}
+      ANDROID_DEVICE_OS_VERSION: ${{ vars.ANDROID_DEVICE_OS_VERSION }}
+      ANDROID_DEVICE_SIM_PHONE: ${{ secrets.ANDROID_DEVICE_SIM_PHONE }}
+      ANDROID_DEVICE_SIM_OWNERSHIP_CONFIRMED: ${{ vars.ANDROID_DEVICE_SIM_OWNERSHIP_CONFIRMED }}
+      ANDROID_DEVICE_OWNER_APPROVED: ${{ vars.ANDROID_DEVICE_OWNER_APPROVED }}
+      ANDROID_DEVICE_PERSONAL_DATA_PROTECTED: ${{ vars.ANDROID_DEVICE_PERSONAL_DATA_PROTECTED }}
+      ANDROID_DEVICE_WHATSAPP_APP_PACKAGE: ${{ vars.ANDROID_DEVICE_WHATSAPP_APP_PACKAGE }}
+      ANDROID_DEVICE_WHATSAPP_APP_ACTIVITY: ${{ vars.ANDROID_DEVICE_WHATSAPP_APP_ACTIVITY }}
+      ANDROID_DEVICE_WHATSAPP_APP_VERSION: ${{ vars.ANDROID_DEVICE_WHATSAPP_APP_VERSION }}
+      ANDROID_DEVICE_APPIUM_SERVER_URL: http://127.0.0.1:4723/wd/hub
       STAGING_QUALIFICATION_ENV_FILE: ${{ secrets.STAGING_QUALIFICATION_ENV_FILE }}
 
     steps:
@@ -57,24 +59,27 @@ jobs:
             "WHATSAPP_DEVICE_E2E_BASE_URL", "WHATSAPP_DEVICE_E2E_QUALIFICATION_RUN_ID",
             "WHATSAPP_DEVICE_E2E_EXPECTED_RELEASE", "WHATSAPP_DEVICE_E2E_EXPECTED_IMAGE_DIGEST",
             "WHATSAPP_DEVICE_E2E_NEO_PHONE", "WHATSAPP_DEVICE_E2E_ATTESTATION_KEY_ID",
-            "WHATSAPP_DEVICE_E2E_ATTESTATION_PRIVATE_KEY", "BROWSERSTACK_USERNAME",
-            "BROWSERSTACK_ACCESS_KEY", "BROWSERSTACK_DEVICE_ID", "BROWSERSTACK_DEVICE_NAME",
-            "BROWSERSTACK_DEVICE_OS_VERSION", "BROWSERSTACK_DEVICE_SIM_PHONE",
-            "BROWSERSTACK_WHATSAPP_APP_PACKAGE", "BROWSERSTACK_WHATSAPP_APP_ACTIVITY",
-            "BROWSERSTACK_WHATSAPP_APP_VERSION", "BROWSERSTACK_APPIUM_VERSION",
+            "WHATSAPP_DEVICE_E2E_ATTESTATION_PRIVATE_KEY", "ANDROID_DEVICE_SERIAL",
+            "ANDROID_DEVICE_MANUFACTURER", "ANDROID_DEVICE_NAME", "ANDROID_DEVICE_OS_VERSION",
+            "ANDROID_DEVICE_SIM_PHONE", "ANDROID_DEVICE_WHATSAPP_APP_PACKAGE",
+            "ANDROID_DEVICE_WHATSAPP_APP_ACTIVITY", "ANDROID_DEVICE_WHATSAPP_APP_VERSION",
             "STAGING_QUALIFICATION_ENV_FILE", "STAGING_QUALIFICATION_RUN_ID",
           ];
           for (const name of required) {
             if (!process.env[name]?.trim()) throw new Error(`Protected device input ${name} is required.`);
+          }
+          for (const name of [
+            "ANDROID_DEVICE_SIM_OWNERSHIP_CONFIRMED",
+            "ANDROID_DEVICE_OWNER_APPROVED",
+            "ANDROID_DEVICE_PERSONAL_DATA_PROTECTED",
+          ]) {
+            if (process.env[name] !== "true") throw new Error(`${name} must be true.`);
           }
           if (process.env.GITHUB_REF !== process.env.DEVICE_QUALIFICATION_ALLOWED_REF) {
             throw new Error("Device qualification must run from the protected full Git ref.");
           }
           if (process.env.GITHUB_SHA.toLowerCase() !== process.env.DEVICE_QUALIFICATION_COMMIT_SHA.toLowerCase()) {
             throw new Error("Device qualification commit does not match the protected candidate.");
-          }
-          if (process.env.BROWSERSTACK_DEVICE_PERSISTENCE_CONFIRMED !== "true") {
-            throw new Error("The dedicated device must retain WhatsApp app/account state between sessions.");
           }
           if (!/^[1-9][0-9]*$/.test(process.env.STAGING_QUALIFICATION_RUN_ID)) {
             throw new Error("The staging qualification run ID is invalid.");
@@ -149,6 +154,26 @@ jobs:
           writeFileSync(".env", value.endsWith("\n") ? value : `${value}\n`, { mode: 0o600 });
           NODE
 
+      - name: Start local Appium for the USB-connected Android
+        run: |
+          command -v "${ANDROID_DEVICE_ADB_PATH:-adb}"
+          command -v appium
+          appium driver list --installed | grep -q uiautomator2
+          "${ANDROID_DEVICE_ADB_PATH:-adb}" -s "${ANDROID_DEVICE_SERIAL}" get-state | grep -qx device
+          nohup appium --address 127.0.0.1 --port 4723 --base-path /wd/hub --log-no-colors > "${RUNNER_TEMP}/neo-appium.log" 2>&1 &
+          echo "$!" > "${RUNNER_TEMP}/neo-appium.pid"
+          node <<'NODE'
+          const endpoint = "http://127.0.0.1:4723/wd/hub/status";
+          for (let attempt = 0; attempt < 30; attempt += 1) {
+            try {
+              const response = await fetch(endpoint);
+              if (response.ok) process.exit(0);
+            } catch {}
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+          }
+          throw new Error("The loopback Appium server did not become ready.");
+          NODE
+
       - name: Run buyer, seller, Flow, Pidgin, unclear-grammar, and assistant journeys
         run: npm run e2e:device:whatsapp
 
@@ -165,7 +190,7 @@ jobs:
       - name: Upload signed evidence and stage screenshots
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: neo-whatsapp-device-e2e-v1
+          name: neo-whatsapp-device-e2e-v2
           path: artifacts/whatsapp-device-e2e
           if-no-files-found: error
           retention-days: 2
@@ -174,11 +199,19 @@ jobs:
       - name: Record device qualification coordinates
         run: |
           {
-            echo "## WhatsApp dedicated-device qualification passed"
+            echo "## WhatsApp physical Android qualification passed"
             echo
             echo "- Commit: \`${GITHUB_SHA}\`"
             echo "- Image: \`${WHATSAPP_DEVICE_E2E_EXPECTED_IMAGE_DIGEST}\`"
-            echo "- Artifact: \`neo-whatsapp-device-e2e-v1\`"
+            echo "- Artifact: \`neo-whatsapp-device-e2e-v2\`"
             echo
-            echo "This evidence came from the official WhatsApp client on a persistent dedicated BrowserStack device. It performs no production deployment."
+            echo "This evidence came from the official WhatsApp client on an owner-approved USB-connected physical Android. The phone was not reset and this workflow performs no production deployment."
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Remove transient qualification files
+        if: ${{ always() }}
+        run: |
+          if [ -f "${RUNNER_TEMP}/neo-appium.pid" ]; then
+            kill "$(cat "${RUNNER_TEMP}/neo-appium.pid")" 2>/dev/null || :
+          fi
+          rm -f .env "${RUNNER_TEMP}/neo-appium.pid" "${RUNNER_TEMP}/neo-appium.log"

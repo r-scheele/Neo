@@ -65,7 +65,7 @@ npm audit --omit=dev
 git diff --check
 ```
 
-These are diagnostic checks, not release evidence. A WhatsApp release is eligible for production only after the exact candidate produces both protected artifacts in the [real staging and dedicated-device end-to-end gate](docs/WHATSAPP_STAGING_E2E.md): backend evidence through a separate Meta test WABA, public HTTPS, deployed workers and real sandbox/test providers, plus buyer/seller/Flow evidence from the official WhatsApp client on a persistent dedicated BrowserStack phone. Production is never the first test environment.
+These are diagnostic checks, not release evidence. A WhatsApp release is eligible for production only after the exact candidate produces both protected artifacts in the [real staging and physical-device end-to-end gate](docs/WHATSAPP_STAGING_E2E.md): backend evidence through a separate Meta test WABA, public HTTPS, deployed workers and real sandbox/test providers, plus buyer/seller/Flow evidence from the official WhatsApp client on an owner-approved USB-connected physical Android. The runner preserves the phone's existing WhatsApp state and never requires a factory reset. Production is never the first test environment.
 
 ## Repository map
 

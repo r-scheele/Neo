@@ -17,7 +17,7 @@ try {
     || "artifacts/whatsapp-staging-e2e/evidence.json");
   const scenariosPath = resolve(process.cwd(), "assets/whatsapp-device-e2e/scenarios.json");
   const flowPath = resolve(process.cwd(), "assets/whatsapp-flows/buyer-checkout.json");
-  const runnerPath = resolve(process.cwd(), "scripts/browserstack-whatsapp-device-e2e.ts");
+  const runnerPath = resolve(process.cwd(), "scripts/physical-android-whatsapp-device-e2e.ts");
 
   const evidence = JSON.parse(await readFile(evidencePath, "utf8")) as unknown;
   const stagingEvidence = await readFile(stagingEvidencePath);

@@ -37,7 +37,7 @@
     "persona:e2e:list": "node --import tsx scripts/persona-e2e.ts --list",
     "e2e:staging:whatsapp": "node --import tsx scripts/staging-whatsapp-e2e.ts",
     "e2e:staging:verify-evidence": "node --import tsx scripts/verify-staging-e2e-evidence.ts",
-    "e2e:device:whatsapp": "node --import tsx scripts/browserstack-whatsapp-device-e2e.ts",
+    "e2e:device:whatsapp": "node --import tsx scripts/physical-android-whatsapp-device-e2e.ts",
     "e2e:device:verify-evidence": "node --import tsx scripts/verify-device-e2e-evidence.ts",
     "release:verify:closed-beta-lab": "node --import tsx scripts/verify-closed-beta-lab-promotion.ts",
     "queue:ops": "node --import tsx scripts/queue-ops.ts",

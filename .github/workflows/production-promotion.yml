@@ -202,7 +202,7 @@ jobs:
           }
           NODE
 
-      - name: Verify the protected dedicated-device qualification run
+      - name: Verify the protected physical-Android qualification run
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -216,7 +216,7 @@ jobs:
             || run.head_sha?.toLowerCase() !== process.env.WHATSAPP_DEVICE_E2E_EXPECTED_COMMIT_SHA
             || run.run_attempt !== Number(process.env.WHATSAPP_DEVICE_E2E_EXPECTED_CI_RUN_ATTEMPT)
             || run.status !== "completed" || run.conclusion !== "success") {
-            throw new Error("The selected dedicated-device qualification is not the protected successful candidate run.");
+            throw new Error("The selected physical-Android qualification is not the protected successful candidate run.");
           }
           NODE
 
@@ -229,10 +229,10 @@ jobs:
           run-id: ${{ vars.PROMOTION_QUALIFICATION_CI_RUN_ID }}
           github-token: ${{ github.token }}
 
-      - name: Download the fixed signed dedicated-device artifact
+      - name: Download the fixed signed physical-Android artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: neo-whatsapp-device-e2e-v1
+          name: neo-whatsapp-device-e2e-v2
           path: artifacts/whatsapp-device-e2e
           repository: ${{ github.repository }}
           run-id: ${{ vars.PROMOTION_DEVICE_CI_RUN_ID }}
@@ -248,13 +248,13 @@ jobs:
           }
           NODE
 
-      - name: Validate the bounded dedicated-device artifact file
+      - name: Validate the bounded physical-Android artifact file
         run: |
           node <<'NODE'
           const { lstatSync } = require("node:fs");
           const stat = lstatSync(process.env.WHATSAPP_DEVICE_E2E_EVIDENCE_PATH);
           if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 100 || stat.size > 2_000_000) {
-            throw new Error("The dedicated-device evidence must be one bounded regular JSON file.");
+            throw new Error("The physical-Android evidence must be one bounded regular JSON file.");
           }
           NODE
 
@@ -286,7 +286,7 @@ jobs:
       - name: Verify signed v2 evidence against the independent exact target
         run: npm run e2e:staging:verify-evidence
 
-      - name: Verify signed dedicated-device evidence against the same exact target
+      - name: Verify signed physical-Android evidence against the same exact target
         run: npm run e2e:device:verify-evidence
 
       - name: Record the bounded authorization result
@@ -294,13 +294,13 @@ jobs:
           {
             echo "## Production promotion authorized"
             echo
-            echo "The signed staging and dedicated-device evidence both match the protected exact candidate and target."
+            echo "The signed staging and physical-Android evidence both match the protected exact candidate and target."
             echo
             echo "- Release: \`${APPLICATION_RELEASE}\`"
             echo "- Commit: \`${WHATSAPP_E2E_EXPECTED_COMMIT_SHA}\`"
             echo "- Image: \`${WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST}\`"
             echo "- Backend artifact: \`neo-whatsapp-staging-e2e-v2\`"
-            echo "- Device artifact: \`neo-whatsapp-device-e2e-v1\`"
+            echo "- Device artifact: \`neo-whatsapp-device-e2e-v2\`"
             echo
             echo "Only this immutable image is authorized. This workflow does not deploy it."
           } >> "${GITHUB_STEP_SUMMARY}"
