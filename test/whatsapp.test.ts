@@ -2178,7 +2178,7 @@ test("seller setup ignores planner chatter and never asks for repeated or sensit
     assert.equal(result.session.state, "seller_workspace_ready");
     assert.equal(result.outboundMessage?.body, [
       "Let’s set up your store. We’ll start with the basics.",
-      "Store: WhatsApp Shop 1111. Setup progress: 1 of 6 complete.",
+      "Store: WhatsApp Shop 1111. Setup progress: 1 of 7 complete.",
       "Your seller workspace is ready. Next, choose your shop name. You can do this once.",
     ].join("\n"));
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /wuna|wetin|register|phone|email|language|nin|bvn/i);
@@ -2201,7 +2201,7 @@ test("idle seller greetings preserve the completed workspace without exposing pa
     assert.deepEqual((metadata.sellerRegistration as { step?: string } | undefined)?.step, "completed");
     assert.equal(result.outboundMessage?.body, [
       "Welcome back to WhatsApp Shop 1111. You have 0 items needing attention.",
-      "Setup progress: 1 of 6 complete.",
+      "Setup progress: 1 of 7 complete.",
       "Recommendation: Choose your shop name. You can do this once.",
     ].join("\n"));
     assert.doesNotMatch(result.outboundMessage?.body ?? "", /payout|bank/i);
@@ -2234,6 +2234,13 @@ test("seller can choose a shop name once through an exact confirmation boundary"
     assert.equal(changed.merchant?.businessName, "Elim Water Store");
     assert.match(changed.outboundMessage?.body ?? "", /one allowed name change/i);
     assert.match(JSON.stringify(changed.outboundMessage?.rawPayload), /Add handoff/);
+
+    const refreshed = await ingestMockWhatsApp(db, "wa-event-shop-name-progress", "Register my shop", "+2348011111111", {
+      intent: "seller_registration",
+      roleContext: "seller",
+    });
+    assert.match(refreshed.outboundMessage?.body ?? "", /Setup progress: 2 of 7 complete\./);
+    assert.match(refreshed.outboundMessage?.body ?? "", /add a private courier handoff point/i);
 
     const handoff = await ingestMockWhatsApp(db, "wa-event-shop-name-handoff", "Add handoff", "+2348011111111", {
       intent: "unknown",
