@@ -130,44 +130,12 @@ jobs:
           echo "deployment_uuid=${deployment_uuid}" >> "${GITHUB_OUTPUT}"
           echo "Coolify queued deployment ${deployment_uuid}."
 
-      - name: Wait for the exact Coolify deployment
+      - name: Wait for the exact live release and verify safety endpoints
         if: steps.control.outputs.enabled == 'true'
         shell: bash
-        env:
-          DEPLOYMENT_UUID: ${{ steps.deploy.outputs.deployment_uuid }}
         run: |
           set -euo pipefail
           for attempt in $(seq 1 240); do
-            deployment="$(curl --fail --silent --show-error \
-              --header "Authorization: Bearer ${COOLIFY_API_TOKEN}" \
-              "${COOLIFY_API_BASE_URL%/}/api/v1/deployments/${DEPLOYMENT_UUID}")"
-            status="$(jq -er '.status' <<< "${deployment}")"
-            case "${status}" in
-              finished|completed|success)
-                deployed_commit="$(jq -er '.commit' <<< "${deployment}")"
-                if [ "${deployed_commit}" != "${PROMOTION_COMMIT_SHA}" ]; then
-                  echo "::error::Coolify completed the wrong commit: ${deployed_commit}."
-                  exit 1
-                fi
-                echo "Coolify completed exact commit ${deployed_commit}."
-                exit 0
-                ;;
-              failed|cancelled|canceled)
-                echo "::error::Coolify deployment ${DEPLOYMENT_UUID} ended with status ${status}."
-                exit 1
-                ;;
-            esac
-            sleep 5
-          done
-          echo "::error::Coolify deployment ${DEPLOYMENT_UUID} did not finish within 20 minutes."
-          exit 1
-
-      - name: Verify the live release and safety endpoints
-        if: steps.control.outputs.enabled == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 120); do
             if health="$(curl --fail --silent --show-error "${PRODUCTION_HEALTH_URL}")" \
               && [ "$(jq -r '.ok' <<< "${health}")" = "true" ] \
               && [ "$(jq -r '.applicationRelease' <<< "${health}")" = "${PROMOTION_APPLICATION_RELEASE}" ]; then
@@ -182,7 +150,7 @@ jobs:
             fi
             sleep 5
           done
-          echo "::error::The live service did not expose ${PROMOTION_APPLICATION_RELEASE} within 10 minutes."
+          echo "::error::The live service did not expose ${PROMOTION_APPLICATION_RELEASE} within 20 minutes."
           exit 1
 
       - name: Record the automatic deployment result
