@@ -2,7 +2,7 @@
 
 > **Document role:** current product and behaviour contract. For the current technical architecture and first-week onboarding path, start with the [engineering handbook](handbook/README.md).
 
-This document is the implemented Commerce product contract. The separate [Neo Homes product strategy](NEO_HOMES_PRODUCT_STRATEGY.md) defines the narrow Homes MVP, which is implemented locally behind default-off flags but not deployed, certified, activated, or publicly available. Commerce marketplace, order, payment, payout, delivery, retention, and seller-subscription rules must not be copied into Homes by default.
+This document is the implemented Commerce product contract. The separate [Neo Homes product strategy](NEO_HOMES_PRODUCT_STRATEGY.md) defines the narrow Homes MVP. Both products retain default-off open-conversation switches; enabling one lets public feedback testers message only that product's dedicated WhatsApp route and does not certify provider effects or a transactional launch. Commerce marketplace, order, payment, payout, delivery, retention, and seller-subscription rules must not be copied into Homes by default.
 
 ## 1. What Neo is
 

@@ -31,7 +31,7 @@ A public claim is ready only when its complete path is implemented, reachable, a
 
 ## Do not market as working yet
 
-Do not advertise Neo Homes as a certified public launch. The dedicated `+2349165853918` number is connected to an isolated beta route, and the explicit open-beta switch may let anyone test the Homes conversation without an allowlist or invite token. That does not enable money movement, courier booking, admin access, or any separately gated provider capability.
+Do not advertise either open conversation beta as a certified public launch. The dedicated Commerce and Homes routes may let anyone message Neo, receive replies, and send feedback without an allowlist or invite token. That does not enable money movement, courier booking, payout execution, admin access, or any separately gated provider capability. Use “Open for testing” and ask testers to report bugs; do not use “fully launched”, “certified”, or provider-outcome claims.
 
 Do not currently promise automatic receipt matching, nearby/geospatial seller discovery, reliable live delivery ETAs, negotiation, saved size history, automatic reordering, low-stock alerts, status/caption/poster generation, broadcast campaigns, customer notes, business insights and sales reports, expense tracking, supplier discovery, buyer-request feeds, trust scores, shared wishlists, gift purchasing, automatic post-purchase follow-up, live logistics dispatch, live payout transfer execution, or fully automatic catalogue drafting. These remain partial, disabled, uncertified, or unimplemented paths in the current repo.
 

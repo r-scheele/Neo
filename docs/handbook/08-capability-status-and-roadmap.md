@@ -16,6 +16,7 @@ This chapter defines the vocabulary and the conservative repository-level view. 
 | Certified | Reviewed evidence exists for the exact provider target. |
 | Monitored | Durable runtime signals, thresholds, ownership, and recovery are active. |
 | Closed beta | Access is limited to approved testers. |
+| Open conversation beta | Any valid sender can test the conversation; provider effects and public-launch certification remain separate. |
 | Sandbox | The state machine runs without the claimed real-world effect. |
 | Planned | The capability is not available. |
 
@@ -38,8 +39,8 @@ Missing or stale operational evidence must demote a claim to unproven. It must n
 | Privacy intake and completion guard | Registered local deletion/anonymisation, legal-hold orchestration, provider evidence gating and postconditions are implemented and locally verified | External provider fulfilment evidence and protected destructive-executor activation remain open. |
 | Retention features | Implemented behind independent flags | Alerts/personalisation need privacy, consent, template, target, opt-out, and reconciliation gates. |
 | Platform replay and quality loop | Runtime-wired for supported WhatsApp, privacy and queue paths, with exact persona drivers and observe-only outcome funnels | Reviewed production baselines and external alert delivery remain incomplete. |
-| Multi-vertical number routing | Implemented and deterministically verified for separate display/Meta numbers, exact signed WABA/phone routes, route-scoped sessions, credentials, provider sends, profiles, health, queues, metrics and certification targets | Production remains on the backward-compatible Commerce route; no Homes number, token, template, Flow, deployment, or qualification evidence has been configured or exercised. |
-| Neo Homes | MV-03–MV-07 locally implemented: free resumable supply, consented demand, selective alerts, mutual-consent introduction, privacy deletion, optional provider-neutral urgency grants, dedicated flags/allowlist, and exact qualification/rollback contracts | All flags and the route remain off; no real separate number, provider asset/call, deployment, protected evidence, certification, activation, or public product exists. |
+| Multi-vertical number routing | Implemented and deterministically verified for separate display/Meta numbers, exact signed WABA/phone routes, route-scoped sessions, credentials, provider sends, profiles, health, queues, metrics and certification targets | Commerce and Homes can each open conversation testing independently; route isolation and provider-effect gates remain mandatory. |
+| Neo Homes | MV-03–MV-07 implemented: free resumable supply, consented demand, selective alerts, mutual-consent introduction, privacy deletion, optional provider-neutral urgency grants, dedicated allowlist/open flags, and exact qualification/rollback contracts | The connected isolated Homes route can accept open feedback testing, but urgency purchase, payment, courier, admin, provider certification, and a certified transactional launch remain unavailable. |
 | Public engineering documentation | Generated and structurally validated against the conservative capability registry | Deployment observations and exact-target certifications remain external inputs. |
 
 ## The current reliability programme
@@ -59,7 +60,7 @@ Product roadmap placement does not make a capability marketable.
 
 ### Neo Homes
 
-The [Homes product strategy](../NEO_HOMES_PRODUCT_STRATEGY.md) narrows the MVP to free WhatsApp supply capture, consented structured demand, selective matching, and mutual-consent introduction. MV-03 through MV-07 are complete locally. Pay-to-browse access, mandatory subscriptions, broad broadcasts, escrow, rent collection, inspections, property management, and tenancy workflows remain excluded. Homes has its own number and Meta accepted a bounded outbound test on 11 August 2026; the application route remains disabled until an explicitly authorized Homes beta activation binds the sender and proves one inbound reply. Official-client checks may use an owner-approved physical Android and are release evidence, not a prerequisite unique to Homes.
+The [Homes product strategy](../NEO_HOMES_PRODUCT_STRATEGY.md) narrows the MVP to free WhatsApp supply capture, consented structured demand, selective matching, and mutual-consent introduction. MV-03 through MV-07 are complete. Pay-to-browse access, mandatory subscriptions, broad broadcasts, escrow, rent collection, inspections, property management, and tenancy workflows remain excluded. Homes has its own connected number and isolated route; explicit open-conversation mode accepts any valid sender while leaving provider effects and certification gated. Official-client checks may use an owner-approved physical Android and are release evidence, not a prerequisite unique to Homes.
 
 ### Seller operations and monetisation
 

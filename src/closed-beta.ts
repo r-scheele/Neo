@@ -35,6 +35,18 @@ export function closedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
   };
 }
 
+export function commerceWhatsAppAccessPolicy(env: RuntimeEnv): ClosedBetaPolicy {
+  const providerBeta = closedBetaPolicy(env);
+  const openBeta = Boolean(env.COMMERCE_OPEN_BETA_ENABLED);
+  return {
+    ...providerBeta,
+    enabled: providerBeta.enabled || openBeta,
+    inviteToken: openBeta ? undefined : providerBeta.inviteToken,
+    allowAnyPhone: openBeta,
+    allowDurableEnrollments: openBeta ? false : providerBeta.allowDurableEnrollments,
+  };
+}
+
 export function homesClosedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
   return {
     enabled: Boolean(env.HOMES_CLOSED_BETA_ENABLED),
@@ -82,7 +94,7 @@ export async function isClosedBetaPhoneAuthorized(db: AppDatabase, policy: Close
 }
 
 export async function assertClosedBetaPhoneAllowed(db: AppDatabase, env: RuntimeEnv, phoneNumber: string): Promise<void> {
-  const policy = closedBetaPolicy(env);
+  const policy = commerceWhatsAppAccessPolicy(env);
   if (!policy.enabled) return;
   if (!await isClosedBetaPhoneAuthorized(db, policy, phoneNumber)) {
     throw new Error("This closed beta is currently available only to invited WhatsApp testers.");

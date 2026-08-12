@@ -586,6 +586,34 @@ test("closed beta durably ignores inbound messages from phones outside the invit
   }
 });
 
+test("Commerce open beta processes and replies to any valid WhatsApp sender", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const rawBody = JSON.stringify({ eventId: "commerce-open-beta", providerMessageId: "wamid-open-beta", fromPhoneNumber: "+447700900123", messageType: "text", body: "hello" });
+  try {
+    await receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody, signature: createMockWhatsAppSignature(rawBody) });
+    const handlers = createRuntimeWorkerHandlers(db, {
+      whatsappProvider: mockWhatsAppProvider,
+      paymentProvider: mockPaymentProvider,
+      logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner,
+      whatsappDeliveryMode: "outbox",
+      paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox",
+      automatedCommerceWritesEnabled: true,
+      closedBeta: { enabled: true, phoneNumbers: new Set(), sandboxLogisticsEnabled: false, sandboxPayoutsEnabled: false, allowDurableEnrollments: false, allowAnyPhone: true },
+    });
+    const processed = await runDurableWorkerOnce(db, handlers);
+    assert.equal(processed.inbox?.outcome, "processed");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type = 'whatsapp_send'"))?.count, 1);
+    await runDurableWorkerOnce(db, handlers);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events WHERE direction = 'outbound'"))?.count, 1);
+  } finally {
+    await db.close();
+  }
+});
+
 test("closed beta rejects an outsider identity event before any NIN provider call", async () => {
   const db = openTestDatabase();
   await runMigrations(db);

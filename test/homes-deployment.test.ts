@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { readEnv } from "../src/env";
-import { closedBetaPolicyForDomain, isClosedBetaPhoneAllowed } from "../src/closed-beta";
+import { closedBetaPolicy, closedBetaPolicyForDomain, commerceWhatsAppAccessPolicy, isClosedBetaPhoneAllowed } from "../src/closed-beta";
 import { defineChannelRoute } from "../src/platform/channel-routing";
 import { homesDeploymentQualificationTarget, homesRollbackPlan } from "../src/verticals/homes/homes-deployment";
 
@@ -191,4 +191,17 @@ test("Homes open beta accepts any valid WhatsApp sender without an allowlist or 
   assert.equal(isClosedBetaPhoneAllowed(homes, "+2349165853918"), true);
   assert.equal(isClosedBetaPhoneAllowed(homes, "+447700900123"), true);
   assert.equal(isClosedBetaPhoneAllowed(homes, "not-a-phone"), false);
+});
+
+test("Commerce open beta opens chat without opening provider-side effects", () => {
+  const env = readEnv({
+    APP_ENV: "test",
+    DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/neo_test",
+    COMMERCE_OPEN_BETA_ENABLED: "true",
+  });
+  const access = commerceWhatsAppAccessPolicy(env);
+  const providerEffects = closedBetaPolicy(env);
+  assert.equal(isClosedBetaPhoneAllowed(access, "+447700900123"), true);
+  assert.equal(providerEffects.enabled, false);
+  assert.equal(isClosedBetaPhoneAllowed(providerEffects, "+447700900123"), false);
 });
