@@ -10,7 +10,7 @@ The protected `authorize-closed-beta-lab-candidate` workflow accepts one exact m
 - `PostgreSQL tests`: canonical Flow validation, migrations, and the complete test suite, including Lab integrations;
 - `WhatsApp Lab browser regression`: the real Lab browser journeys.
 
-The run must be less than 24 hours old. Pull-request runs, branch runs, partial jobs, renamed or missing checks, stale evidence, and a mismatched release label fail closed. The resulting `neo-closed-beta-lab-promotion-v1` artifact binds the release, commit, CI run, attempt, required jobs, and closed-beta-only constraints. This lane is commit-bound rather than container-image-attested: the full Coolify commit and deployed release label must match the authorization, while an `unversioned` image digest remains an explicitly recorded closed-beta limitation.
+The run must be less than 24 hours old. Pull-request runs, branch runs, partial jobs, renamed or missing checks, stale evidence, and a mismatched release label fail closed. The resulting `neo-closed-beta-lab-promotion-v1` artifact binds the release, commit, CI run, attempt, required jobs, and closed-beta-only constraints. This lane is commit-bound rather than container-image-attested: the deployed release label must contain the full authorized commit, while an `unversioned` image digest remains an explicitly recorded closed-beta limitation.
 
 ## What it does not authorize
 
@@ -47,13 +47,13 @@ PRODUCTION_READY_URL=https://api.withneo.app/ready
 PRODUCTION_PROVIDER_HEALTH_URL=https://api.withneo.app/health/providers
 ```
 
-Store `COOLIFY_API_TOKEN` only as an environment secret. It must be scoped to the owning Coolify team with only `read` and `deploy` permissions. Do not grant `read:sensitive`, `write`, or `root`. Keep Coolify's raw push auto-deploy disabled because it would deploy before the exact-main CI and promotion checks complete. The manual workflow above remains the fallback when automatic deployment is disabled.
+Store `COOLIFY_API_TOKEN` only as an environment secret. It must be scoped to the owning Coolify team with only `deploy` permission. Do not grant `read`, `read:sensitive`, `write`, or `root`. The workflow waits for Neo's public exact-release and safety endpoints, so it does not need to read Coolify's deployment record. Keep Coolify's raw push auto-deploy disabled because it would deploy before the exact-main CI and promotion checks complete. The manual workflow above remains the fallback when automatic deployment is disabled.
 
 ## Deployment and verification
 
 1. Keep `CLOSED_BETA_PROVIDER_WRITES_ENABLED=true`, the tester boundary active, public promotion disabled, and every unsupported capability off.
 2. Deploy the exact authorized commit through the production Coolify application.
-3. Verify `/ready`, `/health`, `/health/providers`, the full deployed release label, and the current Coolify commit.
+3. Verify `/ready`, `/health`, `/health/providers`, and the full deployed release label containing the exact commit.
 4. Confirm the tester count remains bounded and no provider capability, public route, Homes route, money lane, payout, refund, or courier path was newly activated.
 5. Roll back to the previous healthy Coolify deployment if readiness, release identity, migrations, queues, or provider boundaries regress.
 
