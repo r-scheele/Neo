@@ -94,6 +94,7 @@ import {
 } from "./identity";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
 import { createOutboxWhatsAppProvider } from "./provider-runtime";
+import { parseWhatsAppNumberRoutes } from "./whatsapp-routing";
 import { privacyRequestsForReview, reviewPrivacyRequest, type PrivacyRequestRecord } from "./privacy";
 import {
   createOrderFromVariant,
@@ -5610,6 +5611,7 @@ function parentLandingPage(env: RuntimeEnv): string {
     .replaceAll("__NEO_PARENT_SITE_URL__", marketingLandingUrl(env, "neo"))
     .replaceAll("__NEO_COMMERCE_SITE_URL__", marketingLandingUrl(env, "commerce"))
     .replaceAll("__NEO_HOMES_SITE_URL__", marketingLandingUrl(env, "homes"))
+    .replaceAll("__HOMES_WHATSAPP_URL__", homesWhatsAppUrl(env))
     .replaceAll("__NEO_DOCS_URL__", documentationPath(env));
 }
 
@@ -5617,7 +5619,17 @@ function homesLandingPage(env: RuntimeEnv): string {
   return NEO_HOMES_LANDING_PAGE
     .replaceAll("__NEO_PARENT_SITE_URL__", marketingLandingUrl(env, "neo"))
     .replaceAll("__NEO_HOMES_SITE_URL__", marketingLandingUrl(env, "homes"))
+    .replaceAll("__HOMES_WHATSAPP_URL__", homesWhatsAppUrl(env))
     .replaceAll("__NEO_DOCS_URL__", documentationPath(env));
+}
+
+function homesWhatsAppUrl(env: RuntimeEnv): string {
+  const route = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES)
+    ?.find((candidate) => candidate.domain === "homes" && candidate.enabled);
+  const phone = route?.displayPhoneNumber.replace(/\D/g, "");
+  return phone
+    ? `https://wa.me/${phone}?text=${encodeURIComponent("Hi Neo, I want to test Neo Homes")}`
+    : "/homes#availability";
 }
 
 function neoBrandHostnames(env: RuntimeEnv): NeoBrandHostnames {

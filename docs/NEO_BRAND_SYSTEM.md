@@ -9,7 +9,7 @@ The legal company remains **Neo Commerce Labs Ltd**. `withneo.app` is a domain, 
 | Brand | Product boundary | Canonical web address | WhatsApp identity | Availability |
 | --- | --- | --- | --- | --- |
 | Neo | Parent, shared legal, documentation, and navigation | `https://withneo.app` | None | Public information only |
-| Neo Commerce | Buying and selling workflows | `https://shop.withneo.app` | `Neo Commerce` | Controlled/invite-only; exact runtime evidence governs claims |
+| Neo Commerce | Buying and selling workflows | `https://shop.withneo.app` | `Neo Commerce` | Open conversation testing when explicitly enabled; provider effects remain gated |
 | Neo Homes | Private listing, matching, and mutual-consent introductions | `https://homes.withneo.app` | `Neo Homes` | Open testing on the dedicated Homes route; not a certified public launch |
 
 ## Approved provider assets
@@ -49,6 +49,8 @@ Reference sites may inform spacing, restraint, and interaction patterns, but the
 `withneo.app` is the registered Cloudflare zone for the Neo parent site and `shop.withneo.app` is the canonical Neo Commerce host. The legacy `shopwithneo.com` host may issue a permanent redirect only after the replacement container, DNS record, and certificate are healthy.
 
 `homes.withneo.app` is the confirmed Neo Homes host in the same Cloudflare zone. The dedicated `+2349165853918` number is connected to the isolated `homes-primary` beta route. When `HOMES_OPEN_BETA_ENABLED=true`, any valid WhatsApp sender may test Homes without an allowlist or invite token; provider, payment, logistics, admin, and public-launch gates remain separate. Existing `/homes` routing remains a compatibility path.
+
+The parent and Homes landing pages expose a direct `Test Neo Homes` WhatsApp action only when an enabled Homes route supplies its exact public display number. `COMMERCE_OPEN_BETA_ENABLED=true` similarly removes the conversation allowlist from the dedicated Commerce route without extending private-beta provider-write authority. Website links and open conversations are feedback surfaces, not evidence of a certified transactional launch.
 
 ## WhatsApp and Meta boundary
 

@@ -23,6 +23,7 @@ export type RuntimeEnv = {
   RUN_LIVE_INTEGRATION_TESTS: boolean;
   AUTOMATED_COMMERCE_WRITES_ENABLED?: boolean;
   CLOSED_BETA_PROVIDER_WRITES_ENABLED?: boolean;
+  COMMERCE_OPEN_BETA_ENABLED?: boolean;
   CLOSED_BETA_PHONE_NUMBERS?: string[];
   CLOSED_BETA_INVITE_TOKEN?: string;
   PUBLIC_WHATSAPP_PHONE_NUMBER?: string;
@@ -256,6 +257,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "CLOSED_BETA_PROVIDER_WRITES_ENABLED",
     issues,
   );
+  const commerceOpenBetaEnabled = readBoolean(source.COMMERCE_OPEN_BETA_ENABLED, false, "COMMERCE_OPEN_BETA_ENABLED", issues);
   const closedBetaPhoneNumbers = readClosedBetaPhoneNumbers(source.CLOSED_BETA_PHONE_NUMBERS, issues);
   const closedBetaSandboxLogisticsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED, false, "CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED", issues);
   const closedBetaSandboxPayoutsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED, false, "CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED", issues);
@@ -318,6 +320,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     RUN_LIVE_INTEGRATION_TESTS: runLiveIntegrationTests,
     AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
+    COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
     CLOSED_BETA_PHONE_NUMBERS: closedBetaPhoneNumbers,
     CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED: closedBetaSandboxLogisticsEnabled,
     CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED: closedBetaSandboxPayoutsEnabled,
@@ -393,6 +396,10 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   }
 
   validateHomesEnvironment(env, issues);
+
+  if (appEnv === "production" && env.COMMERCE_OPEN_BETA_ENABLED && !env.PUBLIC_WHATSAPP_PHONE_NUMBER) {
+    issues.push("COMMERCE_OPEN_BETA_ENABLED requires PUBLIC_WHATSAPP_PHONE_NUMBER so public testers reach the exact Commerce route.");
+  }
 
   if (appEnv === "production" && env.AUTOMATED_COMMERCE_WRITES_ENABLED
     && [env.WHATSAPP_DELIVERY_MODE, env.PAYMENT_DELIVERY_MODE, env.LOGISTICS_DELIVERY_MODE].some((mode) => mode !== "outbox")) {

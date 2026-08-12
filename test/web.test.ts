@@ -167,6 +167,8 @@ test("health identifies the exact release and provider environment used by stagi
         APPLICATION_RELEASE: "neo-app@staging-candidate",
         APPLICATION_IMAGE_DIGEST: `sha256:${"a".repeat(64)}`,
         PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-lagos-1",
+        COMMERCE_OPEN_BETA_ENABLED: true,
+        HOMES_OPEN_BETA_ENABLED: true,
       },
     });
 
@@ -178,6 +180,7 @@ test("health identifies the exact release and provider environment used by stagi
       assert.equal(health.applicationRelease, "neo-app@staging-candidate");
       assert.equal(health.applicationImageDigest, `sha256:${"a".repeat(64)}`);
       assert.equal(health.providerEnvironment, "staging-lagos-1");
+      assert.deepEqual(health.publicTesting, { commerce: true, homes: true });
     } finally {
       await close(server);
     }
@@ -270,13 +273,34 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
 
 test("parent, Commerce, and Homes landing pages keep their distinct brands and product scopes", async () => {
   await withWebDbAsync(async (db) => {
-    const landing = await webResponseForRequest(db, testEnv, "GET", "/");
+    const homesRouteEnv: RuntimeEnv = {
+      ...testEnv,
+      WHATSAPP_NUMBER_ROUTES: JSON.stringify([{
+        routeId: "homes-primary",
+        businessAccountId: "homes-waba",
+        phoneNumberId: "homes-phone",
+        tenantId: "neo-homes",
+        domain: "homes",
+        environment: "test",
+        eventContractVersion: "neo-homes-provider-events-v1",
+        turnContractVersion: "neo-homes-whatsapp-turn-v1",
+        displayPhoneNumber: "+2349165853918",
+        credentialProfileId: "homes-meta-primary",
+        credentialVersion: "homes-meta-test-a",
+        featureProfileId: "homes-whatsapp-primary",
+        templateProfileId: "homes-templates-primary",
+        flowProfileId: "homes-flows-primary",
+        evidenceProfileId: "homes-release-primary",
+        enabled: true,
+      }]),
+    };
+    const landing = await webResponseForRequest(db, homesRouteEnv, "GET", "/");
     const commerce = await webResponseForRequest(db, testEnv, "GET", "/commerce");
     const commerceWithPhone = await webResponseForRequest(db, {
       ...testEnv,
       PUBLIC_WHATSAPP_PHONE_NUMBER: "+2349165853918",
     }, "GET", "/commerce");
-    const homes = await webResponseForRequest(db, testEnv, "GET", "/homes");
+    const homes = await webResponseForRequest(db, homesRouteEnv, "GET", "/homes");
     assert.equal(landing?.status, 200);
     const landingHtml = String(landing?.body);
     assert.match(landingHtml, /Neo \| One conversation\. Products or homes\./);
@@ -295,6 +319,8 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
     assert.match(landingHtml, /Shop and sell on WhatsApp\./);
     assert.match(landingHtml, /Find a home privately\./);
     assert.match(landingHtml, /Connect privately/);
+    assert.match(landingHtml, /Test Neo Homes on WhatsApp/);
+    assert.match(landingHtml, /https:\/\/wa\.me\/2349165853918\?text=Hi%20Neo%2C%20I%20want%20to%20test%20Neo%20Homes/);
     assert.doesNotMatch(landingHtml, /neo-(?:commerce|homes)-logo\.png/);
     assert.doesNotMatch(landingHtml, /Neo for Nigeria/);
     assert.match(landingHtml, /Neo Commerce Labs Ltd/);
@@ -329,7 +355,9 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
     assert.match(homesHtml, /<span>Find a home\.<\/span><span>Stay private\.<\/span>/);
     assert.match(homesHtml, /See relevant homes/);
     assert.match(homesHtml, /Approve introductions/);
-    assert.match(homesHtml, /Neo Homes is not public yet\./);
+    assert.match(homesHtml, /Open for testing\./);
+    assert.match(homesHtml, /Test Neo Homes/);
+    assert.match(homesHtml, /https:\/\/wa\.me\/2349165853918\?text=Hi%20Neo%2C%20I%20want%20to%20test%20Neo%20Homes/);
     assert.doesNotMatch(homesHtml, /neo-homes-mark\.png/);
     assert.match(homesHtml, /Neo Commerce Labs Ltd/);
     assert.match(homesHtml, /rel="canonical" href="\/homes"/);
@@ -337,7 +365,6 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
     assert.match(homesHtml, /href="\/docs"/);
     assert.match(homesHtml, /class="neo-web neo-marketing-product neo-marketing-product--homes"/);
     assert.match(homesHtml, /data-neo-motion data-motion-theme="homes"/);
-    assert.doesNotMatch(homesHtml, /wa\.me/);
     assert.doesNotMatch(`${landingHtml}${commerceHtml}${homesHtml}`, /shopwithneo\.com/);
 
     for (const path of [

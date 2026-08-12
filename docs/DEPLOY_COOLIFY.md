@@ -70,6 +70,7 @@ PAYMENT_DELIVERY_MODE=outbox
 LOGISTICS_DELIVERY_MODE=outbox
 AUTOMATED_COMMERCE_WRITES_ENABLED=false
 CLOSED_BETA_PROVIDER_WRITES_ENABLED=false
+COMMERCE_OPEN_BETA_ENABLED=false
 CLOSED_BETA_PHONE_NUMBERS=
 CLOSED_BETA_INVITE_TOKEN=
 PUBLIC_WHATSAPP_PHONE_NUMBER=
@@ -140,13 +141,21 @@ An invite-only beta may exercise the implemented product before public-launch ce
 
 Remove or rotate `CLOSED_BETA_INVITE_TOKEN` to stop new enrollments through an older shared link. `PUBLIC_WHATSAPP_PHONE_NUMBER` may remain configured for ordinary Commerce links when no invite token exists. Existing enrolled testers remain active; revoke their database enrollment explicitly when access must end. Health output reports only whether link enrollment is configured and the combined tester count, never the token, link, or phone list.
 
+### Public conversation testing
+
+`COMMERCE_OPEN_BETA_ENABLED=true` lets any valid international WhatsApp sender start or continue a Neo Commerce conversation and receive replies. It removes only the Commerce conversation allowlist. Keep `PUBLIC_WHATSAPP_PHONE_NUMBER` set to the exact Commerce sender so the website can open the correct chat.
+
+This is a feedback beta, not provider certification. Public testers do not inherit the private tester bypass for payment, refund, courier, payout, object-storage, catalogue-import, or other consequential provider effects. Those effects still require their normal kill switch, confirmation boundary, and exact-target certification. If designated private testers still need the existing test-provider lane, keep `CLOSED_BETA_PROVIDER_WRITES_ENABLED=true` with its bounded allowlist; the two policies are deliberately separate.
+
+Homes uses its own `HOMES_OPEN_BETA_ENABLED=true` switch, empty Homes allowlist, dedicated sender route, and isolated business state. Neither open-testing switch can authorize the other product. Roll back conversation testing by setting the relevant open-beta switch to `false` and redeploying; do not redirect either sender to the other product.
+
 When courier credentials are not yet available, `CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED=true` with `LOGISTICS_PROVIDER=manual` exercises quote, confirmation, booking, tracking, order synchronization, audit, and recovery without contacting a rider. `CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED=true` may be combined with `PAYOUT_TRANSFERS_ENABLED=true` to exercise payout verification, operations review, recipient cooling, outbox transfer, reconciliation, ledger posting, and notifications without moving money. These sandbox paths are beta verification tools, not evidence that live courier dispatch or live payout transfers are available. Disable both sandbox flags when real adapters and credentials are introduced.
 
 For a funded real-money beta, follow `docs/NEO_PRODUCTION_BETA_ACTIVATION.md`. Set `CLOSED_BETA_REAL_MONEY_ENABLED=true`, use a Paystack `sk_live_` key and `PAYOUT_PROVIDER=paystack`, keep both sandbox flags false, cap the phone allowlist and monetary exposure, and record exact Meta/payment/identity/logistics/storage/payout certifications before enabling the associated kill switches.
 
 For a private beta using a real courier, keep `CLOSED_BETA_PROVIDER_WRITES_ENABLED=true`, select the real adapter such as `LOGISTICS_PROVIDER=sendbox`, set `CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED=false`, keep `LOGISTICS_DELIVERY_MODE=outbox`, and authorize only designated tester phones. The certification wrapper then permits those phones to quote and book through the real adapter while every non-tester remains blocked by exact-target certification. The normal accepted-quote confirmation remains mandatory before booking; beta authorization is not permission to dispatch without that confirmation.
 
-Promoting the same deployment to public beta requires no application-code change. Complete and record every exact-target certification required by the selected Meta, payment, refund, logistics, catalogue, and object-storage providers; confirm `/health/providers` reports the required capabilities as certified; replace test-only payment credentials with the approved live credentials and matching rotation labels where applicable; then set `CLOSED_BETA_PROVIDER_WRITES_ENABLED=false`, remove or rotate the private invite material, keep automated writes and all provider delivery modes on `outbox`, and redeploy. Do not remove the certification wrapper or reuse private-beta bypass evidence as public certification.
+Promoting the same deployment from conversation testing to a certified public transactional beta requires no further access-control shortcut. Complete and record every exact-target certification required by the selected Meta, payment, refund, logistics, catalogue, and object-storage providers; confirm `/health/providers` reports the required capabilities as certified; replace test-only payment credentials with the approved live credentials and matching rotation labels where applicable; then set `CLOSED_BETA_PROVIDER_WRITES_ENABLED=false`, remove or rotate the private invite material, keep automated writes and all provider delivery modes on `outbox`, and redeploy. Do not remove the certification wrapper or reuse private-beta or public-conversation evidence as provider certification.
 
 ## SQLite cutover and rollback
 

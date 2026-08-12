@@ -2,7 +2,7 @@
 
 ![Neo](assets/brand/neo/neo-logo.png)
 
-Neo is the parent brand for distinct, carefully separated products. Neo Commerce is the current WhatsApp-first product for Nigeria. Neo Homes is an independently gated, consent-led homes product that remains in controlled qualification and is not publicly available.
+Neo is the parent brand for distinct, carefully separated products. Neo Commerce is the current WhatsApp-first product for Nigeria. Neo Commerce and Neo Homes can each run an open conversation-testing beta on their own dedicated WhatsApp route while payment, courier, payout, administration, and provider-certification boundaries remain closed.
 
 Buyers use one conversation to find products, compare offers, review a checkout, pay, track an order, and get help. Sellers use the same channel plus a protected workspace to manage their shop, catalogue, orders, customers, and payout status.
 
@@ -18,7 +18,7 @@ Use the approved assets and one typed source of truth in `src/brand.ts`:
 
 - **Neo** is the parent brand: `/` and shared documentation/legal surfaces.
 - **Neo Commerce** is the active commerce product: `/commerce`, Commerce web workspace, Commerce WhatsApp route, and Commerce Flow/template profile.
-- **Neo Homes** is a separate, unavailable-by-default product: `/homes`, the Homes Lab scenario, and only a distinct Homes WhatsApp route when its separate number, credential, profile, and qualification evidence exist.
+- **Neo Homes** is a separate, unavailable-by-default product: `/homes`, the Homes Lab scenario, and only a distinct Homes WhatsApp route when its separate number, credential, profile, and qualification evidence exist. When its explicit open-beta flag is enabled, the Homes website links directly to that dedicated WhatsApp route for feedback testing.
 
 The asset paths are stable and deliberate: `assets/brand/neo/`, `assets/brand/commerce/`, and `assets/brand/homes/`. Do not copy a mark between verticals or make a provider/profile change from a code change alone. Run `npm run brand:meta:audit` for a read-only route/profile audit before any Meta work; it reports only non-sensitive route hashes and an explicit action status.
 
@@ -94,7 +94,8 @@ The repository proves a strong deterministic core and broad local PostgreSQL cov
 - General live refunds, payouts, and courier operation remain gated by kill switches, exact-target certification, and reconciliation evidence.
 - Registered cross-domain privacy deletion/anonymisation, exact legal holds and postconditions are implemented behind a default-off destructive-execution switch; external provider completion still requires reviewed evidence.
 - Durable redacted lifecycle instrumentation, exact journey drivers, convergence scanners and outcome funnels are implemented; production baselines, alert delivery and exact-target operational evidence remain incomplete.
-- Neo Homes MV-03 through MV-07 are locally implemented behind default-off flags. A completely separate WhatsApp display number and Meta `phone_number_id` must own the Homes route, sender credential, closed-beta allowlist, session, queue, profiles, health, and exact release/commit/image qualification target without borrowing Commerce. A dedicated number has been attached to the WABA but remains `NOT_VERIFIED` / `PENDING`; no Homes route credential, deployment, certification evidence, activation, or public product is configured.
+- Neo Commerce and Neo Homes have separate, default-off open-conversation switches. Enabling one accepts any valid WhatsApp sender only on that product's exact route; it does not enable provider side effects or certify a public transactional launch.
+- Neo Homes MV-03 through MV-07 are implemented and production has an isolated, connected Homes route with its own number, credential, session, queue, profiles, and business state. The open Homes conversation beta remains distinct from payment, courier, administration, urgency purchase, and provider certification.
 
 See [Capability status and roadmap](docs/handbook/08-capability-status-and-roadmap.md) for the evidence vocabulary and current boundaries.
 

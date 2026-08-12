@@ -23,6 +23,7 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.DOCS_URL, "http://localhost:3000");
   assert.equal(env.DATABASE_URL, TEST_DATABASE_URL);
   assert.equal(env.RUN_LIVE_INTEGRATION_TESTS, false);
+  assert.equal(env.COMMERCE_OPEN_BETA_ENABLED, false);
   assert.equal(env.PAYOUT_TRANSFERS_ENABLED, false);
   assert.equal(env.PAYMENT_REFUNDS_ENABLED, false);
   assert.equal(env.ASSISTANT_DIALOGUE_POLICY_ENABLED, true);
@@ -33,6 +34,23 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.PRIVACY_FULFILMENT_EXECUTION_ENABLED, false);
   assert.deepEqual(env.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS, []);
   assert.equal(isFullyMocked(env), true);
+});
+
+test("Commerce open beta is explicit and default-off", () => {
+  assert.equal(readEnv({ COMMERCE_OPEN_BETA_ENABLED: "true" }).COMMERCE_OPEN_BETA_ENABLED, true);
+  assert.equal(readEnv({}).COMMERCE_OPEN_BETA_ENABLED, false);
+});
+
+test("production Commerce open beta requires the public Commerce number", () => {
+  assert.throws(
+    () => readEnv({ ...productionEnv(), COMMERCE_OPEN_BETA_ENABLED: "true" }),
+    (error) => error instanceof EnvError && error.message.includes("COMMERCE_OPEN_BETA_ENABLED requires PUBLIC_WHATSAPP_PHONE_NUMBER"),
+  );
+  assert.equal(readEnv({
+    ...productionEnv(),
+    COMMERCE_OPEN_BETA_ENABLED: "true",
+    PUBLIC_WHATSAPP_PHONE_NUMBER: "+2347041074812",
+  }).COMMERCE_OPEN_BETA_ENABLED, true);
 });
 
 test("keeps the privacy terminal-state guard mandatory and destructive execution independently default-off", () => {

@@ -10,9 +10,9 @@ This document is primarily the Commerce journey on the Neo Commerce WhatsApp num
 - User-facing copy and action labels identify products and seller orders by product title. Product IDs, variant IDs, retailer IDs, SKUs, and internal order references remain hidden binding/audit/provider values; they must not replace the product title in visible chat, Flow, Lab, or web labels.
 - A missing or temporarily unreachable public image must not block the task. Continue with the product title and facts, while private draft, payment-evidence, return-evidence, and identity files remain private and are never echoed as product imagery.
 
-## Neo Homes controlled MVP journey
+## Neo Homes beta journey
 
-This journey is implemented for the dedicated Homes route inside its controlled beta boundary. It is not public availability or provider certification.
+This journey is implemented for the dedicated Homes route. Its explicit open-conversation mode accepts public feedback testers, but it is not provider certification or a certified transactional launch.
 
 1. A greeting or `Help` shows exactly `Find an apartment`, `List an apartment`, and `Help`; a clear free-text request skips the menu. `List an apartment` covers a mover or an agent and creates or resumes one private free listing draft without registration or a role-selection detour. Neo asks for the most useful missing fact: shared/pinned location, apartment type, rent period/amount, disclosed fees, availability, safe area label, private interior/walkthrough media, and private exterior/surroundings media.
 2. Typed location is secondary. Publication remains blocked until canonical WhatsApp coordinates with source provenance exist. Chat and matched surfaces never show the exact coordinates.
@@ -22,7 +22,7 @@ This journey is implemented for the dedicated Homes route inside its controlled 
 6. A published current listing is evaluated only against active, current, consented searches. A relevant deduplicated alert explains safe match facts, labels straight-line distance accurately, uses fresh provider travel evidence only when present, and rechecks eligibility immediately before the exact Homes-number send.
 7. The searcher reviews the listing and confirms interest. Neo asks the person moving out for exact consent. Only current mutual consent creates one idempotent introduction and shares the two contacts. The MVP ends there.
 8. Optional urgency grants are a separate default-off review flow. They may change alert timing or bounded access intensity, but cannot publish supply, paywall ordinary relevance, or make an irrelevant listing relevant.
-9. Unknown, disabled, conflicting, unallowlisted, or Commerce routes create no Homes business state. Rollback disables Homes and its route without moving any conversation or reply to Commerce.
+9. Unknown, disabled, conflicting, unauthorized-by-current-access-mode, or Commerce routes create no Homes business state. Rollback disables Homes and its route without moving any conversation or reply to Commerce.
 
 # Buyer journey
 

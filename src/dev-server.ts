@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
-import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "./closed-beta";
+import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "./closed-beta";
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "./capabilities";
 import { runtimeCapabilityTruth } from "./capability-runtime";
 import { documentationResponseForPath } from "./documentation";
@@ -80,11 +80,12 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     payout: rawPayoutProvider.name,
   });
   const betaPolicy = closedBetaPolicy(env);
+  const commerceAccessPolicy = commerceWhatsAppAccessPolicy(env);
   const homesBetaPolicy = homesClosedBetaPolicy(env);
   const uploadStorage = createCertifiedUploadStorage(db, rawUploadStorage, providerCertificationGate(env, certificationTargets.object_storage), betaPolicy);
   const payoutProvider = createCertifiedPayoutProvider(db, rawPayoutProvider, providerCertificationGate(env, certificationTargets.payout));
   const logisticsProvider = createCertifiedLogisticsProvider(db, rawLogisticsProvider, providerCertificationGate(env, certificationTargets.logistics), betaPolicy);
-  const whatsappProvider = createCertifiedWhatsAppProvider(db, rawWhatsAppProvider, providerCertificationGate(env, certificationTargets.whatsapp), betaPolicy);
+  const whatsappProvider = createCertifiedWhatsAppProvider(db, rawWhatsAppProvider, providerCertificationGate(env, certificationTargets.whatsapp), commerceAccessPolicy);
   const rawWhatsAppProvidersByRouteId = input.whatsappProvidersByRouteId
     ?? createWhatsAppRouteProviders(env, whatsappChannelRoutes, rawWhatsAppProvider, Boolean(input.whatsappProvider));
   const whatsappCertificationTargetsByRouteId = new Map([...whatsappRoutesById.values()].map((route) => {
@@ -102,7 +103,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         db,
         provider,
         providerCertificationGate(env, whatsappCertificationTargetsByRouteId.get(routeId)!),
-        closedBetaPolicyForDomain(route?.domain, { commerce: betaPolicy, homes: homesBetaPolicy }),
+        closedBetaPolicyForDomain(route?.domain, { commerce: commerceAccessPolicy, homes: homesBetaPolicy }),
       ),
     ];
   }));
@@ -144,7 +145,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     retentionSavedIntentsEnabled: env.RETENTION_SAVED_INTENTS_ENABLED ?? false,
     retentionAlertsEnabled: env.RETENTION_ALERTS_ENABLED ?? false,
     retentionPersonalizationEnabled: env.RETENTION_PERSONALIZATION_ENABLED ?? false,
-    closedBeta: betaPolicy,
+    closedBeta: commerceAccessPolicy,
     homesEnabled: env.HOMES_ENABLED ?? false,
     homesSupplyEnabled: env.HOMES_SUPPLY_ENABLED ?? false,
     homesDemandEnabled: env.HOMES_DEMAND_ENABLED ?? false,
@@ -247,7 +248,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         const capabilityTruth = await runtimeCapabilityTruth(db, {
           env,
           providerTargets: certificationTargets,
-          closedBetaEnabled: betaPolicy.enabled,
+          closedBetaEnabled: betaPolicy.enabled && !env.COMMERCE_OPEN_BETA_ENABLED,
           scenarioEvidence: input.capabilityScenarioEvidence,
         });
         send(200, "application/json", JSON.stringify({
@@ -263,6 +264,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             linkEnrollment: Boolean(betaPolicy.inviteToken && betaPolicy.whatsappPhoneNumber),
             sandboxLogistics: betaPolicy.sandboxLogisticsEnabled,
             sandboxPayouts: betaPolicy.sandboxPayoutsEnabled,
+          },
+          publicTesting: {
+            commerce: Boolean(env.COMMERCE_OPEN_BETA_ENABLED),
+            homes: Boolean(env.HOMES_OPEN_BETA_ENABLED),
           },
           capabilityTruth: capabilityHealthSnapshot(capabilityTruth),
         }));
