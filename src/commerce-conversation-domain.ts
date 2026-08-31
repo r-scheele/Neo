@@ -33,13 +33,16 @@ import {
   type CommerceSellerReadContext,
 } from "./commerce-conversation-seller-reads";
 import type {
+  SellerCatalogueListToolFact,
   SellerCustomerDetailToolFact,
   SellerCustomerSummaryToolFact,
   SellerOrderDetailToolFact,
+  SellerOrderListToolFact,
   SellerOrderSummaryToolFact,
   SellerPayoutSummaryToolFact,
   SellerProductDraftCheckpointInput,
 } from "./commerce-conversation-seller-facts";
+import type { SellerAttentionToolFact } from "./commerce-conversation-retention-facts";
 import { COMMERCE_CONVERSATION_WORKFLOW } from "./commerce-conversation-workflow";
 import {
   COMMERCE_CONVERSATION_DOMAIN_ADAPTER_VERSION,
@@ -80,6 +83,7 @@ export type CommerceConversationReadInput = {
   sellerOrderReferenceStatus?: "resolved" | "missing" | "stale" | "ambiguous";
   sellerOrderReadDetails?: (merchant: MerchantRecord, order: OrderRecord) => Promise<Omit<SellerOrderDetailToolFact, "authorization">>;
   sellerOrderListItems?: (merchant: MerchantRecord) => Promise<SellerOrderSummaryToolFact[]>;
+  sellerOrderListRead?: (merchant: MerchantRecord) => Promise<Omit<SellerOrderListToolFact, "authorization">>;
   sellerPayoutReferenceStatus?: "resolved" | "missing" | "stale";
   sellerPayoutReadSummary?: (merchant: MerchantRecord) => Promise<Omit<SellerPayoutSummaryToolFact, "authorization">>;
   sellerCustomerId?: string;
@@ -89,6 +93,8 @@ export type CommerceConversationReadInput = {
   sellerWorkspaceReferenceStatus?: "resolved" | "missing" | "stale";
   sellerProductReferenceStatus?: "resolved" | "missing" | "stale";
   sellerProductCheckpoint?: SellerProductDraftCheckpointInput;
+  sellerCatalogueRead?: (merchant: MerchantRecord) => Promise<Omit<SellerCatalogueListToolFact, "authorization">>;
+  sellerAttentionRead?: (merchant: MerchantRecord) => Promise<Omit<SellerAttentionToolFact, "authorization">>;
 };
 
 export type CommerceDomainReadRequest = {
@@ -265,6 +271,7 @@ async function executeCommerceConversationReadPlan(
     sellerOrderReferenceStatus: input.sellerOrderReferenceStatus,
     sellerOrderReadDetails: input.sellerOrderReadDetails,
     sellerOrderListItems: input.sellerOrderListItems,
+    sellerOrderListRead: input.sellerOrderListRead,
     sellerPayoutReferenceStatus: input.sellerPayoutReferenceStatus,
     sellerPayoutReadSummary: input.sellerPayoutReadSummary,
     sellerCustomerId: input.sellerCustomerId,
@@ -274,6 +281,8 @@ async function executeCommerceConversationReadPlan(
     sellerWorkspaceReferenceStatus: input.sellerWorkspaceReferenceStatus,
     sellerProductReferenceStatus: input.sellerProductReferenceStatus,
     sellerProductCheckpoint: input.sellerProductCheckpoint,
+    sellerCatalogueRead: input.sellerCatalogueRead,
+    sellerAttentionRead: input.sellerAttentionRead,
   };
 
   for (const [index, step] of plan.entries()) {

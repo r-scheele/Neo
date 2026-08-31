@@ -326,6 +326,7 @@ export async function createOrderFromVariant(
   assertPositiveQuantity(input.quantity, "Order quantity");
 
   const sale = await saleVariant(db, input.productVariantId);
+  await assertNeoNativeOrderVariant(db, sale.variant_id);
 
   if (sale.store_id !== input.storeId) {
     throw new Error("Product variant does not belong to the selected store.");
@@ -424,6 +425,7 @@ export async function createOrderFromCart(
     const sales: Array<SaleVariantRow & { quantity: number }> = [];
     for (const item of cart.items) {
       const sale = await saleVariant(transaction, item.productVariantId);
+      await assertNeoNativeOrderVariant(transaction, sale.variant_id);
       if (sale.merchant_id !== cart.merchantId) throw new Error("Every cart item must belong to the selected merchant.");
       if (sale.product_status !== "published" || sale.variant_status !== "active") throw new Error("Every cart item must still be published and active.");
       if (sale.price !== item.unitPrice || sale.currency !== item.currency) throw new Error("A cart item's price or currency changed before order creation.");
@@ -481,6 +483,19 @@ export async function createOrderFromCart(
     });
     return order;
   }));
+}
+
+async function assertNeoNativeOrderVariant(db: AppDatabase, productVariantId: string): Promise<void> {
+  const projection = await db.queryOne<{ connection_status: string; provider_state: string }>(
+    `SELECT connection.status AS connection_status, connection.provider_state
+     FROM merchant_system_variant_projections projection
+     JOIN merchant_system_connections connection ON connection.id = projection.connection_id
+     WHERE projection.neo_variant_id = $1`,
+    [productVariantId],
+  );
+  if (projection) {
+    throw new Error("This offer is owned by a connected merchant system and must be revalidated through its confirmed provider order path.");
+  }
 }
 
 export async function getOrder(db: AppDatabase, id: string): Promise<OrderRecord> {

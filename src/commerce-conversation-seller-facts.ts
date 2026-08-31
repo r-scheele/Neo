@@ -15,6 +15,14 @@ export type SellerReadAuthorization = {
   merchantId: string;
 };
 
+export type SellerProviderFactSource = {
+  providerId: string;
+  externalAccountId: string;
+  externalEntityId: string;
+  observedAt: string;
+  freshUntil: string;
+};
+
 export type SellerOrderAuthorization = SellerReadAuthorization;
 export type SellerPayoutAuthorization = SellerReadAuthorization;
 export type SellerCustomerAuthorization = SellerReadAuthorization;
@@ -27,6 +35,7 @@ export type SellerCatalogueItemToolFact = {
   basePrice: number;
   currency: string;
   availableForSale: number;
+  providerSource?: SellerProviderFactSource;
   variants: Array<{
     variantId: string;
     name: string;
@@ -45,6 +54,7 @@ export type SellerCatalogueListToolFact = {
   store: { id: string; name: string; status: StoreStatus };
   summary: { totalProducts: number; publishedProducts: number; activeVariants: number; availableForSale: number };
   items: SellerCatalogueItemToolFact[];
+  providerGrounded?: true;
 };
 
 export type SellerProductDraftCheckpointInput = {
@@ -169,11 +179,23 @@ export type SellerOrderSummaryToolFact = {
   orderStatus: string;
   nextAction?: string;
   nextActionLabel?: string;
+  paymentStatus?: string;
+  providerSource?: SellerProviderFactSource;
 };
 
 export type SellerOrderListToolFact = {
   authorization: SellerOrderAuthorization;
   orders: SellerOrderSummaryToolFact[];
+  providerGrounded?: true;
+  salesSummary?: {
+    orderCount: number;
+    itemCount: number;
+    gross: number;
+    currency: string;
+    from: string;
+    to: string;
+    providerSource: SellerProviderFactSource;
+  };
 };
 
 export type SellerOrderDetailToolFact = SellerOrderSummaryToolFact & {

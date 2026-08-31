@@ -41,6 +41,7 @@ export type CommerceSellerReadContext = {
   sellerOrderReferenceStatus?: "resolved" | "missing" | "stale" | "ambiguous";
   sellerOrderReadDetails?: (merchant: MerchantRecord, order: OrderRecord) => Promise<Omit<SellerOrderDetailToolFact, "authorization">>;
   sellerOrderListItems?: (merchant: MerchantRecord) => Promise<SellerOrderSummaryToolFact[]>;
+  sellerOrderListRead?: (merchant: MerchantRecord) => Promise<Omit<SellerOrderListToolFact, "authorization">>;
   sellerPayoutReferenceStatus?: "resolved" | "missing" | "stale";
   sellerPayoutReadSummary?: (merchant: MerchantRecord) => Promise<Omit<SellerPayoutSummaryToolFact, "authorization">>;
   sellerCustomerId?: string;
@@ -56,6 +57,8 @@ export type CommerceSellerReadContext = {
   sellerWorkspaceStatusContext?: ConversationSellerWorkspaceStatusContext;
   sellerProductContext?: ConversationSellerProductContext;
   sellerAttentionContext?: SellerAttentionToolFact;
+  sellerCatalogueRead?: (merchant: MerchantRecord) => Promise<Omit<SellerCatalogueListToolFact, "authorization">>;
+  sellerAttentionRead?: (merchant: MerchantRecord) => Promise<Omit<SellerAttentionToolFact, "authorization">>;
 };
 
 const SELLER_READ_TOOLS = new Set<ConversationToolName>([
@@ -124,7 +127,9 @@ export const COMMERCE_SELLER_READ_RUNTIME = defineDomainReadRuntime<
       if (!seller.allowed) return { status: "blocked", blocker: seller.blocker };
       const fact: SellerAttentionToolFact = {
         authorization: seller.authorization,
-        ...await getSellerAttentionSummary(context.db, { merchantId: seller.merchant.id, actorUserId: context.actorUserId! }),
+        ...(context.sellerAttentionRead
+          ? await context.sellerAttentionRead(seller.merchant)
+          : await getSellerAttentionSummary(context.db, { merchantId: seller.merchant.id, actorUserId: context.actorUserId! })),
       };
       context.sellerAttentionContext = fact;
       return { status: "executed", fact };
@@ -138,10 +143,11 @@ export const COMMERCE_SELLER_READ_RUNTIME = defineDomainReadRuntime<
       }
       const fact: SellerCatalogueListToolFact = {
         authorization: seller.authorization,
-        merchantId: seller.merchant.id,
-        store: { id: store.id, name: store.name, status: store.status },
-        summary: await catalogueSummaryForStore(context.db, store.id),
-        items: (await sellerCatalogueForStore(context.db, store.id)).map((item) => ({
+        ...(context.sellerCatalogueRead ? await context.sellerCatalogueRead(seller.merchant) : {
+          merchantId: seller.merchant.id,
+          store: { id: store.id, name: store.name, status: store.status },
+          summary: await catalogueSummaryForStore(context.db, store.id),
+          items: (await sellerCatalogueForStore(context.db, store.id)).map((item) => ({
           productId: item.product.id,
           title: item.product.title,
           status: item.product.status,
@@ -158,7 +164,8 @@ export const COMMERCE_SELLER_READ_RUNTIME = defineDomainReadRuntime<
             reservedQuantity: variant.reservedQuantity,
             availableForSale: variant.availableForSale,
           })),
-        })),
+          })),
+        }),
       };
       context.sellerProductContext = { merchant: seller.merchant, store, catalogue: fact };
       return { status: "executed", fact };
@@ -304,10 +311,12 @@ export const COMMERCE_SELLER_READ_RUNTIME = defineDomainReadRuntime<
     list_seller_orders: async ({ context }) => {
       const seller = await verifiedSeller(context);
       if (!seller.allowed) return { status: "blocked", blocker: seller.blocker };
-      const orders = context.sellerOrderListItems
-        ? await context.sellerOrderListItems(seller.merchant)
-        : (await ordersForMerchant(context.db, seller.merchant.id)).slice(0, 5).map(sellerOrderSummaryFact);
-      const fact: SellerOrderListToolFact = { authorization: seller.authorization, orders };
+      const read = context.sellerOrderListRead
+        ? await context.sellerOrderListRead(seller.merchant)
+        : { orders: context.sellerOrderListItems
+          ? await context.sellerOrderListItems(seller.merchant)
+          : (await ordersForMerchant(context.db, seller.merchant.id)).slice(0, 5).map(sellerOrderSummaryFact) };
+      const fact: SellerOrderListToolFact = { authorization: seller.authorization, ...read };
       context.sellerOrderContext = { merchant: seller.merchant, list: fact };
       return { status: "executed", fact };
     },

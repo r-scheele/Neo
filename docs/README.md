@@ -18,6 +18,7 @@ These documents define what a person should experience:
 - [Outcome messaging](NEO_OUTCOME_MESSAGING.md): what Neo may claim publicly.
 - [Retention contract](NEO_RETENTION_PLAN.md): guarded post-purchase, reorder, saved-intent, and personalisation rules.
 - [Brand system](NEO_BRAND_SYSTEM.md): parent/product identity map, approved assets, Meta account boundary, and review checklist.
+- [Merchant-system connectors](MERCHANT_SYSTEM_CONNECTORS.md): authority, projection, synchronization, action-safety, and Fisco API-gap contracts.
 
 When source and a product contract disagree, do not quietly choose one. Verify the intended behavior, fix the mismatch, and update the contract in the same change.
 
