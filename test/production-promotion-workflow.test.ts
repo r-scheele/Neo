@@ -21,7 +21,7 @@ test("production promotion is manual-dispatch only and has read-only repository 
 test("authorization consumes fixed signed backend and physical-Android artifacts through offline verifiers", () => {
   assert.match(authorize, /uses: actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1/);
   assert.match(authorize, /uses: actions\/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8\.0\.1/);
-  assert.match(authorize, /uses: actions\/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6\.4\.0/);
+  assert.match(authorize, /uses: actions\/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7\.0\.1/);
   assert.match(authorize, /name: neo-whatsapp-staging-e2e-v2/);
   assert.match(authorize, /name: neo-whatsapp-device-e2e-v2/);
   assert.match(authorize, /run-id: \$\{\{ vars\.PROMOTION_QUALIFICATION_CI_RUN_ID \}\}/);

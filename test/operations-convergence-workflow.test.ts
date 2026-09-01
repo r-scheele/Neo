@@ -25,7 +25,7 @@ test("operations convergence uses protected ownership, target, and explicit mode
 
 test("operations convergence invokes one idempotent registered scan without provider or deployment commands", () => {
   assert.match(workflow, /uses: actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1/);
-  assert.match(workflow, /uses: actions\/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6\.4\.0/);
+  assert.match(workflow, /uses: actions\/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7\.0\.1/);
   assert.match(workflow, /npm run operations:convergence:scan --/);
   assert.match(workflow, /--key=github:\$\{GITHUB_RUN_ID\}:\$\{GITHUB_RUN_ATTEMPT\}/);
   assert.doesNotMatch(workflow, /\bcurl\b|\bssh\b|coolify|kubectl|providers:canary|meta:.*canary/i);

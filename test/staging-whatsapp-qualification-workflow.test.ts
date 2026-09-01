@@ -39,7 +39,7 @@ test("staging qualification binds a protected ref, commit, release, image, and r
 
 test("staging qualification runs the real gate and uploads only its fixed signed artifact", () => {
   assert.match(workflow, /uses: actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1/);
-  assert.match(workflow, /uses: actions\/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6\.4\.0/);
+  assert.match(workflow, /uses: actions\/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7\.0\.1/);
   assert.match(workflow, /run: npm run e2e:staging:whatsapp/);
   assert.match(workflow, /uses: actions\/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7\.0\.1/);
   assert.match(workflow, /name: neo-whatsapp-staging-e2e-v2/);
