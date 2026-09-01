@@ -335,6 +335,10 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
     verifyWebhookSignature: (rawBody, signature) => provider.verifyWebhookSignature(rawBody, signature),
     parseInboundWebhook: (rawBody) => provider.parseInboundWebhook(rawBody),
     downloadMedia: provider.downloadMedia ? (media) => provider.downloadMedia!(media) : undefined,
+    uploadMedia: provider.uploadMedia ? async (file) => {
+      if (!file.toPhoneNumber || !await isClosedBetaPhoneAuthorized(db, closedBeta, file.toPhoneNumber)) await assertProviderCertification(db, gate);
+      return await provider.uploadMedia!(file);
+    } : undefined,
     async sendMessage(message) {
       if (!await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber)) await assertProviderCertification(db, gate);
       return await provider.sendMessage(message);

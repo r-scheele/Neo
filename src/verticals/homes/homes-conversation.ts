@@ -21,6 +21,7 @@ import {
   updateHomesListingDetails,
   withdrawHomesListing,
   type HomesListing,
+  HOMES_MAX_VIDEO_BYTES,
   type HomesListingMediaClassification,
   type HomesListingScope,
   type HomesParticipant,
@@ -181,7 +182,7 @@ export async function processHomesSupplyConversation(
       }
       const media = await listHomesListingMedia(db, scope);
       const classification = mediaClassification(input.event, media.map((item) => item.classification));
-      const downloaded = await input.provider.downloadMedia(input.event.media);
+      const downloaded = await input.provider.downloadMedia(input.event.media, input.event.messageType === "video" ? { maxBytes: HOMES_MAX_VIDEO_BYTES } : undefined);
       const added = await addHomesListingMedia(db, input.uploadStorage, {
         ...scope,
         expectedVersion: listing.version,

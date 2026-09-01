@@ -183,6 +183,31 @@ test("Meta WhatsApp provider sends outbound text through Graph messages API", as
   }
 });
 
+test("Meta WhatsApp provider uploads private media before sending by media id", async () => {
+  const originalFetch = globalThis.fetch;
+  let requestUrl = "";
+  let requestInit: RequestInit | undefined;
+  globalThis.fetch = (async (url, init) => {
+    requestUrl = String(url);
+    requestInit = init;
+    return new Response(JSON.stringify({ id: "uploaded-media-1" }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone", graphApiVersion: "v25.0" });
+    const uploaded = await provider.uploadMedia!({ data: Buffer.from([0xff, 0xd8, 0xff, 0xdb]), contentType: "image/jpeg", fileName: "inside.jpg" });
+    const form = requestInit?.body as FormData;
+    assert.equal(requestUrl, "https://graph.facebook.com/v25.0/phone/media");
+    assert.equal(requestInit?.method, "POST");
+    assert.equal((requestInit?.headers as Record<string, string>).authorization, "Bearer token");
+    assert.equal(form.get("messaging_product"), "whatsapp");
+    assert.equal(form.get("type"), "image/jpeg");
+    assert.equal((form.get("file") as File).name, "inside.jpg");
+    assert.equal(uploaded.mediaId, "uploaded-media-1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("Meta WhatsApp provider sends native documents and locations through Graph", async () => {
   const originalFetch = globalThis.fetch;
   const payloads: Array<Record<string, unknown>> = [];

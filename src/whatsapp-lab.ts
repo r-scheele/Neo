@@ -447,6 +447,12 @@ function createCapture(env: RuntimeEnv) {
         ? { data: LAB_MP4, contentType: "video/mp4", fileName: "homes-walkthrough.mp4" }
         : { data: LAB_PRODUCT_IMAGE, contentType: "image/webp", fileName: "lab-product.webp" };
     },
+    uploadMedia(file) {
+      return {
+        mediaId: `lab_media_${createHash("sha256").update(file.data).digest("hex").slice(0, 24)}`,
+        rawPayload: { provider: "lab", captured: true, contentType: file.contentType, fileName: file.fileName, byteSize: file.data.byteLength },
+      };
+    },
   };
   const paymentProvider: PaymentProvider = {
     ...mockPaymentProvider,

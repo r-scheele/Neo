@@ -190,7 +190,12 @@ test("MV-05 the interest and mutual-consent introduction loop completes through 
   const db = openTestDatabase();
   await runMigrations(db);
   const sent: WhatsAppOutboundMessage[] = [];
-  const provider: WhatsAppProvider = { ...mockWhatsAppProvider, sendMessage(message) { sent.push(message); return { providerMessageId: `wamid.connection-${sent.length}`, rawPayload: { accepted: true } }; } };
+  const uploaded: Array<{ contentType: string; fileName: string; byteSize: number }> = [];
+  const provider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    uploadMedia(file) { uploaded.push({ contentType: file.contentType, fileName: file.fileName, byteSize: file.data.byteLength }); return { mediaId: `homes-media-${uploaded.length}` }; },
+    sendMessage(message) { sent.push(message); return { providerMessageId: `wamid.connection-${sent.length}`, rawPayload: { accepted: true } }; },
+  };
   const channelAddress = { businessAccountId: "waba-homes", phoneNumberId: "phone-homes", routeId: "homes-primary" };
   const turn = async (phone: string, body: string, sequence: number) => await processHomesConversation(db, {
     tenantId: "neo-homes", conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary", sourceEventId: `connection-${sequence}`,
@@ -206,6 +211,12 @@ test("MV-05 the interest and mutual-consent introduction loop completes through 
     assert.ok(interestToken);
     const expressed = await turn("+2348000000096", interestToken, 2);
     assert.equal(expressed.outcome, "homes_interest_expressed");
+    const mediaCommands = await db.query<{ id: string }>("SELECT id FROM outbox_commands WHERE idempotency_key LIKE 'homes-match-media:%' ORDER BY id");
+    assert.equal(mediaCommands.length, 2);
+    for (const command of mediaCommands) await deliverHomesDomainNotification(db, await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, command.id), provider, storage);
+    assert.equal(uploaded.length, 2);
+    assert.equal(sent.slice(-2).every((message) => message.messageType === "image" && message.mediaUrl?.startsWith("meta:image:homes-media-")), true);
+    assert.equal(sent.slice(-2).every((message) => !/9\.0765|7\.3986|2348000000095/.test(message.body ?? "")), true);
     const consentCommandRow = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE idempotency_key LIKE 'homes-lister-consent:%'");
     assert.ok(consentCommandRow);
     await deliverHomesDomainNotification(db, await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, consentCommandRow.id), provider);
