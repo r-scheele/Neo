@@ -1,4 +1,5 @@
 import type { AppDatabase } from "./db";
+import { commerceSupplyOperationsSummary, type CommerceSupplyOperationsSummary } from "./commerce-supply";
 import { riskFlagsForMerchant, type RiskFlag } from "./risk";
 import {
   updateMerchantVerificationStatus,
@@ -103,6 +104,7 @@ export type AdminDashboardPage = {
   payments: AdminPaymentRow[];
   query: string;
   shipments: AdminShipmentRow[];
+  supply: CommerceSupplyOperationsSummary;
 };
 
 export type AdminVerificationMerchantRow = AdminMerchantRow & {
@@ -147,6 +149,7 @@ export async function adminDashboardPage(db: AppDatabase, query = ""): Promise<A
   const paymentCount = await count(db, "payments");
   const shipments = await shipmentRows(db, q, like);
   const shipmentCount = await count(db, "shipments");
+  const supply = await commerceSupplyOperationsSummary(db);
 
   return {
     audits,
@@ -162,6 +165,7 @@ export async function adminDashboardPage(db: AppDatabase, query = ""): Promise<A
     payments,
     query: q,
     shipments,
+    supply,
   };
 }
 

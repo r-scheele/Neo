@@ -30,6 +30,8 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false);
   assert.equal(env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, false);
   assert.equal(env.SELLER_CATALOG_IMPORT_ENABLED, false);
+  assert.equal(env.COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED, false);
+  assert.equal(env.COMMERCE_EXTERNAL_SUPPLY_COMPARISON_ENABLED, false);
   assert.equal(env.PRIVACY_FULFILMENT_V2_ENFORCED, true);
   assert.equal(env.PRIVACY_FULFILMENT_EXECUTION_ENABLED, false);
   assert.deepEqual(env.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS, []);
@@ -39,6 +41,18 @@ test("defaults local development to mock providers", () => {
 test("Commerce open beta is explicit and default-off", () => {
   assert.equal(readEnv({ COMMERCE_OPEN_BETA_ENABLED: "true" }).COMMERCE_OPEN_BETA_ENABLED, true);
   assert.equal(readEnv({}).COMMERCE_OPEN_BETA_ENABLED, false);
+});
+
+test("external supply routing and comparison are explicit, default-off, and ordered", () => {
+  assert.equal(readEnv({ COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED: "true" }).COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED, true);
+  assert.equal(readEnv({
+    COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED: "true",
+    COMMERCE_EXTERNAL_SUPPLY_COMPARISON_ENABLED: "true",
+  }).COMMERCE_EXTERNAL_SUPPLY_COMPARISON_ENABLED, true);
+  assert.throws(
+    () => readEnv({ COMMERCE_EXTERNAL_SUPPLY_COMPARISON_ENABLED: "true" }),
+    (error) => error instanceof EnvError && error.message.includes("requires COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED"),
+  );
 });
 
 test("production Commerce open beta requires the public Commerce number", () => {

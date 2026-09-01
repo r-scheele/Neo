@@ -75,6 +75,21 @@ Before checkout, offers may span sellers. Selecting one offer locks the later ca
 
 Unsafe or unavailable product images fall back to the Neo placeholder. Image availability never changes price, stock, or selection authority.
 
+### Hybrid supply fallback
+
+Native sellers remain the default. When the current native catalogue has no result, an explicitly enabled and reviewed external adapter may return a high-confidence, time-bounded listing. The buyer sees the provider name, price, freshness, and any available delivery estimate as provider information—not Neo inventory.
+
+```mermaid
+flowchart LR
+    Query["Buyer request"] --> Native["Current Neo catalogue"]
+    Native -->|"In stock"| NeoCheckout["Normal Neo checkout"]
+    Native -->|"No current match"| External["Reviewed external adapter"]
+    External --> Ledger["Demand and provider-search ledger"]
+    Ledger --> Handoff["Transparent provider checkout link"]
+```
+
+An external selection never creates a Neo cart, order, payment, reservation, shipment, or delivery promise. The handoff URL is generated from a fresh persisted offer, accepts only its approved HTTPS provider host, records the click, and expires with the offer. The default configuration has no live external adapter. The current external-supplier adapter is a non-networked fixture only; see [Hybrid supply routing](../NEO_HYBRID_SUPPLY_ROUTING.md) for the controls and approval gate.
+
 ## Cart and checkout
 
 ### Problem

@@ -63,6 +63,13 @@ test("local privacy handlers converge idempotently and prove every postcondition
     const buyer = await createUser(db, { phoneNumber: "+2348011100002", email: "privacy@example.com", roles: ["buyer"], name: "Privacy Buyer", defaultLocation: "Lagos" });
     await seedConversation(db, buyer.id, buyer.phoneNumber, "local-complete", "mock");
     await db.execute(
+      `INSERT INTO commerce_demand_ledger_entries (
+        id, buyer_id, chat_session_id, raw_request, normalized_query, requirements_json,
+        native_supply_available, external_supply_available, outcome, currency, created_at, updated_at
+      ) VALUES ($1, $2, $3, 'Find private headphones', 'private headphones', '{}', 0, 0, 'unfulfilled', 'NGN', $4, $4)`,
+      ["privacy-demand-local-complete", buyer.id, "privacy-session-local-complete", "2026-07-28T00:00:00.000Z"],
+    );
+    await db.execute(
       `INSERT INTO waitlist_leads (
         id, raw_phone_number, phone_number, source, consent_text, status, created_at, updated_at
       ) VALUES ($1, $2, $2, 'seller_waitlist', 'Contact me about Neo.', 'joined', $3, $3)`,
@@ -131,6 +138,7 @@ test("local privacy handlers converge idempotently and prove every postcondition
     assert.equal(anonymised.defaultLocation, undefined);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions WHERE user_id = $1 OR phone_number = $2", [buyer.id, buyer.phoneNumber]))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM private_uploads WHERE owner_user_id = $1", [buyer.id]))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM commerce_demand_ledger_entries WHERE buyer_id = $1", [buyer.id]))?.count, 0);
     assert.equal(storage.keys().length, 0);
     assert.equal(
       (await db.queryOne<{ count: number }>(
