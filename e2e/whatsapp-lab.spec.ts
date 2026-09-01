@@ -273,6 +273,7 @@ test("Homes publishes a mover's listing, finds it for an eligible seeker, and re
 
   await seeker.getByRole("button", { name: "I'm interested" }).click();
   await seeker.getByRole("button", { name: "Confirm interest" }).click();
+  await expect(seeker.getByRole("img", { name: "Image sent by Neo" })).toHaveCount(2, { timeout: 8_000 });
   await expect(mover.getByRole("button", { name: "Review consent" })).toBeVisible({ timeout: 8_000 });
   await mover.getByRole("button", { name: "Review consent" }).click();
   await mover.getByRole("button", { name: "Confirm sharing" }).click();

@@ -126,6 +126,7 @@ test("closed beta bypasses missing certification only for invited test writes", 
     let paymentCalls = 0;
     let refundCalls = 0;
     let whatsappCalls = 0;
+    let whatsappUploads = 0;
     const provider: PaymentProvider = {
       name: "paystack",
       async initiatePayment() {
@@ -146,13 +147,16 @@ test("closed beta bypasses missing certification only for invited test writes", 
     const whatsapp = createCertifiedWhatsAppProvider(db, {
       ...mockWhatsAppProvider,
       async sendMessage(message) { whatsappCalls += 1; return { providerMessageId: `beta-${message.toPhoneNumber}` }; },
+      uploadMedia() { whatsappUploads += 1; return { mediaId: `beta-media-${whatsappUploads}` }; },
     }, { required: true, target: { ...target, capability: "whatsapp", provider: "meta", adapterVersion: "meta-v1" } }, beta);
 
     await payment.initiatePayment({ orderId: "order", orderNumber: "NEO-BETA", amount: 100, currency: "NGN", method: "payment_link", customerPhone: "+2348000000001" });
     await payment.createRefund!({ providerTransactionId: "1", providerReference: "pay", amount: 100, currency: "NGN", reason: "beta", idempotencyKey: "refund-beta" });
     await whatsapp.sendMessage({ toPhoneNumber: "+2348000000001", messageType: "text", body: "Beta" });
+    await whatsapp.uploadMedia!({ data: Buffer.from("beta"), contentType: "image/jpeg", fileName: "beta.jpg", toPhoneNumber: "+2348000000001" });
     await assert.rejects(async () => await payment.initiatePayment({ orderId: "other", orderNumber: "NEO-OTHER", amount: 100, currency: "NGN", method: "payment_link", customerPhone: "+2348000000002" }), /disabled because/);
     await assert.rejects(async () => await whatsapp.sendMessage({ toPhoneNumber: "+2348000000002", messageType: "text", body: "Blocked" }), /disabled because/);
+    await assert.rejects(async () => await whatsapp.uploadMedia!({ data: Buffer.from("blocked"), contentType: "image/jpeg", fileName: "blocked.jpg", toPhoneNumber: "+2348000000002" }), /disabled because/);
     const token = "invite_token_12345678901234567890";
     const linkedBeta = { ...beta, phoneNumbers: new Set<string>(), inviteToken: token, whatsappPhoneNumber: "+2347041074812" };
     const inbound = prepareClosedBetaInbound(linkedBeta, {
@@ -175,10 +179,12 @@ test("closed beta bypasses missing certification only for invited test writes", 
     const linkedWhatsApp = createCertifiedWhatsAppProvider(db, {
       ...mockWhatsAppProvider,
       async sendMessage(message) { whatsappCalls += 1; return { providerMessageId: `linked-${message.toPhoneNumber}` }; },
+      uploadMedia() { whatsappUploads += 1; return { mediaId: `linked-media-${whatsappUploads}` }; },
     }, { required: true, target: { ...target, capability: "whatsapp", provider: "meta", adapterVersion: "meta-v1" } }, linkedBeta);
     await linkedPayment.initiatePayment({ orderId: "linked", orderNumber: "NEO-LINKED", amount: 100, currency: "NGN", method: "payment_link", customerPhone: "+2348000000002" });
     await linkedWhatsApp.sendMessage({ toPhoneNumber: "+2348000000002", messageType: "text", body: "Linked" });
-    assert.deepEqual({ paymentCalls, refundCalls, whatsappCalls }, { paymentCalls: 2, refundCalls: 1, whatsappCalls: 2 });
+    await linkedWhatsApp.uploadMedia!({ data: Buffer.from("linked"), contentType: "image/jpeg", fileName: "linked.jpg", toPhoneNumber: "+2348000000002" });
+    assert.deepEqual({ paymentCalls, refundCalls, whatsappCalls, whatsappUploads }, { paymentCalls: 2, refundCalls: 1, whatsappCalls: 2, whatsappUploads: 2 });
   });
 });
 

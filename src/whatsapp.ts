@@ -669,7 +669,7 @@ export type WhatsAppProvider = {
   parseInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent;
   sendMessage(message: WhatsAppOutboundMessage): MaybePromise<WhatsAppOutboundDelivery>;
   downloadMedia?(media: NonNullable<WhatsAppInboundWebhookEvent["media"]>, options?: WhatsAppMediaDownloadOptions): Promise<WhatsAppDownloadedMedia>;
-  uploadMedia?(file: { data: Buffer; contentType: string; fileName: string }): MaybePromise<WhatsAppUploadedMedia>;
+  uploadMedia?(file: { data: Buffer; contentType: string; fileName: string; toPhoneNumber?: string }): MaybePromise<WhatsAppUploadedMedia>;
 };
 
 export function isMetaWhatsAppNonMessageWebhook(rawBody: string): boolean {

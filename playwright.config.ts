@@ -1,7 +1,8 @@
 import { defineConfig } from "@playwright/test";
 
-const e2eAppPort = 4200;
-const e2eLabPort = 4201;
+const e2eAppPort = Number(process.env.PLAYWRIGHT_LAB_APP_PORT ?? 4200);
+const e2eLabPort = Number(process.env.PLAYWRIGHT_LAB_PORT ?? 4201);
+const e2eLabDatabaseUrl = process.env.NEO_LAB_DATABASE_URL ?? "postgresql://neo:neo@127.0.0.1:5432/neo_lab_e2e";
 
 export default defineConfig({
   testDir: "./e2e",
@@ -16,7 +17,12 @@ export default defineConfig({
       : {}),
   },
   webServer: {
-    command: `NEO_LAB_DATABASE_URL=postgresql://neo:neo@127.0.0.1:5432/neo_lab_e2e NEO_LAB_APP_PORT=${e2eAppPort} NEO_LAB_PORT=${e2eLabPort} node --import tsx scripts/whatsapp-lab.ts`,
+    command: "node --import tsx scripts/whatsapp-lab.ts",
+    env: {
+      NEO_LAB_DATABASE_URL: e2eLabDatabaseUrl,
+      NEO_LAB_APP_PORT: String(e2eAppPort),
+      NEO_LAB_PORT: String(e2eLabPort),
+    },
     url: `http://127.0.0.1:${e2eLabPort}/api/snapshot`,
     reuseExistingServer: false,
     timeout: 30_000,

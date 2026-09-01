@@ -499,7 +499,7 @@ async function deliverHomesMatchMedia(
   if (!media) return { providerReference: `homes-match-media:${command.payload.mediaId}:suppressed` };
   if (!storage) throw new Error("Homes match media delivery requires private storage.");
   if (!provider.uploadMedia) throw new Error("Homes match media delivery requires a WhatsApp media uploader.");
-  const uploaded = await provider.uploadMedia({ data: await storage.get(media.storage_key), contentType: media.content_type, fileName: media.original_name });
+  const uploaded = await provider.uploadMedia({ data: await storage.get(media.storage_key), contentType: media.content_type, fileName: media.original_name, toPhoneNumber: command.payload.toPhoneNumber });
   const messageType = media.media_type === "photo" ? "image" : "video";
   const delivery = await provider.sendMessage({
     toPhoneNumber: command.payload.toPhoneNumber,
