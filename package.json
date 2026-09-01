@@ -71,12 +71,12 @@
   "devDependencies": {
     "@playwright/test": "^1.62.1",
     "@types/node": "latest",
-    "@types/pg": "^8.20.0",
+    "@types/pg": "^8.23.1",
     "typescript": "latest"
   },
   "dependencies": {
     "minio": "^8.0.7",
-    "pg": "^8.22.0",
+    "pg": "^8.23.0",
     "swagger-ui-dist": "^5.32.8",
     "tsx": "latest"
   }
