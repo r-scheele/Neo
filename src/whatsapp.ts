@@ -46,6 +46,7 @@ import { listBuyerSavedIntents, notificationConsentForBuyer, saveBuyerIntent, se
 import type { RuntimeEnv } from "./env";
 import {
   catalogueToolFact,
+  compileConversationToolPlan,
   CONVERSATION_TOOL_REGISTRY_VERSION,
   executeConversationReadPlan,
   executeRegisteredConversationAction,
@@ -75,6 +76,12 @@ import {
   type SellerProductDraftToolFact,
   type SellerProductDraftCheckpointInput,
 } from "./conversation-plan";
+import {
+  executeMerchantSystemSellerRead,
+  parseMerchantSystemSellerReadRequest,
+  type MerchantSystemSellerReadRequest,
+} from "./merchant-system-seller-reads";
+import type { MerchantSystemConnectorRegistry } from "./merchant-system-connectors";
 import {
   CONVERSATION_CONTEXT_SCHEMA_VERSION,
   CONVERSATION_RUNTIME_VERSION,
@@ -1301,6 +1308,7 @@ export async function ingestWhatsAppWebhook(
     retentionAlertsEnabled?: boolean;
     retentionPersonalizationEnabled?: boolean;
     conversationReadPlanExecutor?: typeof executeConversationReadPlan;
+    merchantSystemConnectorRegistry?: MerchantSystemConnectorRegistry;
     privacyChannelAdapter?: PrivacyDeletionChannelAdapter;
     supportChannelAdapter?: SupportChannelAdapter;
     orderRemedyChannelAdapter?: OrderRemedyChannelAdapter;
@@ -1345,6 +1353,9 @@ export async function ingestWhatsAppWebhook(
   }
 
   const now = new Date().toISOString();
+  const merchantSystemSellerReadRequest = input.merchantSystemConnectorRegistry
+    ? parseMerchantSystemSellerReadRequest(event.body ?? "")
+    : undefined;
   const turnStartedAt = performance.now();
   const lifecycleRecorder = createPlatformLifecycleRecorder(db, {
     traceId: input.inboxEvent?.traceId ?? (input.inboxEvent ? `inbox:${input.inboxEvent.id}` : `whatsapp:${event.eventId}`),
@@ -1612,8 +1623,8 @@ export async function ingestWhatsAppWebhook(
     const activeMetadata = pureGreetingRequested || categoryBrowseRequested
       ? storedMetadata
       : activeConversationMetadata(storedMetadata, session.lastMessageAt, now);
-    const sellerAttentionRequested = Boolean(input.retentionSellerAttentionEnabled)
-      && isSellerAttentionRequest(event.body)
+    const sellerAttentionRequested = (merchantSystemSellerReadRequest?.kind === "low_stock"
+      || (Boolean(input.retentionSellerAttentionEnabled) && isSellerAttentionRequest(event.body)))
       && !supportRequested
       && !conversationSupportHold;
     const buyerReorderRequested = Boolean(input.retentionReorderEnabled)
@@ -1809,10 +1820,12 @@ export async function ingestWhatsAppWebhook(
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
       route = routeFromConversationPlan(plan);
     }
-    const sellerProductReadMode = sellerProductReadModeForTurn({
-      body: event.body,
-      workflowReference: sellerWorkflowReference,
-    });
+    const sellerProductReadMode = merchantSystemSellerReadRequest?.kind === "inventory"
+      ? "catalogue" as const
+      : sellerProductReadModeForTurn({
+          body: event.body,
+          workflowReference: sellerWorkflowReference,
+        });
     if (sellerProductReadMode) {
       plan = groundSellerProductReadPlan(plan, {
         mode: sellerProductReadMode,
@@ -1828,12 +1841,16 @@ export async function ingestWhatsAppWebhook(
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
       route = routeFromConversationPlan(plan);
     }
-    const sellerOrderReadMode = sellerAttentionRequested ? undefined : sellerOrderReadModeForTurn({
-      plan,
-      metadata: activeMetadata,
-      body: event.body,
-      workflowReference: sellerWorkflowReference,
-    });
+    const sellerOrderReadMode = sellerAttentionRequested
+      ? undefined
+      : merchantSystemSellerReadRequest?.kind === "sales_today" || merchantSystemSellerReadRequest?.kind === "unpaid_orders"
+        ? "list" as const
+        : sellerOrderReadModeForTurn({
+            plan,
+            metadata: activeMetadata,
+            body: event.body,
+            workflowReference: sellerWorkflowReference,
+          });
     if (sellerOrderReadMode) {
       plan = groundSellerOrderReadPlan(plan, {
         mode: sellerOrderReadMode,
@@ -2179,7 +2196,18 @@ export async function ingestWhatsAppWebhook(
     let appliedBuyerGoalTerminalOperation: BuyerGoalTerminalOperation | undefined;
     let handledSellerWorkflow: SellerWorkflow | undefined;
     let sellerWorkflowResumeRejected = false;
-    const readPlan = await (input.conversationReadPlanExecutor ?? executeConversationReadPlan)(transaction, {
+    const merchantSystemRead = merchantSystemSellerReadRequest && input.merchantSystemConnectorRegistry
+      ? await executeMerchantSystemSellerRead(transaction, input.merchantSystemConnectorRegistry, {
+          actorUserId: user.id,
+          message: event.body ?? "",
+          now,
+        })
+      : undefined;
+    const readPlan = merchantSystemRead?.status === "ok"
+      ? merchantSystemRead.value
+      : merchantSystemRead
+        ? failedMerchantSystemSellerReadPlan(merchantSystemSellerReadRequest!, merchantSystemRead.code)
+        : await (input.conversationReadPlanExecutor ?? executeConversationReadPlan)(transaction, {
       requiredTools: decisionTrace.requiredTools,
       searchQuery: isBuyerDiscovery ? buyerSearchQuery(event.body, commerceState) : undefined,
       groupDealQuery: isPublicGroupDealSearch ? buyerSearchQuery(event.body, commerceState) : undefined,
@@ -2241,7 +2269,7 @@ export async function ingestWhatsAppWebhook(
       sellerProductCheckpoint: sellerProductReadMode === "draft" && sellerWorkflowReference?.status === "resolved"
         ? sellerProductCheckpointInput(sellerWorkflowReference.checkpointData)
         : undefined,
-    });
+        });
     const plannedBuyerRecommendations = readPlan.catalogueResults === undefined
       ? undefined
       : await retentionAwareBuyerRecommendations(transaction, {
@@ -4052,9 +4080,12 @@ async function sellerProductReadReply(
   }
   const execution = draftExecution ?? catalogueExecution;
   const blocker = execution?.blocker ?? "verified_seller_product_read_required";
+  const merchantSystemUnavailable = blocker.startsWith("merchant_system:");
   const stale = blocker.includes("reference") || blocker.includes("checkpoint");
   const tool = draftExecution ? "get_seller_product_draft" as const : "list_seller_catalogue" as const;
-  const body = stale
+  const body = merchantSystemUnavailable
+    ? "I could not load current catalogue or inventory facts from the connected merchant system. I did not change a listing or stock. Try again when the provider is available."
+    : stale
     ? "I could not revalidate that product draft checkpoint. I did not create, update, publish, or remove a product, change stock, or process media. Start the product listing again from the seller menu."
     : "I could not find an existing seller shop and store owned by this WhatsApp account. I did not create a workspace or change any catalogue data.";
   const responseComposition = input.groundedResponseEnabled
@@ -4528,6 +4559,20 @@ async function sellerOrderReadReply(
   const detailExecution = readPlan.results.find((result) => result.tool === "get_seller_order");
   const context = readPlan.sellerOrderContext;
   if (context?.list && listExecution?.status === "executed") {
+    if (context.list.providerGrounded) {
+      const sales = context.list.salesSummary;
+      const body = sales
+        ? `Today in ${sales.providerSource.providerId}: ${sales.orderCount} order${sales.orderCount === 1 ? "" : "s"}, ${sales.itemCount} item${sales.itemCount === 1 ? "" : "s"}, ₦${(sales.gross / 100).toLocaleString("en-NG")} gross. Observed ${sales.providerSource.observedAt}; current until ${sales.providerSource.freshUntil}. This read made no changes.`
+        : context.list.orders.length === 0
+          ? "The connected merchant system has no current unpaid orders. This read made no changes."
+          : `Current unpaid provider orders: ${context.list.orders.slice(0, 5).map((order) => `${order.orderNumber} · ${order.itemTitle} · ₦${(order.total / 100).toLocaleString("en-NG")} · current until ${order.providerSource?.freshUntil ?? "the provider freshness deadline"}`).join("; ")}. This read made no changes.`;
+      return {
+        sellerOrders: { step: "completed" },
+        state: sales ? "seller_provider_sales_today" : "seller_provider_unpaid_orders",
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(body), input.now),
+        merchant: context.merchant,
+      };
+    }
     const empty = context.list.orders.length === 0;
     const body = empty
       ? "You have no orders waiting for seller action right now."
@@ -4609,8 +4654,11 @@ async function sellerOrderReadReply(
   }
   const execution = detailExecution ?? listExecution;
   const blocker = execution?.blocker ?? "verified_seller_order_read_required";
+  const merchantSystemUnavailable = blocker.startsWith("merchant_system:");
   const selectionRequired = blocker === "seller_order_reference_missing" || blocker === "seller_order_reference_ambiguous";
-  const body = selectionRequired
+  const body = merchantSystemUnavailable
+    ? "I could not load current order or sales facts from the connected merchant system. I did not create or change an order, payment, reminder, or customer record. Try again when the provider is available."
+    : selectionRequired
     ? "Choose an order from the current seller work list, or send “orders” to refresh it."
     : "I could not open that seller order. Start again with “orders” from the verified shop-owner WhatsApp number.";
   const responseComposition = input.groundedResponseEnabled
@@ -9804,6 +9852,20 @@ function isSellerAttentionRequest(body: string | undefined): boolean {
   return /\b(?:attention(?:\s+(?:centre|center|list|summary))?|what\s+needs\s+(?:my\s+)?attention|what\s+should\s+i\s+do\s+(?:today|now))\b/i.test(body ?? "");
 }
 
+function failedMerchantSystemSellerReadPlan(request: MerchantSystemSellerReadRequest, code: string): ConversationReadPlanResult {
+  const tool = request.kind === "inventory"
+    ? "list_seller_catalogue" as const
+    : request.kind === "low_stock"
+      ? "get_seller_attention_summary" as const
+      : "list_seller_orders" as const;
+  return {
+    plan: compileConversationToolPlan([tool]),
+    results: [{ tool, status: "blocked", blocker: `merchant_system:${code}` }],
+    executed: [],
+    missing: [tool],
+  };
+}
+
 function isBuyerOrderHistoryRequest(body: string | undefined): boolean {
   return /\b(?:my|recent|latest|past)\s+(?:orders|purchases)\b|\bmy\s+(?:latest|recent)\s+order\b|\b(?:order|purchase)\s+history\b|\bpost[- ]purchase\b|\b(?:items?|things?|products?)\s+(?:i(?:'ve| have)|we(?:'ve| have))\s+(?:bought|purchased|ordered)\b|\bwhat\s+(?:items?|things?|products?)\s+(?:have|did)\s+(?:i|we)\s+(?:buy|bought|purchase|purchased|order|ordered)\b|\bwhat\s+(?:have|did)\s+i\s+(?:buy|bought|purchase|purchased|order|ordered)\b|\bwhat\s+have\s+we\s+(?:bought|purchased|ordered)\b/i.test(body ?? "");
 }
@@ -13715,7 +13777,7 @@ function sellerAttentionMessage(fact: ConversationReadPlanResult["sellerAttentio
     { id: "View catalogue", title: "View catalogue" },
   ]);
   return interactiveList(
-    `${fact.total} current item${fact.total === 1 ? "" : "s"} need attention, ordered by urgency. Opening one only navigates to its existing workflow; it does not perform the action.`,
+    `${fact.total} current item${fact.total === 1 ? "" : "s"} ${fact.total === 1 ? "needs" : "need"} attention, ordered by urgency. Opening one only navigates to its existing workflow; it does not perform the action.`,
     "View attention",
     [{
       title: "Attention",

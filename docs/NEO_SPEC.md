@@ -134,6 +134,7 @@ Required surfaces:
 - KYC and payout setup
 - Catalogue studio
 - Existing-shop connection, catalog selection, import preview, and draft review
+- Merchant-system connection review for provider-owned catalogue, inventory, orders, customers, and payment status; Neo stores only current projections and mappings and never makes provider-owned records Neo-native truth
 - Product list and inventory
 - Orders inbox
 - Delivery management

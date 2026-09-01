@@ -3,7 +3,17 @@ import test from "node:test";
 
 import { startWhatsAppLab } from "../src/whatsapp-lab";
 
-const databaseUrl = "postgresql://neo:neo@127.0.0.1:5432/neo_lab_test";
+const testPostgresUrl = process.env.NEO_TEST_POSTGRES_URL
+  ?? process.env.POSTGRES_DATABASE_URL
+  ?? "postgresql://neo:neo@127.0.0.1:5432/neo_test";
+
+function labDatabaseUrl(databaseName: string): string {
+  const url = new URL(testPostgresUrl);
+  url.pathname = `/${databaseName}`;
+  return url.toString();
+}
+
+const databaseUrl = labDatabaseUrl("neo_lab_test");
 const appPort = 4300;
 const port = 4301;
 
@@ -131,7 +141,7 @@ test("WhatsApp Lab runs the signed buyer checkout path and keeps confirmation/pa
 });
 
 test("WhatsApp Lab refuses a Flow mutation without the required current form data", async (context) => {
-  const lab = await startWhatsAppLab({ databaseUrl: "postgresql://neo:neo@127.0.0.1:5432/neo_lab_invalid", appPort: 4302, port: 4303 });
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_invalid"), appPort: 4302, port: 4303 });
   context.after(async () => await lab.close());
 
   const post = async (path: string, body: unknown) => await fetch(`${lab.url}${path}`, {
@@ -152,7 +162,7 @@ test("WhatsApp Lab refuses a Flow mutation without the required current form dat
 });
 
 test("WhatsApp Lab keeps the browser and Flow session aligned across cart back navigation", async (context) => {
-  const lab = await startWhatsAppLab({ databaseUrl: "postgresql://neo:neo@127.0.0.1:5432/neo_lab_back", appPort: 4304, port: 4305 });
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_back"), appPort: 4304, port: 4305 });
   context.after(async () => await lab.close());
 
   const post = async (path: string, body: unknown) => {
@@ -197,7 +207,7 @@ test("WhatsApp Lab keeps the browser and Flow session aligned across cart back n
 });
 
 test("WhatsApp Lab refuses a duplicate port before it can reset the running Lab database", async (context) => {
-  const databaseUrl = "postgresql://neo:neo@127.0.0.1:5432/neo_lab_port_guard";
+  const databaseUrl = labDatabaseUrl("neo_lab_port_guard");
   const lab = await startWhatsAppLab({ databaseUrl, appPort: 4306, port: 4307 });
   context.after(async () => await lab.close());
 
@@ -222,7 +232,7 @@ test("WhatsApp Lab refuses a duplicate port before it can reset the running Lab 
 });
 
 test("WhatsApp Lab scenario, reset, evidence filters, and faults operate through the real queue", async (context) => {
-  const lab = await startWhatsAppLab({ databaseUrl: "postgresql://neo:neo@127.0.0.1:5432/neo_lab_controls", appPort: 4310, port: 4311 });
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_controls"), appPort: 4310, port: 4311 });
   context.after(async () => await lab.close());
   const post = async (path: string, body: unknown) => {
     const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -257,7 +267,7 @@ test("WhatsApp Lab scenario, reset, evidence filters, and faults operate through
 });
 
 test("WhatsApp Lab refuses a second process using the same database even with different ports", async (context) => {
-  const databaseUrl = "postgresql://neo:neo@127.0.0.1:5432/neo_lab_database_guard";
+  const databaseUrl = labDatabaseUrl("neo_lab_database_guard");
   const lab = await startWhatsAppLab({ databaseUrl, appPort: 4312, port: 4313 });
   context.after(async () => await lab.close());
   await assert.rejects(
@@ -267,7 +277,7 @@ test("WhatsApp Lab refuses a second process using the same database even with di
 });
 
 test("WhatsApp Lab exposes its separate, capture-only Homes route in provider health", async (context) => {
-  const lab = await startWhatsAppLab({ databaseUrl: "postgresql://neo:neo@127.0.0.1:5432/neo_lab_health", appPort: 4308, port: 4309 });
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_health"), appPort: 4308, port: 4309 });
   context.after(async () => await lab.close());
 
   const page = await fetch(lab.url);
@@ -323,7 +333,7 @@ test("WhatsApp Lab exposes its separate, capture-only Homes route in provider he
 
 test("WhatsApp Lab keeps exact Homes coordinates out of the sanitized inspector payload", async (context) => {
   const lab = await startWhatsAppLab({
-    databaseUrl: "postgresql://neo:neo@127.0.0.1:5432/neo_lab_location_privacy",
+    databaseUrl: labDatabaseUrl("neo_lab_location_privacy"),
     appPort: 4308,
     port: 4309,
   });
@@ -344,7 +354,7 @@ test("WhatsApp Lab keeps exact Homes coordinates out of the sanitized inspector 
 
 test("WhatsApp Lab exercises every seller product input through the real runtime and exposes only draft completeness", async (context) => {
   const lab = await startWhatsAppLab({
-    databaseUrl: "postgresql://neo:neo@127.0.0.1:5432/neo_lab_product_creation",
+    databaseUrl: labDatabaseUrl("neo_lab_product_creation"),
     appPort: 4316,
     port: 4317,
   });

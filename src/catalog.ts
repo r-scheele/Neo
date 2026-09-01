@@ -326,14 +326,14 @@ export async function getProductVariant(db: AppDatabase, id: string): Promise<Pr
   return mapVariant(row);
 }
 
-export async function searchPublishedProducts(db: AppDatabase, query: string, limit = 3): Promise<CatalogueSearchResult[]> {
-  return await searchPublishedProductsWithOptions(db, query, { limit });
+export async function searchPublishedProducts(db: AppDatabase, query: string, limit = 3, now?: string): Promise<CatalogueSearchResult[]> {
+  return await searchPublishedProductsWithOptions(db, query, { limit, now });
 }
 
 export async function searchPublishedProductsWithOptions(
   db: AppDatabase,
   query: string,
-  options: { filters?: CatalogueSearchFilterOverrides; limit?: number } = {},
+  options: { filters?: CatalogueSearchFilterOverrides; limit?: number; now?: string } = {},
 ): Promise<CatalogueSearchResult[]> {
   const intent = searchIntent(query, options.filters);
 
@@ -368,9 +368,23 @@ export async function searchPublishedProductsWithOptions(
        INNER JOIN product_variants ON product_variants.product_id = products.id
        INNER JOIN stores ON stores.id = products.store_id
        INNER JOIN merchants ON merchants.id = stores.merchant_id
+       LEFT JOIN merchant_system_variant_projections ON merchant_system_variant_projections.neo_variant_id = product_variants.id
+       LEFT JOIN merchant_system_product_projections ON merchant_system_product_projections.id = merchant_system_variant_projections.product_projection_id
+       LEFT JOIN merchant_system_connections ON merchant_system_connections.id = merchant_system_variant_projections.connection_id
        WHERE products.status = 'published'
          AND product_variants.status = 'active'
-         AND product_variants.quantity_available > product_variants.reserved_quantity`,
+         AND product_variants.quantity_available > product_variants.reserved_quantity
+         AND (
+           merchant_system_variant_projections.id IS NULL OR (
+             merchant_system_variant_projections.availability = 'available'
+             AND merchant_system_variant_projections.fresh_until::timestamptz >= $1::timestamptz
+             AND merchant_system_product_projections.availability = 'available'
+             AND merchant_system_product_projections.fresh_until::timestamptz >= $1::timestamptz
+             AND merchant_system_connections.status = 'connected'
+             AND merchant_system_connections.provider_state <> 'disabled'
+           )
+         )`,
+      [options.now ?? new Date().toISOString()],
     );
 
   const ranked = rows
@@ -398,7 +412,7 @@ export async function searchPublishedProductsWithOptions(
   return options.limit === undefined ? results : results.slice(0, Math.max(0, options.limit));
 }
 
-export async function publishedCatalogueVariant(db: AppDatabase, variantId: string): Promise<CatalogueSearchResult | undefined> {
+export async function publishedCatalogueVariant(db: AppDatabase, variantId: string, now?: string): Promise<CatalogueSearchResult | undefined> {
   const row = await db.queryOne<ProductSearchRow>(
       `SELECT
         products.*,
@@ -425,11 +439,24 @@ export async function publishedCatalogueVariant(db: AppDatabase, variantId: stri
        INNER JOIN product_variants ON product_variants.product_id = products.id
        INNER JOIN stores ON stores.id = products.store_id
        INNER JOIN merchants ON merchants.id = stores.merchant_id
+       LEFT JOIN merchant_system_variant_projections ON merchant_system_variant_projections.neo_variant_id = product_variants.id
+       LEFT JOIN merchant_system_product_projections ON merchant_system_product_projections.id = merchant_system_variant_projections.product_projection_id
+       LEFT JOIN merchant_system_connections ON merchant_system_connections.id = merchant_system_variant_projections.connection_id
        WHERE product_variants.id = $1
          AND products.status = 'published'
          AND product_variants.status = 'active'
-         AND product_variants.quantity_available > product_variants.reserved_quantity`,
-      [required(variantId, "Product variant id")],
+         AND product_variants.quantity_available > product_variants.reserved_quantity
+         AND (
+           merchant_system_variant_projections.id IS NULL OR (
+             merchant_system_variant_projections.availability = 'available'
+             AND merchant_system_variant_projections.fresh_until::timestamptz >= $2::timestamptz
+             AND merchant_system_product_projections.availability = 'available'
+             AND merchant_system_product_projections.fresh_until::timestamptz >= $2::timestamptz
+             AND merchant_system_connections.status = 'connected'
+             AND merchant_system_connections.provider_state <> 'disabled'
+           )
+         )`,
+      [required(variantId, "Product variant id"), now ?? new Date().toISOString()],
     );
 
   return row ? mapSearchResult(row) : undefined;
@@ -959,6 +986,7 @@ async function storefrontBySlug(db: AppDatabase, storeSlug: string): Promise<Omi
 }
 
 async function publicProductsForStore(db: AppDatabase, storeId: string): Promise<CatalogueSearchResult[]> {
+  const now = new Date().toISOString();
   const rows = await db.query<ProductSearchRow>(
     `SELECT
         products.*,
@@ -985,12 +1013,25 @@ async function publicProductsForStore(db: AppDatabase, storeId: string): Promise
        INNER JOIN product_variants ON product_variants.product_id = products.id
        INNER JOIN stores ON stores.id = products.store_id
        INNER JOIN merchants ON merchants.id = stores.merchant_id
+       LEFT JOIN merchant_system_variant_projections ON merchant_system_variant_projections.neo_variant_id = product_variants.id
+       LEFT JOIN merchant_system_product_projections ON merchant_system_product_projections.id = merchant_system_variant_projections.product_projection_id
+       LEFT JOIN merchant_system_connections ON merchant_system_connections.id = merchant_system_variant_projections.connection_id
        WHERE products.store_id = $1
          AND products.status = 'published'
          AND product_variants.status = 'active'
          AND product_variants.quantity_available > product_variants.reserved_quantity
+         AND (
+           merchant_system_variant_projections.id IS NULL OR (
+             merchant_system_variant_projections.availability = 'available'
+             AND merchant_system_variant_projections.fresh_until::timestamptz >= $2::timestamptz
+             AND merchant_system_product_projections.availability = 'available'
+             AND merchant_system_product_projections.fresh_until::timestamptz >= $2::timestamptz
+             AND merchant_system_connections.status = 'connected'
+             AND merchant_system_connections.provider_state <> 'disabled'
+           )
+         )
        ORDER BY products.updated_at DESC, product_variants.price ASC`,
-    [storeId],
+    [storeId, now],
   );
   const byProduct = new Map<string, ProductSearchRow>();
 

@@ -78,6 +78,7 @@ These are diagnostic checks, not release evidence. A WhatsApp release is eligibl
 | `src/whatsapp-routing.ts` | Exact Meta business-account and phone-number routing into registered verticals |
 | `src/web.ts` | Public and protected server-rendered web surfaces |
 | `src/provider-runtime.ts` | Verified callback receipt and durable provider dispatch |
+| `src/merchant-system-connectors.ts` | Capability-specific, default-off merchant-system connections, projections, reads, confirmed writes, and reconciliation |
 | `src/catalog.ts`, `src/orders.ts`, `src/payments.ts`, `src/shipments.ts` | Deterministic commerce authorities |
 | `src/finance/` | Settlement policy, immutable ledger, and reconciliation |
 | `db/migrations/` | Forward-only PostgreSQL schema and invariants |

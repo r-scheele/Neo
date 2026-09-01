@@ -499,6 +499,11 @@ const providerHandler: PrivacyDomainHandler = {
        UNION ALL
        SELECT scc.provider, 'seller_catalogue' AS source
        FROM seller_catalog_connections scc WHERE scc.authorized_by_user_id = $1
+       UNION ALL
+       SELECT msc.provider_id AS provider, 'merchant_system' AS source
+       FROM merchant_system_connections msc
+       JOIN merchants merchant ON merchant.id = msc.merchant_id
+       WHERE merchant.owner_user_id = $1
        ORDER BY provider, source`,
       [subject.userId, subject.phoneNumber],
     );
@@ -535,6 +540,67 @@ const providerHandler: PrivacyDomainHandler = {
           [context.now, context.subject.userId],
         );
       }
+      await db.execute(
+        `UPDATE products SET status = 'hidden', updated_at = $1 WHERE id IN (
+           SELECT product.neo_product_id FROM merchant_system_product_projections product
+           JOIN merchant_system_connections connection ON connection.id = product.connection_id
+           JOIN merchants merchant ON merchant.id = connection.merchant_id
+           WHERE merchant.owner_user_id = $2 AND connection.provider_id = $3
+         )`,
+        [context.now, context.subject.userId, context.task.provider],
+      );
+      await db.execute(
+        `UPDATE product_variants SET status = 'inactive', quantity_available = 0, reserved_quantity = 0, updated_at = $1 WHERE id IN (
+           SELECT variant.neo_variant_id FROM merchant_system_variant_projections variant
+           JOIN merchant_system_connections connection ON connection.id = variant.connection_id
+           JOIN merchants merchant ON merchant.id = connection.merchant_id
+           WHERE merchant.owner_user_id = $2 AND connection.provider_id = $3
+         )`,
+        [context.now, context.subject.userId, context.task.provider],
+      );
+      await db.execute(
+        `DELETE FROM merchant_system_variant_projections WHERE merchant_id IN (
+           SELECT id FROM merchants WHERE owner_user_id = $1
+         ) AND connection_id IN (
+           SELECT id FROM merchant_system_connections WHERE provider_id = $2
+         )`,
+        [context.subject.userId, context.task.provider],
+      );
+      await db.execute(
+        `DELETE FROM merchant_system_product_projections WHERE merchant_id IN (
+           SELECT id FROM merchants WHERE owner_user_id = $1
+         ) AND connection_id IN (
+           SELECT id FROM merchant_system_connections WHERE provider_id = $2
+         )`,
+        [context.subject.userId, context.task.provider],
+      );
+      await db.execute(
+        `DELETE FROM merchant_system_customer_projections WHERE merchant_id IN (
+           SELECT id FROM merchants WHERE owner_user_id = $1
+         ) AND connection_id IN (
+           SELECT id FROM merchant_system_connections WHERE provider_id = $2
+         )`,
+        [context.subject.userId, context.task.provider],
+      );
+      await db.execute(
+        `DELETE FROM merchant_system_order_projections WHERE merchant_id IN (
+           SELECT id FROM merchants WHERE owner_user_id = $1
+         ) AND connection_id IN (
+           SELECT id FROM merchant_system_connections WHERE provider_id = $2
+         )`,
+        [context.subject.userId, context.task.provider],
+      );
+      await db.execute(
+        `UPDATE merchant_system_connections
+         SET status = 'revoked', provider_state = 'disabled', reads_enabled = FALSE,
+             sync_enabled = FALSE, writes_enabled = FALSE, credential_secret_ref = NULL,
+             external_account_id = 'deleted:' || id, sync_cursor = NULL, last_failure_code = NULL,
+             revoked_at = COALESCE(revoked_at, $1), updated_at = $2
+         WHERE provider_id = $3 AND merchant_id IN (
+           SELECT id FROM merchants WHERE owner_user_id = $4
+         )`,
+        [context.now, context.now, context.task.provider, context.subject.userId],
+      );
       return;
     }
     if (await activeLegalHold(db, context.subject.requestId, "provider_records", context.task.provider ?? "", context.now)) return;
@@ -561,6 +627,21 @@ const providerHandler: PrivacyDomainHandler = {
       );
       if (Number(row?.count ?? 0) > 0) return { fulfilled: false, reasonCode: "postcondition_failed" };
     }
+    const merchantSystem = await db.queryOne<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM merchant_system_connections connection
+       JOIN merchants merchant ON merchant.id = connection.merchant_id
+       WHERE merchant.owner_user_id = $1 AND connection.provider_id = $2 AND (
+         connection.status <> 'revoked' OR connection.provider_state <> 'disabled'
+         OR connection.reads_enabled = TRUE OR connection.sync_enabled = TRUE OR connection.writes_enabled = TRUE
+         OR connection.credential_secret_ref IS NOT NULL OR connection.external_account_id NOT LIKE 'deleted:%'
+         OR EXISTS (SELECT 1 FROM merchant_system_product_projections product WHERE product.connection_id = connection.id)
+         OR EXISTS (SELECT 1 FROM merchant_system_variant_projections variant WHERE variant.connection_id = connection.id)
+         OR EXISTS (SELECT 1 FROM merchant_system_customer_projections customer WHERE customer.connection_id = connection.id)
+         OR EXISTS (SELECT 1 FROM merchant_system_order_projections orders WHERE orders.connection_id = connection.id)
+       )`,
+      [context.subject.userId, context.task.provider],
+    );
+    if (Number(merchantSystem?.count ?? 0) > 0) return { fulfilled: false, reasonCode: "postcondition_failed" };
     return { fulfilled: true, reasonCode: "handler_complete" };
   },
 };

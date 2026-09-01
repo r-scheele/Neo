@@ -24,6 +24,13 @@ export type SellerAttentionItem = {
   href: string;
   occurredAt: string;
   readOnly: true;
+  providerSource?: {
+    providerId: string;
+    externalAccountId: string;
+    externalEntityId: string;
+    observedAt: string;
+    freshUntil: string;
+  };
 };
 
 export type SellerAttentionSummary = {
