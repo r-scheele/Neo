@@ -36,6 +36,8 @@ export type RuntimeEnv = {
   ASSISTANT_GROUNDED_RESPONSE_ENABLED?: boolean;
   WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED?: boolean;
   SELLER_CATALOG_IMPORT_ENABLED?: boolean;
+  COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED?: boolean;
+  COMMERCE_EXTERNAL_SUPPLY_COMPARISON_ENABLED?: boolean;
   HOMES_ENABLED?: boolean;
   HOMES_SUPPLY_ENABLED?: boolean;
   HOMES_DEMAND_ENABLED?: boolean;
@@ -268,6 +270,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const assistantGroundedResponseEnabled = readBoolean(source.ASSISTANT_GROUNDED_RESPONSE_ENABLED, false, "ASSISTANT_GROUNDED_RESPONSE_ENABLED", issues);
   const whatsappBuyerCheckoutFlowEnabled = readBoolean(source.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED, false, "WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED", issues);
   const sellerCatalogImportEnabled = readBoolean(source.SELLER_CATALOG_IMPORT_ENABLED, false, "SELLER_CATALOG_IMPORT_ENABLED", issues);
+  const commerceExternalSupplyRoutingEnabled = readBoolean(source.COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED, false, "COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED", issues);
+  const commerceExternalSupplyComparisonEnabled = readBoolean(source.COMMERCE_EXTERNAL_SUPPLY_COMPARISON_ENABLED, false, "COMMERCE_EXTERNAL_SUPPLY_COMPARISON_ENABLED", issues);
   const homesEnabled = readBoolean(source.HOMES_ENABLED, false, "HOMES_ENABLED", issues);
   const homesSupplyEnabled = readBoolean(source.HOMES_SUPPLY_ENABLED, false, "HOMES_SUPPLY_ENABLED", issues);
   const homesDemandEnabled = readBoolean(source.HOMES_DEMAND_ENABLED, false, "HOMES_DEMAND_ENABLED", issues);
@@ -331,6 +335,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     ASSISTANT_GROUNDED_RESPONSE_ENABLED: assistantGroundedResponseEnabled,
     WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED: whatsappBuyerCheckoutFlowEnabled,
     SELLER_CATALOG_IMPORT_ENABLED: sellerCatalogImportEnabled,
+    COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED: commerceExternalSupplyRoutingEnabled,
+    COMMERCE_EXTERNAL_SUPPLY_COMPARISON_ENABLED: commerceExternalSupplyComparisonEnabled,
     HOMES_ENABLED: homesEnabled,
     HOMES_SUPPLY_ENABLED: homesSupplyEnabled,
     HOMES_DEMAND_ENABLED: homesDemandEnabled,
@@ -393,6 +399,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     if (!env.META_APP_SECRET) issues.push("SELLER_CATALOG_IMPORT_ENABLED requires META_APP_SECRET.");
     if (!env.META_EMBEDDED_SIGNUP_CONFIG_ID) issues.push("SELLER_CATALOG_IMPORT_ENABLED requires META_EMBEDDED_SIGNUP_CONFIG_ID.");
     if (!env.AUTH_SESSION_SECRET) issues.push("SELLER_CATALOG_IMPORT_ENABLED requires AUTH_SESSION_SECRET.");
+  }
+  if (env.COMMERCE_EXTERNAL_SUPPLY_COMPARISON_ENABLED && !env.COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED) {
+    issues.push("COMMERCE_EXTERNAL_SUPPLY_COMPARISON_ENABLED requires COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED.");
   }
 
   validateHomesEnvironment(env, issues);

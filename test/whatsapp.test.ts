@@ -58,6 +58,7 @@ import {
 import { reviewPendingConversations } from "../src/conversation-review";
 import { conversationActionReplayResultDigest, createConversationReplayEnvelope, loadConversationReplayTrace } from "../src/conversation-replay";
 import { reexecuteConversationReplayTrace } from "../src/conversation-replay-runtime";
+import { createCommerceSupplyOrchestrator, createExternalFixtureProvider, externalCheckoutDestination, type CommerceSupplyOffer, type CommerceSupplyOrchestrator } from "../src/commerce-supply";
 
 const ACTION_REPLAY_ATTESTATION_KEY = "test-action-replay-attestation-key";
 
@@ -8200,6 +8201,156 @@ test("shared WhatsApp location is bound to the signed delivery Flow and persiste
   });
 });
 
+test("buyer discovery offers only a current fixture external result when Neo has no stock, then records a transparent provider handoff", async () => {
+  await withWhatsAppDb(async (db) => {
+    const now = "2026-08-12T10:00:00.000Z";
+    const fixture: CommerceSupplyOffer = {
+      providerId: "external-fixture",
+      providerKind: "external_fixture",
+      providerLabel: "External supplier (fixture)",
+      externalProductId: "airpods-pro-2-usbc",
+      canonicalKey: "apple-airpods-pro-2-usbc",
+      title: "Apple AirPods Pro 2 USB-C",
+      attributes: { connector: "USB-C", generation: "2" },
+      price: 335_000_00,
+      currency: "NGN",
+      availability: "listed",
+      availabilityConfidence: 0.74,
+      matchConfidence: 0.96,
+      deliveryDays: { minimum: 2, maximum: 4 },
+      checkoutRoute: { type: "external_deep_link", url: "https://external-supply.fixture.test/airpods-pro-2-usbc" },
+      fetchedAt: now,
+      expiresAt: "2030-01-01T00:00:00.000Z",
+    };
+    const supplyOrchestrator = createCommerceSupplyOrchestrator({ providers: [createExternalFixtureProvider([fixture])] });
+    const planner = (selectionIndex = 0): ConversationPlanner => ({
+      name: "external-supply-planner",
+      plan() {
+        return {
+          intent: "buyer_discovery",
+          roleContext: "buyer",
+          confidence: 0.99,
+          replyMode: "list",
+          action: "none",
+          selectionIndex,
+          needsClarification: false,
+          clarificationQuestion: "",
+          language: "en-NG",
+          reason: selectionIndex ? "select the current option" : "find AirPods Pro 2 USB-C",
+          intents: [{ type: selectionIndex ? "select_product" : "search_products", confidence: 0.99 }],
+          extractedEntities: selectionIndex ? {} : { productQuery: "AirPods Pro 2 USB-C" },
+          proposedStateChanges: [],
+          requiredTools: selectionIndex ? [] : ["search_products"],
+          missingInformation: [],
+          requiresConfirmation: false,
+          confirmationProvided: false,
+          responsePlan: "Use only current provider results.",
+        };
+      },
+    });
+    const phone = "+2348022222423";
+    const search = await ingestMockWhatsApp(db, "external-supply-search", "Find AirPods Pro 2 USB-C", phone, {
+      appUrl: "https://shop.withneo.app",
+      conversationPlanner: planner(),
+      supplyOrchestrator,
+      assistantGroundedResponseEnabled: true,
+    });
+
+    assert.equal(search.session.state, "buyer_external_supply_results");
+    assert.match(search.outboundMessage?.body ?? "", /couldn't find a current Neo seller option/i);
+    assert.match(search.outboundMessage?.body ?? "", /continue on the provider's checkout/i);
+    const options = (search.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id?: string; description?: string }> }> } }).interactive;
+    assert.equal(options?.type, "list");
+    assert.deepEqual(options?.sections?.[0]?.rows?.map((row) => row.id), ["1"]);
+    assert.match(options?.sections?.[0]?.rows?.[0]?.description ?? "", /External supplier/);
+    const demand = await db.queryOne<{ id: string; native_supply_available: number; external_supply_available: number; outcome: string }>(
+      "SELECT id, native_supply_available, external_supply_available, outcome FROM commerce_demand_ledger_entries",
+    );
+    assert.deepEqual({ native: demand?.native_supply_available, external: demand?.external_supply_available, outcome: demand?.outcome }, { native: 0, external: 1, outcome: "options_shown" });
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM commerce_supply_offers WHERE demand_ledger_entry_id = $1", [demand?.id]))?.count, 1);
+
+    const selected = await ingestMockWhatsApp(db, "external-supply-select", "1", phone, {
+      appUrl: "https://shop.withneo.app",
+      conversationPlanner: planner(1),
+      supplyOrchestrator,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(selected.session.state, "buyer_external_checkout_ready");
+    assert.match(selected.outboundMessage?.body ?? "", /Neo has not created an order, taken payment, or confirmed availability/i);
+    const cta = (selected.outboundMessage?.rawPayload as { interactive?: { type?: string; url?: string } }).interactive;
+    assert.equal(cta?.type, "cta_url");
+    assert.match(cta?.url ?? "", /^https:\/\/shop\.withneo\.app\/r\/external\//);
+    const eventId = new URL(cta!.url!).pathname.split("/").at(-1)!;
+    assert.equal(await externalCheckoutDestination(db, eventId, "2026-08-12T10:01:00.000Z"), fixture.checkoutRoute.type === "external_deep_link" ? fixture.checkoutRoute.url : undefined);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM commerce_external_checkout_events WHERE id = $1", [eventId]))?.status, "clicked");
+    assert.deepEqual(await db.queryOne<{ orders: number; payments: number; carts: number }>(
+      "SELECT (SELECT COUNT(*) FROM orders) AS orders, (SELECT COUNT(*) FROM payments) AS payments, (SELECT COUNT(*) FROM carts) AS carts",
+    ), { orders: 0, payments: 0, carts: 0 });
+  });
+});
+
+test("controlled supply comparison keeps Neo checkout and provider checkout as separate choices", async () => {
+  await withWhatsAppDb(async (db) => {
+    const owner = await createUser(db, { phoneNumber: "+2348047222424", roles: ["merchant_owner"] });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Neo Audio", category: "gadgets", whatsappNumber: owner.phoneNumber, status: "active" });
+    const store = await createStore(db, { merchantId: merchant.id, name: "Neo Audio", slug: "neo-audio-supply-comparison", status: "active" });
+    const product = await createProduct(db, { storeId: store.id, title: "Apple AirPods Pro 2 USB-C", category: "gadgets", basePrice: 339_000_00 });
+    await createProductVariant(db, { productId: product.id, sku: "NEO-AIRPODS-2", name: "Default", price: 339_000_00, initialStock: 2 });
+    await publishProduct(db, product.id);
+    const fixture: CommerceSupplyOffer = {
+      providerId: "external-fixture",
+      providerKind: "external_fixture",
+      providerLabel: "External supplier (fixture)",
+      externalProductId: "airpods-pro-2-usbc-comparison",
+      canonicalKey: "apple-airpods-pro-2-usbc",
+      title: "Apple AirPods Pro 2 USB-C",
+      attributes: { connector: "USB-C" },
+      price: 335_000_00,
+      currency: "NGN",
+      availability: "listed",
+      availabilityConfidence: 0.74,
+      matchConfidence: 0.96,
+      checkoutRoute: { type: "external_deep_link", url: "https://external-supply.fixture.test/airpods-pro-2-usbc" },
+      fetchedAt: "2026-08-12T10:00:00.000Z",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+    };
+    const supplyOrchestrator = createCommerceSupplyOrchestrator({ providers: [createExternalFixtureProvider([fixture])] });
+    const planner = (selectionIndex = 0): ConversationPlanner => ({
+      name: "supply-comparison-planner",
+      plan() {
+        return {
+          intent: "buyer_discovery", roleContext: "buyer", confidence: 0.99, replyMode: "list", action: "none", selectionIndex,
+          needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "compare current options",
+          intents: [{ type: selectionIndex ? "select_product" : "search_products", confidence: 0.99 }],
+          extractedEntities: selectionIndex ? {} : { productQuery: "AirPods Pro 2 USB-C" }, proposedStateChanges: [],
+          requiredTools: selectionIndex ? [] : ["search_products"], missingInformation: [], requiresConfirmation: false,
+          confirmationProvided: false, responsePlan: "Keep Neo checkout and external checkout separate.",
+        };
+      },
+    });
+    const phone = "+2348022222424";
+    const comparison = await ingestMockWhatsApp(db, "supply-comparison-search", "Compare AirPods Pro 2 USB-C", phone, {
+      appUrl: "https://shop.withneo.app", conversationPlanner: planner(), supplyOrchestrator, supplyComparisonEnabled: true,
+    });
+    const options = (comparison.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ title?: string; rows?: Array<{ id?: string; description?: string }> }> } }).interactive;
+
+    assert.equal(comparison.session.state, "buyer_supply_comparison_results");
+    assert.equal(((comparison.session.metadata as { buyerDiscovery?: { recommendations?: unknown[]; externalRecommendations?: unknown[] } }).buyerDiscovery?.recommendations ?? []).length, 1);
+    assert.equal(((comparison.session.metadata as { buyerDiscovery?: { externalRecommendations?: unknown[] } }).buyerDiscovery?.externalRecommendations ?? []).length, 1);
+    assert.match(comparison.outboundMessage?.body ?? "", /Neo checkout applies only to Neo seller options/i);
+    assert.deepEqual(options?.sections?.map((section) => section.title), ["Neo sellers", "External checkout"]);
+    assert.deepEqual(options?.sections?.flatMap((section) => section.rows?.map((row) => row.id) ?? []), ["1", "2"]);
+    assert.match(options?.sections?.[1]?.rows?.[0]?.description ?? "", /External supplier/);
+
+    const selected = await ingestMockWhatsApp(db, "supply-comparison-external", "2", phone, {
+      appUrl: "https://shop.withneo.app", conversationPlanner: planner(2), supplyOrchestrator, supplyComparisonEnabled: true,
+    });
+    assert.equal(selected.session.state, "buyer_external_checkout_ready");
+    assert.match(selected.outboundMessage?.body ?? "", /complete checkout with the provider/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+  });
+});
+
 async function assertWhatsAppProviderContract(provider: WhatsAppProvider): Promise<void> {
   const rawBody = mockInboundBody({ eventId: "wa-event-contract", providerMessageId: "wa-message-contract", body: "Register my shop" });
   const event = provider.parseInboundWebhook(rawBody);
@@ -8248,6 +8399,8 @@ async function ingestMockWhatsApp(
     forwarded?: boolean;
     referredProduct?: { catalogId: string; retailerId: string };
     retentionPostPurchaseEnabled?: boolean;
+    supplyOrchestrator?: CommerceSupplyOrchestrator;
+    supplyComparisonEnabled?: boolean;
   } = {},
 ) {
   const rawBody = mockInboundBody({
@@ -8278,6 +8431,8 @@ async function ingestMockWhatsApp(
     buyerCheckoutFlowEnabled: options.buyerCheckoutFlowEnabled,
     sellerCatalogImportEnabled: options.sellerCatalogImportEnabled,
     retentionPostPurchaseEnabled: options.retentionPostPurchaseEnabled,
+    supplyOrchestrator: options.supplyOrchestrator,
+    supplyComparisonEnabled: options.supplyComparisonEnabled,
     rawBody,
     signature: createMockWhatsAppSignature(rawBody),
   });

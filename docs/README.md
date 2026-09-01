@@ -17,6 +17,7 @@ These documents define what a person should experience:
 - [Neo Homes product strategy](NEO_HOMES_PRODUCT_STRATEGY.md): the four-job Homes MVP, WhatsApp/location/media rules, urgency-based monetisation, metrics, and explicit non-goals.
 - [Outcome messaging](NEO_OUTCOME_MESSAGING.md): what Neo may claim publicly.
 - [Retention contract](NEO_RETENTION_PLAN.md): guarded post-purchase, reorder, saved-intent, and personalisation rules.
+- [Hybrid supply routing](NEO_HYBRID_SUPPLY_ROUTING.md): native-first discovery, the explicitly limited external-provider handoff, demand evidence, and provider-approval boundary.
 - [Brand system](NEO_BRAND_SYSTEM.md): parent/product identity map, approved assets, Meta account boundary, and review checklist.
 - [Merchant-system connectors](MERCHANT_SYSTEM_CONNECTORS.md): authority, projection, synchronization, action-safety, and Fisco API-gap contracts.
 

@@ -5,6 +5,7 @@ import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPo
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "./commerce-conversation-domain";
 import type { AppDatabase } from "./db";
 import type { AppEnv } from "./env";
+import type { CommerceSupplyOrchestrator } from "./commerce-supply";
 import { HOMES_DOMAIN_MODULE } from "./verticals/homes/homes-domain";
 import { processHomesConversation } from "./verticals/homes/homes-conversation";
 import { deliverHomesDomainNotification, type HomesDomainNotificationCommandPayload } from "./verticals/homes/homes-matching";
@@ -89,6 +90,8 @@ export type RuntimeWorkerDependencies = {
   retentionSavedIntentsEnabled?: boolean;
   retentionAlertsEnabled?: boolean;
   retentionPersonalizationEnabled?: boolean;
+  supplyOrchestrator?: CommerceSupplyOrchestrator;
+  supplyComparisonEnabled?: boolean;
   closedBeta?: ClosedBetaPolicy;
   homesEnabled?: boolean;
   homesSupplyEnabled?: boolean;
@@ -533,6 +536,8 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         retentionSavedIntentsEnabled: dependencies.retentionSavedIntentsEnabled,
         retentionAlertsEnabled: dependencies.retentionAlertsEnabled,
         retentionPersonalizationEnabled: dependencies.retentionPersonalizationEnabled,
+        supplyOrchestrator: dependencies.supplyOrchestrator,
+        supplyComparisonEnabled: dependencies.supplyComparisonEnabled,
         inboxEvent: {
           id: event.id,
           tenantId: event.tenantId,

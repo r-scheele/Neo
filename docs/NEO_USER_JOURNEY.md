@@ -47,8 +47,10 @@ This journey is implemented for the dedicated Homes route. Its explicit open-con
 - **Best response display:** Send one Meta multi-product list containing the best 3–5 products with catalogue images. Every opened product card must show `Sold by {seller}` at the start of its visible description; do not rely on Meta's brand field alone. Add `Show more` for the rest. Open the buyer Flow only when filters or comparison are needed. Never send several separate images before the list.
 - **What the buyer sees:** Product options with image, price, seller, stock, location, and useful trust details
 - **How the buyer interacts:** Scroll or open the product list, select one item or up to three to compare, or edit filters
-- **Recommended writing:** **Results:** “Here are the best current matches.” **No stock:** “I couldn’t find ‘Fitbit Air’ in stock right now.”
+- **Recommended writing:** **Results:** “Here are the best current matches.” **No stock:** “I couldn’t find ‘Fitbit Air’ in stock right now.” **Reviewed external fallback:** “I couldn’t find a current Neo seller option. This is a currently listed option from {provider}; you’ll complete checkout with that provider.”
 - **Primary action:** `View options`, `Change filters`, or `Browse categories`
+
+When the default-off hybrid-supply route is enabled and the native catalogue has no current match, Neo may show a separate external-provider list. It labels the provider, listing price, freshness, and only a provider-supplied delivery estimate; it never describes the result as Neo stock. Choosing it opens a provider checkout CTA with the explicit statement that Neo has not created an order, taken payment, or confirmed availability. The separately default-off comparison variant keeps `Neo sellers` and `External checkout` in different sections: only a Neo seller choice enters the Neo cart and checkout path.
 
 ## 4. Inspect an offer
 

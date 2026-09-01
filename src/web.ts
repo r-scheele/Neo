@@ -74,6 +74,7 @@ import {
   type SellerCustomerSegment,
   type SellerFollowUpTemplate,
 } from "./customers";
+import { externalCheckoutDestination } from "./commerce-supply";
 import type { AppDatabase } from "./db";
 import { documentationPath, documentationResponseForPath } from "./documentation";
 import { isLegacyCommerceHostname, neoBrand, neoBrandForHostname, type NeoBrandHostnames } from "./brand";
@@ -487,6 +488,13 @@ export async function webResponseForRequest(
 
   if (parts[0] === "creator") {
     return creatorWebResponse(db, env, method, parts, url, textBody, request);
+  }
+
+  if (parts[0] === "r" && parts[1] === "external" && parts.length === 3 && method === "GET") {
+    const destination = await externalCheckoutDestination(db, parts[2] ?? "");
+    return destination
+      ? redirectResponse(destination, { "X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store" })
+      : notFoundResponse("That external checkout link is no longer current. Return to Neo to search again.");
   }
 
   if (parts[0] === "r" && parts.length === 2 && method === "GET") {
@@ -2394,6 +2402,13 @@ export function renderAdminStepUpSentPage(_env: RuntimeEnv, _phoneNumber: string
 }
 
 export function renderAdminDashboardPage(page: AdminDashboardPage, session: AdminSessionContext): string {
+  const supplyOpportunities = page.supply.sellerOpportunities.length
+    ? page.supply.sellerOpportunities.map((opportunity) => `
+      <article class="seller-panel seller-order-card">
+        <div class="section-head"><div><h3>${escapeHtml(opportunity.category)}</h3><p>${opportunity.monthlyRequests} requests · ${opportunity.unfulfilled} unfulfilled · ${opportunity.externallyFulfilled} external-option signals</p></div><strong>${formatNairaSymbol(opportunity.estimatedGmv)}</strong></div>
+      </article>
+    `).join("")
+    : `<p class="empty">No supply-demand evidence in the last ${page.supply.windowDays} days.</p>`;
   return pageShell(
     "Neo operations admin",
     `
@@ -2422,6 +2437,18 @@ export function renderAdminDashboardPage(page: AdminDashboardPage, session: Admi
             ${sellerMetric("Shipments", String(page.counts.shipments))}
             ${sellerMetric("Audit logs", String(page.counts.auditLogs))}
           </section>
+          <section class="seller-panel">
+            <div class="section-head"><div><h2>Hybrid supply signals</h2><p>Last ${page.supply.windowDays} days. External clicks are handoffs, not completed provider orders.</p></div></div>
+            <section class="seller-metrics" aria-label="Hybrid supply totals">
+              ${sellerMetric("Searches", String(page.supply.searches))}
+              ${sellerMetric("Native matches", String(page.supply.nativeMatches))}
+              ${sellerMetric("External options", String(page.supply.externalOptions))}
+              ${sellerMetric("External click-outs", String(page.supply.externalCheckoutClicks))}
+              ${sellerMetric("Provider orders", "Not reported")}
+              ${sellerMetric("Revenue lift", "Not measured")}
+            </section>
+          </section>
+          <section class="seller-panel"><div class="section-head"><div><h2>Seller opportunities</h2><p>Demand evidence for supply expansion; it does not prove an external purchase.</p></div></div>${supplyOpportunities}</section>
           ${adminSection("Merchants", page.merchants.map(adminMerchantCard), "No merchants match this search.")}
           ${adminSection("Orders", page.orders.map(adminOrderCard), "No orders match this search.")}
           ${adminSection("Payments", page.payments.map(adminPaymentCard), "No payments match this search.")}

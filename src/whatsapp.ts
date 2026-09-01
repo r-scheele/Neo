@@ -14,6 +14,13 @@ import {
   type ProductVariantRecord,
 } from "./catalog";
 import {
+  createExternalCheckoutRoute,
+  recordCommerceSupplySearch,
+  selectExternalSupplyOffer,
+  type CommerceSupplyOrchestrator,
+  type PersistedCommerceSupplyOffer,
+} from "./commerce-supply";
+import {
   addUserRole,
   addressForUser,
   createAddress,
@@ -365,6 +372,8 @@ type BuyerDiscoveryMetadata = {
   step: "results" | "selected" | "address" | "payment" | "confirm" | "ordered" | "paid";
   query?: string;
   recommendations?: BuyerRecommendation[];
+  externalRecommendations?: ExternalBuyerRecommendation[];
+  supplyDemandLedgerId?: string;
   selectedProductId?: string;
   selectedVariantId?: string;
   orderId?: string;
@@ -493,6 +502,17 @@ export type BuyerRecommendation = {
   imageUrl?: string;
   whySuggested?: string;
   forgettableSavedIntentIds?: string[];
+};
+
+export type ExternalBuyerRecommendation = {
+  supplyOfferId: string;
+  providerLabel: string;
+  title: string;
+  attributes: Record<string, string>;
+  price: number;
+  availability: "listed" | "in_stock";
+  deliveryDays?: { minimum: number; maximum: number };
+  fetchedAt: string;
 };
 
 export type ChatSessionRecord = {
@@ -1307,6 +1327,8 @@ export async function ingestWhatsAppWebhook(
     retentionSavedIntentsEnabled?: boolean;
     retentionAlertsEnabled?: boolean;
     retentionPersonalizationEnabled?: boolean;
+    supplyOrchestrator?: CommerceSupplyOrchestrator;
+    supplyComparisonEnabled?: boolean;
     conversationReadPlanExecutor?: typeof executeConversationReadPlan;
     merchantSystemConnectorRegistry?: MerchantSystemConnectorRegistry;
     privacyChannelAdapter?: PrivacyDeletionChannelAdapter;
@@ -1646,7 +1668,13 @@ export async function ingestWhatsAppWebhook(
       || planningSession?.currentIntent === "buyer_discovery"
       || boundedRequest?.kind === "demonstrative"
       || (boundedRequest?.kind === "ordinal" && /\b(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\b/i.test(event.body ?? ""));
-    const candidateProductReference = boundedRequest && canUseBuyerReference
+    const supplySelectionIndex = buyerSelectionIndex(event.body, undefined);
+    const nativeRecommendationCount = activeMetadata.buyerDiscovery?.recommendations?.length ?? 0;
+    const externalRecommendationCount = activeMetadata.buyerDiscovery?.externalRecommendations?.length ?? 0;
+    const selectsCurrentExternalRecommendation = supplySelectionIndex !== undefined
+      && supplySelectionIndex > nativeRecommendationCount
+      && supplySelectionIndex <= nativeRecommendationCount + externalRecommendationCount;
+    const candidateProductReference = boundedRequest && canUseBuyerReference && !selectsCurrentExternalRecommendation
       ? await resolveBoundedBuyerProductReference(transaction, { chatSessionId: session.id, message: event.body, now })
       : undefined;
     const boundedProductReference = candidateProductReference?.outcomeId ? candidateProductReference : undefined;
@@ -2278,6 +2306,38 @@ export async function ingestWhatsAppWebhook(
           results: readPlan.catalogueResults,
           enabled: Boolean(input.retentionPersonalizationEnabled),
         });
+    const supplyQuery = isBuyerDiscovery ? buyerSearchQuery(event.body, commerceState) : undefined;
+    const recordedSupply = input.supplyOrchestrator && supplyQuery && readPlan.catalogueResults !== undefined
+      ? await recordCommerceSupplySearch(transaction, {
+          buyerId: user.id,
+          chatSessionId: session.id,
+          rawRequest: event.body ?? supplyQuery,
+          normalizedQuery: supplyQuery,
+          requirements: {
+            colour: commerceState.buyer.colour,
+            size: commerceState.buyer.size,
+            quantity: commerceState.buyer.quantity,
+            location: commerceState.buyer.location,
+            deliveryTiming: commerceState.buyer.deliveryTiming,
+            minimumPriceNaira: commerceState.buyer.minimumPriceNaira,
+            maximumPriceNaira: commerceState.buyer.maximumPriceNaira,
+          },
+          search: await input.supplyOrchestrator.search({
+            db: transaction,
+            query: supplyQuery,
+            nativeResults: readPlan.catalogueResults,
+            now,
+            includeExternalWhenNativeAvailable: input.supplyComparisonEnabled === true,
+          }),
+          now,
+        })
+      : undefined;
+    const plannedExternalRecommendations = recordedSupply && (!recordedSupply.demand.nativeSupplyAvailable || input.supplyComparisonEnabled === true)
+      ? recordedSupply.offers
+          .filter((offer) => offer.providerKind !== "neo_native_seller" && (offer.availability === "listed" || offer.availability === "in_stock"))
+          .slice(0, 3)
+          .map(externalBuyerRecommendation)
+      : undefined;
     if (buyerSavedCartRecoveryId && !readPlan.buyerSavedCartContext) boundedWorkflowRecovery = "cart";
     const completedToolExecutions: ConversationToolExecution[] = [];
     let actionReplayBinding: ConversationActionReplayBinding | undefined;
@@ -3342,6 +3402,8 @@ export async function ingestWhatsAppWebhook(
         selectionIndex: route.selectionIndex,
         commerceState,
         plannedRecommendations: plannedBuyerRecommendations,
+        plannedExternalRecommendations,
+        supplyDemandLedgerId: recordedSupply?.demand.id,
         plannedGroupDeals: readPlan.groupDealResults,
         deliveryQuoteBlocked: readPlan.results.some((result) => result.tool === "get_delivery_options" && result.status === "blocked"),
         structuredSearchRequested: conversationDecisionChangesSearch(decisionTrace),
@@ -3709,6 +3771,20 @@ export function rankBuyerRecommendations(results: CatalogueSearchResult[]): Buye
     merchantVerificationStatus: result.merchantVerificationStatus,
     imageUrl: optional(result.product.images[0]),
   }));
+}
+
+function externalBuyerRecommendation(offer: PersistedCommerceSupplyOffer): ExternalBuyerRecommendation {
+  if (offer.availability === "unavailable" || offer.availability === "unknown" || offer.providerKind === "neo_native_seller") throw new Error("External recommendation requires a current external offer.");
+  return {
+    supplyOfferId: offer.id,
+    providerLabel: offer.providerLabel,
+    title: offer.title,
+    attributes: offer.attributes,
+    price: offer.price,
+    availability: offer.availability,
+    ...(offer.deliveryDays ? { deliveryDays: offer.deliveryDays } : {}),
+    fetchedAt: offer.fetchedAt,
+  };
 }
 
 async function retentionAwareBuyerRecommendations(
@@ -4942,6 +5018,8 @@ async function advanceBuyerDiscovery(
     selectionIndex?: number;
     commerceState: CommerceSessionState;
     plannedRecommendations?: BuyerRecommendation[];
+    plannedExternalRecommendations?: ExternalBuyerRecommendation[];
+    supplyDemandLedgerId?: string;
     plannedGroupDeals?: GroupDealPage[];
     deliveryQuoteBlocked: boolean;
     structuredSearchRequested: boolean;
@@ -6522,6 +6600,59 @@ async function advanceBuyerDiscovery(
   const selectionIndex = buyerSelectionIndex(answer, input.selectionIndex);
 
   if (existing?.step === "results" && selectionIndex !== undefined) {
+    const nativeRecommendationCount = existing.recommendations?.length ?? 0;
+    const external = existing.externalRecommendations?.[selectionIndex - nativeRecommendationCount - 1];
+    if (external) {
+      try {
+        if (!existing.supplyDemandLedgerId || !input.appUrl) throw new Error("External checkout is not available right now. Search again for a fresh option.");
+        const offer = await selectExternalSupplyOffer(db, {
+          buyerId: input.user.id,
+          chatSessionId: input.session.id,
+          demandLedgerEntryId: existing.supplyDemandLedgerId,
+          supplyOfferId: external.supplyOfferId,
+          now: input.now,
+        });
+        const route = await createExternalCheckoutRoute(db, { buyerId: input.user.id, chatSessionId: input.session.id, offer, appUrl: input.appUrl, now: input.now });
+        const body = externalCheckoutBody(external);
+        const responseComposition = input.groundedResponseEnabled
+          ? composeGroundedWorkflowResponse({
+              purpose: "external_checkout_route",
+              groundedFacts: [{
+                source: "tool",
+                sourceId: offer.id,
+                kind: "external_checkout_route",
+                value: { provider: external.providerLabel, price: external.price, availability: external.availability, fetchedAt: external.fetchedAt },
+              }],
+              recovery: "refresh_search",
+              nextStep: "continue_external_checkout",
+              surface: "cta_url",
+              body,
+            })
+          : undefined;
+        return {
+          buyerDiscovery: { ...existing, step: "selected" },
+          state: "buyer_external_checkout_ready",
+          outboundMessage: await insertOutboundWhatsAppMessage(
+            db,
+            input.session,
+            input.provider,
+            externalCheckoutMessage(responseComposition?.body ?? body, external.providerLabel, route.trackedUrl),
+            input.now,
+          ),
+          recommendations: existing.recommendations,
+          responseComposition,
+        };
+      } catch (error) {
+        const body = error instanceof Error ? error.message : "That external option is no longer current. Search again for fresh options.";
+        return {
+          buyerDiscovery: existing,
+          state: "buyer_external_checkout_unavailable",
+          outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(body), input.now),
+          recommendations: existing.recommendations,
+        };
+      }
+    }
+
     const selected = existing.recommendations?.[selectionIndex - 1];
 
     if (!selected) {
@@ -6529,7 +6660,7 @@ async function advanceBuyerDiscovery(
         const responseComposition = composeGroundedBuyerDiscoveryResponse({
           purpose: "selection_unavailable",
           requestedSelection: selectionIndex,
-          availableSelectionCount: existing.recommendations?.length ?? 0,
+          availableSelectionCount: nativeRecommendationCount + (existing.externalRecommendations?.length ?? 0),
         });
         return {
           buyerDiscovery: existing,
@@ -6538,7 +6669,7 @@ async function advanceBuyerDiscovery(
             db,
             input.session,
             input.provider,
-            groundedSelectionRecoveryMessage(responseComposition, existing.recommendations?.length ?? 0),
+            groundedSelectionRecoveryMessage(responseComposition, nativeRecommendationCount + (existing.externalRecommendations?.length ?? 0)),
             input.now,
           ),
           recommendations: existing.recommendations,
@@ -6720,6 +6851,93 @@ async function advanceBuyerDiscovery(
       state: "buyer_discovery_tool_unavailable",
       outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition.body), input.now),
       recommendations: existing?.recommendations ?? [],
+      responseComposition,
+    };
+  }
+
+  const externalRecommendations = input.plannedExternalRecommendations ?? [];
+  if (recommendations.length > 0 && externalRecommendations.length > 0) {
+    const comparisonNativeRecommendations = recommendations.slice(0, 3);
+    const comparisonExternalRecommendations = externalRecommendations.slice(0, 3);
+    const body = supplyComparisonBody(searchQuery, comparisonNativeRecommendations, comparisonExternalRecommendations);
+    const responseComposition = input.groundedResponseEnabled
+      ? composeGroundedWorkflowResponse({
+          purpose: "external_supply_results",
+          groundedFacts: [{
+            source: "tool",
+            sourceId: input.supplyDemandLedgerId ?? "external_supply",
+            kind: "supply_comparison_matches",
+            value: {
+              query: searchQuery,
+              nativeResultCount: comparisonNativeRecommendations.length,
+              externalOffers: comparisonExternalRecommendations.map((offer) => ({ provider: offer.providerLabel, title: offer.title, price: offer.price, availability: offer.availability, fetchedAt: offer.fetchedAt })),
+            },
+          }],
+          recovery: "refresh_search",
+          nextStep: "compare_and_select",
+          surface: "option_list",
+          body,
+        })
+      : undefined;
+    return {
+      buyerDiscovery: {
+        step: "results",
+        query: searchQuery,
+        recommendations: comparisonNativeRecommendations,
+        externalRecommendations: comparisonExternalRecommendations,
+        ...(input.supplyDemandLedgerId ? { supplyDemandLedgerId: input.supplyDemandLedgerId } : {}),
+      },
+      state: "buyer_supply_comparison_results",
+      outboundMessage: await insertOutboundWhatsAppMessage(
+        db,
+        input.session,
+        input.provider,
+        supplyComparisonMessage(responseComposition?.body ?? body, comparisonNativeRecommendations, comparisonExternalRecommendations),
+        input.now,
+      ),
+      recommendations: comparisonNativeRecommendations,
+      responseComposition,
+    };
+  }
+
+  if (recommendations.length === 0 && externalRecommendations.length > 0) {
+    const body = externalSupplyResultsBody(searchQuery, externalRecommendations);
+    const responseComposition = input.groundedResponseEnabled
+      ? composeGroundedWorkflowResponse({
+          purpose: "external_supply_results",
+          groundedFacts: [{
+            source: "tool",
+            sourceId: input.supplyDemandLedgerId ?? "external_supply",
+            kind: "external_supply_matches",
+            value: {
+              query: searchQuery,
+              nativeResultCount: 0,
+              offers: externalRecommendations.map((offer) => ({ provider: offer.providerLabel, title: offer.title, price: offer.price, availability: offer.availability, fetchedAt: offer.fetchedAt })),
+            },
+          }],
+          recovery: "refresh_search",
+          nextStep: "compare_and_select",
+          surface: "option_list",
+          body,
+        })
+      : undefined;
+    return {
+      buyerDiscovery: {
+        step: "results",
+        query: searchQuery,
+        recommendations: [],
+        externalRecommendations,
+        ...(input.supplyDemandLedgerId ? { supplyDemandLedgerId: input.supplyDemandLedgerId } : {}),
+      },
+      state: "buyer_external_supply_results",
+      outboundMessage: await insertOutboundWhatsAppMessage(
+        db,
+        input.session,
+        input.provider,
+        externalSupplyRecommendationsMessage(responseComposition?.body ?? body, externalRecommendations),
+        input.now,
+      ),
+      recommendations,
       responseComposition,
     };
   }
@@ -13392,6 +13610,79 @@ function buyerRecommendationListMessage(body: string, recommendations: BuyerReco
       })),
     },
   ]);
+}
+
+function externalSupplyResultsBody(query: string, recommendations: ExternalBuyerRecommendation[]): string {
+  const providers = [...new Set(recommendations.map((recommendation) => recommendation.providerLabel))].join(" and ");
+  return `I couldn't find a current Neo seller option for ${shortText(query, 80)}. I found ${recommendations.length} currently listed option${recommendations.length === 1 ? "" : "s"} from ${providers}. Choose one to continue on the provider's checkout.`;
+}
+
+function supplyComparisonBody(query: string, nativeRecommendations: BuyerRecommendation[], externalRecommendations: ExternalBuyerRecommendation[]): string {
+  const providers = [...new Set(externalRecommendations.map((recommendation) => recommendation.providerLabel))].join(" and ");
+  return `I found ${nativeRecommendations.length} Neo seller option${nativeRecommendations.length === 1 ? "" : "s"} and ${externalRecommendations.length} currently listed option${externalRecommendations.length === 1 ? "" : "s"} from ${providers} for ${shortText(query, 80)}. Neo checkout applies only to Neo seller options; external options continue on the provider.`;
+}
+
+function supplyComparisonMessage(
+  body: string,
+  nativeRecommendations: BuyerRecommendation[],
+  externalRecommendations: ExternalBuyerRecommendation[],
+): WhatsAppOutboundMessageContent {
+  return interactiveList(body, "Compare options", [
+    {
+      title: "Neo sellers",
+      rows: nativeRecommendations.slice(0, 3).map((recommendation, index) => ({
+        id: String(index + 1),
+        title: shortText(`${index + 1}. ${recommendation.title}`, 24),
+        description: shortText(`${formatNaira(recommendation.price)} · Neo checkout`, 72),
+      })),
+    },
+    {
+      title: "External checkout",
+      rows: externalRecommendations.slice(0, 3).map((recommendation, index) => ({
+        id: String(nativeRecommendations.length + index + 1),
+        title: shortText(`${nativeRecommendations.length + index + 1}. ${recommendation.title}`, 24),
+        description: shortText(externalRecommendationSummary(recommendation), 72),
+      })),
+    },
+  ]);
+}
+
+function externalSupplyRecommendationsMessage(body: string, recommendations: ExternalBuyerRecommendation[]): WhatsAppOutboundMessageContent {
+  return interactiveList(body, "View options", [{
+    title: "External options",
+    rows: recommendations.map((recommendation, index) => ({
+      id: String(index + 1),
+      title: shortText(`${index + 1}. ${recommendation.title}`, 24),
+      description: shortText(externalRecommendationSummary(recommendation), 72),
+    })),
+  }]);
+}
+
+function externalRecommendationSummary(recommendation: ExternalBuyerRecommendation): string {
+  const delivery = recommendation.deliveryDays
+    ? `${recommendation.deliveryDays.minimum}–${recommendation.deliveryDays.maximum} days`
+    : "Delivery estimate unavailable";
+  return [formatNaira(recommendation.price), recommendation.providerLabel, delivery, "Currently listed"].join(" · ");
+}
+
+function externalCheckoutBody(recommendation: ExternalBuyerRecommendation): string {
+  return [
+    `You selected ${recommendation.title}, currently listed at ${formatNaira(recommendation.price)} on ${recommendation.providerLabel}.`,
+    "You’ll complete checkout with the provider. Neo has not created an order, taken payment, or confirmed availability.",
+  ].join("\n");
+}
+
+function externalCheckoutMessage(body: string, providerLabel: string, url: string): WhatsAppOutboundMessageContent {
+  return {
+    messageType: "interactive",
+    body,
+    interactive: {
+      type: "cta_url",
+      body,
+      buttonText: `Continue on ${shortText(providerLabel, 16)}`,
+      url,
+    },
+  };
 }
 
 function mixedCartRecoveryGroups(items: Array<{ quantity: number; selected: BuyerRecommendation }>): NonNullable<BuyerDiscoveryMetadata["mixedCartRecovery"]> {

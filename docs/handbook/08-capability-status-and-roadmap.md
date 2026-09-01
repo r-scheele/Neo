@@ -27,6 +27,7 @@ Missing or stale operational evidence must demote a claim to unproven. It must n
 | Capability | Strongest repository evidence | Important boundary |
 | --- | --- | --- |
 | Product discovery and refinement | Runtime-wired and locally end-to-end verified | Live model and production outcome rates are separate evidence. |
+| Hybrid supply routing | Implemented and locally verified behind two default-off controls; current external adapter is a non-networked fixture | No live external catalogue, price, inventory, checkout, attribution, or order-status integration is enabled or certified. An approved provider contract and protected rollout evidence are required first. |
 | Native cart and reviewed checkout | Runtime-wired and locally end-to-end verified | One store per checkout; stale facts require renewed review. |
 | Buyer checkout Flow | Implemented and locally verified; documented closed-beta activation | Current asset, flag, device, fallback, and exact-target state require protected live verification. |
 | Payment initiation and confirmation | Implemented with signed callback and value checks | General real-money proof and monitoring remain exact-target gates. |

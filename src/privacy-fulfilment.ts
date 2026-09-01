@@ -301,7 +301,8 @@ const commerceHandler = defineHandler({
         (SELECT COUNT(*) FROM addresses WHERE user_id = $1)
         + (SELECT COUNT(*) FROM carts WHERE buyer_id = $1)
         + (SELECT COUNT(*) FROM orders WHERE buyer_id = $1)
-        + (SELECT COUNT(*) FROM merchants WHERE owner_user_id = $1) AS count`,
+        + (SELECT COUNT(*) FROM merchants WHERE owner_user_id = $1)
+        + (SELECT COUNT(*) FROM commerce_demand_ledger_entries WHERE buyer_id = $1) AS count`,
       [subject.userId],
     );
     return Number(row?.count ?? 0) > 0
@@ -309,6 +310,7 @@ const commerceHandler = defineHandler({
       : [];
   },
   async execute(db, { subject, now }) {
+    await db.execute("DELETE FROM commerce_demand_ledger_entries WHERE buyer_id = $1", [subject.userId]);
     await db.execute(
       `UPDATE addresses
        SET label = NULL, recipient_name = 'Deleted user', phone_number = $1,
@@ -472,7 +474,8 @@ const commerceHandler = defineHandler({
             pr.provider_reference_encrypted NOT LIKE 'deleted:%' OR pr.provider_reference_last4 <> '0000'
             OR pr.account_name <> 'Deleted user' OR pr.account_number_last4 <> '0000'
           ))
-        + (SELECT COUNT(*) FROM commerce_retention_events WHERE actor_user_id = $1) AS count`,
+        + (SELECT COUNT(*) FROM commerce_retention_events WHERE actor_user_id = $1)
+        + (SELECT COUNT(*) FROM commerce_demand_ledger_entries WHERE buyer_id = $1) AS count`,
       [subject.userId],
     );
     return outcomeForCount(row?.count);

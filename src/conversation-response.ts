@@ -91,6 +91,8 @@ export type GroundedResponsePurpose =
   | "checkout_confirmation"
   | "checkout_reconfirmation"
   | "checkout_payment_pending"
+  | "external_supply_results"
+  | "external_checkout_route"
   | "stale_reference"
   | "tool_unavailable"
   | "model_unavailable";
@@ -141,6 +143,7 @@ export type GroundedResponseNextStep =
   | "choose_exact_product"
   | "add_to_cart"
   | "continue_checkout"
+  | "continue_external_checkout"
   | "send_single_shop_cart"
   | "add_delivery_address"
   | "confirm_or_cancel"
@@ -957,6 +960,7 @@ export const COMMERCE_GROUNDED_RESPONSE_PURPOSES = [
   "buyer_saved_intents_list", "buyer_saved_intents_empty", "buyer_saved_intent_updated",
   "buyer_notification_consent_updated", "buyer_post_purchase_menu",
   "checkout_cancelled", "checkout_recovery", "checkout_address_required", "checkout_confirmation", "checkout_reconfirmation", "checkout_payment_pending",
+  "external_supply_results", "external_checkout_route",
   "stale_reference", "tool_unavailable", "model_unavailable",
 ] as const satisfies readonly GroundedResponsePurpose[];
 

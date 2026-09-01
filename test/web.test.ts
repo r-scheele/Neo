@@ -22,6 +22,7 @@ import {
   updateMerchantVerificationStatus,
 } from "../src/commerce";
 import { createAffiliateCampaign, createAffiliateLink, attributionEventsForOrder } from "../src/affiliates";
+import { createExternalCheckoutRoute, recordCommerceSupplySearch, type CommerceSupplyOffer } from "../src/commerce-supply";
 import { createCreatorProfile } from "../src/creators";
 import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { createAppServer } from "../src/dev-server";
@@ -729,6 +730,51 @@ test("creator referral link redirects to checkout and attributes the buyer order
     } finally {
       await close(server);
     }
+  });
+});
+
+test("external checkout route records a click and only redirects to the approved provider destination", async () => {
+  await withWebDbAsync(async (db) => {
+    const buyer = await createUser(db, { phoneNumber: "+2348091010112", roles: ["buyer"] });
+    const sessionId = "external-checkout-web-session";
+    const now = "2026-08-12T10:00:00.000Z";
+    await db.execute(
+      `INSERT INTO chat_sessions (
+        id, channel, user_id, phone_number, role_context, state, metadata_json, started_at, last_message_at,
+        conversation_identity, state_version, state_schema_version, automation_status
+      ) VALUES ($1, 'whatsapp', $2, $3, 'buyer', 'buyer_external_supply_results', '{}', $4, $4, $5, 1, 1, 'active')`,
+      [sessionId, buyer.id, buyer.phoneNumber, now, `whatsapp:${buyer.phoneNumber}`],
+    );
+    const externalOffer: CommerceSupplyOffer = {
+      providerId: "external-fixture", providerKind: "external_fixture", providerLabel: "External supplier (fixture)", externalProductId: "airpods-pro-2-usbc",
+      canonicalKey: "apple-airpods-pro-2-usbc", title: "Apple AirPods Pro 2 USB-C", attributes: { connector: "USB-C" },
+      price: 335_000_00, currency: "NGN", availability: "listed", availabilityConfidence: 0.74, matchConfidence: 0.96,
+      checkoutRoute: { type: "external_deep_link", url: "https://external-supply.fixture.test/airpods-pro-2-usbc" },
+      fetchedAt: now, expiresAt: "2030-01-01T00:00:00.000Z",
+    };
+    const recorded = await recordCommerceSupplySearch(db, {
+      buyerId: buyer.id, chatSessionId: sessionId, rawRequest: "AirPods Pro 2 USB-C", normalizedQuery: "AirPods Pro 2 USB-C",
+      search: {
+        query: "AirPods Pro 2 USB-C", offers: [externalOffer],
+        searches: [{ providerId: "external-fixture", providerMode: "fixture", status: "completed", resultCount: 1, latencyMs: 3, attemptCount: 1, cacheHit: false }],
+      },
+      now,
+    });
+    const route = await createExternalCheckoutRoute(db, {
+      buyerId: buyer.id, chatSessionId: sessionId, offer: recorded.offers[0]!, appUrl: testEnv.APP_URL, now,
+    });
+
+    const response = await webResponseForRequest(db, testEnv, "GET", new URL(route.trackedUrl).pathname);
+    const missing = await webResponseForRequest(db, testEnv, "GET", "/r/external/not-a-current-route");
+
+    assert.ok(response);
+    assert.ok(missing);
+    assert.equal(response.status, 303);
+    assert.equal(response.headers?.Location, externalOffer.checkoutRoute.type === "external_deep_link" ? externalOffer.checkoutRoute.url : undefined);
+    assert.equal(response.headers?.["X-Robots-Tag"], "noindex, nofollow");
+    assert.equal(response.headers?.["Cache-Control"], "no-store");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM commerce_external_checkout_events WHERE id = $1", [route.eventId]))?.status, "clicked");
+    assert.equal(missing.status, 404);
   });
 });
 
