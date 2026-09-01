@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../db";
 import { enqueueOutboxCommand, type OutboxCommand } from "../../durable-queue";
+import type { UploadStorage } from "../../uploads";
 import {
   claimDomainConfirmation,
   completeDomainConfirmation,
@@ -27,6 +28,14 @@ export type HomesMatchAlertCommandPayload = {
   toPhoneNumber: string;
 };
 export type HomesDomainNotificationCommandPayload = HomesMatchAlertCommandPayload | {
+  kind: "match_media";
+  matchId: string;
+  seekerParticipantId: string;
+  mediaId: string;
+  routeId: string;
+  channelAddress: { businessAccountId: string; phoneNumberId: string; routeId: string };
+  toPhoneNumber: string;
+} | {
   kind: "lister_consent";
   matchId: string;
   interestId: string;
@@ -141,10 +150,36 @@ export async function evaluateHomesSearchMatches(db: AppDatabase, input: {
   return { eligible, queuedAlerts };
 }
 
-export async function deliverHomesDomainNotification(db: AppDatabase, command: OutboxCommand<HomesDomainNotificationCommandPayload>, provider: WhatsAppProvider): Promise<{ providerReference: string; response?: unknown }> {
+export async function deliverHomesDomainNotification(db: AppDatabase, command: OutboxCommand<HomesDomainNotificationCommandPayload>, provider: WhatsAppProvider, storage?: UploadStorage): Promise<{ providerReference: string; response?: unknown }> {
+  if (command.payload.kind === "match_media") return await deliverHomesMatchMedia(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "match_media" }>>, provider, storage);
   if (command.payload.kind === "lister_consent") return await deliverListerConsentNotification(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "lister_consent" }>>, provider);
   if (command.payload.kind === "introduction") return await deliverIntroductionNotification(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, provider);
   return await deliverHomesMatchAlert(db, command as OutboxCommand<HomesMatchAlertCommandPayload>, provider);
+}
+
+export async function queueHomesMatchMediaNotifications(db: AppDatabase, input: {
+  tenantId: string; matchId: string; seekerParticipantId: string; routeId: string;
+  channelAddress: { businessAccountId: string; phoneNumberId: string }; traceId: string; now?: string;
+}): Promise<string[]> {
+  const now = input.now ?? new Date().toISOString();
+  const match = await currentMatchEligibility(db, input.matchId, now, true);
+  if (!match || match.status !== "interested" || match.seekerParticipantId !== input.seekerParticipantId) return [];
+  const consent = await db.queryOne<{ status: string }>("SELECT status FROM homes_introduction_consents WHERE tenant_id = $1 AND match_id = $2 AND participant_id = $3 AND party = 'seeker'", [input.tenantId, match.id, input.seekerParticipantId]);
+  if (consent?.status !== "consented") return [];
+  const seeker = await participantPhone(db, input.tenantId, input.seekerParticipantId);
+  const media = await db.query<{ id: string }>("SELECT id FROM homes_listing_media WHERE tenant_id = $1 AND listing_id = $2 AND status = 'approved' ORDER BY created_at, id", [input.tenantId, match.listingId]);
+  const commands: string[] = [];
+  for (const item of media) {
+    const queued = await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
+      tenantId: input.tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+      aggregateType: "homes_match", aggregateId: match.id,
+      payload: { kind: "match_media", matchId: match.id, seekerParticipantId: input.seekerParticipantId, mediaId: item.id, routeId: input.routeId,
+        channelAddress: { ...input.channelAddress, routeId: input.routeId }, toPhoneNumber: seeker },
+      idempotencyKey: `homes-match-media:${match.id}:${item.id}`, orderingSequence: 0, provider: "meta", traceId: input.traceId,
+    });
+    commands.push(queued.command.id);
+  }
+  return commands;
 }
 
 export async function deliverHomesMatchAlert(db: AppDatabase, command: OutboxCommand<HomesMatchAlertCommandPayload>, provider: WhatsAppProvider): Promise<{ providerReference: string; response?: unknown }> {
@@ -444,6 +479,37 @@ async function deliverListerConsentNotification(db: AppDatabase, command: Outbox
   if (!match || match.status !== "interested" || match.listerParticipantId !== command.payload.listerParticipantId || interest?.status !== "expressed") return { providerReference: `homes-consent:${command.payload.interestId}:suppressed` };
   const body = "A qualified searcher is interested in your listing. Review whether to share both WhatsApp numbers. No contact details have been shared yet.";
   const delivery = await provider.sendMessage({ toPhoneNumber: command.payload.toPhoneNumber, messageType: "interactive", body, interactive: { type: "button", body, buttons: [{ id: `homes:lister-consent:${match.id}:${command.payload.interestId}`, title: "Review consent" }, { id: `homes:lister-decline:${match.id}`, title: "Decline" }] }, channelAddress: command.payload.channelAddress, commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId } });
+  return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
+}
+async function deliverHomesMatchMedia(
+  db: AppDatabase,
+  command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "match_media" }>>,
+  provider: WhatsAppProvider,
+  storage: UploadStorage | undefined,
+): Promise<{ providerReference: string; response?: unknown }> {
+  const match = await currentMatchEligibility(db, command.payload.matchId, command.createdAt, true);
+  const consent = match && await db.queryOne<{ status: string }>("SELECT status FROM homes_introduction_consents WHERE tenant_id = $1 AND match_id = $2 AND participant_id = $3 AND party = 'seeker'", [command.tenantId, match.id, command.payload.seekerParticipantId]);
+  if (!match || match.status !== "interested" || match.seekerParticipantId !== command.payload.seekerParticipantId || consent?.status !== "consented") {
+    return { providerReference: `homes-match-media:${command.payload.mediaId}:suppressed` };
+  }
+  const media = await db.queryOne<{ media_type: "photo" | "video"; classification: string; content_type: string; original_name: string; storage_key: string }>(
+    "SELECT media_type, classification, content_type, original_name, storage_key FROM homes_listing_media WHERE id = $1 AND tenant_id = $2 AND listing_id = $3 AND status = 'approved'",
+    [command.payload.mediaId, command.tenantId, match.listingId],
+  );
+  if (!media) return { providerReference: `homes-match-media:${command.payload.mediaId}:suppressed` };
+  if (!storage) throw new Error("Homes match media delivery requires private storage.");
+  if (!provider.uploadMedia) throw new Error("Homes match media delivery requires a WhatsApp media uploader.");
+  const uploaded = await provider.uploadMedia({ data: await storage.get(media.storage_key), contentType: media.content_type, fileName: media.original_name });
+  const messageType = media.media_type === "photo" ? "image" : "video";
+  const delivery = await provider.sendMessage({
+    toPhoneNumber: command.payload.toPhoneNumber,
+    messageType,
+    mediaUrl: `meta:${messageType}:${uploaded.mediaId}`,
+    fileName: media.original_name,
+    body: `Approved ${media.classification} media from this listing.`,
+    channelAddress: command.payload.channelAddress,
+    commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId },
+  });
   return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
 }
 async function deliverIntroductionNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, provider: WhatsAppProvider): Promise<{ providerReference: string; response?: unknown }> {

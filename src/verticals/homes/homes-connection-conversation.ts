@@ -9,6 +9,7 @@ import {
   declineHomesMatch,
   queueHomesIntroductionNotifications,
   queueHomesListerConsentNotification,
+  queueHomesMatchMediaNotifications,
   stageHomesInterest,
   stageHomesListerConsent,
   withdrawHomesInterest,
@@ -52,7 +53,10 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
     if (!record) return text("homes_interest_confirmation_rejected", "That interest action is invalid. Nothing changed.", 0);
     try {
       const confirmed = await confirmHomesInterest(db, { tenantId: input.tenantId, interestId: record.subjectId, seekerParticipantId: participant.id, actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, token: body, confirmationEventId: input.sourceEventId, traceId: input.traceId, now });
-      if (input.event.channelAddress) await queueHomesListerConsentNotification(db, { tenantId: input.tenantId, matchId: confirmed.matchId, interestId: confirmed.interestId, listerParticipantId: confirmed.listerParticipantId, routeId: input.routeId, channelAddress: input.event.channelAddress, sourceEventId: input.sourceEventId, traceId: input.traceId });
+      if (input.event.channelAddress) {
+        await queueHomesMatchMediaNotifications(db, { tenantId: input.tenantId, matchId: confirmed.matchId, seekerParticipantId: participant.id, routeId: input.routeId, channelAddress: input.event.channelAddress, traceId: input.traceId, now });
+        await queueHomesListerConsentNotification(db, { tenantId: input.tenantId, matchId: confirmed.matchId, interestId: confirmed.interestId, listerParticipantId: confirmed.listerParticipantId, routeId: input.routeId, channelAddress: input.event.channelAddress, sourceEventId: input.sourceEventId, traceId: input.traceId });
+      }
       return text("homes_interest_expressed", "Your interest was sent. No contact details were shared. Neo will ask the person moving out for consent; you can send “withdraw interest” before introduction.", 1, confirmed.interestId);
     } catch { return text("homes_interest_confirmation_rejected", "That interest confirmation is stale, expired, or not yours. Nothing changed.", 0); }
   }

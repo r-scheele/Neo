@@ -8,6 +8,8 @@ import {
   cancelHomesListingPublication,
   createOrResumeHomesListingDraft,
   getHomesListingOwned,
+  HOMES_MAX_PHOTO_BYTES,
+  HOMES_MAX_VIDEO_BYTES,
   homesListingMissingFields,
   listHomesListingMedia,
   publishHomesListing,
@@ -241,6 +243,41 @@ test("MV-03 publication review can be cancelled and a draft can be withdrawn", a
       ...scope, token: "cancel-anything", sourceEventId: "wamid.cancel", traceId: "inbox:cancel",
     }), /invalid/);
     assert.equal((await getHomesListingOwned(db, scope)).status, "withdrawn");
+  } finally {
+    await db.close();
+  }
+});
+
+test("Homes accepts a 20 MB walkthrough while keeping photos at 5 MB", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const storage: UploadStorage = { async get() { return Buffer.alloc(0); }, async put() {}, async remove() {} };
+  try {
+    const created = await createOrResumeHomesListingDraft(db, {
+      tenantId: "neo", actorId: "+2348000000004", phoneNumber: "+2348000000004",
+      conversationIdentity: "homes-primary:+2348000000004", sourceRouteId: "homes-primary",
+      sourceEventId: "wamid.video-start", traceId: "inbox:video-start",
+    });
+    const scope = {
+      tenantId: "neo", actorId: "+2348000000004", ownerParticipantId: created.participant.id,
+      listingId: created.listing.id, conversationIdentity: "homes-primary:+2348000000004",
+    };
+    const walkthrough = Buffer.alloc(HOMES_MAX_VIDEO_BYTES);
+    walkthrough.write("ftyp", 4, "ascii");
+    const added = await addHomesListingMedia(db, storage, {
+      ...scope, expectedVersion: created.listing.version, classification: "walkthrough", provider: "meta",
+      providerMediaId: "media-walkthrough", providerMessageId: "wamid.walkthrough", sourceEventId: "wamid.walkthrough",
+      traceId: "inbox:walkthrough", file: { contentType: "video/mp4", fileName: "tour.mp4", data: walkthrough },
+    });
+    assert.equal(added.media.byteSize, HOMES_MAX_VIDEO_BYTES);
+
+    const oversizedPhoto = Buffer.alloc(HOMES_MAX_PHOTO_BYTES + 1);
+    oversizedPhoto.set([0xff, 0xd8, 0xff]);
+    await assert.rejects(() => addHomesListingMedia(db, storage, {
+      ...scope, expectedVersion: added.listing.version, classification: "interior", provider: "meta",
+      providerMediaId: "media-too-large-photo", providerMessageId: "wamid.too-large-photo", sourceEventId: "wamid.too-large-photo",
+      traceId: "inbox:too-large-photo", file: { contentType: "image/jpeg", fileName: "large.jpg", data: oversizedPhoto },
+    }), /photo must be between 1 byte and 5 MB/);
   } finally {
     await db.close();
   }

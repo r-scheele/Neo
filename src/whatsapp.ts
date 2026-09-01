@@ -656,6 +656,8 @@ export type WhatsAppOutboundDelivery = {
 };
 
 export type WhatsAppDownloadedMedia = { data: Buffer; contentType: string; fileName: string; sha256?: string };
+export type WhatsAppUploadedMedia = { mediaId: string; rawPayload?: unknown };
+export type WhatsAppMediaDownloadOptions = { maxBytes?: number };
 
 type WhatsAppOutboundMessageContent = string | WhatsAppOutboundMessagePayload;
 
@@ -666,7 +668,8 @@ export type WhatsAppProvider = {
   verifyWebhookSignature(rawBody: string, signature: string | undefined): boolean;
   parseInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent;
   sendMessage(message: WhatsAppOutboundMessage): MaybePromise<WhatsAppOutboundDelivery>;
-  downloadMedia?(media: NonNullable<WhatsAppInboundWebhookEvent["media"]>): Promise<WhatsAppDownloadedMedia>;
+  downloadMedia?(media: NonNullable<WhatsAppInboundWebhookEvent["media"]>, options?: WhatsAppMediaDownloadOptions): Promise<WhatsAppDownloadedMedia>;
+  uploadMedia?(file: { data: Buffer; contentType: string; fileName: string }): MaybePromise<WhatsAppUploadedMedia>;
 };
 
 export function isMetaWhatsAppNonMessageWebhook(rawBody: string): boolean {
@@ -1120,6 +1123,12 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
       },
     };
   },
+  uploadMedia(file) {
+    return {
+      mediaId: `mock_media_${randomUUID()}`,
+      rawPayload: { provider: "mock", contentType: file.contentType, fileName: file.fileName, byteSize: file.data.byteLength },
+    };
+  },
 };
 
 export function createMetaWhatsAppProviderFromEnv(env: RuntimeEnv): WhatsAppProvider {
@@ -1176,7 +1185,9 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
         rawPayload: payload,
       };
     },
-    async downloadMedia(media) {
+    async downloadMedia(media, options) {
+      const maximumBytes = options?.maxBytes ?? 5_000_000;
+      if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) throw new Error("WhatsApp media download limit must be a positive integer.");
       const metadataResponse = await fetchWithTimeout(
         `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(media.id)}`,
         { headers: { authorization: `Bearer ${accessToken}` } },
@@ -1188,13 +1199,29 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
       const mediaUrl = assertMetaMediaUrl(required(stringValue(record?.url), "Meta media download URL"));
       const contentType = required(stringValue(record?.mime_type) ?? media.mimeType, "Meta media content type");
       const declaredSize = numberValue(record?.file_size);
-      if (declaredSize !== undefined && declaredSize > 5_000_000) throw new Error("WhatsApp media exceeds Neo's 5 MB private-upload limit.");
+      if (declaredSize !== undefined && declaredSize > maximumBytes) throw new Error("WhatsApp media exceeds its private-upload limit.");
       const mediaResponse = await fetchWithTimeout(mediaUrl, { headers: { authorization: `Bearer ${accessToken}` }, redirect: "error" }, requestTimeoutMs);
       if (!mediaResponse.ok) throw new Error(`Meta media download failed with HTTP ${mediaResponse.status}.`);
-      const data = await readBoundedResponseBody(mediaResponse, 5_000_000);
+      const data = await readBoundedResponseBody(mediaResponse, maximumBytes);
       const expectedHash = stringValue(record?.sha256) ?? media.sha256;
       if (expectedHash && !matchesSha256Digest(data, expectedHash)) throw new Error("WhatsApp media hash did not match Meta metadata.");
       return { data, contentType, fileName: media.fileName ?? `whatsapp-${media.id}${extensionForMediaType(contentType)}`, ...(expectedHash ? { sha256: expectedHash } : {}) };
+    },
+    async uploadMedia(file) {
+      const form = new FormData();
+      form.set("messaging_product", "whatsapp");
+      form.set("type", required(file.contentType, "WhatsApp media content type"));
+      const data = new Uint8Array(file.data.byteLength);
+      data.set(file.data);
+      form.set("file", new Blob([data], { type: file.contentType }), required(file.fileName, "WhatsApp media file name"));
+      const response = await fetchWithTimeout(
+        `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(phoneNumberId)}/media`,
+        { method: "POST", headers: { authorization: `Bearer ${accessToken}` }, body: form },
+        requestTimeoutMs,
+      );
+      const payload = await responseJsonOrText(response);
+      if (!response.ok) throw new ProviderResponseError(`Meta WhatsApp media upload failed with HTTP ${response.status}: ${metaErrorMessage(payload)}`, payload, response.status);
+      return { mediaId: required(stringValue(recordValue(payload)?.id), "Meta WhatsApp media id"), rawPayload: payload };
     },
   };
 }

@@ -674,7 +674,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       domain_notification: async (_database, command) => {
         if (!dependencies.homesEnabled || !dependencies.homesMatchingEnabled) return;
         const typed = command as OutboxCommand<HomesDomainNotificationCommandPayload>;
-        return await deliverHomesDomainNotification(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId));
+        return await deliverHomesDomainNotification(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId), dependencies.uploadStorage);
       },
     },
   });

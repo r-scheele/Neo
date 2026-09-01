@@ -16,6 +16,8 @@ import type { IncomingUploadFile, UploadStorage } from "../../uploads";
 export type HomesListingStatus = "draft" | "review" | "published" | "expired" | "withdrawn" | "rejected";
 export type HomesListingMediaClassification = "interior" | "walkthrough" | "exterior" | "surroundings";
 export type HomesListingMediaStatus = "private_draft" | "approved" | "rejected" | "removed";
+export const HOMES_MAX_PHOTO_BYTES = 5_000_000;
+export const HOMES_MAX_VIDEO_BYTES = 20_000_000;
 
 export type HomesParticipant = {
   id: string;
@@ -773,7 +775,10 @@ function validateHomesMedia(file: IncomingUploadFile): {
   };
   const policy = allowed[contentType];
   if (!policy) throw new Error("Homes media must be a supported private photo or walkthrough video.");
-  if (file.data.byteLength <= 0 || file.data.byteLength > 5_000_000) throw new Error("Homes media must be between 1 byte and 5 MB.");
+  const maximumBytes = policy.mediaType === "video" ? HOMES_MAX_VIDEO_BYTES : HOMES_MAX_PHOTO_BYTES;
+  if (file.data.byteLength <= 0 || file.data.byteLength > maximumBytes) {
+    throw new Error(`Homes ${policy.mediaType} must be between 1 byte and ${maximumBytes / 1_000_000} MB.`);
+  }
   if (!looksLikeContentType(file.data, contentType)) throw new Error("Homes media content does not match its declared type.");
   const originalName = (basename(file.fileName).replace(/[^A-Za-z0-9._ -]/g, "_").slice(0, 120) || "homes-media").trim();
   const suppliedExtension = extname(originalName).toLowerCase();
