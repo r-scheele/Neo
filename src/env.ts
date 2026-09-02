@@ -103,6 +103,12 @@ export type RuntimeEnv = {
   DOJAH_APP_ID?: string;
   DOJAH_PRIVATE_KEY?: string;
   DOJAH_API_BASE_URL?: string;
+  FISCO_API_KEY?: string;
+  FISCO_WEBHOOK_SECRET?: string;
+  FISCO_CREDENTIAL_VERSION?: string;
+  FISCO_BUSINESS_ID?: string;
+  FISCO_NEO_MERCHANT_ID?: string;
+  FISCO_API_BASE_URL?: string;
   PAYSTACK_SECRET_KEY?: string;
   PAYSTACK_WEBHOOK_SECRET?: string;
   FLUTTERWAVE_SECRET_KEY?: string;
@@ -184,6 +190,11 @@ const OPTIONAL_STRING_FIELDS = [
   "META_WHATSAPP_FLOW_PRIVATE_KEY_PASSPHRASE",
   "DOJAH_APP_ID",
   "DOJAH_PRIVATE_KEY",
+  "FISCO_API_KEY",
+  "FISCO_WEBHOOK_SECRET",
+  "FISCO_CREDENTIAL_VERSION",
+  "FISCO_BUSINESS_ID",
+  "FISCO_NEO_MERCHANT_ID",
   "PAYSTACK_SECRET_KEY",
   "PAYSTACK_WEBHOOK_SECRET",
   "FLUTTERWAVE_SECRET_KEY",
@@ -218,6 +229,7 @@ const OPTIONAL_URL_FIELDS = [
   "SENDBOX_API_BASE_URL",
   "KWIK_API_BASE_URL",
   "DOJAH_API_BASE_URL",
+  "FISCO_API_BASE_URL",
 ] as const;
 
 export const LIVE_INTEGRATION_SECRET_FIELDS = [
@@ -377,6 +389,11 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
 
   if (env.META_WHATSAPP_ADDRESS_FLOW_ID && !env.AUTH_SESSION_SECRET) {
     issues.push("META_WHATSAPP_ADDRESS_FLOW_ID requires AUTH_SESSION_SECRET so delivery-address Flow tokens are authenticated.");
+  }
+
+  const fiscoConfiguredFields = [env.FISCO_API_KEY, env.FISCO_API_BASE_URL, env.FISCO_WEBHOOK_SECRET].filter(Boolean).length;
+  if (fiscoConfiguredFields > 0 && fiscoConfiguredFields < 3) {
+    issues.push("FISCO_API_KEY, FISCO_API_BASE_URL, and FISCO_WEBHOOK_SECRET must be configured together.");
   }
 
   if (env.META_WHATSAPP_PAYMENT_FLOW_ID && !env.AUTH_SESSION_SECRET) {

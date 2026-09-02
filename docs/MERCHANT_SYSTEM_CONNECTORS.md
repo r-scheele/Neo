@@ -47,35 +47,43 @@ Missing capabilities return `capability_unsupported` before a provider call. Con
 
 Provider reads are bounded to 20 pages and 500 records per page, validate every response, and use a ten-second timeout. Provider webhooks must verify the raw body, bind the external account to one exact connection, enter the durable inbox before processing, and deduplicate by provider event ID. Replay uses frozen normalized results and performs zero provider calls and zero database effects.
 
-The deterministic adapters in tests prove the contract. They are not a Fisco or Bumpa implementation, sandbox qualification, deployment evidence, or production certification.
+The deterministic adapters in tests prove the general contract. `src/fisco.ts` is the first networked adapter, deliberately limited to the Fisco behavior verified on 2 September 2026. It is not deployment evidence or production certification, and there is no Bumpa implementation.
 
-## Fisco API expectation matrix
+## Current Fisco sandbox contract
 
-On 31 August 2026, Fisco's official public pricing page advertised enterprise API access but did not publish an endpoint, authentication, webhook, pagination, rate-limit, or sandbox contract usable by Neo. Neo therefore has no live Fisco adapter and makes no guessed request. Exact paths, methods, schemas, scopes, and error codes remain awaiting Fisco's official contract.
+On 2 September 2026, Neo received a provider-supplied Partner OpenAPI file, an enterprise sandbox API key, and direct confirmation that Partner API requests use `x-api-key`. Live sandbox checks established the base URL `https://api-dev.usefisco.com/api/v1`, a successful paginated inventory read, and the top-level empty-response shapes for orders, customers, and sales. The supplied OpenAPI's bearer scheme conflicts with the working `x-api-key` behavior, so the working provider-confirmed header is the adapter contract until Fisco publishes a corrected specification.
+
+The adapter exposes only `catalogue.read`, `inventory.read`, and `webhooks.receive`. It maps each currently proven base inventory item to one Neo provider projection and treats the returned integer `price` as NGN minor units. It does not claim variant support. The API key and webhook secret remain environment secrets and never enter health, logs, documentation, or projection payloads.
+
+After migrations and protected environment configuration, an operator binds the captured Fisco `business_id` to the exact Neo Commerce merchant with `npm run fisco:connect:sandbox -- --confirm-sandbox-connection`. The command fails if another provider/account is already bound, enables reads/sync/webhooks only, leaves writes disabled, and performs one read-only catalogue synchronization.
+
+Fisco sends inventory callbacks to `POST /webhooks/fisco`. Neo verifies lowercase hexadecimal `HMAC-SHA256(secret, exact_raw_body)` from `x-fisco-signature`, binds `business_id` to one connected merchant-system connection, durably stores the normalized event, deduplicates by event `id`, and applies it through the `merchant-system` queue. Confirmed event headers are `x-fisco-event-id`, `x-fisco-event-type`, and `x-fisco-signature`; the confirmed user agent is `Fisco-Webhooks/1.0`.
+
+Captured and signature-verified sandbox events were `inventory.created`, `inventory.updated`, and `inventory.deleted`. A direct inventory update from quantity two to zero produced `inventory.updated` but no `inventory.low_stock` delivery, so low-stock callback behavior remains unproven. Temporary inventory and category records used for the check were deleted afterward. A temporary inventory-only Webhook.site receiver remains an external diagnostic fallback, not the Neo endpoint.
 
 | Required official contract | Status | Exact evidence Neo still needs |
 | --- | --- | --- |
-| Authorization | Unknown or awaiting Fisco confirmation | Authorization grant, required scopes, account binding, request/response schema |
-| Token refresh | Unknown or awaiting Fisco confirmation | Refresh endpoint or documented non-refresh credential lifecycle |
+| Authorization | Partially verified | Enterprise sandbox API key works in `x-api-key`; final least-privilege scopes and production account binding still need review |
+| Token refresh | Not applicable to current key; OAuth pending | OAuth grant and refresh lifecycle when Fisco supplies it |
 | Revocation | Unknown or awaiting Fisco confirmation | Revocation endpoint, success evidence, retry and status lookup |
-| Merchant/account identity | Unknown or awaiting Fisco confirmation | Account endpoint and stable merchant/account identifiers |
-| Stores or locations | Unknown or awaiting Fisco confirmation | List/detail operations, stable IDs, timezone, active state |
-| Products and variants | Unknown or awaiting Fisco confirmation | List/detail operations, variant model, publication state, update ordering |
-| Prices and currencies | Unknown or awaiting Fisco confirmation | Minor-unit rules, supported currencies, tax/discount semantics |
-| Inventory | Unknown or awaiting Fisco confirmation | Stock read, availability meaning, location scope, adjustment behavior if any |
-| Orders, items, status, payment state | Unknown or awaiting Fisco confirmation | List/detail/filter operations and canonical status vocabulary |
-| Sales summaries | Unknown or awaiting Fisco confirmation | Time-range summary or order filters, timezone and inclusive/exclusive boundaries |
-| Customers | Unknown or awaiting Fisco confirmation | List/search operations, stable IDs, consent-safe contact fields |
+| Merchant/account identity | Partially verified | Webhooks carry stable-looking `business_id`; an authenticated account-detail operation is still needed |
+| Stores or locations | Unverified and not required for current Partner API reads | Storefront UI/API lifecycle, location scope, timezone, and relationship to the Partner API business |
+| Products and variants | Base items verified; variants unproven | Variant and combination examples, stable variant IDs, publication state, update ordering |
+| Prices and currencies | NGN item price observed in minor units | Formal currency/minor-unit guarantee plus tax and discount semantics |
+| Inventory | Read and core lifecycle callbacks verified | Location scope, adjustment semantics, low-stock trigger contract, retry/replay behavior |
+| Orders, items, status, payment state | Empty list shape observed; adapter intentionally disabled | Non-empty examples, filters, canonical status vocabulary, and ownership semantics |
+| Sales summaries | Empty list shape observed; adapter intentionally disabled | Non-empty examples, time boundaries, timezone, aggregates, and currency semantics |
+| Customers | Empty list shape observed; adapter intentionally disabled | Non-empty examples, search behavior, stable identity, and consent-safe contact fields |
 | Order creation | Unknown or awaiting Fisco confirmation | Create operation, validation errors, idempotency-key support and retention window |
 | Payment reminder | Unknown or awaiting Fisco confirmation | Whether an official reminder operation exists, template/consent requirements, delivery status |
-| Webhooks | Unknown or awaiting Fisco confirmation | Event types, raw-body signature scheme, event ID, ordering, retries and replay |
-| Pagination | Unknown or awaiting Fisco confirmation | Cursor/page contract, limits, stable ordering and stale-cursor response |
+| Webhooks | Inventory lifecycle and signature verified | Retry cadence, delivery timeout, ordering, replay, secret rotation, and low-stock trigger |
+| Pagination | Page number, page size, `total_items`, and `inventory` verified | Maximum page size, stable ordering, concurrent-change behavior, and error cases |
 | Rate limits | Unknown or awaiting Fisco confirmation | Per-operation limits, headers, retry guidance and burst policy |
-| Sandbox/test environment | Unknown or awaiting Fisco confirmation | Base URL, test accounts, reset behavior and production separation |
-| Error format | Unknown or awaiting Fisco confirmation | HTTP status mapping, safe machine codes, field errors and request IDs |
+| Sandbox/test environment | Base URL and enterprise test business verified | Reset policy, data isolation guarantees, and production separation |
+| Error format | Authentication failure and missing-storefront errors observed | Complete HTTP/status schema, safe machine codes, field errors and request IDs |
 | Ambiguous-write status lookup | Unknown or awaiting Fisco confirmation | Lookup by idempotency key for orders and reminders |
 
-Official public reference: [Fisco pricing](https://www.usefisco.com/pricing). That page establishes only that an API offering is advertised; it is not an API contract.
+Official public reference: [Fisco pricing](https://www.usefisco.com/pricing). That page establishes only that an API offering is advertised; the provider-supplied contract and dated sandbox observations above are the current integration evidence.
 
 ## Adding a provider
 

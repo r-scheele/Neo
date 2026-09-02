@@ -5,7 +5,7 @@ import type { AppDatabase } from "./db";
 import { createPlatformLifecycleRecorder, type PlatformLifecycleOutcome, type PlatformLifecycleStage } from "./platform/domain-observability";
 import { safeRequestId } from "./request-correlation";
 
-export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
+export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback" | "merchant_system_event";
 export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "dead_letter";
 export type OutboxCommandType = "whatsapp_send" | "domain_notification" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
 export type OutboxStatus = "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled";

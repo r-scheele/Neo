@@ -182,6 +182,7 @@ The docs host serves a complete public engineering portal from the same containe
 - Flutterwave callback: candidate `https://api.withneo.app/webhooks/flutterwave`
 - Kwik callback: candidate `https://api.withneo.app/webhooks/kwik`
 - Sendbox callback: generated from `API_URL` at `/webhooks/sendbox`
+- Fisco callback: generated from `API_URL` at `/webhooks/fisco`; configure it only after the exact merchant connection, API key, webhook secret, and worker are present
 - Paystack payout events share candidate `https://api.withneo.app/webhooks/paystack`; `/webhooks/payout` remains the transfer-only endpoint for providers that support a separate callback URL
 - Meta privacy policy: candidate `https://shop.withneo.app/privacy`
 - Meta terms of service: candidate `https://shop.withneo.app/terms`

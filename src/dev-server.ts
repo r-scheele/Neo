@@ -8,6 +8,8 @@ import { documentationResponseForPath } from "./documentation";
 import { queueSnapshot, runDurableWorkerOnce } from "./durable-queue";
 import { apiUrl, applicationUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "./env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "./identity";
+import { createFiscoConnectorRegistryFromEnv, FISCO_PROVIDER_ID } from "./fisco";
+import { receiveMerchantSystemWebhook, type MerchantSystemConnectorRegistry } from "./merchant-system-connectors";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "./nin-verification";
 import { createObservability, type Observability } from "./observability";
 import { type OperationalClosureInput } from "./operational-closure";
@@ -60,7 +62,7 @@ const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; merchantSystemConnectorRegistry?: MerchantSystemConnectorRegistry; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
   const env = input.env ?? readEnv();
   const whatsappChannelRoutes = whatsappRouteDirectoryFromEnv(env);
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
@@ -73,6 +75,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const rawLogisticsProvider = input.logisticsProvider ?? createLogisticsProviderFromEnv(env);
   const rawWhatsAppProvider = input.whatsappProvider ?? whatsappProviderForEnv(env) ?? mockWhatsAppProvider;
   const rawPaymentProvider = input.paymentProvider ?? createPaymentProviderFromEnv(env);
+  const merchantSystemConnectorRegistry = input.merchantSystemConnectorRegistry ?? createFiscoConnectorRegistryFromEnv(env);
   const certificationTargets = providerCertificationTargetsFromEnv(env, {
     whatsapp: rawWhatsAppProvider.name,
     payment: rawPaymentProvider.name,
@@ -160,6 +163,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     homesUrgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false,
     homesClosedBeta: homesBetaPolicy,
     whatsappProvidersByRouteId,
+    merchantSystemConnectorRegistry,
   });
   let workerRunning = false;
   let shuttingDown = false;
@@ -369,6 +373,31 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status, error });
           send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed WhatsApp event." }));
         }
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/webhooks/fisco") {
+        const rawBody = await readBody(request);
+        const signature = headerValue(request.headers["x-fisco-signature"]);
+        if (!merchantSystemConnectorRegistry) {
+          send(404, "application/json", JSON.stringify({ ok: false, error: "Not found." }));
+          return;
+        }
+        const result = await receiveMerchantSystemWebhook(db, merchantSystemConnectorRegistry, {
+          providerId: FISCO_PROVIDER_ID,
+          rawBody,
+          signature,
+          traceId: requestId,
+        });
+        if (result.status === "ok") {
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: FISCO_PROVIDER_ID, status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.value.duplicate, inboxEventId: result.value.inboxEventId }));
+          queueMicrotask(() => void runWorker());
+          return;
+        }
+        const status = result.status === "unsupported" ? 404 : result.code === "webhook_signature_or_payload_invalid" ? 401 : 503;
+        observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: FISCO_PROVIDER_ID, status, error: result.code });
+        send(status, "application/json", JSON.stringify({ ok: false, error: result.code }));
         return;
       }
 
@@ -771,6 +800,7 @@ function providerConfiguration(env: RuntimeEnv) {
     ai: env.MOCK_AI_PROVIDER ? "mock" : (env.AI_DRAFT_PROVIDER ?? "openai"),
     identity: env.MOCK_IDENTITY_PROVIDER ? "mock" : (env.IDENTITY_PROVIDER ?? "paystack"),
     logistics: env.MOCK_LOGISTICS_PROVIDER ? "mock" : (env.LOGISTICS_PROVIDER ?? "kwik"),
+    merchantSystem: env.FISCO_API_KEY && env.FISCO_API_BASE_URL && env.FISCO_WEBHOOK_SECRET ? "fisco" : "disabled",
     payment: env.MOCK_PAYMENT_PROVIDER ? "mock" : (env.PAYMENT_PROVIDER ?? "paystack"),
     whatsapp: env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta",
   };

@@ -55,6 +55,21 @@ test("external supply routing and comparison are explicit, default-off, and orde
   );
 });
 
+test("Fisco runtime requires its API and webhook settings together", () => {
+  assert.throws(
+    () => readEnv({ FISCO_API_KEY: "test-key" }),
+    (error) => error instanceof EnvError && error.message.includes("FISCO_API_KEY, FISCO_API_BASE_URL, and FISCO_WEBHOOK_SECRET must be configured together"),
+  );
+  const env = readEnv({
+    FISCO_API_KEY: "test-key",
+    FISCO_API_BASE_URL: "https://api-dev.usefisco.com/api/v1",
+    FISCO_WEBHOOK_SECRET: "test-webhook-secret",
+    FISCO_CREDENTIAL_VERSION: "fisco-sandbox-v1",
+  });
+  assert.equal(env.FISCO_API_BASE_URL, "https://api-dev.usefisco.com/api/v1");
+  assert.equal(env.FISCO_CREDENTIAL_VERSION, "fisco-sandbox-v1");
+});
+
 test("production Commerce open beta requires the public Commerce number", () => {
   assert.throws(
     () => readEnv({ ...productionEnv(), COMMERCE_OPEN_BETA_ENABLED: "true" }),

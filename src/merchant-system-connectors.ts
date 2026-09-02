@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { insertAuditLogAsync } from "./audit";
 import { findUserByPhoneNumber, getMerchant, merchantForOwner, storeForMerchant, type MerchantRecord } from "./commerce";
 import type { AppDatabase } from "./db";
-import { AmbiguousProviderError, completeInboxEvent, getInboxEvent, receiveInboxEvent } from "./durable-queue";
+import { AmbiguousProviderError, completeInboxEvent, getInboxEvent, receiveInboxEvent, type InboxEvent } from "./durable-queue";
 
 export const MERCHANT_SYSTEM_CAPABILITIES = [
   "catalogue.read",
@@ -167,8 +167,9 @@ export type MerchantSystemWebhookEvent = {
   externalAccountId: string;
   occurredAt: string;
   sequence?: string;
-  type: "catalogue.changed" | "inventory.changed" | "order.changed" | "customer.changed";
+  type: "test.ping" | "catalogue.changed" | "inventory.changed" | "order.changed" | "customer.changed";
   product?: MerchantSystemProduct;
+  deletedExternalProductId?: string;
   order?: MerchantSystemOrderFact;
   customer?: MerchantSystemCustomerFact;
 };
@@ -847,7 +848,7 @@ export async function reconcileMerchantSystemPaymentReminders(
 export async function receiveMerchantSystemWebhook(
   db: AppDatabase,
   registry: MerchantSystemConnectorRegistry,
-  input: { providerId: string; rawBody: string; signature?: string; now?: string },
+  input: { providerId: string; rawBody: string; signature?: string; traceId?: string; now?: string },
 ): Promise<MerchantSystemOperationResult<{ inboxEventId: string; duplicate: boolean }>> {
   const providerId = safeIdentifier(input.providerId, "Merchant-system provider id", 80);
   const adapter = registry.get(providerId);
@@ -864,7 +865,7 @@ export async function receiveMerchantSystemWebhook(
   if (!connection.capabilities.includes("webhooks.receive")) return unsupported("webhooks.receive");
   const receipt = await receiveInboxEvent(db, {
     tenantId: connection.merchantId,
-    domain: "commerce",
+    domain: "merchant-system",
     eventContractVersion: "neo-merchant-system-event-v1",
     provider: `merchant:${providerId}`,
     eventType: "merchant_system_event",
@@ -873,6 +874,7 @@ export async function receiveMerchantSystemWebhook(
     occurredAt: event.occurredAt,
     providerSequence: event.sequence,
     payload: { connectionId: connection.id, event: redactWebhookEvent(event) },
+    traceId: input.traceId,
     now: input.now,
   });
   return { status: "ok", value: { inboxEventId: receipt.event.id, duplicate: receipt.duplicate } };
@@ -886,25 +888,40 @@ export async function applyMerchantSystemWebhookEvent(
   const inbox = await getInboxEvent<{ connectionId: string; event: MerchantSystemWebhookEvent }, "merchant_system_event">(db, input.inboxEventId);
   if (inbox.status === "completed") return { status: "ok", value: { applied: false, duplicate: true } };
   if (!inbox.provider.startsWith("merchant:")) return unavailable("merchant_webhook_event_required");
-  const connection = await merchantSystemConnection(db, inbox.payload.connectionId);
-  const adapter = registry.get(connection.providerId);
-  if (!adapter || adapter.adapterVersion !== connection.adapterVersion) return unavailable("provider_adapter_unavailable");
-  const event = validateWebhookEvent(inbox.payload.event);
-  const store = await storeForMerchant(db, connection.merchantId);
-  if (!store) return unavailable("merchant_store_required");
   const now = input.now ?? new Date().toISOString();
   const changed = await db.execute("UPDATE inbox_events SET status = 'processing', attempts = attempts + 1, updated_at = $1 WHERE id = $2 AND status IN ('pending', 'retry')", [now, inbox.id]);
   if (changed.changes !== 1) return unavailable("merchant_webhook_not_claimable");
   try {
-    if (event.product) await db.transaction(async (transaction) => { await upsertProductProjection(transaction, connection, store.id, validateProduct(event.product!), now); });
-    if (event.order) await upsertOrderProjection(db, connection, validateOrderFact(event.order), now);
-    if (event.customer) await upsertCustomerProjection(db, connection, validateCustomerFact(event.customer), now);
-    await completeInboxEvent(db, inbox.id, { applied: true, eventType: event.type }, now, "merchant_projection_updated");
-    return { status: "ok", value: { applied: true, duplicate: false } };
+    const result = await processMerchantSystemWebhookInboxEvent(db, registry, { ...inbox, status: "processing" }, now);
+    await completeInboxEvent(db, inbox.id, result, now, result.outcome);
+    return { status: "ok", value: { applied: result.applied, duplicate: false } };
   } catch {
     await db.execute("UPDATE inbox_events SET status = 'dead_letter', error_type = 'MerchantSystemEventError', error_message = 'Merchant-system event could not be applied.', updated_at = $1 WHERE id = $2", [now, inbox.id]);
     return unavailable("merchant_webhook_apply_failed");
   }
+}
+
+export async function processMerchantSystemWebhookInboxEvent(
+  db: AppDatabase,
+  registry: MerchantSystemConnectorRegistry,
+  inbox: InboxEvent<{ connectionId: string; event: MerchantSystemWebhookEvent }, "merchant_system_event">,
+  now: string = new Date().toISOString(),
+): Promise<{ applied: boolean; eventType: MerchantSystemWebhookEvent["type"]; outcome: string }> {
+  if (!inbox.provider.startsWith("merchant:")) throw new Error("Merchant-system inbox event is required.");
+  const connection = await merchantSystemConnection(db, inbox.payload.connectionId);
+  const adapter = registry.get(connection.providerId);
+  if (!adapter || adapter.adapterVersion !== connection.adapterVersion) throw new Error("Merchant-system provider adapter is unavailable.");
+  const event = validateWebhookEvent(inbox.payload.event);
+  if (event.type === "test.ping") return { applied: false, eventType: event.type, outcome: "merchant_webhook_test_received" };
+  const store = await storeForMerchant(db, connection.merchantId);
+  if (!store) throw new Error("Merchant store is required for provider projection updates.");
+  await db.transaction(async (transaction) => {
+    if (event.product) await upsertProductProjection(transaction, connection, store.id, validateProduct(event.product), now);
+    if (event.deletedExternalProductId) await hideProductProjection(transaction, connection.id, event.deletedExternalProductId, now);
+    if (event.order) await upsertOrderProjection(transaction, connection, validateOrderFact(event.order), now);
+    if (event.customer) await upsertCustomerProjection(transaction, connection, validateCustomerFact(event.customer), now);
+  });
+  return { applied: true, eventType: event.type, outcome: "merchant_projection_updated" };
 }
 
 export function replayMerchantSystemResult<T>(frozenResult: T): { result: T; effects: { providerCalls: 0; databaseReads: 0; databaseWrites: 0 } } {
@@ -1099,6 +1116,25 @@ async function hideMissingProductProjections(db: AppDatabase, connectionId: stri
   await db.execute(
     "UPDATE merchant_system_product_projections SET availability = 'unavailable', updated_at = $1 WHERE connection_id = $2 AND external_product_id <> ALL($3::text[])",
     [now, connectionId, observedExternalProductIds],
+  );
+}
+
+async function hideProductProjection(db: AppDatabase, connectionId: string, externalProductId: string, now: string): Promise<void> {
+  await db.execute(
+    "UPDATE products SET status = 'hidden', updated_at = $1 WHERE id IN (SELECT neo_product_id FROM merchant_system_product_projections WHERE connection_id = $2 AND external_product_id = $3)",
+    [now, connectionId, externalProductId],
+  );
+  await db.execute(
+    "UPDATE product_variants SET status = 'inactive', quantity_available = 0, reserved_quantity = 0, updated_at = $1 WHERE id IN (SELECT neo_variant_id FROM merchant_system_variant_projections WHERE connection_id = $2 AND external_product_id = $3)",
+    [now, connectionId, externalProductId],
+  );
+  await db.execute(
+    "UPDATE merchant_system_product_projections SET availability = 'unavailable', updated_at = $1 WHERE connection_id = $2 AND external_product_id = $3",
+    [now, connectionId, externalProductId],
+  );
+  await db.execute(
+    "UPDATE merchant_system_variant_projections SET availability = 'unavailable', updated_at = $1 WHERE connection_id = $2 AND external_product_id = $3",
+    [now, connectionId, externalProductId],
   );
 }
 
@@ -1383,7 +1419,7 @@ function validateReminderResult(input: { externalReference: string; status: "acc
 }
 
 function validateWebhookEvent(input: MerchantSystemWebhookEvent): MerchantSystemWebhookEvent {
-  if (!input || !["catalogue.changed", "inventory.changed", "order.changed", "customer.changed"].includes(input.type)) throw new Error("Merchant-system webhook event is invalid.");
+  if (!input || !["test.ping", "catalogue.changed", "inventory.changed", "order.changed", "customer.changed"].includes(input.type)) throw new Error("Merchant-system webhook event is invalid.");
   return {
     eventId: safeIdentifier(input.eventId, "Provider event id", 180),
     externalAccountId: safeIdentifier(input.externalAccountId, "External account id", 180),
@@ -1391,6 +1427,7 @@ function validateWebhookEvent(input: MerchantSystemWebhookEvent): MerchantSystem
     ...(input.sequence ? { sequence: safeIdentifier(input.sequence, "Provider event sequence", 180) } : {}),
     type: input.type,
     ...(input.product ? { product: validateProduct(input.product) } : {}),
+    ...(input.deletedExternalProductId ? { deletedExternalProductId: safeIdentifier(input.deletedExternalProductId, "Deleted external product id", 180) } : {}),
     ...(input.order ? { order: validateOrderFact(input.order) } : {}),
     ...(input.customer ? { customer: validateCustomerFact(input.customer) } : {}),
   };

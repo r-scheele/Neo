@@ -52,6 +52,7 @@
     "brand:meta:profile-image": "node --import tsx scripts/meta-whatsapp-profile-image.ts",
     "brand:meta:profile-website": "node --import tsx scripts/meta-whatsapp-profile-website.ts",
     "brand:meta:homes:provision": "node --import tsx scripts/meta-whatsapp-homes-provision.ts",
+    "fisco:connect:sandbox": "node --import tsx scripts/fisco-connect-sandbox.ts",
     "meta:catalog:sync": "node --import tsx scripts/meta-commerce-setup.ts --catalog-only",
     "meta:commerce:setup": "node --import tsx scripts/meta-commerce-setup.ts",
     "meta:buyer-checkout:validate": "node --import tsx scripts/meta-commerce-setup.ts --validate-buyer-checkout",

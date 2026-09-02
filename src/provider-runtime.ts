@@ -6,6 +6,7 @@ import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "./commerce-conversati
 import type { AppDatabase } from "./db";
 import type { AppEnv } from "./env";
 import type { CommerceSupplyOrchestrator } from "./commerce-supply";
+import { processMerchantSystemWebhookInboxEvent, type MerchantSystemConnectorRegistry, type MerchantSystemWebhookEvent } from "./merchant-system-connectors";
 import { HOMES_DOMAIN_MODULE } from "./verticals/homes/homes-domain";
 import { processHomesConversation } from "./verticals/homes/homes-conversation";
 import { deliverHomesDomainNotification, type HomesDomainNotificationCommandPayload } from "./verticals/homes/homes-matching";
@@ -100,6 +101,7 @@ export type RuntimeWorkerDependencies = {
   homesUrgencyAccessEnabled?: boolean;
   homesClosedBeta?: ClosedBetaPolicy;
   whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>;
+  merchantSystemConnectorRegistry?: MerchantSystemConnectorRegistry;
   domainQueueRegistrations?: DomainQueueRegistration[];
 };
 
@@ -538,6 +540,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         retentionPersonalizationEnabled: dependencies.retentionPersonalizationEnabled,
         supplyOrchestrator: dependencies.supplyOrchestrator,
         supplyComparisonEnabled: dependencies.supplyComparisonEnabled,
+        merchantSystemConnectorRegistry: dependencies.merchantSystemConnectorRegistry,
         inboxEvent: {
           id: event.id,
           tenantId: event.tenantId,
@@ -678,7 +681,26 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       },
     },
   });
-  const queueDirectory = createDomainQueueDirectory(commerceQueue, homesQueue, ...(dependencies.domainQueueRegistrations ?? []));
+  const merchantSystemQueue = dependencies.merchantSystemConnectorRegistry ? defineDomainQueueRegistration({
+    schemaVersion: "neo-domain-queue-registration-v1",
+    domain: "merchant-system",
+    eventContractVersion: "neo-merchant-system-event-v1",
+    commandContractVersion: "neo-merchant-system-command-v1",
+    inbox: {
+      merchant_system_event: async (_database, queuedEvent) => await processMerchantSystemWebhookInboxEvent(
+        db,
+        dependencies.merchantSystemConnectorRegistry!,
+        queuedEvent as InboxEvent<{ connectionId: string; event: MerchantSystemWebhookEvent }, "merchant_system_event">,
+      ),
+    },
+    outbox: {},
+  }) : undefined;
+  const queueDirectory = createDomainQueueDirectory(
+    commerceQueue,
+    homesQueue,
+    ...(merchantSystemQueue ? [merchantSystemQueue] : []),
+    ...(dependencies.domainQueueRegistrations ?? []),
+  );
   return {
     async inbox(event: InboxEvent) {
       return await dispatchDomainInbox(db, queueDirectory, event);

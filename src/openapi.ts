@@ -1,6 +1,6 @@
 import { apiUrl, docsUrl, publicSiteUrl, type RuntimeEnv } from "./env";
 
-export const OPENAPI_VERSION = "2026-07-20";
+export const OPENAPI_VERSION = "2026-09-02";
 
 type HttpMethod = "get" | "post";
 
@@ -44,6 +44,7 @@ const REQUIRED_PATHS = [
   "/health/queues",
   "/webhooks/whatsapp",
   "/webhooks/whatsapp/flows",
+  "/webhooks/fisco",
   "/webhooks/payout",
   "/webhooks/paystack",
   "/webhooks/flutterwave",
@@ -98,6 +99,7 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
       { name: "Payments", description: "Signed Paystack and Flutterwave payment or adjustment callbacks." },
       { name: "Logistics", description: "Signed Kwik and Sendbox shipment-tracking callbacks." },
       { name: "Payouts", description: "Signed payout-provider transfer callbacks. Live transfer enablement remains separately gated." },
+      { name: "Merchant systems", description: "Signed merchant-system callbacks used to refresh provider-owned projections." },
     ],
     paths: {
       "/": {
@@ -209,6 +211,21 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
           },
         },
       },
+      "/webhooks/fisco": {
+        post: {
+          operationId: "receiveFiscoWebhook",
+          tags: ["Merchant systems"],
+          summary: "Receive a signed Fisco inventory event",
+          description: "Available only when the Fisco adapter and one matching merchant connection are configured. Neo verifies the HMAC-SHA256 signature over the exact raw body, binds business_id to that connection, durably stores the event, and deduplicates by event id before updating the provider projection.",
+          security: [{ FiscoWebhookSignature: [] }],
+          requestBody: requestBody("Fisco-owned inventory lifecycle envelope. The signature covers the exact raw JSON bytes.", "FiscoWebhookEnvelope"),
+          responses: {
+            ...callbackResponses(),
+            "404": jsonResponse("The Fisco adapter or webhook capability is not configured.", "ErrorResponse"),
+            "503": jsonResponse("The matching merchant-system connection is unavailable.", "ErrorResponse"),
+          },
+        },
+      },
       "/webhooks/payout": {
         post: {
           operationId: "receivePayoutWebhook",
@@ -270,6 +287,7 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
         MetaVerifyToken: { type: "apiKey", in: "query", name: "hub.verify_token", description: "Server-configured Meta verification token. Never place a real value in shared examples or logs." },
         MetaWebhookSignature: { type: "apiKey", in: "header", name: "x-hub-signature-256", description: "Meta HMAC signature over the exact raw body." },
         NeoWhatsAppSignature: { type: "apiKey", in: "header", name: "x-neo-whatsapp-signature", description: "Compatibility signature header for the selected WhatsApp adapter." },
+        FiscoWebhookSignature: { type: "apiKey", in: "header", name: "x-fisco-signature", description: "Lowercase hexadecimal HMAC-SHA256 signature over the exact raw request body." },
         PayoutWebhookSignature: { type: "apiKey", in: "header", name: "x-neo-payout-signature", description: "Signature verified by the selected payout adapter." },
         PaystackWebhookSignature: { type: "apiKey", in: "header", name: "x-paystack-signature", description: "Paystack HMAC signature over the exact raw body." },
         FlutterwaveWebhookSignature: { type: "apiKey", in: "header", name: "flutterwave-signature", description: "Current Flutterwave webhook signature." },
@@ -337,8 +355,8 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
             configured: {
               type: "object",
               additionalProperties: false,
-              required: ["ai", "identity", "logistics", "payment", "whatsapp"],
-              properties: Object.fromEntries(["ai", "identity", "logistics", "payment", "whatsapp"].map((name) => [name, { type: "string" }])),
+              required: ["ai", "identity", "logistics", "merchantSystem", "payment", "whatsapp"],
+              properties: Object.fromEntries(["ai", "identity", "logistics", "merchantSystem", "payment", "whatsapp"].map((name) => [name, { type: "string" }])),
             },
             certification: { type: "array", description: "Public-safe exact-target certification summaries.", items: reference("ProviderCertificationHealth") },
             observed: { type: "array", items: reference("ProviderObservation") },
@@ -415,6 +433,19 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
             encrypted_aes_key: { type: "string", description: "Base64-encoded RSA-OAEP encrypted session key." },
             initial_vector: { type: "string", description: "Base64-encoded AES-GCM initialization vector." },
           },
+        },
+        FiscoWebhookEnvelope: {
+          type: "object",
+          additionalProperties: false,
+          required: ["id", "type", "created_at", "business_id", "data"],
+          properties: {
+            id: { type: "string", example: "evt_example" },
+            type: { type: "string", enum: ["test.ping", "inventory.created", "inventory.updated", "inventory.deleted", "inventory.low_stock"] },
+            created_at: { type: "string", format: "date-time" },
+            business_id: { type: "string", example: "business_example" },
+            data: { type: "object", additionalProperties: true },
+          },
+          description: "Provider-owned Fisco envelope. The current adapter handles test pings and item-level inventory lifecycle events only.",
         },
         PaymentWebhookEnvelope: {
           type: "object",
@@ -506,7 +537,7 @@ export function validateOpenApiDocument(document: OpenApiDocument): OpenApiValid
     }
   }
 
-  if (operations !== 13) issues.push(`Expected 13 documented operations, found ${operations}.`);
+  if (operations !== 14) issues.push(`Expected 14 documented operations, found ${operations}.`);
   const serialized = JSON.stringify(document);
   for (const forbidden of ["sk_live_", "sk_test_", "BEGIN PRIVATE KEY", "CLOSED_BETA_INVITE_TOKEN=", "postgres.internal"]) {
     if (serialized.includes(forbidden)) issues.push(`Potential secret-bearing OpenAPI text: ${forbidden}`);
