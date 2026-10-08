@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { startWhatsAppLab } from "../src/whatsapp-lab";
+import { createMetaWhatsAppProvider, type WhatsAppOutboundMessage } from "../src/whatsapp";
 
 const testPostgresUrl = process.env.NEO_TEST_POSTGRES_URL
   ?? process.env.POSTGRES_DATABASE_URL
@@ -53,11 +54,25 @@ test("WhatsApp Lab runs the signed buyer checkout path and keeps confirmation/pa
   const resultAction = ((results.interactive?.sections as Array<{ rows: Array<{ id: string }> }>)[0]?.rows[0]?.id);
   assert.ok(resultAction);
 
+  const countBeforeInvalidReply = state.inbound.length;
+  const invalidReply = await post("/api/interactions", { outboundId: results.id, actionId: "not-a-choice" });
+  assert.equal(invalidReply.response.status, 500);
+  assert.equal((await snapshot()).inbound.length, countBeforeInvalidReply, "a reply absent from the actual message cannot reach the signed webhook");
   const selection = await post("/api/interactions", { outboundId: results.id, actionId: resultAction });
   assert.equal(selection.response.status, 200);
   state = await snapshot();
   const launch = state.outbound.at(-1)!;
   assert.equal(launch.interactive?.type, "flow", JSON.stringify(launch));
+  const conversations = await (await fetch(`${lab.url}/api/conversations`)).json() as { messages: Array<{ kind: string; displayBody: string }> };
+  const selectedRow = (results.interactive!.sections as Array<{ rows: Array<{ id: string; title: string }> }>).flatMap(section => section.rows).find(row => row.id === resultAction)!;
+  assert.equal(conversations.messages.filter(message => message.kind === "interactive").at(-1)?.displayBody, selectedRow.title);
+  const roomAsset = await fetch(`${lab.url}/assets/lab/sample-room.jpg`);
+  assert.equal(roomAsset.headers.get("content-type"), "image/jpeg");
+  assert.equal(Buffer.from(await roomAsset.arrayBuffer()).subarray(0, 2).toString("hex"), "ffd8");
+  const videoAsset = await fetch(`${lab.url}/assets/lab/video-codec-fixture.mp4`);
+  assert.equal(videoAsset.headers.get("content-type"), "video/mp4");
+  assert.equal(Buffer.from(await videoAsset.arrayBuffer()).subarray(4, 8).toString(), "ftyp");
+
 
   const opened = await post("/api/flows/open", { outboundId: launch.id });
   assert.equal(opened.response.status, 200);
@@ -408,4 +423,121 @@ test("WhatsApp Lab exercises every seller product input through the real runtime
     /Elim Table Water 50cl|30 packs|50cl bottled table water|Category: drinks|Price: ₦1,000|product photo/i,
     "the inspector must expose completeness without replaying seller content",
   );
+});
+
+
+test("WhatsApp Lab retains actually delivered Homes photos and videos after link expiry, and purges them on reset", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_media_retention"), appPort: 4320, port: 4321 });
+  context.after(async () => await lab.close());
+  const supplier = "+2348090000111", renter = "+2348090000112";
+  type Message = { id: string; toPhoneNumber: string; messageType: string; body?: string; mediaUrl?: string; mediaPreviewUrl?: string; interactive?: { type: string; buttons?: Array<{ id: string; title: string }>; sections?: Array<{ rows: Array<{ id: string; title: string }> }> } };
+  const snapshot = async () => await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Message[] };
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200, await response.text());
+  };
+  const text = async (phoneNumber: string, value: string) => await post("/api/messages", { phoneNumber, text: value });
+  const choose = async (phoneNumber: string, title: string) => {
+    const message = (await snapshot()).outbound.filter(message => message.toPhoneNumber === phoneNumber).at(-1)!;
+    const choice = message.interactive?.buttons?.find(button => button.title === title);
+    assert.ok(choice, JSON.stringify(message));
+    await post("/api/interactions", { outboundId: message.id, actionId: choice.id });
+  };
+  await text(supplier, "I'm moving out of my apartment");
+  await text(supplier, "Gwarinpa, Abuja");
+  await post("/api/locations", { phoneNumber: supplier, latitude: 9.0765, longitude: 7.3986, name: "Gwarinpa, Abuja" });
+  for (const value of ["Two-bedroom flat", "₦3.5m annual", "1 year upfront", "No more fees", new Date().toISOString().slice(0, 10)]) await text(supplier, value);
+  await post("/api/media", { phoneNumber: supplier, mediaType: "video", caption: "walkthrough" });
+  await post("/api/media", { phoneNumber: supplier, mediaType: "image", caption: "outside" });
+  await choose(supplier, "Confirm publish");
+  for (const kind of ["photos", "videos"]) {
+    await text(supplier, `share listing ${kind} with matched renters`);
+    await choose(supplier, "Confirm permission");
+  }
+  for (const value of ["I need a two-bedroom flat around Gwarinpa, nothing pass ₦4m", "Annual rent", "This month", "Notify me"]) await text(renter, value);
+  await choose(renter, "Confirm");
+  await text(renter, "my options");
+  const choices = (await snapshot()).outbound.filter(message => message.toPhoneNumber === renter).at(-1)!;
+  const row = choices.interactive?.sections?.flatMap(section => section.rows)[0];
+  assert.ok(row, JSON.stringify(choices));
+  await post("/api/interactions", { outboundId: choices.id, actionId: row.id });
+  const preview = (await snapshot()).outbound.filter(message => message.toPhoneNumber === renter).at(-1)!;
+  assert.equal(preview.messageType, "image");
+  assert.match(preview.body!, /Here's a two-bedroom flat in Gwarinpa/);
+  assert.deepEqual(preview.interactive?.buttons?.map(button => button.title), ["See photos", "View costs", "More actions"]);
+  await choose(renter, "See photos");
+  await choose(renter, "Watch video");
+  const firstVideo = (await snapshot()).outbound.filter(message => message.toPhoneNumber === renter).at(-1)!;
+  assert.match(firstVideo.body!, /video 1 of 1.*part 1 of 1/);
+  await choose(renter, "Replay part");
+  const replay = (await snapshot()).outbound.filter(message => message.toPhoneNumber === renter).at(-1)!;
+  assert.equal(replay.messageType, "video", JSON.stringify(replay));
+  assert.equal(new URL(replay.mediaUrl!).pathname, new URL(firstVideo.mediaUrl!).pathname);
+  assert.deepEqual(replay.interactive?.buttons, firstVideo.interactive?.buttons);
+  const costs = preview.interactive!.buttons!.find(button => button.title === "View costs")!;
+  await post("/api/interactions", { outboundId: preview.id, actionId: costs.id });
+  assert.match((await snapshot()).outbound.filter(message => message.toPhoneNumber === renter).at(-1)!.body!, /₦3,500,000/);
+  const more = preview.interactive!.buttons!.find(button => button.title === "More actions")!;
+  await post("/api/interactions", { outboundId: preview.id, actionId: more.id });
+  const actions = (await snapshot()).outbound.filter(message => message.toPhoneNumber === renter).at(-1)!;
+  assert.equal(actions.interactive?.type, "list");
+  const save = actions.interactive!.sections!.flatMap(section => section.rows).find(row => row.title === "Save home")!;
+  assert.ok(save);
+  await post("/api/interactions", { outboundId: actions.id, actionId: save.id });
+  assert.match((await snapshot()).outbound.filter(message => message.toPhoneNumber === renter).at(-1)!.body!, /saved/i);
+  const delivered = (await snapshot()).outbound.filter(message => message.toPhoneNumber === renter && message.mediaPreviewUrl);
+  assert.ok(delivered.some(message => message.messageType === "image"), "standard mode delivers the actual photo");
+  assert.ok(delivered.some(message => message.messageType === "video"), "tour delivers the validated MP4");
+  const originalFetch = globalThis.fetch;
+  const wireMessages: any[] = [];
+  globalThis.fetch = (async (url, init) => {
+    if (String(url).startsWith("https://graph.facebook.com/")) {
+      wireMessages.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ messages: [{ id: "wamid.local-media-parity" }] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return originalFetch(url, init);
+  }) as typeof fetch;
+  try {
+    const meta = createMetaWhatsAppProvider({ appSecret: "local-secret", accessToken: "local-token", phoneNumberId: "local-phone" });
+    for (const message of delivered) {
+      await meta.sendMessage({ toPhoneNumber: renter, messageType: message.messageType, body: message.body, mediaUrl: message.mediaUrl, interactive: message.interactive } as WhatsAppOutboundMessage);
+      const wire = wireMessages.at(-1);
+      assert.equal(wire.type, "interactive");
+      assert.equal(wire.interactive.body.text, message.body, "production Meta uses the exact conversational lab caption");
+      assert.equal(wire.interactive.header[message.messageType].link, message.mediaUrl);
+      assert.deepEqual(wire.interactive.action.buttons.map((button: any) => button.reply), message.interactive!.buttons, "production Meta uses every exact home-bound lab action");
+    }
+  } finally { globalThis.fetch = originalFetch; }
+  const originalBytes = new Map<string, Buffer>();
+  for (const message of delivered) {
+    assert.match(message.mediaPreviewUrl!, /^\/api\/captured-media\/[a-f0-9-]{36}$/);
+    const original = await fetch(message.mediaUrl!);
+    assert.equal(original.status, 200);
+    originalBytes.set(message.id, Buffer.from(await original.arrayBuffer()));
+    const received = await fetch(`${lab.url}${message.mediaPreviewUrl}`);
+    assert.equal(received.status, 200);
+    assert.equal(received.headers.get("cache-control"), "private, no-store");
+    assert.equal(received.headers.get("content-type"), message.messageType === "video" ? "video/mp4" : "image/jpeg");
+    assert.deepEqual(Buffer.from(await received.arrayBuffer()), originalBytes.get(message.id));
+  }
+  const originalClock = Date.now;
+  try {
+    Date.now = () => originalClock() + 6 * 60_000;
+    for (const message of delivered) {
+      assert.equal((await fetch(message.mediaUrl!)).status, 404, "original production proof expires");
+      const received = await fetch(`${lab.url}${message.mediaPreviewUrl}`);
+      assert.equal(received.status, 200, "received attachment survives expiry");
+      assert.deepEqual(Buffer.from(await received.arrayBuffer()), originalBytes.get(message.id));
+    }
+  } finally { Date.now = originalClock; }
+  await lab.db.execute("UPDATE homes_listings SET matched_media_permission=FALSE,matched_video_permission=FALSE WHERE tenant_id='neo-homes'");
+  for (const message of delivered) {
+    assert.equal((await fetch(message.mediaUrl!)).status, 404, "revocation prevents a new production fetch");
+    const received = await fetch(`${lab.url}${message.mediaPreviewUrl}`);
+    assert.equal(received.status, 200, "revocation cannot recall an already delivered attachment");
+    assert.deepEqual(Buffer.from(await received.arrayBuffer()), originalBytes.get(message.id));
+  }
+  assert.equal((await fetch(`${lab.url}/api/captured-media/00000000-0000-4000-8000-000000000000`)).status, 404);
+  await lab.reset();
+  for (const message of delivered) assert.equal((await fetch(`${lab.url}${message.mediaPreviewUrl}`)).status, 404, "reset purges retained private bytes");
 });

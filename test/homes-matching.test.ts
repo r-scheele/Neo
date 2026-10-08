@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/db";
 import { AmbiguousProviderError, claimNextOutboxCommand, failOutboxCommand, getOutboxCommand } from "../src/durable-queue";
@@ -12,6 +13,7 @@ import {
   evaluateHomesListingMatches,
   evaluateHomesSearchMatches,
   homesMetrics,
+  queueHomesMatchMediaNotifications,
   stageHomesInterest,
   stageHomesListerConsent,
   type HomesMatchAlertCommandPayload,
@@ -19,7 +21,7 @@ import {
 } from "../src/verticals/homes/homes-matching";
 import {
   addHomesListingMedia, createOrResumeHomesListingDraft, publishHomesListing, setHomesListingLocation,
-  stageHomesListingPublication, updateHomesListingDetails,
+  stageHomesListingPublication, updateHomesListingDetails, replaceHomesListingFee, type HomesListing, type HomesListingFee,
 } from "../src/verticals/homes/homes-listings";
 import {
   confirmHomesSearchAction, createOrResumeHomesSearchDraft, stageHomesSearchAction, updateHomesSearch,
@@ -29,10 +31,11 @@ import { deleteHomesParticipantData } from "../src/verticals/homes/homes-privacy
 import { confirmHomesAccessGrant, createHomesAccessProduct, stageHomesAccessGrant } from "../src/verticals/homes/homes-access";
 import { processHomesConversation } from "../src/verticals/homes/homes-conversation";
 
-const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xdb]);
+const jpeg = readFileSync(new URL("../assets/lab/sample-room.jpg", import.meta.url));
 const storage: UploadStorage = { async get() { return jpeg; }, async put() {}, async remove() {} };
 
-test("MV-05 matching queues only relevant consented alerts and rechecks eligibility before exact-route delivery", async () => {
+test("MV-05 matching queues only relevant consented alerts and rechecks eligibility before exact-route delivery", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
   await runMigrations(db);
   const delivered: WhatsAppOutboundMessage[] = [];
@@ -60,6 +63,7 @@ test("MV-05 matching queues only relevant consented alerts and rechecks eligibil
     const command = await getOutboxCommand<HomesMatchAlertCommandPayload>(db, alert.outbox_command_id);
     await deliverHomesMatchAlert(db, command, provider);
     assert.equal(delivered.length, 1);
+    assert.ok((delivered[0]?.body ?? "").length <= 1024);
     assert.equal(delivered[0]?.channelAddress?.routeId, "homes-primary");
     assert.equal(delivered[0]?.channelAddress?.phoneNumberId, "phone-homes");
     assert.doesNotMatch(delivered[0]?.body ?? "", /9\.0765|7\.3986|2348000000071/);
@@ -74,7 +78,8 @@ test("MV-05 matching queues only relevant consented alerts and rechecks eligibil
   } finally { await db.close(); }
 });
 
-test("MV-05 a newly active search evaluates already-published listings without re-evaluating other searches", async () => {
+test("MV-05 a newly active search evaluates already-published listings without re-evaluating other searches", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
   await runMigrations(db);
   try {
@@ -96,7 +101,8 @@ test("MV-05 a newly active search evaluates already-published listings without r
   } finally { await db.close(); }
 });
 
-test("MV-03 a published listing can be withdrawn through its Homes conversation and is excluded from later searches", async () => {
+test("MV-03 a published listing can be withdrawn through its Homes conversation and is excluded from later searches", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
   await runMigrations(db);
   try {
@@ -121,7 +127,8 @@ test("MV-03 a published listing can be withdrawn through its Homes conversation 
   } finally { await db.close(); }
 });
 
-test("MV-05 interest and introduction require current seeker and lister consent and end after one idempotent introduction", async () => {
+test("MV-05 interest and introduction require current seeker and lister consent and end after one idempotent introduction", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
   await runMigrations(db);
   try {
@@ -149,7 +156,8 @@ test("MV-05 interest and introduction require current seeker and lister consent 
   } finally { await db.close(); }
 });
 
-test("MV-07 privacy deletion clears Homes subscriptions and suppresses derived matching state", async () => {
+test("MV-07 privacy deletion clears Homes subscriptions and suppresses derived matching state", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
   await runMigrations(db);
   try {
@@ -159,7 +167,7 @@ test("MV-07 privacy deletion clears Homes subscriptions and suppresses derived m
     const result = await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId: search.participantId, actorId: "privacy-fulfilment", sourceEventId: "privacy-delete", traceId: "trace-privacy-delete", now: "2026-08-03T15:01:00.000Z" });
     assert.equal(result.searchesDeleted, 1);
     assert.equal(result.alertsSuppressed, 1);
-    assert.deepEqual(await db.queryOne("SELECT status, area_label, reference_latitude, notification_consent FROM homes_search_subscriptions WHERE id = $1", [search.id]), { status: "deleted", area_label: null, reference_latitude: null, notification_consent: false });
+    assert.deepEqual(await db.queryOne("SELECT status, area_label, reference_latitude, max_upfront_minor_units, unresolved_budget_minor_units, notification_consent FROM homes_search_subscriptions WHERE id = $1", [search.id]), { status: "deleted", area_label: null, reference_latitude: null, max_upfront_minor_units: null, unresolved_budget_minor_units: null, notification_consent: false });
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_match_alerts"))?.status, "suppressed");
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_matches"))?.status, "stale");
     assert.match((await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1", [search.participantId]))!.canonical_phone, /^deleted:[a-f0-9]{64}$/);
@@ -167,7 +175,8 @@ test("MV-07 privacy deletion clears Homes subscriptions and suppresses derived m
   } finally { await db.close(); }
 });
 
-test("MV-07 an ambiguous Homes alert stays pending while its exact command enters reconciliation", async () => {
+test("MV-07 an ambiguous Homes alert stays pending while its exact command enters reconciliation", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
   await runMigrations(db);
   try {
@@ -186,7 +195,8 @@ test("MV-07 an ambiguous Homes alert stays pending while its exact command enter
   } finally { await db.close(); }
 });
 
-test("MV-05 the interest and mutual-consent introduction loop completes through Homes WhatsApp actions", async () => {
+test("MV-05 the interest and mutual-consent introduction loop completes through Homes WhatsApp actions", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
   await runMigrations(db);
   const sent: WhatsAppOutboundMessage[] = [];
@@ -205,6 +215,7 @@ test("MV-05 the interest and mutual-consent introduction loop completes through 
   try {
     const listing = await seedListing(db, "+2348000000095", "Gwarinpa, Abuja", 9.0765, 7.3986);
     await seedSearch(db, "+2348000000096", "Gwarinpa, Abuja", 4_000_000_00, true);
+    await db.execute("UPDATE homes_listings SET matched_media_permission=TRUE WHERE id=$1", [listing.id]);
     const match = (await evaluateHomesListingMatches(db, { tenantId: "neo-homes", listingId: listing.id, routeId: "homes-primary", channelAddress, sourceEventId: "connection-match", traceId: "trace-connection-match", now: "2026-08-03T17:00:00.000Z" })).eligible[0]!;
     const interestReview = await turn("+2348000000096", `homes:interest:${match.id}`, 1);
     const interestToken = interestReview.message.interactive?.type === "button" ? interestReview.message.interactive.buttons[0]?.id : undefined;
@@ -212,11 +223,36 @@ test("MV-05 the interest and mutual-consent introduction loop completes through 
     const expressed = await turn("+2348000000096", interestToken, 2);
     assert.equal(expressed.outcome, "homes_interest_expressed");
     const mediaCommands = await db.query<{ id: string }>("SELECT id FROM outbox_commands WHERE idempotency_key LIKE 'homes-match-media:%' ORDER BY id");
-    assert.equal(mediaCommands.length, 2);
-    for (const command of mediaCommands) await deliverHomesDomainNotification(db, await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, command.id), provider, storage);
-    assert.equal(uploaded.length, 2);
-    assert.equal(sent.slice(-2).every((message) => message.messageType === "image" && message.mediaUrl?.startsWith("meta:image:homes-media-")), true);
-    assert.equal(sent.slice(-2).every((message) => !/9\.0765|7\.3986|2348000000095/.test(message.body ?? "")), true);
+    assert.equal(mediaCommands.length, 1);
+    for (const command of mediaCommands) await deliverHomesDomainNotification(db, await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, command.id), provider, storage, { baseUrl: "https://homes.test", secret: "test-homes-native-secret" });
+    assert.equal(uploaded.length, 0, "original private bytes are never uploaded directly");
+    const photo = sent.at(-1)!;
+    assert.equal(photo.messageType, "image");
+    assert.match(photo.mediaUrl ?? "", /^https:\/\/homes.test\/homes\/photos\//);
+    assert.match(photo.body ?? "", /Here's a two-bedroom flat/);
+    assert.equal(photo.interactive?.type, "button");
+    assert.equal(photo.interactive?.type === "button" && photo.interactive.buttons.some(button => button.title === "View costs"), true);
+    assert.doesNotMatch(photo.body ?? "", /9\.0765|7\.3986|2348000000095/);
+    const mediaCommand = await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, mediaCommands[0]!.id);
+    const before = sent.length;
+    const queueInput = { tenantId: "neo-homes", matchId: match.id, seekerParticipantId: match.seekerParticipantId, routeId: "homes-primary", channelAddress, traceId: "media-preferences" };
+    await db.execute("INSERT INTO homes_media_preference (tenant_id,participant_id,mode,updated_at) VALUES ($1,$2,'data_light',$3)", ["neo-homes", match.seekerParticipantId, new Date().toISOString()]);
+    assert.deepEqual(await queueHomesMatchMediaNotifications(db, queueInput), []);
+    await deliverHomesDomainNotification(db, mediaCommand, provider, storage, { baseUrl: "https://homes.test", secret: "test-homes-native-secret" });
+    assert.equal(sent.length, before, "a changed media preference suppresses a queued cover photo");
+    await db.execute("DELETE FROM homes_media_preference WHERE tenant_id=$1 AND participant_id=$2", ["neo-homes", match.seekerParticipantId]);
+    await db.execute("UPDATE homes_listings SET matched_media_permission=FALSE WHERE id=$1", [listing.id]);
+    assert.deepEqual(await queueHomesMatchMediaNotifications(db, queueInput), []);
+    await deliverHomesDomainNotification(db, mediaCommand, provider, storage, { baseUrl: "https://homes.test", secret: "test-homes-native-secret" });
+    assert.equal(sent.length, before, "supplier revocation suppresses already queued media");
+    await db.execute("UPDATE homes_listings SET matched_media_permission=TRUE, matched_video_permission=TRUE WHERE id=$1", [listing.id]);
+    assert.equal(mediaCommand.payload.kind, "match_media");
+    if (mediaCommand.payload.kind === "match_media") {
+      await db.execute("UPDATE homes_listing_media SET media_type='video',content_type='video/mp4' WHERE id=$1", [mediaCommand.payload.mediaId]);
+      await deliverHomesDomainNotification(db, mediaCommand, provider, storage, { baseUrl: "https://homes.test", secret: "test-homes-native-secret" });
+      assert.equal(sent.length, before, "legacy queued videos stay request-only even with supplier permission");
+      assert.equal(uploaded.length, 0);
+    }
     const consentCommandRow = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE idempotency_key LIKE 'homes-lister-consent:%'");
     assert.ok(consentCommandRow);
     await deliverHomesDomainNotification(db, await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, consentCommandRow.id), provider);
@@ -242,23 +278,59 @@ test("MV-05 the interest and mutual-consent introduction loop completes through 
   } finally { await db.close(); }
 });
 
-async function seedListing(db: AppDatabase, phone: string, area: string, latitude: number, longitude: number) {
+async function seedListing(db: AppDatabase, phone: string, area: string, latitude: number, longitude: number, details: Partial<Pick<HomesListing, "rentMinorUnits" | "rentPeriod" | "rentPeriodsDueUpfront">> = {}, fees: Pick<HomesListingFee, "label" | "amountMinorUnits" | "cadence" | "dueTiming" | "refundable" | "periodsDueUpfront">[] = []) {
   const created = await createOrResumeHomesListingDraft(db, { tenantId: "neo-homes", actorId: phone, phoneNumber: phone, conversationIdentity: `homes-primary:${phone}`, sourceRouteId: "homes-primary", sourceEventId: `listing:${phone}`, traceId: `trace:listing:${phone}`, now: "2026-08-03T10:00:00.000Z" });
   const scope = { tenantId: "neo-homes", actorId: phone, ownerParticipantId: created.participant.id, listingId: created.listing.id, conversationIdentity: `homes-primary:${phone}` };
   let listing = await setHomesListingLocation(db, { ...scope, expectedVersion: 1, latitude, longitude, source: "whatsapp_shared_location", sourceEventId: `location:${phone}`, traceId: `trace:location:${phone}`, now: "2026-08-03T10:01:00.000Z" });
-  listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, apartmentType: "Two-bedroom flat", rentMinorUnits: 3_500_000_00, rentPeriod: "annual", feesConfirmed: true, availabilityDate: "2026-09-01", areaLabel: area, sourceEventId: `details:${phone}`, traceId: `trace:details:${phone}`, now: "2026-08-03T10:02:00.000Z" });
+  listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, apartmentType: "Two-bedroom flat", rentMinorUnits: 3_500_000_00, rentPeriod: "annual", rentPeriodsDueUpfront: 1, ...details, feesConfirmed: fees.length === 0, availabilityDate: "2026-09-01", areaLabel: area, sourceEventId: `details:${phone}`, traceId: `trace:details:${phone}`, now: "2026-08-03T10:02:00.000Z" });
+  for (const fee of fees) listing = await replaceHomesListingFee(db, { ...scope, expectedVersion: listing.version, ...fee, sourceEventId: `fee:${phone}:${fee.label}`, traceId: `fee:${phone}`, now: "2026-08-03T10:02:10.000Z" });
+  if (fees.length) listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, feesConfirmed: true, sourceEventId: `fees-complete:${phone}`, traceId: `fees-complete:${phone}`, now: "2026-08-03T10:02:20.000Z" });
   listing = (await addHomesListingMedia(db, storage, { ...scope, expectedVersion: listing.version, classification: "interior", provider: "meta", providerMediaId: `inside:${phone}`, providerMessageId: `inside:${phone}`, sourceEventId: `inside:${phone}`, traceId: `trace:inside:${phone}`, file: { contentType: "image/jpeg", fileName: "inside.jpg", data: jpeg }, now: "2026-08-03T10:03:00.000Z" })).listing;
   listing = (await addHomesListingMedia(db, storage, { ...scope, expectedVersion: listing.version, classification: "exterior", provider: "meta", providerMediaId: `outside:${phone}`, providerMessageId: `outside:${phone}`, sourceEventId: `outside:${phone}`, traceId: `trace:outside:${phone}`, file: { contentType: "image/jpeg", fileName: "outside.jpg", data: jpeg }, now: "2026-08-03T10:04:00.000Z" })).listing;
   const review = await stageHomesListingPublication(db, { ...scope, expectedVersion: listing.version, sourceEventId: `review:${phone}`, traceId: `trace:review:${phone}`, expiresAt: "2026-08-03T10:30:00.000Z", now: "2026-08-03T10:05:00.000Z" });
   return await publishHomesListing(db, { ...scope, token: review.token, confirmationEventId: `publish:${phone}`, traceId: `trace:publish:${phone}`, now: "2026-08-03T10:06:00.000Z" });
 }
 
-async function seedSearch(db: AppDatabase, phone: string, area: string, maximum: number, consent: boolean) {
+async function seedSearch(db: AppDatabase, phone: string, area: string, maximum: number, consent: boolean, budget: "legacy" | "upfront" | "monthly" = "legacy") {
   const created = await createOrResumeHomesSearchDraft(db, { tenantId: "neo-homes", actorId: phone, phoneNumber: phone, conversationIdentity: `homes-primary:${phone}`, sourceRouteId: "homes-primary", sourceEventId: `search:${phone}`, traceId: `trace:search:${phone}`, now: "2026-08-03T11:00:00.000Z" });
   const scope = { tenantId: "neo-homes", actorId: phone, participantId: created.participant.id, subscriptionId: created.subscription.id, conversationIdentity: `homes-primary:${phone}` };
-  const search = await updateHomesSearch(db, { ...scope, expectedVersion: 1, apartmentType: "Two-bedroom flat", areaLabel: area, maxRentMinorUnits: maximum, maxRentPeriod: "annual", feeTreatment: "rent_plus_disclosed_fees", moveInStart: "2026-09-01", moveInEnd: "2026-09-30", mobilityPreferenceConfirmed: true, notificationPreference: "standard", notificationConsent: consent, expiresAt: "2026-10-01T00:00:00.000Z", sourceEventId: `search-details:${phone}`, traceId: `trace:search-details:${phone}`, now: "2026-08-03T11:01:00.000Z" });
+  const search = await updateHomesSearch(db, { ...scope, expectedVersion: 1, apartmentType: "Two-bedroom flat", areaLabel: area, ...(budget === "upfront" ? { maxUpfrontMinorUnits: maximum } : { maxRentMinorUnits: maximum, maxRentPeriod: budget === "monthly" ? "monthly" as const : "annual" as const, ...(budget === "legacy" ? { feeTreatment: "rent_plus_disclosed_fees" as const } : {}) }), moveInStart: "2026-09-01", moveInEnd: "2026-09-30", mobilityPreferenceConfirmed: true, notificationPreference: "standard", notificationConsent: consent, expiresAt: "2026-10-01T00:00:00.000Z", sourceEventId: `search-details:${phone}`, traceId: `trace:search-details:${phone}`, now: "2026-08-03T11:01:00.000Z" });
   if (!consent) return { ...search, participantId: created.participant.id };
   const review = await stageHomesSearchAction(db, { ...scope, action: "activate_search", expectedVersion: search.version, sourceEventId: `search-review:${phone}`, traceId: `trace:search-review:${phone}`, expiresAt: "2026-08-03T11:30:00.000Z", now: "2026-08-03T11:02:00.000Z" });
   const active = await confirmHomesSearchAction(db, { ...scope, action: "activate_search", token: review.token, confirmationEventId: `search-activate:${phone}`, traceId: `trace:search-activate:${phone}`, now: "2026-08-03T11:03:00.000Z" });
   return { ...active, participantId: created.participant.id };
 }
+
+test("Homes matching enforces upfront cash separately from rent and preserves legacy fee limits", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const cases = [
+    { label: "total only fits", maximum: 400_000_000, budget: "upfront" as const, details: {}, fees: [], expected: 1 },
+    { label: "two years exceeds cash", maximum: 400_000_000, budget: "upfront" as const, details: { rentPeriodsDueUpfront: 2 }, fees: [], expected: 0 },
+    { label: "unknown rent due", maximum: 400_000_000, budget: "upfront" as const, details: { rentPeriodsDueUpfront: 0 }, fees: [], expected: 0 },
+    { label: "unknown fee timing", maximum: 400_000_000, budget: "upfront" as const, details: {}, fees: [{ label: "Service", amountMinorUnits: 10_000_000, cadence: "annual" as const, dueTiming: "unknown" as const }], expected: 0 },
+    { label: "unknown recurring upfront quantity", maximum: 400_000_000, budget: "upfront" as const, details: {}, fees: [{ label: "Service", amountMinorUnits: 10_000_000, cadence: "monthly" as const, dueTiming: "upfront" as const }], expected: 0 },
+    { label: "multiple recurring upfront periods exceed cap", maximum: 400_000_000, budget: "upfront" as const, details: {}, fees: [{ label: "Service", amountMinorUnits: 20_000_000, cadence: "monthly" as const, dueTiming: "upfront" as const, periodsDueUpfront: 3 }], expected: 0 },
+    { label: "refundable cash exceeds cap", maximum: 360_000_000, budget: "upfront" as const, details: {}, fees: [{ label: "Deposit", amountMinorUnits: 20_000_000, cadence: "one_time" as const, dueTiming: "upfront" as const, refundable: true }], expected: 0 },
+    { label: "annual rent within monthly cap", maximum: 30_000_000, budget: "monthly" as const, details: {}, fees: [], expected: 1 },
+    { label: "monthly rent within annual cap", maximum: 400_000_000, budget: "legacy" as const, details: { rentMinorUnits: 30_000_000, rentPeriod: "monthly" as const, rentPeriodsDueUpfront: 12 }, fees: [], expected: 1 },
+    { label: "legacy combined fees exceed cap", maximum: 360_000_000, budget: "legacy" as const, details: {}, fees: [{ label: "Service", amountMinorUnits: 20_000_000, cadence: "annual" as const, dueTiming: "upfront" as const }], expected: 0 },
+  ];
+  for (const entry of cases) {
+    const db = openTestDatabase();
+    await runMigrations(db);
+    try {
+      const listing = await seedListing(db, "+2348000000083", "Gwarinpa", 9.0765, 7.3986, entry.details, entry.fees);
+      await seedSearch(db, "+2348000000084", "Gwarinpa", entry.maximum, true, entry.budget);
+      const input = { tenantId: "neo-homes", listingId: listing.id, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, sourceEventId: "cost-match", traceId: "cost-match", now: "2026-08-03T13:00:00.000Z" };
+      const result = await evaluateHomesListingMatches(db, input);
+      assert.equal(result.eligible.length, entry.expected, entry.label);
+      assert.equal((await evaluateHomesListingMatches(db, input)).queuedAlerts, 0, `${entry.label}: retry`);
+      if (entry.expected) {
+        const alert = await db.queryOne<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts");
+        const sent: WhatsAppOutboundMessage[] = [];
+        await deliverHomesMatchAlert(db, await getOutboxCommand<HomesMatchAlertCommandPayload>(db, alert!.outbox_command_id), { ...mockWhatsAppProvider, sendMessage(message) { sent.push(message); return { providerMessageId: "cost-card", rawPayload: {} }; } });
+        assert.match(sent[0]!.body ?? "", /Upfront:.*total \(supplier-reported\)/, entry.label);
+      }
+    } finally { await db.close(); }
+  }
+});

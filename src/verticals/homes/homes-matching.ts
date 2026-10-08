@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 
+import { applicationUrl, readEnv } from "../../env";
+import { homesMediaPreview, homesNativeMediaAllowed } from "./homes-native-media";
+import { homesPropertyDetail } from "./homes-renter-journey";
+import { homesCostBreakdown, type HomesCostFee } from "./homes-costs";
 import type { AppDatabase } from "../../db";
 import { enqueueOutboxCommand, type OutboxCommand } from "../../durable-queue";
 import type { UploadStorage } from "../../uploads";
@@ -56,12 +60,14 @@ export type HomesDomainNotificationCommandPayload = HomesMatchAlertCommandPayloa
 type ListingRow = {
   id: string; tenant_id: string; owner_participant_id: string; conversation_identity: string; source_route_id: string; status: string;
   apartment_type: string | null; rent_minor_units: string | number | null; rent_period: "monthly" | "annual" | null;
+  rent_periods_due_upfront: number | null; fees_confirmed: boolean;
   availability_date: string | null; latitude: string | number | null; longitude: string | number | null; area_label: string | null;
   version: number; expires_at: string | null; published_at: string | null; created_at: string; updated_at: string;
 };
 type SearchRow = {
   id: string; tenant_id: string; participant_id: string; conversation_identity: string; source_route_id: string; status: string;
   apartment_type: string | null; area_label: string | null; reference_latitude: string | number | null; reference_longitude: string | number | null;
+  hard_requirements: string | null; preferences: string | null; max_upfront_minor_units: string | number | null;
   max_rent_minor_units: string | number | null; max_rent_period: "monthly" | "annual" | null; fee_treatment: "rent_only" | "rent_plus_disclosed_fees" | null;
   move_in_start: string | null; move_in_end: string | null; max_distance_km: string | number | null; desired_travel_minutes: number | null;
   travel_mode: "driving" | "walking" | "transit" | null; notification_preference: "standard" | "instant" | null;
@@ -79,6 +85,7 @@ type MatchAlertListing = {
   rent_minor_units: string | number | null;
   rent_period: "monthly" | "annual" | null;
   availability_date: string | null;
+  rent_periods_due_upfront: number | null; fees_confirmed: boolean;
 };
 type InterestPayload = { matchId: string; listingId: string; listingVersion: number; subscriptionId: string; subscriptionVersion: number; seekerParticipantId: string; eligibilityDigest: string };
 type ConsentPayload = { matchId: string; interestId: string; listingId: string; listingVersion: number; listerParticipantId: string; eligibilityDigest: string };
@@ -112,7 +119,7 @@ export async function evaluateHomesListingMatches(db: AppDatabase, input: {
   const now = input.now ?? new Date().toISOString();
   const listing = await db.queryOne<ListingRow>("SELECT * FROM homes_listings WHERE id = $1 AND tenant_id = $2", [input.listingId, input.tenantId]);
   if (!listing || listing.status !== "published" || !listing.published_at || listing.expires_at && listing.expires_at <= now) return { eligible: [], queuedAlerts: 0 };
-  const fees = await db.query<{ amount_minor_units: string | number; cadence: "one_time" | "monthly" | "annual" }>("SELECT amount_minor_units, cadence FROM homes_listing_fees WHERE tenant_id = $1 AND listing_id = $2", [input.tenantId, listing.id]);
+  const fees = await matchCostFees(db, input.tenantId, listing.id);
   const searches = await db.query<SearchRow>(
     input.subscriptionId
       ? "SELECT * FROM homes_search_subscriptions WHERE tenant_id = $1 AND status = 'active' AND notification_consent = TRUE AND (expires_at IS NULL OR expires_at > $2) AND id = $3 ORDER BY id"
@@ -150,8 +157,8 @@ export async function evaluateHomesSearchMatches(db: AppDatabase, input: {
   return { eligible, queuedAlerts };
 }
 
-export async function deliverHomesDomainNotification(db: AppDatabase, command: OutboxCommand<HomesDomainNotificationCommandPayload>, provider: WhatsAppProvider, storage?: UploadStorage): Promise<{ providerReference: string; response?: unknown }> {
-  if (command.payload.kind === "match_media") return await deliverHomesMatchMedia(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "match_media" }>>, provider, storage);
+export async function deliverHomesDomainNotification(db: AppDatabase, command: OutboxCommand<HomesDomainNotificationCommandPayload>, provider: WhatsAppProvider, storage?: UploadStorage, mediaConfig?: { baseUrl: string; secret: string }): Promise<{ providerReference: string; response?: unknown }> {
+  if (command.payload.kind === "match_media") return await deliverHomesMatchMedia(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "match_media" }>>, provider, storage, mediaConfig);
   if (command.payload.kind === "lister_consent") return await deliverListerConsentNotification(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "lister_consent" }>>, provider);
   if (command.payload.kind === "introduction") return await deliverIntroductionNotification(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, provider);
   return await deliverHomesMatchAlert(db, command as OutboxCommand<HomesMatchAlertCommandPayload>, provider);
@@ -167,7 +174,11 @@ export async function queueHomesMatchMediaNotifications(db: AppDatabase, input: 
   const consent = await db.queryOne<{ status: string }>("SELECT status FROM homes_introduction_consents WHERE tenant_id = $1 AND match_id = $2 AND participant_id = $3 AND party = 'seeker'", [input.tenantId, match.id, input.seekerParticipantId]);
   if (consent?.status !== "consented") return [];
   const seeker = await participantPhone(db, input.tenantId, input.seekerParticipantId);
-  const media = await db.query<{ id: string }>("SELECT id FROM homes_listing_media WHERE tenant_id = $1 AND listing_id = $2 AND status = 'approved' ORDER BY created_at, id", [input.tenantId, match.listingId]);
+  const media = await db.query<{ id: string }>(`SELECT m.id FROM homes_listing_media m JOIN homes_listings l ON l.tenant_id=m.tenant_id AND l.id=m.listing_id AND l.owner_participant_id=m.owner_participant_id
+    LEFT JOIN homes_media_preference p ON p.tenant_id=m.tenant_id AND p.participant_id=$3
+    WHERE m.tenant_id=$1 AND m.listing_id=$2 AND m.status='approved' AND m.media_type='photo' AND l.matched_media_permission=TRUE
+      AND COALESCE(p.mode,'standard') IN ('standard','photos_only') AND m.classification IN ('interior','exterior','surroundings')
+    ORDER BY CASE m.classification WHEN 'interior' THEN 0 ELSE 1 END,m.created_at,m.id LIMIT 1`, [input.tenantId, match.listingId, input.seekerParticipantId]);
   const commands: string[] = [];
   for (const item of media) {
     const queued = await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
@@ -185,6 +196,9 @@ export async function queueHomesMatchMediaNotifications(db: AppDatabase, input: 
 export async function deliverHomesMatchAlert(db: AppDatabase, command: OutboxCommand<HomesMatchAlertCommandPayload>, provider: WhatsAppProvider): Promise<{ providerReference: string; response?: unknown }> {
   const alert = await db.queryOne<{ status: string; eligibility_digest: string }>("SELECT status, eligibility_digest FROM homes_match_alerts WHERE id = $1 AND tenant_id = $2", [command.payload.alertId, command.tenantId]);
   if (!alert) throw new Error("Homes match alert is not available in this tenant.");
+  if (alert.status === "suppressed") return { providerReference: `homes-alert:${command.payload.alertId}:suppressed` };
+  const staffOwned = await db.queryOne("SELECT t.id FROM homes_operations_tasks t JOIN homes_match_alerts a ON a.recipient_participant_id=t.participant_id AND a.tenant_id=t.tenant_id WHERE a.id=$1 AND t.kind='support' AND t.status='claimed'", [command.payload.alertId]);
+  if (staffOwned) { await db.execute("UPDATE homes_match_alerts SET status='suppressed',error_code='staff_owned',updated_at=$1 WHERE id=$2", [new Date().toISOString(),command.payload.alertId]); return { providerReference: `homes-alert:${command.payload.alertId}:staff-owned` }; }
   if (alert.status === "delivered") return { providerReference: `homes-alert:${command.payload.alertId}:delivered` };
   const current = await currentMatchEligibility(db, command.payload.matchId, command.createdAt);
   if (!current || current.eligibilityDigest !== alert.eligibility_digest) {
@@ -192,11 +206,11 @@ export async function deliverHomesMatchAlert(db: AppDatabase, command: OutboxCom
     return { providerReference: `homes-alert:${command.payload.alertId}:suppressed` };
   }
   const listing = await db.queryOne<MatchAlertListing>(
-    "SELECT apartment_type, area_label, rent_minor_units, rent_period, availability_date FROM homes_listings WHERE id = $1 AND tenant_id = $2",
+    "SELECT apartment_type, area_label, rent_minor_units, rent_period, rent_periods_due_upfront, fees_confirmed, availability_date FROM homes_listings WHERE id = $1 AND tenant_id = $2",
     [current.listingId, command.tenantId],
   );
   if (!listing) throw new Error("Homes match listing is unavailable before delivery.");
-  const message = matchAlertMessage(current, listing);
+  const message = matchAlertMessage(current, listing, await matchCostFees(db, current.tenantId, current.listingId));
   const delivery = await provider.sendMessage({
     toPhoneNumber: command.payload.toPhoneNumber,
     ...message,
@@ -393,12 +407,18 @@ export async function homesMetrics(db: AppDatabase, tenantId: string): Promise<R
   };
 }
 
-async function matchDecision(db: AppDatabase, listing: ListingRow, fees: { amount_minor_units: string | number; cadence: string }[], search: SearchRow, now: string): Promise<{ eligible: boolean; reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string }> {
+async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCostFee[], search: SearchRow, now: string): Promise<{ eligible: boolean; reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string }> {
   const annualRent = Number(listing.rent_minor_units ?? 0) * (listing.rent_period === "monthly" ? 12 : 1);
-  const annualFees = fees.reduce((total, fee) => total + Number(fee.amount_minor_units) * (fee.cadence === "monthly" ? 12 : 1), 0);
-  const annualTotal = annualRent + (search.fee_treatment === "rent_plus_disclosed_fees" ? annualFees : 0);
-  const annualMaximum = Number(search.max_rent_minor_units ?? 0) * (search.max_rent_period === "monthly" ? 12 : 1);
-  if (!sameApartmentType(listing.apartment_type, search.apartment_type) || annualTotal > annualMaximum) return { eligible: false, reasons: [], annualTotal };
+  const annualMaximum = search.max_rent_minor_units === null ? undefined : Number(search.max_rent_minor_units) * (search.max_rent_period === "monthly" ? 12 : 1);
+  const costs = homesCostBreakdown(costListing(listing), fees);
+  const annualTotal = search.fee_treatment === "rent_plus_disclosed_fees" ? costs.annualRentPlusFeesMinorUnits ?? annualRent : annualRent;
+  const reject = { eligible: false, reasons: [], annualTotal };
+  if(search.hard_requirements) return reject; // Unconfirmed extra must-haves need staff sourcing, never silent weakening.
+  if (search.fee_treatment === "rent_plus_disclosed_fees" && costs.annualRentPlusFeesMinorUnits === undefined) return reject;
+  if (!listing.rent_period || !Number.isSafeInteger(annualTotal) || annualTotal <= 0 || !sameApartmentType(listing.apartment_type, search.apartment_type)) return reject;
+  if (annualMaximum !== undefined && (!search.max_rent_period || !Number.isSafeInteger(annualMaximum) || annualTotal > annualMaximum)) return reject;
+  if (search.max_upfront_minor_units !== null && (!costs.complete || costs.knownUpfrontMinorUnits > Number(search.max_upfront_minor_units))) return reject;
+  if (annualMaximum === undefined && search.max_upfront_minor_units === null) return reject;
   const availableBy = search.move_in_end ?? search.move_in_start;
   if (!listing.availability_date || !availableBy || listing.availability_date > availableBy) return { eligible: false, reasons: [], annualTotal };
   let distanceKm: number | undefined;
@@ -412,7 +432,7 @@ async function matchDecision(db: AppDatabase, listing: ListingRow, fees: { amoun
     if (!evidence || evidence.duration_minutes > search.desired_travel_minutes) return { eligible: false, reasons: [], annualTotal, distanceKm };
     travelEvidenceId = evidence.id;
   }
-  return { eligible: true, annualTotal, distanceKm, travelEvidenceId, reasons: ["apartment type", "total budget", "availability", ...(distanceKm !== undefined ? ["straight-line distance"] : ["area"]), ...(travelEvidenceId ? ["fresh provider travel evidence"] : [])] };
+  return { eligible: true, annualTotal, distanceKm, travelEvidenceId, reasons: ["apartment type", ...(annualMaximum !== undefined ? [search.fee_treatment === "rent_plus_disclosed_fees" ? "annual rent and disclosed fees limit" : "rent limit"] : []), ...(search.max_upfront_minor_units !== null ? ["upfront cash limit"] : []), "availability", ...(distanceKm !== undefined ? ["straight-line distance"] : ["area"]), ...(travelEvidenceId ? ["fresh provider travel evidence"] : [])] };
 }
 
 async function upsertMatch(db: AppDatabase, listing: ListingRow, search: SearchRow, decision: { reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string }, now: string): Promise<HomesMatch> {
@@ -458,20 +478,35 @@ async function currentMatchEligibility(db: AppDatabase, matchId: string, now: st
   return mapMatch(row);
 }
 async function getMatch(db: AppDatabase, id: string): Promise<HomesMatch> { const row = await db.queryOne<MatchRow>("SELECT * FROM homes_matches WHERE id = $1", [id]); if (!row) throw new Error("Homes match was not found."); return mapMatch(row); }
-function matchAlertMessage(match: HomesMatch, listing: MatchAlertListing): Pick<WhatsAppOutboundMessage, "messageType" | "body" | "interactive"> {
+function matchAlertMessage(match: HomesMatch, listing: MatchAlertListing, fees: HomesCostFee[]): Pick<WhatsAppOutboundMessage, "messageType" | "body" | "interactive"> {
   const distance = match.distanceKm !== undefined ? ` It is ${match.distanceKm.toFixed(1)} km straight-line from your private reference.` : "";
   const rent = listing.rent_minor_units && listing.rent_period ? `${formatNaira(Number(listing.rent_minor_units))} ${listing.rent_period}` : "Ask before connecting";
+  const costs = homesCostBreakdown(costListing(listing), fees);
   const body = [
     "One apartment matches your search.",
     "",
     `${listing.apartment_type ?? "Apartment"} • ${listing.area_label ?? "Area shared privately"}`,
     `Rent: ${rent}`,
+    ...costs.lines,
+    `Upfront: ${formatNaira(costs.knownUpfrontMinorUnits)} ${costs.complete ? "total (supplier-reported)" : "known subtotal; total incomplete"}`,
+    "Confirm the terms before paying.",
     `Available: ${listing.availability_date ?? "Ask before connecting"}`,
     `Why it matches: ${match.reasons.join(", ")}.${distance}`,
     "",
-    "The exact address and contact details stay private until both people agree to connect. Travel time appears only with fresh provider evidence and is never guaranteed.",
+    "Address and contacts stay private until mutual consent. Travel time needs fresh provider evidence and is never guaranteed.",
   ].join("\n");
+  if (body.length > 1024) throw new Error("Homes match card exceeds the safe WhatsApp message size.");
   return { messageType: "interactive", body, interactive: { type: "button", body, buttons: [{ id: `homes:interest:${match.id}`, title: "I'm interested" }, { id: `homes:decline:${match.id}`, title: "Not for me" }] } };
+}
+function costListing(listing: Pick<ListingRow, "rent_minor_units" | "rent_period" | "rent_periods_due_upfront" | "fees_confirmed">) {
+  return { rentMinorUnits: listing.rent_minor_units === null ? undefined : Number(listing.rent_minor_units), rentPeriod: listing.rent_period ?? undefined,
+    rentPeriodsDueUpfront: listing.rent_periods_due_upfront ?? undefined, feesConfirmed: listing.fees_confirmed };
+}
+async function matchCostFees(db: AppDatabase, tenantId: string, listingId: string): Promise<HomesCostFee[]> {
+  const rows = await db.query<{ label: string; amount_minor_units: string | number; cadence: HomesCostFee["cadence"]; due_timing: HomesCostFee["dueTiming"]; refundable: boolean | null; upfront_periods: number | null; source_event_id: string }>(
+    "SELECT label, amount_minor_units, cadence, due_timing, refundable, upfront_periods, source_event_id FROM homes_listing_fees WHERE tenant_id = $1 AND listing_id = $2 ORDER BY label, id", [tenantId, listingId]);
+  return rows.map((fee) => ({ label: fee.label, amountMinorUnits: Number(fee.amount_minor_units), cadence: fee.cadence, dueTiming: fee.due_timing,
+    ...(fee.refundable !== null ? { refundable: fee.refundable } : {}), ...(fee.upfront_periods !== null ? { periodsDueUpfront: fee.upfront_periods } : {}), sourceEventId: fee.source_event_id }));
 }
 async function deliverListerConsentNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "lister_consent" }>>, provider: WhatsAppProvider): Promise<{ providerReference: string; response?: unknown }> {
   const match = await currentMatchEligibility(db, command.payload.matchId, command.createdAt, true);
@@ -486,27 +521,28 @@ async function deliverHomesMatchMedia(
   command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "match_media" }>>,
   provider: WhatsAppProvider,
   storage: UploadStorage | undefined,
+  mediaConfig?: { baseUrl: string; secret: string },
 ): Promise<{ providerReference: string; response?: unknown }> {
   const match = await currentMatchEligibility(db, command.payload.matchId, command.createdAt, true);
   const consent = match && await db.queryOne<{ status: string }>("SELECT status FROM homes_introduction_consents WHERE tenant_id = $1 AND match_id = $2 AND participant_id = $3 AND party = 'seeker'", [command.tenantId, match.id, command.payload.seekerParticipantId]);
   if (!match || match.status !== "interested" || match.seekerParticipantId !== command.payload.seekerParticipantId || consent?.status !== "consented") {
     return { providerReference: `homes-match-media:${command.payload.mediaId}:suppressed` };
   }
-  const media = await db.queryOne<{ media_type: "photo" | "video"; classification: string; content_type: string; original_name: string; storage_key: string }>(
-    "SELECT media_type, classification, content_type, original_name, storage_key FROM homes_listing_media WHERE id = $1 AND tenant_id = $2 AND listing_id = $3 AND status = 'approved'",
-    [command.payload.mediaId, command.tenantId, match.listingId],
-  );
-  if (!media) return { providerReference: `homes-match-media:${command.payload.mediaId}:suppressed` };
+  const scope = { tenantId: command.tenantId, participantId: command.payload.seekerParticipantId };
+  const detail = await homesPropertyDetail(db, scope, match.id, true);
   if (!storage) throw new Error("Homes match media delivery requires private storage.");
-  if (!provider.uploadMedia) throw new Error("Homes match media delivery requires a WhatsApp media uploader.");
-  const uploaded = await provider.uploadMedia({ data: await storage.get(media.storage_key), contentType: media.content_type, fileName: media.original_name, toPhoneNumber: command.payload.toPhoneNumber });
-  const messageType = media.media_type === "photo" ? "image" : "video";
+  const env = mediaConfig ? undefined : readEnv();
+  const secret = mediaConfig?.secret ?? env?.AUTH_SESSION_SECRET;
+  if (!secret) throw new Error("Homes media secret unavailable.");
+  const config = { baseUrl: mediaConfig?.baseUrl ?? applicationUrl(env!), secret };
+  const preview = await homesMediaPreview(db, { tenantId: command.tenantId, sourceEventId: command.id, routeId: command.payload.routeId, uploadStorage: storage, mediaConfig: config }, scope, detail, command.payload.mediaId);
+  // Older queued videos and revoked media must never bypass the shared native media boundary.
+  if (!preview.message.mediaUrl || !await homesNativeMediaAllowed(db, new URL(preview.message.mediaUrl), config.secret, command.payload.toPhoneNumber, command.payload.routeId)) {
+    return { providerReference: `homes-match-media:${command.payload.mediaId}:suppressed` };
+  }
   const delivery = await provider.sendMessage({
+    ...preview.message,
     toPhoneNumber: command.payload.toPhoneNumber,
-    messageType,
-    mediaUrl: `meta:${messageType}:${uploaded.mediaId}`,
-    fileName: media.original_name,
-    body: `Approved ${media.classification} media from this listing.`,
     channelAddress: command.payload.channelAddress,
     commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId },
   });
