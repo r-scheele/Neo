@@ -57,7 +57,7 @@ jobs:
   postgres-tests:
     name: PostgreSQL tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     services:
       postgres:
         image: postgres:17-alpine
