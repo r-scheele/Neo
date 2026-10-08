@@ -2,6 +2,7 @@ import type { AppDatabase } from "../../db";
 import { normalizeNigerianWhatsAppPhone } from "../../phone";
 import type { WhatsAppInboundWebhookEvent } from "../../whatsapp";
 import type { HomesSupplyConversationResult } from "./homes-conversation";
+import { homesReply, type HomesChoice } from "./homes-replies";
 import {
   confirmHomesInterest,
   confirmHomesListerConsent,
@@ -57,7 +58,7 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
         await queueHomesMatchMediaNotifications(db, { tenantId: input.tenantId, matchId: confirmed.matchId, seekerParticipantId: participant.id, routeId: input.routeId, channelAddress: input.event.channelAddress, traceId: input.traceId, now });
         await queueHomesListerConsentNotification(db, { tenantId: input.tenantId, matchId: confirmed.matchId, interestId: confirmed.interestId, listerParticipantId: confirmed.listerParticipantId, routeId: input.routeId, channelAddress: input.event.channelAddress, sourceEventId: input.sourceEventId, traceId: input.traceId });
       }
-      return text("homes_interest_expressed", "Your interest was sent. No contact details were shared. Neo will ask the person moving out for consent; you can send “withdraw interest” before introduction.", 1, confirmed.interestId);
+      return text("homes_interest_expressed", "Your interest was sent. No contact details were shared. Neo will ask the person moving out for consent.", 1, confirmed.interestId, [{ id: `homes:withdraw-interest:${confirmed.interestId}`, title: "Withdraw interest" }, { id: "my options", title: "Current options" }]);
     } catch { return text("homes_interest_confirmation_rejected", "That interest confirmation is stale, expired, or not yours. Nothing changed.", 0); }
   }
   if (/^confirm:homes:consent_introduction:/i.test(body)) {
@@ -67,11 +68,12 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
     try {
       const introduced = await confirmHomesListerConsent(db, { tenantId: input.tenantId, matchId: payload.matchId ?? "", interestId: record.subjectId, listerParticipantId: participant.id, actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, token: body, confirmationEventId: input.sourceEventId, traceId: input.traceId, now });
       if (input.event.channelAddress) await queueHomesIntroductionNotifications(db, { tenantId: input.tenantId, introductionId: introduced.introductionId, routeId: input.routeId, channelAddress: input.event.channelAddress, traceId: input.traceId });
-      return text("homes_introduction_created", `Both people consented. The introduction is ready and will be sent through this Homes number. Neo stops here; no rent, inspection, escrow, or tenancy was created.`, 1, introduced.introductionId);
+      return text("homes_introduction_created", `Both people consented. The introduction is ready and will be sent through this Homes number. You can arrange your own visit here. No rent, paid inspection, escrow, or tenancy was created.`, 1, introduced.introductionId, [{ id: "my options", title: "Current options" }]);
     } catch { return text("homes_introduction_confirmation_rejected", "That contact-sharing confirmation is stale, expired, or not yours. No contact details were shared.", 0); }
   }
-  if (/^withdraw interest$/i.test(body)) {
-    const interest = await db.queryOne<{ id: string }>("SELECT id FROM homes_interests WHERE tenant_id = $1 AND seeker_participant_id = $2 AND status IN ('review','expressed') ORDER BY updated_at DESC, id DESC LIMIT 1", [input.tenantId, participant.id]);
+  const withdrawClick = body.match(/^homes:withdraw-interest:([0-9a-f-]{36})$/i);
+  if (withdrawClick || /^withdraw interest$/i.test(body)) {
+    const interest = await db.queryOne<{ id: string }>("SELECT id FROM homes_interests WHERE tenant_id = $1 AND seeker_participant_id = $2 AND status IN ('review','expressed') AND ($3::text IS NULL OR id=$3) ORDER BY updated_at DESC, id DESC LIMIT 1", [input.tenantId, participant.id, withdrawClick?.[1] ?? null]);
     if (!interest) return text("homes_interest_not_found", "You have no current interest to withdraw.", 0);
     await withdrawHomesInterest(db, { tenantId: input.tenantId, interestId: interest.id, seekerParticipantId: participant.id, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
     return text("homes_interest_withdrawn", "Your interest was withdrawn. No contact details will be shared.", 1);
@@ -85,4 +87,4 @@ async function confirmationRecord(db: AppDatabase, tenantId: string, token: stri
   return row ? { subjectId: row.subject_id, payload: JSON.parse(row.canonical_payload_json) } : undefined;
 }
 function interactive(outcome: string, body: string, token: string, title: string, id: string): HomesSupplyConversationResult { return { outcome, listingId: id, writes: 1, message: { messageType: "interactive", body, interactive: { type: "button", body, buttons: [{ id: token, title }, { id: "homes:connection:not-now", title: "Not now" }] } } }; }
-function text(outcome: string, body: string, writes: 0 | 1, id?: string): HomesSupplyConversationResult { return { outcome, message: { messageType: "text", body }, writes, ...(id ? { listingId: id } : {}) }; }
+function text(outcome: string, body: string, writes: 0 | 1, id?: string, choices: HomesChoice[] = []): HomesSupplyConversationResult { return { outcome, message: homesReply(body, choices), writes, ...(id ? { listingId: id } : {}) }; }

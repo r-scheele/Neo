@@ -1,3 +1,4 @@
+import { homesPhotoResponse } from "./verticals/homes/homes-photos";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
@@ -473,6 +474,9 @@ export async function webResponseForRequest(
     if (parts[0] === "terms") return htmlResponse(renderTermsPage());
     if (parts[0] === "data-deletion") return htmlResponse(renderDataDeletionPage());
   }
+
+  if (method === "GET" && parts[0] === "homes" && (parts[1] === "photos" || parts[1] === "videos") && parts.length === 3) return await homesPhotoResponse(db,env,url,request?.uploadStorage);
+
 
   if (parts[0] === "admin") {
     return adminWebResponse(db, env, method, parts, url, textBody, request);

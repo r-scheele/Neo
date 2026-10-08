@@ -1,7 +1,9 @@
+import { requestHomesOperation } from "./homes-renter-journey";
 import type { AppDatabase } from "../../db";
 import { normalizeNigerianWhatsAppPhone } from "../../phone";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload } from "../../whatsapp";
 import type { HomesSupplyConversationResult } from "./homes-conversation";
+import { homesReply } from "./homes-replies";
 import {
   confirmHomesSearchAction,
   createOrResumeHomesSearchDraft,
@@ -32,7 +34,7 @@ export async function processHomesDemandConversation(
     event: WhatsAppInboundWebhookEvent; now?: string; features?: { matching: boolean };
   },
 ): Promise<HomesSupplyConversationResult | undefined> {
-  const body = input.event.body?.trim() ?? "";
+  let body = input.event.body?.trim() ?? "";
   const now = input.now ?? new Date().toISOString();
   let participant = await findParticipant(db, input.tenantId, input.event.fromPhoneNumber);
   let draft = participant ? await findHomesSearchDraft(db, { tenantId: input.tenantId, participantId: participant.id, conversationIdentity: input.conversationIdentity }) : undefined;
@@ -43,7 +45,7 @@ export async function processHomesDemandConversation(
       ? (await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id, includeDeleted: true })).find((item) => item.status === "active" || item.status === "paused")
       : undefined);
     const state = current?.status === "active" ? "active" : current?.status === "paused" ? "paused" : "private and not active";
-    return response("homes_search_review_kept", `No change was made. Your Homes search remains ${state}. Send “resume” to continue.`, 0, current?.id);
+    return response("homes_search_review_kept", homesReply(`No change was made. Your Homes search remains ${state}.`, [{ id: "resume", title: "Continue search" }]), 0, current?.id);
   }
 
   if (actionFromToken && participant) {
@@ -56,7 +58,7 @@ export async function processHomesDemandConversation(
     try {
       const updated = await confirmHomesSearchAction(db, { ...scope, action: actionFromToken, token: body, confirmationEventId: input.sourceEventId, traceId: input.traceId, now });
       if (updated.status === "active" && input.features?.matching !== false && input.event.channelAddress) {
-        await evaluateHomesSearchMatches(db, {
+        const matches = await evaluateHomesSearchMatches(db, {
           tenantId: input.tenantId,
           subscriptionId: updated.id,
           routeId: input.routeId,
@@ -68,22 +70,32 @@ export async function processHomesDemandConversation(
           traceId: input.traceId,
           now,
         });
+        if(matches.eligible.length===0)await requestHomesOperation(db,{tenantId:input.tenantId,participantId:participant.id},{kind:'sourcing',question:updated.hardRequirements?`Find options meeting these non-negotiable requirements: ${updated.hardRequirements}. Listing details are unconfirmed.`:'No current eligible supply. Please source options without broadening the confirmed search.',sourceEventId:`sourcing:${updated.id}:v${updated.version}`});
       }
       return response(`homes_search_${updated.status}`, updated.status === "active"
         ? "Your Homes search is active. Ordinary relevant matching is free; Neo will only alert you with your consent."
         : updated.status === "paused" ? "Your Homes search is paused. No new alerts will be sent for it."
-          : "Your Homes search was deleted and its private criteria and reference location were cleared.", 1, updated.id);
+          : updated.status==="completed" ? "Your Homes search is complete. No new discovery alerts will be sent." : "Your Homes search was deleted and its private criteria and reference location were cleared.", 1, updated.id);
     } catch {
       return response("homes_search_confirmation_rejected", "That search action is stale, expired, or not yours. Nothing changed.", 0, search.id);
     }
   }
 
-  if (!draft && participant && /^(?:pause|resume|delete)(?: my)? search$/i.test(body)) {
-    const verb = body.toLowerCase().startsWith("pause") ? "pause_search" : body.toLowerCase().startsWith("delete") ? "delete_search" : "resume_search";
+  if (!draft && participant && /^(?:(?:pause|resume|delete|complete)(?: my)? search|pause this|I found somewhere)$/i.test(body)) {
+    const verb = /^(?:complete|I found somewhere)/i.test(body) ? "complete_search" : body.toLowerCase().startsWith("pause") ? "pause_search" : body.toLowerCase().startsWith("delete") ? "delete_search" : "resume_search";
     const desiredStatus = verb === "pause_search" ? "active" : verb === "resume_search" ? "paused" : undefined;
     const search = (await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id })).find((item) => !desiredStatus || item.status === desiredStatus);
     if (!search) return response("homes_search_not_found", "I could not find a current search for that action. Nothing changed.", 0);
     return await stageAction(db, input, participant, search, verb, now);
+  }
+
+  if (!draft && participant && /^(?:I\s+)?(?:change|update|raise|lower|remove|rent|annual rent|total upfront|must|prefer|require)/i.test(body)) {
+    const candidates=(await listHomesSearches(db,{tenantId:input.tenantId,participantId:participant.id})).filter(s=>s.status==='active'||s.status==='paused');
+    if(candidates.length!==1)return response("homes_search_edit_ambiguous","Name the search you want to change. No search changed.",0);
+    draft=candidates[0];
+    const amountEdit=body.match(/^(?:raise|lower)(?: it| (?:the )?budget)?\s+to\s+(.+)$/i);
+    if(amountEdit){if(draft.maxRentMinorUnits&&!draft.maxUpfrontMinorUnits)body=`rent ${amountEdit[1]} ${draft.maxRentPeriod}`;else if(draft.maxUpfrontMinorUnits&&!draft.maxRentMinorUnits)body=`total upfront ${amountEdit[1]}`;else return response('homes_search_edit_clarification','Which limit should change: rent or total upfront cash? Nothing changed.',0,draft.id);}
+    if(/^remove\b/i.test(body))return response("homes_search_edit_clarification","Send the replacement area. Neo will not silently broaden your search.",0,draft.id);
   }
 
   if (!draft && !isHomesDemandIntent(body)) {
@@ -91,7 +103,7 @@ export async function processHomesDemandConversation(
     const searches = await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id });
     const current = searches.find((item) => item.status === "active" || item.status === "paused");
     if (!current || !/^(?:resume|continue|hi|hello|hey|menu)$/i.test(body)) return undefined;
-    return response("homes_search_status", `Your latest Homes search is ${current.status}. Send “pause search”, “resume search”, “delete search”, or “new home search”.`, 0, current.id);
+    return response("homes_search_status", homesReply(`Your latest Homes search is ${current.status}.`, searchStatusChoices(current.status)), 0, current.id);
   }
 
   if (!draft) {
@@ -102,13 +114,20 @@ export async function processHomesDemandConversation(
     });
     participant = created.participant;
     draft = created.subscription;
-    const extracted = /^find an apartment$/i.test(body) ? {} : extractHomesInitialDemandCriteria(body, now);
+    const extraction = /^find an apartment$/i.test(body) ? { criteria: {} } : extractHomesFollowUpDemandCriteria(body, now);
+    const extracted = extraction.criteria;
     if (Object.keys(extracted).length > 0) {
       draft = await updateHomesSearch(db, { ...searchScope(input, participant, draft), expectedVersion: draft.version, ...extracted, sourceEventId: `${input.sourceEventId}:criteria`, traceId: input.traceId, now });
     }
+    const clarification = clarificationPrompt(extraction);
+    if (clarification) return response("homes_search_clarification_needed", clarification, 1, draft.id);
     return response("homes_search_started", demandPrompt((await homesSearchMissingFields(db, searchScope(input, participant, draft)))[0]), 1, draft.id);
   }
 
+  if (/^(?:resume|continue|hi|hello|hey|help|menu)$/i.test(body) && draft.unresolvedBudgetMinorUnits) {
+    const amount = draft.unresolvedBudgetMinorUnits / 100;
+    return response("homes_search_clarification_needed", clarificationPrompt({ criteria: {}, ambiguousRentBudget: { amount, display: `₦${amount.toLocaleString("en-NG")}` } })!, 0, draft.id);
+  }
   const scope = searchScope(input, participant!, draft);
   if (input.event.messageType === "location" && input.event.location) {
     draft = await setHomesSearchReferenceLocation(db, {
@@ -120,10 +139,10 @@ export async function processHomesDemandConversation(
   } else if (!/^(?:resume|continue|hi|hello|hey|help|menu)$/i.test(body)) {
     const missing = (await homesSearchMissingFields(db, scope))[0];
     if (missing === "notification consent" && /^(?:no|no thanks|not now|don't notify me|do not notify me)$/i.test(body)) {
-      return response("homes_search_saved_private", "Okay. Your search is saved privately but is not active, and Neo will not send match alerts. Send “resume” whenever you want to continue.", 0, draft.id);
+      return response("homes_search_saved_private", homesReply("Okay. Your search is saved privately but is not active, and Neo will not send match alerts.", [{ id: "resume", title: "Continue search" }]), 0, draft.id);
     }
     try {
-      const extracted = extractHomesFollowUpDemandCriteria(body, now, { allowBareBudget: missing === "maximum rent" });
+      const extracted = extractHomesFollowUpDemandCriteria(body, now, { allowBareBudget: missing === "maximum rent" || missing === "maximum upfront cash", budgetMeaning: missing === "maximum upfront cash" ? "upfront" : undefined, unresolvedBudgetMinorUnits: draft.unresolvedBudgetMinorUnits });
       const captured = Object.keys(extracted.criteria).length > 0;
       if (captured) {
         draft = await updateHomesSearch(db, {
@@ -149,7 +168,7 @@ export async function processHomesDemandConversation(
 
   const missing = await homesSearchMissingFields(db, scope);
   if (missing.length > 0) return response("homes_search_progress", demandPrompt(missing[0]), 1, draft.id);
-  return await stageAction(db, input, participant!, draft, "activate_search", now);
+  return await stageAction(db, input, participant!, draft, draft.status==='paused'?"resume_search":"activate_search", now);
 }
 
 async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: HomesSearchSubscription, body: string, sourceEventId: string, traceId: string, now: string): Promise<boolean> {
@@ -161,8 +180,14 @@ async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: Hom
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, areaLabel: body, sourceEventId, traceId, now }); return true;
   }
   if (missing === "maximum rent") {
+    const amount = parseNaira(body);
+    const period = /\b(?:month|monthly)\b/i.test(body) ? "monthly" : /\b(?:year|annual|yearly)\b/i.test(body) ? "annual" : undefined;
+    if (!amount || !period || /\b(?:entire|total|all[ -]?in|upfront)\b/i.test(body)) return false;
+    await updateHomesSearch(db, { ...scope, expectedVersion: search.version, maxRentMinorUnits: amount * 100, maxRentPeriod: period, sourceEventId, traceId, now }); return true;
+  }
+  if (missing === "maximum upfront cash") {
     const amount = parseNaira(body); if (!amount) return false;
-    await updateHomesSearch(db, { ...scope, expectedVersion: search.version, maxRentMinorUnits: amount * 100, maxRentPeriod: /month/i.test(body) ? "monthly" : "annual", sourceEventId, traceId, now }); return true;
+    await updateHomesSearch(db, { ...scope, expectedVersion: search.version, maxUpfrontMinorUnits: amount * 100, sourceEventId, traceId, now }); return true;
   }
   if (missing === "move-in date") {
     const window = extractHomesInitialDemandCriteria(body, now);
@@ -198,7 +223,7 @@ async function stageAction(db: AppDatabase, input: { tenantId: string; conversat
 function clarificationPrompt(extracted: HomesDemandCriteriaExtraction): string | undefined {
   const questions: string[] = [];
   if (extracted.ambiguousRentBudget) {
-    questions.push(`Is ${extracted.ambiguousRentBudget.display} your annual or monthly maximum? Reply with the amount and period, for example “${extracted.ambiguousRentBudget.display} per year”.`);
+    questions.push(`Is ${extracted.ambiguousRentBudget.display} your rent limit or your total upfront cash limit? For rent, include monthly or annual, for example “rent ${extracted.ambiguousRentBudget.display} per year”.`);
   }
   if (extracted.proximityReference) {
     questions.push(`To use “close to ${extracted.proximityReference}”, please share that place as a WhatsApp location and tell me the maximum distance or travel time you would accept.`);
@@ -227,9 +252,14 @@ function demandPrompt(field?: string): WhatsAppOutboundMessagePayload {
   const body = ({
     "apartment type": "What type of apartment do you need? For example: two-bedroom flat.",
     "desired area or reference location": "Which area do you want? You can type a neighbourhood or privately share a WhatsApp reference location.",
-    "maximum rent": "What is the most you want to pay for rent? For example: ₦3.5m a year.",
-  } as Record<string, string>)[field ?? ""] ?? "Send “resume” to continue your apartment search.";
-  return { messageType: "text", body };
+    "maximum rent": "What is your budget? Say rent with monthly or annual, or total upfront cash including rent and fees. For example: ₦3.5m rent a year, or ₦4m total upfront.",
+    "maximum upfront cash": "What is the most cash you can pay upfront, including rent and fees? For example: ₦4m total upfront.",
+  } as Record<string, string>)[field ?? ""] ?? "Continue your apartment search when ready.";
+  return homesReply(body, field ? [] : [{ id: "resume", title: "Continue search" }]);
+}
+
+function searchStatusChoices(status: string) {
+  return [{ id: status === "paused" ? "resume search" : "pause search", title: status === "paused" ? "Resume search" : "Pause search" }, { id: "delete search", title: "Delete search" }, { id: "new home search", title: "New home search" }, { id: "my options", title: "Current options" }];
 }
 
 function searchScope(input: { tenantId: string; conversationIdentity: string; event: WhatsAppInboundWebhookEvent }, participant: HomesParticipant, search: HomesSearchSubscription): HomesSearchScope {
@@ -239,7 +269,7 @@ async function findParticipant(db: AppDatabase, tenantId: string, phoneNumber: s
   const row = await db.queryOne<{ id: string; tenant_id: string; canonical_phone: string; created_at: string; updated_at: string }>("SELECT id, tenant_id, canonical_phone, created_at, updated_at FROM homes_participants WHERE tenant_id = $1 AND canonical_phone = $2", [tenantId, normalizeNigerianWhatsAppPhone(phoneNumber)]);
   return row ? { id: row.id, tenantId: row.tenant_id, canonicalPhone: row.canonical_phone, createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
 }
-function searchActionToken(body: string): HomesSearchAction | undefined { return body.match(/^confirm:homes:(activate_search|pause_search|resume_search|delete_search):/)?.[1] as HomesSearchAction | undefined; }
+function searchActionToken(body: string): HomesSearchAction | undefined { return body.match(/^confirm:homes:(activate_search|pause_search|resume_search|delete_search|complete_search):/)?.[1] as HomesSearchAction | undefined; }
 function parseNaira(value: string): number | undefined {
   const match = value.replace(/,/g, "").match(/(?:₦|ngn\s*)?(\d+(?:\.\d+)?)\s*([km])?/i); if (!match) return undefined;
   const multiplier = match[2]?.toLowerCase() === "m" ? 1_000_000 : match[2]?.toLowerCase() === "k" ? 1_000 : 1;

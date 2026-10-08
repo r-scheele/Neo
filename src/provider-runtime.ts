@@ -8,6 +8,8 @@ import type { AppEnv } from "./env";
 import type { CommerceSupplyOrchestrator } from "./commerce-supply";
 import { HOMES_DOMAIN_MODULE } from "./verticals/homes/homes-domain";
 import { processHomesConversation } from "./verticals/homes/homes-conversation";
+import { homesNativeMediaAllowed, refreshHomesNativeMediaUrl } from "./verticals/homes/homes-native-media";
+import { homesReply } from "./verticals/homes/homes-replies";
 import { deliverHomesDomainNotification, type HomesDomainNotificationCommandPayload } from "./verticals/homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
@@ -169,6 +171,7 @@ export async function deliverWhatsAppOutboxCommand(
   db: AppDatabase,
   command: OutboxCommand<WhatsAppSendCommandPayload>,
   provider: WhatsAppProvider,
+  homesMediaSecret?: string,
 ): Promise<{ providerReference: string; response?: unknown }> {
   if (command.provider !== provider.name) throw new Error(`WhatsApp command provider ${command.provider} is not configured.`);
   const queuedReference = `outbox:${command.id}`;
@@ -177,6 +180,20 @@ export async function deliverWhatsAppOutboxCommand(
     [queuedReference, `%\"commandId\":\"${command.id}\"%`],
   );
   if (alreadyDelivered) return { providerReference: alreadyDelivered.provider_message_id, response: alreadyDelivered.raw_payload ? JSON.parse(alreadyDelivered.raw_payload) : undefined };
+
+  let homesMediaUrl: string | undefined;
+  if (command.domain === "homes" && command.payload.message.mediaUrl) {
+    try {
+      homesMediaUrl = homesMediaSecret && command.payload.routeId ? await refreshHomesNativeMediaUrl(db, new URL(command.payload.message.mediaUrl), homesMediaSecret, command.payload.message.toPhoneNumber, command.payload.routeId) : undefined;
+    } catch { homesMediaUrl = undefined; }
+    if (!homesMediaUrl) {
+      await db.execute("UPDATE homes_media_dispatches SET status='failed' WHERE tenant_id=$1 AND source_event_id=$2 AND status='prepared'", [command.tenantId, command.payload.sourceEventId]);
+      const providerReference = `superseded:${command.id}`;
+      const response = { superseded: true, reason: "homes_media_no_longer_permitted", sourceEventId: command.payload.sourceEventId };
+      await db.execute("UPDATE message_events SET provider_message_id=$1,raw_payload=$2 WHERE direction='outbound' AND provider_message_id=$3", [providerReference, JSON.stringify({ ...response, commandId: command.id, idempotencyKey: command.idempotencyKey }), queuedReference]);
+      return { providerReference, response };
+    }
+  }
 
   if (await isSupersededConversationReply(db, command, queuedReference)) {
     const providerReference = `superseded:${command.id}`;
@@ -193,6 +210,7 @@ export async function deliverWhatsAppOutboxCommand(
   try {
     delivery = await provider.sendMessage({
       ...command.payload.message,
+      ...(homesMediaUrl ? { mediaUrl: homesMediaUrl } : {}),
       commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId },
     });
   } catch (error) {
@@ -204,6 +222,7 @@ export async function deliverWhatsAppOutboxCommand(
   }
   try {
     await persistWhatsAppOutboxDelivery(db, command, provider.name, delivery);
+    if (command.domain === "homes" && command.payload.message.mediaUrl) await db.execute("UPDATE homes_media_dispatches SET status='accepted' WHERE tenant_id=$1 AND source_event_id=$2 AND status='prepared'", [command.tenantId, command.payload.sourceEventId]);
   } catch (error) {
     throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp send succeeded but local persistence failed.", delivery.providerMessageId, delivery.rawPayload ?? delivery);
   }
@@ -639,6 +658,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
           event: event.payload,
           provider: routeProvider,
           uploadStorage: dependencies.uploadStorage,
+          mediaConfig: { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" },
           now: event.createdAt,
           features: {
             supply: Boolean(dependencies.homesSupplyEnabled),
@@ -659,22 +679,32 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         const provider = event.payload.channelAddress
           ? createRoutedWhatsAppProvider(deliveryProvider, event.payload.channelAddress, event.payload.channelRoute?.routeId)
           : deliveryProvider;
+        let message = result.message;
+        if (message.mediaUrl) {
+          let allowed = false;
+          try { allowed = Boolean(dependencies.identityHashSecret && await homesNativeMediaAllowed(db, new URL(message.mediaUrl), dependencies.identityHashSecret, event.payload.fromPhoneNumber, routeId)); } catch { allowed = false; }
+          if (!allowed) {
+            await db.execute("UPDATE homes_media_dispatches SET status='failed' WHERE tenant_id=$1 AND source_event_id=$2 AND status='prepared'", [event.tenantId, event.id]);
+            message = homesReply("This home's media changed before it could be sent. Choose current options to see its latest details.", [{ id: "my options", title: "Current options" }]);
+          }
+        }
         await provider.sendMessage({
           toPhoneNumber: event.payload.fromPhoneNumber,
-          ...result.message,
+          ...message,
         });
+        if (dependencies.whatsappDeliveryMode === "direct" && message.mediaUrl) await db.execute("UPDATE homes_media_dispatches SET status='accepted' WHERE tenant_id=$1 AND source_event_id=$2 AND status='prepared'", [event.tenantId, event.id]);
         return { outcome: result.outcome, listingId: result.listingId, writes: result.writes };
       },
     },
     outbox: {
       whatsapp_send: async (_database, command) => {
         const typed = command as OutboxCommand<WhatsAppSendCommandPayload>;
-        return await deliverWhatsAppOutboxCommand(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId));
+        return await deliverWhatsAppOutboxCommand(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId), dependencies.identityHashSecret);
       },
       domain_notification: async (_database, command) => {
         if (!dependencies.homesEnabled || !dependencies.homesMatchingEnabled) return;
         const typed = command as OutboxCommand<HomesDomainNotificationCommandPayload>;
-        return await deliverHomesDomainNotification(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId), dependencies.uploadStorage);
+        return await deliverHomesDomainNotification(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId), dependencies.uploadStorage, { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" });
       },
     },
   });

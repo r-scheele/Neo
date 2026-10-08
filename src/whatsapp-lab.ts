@@ -14,6 +14,9 @@ import type { RuntimeEnv } from "./env";
 import { mockPaymentProvider, type PaymentProvider } from "./payments";
 import { AmbiguousProviderError, ProviderResponseError, queueSnapshot, TransientProviderError } from "./durable-queue";
 import { mockLogisticsProvider, type LogisticsProvider } from "./shipments";
+import { createUploadStorageFromEnv } from "./uploads";
+import { homesPhotoResponse } from "./verticals/homes/homes-photos";
+import { homesNativeMediaAllowed } from "./verticals/homes/homes-native-media";
 import { createMetaWhatsAppProvider, type ConversationPlanner, type WhatsAppOutboundMessage, type WhatsAppProvider } from "./whatsapp";
 
 export const WHATSAPP_LAB_SCHEMA_VERSION = "neo-whatsapp-lab-v1" as const;
@@ -84,7 +87,8 @@ const LAB_PARTICIPANTS = [
 
 const LAB_HOMES_PHONE_NUMBERS = LAB_PARTICIPANTS.filter((participant) => participant.domain === "homes").map((participant) => participant.phoneNumber);
 const LAB_PRODUCT_IMAGE = readFileSync(new URL("../assets/seed/catalogue/category-08/product-04.webp", import.meta.url));
-const LAB_MP4 = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from("ftypisom00000000")]);
+const LAB_ROOM_IMAGE = readFileSync(new URL("../assets/lab/sample-room.jpg", import.meta.url));
+const LAB_MP4 = readFileSync(new URL("../assets/lab/video-codec-fixture.mp4", import.meta.url));
 const LAB_BRAND_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
   ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/geist/GeistMono-Variable.woff2", { body: readFileSync(new URL("../assets/fonts/geist/GeistMono-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
@@ -93,6 +97,8 @@ const LAB_BRAND_ASSETS = new Map<string, { body: Buffer; contentType: string }>(
   ["/assets/brand/commerce/neo-commerce-mark.png", { body: readFileSync(new URL("../assets/brand/commerce/neo-commerce-mark.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/brand/homes/neo-homes-mark.png", { body: readFileSync(new URL("../assets/brand/homes/neo-homes-mark.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/lab/sample-product.webp", { body: LAB_PRODUCT_IMAGE, contentType: "image/webp" }],
+  ["/assets/lab/sample-room.jpg", { body: LAB_ROOM_IMAGE, contentType: "image/jpeg" }],
+  ["/assets/lab/video-codec-fixture.mp4", { body: LAB_MP4, contentType: "video/mp4" }],
 ]);
 
 type JsonRecord = Record<string, unknown>;
@@ -103,6 +109,7 @@ type LabOutbound = {
   id: string;
   sentAt: string;
   message: WhatsAppOutboundMessage;
+  deliveredMedia?: { body: Buffer; contentType: string };
 };
 
 type LabInbound = {
@@ -170,7 +177,7 @@ export async function startWhatsAppLab(options: {
     db = openDatabase(databaseUrl);
     const flowKeyPair = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const env = labEnvironment(databaseUrl, appPort, flowKeyPair.privateKey.export({ type: "pkcs8", format: "pem" }).toString());
-    const capture = createCapture(env);
+    const capture = createCapture(env, db);
     const reset = async () => {
       resetting = true;
       try {
@@ -406,7 +413,9 @@ function labEnvironment(databaseUrl: string, appPort: number, privateKey: string
   };
 }
 
-function createCapture(env: RuntimeEnv) {
+function createCapture(env: RuntimeEnv, db: AppDatabase) {
+  const storage = createUploadStorageFromEnv(env);
+  let capturedBytes = 0;
   const outbound: LabOutbound[] = [];
   const inbound: LabInbound[] = [];
   const flow: LabFlowExchange[] = [];
@@ -430,7 +439,7 @@ function createCapture(env: RuntimeEnv) {
     name: "meta",
     verifyWebhookSignature: meta.verifyWebhookSignature,
     parseInboundWebhook: meta.parseInboundWebhook,
-    sendMessage(message) {
+    async sendMessage(message) {
       if (consumeFailure("provider_timeout")) throw new TransientProviderError("Lab injected provider timeout.");
       if (consumeFailure("queue_retry")) throw new TransientProviderError("Lab injected queue retry.");
       if (consumeFailure("ambiguous_provider_result")) {
@@ -439,13 +448,35 @@ function createCapture(env: RuntimeEnv) {
       if (consumeFailure("dead_lettered_command")) {
         throw new ProviderResponseError("Lab injected definitive provider rejection.", { captured: false, reason: "lab_dead_letter" }, 400);
       }
-      outbound.push({ id: randomUUID(), sentAt: new Date().toISOString(), message: structuredClone(message) });
+      let deliveredMedia: LabOutbound["deliveredMedia"];
+      if (message.channelAddress?.routeId === LAB_HOMES_ROUTE.routeId && (message.messageType === "image" || message.messageType === "video")) {
+        const url = message.mediaUrl ? new URL(message.mediaUrl) : undefined;
+        const kind = message.messageType === "video" ? "videos" : "photos";
+        if (!url || url.origin !== new URL(env.APP_URL).origin || url.username || url.password
+          || !new RegExp(`^/homes/${kind}/[a-f0-9-]{36}$`).test(url.pathname)
+          || !await homesNativeMediaAllowed(db, url, required(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"), message.toPhoneNumber, message.channelAddress.routeId)) {
+          throw new ProviderResponseError("Lab rejected unauthorized Homes media.", { captured: false }, 400);
+        }
+        const media = await homesPhotoResponse(db, env, url, storage);
+        const stillAllowed = await homesNativeMediaAllowed(db, url, required(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"), message.toPhoneNumber, message.channelAddress.routeId);
+        const validType = message.messageType === "video" ? media.contentType === "video/mp4" : ["image/jpeg", "image/png"].includes(media.contentType);
+        if (media.status !== 200 || !validType || !Buffer.isBuffer(media.body) || !media.body.length
+          || media.body.length > 16_000_000 || capturedBytes + media.body.length > 128_000_000 || !stillAllowed) {
+          throw new ProviderResponseError("Lab could not retain delivered Homes media. Reset the lab if its capture limit is full.", { captured: false }, 400);
+        }
+        // Retain already-delivered bytes until reset/restart, just as a chat keeps a received attachment.
+        deliveredMedia = { body: media.body, contentType: media.contentType };
+        capturedBytes += media.body.length;
+      }
+      outbound.push({ id: randomUUID(), sentAt: new Date().toISOString(), message: structuredClone(message), ...(deliveredMedia ? { deliveredMedia } : {}) });
       return { providerMessageId: `lab_wamid_${randomUUID()}`, rawPayload: { provider: "lab", captured: true } };
     },
     async downloadMedia(media) {
       return media.kind === "video"
-        ? { data: LAB_MP4, contentType: "video/mp4", fileName: "homes-walkthrough.mp4" }
-        : { data: LAB_PRODUCT_IMAGE, contentType: "image/webp", fileName: "lab-product.webp" };
+        ? { data: LAB_MP4, contentType: "video/mp4", fileName: "Synthetic codec fixture, no property footage.mp4" }
+        : media.id.startsWith("lab-homes-image-")
+          ? { data: LAB_ROOM_IMAGE, contentType: "image/jpeg", fileName: "CC0 sample room, synthetic property.jpg" }
+          : { data: LAB_PRODUCT_IMAGE, contentType: "image/webp", fileName: "lab-product.webp" };
     },
     uploadMedia(file) {
       return {
@@ -497,6 +528,7 @@ function createCapture(env: RuntimeEnv) {
     },
     reset() {
       outbound.splice(0);
+      capturedBytes = 0;
       inbound.splice(0);
       flow.splice(0);
       diagnostics.splice(0);
@@ -578,6 +610,13 @@ class LabController {
       sendAsset(response, brandAsset);
       return;
     }
+    if (request.method === "GET" && url.pathname.startsWith("/api/captured-media/")) {
+      const media = this.input.capture.outbound.find(message => `/api/captured-media/${message.id}` === url.pathname)?.deliveredMedia;
+      if (!media) { sendJson(response, 404, { ok: false }); return; }
+      response.writeHead(200, { "content-type": media.contentType, "cache-control": "private, no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" });
+      response.end(media.body);
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/") {
       sendHtml(response, 200, renderLabPage());
       return;
@@ -647,12 +686,13 @@ class LabController {
       const phoneNumber = requiredString(body?.phoneNumber, "phoneNumber");
       const mediaType = body?.mediaType;
       if (mediaType !== "image" && mediaType !== "video") throw new Error("mediaType must be image or video.");
+      const homesMedia = LAB_PARTICIPANTS.some(participant => participant.phoneNumber === phoneNumber && participant.domain === "homes");
       const caption = typeof body?.caption === "string" && body.caption.trim() ? body.caption.trim() : mediaType === "video" ? "walkthrough" : "interior";
       sendJson(response, 200, await this.postInbound(phoneNumber, {
         type: mediaType,
         [mediaType]: {
-          id: `lab-${mediaType}-${randomUUID()}`,
-          mime_type: mediaType === "video" ? "video/mp4" : "image/webp",
+          id: `lab-${homesMedia ? "homes-" : ""}${mediaType}-${randomUUID()}`,
+          mime_type: mediaType === "video" ? "video/mp4" : homesMedia ? "image/jpeg" : "image/webp",
           caption,
         },
       }, mediaType));
@@ -665,9 +705,13 @@ class LabController {
       if (!interactive || (interactive.type !== "button" && interactive.type !== "list")) {
         throw new Error("The selected outbound message does not accept an interactive reply.");
       }
+      const choice = interactive.type === "list"
+        ? interactive.sections.flatMap(section => section.rows).find(row => row.id === actionId)
+        : interactive.buttons.find(button => button.id === actionId);
+      if (!choice) throw new Error("The selected reply is not in this message.");
       const reply = interactive.type === "list"
-        ? { type: "list_reply", list_reply: { id: actionId, title: actionId } }
-        : { type: "button_reply", button_reply: { id: actionId, title: actionId } };
+        ? { type: "list_reply", list_reply: { id: actionId, title: choice.title } }
+        : { type: "button_reply", button_reply: { id: actionId, title: choice.title } };
       sendJson(response, 200, await this.postInbound(outbound.message.toPhoneNumber, {
         type: "interactive",
         interactive: reply,
@@ -765,7 +809,7 @@ class LabController {
         ? String(record(message.location)?.name ?? "Shared location")
         : kind === "image" || kind === "video"
           ? String(record(message[kind])?.caption ?? (kind === "image" ? "Photo" : "Video"))
-          : kind === "flow" ? "Flow submitted" : "Interactive reply";
+          : kind === "flow" ? "Flow submitted" : String(record(record(message.interactive)?.list_reply)?.title ?? record(record(message.interactive)?.button_reply)?.title ?? "Interactive reply");
     this.input.capture.inbound.push({
       id: eventId,
       sentAt: new Date().toISOString(),
@@ -773,7 +817,7 @@ class LabController {
       kind,
       rawPayload: redact(rawPayload),
       displayBody,
-      ...(kind === "image" ? { mediaPreviewUrl: "/assets/lab/sample-product.webp" } : {}),
+      ...(kind === "image" ? { mediaPreviewUrl: LAB_PARTICIPANTS.find(participant => participant.phoneNumber === phoneNumber)?.domain === "homes" ? "/assets/lab/sample-room.jpg" : "/assets/lab/sample-product.webp" } : kind === "video" ? { mediaPreviewUrl: "/assets/lab/video-codec-fixture.mp4" } : {}),
       ...(inboxEventId ? { inboxEventId } : {}),
     });
     if (inboxEventId) {
@@ -976,6 +1020,7 @@ function publicOutbound(value: LabOutbound): JsonRecord {
     messageType: value.message.messageType,
     ...(value.message.body ? { body: value.message.body } : {}),
     ...(value.message.mediaUrl ? { mediaUrl: value.message.mediaUrl } : {}),
+    ...(value.deliveredMedia ? { mediaPreviewUrl: `/api/captured-media/${value.id}` } : {}),
     ...(interactive ? { interactive: redactInteractive(interactive) } : {}),
   };
 }
@@ -1158,6 +1203,8 @@ function renderLabPage(): string {
     .message.outbound { align-self: flex-start; border-color: #ded8cd; border-radius: 14px 14px 14px 4px; background: var(--paper-light); }
     .message small { display: block; margin-bottom: 5px; color: var(--muted); font-size: .68rem; font-weight: 750; }
     .message button, .flow button { min-height: 35px; margin: 9px 6px 0 0; border-color: color-mix(in srgb, var(--context) 70%, black); background: var(--context); color: #171712; font-size: .78rem; }
+    .message.media-replies button { display: block; width: 100%; margin: 0; min-height: 44px; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; color: #087ea4; font-size: .9rem; }
+    .message.media-replies button:first-of-type { margin-top: 10px; }
     .message a { display: inline-flex; margin-top: 8px; color: var(--context); font-weight: 850; }
     .composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 14px 16px 16px; }
     .composer button { background: var(--context); color: #171712; }
@@ -1220,6 +1267,13 @@ function renderLabPage(): string {
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
     }
+    .neo-lab .message .message-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .neo-lab .message .message-image, .neo-lab .message .message-video { display: block; width: min(320px,100%); height: auto; max-height: 320px; object-fit: contain; border-radius: 6px; margin: 0 0 8px; }
+    .neo-lab .message .message-video { background: #111b21; }
+    .neo-lab #list-modal .flow-appbar { grid-template-columns: minmax(0, 1fr) 40px; }
+    .neo-lab .choice-list { display: grid; gap: 0; }
+    .neo-lab .choice-list button { width: 100%; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: white; color: #111b21; padding: 14px; text-align: left; }
+    .neo-lab .choice-list small { display: block; margin-top: 4px; color: #667781; }
   </style>
   <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-5">
 </head>
@@ -1294,36 +1348,41 @@ function renderLabPage(): string {
       <div id="flow-content" data-testid="lab-flow-screen"></div>
     </div>
   </section>
+  <section id="list-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="WhatsApp choices">
+    <div class="flow"><header class="flow-appbar"><strong id="list-title">Choose</strong><button id="list-close" class="flow-icon" aria-label="Close choices">×</button></header><div id="list-content" class="choice-list"></div></div>
+  </section>
   <script>
   const labBrands=${JSON.stringify(labBrands)};
   const state={snapshot:null,conversation:[],flow:null}; let scenarioSelectionDirty=false; const $=s=>document.querySelector(s); const json=async(url,options={})=>{const r=await fetch(url,{headers:{'content-type':'application/json'},...options});const p=await r.json();if(!r.ok||p.ok===false)throw new Error(p.error||'Lab request failed');return p}; const setStatus=v=>$('#status').textContent=v;
   function renderLabBrand(){const scenario=state.snapshot?.scenario||'commerce';const brand=labBrands[scenario]||labBrands.commerce;const mark=$('#lab-brand-mark');const title=$('#lab-brand-title');mark.src=brand.mark;mark.alt=brand.name;title.textContent=brand.name;document.title=brand.name;document.documentElement.style.setProperty('--accent',brand.color);document.documentElement.style.setProperty('--accent-contrast',brand.contrast);document.querySelector('meta[name="theme-color"]')?.setAttribute('content',brand.color)}
   const value=(raw,data,form={})=>{if(typeof raw!=='string')return raw;const m=raw.match(/^\\$\\{(data|form)\\.([^}]+)\\}$/);if(m)return (m[1]==='data'?data:form)[m[2]]??'';return raw.replace(/\\$\\{data\\.([^}]+)\\}/g,(_,k)=>String(data[k]??''));};
-  const appendText=(parent,tag,text)=>{if(!text)return;const e=document.createElement(tag);e.textContent=text;parent.append(e)};
+  const appendText=(parent,tag,text)=>{if(!text)return;const e=document.createElement(tag);e.textContent=text;if(tag==='div')e.className='message-text';parent.append(e)};
   function controlsFor(message){const i=message.interactive;if(!i)return [];if(i.type==='button')return i.buttons.map(v=>({title:v.title,id:v.id}));if(i.type==='list')return i.sections.flatMap(s=>s.rows).map(v=>({title:v.title,id:v.id}));return []}
   async function action(outboundId,actionId){setStatus('Sending the actual interactive reply…');await json('/api/interactions',{method:'POST',body:JSON.stringify({outboundId,actionId})});await refresh()}
   async function product(outboundId,catalogId,retailerId){setStatus('Selecting the actual product reference…');await json('/api/products',{method:'POST',body:JSON.stringify({outboundId,catalogId,retailerId})});await refresh()}
   async function openFlow(outboundId){const result=await json('/api/flows/open',{method:'POST',body:JSON.stringify({outboundId})});state.flow={id:result.flowId,asset:result.asset,response:result.response};$('#flow-modal').classList.remove('hidden');renderFlow()}
   function messageTime(value){return new Date(value).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}
-  function appendBubbleMeta(card,sentAt,direction){const meta=document.createElement('small');meta.className='bubble-meta';meta.textContent=messageTime(sentAt)+(direction==='out'?'  ✓✓':'');card.append(meta)}
+  function appendBubbleMeta(card,sentAt,direction){const meta=document.createElement('small');meta.className='bubble-meta';meta.textContent=messageTime(sentAt)+(direction==='out'?'  ✓':'');card.append(meta)}
   function appendMessageImage(card,src,alt){if(!src)return;const img=document.createElement('img');img.className='message-image';img.src=src;img.alt=alt;img.loading='lazy';card.prepend(img)}
+  function appendMessageMedia(card,src,kind,alt){if(!src)return;if(kind!=='video'){appendMessageImage(card,src,alt);return}const video=document.createElement('video');video.className='message-video';video.src=src;video.controls=true;video.playsInline=true;video.preload='metadata';video.setAttribute('aria-label',alt);card.prepend(video)}
+  function openChoices(message){const list=$('#list-content');list.replaceChildren();$('#list-title').textContent=message.interactive.buttonText;message.interactive.sections.forEach(section=>{appendText(list,'h3',section.title);section.rows.forEach(row=>{const button=document.createElement('button');appendText(button,'strong',row.title);appendText(button,'small',row.description);button.onclick=async()=>{await action(message.id,row.id);$('#list-modal').classList.add('hidden')};list.append(button)})});$('#list-modal').classList.remove('hidden')}
   function catalogueProduct(retailerId){return (state.snapshot?.catalogueProducts||[]).find(product=>product.retailerId===retailerId)}
-  function renderMessage(message,target){const card=document.createElement('div');card.className='message outbound';appendText(card,'div',message.body);if(message.mediaUrl)appendMessageImage(card,message.mediaUrl,'Image sent by Neo');const i=message.interactive;if(i?.type==='flow'){const b=document.createElement('button');b.textContent=i.buttonText||'Open Flow';b.onclick=()=>openFlow(message.id);card.append(b)}else if(i?.type==='cta_url'){const a=document.createElement('a');a.href=i.url;a.textContent=i.buttonText;a.target='_blank';card.append(a)}else if(i?.type==='product'||i?.type==='product_list'){const entries=i.type==='product'?[i.productRetailerId]:i.sections.flatMap(s=>s.productRetailerIds);const products=entries.map(catalogueProduct);const firstProduct=products.find(Boolean);appendMessageImage(card,products.find(product=>product?.imageUrl)?.imageUrl||'/assets/lab/sample-product.webp',firstProduct?.title||'Product preview');entries.forEach((id,index)=>{const productEntry=products[index];const b=document.createElement('button');b.textContent=productEntry?.title||'View product';b.onclick=()=>product(message.id,i.catalogId,id);card.append(b)})}else controlsFor(message).forEach(control=>{const b=document.createElement('button');b.textContent=control.title;b.onclick=()=>action(message.id,control.id);card.append(b)});appendBubbleMeta(card,message.sentAt,'out');target.append(card)}
+  function renderMessage(message,target){const card=document.createElement('div');card.className='message outbound'+((message.messageType==='image'||message.messageType==='video')&&message.interactive?.type==='button'?' media-replies':'');appendText(card,'div',message.body);if(message.mediaPreviewUrl||message.mediaUrl)appendMessageMedia(card,message.mediaPreviewUrl||message.mediaUrl,message.messageType,message.messageType==='video'?'Video sent by Neo':'Image sent by Neo');const i=message.interactive;if(i?.type==='flow'){const b=document.createElement('button');b.textContent=i.buttonText||'Open Flow';b.onclick=()=>openFlow(message.id);card.append(b)}else if(i?.type==='list'){const b=document.createElement('button');b.textContent=i.buttonText;b.onclick=()=>openChoices(message);card.append(b)}else if(i?.type==='cta_url'){const a=document.createElement('a');a.href=i.url;a.textContent=i.buttonText;a.target='_blank';card.append(a)}else if(i?.type==='product'||i?.type==='product_list'){const entries=i.type==='product'?[i.productRetailerId]:i.sections.flatMap(s=>s.productRetailerIds);const products=entries.map(catalogueProduct);const firstProduct=products.find(Boolean);appendMessageImage(card,products.find(product=>product?.imageUrl)?.imageUrl||'/assets/lab/sample-product.webp',firstProduct?.title||'Product preview');entries.forEach((id,index)=>{const productEntry=products[index];const b=document.createElement('button');b.textContent=productEntry?.title||'View product';b.onclick=()=>product(message.id,i.catalogId,id);card.append(b)})}else controlsFor(message).forEach(control=>{const b=document.createElement('button');b.textContent=control.title;b.onclick=()=>action(message.id,control.id);card.append(b)});appendBubbleMeta(card,message.sentAt,'out');target.append(card)}
   const homesPeople=[{id:'homes-mover',phone:'+2348090000111',title:'Homes mover',placeholder:'Try: I’m moving out'},{id:'homes-seeker',phone:'+2348090000112',title:'Homes seeker',placeholder:'Try: i need a place'},{id:'homes-seeker-b',phone:'+2348090000113',title:'Homes seeker B',placeholder:'Try: looking for a two-bedroom flat'}];
   function ensureLabParticipants(){[['+2348090000102',$('#buyer-messages')],['+2348090000101',$('#seller-messages')]].forEach(([phone,target])=>target.dataset.messagesFor=phone);const grid=$('.grid');homesPeople.forEach(person=>{if($('#'+person.id+'-messages'))return;const card=document.createElement('article');card.className='card conversation-card';card.dataset.conversation=person.id;card.dataset.domain='homes';card.innerHTML='<header class="card-head"><img class="chat-avatar" src="/assets/brand/neo/neo-mark.png" alt=""><div class="chat-title"><h3>Neo</h3><p>Homes · '+person.title+'</p></div><span class="presence">online</span></header><div id="'+person.id+'-messages" class="messages" data-testid="lab-'+person.id+'-messages" data-messages-for="'+person.phone+'"></div><form class="composer" data-phone="'+person.phone+'"><input aria-label="'+person.title+' message" data-testid="lab-'+person.id+'-input" placeholder="'+person.placeholder+'" required><button data-testid="lab-send-'+person.id+'">Send</button></form><section class="utility-panel"><p class="utility-title">Homes location & media</p><div class="utility-grid"><form class="lab-location" data-phone="'+person.phone+'"><label>Latitude<input name="latitude" type="number" step="0.000001" value="9.076500" required></label><label>Longitude<input name="longitude" type="number" step="0.000001" value="7.398600" required></label><label>Safe label<input name="name" value="Gwarinpa, Abuja"></label><button type="submit" data-testid="lab-share-location-'+person.id+'">Share location</button></form><form class="lab-media" data-phone="'+person.phone+'"><label>Attachment<select name="mediaType"><option value="image">Photo</option><option value="video">Walkthrough video</option></select></label><label>Caption<input name="caption" value="interior"></label><button type="submit" data-testid="lab-attach-media-'+person.id+'">Attach media</button></form></div></section>';grid.append(card)});}
-  function renderMessages(phone,target){target.replaceChildren();const inbound=(state.conversation||[]).filter(m=>m.fromPhoneNumber===phone);const outbound=(state.snapshot.outbound||[]).filter(m=>m.toPhoneNumber===phone);[...inbound.map(m=>({...m,direction:'in'})),...outbound.map(m=>({...m,direction:'out'}))].sort((a,b)=>a.sentAt.localeCompare(b.sentAt)).forEach(m=>{if(m.direction==='out')renderMessage(m,target);else{const d=document.createElement('div');d.className='message';appendText(d,'div',m.displayBody);appendMessageImage(d,m.mediaPreviewUrl,m.kind==='image'?'Image sent in WhatsApp':'Media sent in WhatsApp');appendBubbleMeta(d,m.sentAt,'in');target.append(d)}});target.scrollTop=target.scrollHeight}
+  function renderMessages(phone,target){const inbound=(state.conversation||[]).filter(m=>m.fromPhoneNumber===phone);const outbound=(state.snapshot.outbound||[]).filter(m=>m.toPhoneNumber===phone);const messages=[...inbound.map(m=>({...m,direction:'in'})),...outbound.map(m=>({...m,direction:'out'}))].sort((a,b)=>a.sentAt.localeCompare(b.sentAt));const follow=target.scrollHeight-target.scrollTop-target.clientHeight<32;const existing=new Map(Array.from(target.children).map(card=>[card.dataset.messageKey,card]));const keys=new Set(messages.map(m=>m.direction+':'+m.id));for(const [key,card]of existing)if(!keys.has(key))card.remove();let previous=null,added=false;for(const m of messages){const key=m.direction+':'+m.id;let card=existing.get(key);if(!card){if(m.direction==='out'){renderMessage(m,target);card=target.lastElementChild}else{card=document.createElement('div');card.className='message';appendText(card,'div',m.displayBody);appendMessageMedia(card,m.mediaPreviewUrl,m.kind,m.kind==='video'?'Video sent in WhatsApp':'Image sent in WhatsApp');appendBubbleMeta(card,m.sentAt,'in');target.append(card)}card.dataset.messageKey=key;added=true}const next=previous?previous.nextSibling:target.firstChild;if(next!==card)target.insertBefore(card,next);previous=card}if(follow&&added)target.scrollTop=target.scrollHeight}
   const scenarioParticipants={commerce:[['buyer','Buyer'],['seller','Seller']],homes:[['homes-mover','Homes mover'],['homes-seeker','Homes seeker'],['homes-seeker-b','Homes seeker B']]};
   const scenarioConversationLabels={commerce:'All Commerce',homes:'All Homes'};
   function syncScenarioControls(){const scenario=state.snapshot?.scenario||'commerce';const participants=scenarioParticipants[scenario]||scenarioParticipants.commerce;const allowed=new Set(participants.map(([value])=>value));const select=$('#conversation');const selected=select.value;if(selected!=='all'&&!allowed.has(selected))select.value='all';const nextValue=select.value;select.replaceChildren();const allOption=document.createElement('option');allOption.value='all';allOption.textContent=scenarioConversationLabels[scenario]||scenarioConversationLabels.commerce;select.append(allOption);participants.forEach(([value,label])=>{const option=document.createElement('option');option.value=value;option.textContent=label;select.append(option)});select.value=nextValue;$('#payment-confirm').hidden=scenario==='homes'}
   function applyConversationSelection(){const scenario=state.snapshot?.scenario||'commerce';const selected=$('#conversation').value;$('.grid').dataset.view=selected==='all'?'all':'single';document.querySelectorAll('.conversation-card').forEach(card=>{const outsideScenario=card.dataset.domain!==scenario;card.hidden=outsideScenario||(selected!=='all'&&card.dataset.conversation!==selected)})}
-  function inspectorRedact(value){if(Array.isArray(value))return value.map(inspectorRedact);if(!value||typeof value!=='object')return value;return Object.fromEntries(Object.entries(value).map(([key,nested])=>{if(/(?:token|secret|authorization|private_key|phone|wa_id|email|nin|address|recipient|landmark|instruction|mediaurl)/i.test(key)||/^(?:from|to|body|caption|name|text)$/i.test(key))return [key,'[redacted]'];if(/^(?:latitude|longitude)$/i.test(key))return [key,'[private]'];return [key,inspectorRedact(nested)]}))}
+  function inspectorRedact(value){if(Array.isArray(value))return value.map(inspectorRedact);if(!value||typeof value!=='object')return value;return Object.fromEntries(Object.entries(value).map(([key,nested])=>{if(/(?:token|secret|authorization|private_key|phone|wa_id|email|nin|address|recipient|landmark|instruction|media(?:preview)?url)/i.test(key)||/^(?:from|to|body|caption|name|text)$/i.test(key))return [key,'[redacted]'];if(/^(?:latitude|longitude)$/i.test(key))return [key,'[private]'];return [key,inspectorRedact(nested)]}))}
   function inspectorSnapshot(){const s=state.snapshot;const filter=$('#inspector-filter').value;const all=inspectorRedact({diagnostics:s.diagnostics,inbound:s.inbound,outbound:s.outbound,flow:s.flow,sessions:s.sessions,productDrafts:s.productDrafts,lifecycle:s.lifecycle,audit:s.audit,orders:s.orders,payments:s.payments,homes:s.homes,queues:s.queues});if(filter==='all')return all;if(filter==='state')return {sessions:all.sessions,productDrafts:all.productDrafts,orders:all.orders,payments:all.payments,homes:all.homes};if(filter==='error')return {diagnostics:all.diagnostics,failedLifecycle:all.lifecycle.filter(e=>e.outcome==='failed'||e.outcome==='blocked'),queues:all.queues};return {[filter]:all[filter]}}
   async function refresh(){ensureLabParticipants();bindLabControls();const [snapshot,conversation]=await Promise.all([json('/api/snapshot'),json('/api/conversations')]);state.snapshot=snapshot;state.conversation=conversation.messages||[];renderLabBrand();if(!scenarioSelectionDirty)$('#scenario').value=state.snapshot.scenario;syncScenarioControls();applyConversationSelection();document.querySelectorAll('[data-messages-for]').forEach(target=>renderMessages(target.dataset.messagesFor,target));$('#debug').textContent=JSON.stringify(inspectorSnapshot(),null,2);setStatus('Lab ready. '+state.snapshot.outbound.length+' captured outbound message(s).')}
   function componentList(layout){return layout?.children||[]};function options(source,data){const v=value(source,data);return Array.isArray(v)?v:[]};function field(component,data,form){const label=document.createElement('label');label.textContent=value(component.label,data);const name=component.name;let input;if(component.type==='TextArea'){input=document.createElement('textarea')}else if(component.type==='Dropdown'){input=document.createElement('select');const blank=document.createElement('option');blank.value='';blank.textContent='Choose';input.append(blank);options(component['data-source'],data).forEach(o=>{const x=document.createElement('option');x.value=o.id;x.textContent=o.title;input.append(x)})}else{input=document.createElement('input');input.type=component['input-type']||'text'}input.name=name;input.value=value(component['init-value'],data);if(component.required)input.required=true;label.append(input);form.append(label)}
   function choice(component,data,form){const label=document.createElement('label');label.textContent=value(component.label,data);form.append(label);const selected=value(component['init-value'],data);options(component['data-source'],data).forEach(o=>{const wrap=document.createElement('label');wrap.className='option';const input=document.createElement('input');input.type=component.type==='CheckboxGroup'?'checkbox':'radio';input.name=component.name;input.value=o.id;input.checked=Array.isArray(selected)?selected.includes(o.id):selected===o.id;wrap.append(input,document.createTextNode(o.title));form.append(wrap)})}
   function renderFlow(){const {asset,response}=state.flow;const screen=asset.screens.find(s=>s.id===response.screen);const root=$('#flow-content');root.replaceChildren();if(!screen){appendText(root,'p','Unsupported Flow screen '+response.screen);return}const flowOrder=['PRODUCTS_ENTRY','PRODUCTS','CART','ADDRESS','DELIVERY','PAYMENT','REVIEW'];const flowIndex=Math.max(0,flowOrder.indexOf(screen.id));$('#flow-progress-value').style.width=((flowIndex+1)/flowOrder.length*100)+'%';$('#flow-back').disabled=!['OFFERS','COMPARE','DETAIL','PRODUCTS','CART','ADDRESS','DELIVERY','PAYMENT','REVIEW'].includes(screen.id);const screenLabel=document.createElement('p');screenLabel.className='flow-screen-label';screenLabel.textContent=(screen.title||screen.id).replaceAll('_',' ');root.append(screenLabel);const form=document.createElement('form');componentList(screen.layout).forEach(c=>renderComponent(c,response.data,form));form.onsubmit=async e=>{e.preventDefault();const footer=componentList(screen.layout).find(c=>c.type==='Footer');if(!footer)return;const values={};const fd=new FormData(form);for(const [k,v] of fd.entries()){if(Object.hasOwn(values,k))values[k]=[].concat(values[k],v);else values[k]=v}const payload={};for(const [k,v] of Object.entries(footer['on-click-action'].payload||{}))payload[k]=value(v,response.data,values);try{if(footer['on-click-action'].name==='complete'){await json('/api/flows/complete',{method:'POST',body:JSON.stringify({flowId:state.flow.id})});$('#flow-modal').classList.add('hidden');await refresh();return}const next=await json('/api/flows/exchange',{method:'POST',body:JSON.stringify({flowId:state.flow.id,action:'data_exchange',data:payload})});state.flow.response=next.response;renderFlow()}catch(error){appendText(root,'p',error.message)}};root.append(form)}
   function renderComponent(c,data,form){if(c.type==='If'){if(value(c.condition,data)) (c.then||[]).forEach(x=>renderComponent(x,data,form));return}if(['TextHeading','TextSubheading'].includes(c.type)){appendText(form,'h3',value(c.text,data));return}if(['TextBody','TextCaption'].includes(c.type)){appendText(form,'p',value(c.text,data));return}if(c.type==='Image'){const img=document.createElement('img');img.className='image';img.src=value(c.src,data);img.alt=value(c['alt-text'],data);form.append(img);return}if(['TextInput','TextArea','Dropdown'].includes(c.type)){field(c,data,form);return}if(['CheckboxGroup','RadioButtonsGroup'].includes(c.type)){choice(c,data,form);return}if(c.type==='Footer'){const b=document.createElement('button');b.className='flow-primary';b.type='submit';b.textContent=c.label;form.append(b);return}const error=document.createElement('p');error.className='notice';error.textContent='UNSUPPORTED TEST RENDERER COMPONENT: '+String(c.type||'unknown');form.append(error)}
-  function bindLabControls(){document.querySelectorAll('.composer:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const input=form.querySelector('input');try{setStatus('Sending a signed Meta-shaped inbound message…');await json('/api/messages',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,text:input.value})});input.value='';await refresh()}catch(error){setStatus(error.message)}}});document.querySelectorAll('.lab-product:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const step=new FormData(form).get('productStep');const text={start:'Add product',stock:'Stock: 30 packs',description:'Description: 50cl bottled table water',category:'Category: drinks',price:'Price: ₦1,000',name:'Elim Table Water 50cl'}[step];try{if(step==='photo'){setStatus('Attaching a capture-only product photo through the real media path…');await json('/api/media',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,mediaType:'image',caption:'product photo'})})}else{setStatus('Sending the selected product detail through the real webhook…');await json('/api/messages',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,text})})}await refresh()}catch(error){setStatus(error.message)}}});document.querySelectorAll('.lab-location:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const values=new FormData(form);try{setStatus('Sharing a signed WhatsApp location…');await json('/api/locations',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,latitude:Number(values.get('latitude')),longitude:Number(values.get('longitude')),name:values.get('name')})});await refresh()}catch(error){setStatus(error.message)}}});document.querySelectorAll('.lab-media:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const values=new FormData(form);try{setStatus('Attaching capture-only WhatsApp media…');await json('/api/media',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,mediaType:values.get('mediaType'),caption:values.get('caption')})});await refresh()}catch(error){setStatus(error.message)}}})};$('#conversation').onchange=applyConversationSelection;$('#inspector-filter').onchange=()=>{$('#debug').textContent=JSON.stringify(inspectorSnapshot(),null,2)};$('#scenario').onchange=()=>{scenarioSelectionDirty=true};$('#scenario-select').onclick=async()=>{try{const scenario=$('#scenario').value;await json('/api/scenario',{method:'POST',body:JSON.stringify({scenario})});scenarioSelectionDirty=false;setStatus('Scenario selected. Use a conversation and send a real message to exercise it.');await refresh()}catch(error){setStatus(error.message)}};$('#lab-reset').onclick=async()=>{try{setStatus('Resetting only this validated idle Lab database…');await json('/api/reset',{method:'POST',body:'{}'});state.flow=null;scenarioSelectionDirty=false;await refresh()}catch(error){setStatus(error.message)}};$('#failure-arm').onclick=async()=>{try{await json('/api/failures',{method:'POST',body:JSON.stringify({failure:$('#failure').value})});setStatus('Diagnostic armed for the next matching real runtime action.');await refresh()}catch(error){setStatus(error.message)}};$('#payment-confirm').onclick=async()=>{try{setStatus('Emitting deterministic test payment confirmation…');await json('/api/payments/confirm',{method:'POST',body:'{}'});await refresh()}catch(error){setStatus(error.message)}};$('#flow-close').onclick=()=>$('#flow-modal').classList.add('hidden');$('#flow-back').onclick=async()=>{if(!state.flow)return;const root=$('#flow-content');try{const next=await json('/api/flows/exchange',{method:'POST',body:JSON.stringify({flowId:state.flow.id,action:'BACK',data:state.flow.response.data})});state.flow.response=next.response;renderFlow()}catch(error){appendText(root,'p',error.message)}};refresh().catch(error=>setStatus(error.message));setInterval(()=>void refresh().catch(error=>setStatus(error.message)),750);
+  function bindLabControls(){document.querySelectorAll('.composer:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const input=form.querySelector('input');try{setStatus('Sending a signed Meta-shaped inbound message…');await json('/api/messages',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,text:input.value})});input.value='';await refresh()}catch(error){setStatus(error.message)}}});document.querySelectorAll('.lab-product:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const step=new FormData(form).get('productStep');const text={start:'Add product',stock:'Stock: 30 packs',description:'Description: 50cl bottled table water',category:'Category: drinks',price:'Price: ₦1,000',name:'Elim Table Water 50cl'}[step];try{if(step==='photo'){setStatus('Attaching a capture-only product photo through the real media path…');await json('/api/media',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,mediaType:'image',caption:'product photo'})})}else{setStatus('Sending the selected product detail through the real webhook…');await json('/api/messages',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,text})})}await refresh()}catch(error){setStatus(error.message)}}});document.querySelectorAll('.lab-location:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const values=new FormData(form);try{setStatus('Sharing a signed WhatsApp location…');await json('/api/locations',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,latitude:Number(values.get('latitude')),longitude:Number(values.get('longitude')),name:values.get('name')})});await refresh()}catch(error){setStatus(error.message)}}});document.querySelectorAll('.lab-media:not([data-bound])').forEach(form=>{form.dataset.bound='true';form.onsubmit=async e=>{e.preventDefault();const values=new FormData(form);try{setStatus('Attaching capture-only WhatsApp media…');await json('/api/media',{method:'POST',body:JSON.stringify({phoneNumber:form.dataset.phone,mediaType:values.get('mediaType'),caption:values.get('caption')})});await refresh()}catch(error){setStatus(error.message)}}})};$('#list-close').onclick=()=>$('#list-modal').classList.add('hidden');$('#conversation').onchange=applyConversationSelection;$('#inspector-filter').onchange=()=>{$('#debug').textContent=JSON.stringify(inspectorSnapshot(),null,2)};$('#scenario').onchange=()=>{scenarioSelectionDirty=true};$('#scenario-select').onclick=async()=>{try{const scenario=$('#scenario').value;await json('/api/scenario',{method:'POST',body:JSON.stringify({scenario})});scenarioSelectionDirty=false;setStatus('Scenario selected. Use a conversation and send a real message to exercise it.');await refresh()}catch(error){setStatus(error.message)}};$('#lab-reset').onclick=async()=>{try{setStatus('Resetting only this validated idle Lab database…');await json('/api/reset',{method:'POST',body:'{}'});state.flow=null;scenarioSelectionDirty=false;await refresh()}catch(error){setStatus(error.message)}};$('#failure-arm').onclick=async()=>{try{await json('/api/failures',{method:'POST',body:JSON.stringify({failure:$('#failure').value})});setStatus('Diagnostic armed for the next matching real runtime action.');await refresh()}catch(error){setStatus(error.message)}};$('#payment-confirm').onclick=async()=>{try{setStatus('Emitting deterministic test payment confirmation…');await json('/api/payments/confirm',{method:'POST',body:'{}'});await refresh()}catch(error){setStatus(error.message)}};$('#flow-close').onclick=()=>$('#flow-modal').classList.add('hidden');$('#flow-back').onclick=async()=>{if(!state.flow)return;const root=$('#flow-content');try{const next=await json('/api/flows/exchange',{method:'POST',body:JSON.stringify({flowId:state.flow.id,action:'BACK',data:state.flow.response.data})});state.flow.response=next.response;renderFlow()}catch(error){appendText(root,'p',error.message)}};refresh().catch(error=>setStatus(error.message));setInterval(()=>void refresh().catch(error=>setStatus(error.message)),750);
   </script>
 </body>
 </html>`;
@@ -1334,7 +1393,7 @@ function redact(value: unknown): JsonRecord {
     if (Array.isArray(candidate)) return candidate.map(redactValue);
     if (!candidate || typeof candidate !== "object") return candidate;
     return Object.fromEntries(Object.entries(candidate as JsonRecord).map(([key, nested]) => {
-      if (/(?:token|secret|authorization|private_key|phone|wa_id|email|nin|address|recipient|landmark|instruction|mediaurl)/i.test(key)
+      if (/(?:token|secret|authorization|private_key|phone|wa_id|email|nin|address|recipient|landmark|instruction|media(?:preview)?url)/i.test(key)
         || /^(?:from|to|body|caption|name|text)$/i.test(key)) return [key, "[redacted]"];
       if (/^(?:latitude|longitude)$/i.test(key)) return [key, "[private]"];
       if (key === "response_json" && typeof nested === "string") {

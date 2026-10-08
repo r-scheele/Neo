@@ -2,7 +2,7 @@ import type { HomesSearchSubscription } from "./homes-searches";
 
 export type HomesInitialDemandCriteria = Partial<Pick<
   HomesSearchSubscription,
-  "apartmentType" | "areaLabel" | "maxRentMinorUnits" | "maxRentPeriod" | "moveInStart" | "moveInEnd"
+  "hardRequirements" | "preferences" | "apartmentType" | "areaLabel" | "maxRentMinorUnits" | "maxRentPeriod" | "maxUpfrontMinorUnits" | "unresolvedBudgetMinorUnits" | "moveInStart" | "moveInEnd"
 >>;
 
 export type HomesDemandCriteriaExtraction = {
@@ -22,13 +22,13 @@ export function isHomesSupplyIntent(value: string): boolean {
 }
 
 export function extractHomesInitialDemandCriteria(body: string, now: string): HomesInitialDemandCriteria {
-  return extractHomesDemandCriteria(body, now, { defaultRentPeriod: "annual" }).criteria;
+  return extractHomesDemandCriteria(body, now, {}).criteria;
 }
 
 export function extractHomesFollowUpDemandCriteria(
   body: string,
   now: string,
-  options: { allowBareBudget?: boolean } = {},
+  options: { allowBareBudget?: boolean; budgetMeaning?: "rent" | "upfront"; unresolvedBudgetMinorUnits?: number } = {},
 ): HomesDemandCriteriaExtraction {
   return extractHomesDemandCriteria(body, now, options);
 }
@@ -36,26 +36,42 @@ export function extractHomesFollowUpDemandCriteria(
 function extractHomesDemandCriteria(
   body: string,
   now: string,
-  options: { defaultRentPeriod?: "annual"; allowBareBudget?: boolean },
+  options: { allowBareBudget?: boolean; budgetMeaning?: "rent" | "upfront"; unresolvedBudgetMinorUnits?: number },
 ): HomesDemandCriteriaExtraction {
   const result: HomesInitialDemandCriteria = {};
+  const hard=body.match(/\b(?:must(?: have| be)?|non-negotiable|require)\s+([^.;!?]{1,500})/i);if(hard)result.hardRequirements=hard[1].trim();
+  const preference=body.match(/\b(?:I )?prefer(?:ably)?\s+([^.;!?]{1,500})/i);if(preference)result.preferences=preference[1].trim();
   const apartment = body.match(/\b((?:studio|self[- ]contained)|(?:(?:one|two|three|four|1|2|3|4)[- ]*bed(?:room)?)(?:\s+(?:flat|apartment|house|home))?|(?:flat|apartment|house|home))\b/i);
   if (apartment) result.apartmentType = apartment[1].trim();
 
-  const directArea = body.match(/\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=\s*(?:[.!?;]|,\s*(?:(?:and|but)\s+)?(?:it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))/i);
+  const directArea = body.match(/\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=\s*(?:[.!?;]|,\s*(?:(?:and|but|with)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))/i);
   const proximity = body.match(/\b(?:close|near|nearby)\s+(?:to\s+)?([A-Za-z0-9][A-Za-z0-9 &'-]{0,80}?)(?=\s*(?:[,.!?;]|\band\b|\bwithin\b|$))/i);
   const fallbackArea = directArea ? undefined : proximity;
   const area = directArea?.[1] ?? fallbackArea?.[1];
   if (area) result.areaLabel = area.trim();
 
-  const budget = parseNairaBudget(body, options.allowBareBudget === true);
-  const rentPeriod = parseRentPeriod(body) ?? options.defaultRentPeriod;
+  const clauses = body.replace(/(?<=\d),(?=\d)/g, "").split(/[,;]|\b(?:and|with)\b|\.(?:\s+|$)/i);
+  const budgets = clauses.flatMap((clause) => {
+    const budget = parseNairaBudget(clause, options.allowBareBudget === true);
+    const moneyMentions = clause.match(/(?:₦|NGN\s*)\d+(?:\.\d+)?\s*[km]?|\b\d+(?:\.\d+)?\s*[km]\b/gi) ?? [];
+    return budget ? [{ clause, budget, ambiguous: moneyMentions.length > 1 }] : [];
+  });
+  if (budgets.length === 0 && options.unresolvedBudgetMinorUnits && (/\b(?:rent|entire|total|all[ -]?in|upfront)\b/i.test(body) || parseRentPeriod(body))) {
+    budgets.push({ clause: body, budget: { amount: options.unresolvedBudgetMinorUnits / 100 }, ambiguous: false });
+  }
   let ambiguousRentBudget: HomesDemandCriteriaExtraction["ambiguousRentBudget"];
-  if (budget && rentPeriod) {
-    result.maxRentMinorUnits = budget.amount * 100;
-    result.maxRentPeriod = rentPeriod;
-  } else if (budget) {
-    ambiguousRentBudget = { amount: budget.amount, display: formatNairaBudget(budget.amount) };
+  for (const { clause, budget, ambiguous } of budgets) {
+    const rentPeriod = ambiguous ? undefined : parseRentPeriod(clause);
+    const upfrontBudget = !ambiguous && (options.budgetMeaning === "upfront" || /\b(?:entire|total|all[ -]?in|upfront)\b/i.test(clause));
+    if (upfrontBudget) {
+      result.maxUpfrontMinorUnits = budget.amount * 100;
+    } else if (rentPeriod) {
+      result.maxRentMinorUnits = budget.amount * 100;
+      result.maxRentPeriod = rentPeriod;
+    } else {
+      result.unresolvedBudgetMinorUnits = budget.amount * 100;
+      ambiguousRentBudget = { amount: budget.amount, display: formatNairaBudget(budget.amount) };
+    }
   }
 
   Object.assign(result, parseMoveWindow(body, now));
@@ -75,12 +91,12 @@ function parseNairaBudget(value: string, allowBareBudget: boolean): { amount: nu
   if (!match) return undefined;
   const multiplier = match[2]?.toLowerCase() === "m" ? 1_000_000 : match[2]?.toLowerCase() === "k" ? 1_000 : 1;
   const amount = Math.round(Number(match[1]) * multiplier);
-  return Number.isSafeInteger(amount) && amount > 0 ? { amount } : undefined;
+  return Number.isSafeInteger(amount * 100) && amount > 0 ? { amount } : undefined;
 }
 
 function parseRentPeriod(value: string): "monthly" | "annual" | undefined {
-  if (/\b(?:month|monthly|per\s+month)\b/i.test(value)) return "monthly";
-  if (/\b(?:year|yearly|annual|annually|per\s+year)\b/i.test(value)) return "annual";
+  if (/\bmonthly\b|\b(?:per|a)\s+month\b|^\s*month\s*$/i.test(value)) return "monthly";
+  if (/\b(?:yearly|annual|annually)\b|\b(?:per|a)\s+year\b|^\s*year\s*$/i.test(value)) return "annual";
   return undefined;
 }
 

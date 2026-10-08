@@ -12733,12 +12733,20 @@ function metaOutboundPayload(message: WhatsAppOutboundMessage): Record<string, u
     to: metaRecipientPhoneNumber(message.toPhoneNumber),
   };
 
-  if (message.messageType === "interactive" && message.interactive) {
-    return {
-      ...base,
-      type: "interactive",
-      interactive: metaInteractivePayload(message.interactive),
-    };
+  const mediaButtons = (message.messageType === "image" || message.messageType === "video") && message.interactive?.type === "button";
+  if ((message.messageType === "interactive" || mediaButtons) && message.interactive) {
+    const interactive = metaInteractivePayload(message.interactive);
+    if (mediaButtons) {
+      if (message.interactive.type !== "button" || message.body !== message.interactive.body || message.interactive.body.length > 1024
+        || message.interactive.headerText
+        || message.interactive.buttons.some(button => !button.title.trim() || button.title.length > 20 || !button.id.trim() || button.id.length > 256)) {
+        throw new Error("WhatsApp media buttons require one matching description and valid reply buttons.");
+      }
+      const mediaUrl = required(message.mediaUrl, "WhatsApp media header URL");
+      const prefix = `meta:${message.messageType}:`;
+      interactive.header = { type: message.messageType, [message.messageType]: mediaUrl.startsWith(prefix) ? { id: mediaUrl.slice(prefix.length) } : { link: mediaUrl } };
+    }
+    return { ...base, type: "interactive", interactive };
   }
 
   if (message.messageType === "text") {

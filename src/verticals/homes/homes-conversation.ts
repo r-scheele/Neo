@@ -1,3 +1,4 @@
+import { processHomesRenterConversation } from "./homes-renter-conversation";
 import type { AppDatabase } from "../../db";
 import { normalizeNigerianWhatsAppPhone } from "../../phone";
 import type { UploadStorage } from "../../uploads";
@@ -27,6 +28,7 @@ import {
   type HomesParticipant,
 } from "./homes-listings";
 import { isHomesDemandIntent, isHomesSupplyIntent } from "./homes-language";
+import { homesReply } from "./homes-replies";
 
 export const HOMES_SUPPLY_CONVERSATION_VERSION = "neo-homes-supply-conversation-v1" as const;
 
@@ -47,6 +49,8 @@ export async function processHomesConversation(
   db: AppDatabase,
   input: Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures },
 ): Promise<HomesSupplyConversationResult> {
+  const renter = await processHomesRenterConversation(db, input);
+  if (renter) return renter;
   const features = input.features ?? { supply: true, demand: true, matching: true };
   if (features.matching) {
     const connection = await processHomesConnectionConversation(db, input);
@@ -71,6 +75,7 @@ export async function processHomesSupplyConversation(
     event: WhatsAppInboundWebhookEvent;
     provider: WhatsAppProvider;
     uploadStorage?: UploadStorage;
+    mediaConfig?: { baseUrl: string; secret: string };
     now?: string;
   },
 ): Promise<HomesSupplyConversationResult> {
@@ -128,7 +133,7 @@ export async function processHomesSupplyConversation(
       const cancelled = await cancelHomesListingPublication(db, { ...scope, token: cancelToken, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
       return result("homes_listing_review_cancelled", text("Publication cancelled. Your listing is still a private draft. Send the detail you want to change."), cancelled.id, 1);
     } catch {
-      return result("homes_listing_confirmation_rejected", text("That publication action is no longer valid. I made no change. Send “resume” for the current listing."), listing.id, 0);
+      return result("homes_listing_confirmation_rejected", homesReply("That publication action is no longer valid. I made no change.", [{ id: "resume", title: "Review listing" }]), listing.id, 0);
     }
   }
 
@@ -158,7 +163,7 @@ export async function processHomesSupplyConversation(
       }
       return result("homes_listing_published", text("Your listing is published on Neo Homes for free. Your exact location and private media remain protected; Neo will only use approved listing details for relevant matching."), published.id, 1);
     } catch {
-      return result("homes_listing_confirmation_rejected", text("That publication action is stale, expired, or not yours. Nothing was published. Send “resume” to review the current listing."), listing.id, 0);
+      return result("homes_listing_confirmation_rejected", homesReply("That publication action is stale, expired, or not yours. Nothing was published.", [{ id: "resume", title: "Review listing" }]), listing.id, 0);
     }
   }
 
@@ -195,9 +200,12 @@ export async function processHomesSupplyConversation(
         file: downloaded,
         now,
       });
+      const room = input.event.body?.match(/\b(kitchen|bathroom|bedroom|living room)\b/i)?.[1]?.toLowerCase();
+      if (room && !added.duplicate) await db.execute('UPDATE homes_listing_media SET room_label=$1 WHERE id=$2 AND tenant_id=$3', [room, added.media.id, input.tenantId]);
       listing = added.listing;
     } else if (!corrected && body && !isResumeIntent(body) && !(await applyCurrentAnswer(db, scope, listing, body, input.sourceEventId, input.traceId, now))) {
-      return result("homes_listing_answer_invalid", text(invalidAnswerPrompt(await currentMissingField(db, scope))), listing.id, 0);
+      const field = await currentMissingField(db, scope);
+      return result("homes_listing_answer_invalid", homesReply(invalidAnswerPrompt(field), field === "associated fees" ? [{ id: "No fees", title: "No fees" }, { id: "No more fees", title: "No more fees" }] : []), listing.id, 0);
     } else if (!corrected && body && !isResumeIntent(body)) {
       listing = await getHomesListingOwned(db, scope);
     }
@@ -232,7 +240,7 @@ export async function processHomesSupplyConversation(
       },
     }, listing.id, 1);
   } catch {
-    return result("homes_listing_review_unavailable", text("I could not open the current review safely. Nothing was published. Send “resume” to try again."), listing.id, 0);
+    return result("homes_listing_review_unavailable", homesReply("I could not open the current review safely. Nothing was published.", [{ id: "resume", title: "Review listing" }]), listing.id, 0);
   }
 }
 
@@ -260,8 +268,15 @@ async function applyCurrentAnswer(
     await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, ...rent, sourceEventId, traceId, now });
     return true;
   }
+  if (missing === "rent periods due upfront") {
+    const periods = parseUpfrontPeriods(body, listing.rentPeriod);
+    if (periods === undefined) return false;
+    await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, rentPeriodsDueUpfront: periods, sourceEventId, traceId, now });
+    return true;
+  }
   if (missing === "associated fees") {
-    if (/^(?:no|none|no fees?|none known)$/i.test(body.trim())) {
+    const fees = await listHomesListingFees(db, scope);
+    if (/^no more fees$/i.test(body.trim()) || (fees.length === 0 && /^no fees$/i.test(body.trim()))) {
       await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, feesConfirmed: true, sourceEventId, traceId, now });
       return true;
     }
@@ -292,6 +307,18 @@ async function applyCorrection(
   traceId: string,
   now: string,
 ): Promise<HomesListing | undefined> {
+  const periodsMatch = body.match(/^(?:change|update|correct)\s+(?:the\s+)?upfront rent\s+(?:to\s+)?(.+)$/i);
+  if (periodsMatch) {
+    const periods = parseUpfrontPeriods(periodsMatch[1], listing.rentPeriod);
+    if (periods === undefined) throw new Error("Send upfront rent periods, for example 2 years upfront, or unknown.");
+    return await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, rentPeriodsDueUpfront: periods, sourceEventId, traceId, now });
+  }
+  const feeMatch = body.match(/^(?:add|change|update|correct)\s+(?:the\s+)?fee\s+(.+)$/i);
+  if (feeMatch) {
+    const fee = parseFee(feeMatch[1]);
+    if (!fee) throw new Error("Send a named fee and fixed amount, its cadence, due time and refundability.");
+    return await replaceHomesListingFee(db, { ...scope, expectedVersion: listing.version, ...fee, sourceEventId, traceId, now });
+  }
   const rentMatch = body.match(/^(?:change|update|correct)\s+(?:the\s+)?rent\s+(?:to\s+)?(.+)$/i);
   if (rentMatch) {
     const rent = parseRent(rentMatch[1]);
@@ -318,6 +345,7 @@ async function missingFields(db: AppDatabase, scope: HomesListingScope): Promise
   if (listing.latitude === undefined || listing.longitude === undefined) missing.push("canonical location");
   if (!listing.apartmentType) missing.push("apartment type");
   if (!listing.rentMinorUnits || !listing.rentPeriod) missing.push("rent and period");
+  if (listing.rentPeriodsDueUpfront === undefined) missing.push("rent periods due upfront");
   if (!listing.feesConfirmed) missing.push("associated fees");
   if (!listing.availabilityDate) missing.push("availability date");
   if (!listing.areaLabel) missing.push("safe area label");
@@ -332,23 +360,25 @@ async function currentMissingField(db: AppDatabase, scope: HomesListingScope): P
 
 function nextPrompt(listing: HomesListing, missing: string[]): WhatsAppOutboundMessagePayload {
   const field = missing[0] ?? (listing.latitude === undefined ? "canonical location" : "review");
-  return text({
+  const body = ({
     "canonical location": "Share the property's WhatsApp location while you are at the property, or pin it on the map. The exact coordinates stay private.",
     "apartment type": "What type of home is it? For example: two-bedroom flat, self-contained room, or detached house.",
     "rent and period": "What is the rent and period? For example: ₦3,500,000 annual or ₦450,000 monthly.",
-    "associated fees": "Are there associated fees? Reply “No fees” or give one fee, for example: Service charge ₦250,000 annual.",
+    "rent periods due upfront": `How many ${listing.rentPeriod === "monthly" ? "months" : "years"} of rent must be paid upfront? For example: 1 ${listing.rentPeriod === "monthly" ? "month" : "year"} upfront. Choose Unknown if not confirmed.`,
+    "associated fees": "Add each mandatory fee separately with its amount, cadence, due time and refundability. For example: Service charge ₦250,000 annual 1 year upfront non-refundable. Choose when there are no more fees. Unknown details stay unknown.",
     "availability date": "When is it available? Send the date as YYYY-MM-DD.",
     "safe area label": "What area can Neo show to seekers? Give an area only, such as Gwarinpa, Abuja. Do not send the exact address.",
     "interior photo or walkthrough": "Send a private interior photo or short walkthrough video. It will not be echoed back into chat.",
     "exterior or surroundings media": "Now send a private exterior or surroundings photo/video. It will not be echoed back into chat.",
-    review: "Send “resume” to review your listing.",
-  }[field] ?? "Send “resume” to continue your listing.");
+    review: "Review your listing when ready.",
+  }[field] ?? "Continue your listing when ready.");
+  return homesReply(body, field === "associated fees" ? [{ id: "No fees", title: "No fees" }, { id: "No more fees", title: "No more fees" }] : field === "rent periods due upfront" ? [{ id: "unknown", title: "Unknown" }] : field === "review" ? [{ id: "resume", title: "Review listing" }] : []);
 }
 
 function invalidAnswerPrompt(field: string): string {
   if (field === "canonical location") return "Please use WhatsApp’s location attachment to share or pin the property location.";
   if (field === "rent and period") return "Send the rent with monthly or annual, for example ₦3,500,000 annual.";
-  if (field === "associated fees") return "Reply “No fees” or send a fee like Service charge ₦250,000 annual.";
+  if (field === "associated fees") return "Add another named fee with its fixed amount and terms, or choose when there are no more fees.";
   if (field === "availability date") return "Send the availability date as YYYY-MM-DD.";
   if (field.includes("media") || field.includes("walkthrough")) return "Please attach the requested photo or video.";
   return `Please send the ${field}.`;
@@ -392,21 +422,37 @@ function parseRent(value: string): { rentMinorUnits: number; rentPeriod: "monthl
   return period && amount ? { rentMinorUnits: amount * 100, rentPeriod: period } : undefined;
 }
 
-function parseFee(value: string): { label: string; amountMinorUnits: number; cadence: "one_time" | "monthly" | "annual" } | undefined {
+function parseUpfrontPeriods(value: string, rentPeriod?: "monthly" | "annual"): number | undefined {
+  if (/^unknown$/i.test(value.trim())) return 0;
+  const match = value.trim().match(/^(\d+)\s*(months?|years?|periods?)?(?:\s+(?:of rent\s+)?upfront)?$/i);
+  if (!match) return undefined;
+  if (match[2] && !/^period/i.test(match[2]) && (rentPeriod === "monthly" ? !/^month/i.test(match[2]) : !/^year/i.test(match[2]))) return undefined;
+  const periods = Number(match[1]);
+  return Number.isSafeInteger(periods) && periods > 0 && periods <= 24 ? periods : undefined;
+}
+
+function parseFee(value: string): { label: string; amountMinorUnits: number; cadence: "one_time" | "monthly" | "annual" | "unknown"; dueTiming: "upfront" | "later" | "unknown"; refundable?: boolean; periodsDueUpfront?: number } | undefined {
   const amount = parseNaira(value);
   if (!amount) return undefined;
-  const cadence = /\b(?:month|monthly|per month)\b/i.test(value) ? "monthly" : /\b(?:year|annual|annually|per year)\b/i.test(value) ? "annual" : "one_time";
+  const cadence = /\b(?:month|monthly|per month)\b/i.test(value) ? "monthly" : /\b(?:year|annual|annually|per year)\b/i.test(value) ? "annual" : /\bone[ -]time\b/i.test(value) ? "one_time" : "unknown";
+  const dueTiming = /\bupfront\b/i.test(value) ? "upfront" : /\blater\b/i.test(value) ? "later" : "unknown";
+  const refundable = /\bnon[ -]?refundable\b/i.test(value) ? false : /\brefundable\b/i.test(value) ? true : undefined;
   const numberIndex = value.search(/[₦\d]/);
-  const label = (numberIndex > 0 ? value.slice(0, numberIndex) : "Associated fee").replace(/[:=-]+$/g, "").trim() || "Associated fee";
-  return { label, amountMinorUnits: amount * 100, cadence };
+  const label = (numberIndex > 0 ? value.slice(0, numberIndex) : "").replace(/\b(?:monthly|annual|annually|one[ -]time|non[ -]?refundable|refundable|upfront|later)\b/gi, "").replace(/(?:NGN\s*)?[:=-]*$/i, "").trim();
+  if (!label) return undefined;
+  const periodMatch = value.match(/\b(\d+)\s+(months?|years?|periods?)\s+(?:due\s+)?upfront\b/i);
+  const periodsDueUpfront = periodMatch ? parseUpfrontPeriods(`${periodMatch[1]} ${periodMatch[2]}`, cadence === "monthly" ? "monthly" : "annual") : undefined;
+  if (periodMatch && periodsDueUpfront === undefined) return undefined;
+  return { label, amountMinorUnits: amount * 100, cadence, dueTiming, ...(periodsDueUpfront !== undefined ? { periodsDueUpfront } : {}), ...(refundable !== undefined ? { refundable } : {}) };
 }
 
 function parseNaira(value: string): number | undefined {
-  const match = value.replace(/,/g, "").match(/(?:₦|ngn\s*)?(\d+(?:\.\d+)?)\s*([km])?/i);
+  const normalized = value.replace(/,/g, "");
+  const match = normalized.match(/(?:₦|ngn\s*)(\d+(?:\.\d+)?)\s*([km])?/i) ?? normalized.match(/(\d+(?:\.\d+)?)\s*([km])?/i);
   if (!match) return undefined;
   const multiplier = match[2]?.toLowerCase() === "m" ? 1_000_000 : match[2]?.toLowerCase() === "k" ? 1_000 : 1;
   const amount = Math.round(Number(match[1]) * multiplier);
-  return Number.isSafeInteger(amount) && amount > 0 ? amount : undefined;
+  return Number.isSafeInteger(amount * 100) && amount > 0 ? amount : undefined;
 }
 
 function parseDate(value: string): string | undefined {

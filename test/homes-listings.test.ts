@@ -84,6 +84,7 @@ test("MV-03 listing draft is owner-scoped, resumable, private, review-bound, and
       apartmentType: "Two-bedroom flat",
       rentMinorUnits: 3_500_000_00,
       rentPeriod: "annual",
+      rentPeriodsDueUpfront: 1,
       feesConfirmed: true,
       availabilityDate: "2026-09-01",
       areaLabel: "Gwarinpa, Abuja",
@@ -97,10 +98,15 @@ test("MV-03 listing draft is owner-scoped, resumable, private, review-bound, and
       label: "Service charge",
       amountMinorUnits: 250_000_00,
       cadence: "annual",
+      dueTiming: "upfront",
+      refundable: false,
       sourceEventId: "wamid.fee",
       traceId: "inbox:fee",
       now: "2026-08-03T10:03:00.000Z",
     });
+
+    assert.equal(listing.feesConfirmed, false);
+    listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, feesConfirmed: true, sourceEventId: "fees-complete", traceId: "fees-complete", now: "2026-08-03T10:03:30.000Z" });
 
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x01]);
     const interior = await addHomesListingMedia(db, storage, {
@@ -281,4 +287,27 @@ test("Homes accepts a 20 MB walkthrough while keeping photos at 5 MB", async () 
   } finally {
     await db.close();
   }
+});
+
+test("Homes rent corrections invalidate upfront units and fee retries never confirm exhaustive charges", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const created = await createOrResumeHomesListingDraft(db, { tenantId: "neo-homes", actorId: "+2348000000055", phoneNumber: "+2348000000055", conversationIdentity: "homes-primary:+2348000000055", sourceRouteId: "homes-primary", sourceEventId: "unit-start", traceId: "unit-start" });
+    const scope = { tenantId: "neo-homes", actorId: "+2348000000055", ownerParticipantId: created.participant.id, listingId: created.listing.id, conversationIdentity: "homes-primary:+2348000000055" };
+    let listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: 1, rentMinorUnits: 10_000_000, rentPeriod: "monthly", rentPeriodsDueUpfront: 12, sourceEventId: "unit-monthly", traceId: "unit-monthly" });
+    listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, rentMinorUnits: 120_000_000, rentPeriod: "annual", sourceEventId: "unit-annual", traceId: "unit-annual" });
+    assert.equal(listing.rentPeriodsDueUpfront, undefined);
+    const input = { ...scope, expectedVersion: listing.version, label: "Deposit", amountMinorUnits: 10_000_000, cadence: "one_time" as const, dueTiming: "upfront" as const, refundable: true, sourceEventId: "unit-fee", traceId: "unit-fee" };
+    const added = await replaceHomesListingFee(db, input);
+    const retry = await replaceHomesListingFee(db, input);
+    assert.equal(retry.version, added.version);
+    assert.equal(retry.feesConfirmed, false);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_fees WHERE listing_id = $1", [listing.id]))?.count, 1);
+    const longFee = { ...input, expectedVersion: retry.version, label: "A".repeat(100), cadence: "monthly" as const, periodsDueUpfront: 24, sourceEventId: "long-fee" };
+    const longer = await replaceHomesListingFee(db, longFee);
+    await assert.rejects(() => replaceHomesListingFee(db, { ...longFee, expectedVersion: longer.version, label: "B".repeat(100), sourceEventId: "too-long-fee" }), /safe WhatsApp review size/);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_fees WHERE listing_id = $1", [listing.id]))?.count, 2);
+    await assert.rejects(() => replaceHomesListingFee(db, { ...input, sourceEventId: "wrong-owner", ownerParticipantId: "other", expectedVersion: retry.version }), /owner/);
+  } finally { await db.close(); }
 });

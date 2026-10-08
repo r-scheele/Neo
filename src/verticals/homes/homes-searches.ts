@@ -8,9 +8,10 @@ import {
   defineDomainConfirmationRegistration,
   findOpenDomainConfirmation,
 } from "../../platform/domain-confirmation";
+import { clearHomesJourneyConfirmations } from "./homes-privacy";
 import { getOrCreateHomesParticipant, type HomesParticipant } from "./homes-listings";
 
-export type HomesSearchStatus = "draft" | "active" | "paused" | "expired" | "deleted";
+export type HomesSearchStatus = "draft" | "active" | "paused" | "expired" | "deleted" | "completed";
 export type HomesSearchSubscription = {
   id: string;
   tenantId: string;
@@ -19,6 +20,8 @@ export type HomesSearchSubscription = {
   sourceRouteId: string;
   sourceEventId: string;
   status: HomesSearchStatus;
+  hardRequirements?: string;
+  preferences?: string;
   apartmentType?: string;
   areaLabel?: string;
   referenceLatitude?: number;
@@ -28,6 +31,8 @@ export type HomesSearchSubscription = {
   maxRentMinorUnits?: number;
   currency?: "NGN";
   maxRentPeriod?: "monthly" | "annual";
+  maxUpfrontMinorUnits?: number;
+  unresolvedBudgetMinorUnits?: number;
   feeTreatment?: "rent_only" | "rent_plus_disclosed_fees";
   moveInStart?: string;
   moveInEnd?: string;
@@ -57,20 +62,22 @@ export type HomesSearchScope = {
   conversationIdentity: string;
 };
 
-export type HomesSearchAction = "activate_search" | "pause_search" | "resume_search" | "delete_search";
+export type HomesSearchAction = "activate_search" | "pause_search" | "resume_search" | "delete_search" | "complete_search";
 type HomesSearchActionPayload = {
   subscriptionId: string;
   participantId: string;
   subscriptionVersion: number;
   reviewDigest: string;
-  targetStatus: "active" | "paused" | "deleted";
+  targetStatus: "active" | "paused" | "deleted" | "completed";
 };
 
 type SearchRow = {
   id: string; tenant_id: string; participant_id: string; conversation_identity: string; source_route_id: string; source_event_id: string;
-  status: HomesSearchStatus; apartment_type: string | null; area_label: string | null; reference_latitude: string | number | null;
+  hard_requirements: string | null; preferences: string | null; status: HomesSearchStatus; apartment_type: string | null; area_label: string | null; reference_latitude: string | number | null;
   reference_longitude: string | number | null; reference_location_source: HomesSearchSubscription["referenceLocationSource"] | null;
   reference_location_event_id: string | null; max_rent_minor_units: string | number | null; currency: "NGN" | null; max_rent_period: "monthly" | "annual" | null;
+  max_upfront_minor_units: string | number | null;
+  unresolved_budget_minor_units: string | number | null;
   fee_treatment: HomesSearchSubscription["feeTreatment"] | null; move_in_start: string | null; move_in_end: string | null;
   max_distance_km: string | number | null; desired_travel_minutes: number | null; travel_mode: HomesSearchSubscription["travelMode"] | null;
   mobility_preference_confirmed: boolean;
@@ -83,11 +90,11 @@ const SEARCH_ACTIONS = defineDomainConfirmationRegistration<"homes", HomesSearch
   schemaVersion: "neo-domain-confirmation-registration-v1",
   domain: "homes",
   actionContractVersion: "neo-homes-search-actions-v1",
-  codecs: Object.fromEntries(["activate_search", "pause_search", "resume_search", "delete_search"].map((action) => [action, {
+  codecs: Object.fromEntries(["activate_search", "pause_search", "resume_search", "delete_search", "complete_search"].map((action) => [action, {
     payloadSchemaVersion: "neo-homes-search-action-v1",
     validate(payload: HomesSearchActionPayload) {
       if (!payload?.subscriptionId || !payload.participantId || !Number.isInteger(payload.subscriptionVersion) || payload.subscriptionVersion < 1
-        || !/^[a-f0-9]{64}$/.test(payload.reviewDigest) || !["active", "paused", "deleted"].includes(payload.targetStatus)) {
+        || !/^[a-f0-9]{64}$/.test(payload.reviewDigest) || !["active", "paused", "deleted", "completed"].includes(payload.targetStatus)) {
         throw new Error("Homes search action requires an exact participant, version, digest, and target state.");
       }
     },
@@ -153,15 +160,18 @@ export async function getHomesSearchOwned(db: AppDatabase, scope: HomesSearchSco
 export async function updateHomesSearch(
   db: AppDatabase,
   input: HomesSearchScope & {
-    expectedVersion: number; sourceEventId: string; traceId: string; apartmentType?: string; areaLabel?: string;
-    maxRentMinorUnits?: number; maxRentPeriod?: "monthly" | "annual"; feeTreatment?: HomesSearchSubscription["feeTreatment"]; moveInStart?: string; moveInEnd?: string;
+    expectedVersion: number; sourceEventId: string; traceId: string; hardRequirements?: string; preferences?: string; apartmentType?: string; areaLabel?: string;
+    maxRentMinorUnits?: number; maxRentPeriod?: "monthly" | "annual"; maxUpfrontMinorUnits?: number; unresolvedBudgetMinorUnits?: number; feeTreatment?: HomesSearchSubscription["feeTreatment"]; moveInStart?: string; moveInEnd?: string;
     maxDistanceKm?: number; desiredTravelMinutes?: number; travelMode?: HomesSearchSubscription["travelMode"];
     mobilityPreferenceConfirmed?: boolean;
     notificationPreference?: HomesSearchSubscription["notificationPreference"]; notificationConsent?: boolean; expiresAt?: string; now?: string;
   },
 ): Promise<HomesSearchSubscription> {
+  if ((input.hardRequirements?.length??0)>1000 || (input.preferences?.length??0)>1000) throw new Error("Keep requirements and preferences under 1,000 characters.");
   if (input.maxRentMinorUnits !== undefined && (!Number.isSafeInteger(input.maxRentMinorUnits) || input.maxRentMinorUnits <= 0)) throw new Error("Homes maximum rent must be positive minor units.");
   if (input.maxRentMinorUnits !== undefined && !input.maxRentPeriod) throw new Error("Homes maximum rent requires monthly or annual period.");
+  if (input.maxUpfrontMinorUnits !== undefined && (!Number.isSafeInteger(input.maxUpfrontMinorUnits) || input.maxUpfrontMinorUnits <= 0)) throw new Error("Homes maximum upfront cash must be positive minor units.");
+  if (input.unresolvedBudgetMinorUnits !== undefined && (!Number.isSafeInteger(input.unresolvedBudgetMinorUnits) || input.unresolvedBudgetMinorUnits <= 0)) throw new Error("Homes unresolved budget must be positive minor units.");
   if (input.maxDistanceKm !== undefined && (!Number.isFinite(input.maxDistanceKm) || input.maxDistanceKm <= 0 || input.maxDistanceKm > 500)) throw new Error("Homes maximum distance must be between 0 and 500 km.");
   if (input.desiredTravelMinutes !== undefined && (!Number.isInteger(input.desiredTravelMinutes) || input.desiredTravelMinutes <= 0 || input.desiredTravelMinutes > 600 || !input.travelMode)) throw new Error("Homes travel preference requires bounded minutes and a mode.");
   if (input.moveInStart) validDate(input.moveInStart); if (input.moveInEnd) validDate(input.moveInEnd);
@@ -171,11 +181,15 @@ export async function updateHomesSearch(
   return await mutateSearch(db, input, "search_criteria_updated", async (transaction, current) => {
     await transaction.execute(
       `UPDATE homes_search_subscriptions SET
+        hard_requirements = CASE WHEN $35 THEN $36 ELSE hard_requirements END,
+        preferences = CASE WHEN $37 THEN $38 ELSE preferences END,
         apartment_type = CASE WHEN $1 THEN $2 ELSE apartment_type END,
         area_label = CASE WHEN $3 THEN $4 ELSE area_label END,
         max_rent_minor_units = CASE WHEN $5 THEN $6 ELSE max_rent_minor_units END,
-        currency = CASE WHEN $5 THEN 'NGN' ELSE currency END,
+        currency = CASE WHEN $5 OR $31 OR $33 THEN 'NGN' ELSE currency END,
         max_rent_period = CASE WHEN $5 THEN $7 ELSE max_rent_period END,
+        max_upfront_minor_units = CASE WHEN $31 THEN $32 ELSE max_upfront_minor_units END,
+        unresolved_budget_minor_units = CASE WHEN $33 THEN $34 WHEN $5 OR $31 THEN NULL ELSE unresolved_budget_minor_units END,
         fee_treatment = CASE WHEN $8 THEN $9 ELSE fee_treatment END,
         move_in_start = CASE WHEN $10 THEN $11 ELSE move_in_start END,
         move_in_end = CASE WHEN $12 THEN $13 ELSE move_in_end END,
@@ -196,7 +210,10 @@ export async function updateHomesSearch(
         input.travelMode ?? null, input.mobilityPreferenceConfirmed !== undefined, input.mobilityPreferenceConfirmed ?? false,
         input.notificationPreference !== undefined, input.notificationPreference ?? null,
         input.notificationConsent !== undefined, input.notificationConsent ?? false, now, input.sourceEventId,
-        input.expiresAt !== undefined, input.expiresAt ?? null, now, current.id],
+        input.expiresAt !== undefined, input.expiresAt ?? null, now, current.id,
+        input.maxUpfrontMinorUnits !== undefined, input.maxUpfrontMinorUnits ?? null,
+        input.unresolvedBudgetMinorUnits !== undefined, input.unresolvedBudgetMinorUnits ?? null,
+        input.hardRequirements !== undefined, input.hardRequirements ?? null,input.preferences !== undefined,input.preferences ?? null],
     );
     return { fieldsUpdated: true, exactReferenceLocationChanged: false };
   });
@@ -222,7 +239,7 @@ export async function homesSearchMissingFields(db: AppDatabase, scope: HomesSear
   const missing: string[] = [];
   if (!search.apartmentType) missing.push("apartment type");
   if (!search.areaLabel && (search.referenceLatitude === undefined || search.referenceLongitude === undefined)) missing.push("desired area or reference location");
-  if (!search.maxRentMinorUnits || !search.maxRentPeriod) missing.push("maximum rent");
+  if (search.unresolvedBudgetMinorUnits || (!search.maxUpfrontMinorUnits && (!search.maxRentMinorUnits || !search.maxRentPeriod))) missing.push("maximum rent");
   if (!search.moveInStart) missing.push("move-in date");
   if (!search.notificationConsent) missing.push("notification consent");
   return missing;
@@ -267,6 +284,8 @@ export async function confirmHomesSearchAction(
 ): Promise<HomesSearchSubscription> {
   return await db.transaction(async (transaction) => {
     const now = input.now ?? new Date().toISOString();
+    const participant = await transaction.queryOne<{id:string}>("SELECT id FROM homes_participants WHERE tenant_id=$1 AND id=$2 AND canonical_phone NOT LIKE 'deleted:%' FOR UPDATE",[input.tenantId,input.participantId]);
+    if (!participant) throw new Error("Homes participant is unavailable in this tenant.");
     const confirmation = await claimDomainConfirmation(transaction, SEARCH_ACTIONS, {
       tenantId: input.tenantId, token: input.token, actorId: input.actorId, subjectId: input.subscriptionId,
       sessionId: input.conversationIdentity, confirmationEventId: input.confirmationEventId, now,
@@ -283,9 +302,9 @@ export async function confirmHomesSearchAction(
     const nextVersion = current.version + 1;
     if (targetStatus === "deleted") {
       await transaction.execute(
-        `UPDATE homes_search_subscriptions SET status = 'deleted', apartment_type = NULL, area_label = NULL,
+        `UPDATE homes_search_subscriptions SET status = 'deleted', hard_requirements=NULL,preferences=NULL, apartment_type = NULL, area_label = NULL,
          reference_latitude = NULL, reference_longitude = NULL, reference_location_source = NULL, reference_location_event_id = NULL,
-         max_rent_minor_units = NULL, currency = NULL, max_rent_period = NULL, fee_treatment = NULL, move_in_start = NULL, move_in_end = NULL,
+         max_rent_minor_units = NULL, currency = NULL, max_rent_period = NULL, max_upfront_minor_units = NULL, unresolved_budget_minor_units = NULL, fee_treatment = NULL, move_in_start = NULL, move_in_end = NULL,
          max_distance_km = NULL, desired_travel_minutes = NULL, travel_mode = NULL, notification_preference = NULL,
          mobility_preference_confirmed = FALSE,
          notification_consent = FALSE, notification_consent_at = NULL, notification_consent_event_id = NULL,
@@ -299,6 +318,18 @@ export async function confirmHomesSearchAction(
          paused_at = CASE WHEN $1 = 'paused' THEN $3 ELSE NULL END, updated_at = $4 WHERE id = $5`,
         [targetStatus, nextVersion, now, now, current.id],
       );
+    }
+    await suppressSearchDiscovery(transaction, input.tenantId, current.id, now);
+    if (targetStatus === "deleted") {
+      const taskContexts=await transaction.query<{id:string;context_json:string}>("SELECT id,context_json FROM homes_operations_tasks WHERE tenant_id=$1 AND participant_id=$2",[input.tenantId,input.participantId]);
+      for(const task of taskContexts){const context=JSON.parse(task.context_json) as {searches?:{id:string}[]};if(context.searches?.some(item=>item.id===current.id)){context.searches=context.searches.filter(item=>item.id!==current.id);await transaction.execute("UPDATE homes_operations_tasks SET context_json=$1 WHERE id=$2",[JSON.stringify(context),task.id]);}}
+      await transaction.execute("DELETE FROM homes_renter_context WHERE tenant_id=$1 AND participant_id=$2 AND selected_match_id IN (SELECT id FROM homes_matches WHERE subscription_id=$3)",[input.tenantId,input.participantId,current.id]);
+      await transaction.execute("DELETE FROM homes_media_dispatches WHERE tenant_id=$1 AND participant_id=$2 AND match_id IN (SELECT id FROM homes_matches WHERE subscription_id=$3)",[input.tenantId,input.participantId,current.id]);
+      await transaction.execute("DELETE FROM homes_shortlist WHERE tenant_id=$1 AND match_id IN (SELECT id FROM homes_matches WHERE subscription_id=$2)", [input.tenantId,current.id]);
+      await transaction.execute("UPDATE homes_operations_tasks SET status='cancelled',context_json='{}',question='',reply='',version=version+1 WHERE tenant_id=$1 AND match_id IN (SELECT id FROM homes_matches WHERE subscription_id=$2)",[input.tenantId,current.id]);
+      await transaction.execute("UPDATE homes_self_visits SET status='cancelled',slot_at=NULL,preferred_slots='',meeting_details='',meeting_authorized=FALSE,charges_text='Unknown',access_evidence='',outcome='',version=version+1 WHERE tenant_id=$1 AND match_id IN (SELECT id FROM homes_matches WHERE subscription_id=$2)",[input.tenantId,current.id]);
+      await clearHomesJourneyConfirmations(transaction,input.tenantId,input.participantId,current.id);
+      await transaction.execute("UPDATE homes_visit_reminders SET status='cancelled' WHERE tenant_id=$1 AND visit_id IN (SELECT id FROM homes_self_visits WHERE match_id IN (SELECT id FROM homes_matches WHERE subscription_id=$2))",[input.tenantId,current.id]);
     }
     await recordSearchEvent(transaction, { ...input, sourceEventId: input.confirmationEventId, eventType: `search_${targetStatus}`, fromStatus: current.status, toStatus: targetStatus, version: nextVersion, metadata: { confirmed: true }, now });
     await completeDomainConfirmation(transaction, SEARCH_ACTIONS, { tenantId: input.tenantId, id: confirmation.id, result: { subscriptionId: current.id, status: targetStatus, version: nextVersion }, now });
@@ -322,10 +353,13 @@ export function searchReviewSummary(search: HomesSearchSubscription, action: Hom
   const actionLabel = action.replace("_search", "").replace("_", " ");
   return [
     `Review search v${search.version} — ${actionLabel}`,
+    `Must-haves: ${search.hardRequirements??"none stated"}${search.hardRequirements?"; details unconfirmed, staff review required":""}`,
+    `Preferences: ${search.preferences??"none stated"}; optional, not hard exclusions`,
     `Type: ${search.apartmentType ?? "not set"}`,
     `Area: ${search.areaLabel ?? (search.referenceLatitude !== undefined ? "private reference location" : "not set")}`,
-    `Maximum: ${search.maxRentMinorUnits ? `${formatNaira(search.maxRentMinorUnits)} ${search.maxRentPeriod}` : "not set"}`,
-    `Fees: ${search.feeTreatment === "rent_plus_disclosed_fees" ? "must fit total budget" : search.feeTreatment === "rent_only" ? "rent only" : "not specified; disclose separately"}`,
+    `Maximum rent: ${search.maxRentMinorUnits ? `${formatNaira(search.maxRentMinorUnits)} ${search.maxRentPeriod}` : "not specified"}`,
+    `Maximum upfront cash: ${search.maxUpfrontMinorUnits ? formatNaira(search.maxUpfrontMinorUnits) : "not set"}`,
+    `Fees: ${search.maxUpfrontMinorUnits ? "all upfront rent and mandatory fees must fit the cash limit" : search.feeTreatment === "rent_plus_disclosed_fees" ? "annual rent and disclosed fees must fit the stated annual limit; upfront cash limit not specified" : "disclosed separately; upfront cash limit not specified"}`,
     `Move-in: ${search.moveInStart ?? "not set"}${search.moveInEnd ? ` to ${search.moveInEnd}` : ""}`,
     `Notifications: ${search.notificationPreference ?? "standard"}; consent ${search.notificationConsent ? "given" : "not given"}`,
     ...(search.maxDistanceKm ? [`Maximum distance: ${search.maxDistanceKm} km straight-line boundary`] : []),
@@ -343,12 +377,14 @@ async function mutateSearch(
     const duplicate = await transaction.queryOne<{ id: string }>("SELECT id FROM homes_search_events WHERE tenant_id = $1 AND subscription_id = $2 AND source_event_id = $3 AND event_type = $4", [input.tenantId, input.subscriptionId, input.sourceEventId, eventType]);
     if (duplicate) return await getHomesSearchOwned(transaction, input);
     const current = await lockSearch(transaction, input);
-    if (current.status !== "draft") throw new Error("Only a Homes search draft can be edited. Pause or create a new search first.");
+    if (!["draft","active","paused"].includes(current.status)) throw new Error("Only a current Homes search can be edited.");
     if (current.version !== input.expectedVersion) throw new Error("Homes search changed. Review the current version.");
     const now = input.now ?? new Date().toISOString();
     const metadata = await mutate(transaction, current, now);
+    if (current.status==='active') await transaction.execute("UPDATE homes_search_subscriptions SET status='paused',paused_at=$1 WHERE id=$2",[now,current.id]);
     const updated = await getHomesSearchOwned(transaction, input);
     await transaction.execute("UPDATE platform_pending_confirmations SET status = 'invalidated', updated_at = $1 WHERE tenant_id = $2 AND domain = 'homes' AND subject_id = $3 AND status = 'awaiting_confirmation'", [now, input.tenantId, current.id]);
+    await suppressSearchDiscovery(transaction, input.tenantId, current.id, now);
     await recordSearchEvent(transaction, { ...input, eventType, fromStatus: current.status, toStatus: updated.status, version: updated.version, metadata, now });
     return updated;
   });
@@ -372,11 +408,11 @@ async function recordSearchEvent(db: AppDatabase, input: {
   );
 }
 
-function actionTarget(action: HomesSearchAction): "active" | "paused" | "deleted" {
-  return action === "pause_search" ? "paused" : action === "delete_search" ? "deleted" : "active";
+function actionTarget(action: HomesSearchAction): "active" | "paused" | "deleted" | "completed" {
+  return action === "pause_search" ? "paused" : action === "delete_search" ? "deleted" : action === "complete_search" ? "completed" : "active";
 }
 function assertActionState(action: HomesSearchAction, status: HomesSearchStatus): void {
-  const allowed = action === "activate_search" ? status === "draft" : action === "pause_search" ? status === "active" : action === "resume_search" ? status === "paused" : status !== "deleted";
+  const allowed = action === "activate_search" ? status === "draft" : action === "pause_search" ? status === "active" : action === "resume_search" ? status === "paused" : action === "complete_search" ? ["active","paused"].includes(status) : status !== "deleted";
   if (!allowed) throw new Error(`Homes ${action} is not allowed from ${status}.`);
 }
 function searchDigest(search: HomesSearchSubscription, targetStatus: string): string {
@@ -386,10 +422,13 @@ function mapSearch(row: SearchRow): HomesSearchSubscription {
   return {
     id: row.id, tenantId: row.tenant_id, participantId: row.participant_id, conversationIdentity: row.conversation_identity,
     sourceRouteId: row.source_route_id, sourceEventId: row.source_event_id, status: row.status,
+    ...(row.hard_requirements?{hardRequirements:row.hard_requirements}:{}),...(row.preferences?{preferences:row.preferences}:{}),
     ...(row.apartment_type ? { apartmentType: row.apartment_type } : {}), ...(row.area_label ? { areaLabel: row.area_label } : {}),
     ...(row.reference_latitude !== null ? { referenceLatitude: Number(row.reference_latitude) } : {}), ...(row.reference_longitude !== null ? { referenceLongitude: Number(row.reference_longitude) } : {}),
     ...(row.reference_location_source ? { referenceLocationSource: row.reference_location_source } : {}), ...(row.reference_location_event_id ? { referenceLocationEventId: row.reference_location_event_id } : {}),
     ...(row.max_rent_minor_units !== null ? { maxRentMinorUnits: Number(row.max_rent_minor_units) } : {}), ...(row.currency ? { currency: row.currency } : {}), ...(row.max_rent_period ? { maxRentPeriod: row.max_rent_period } : {}),
+    ...(row.unresolved_budget_minor_units !== null ? { unresolvedBudgetMinorUnits: Number(row.unresolved_budget_minor_units) } : {}),
+    ...(row.max_upfront_minor_units !== null ? { maxUpfrontMinorUnits: Number(row.max_upfront_minor_units) } : {}),
     ...(row.fee_treatment ? { feeTreatment: row.fee_treatment } : {}), ...(row.move_in_start ? { moveInStart: row.move_in_start } : {}), ...(row.move_in_end ? { moveInEnd: row.move_in_end } : {}),
     ...(row.max_distance_km !== null ? { maxDistanceKm: Number(row.max_distance_km) } : {}), ...(row.desired_travel_minutes !== null ? { desiredTravelMinutes: row.desired_travel_minutes } : {}),
     ...(row.travel_mode ? { travelMode: row.travel_mode } : {}), mobilityPreferenceConfirmed: row.mobility_preference_confirmed,
@@ -404,3 +443,9 @@ function mapSearch(row: SearchRow): HomesSearchSubscription {
 function validDate(value: string): void { if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(`${value}T00:00:00Z`))) throw new Error("Homes date must use YYYY-MM-DD."); }
 function validTimestamp(value: string): void { if (!value || Number.isNaN(Date.parse(value))) throw new Error("Homes timestamp is invalid."); }
 function formatNaira(value: number): string { return new Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN", maximumFractionDigits: 0 }).format(value / 100); }
+
+async function suppressSearchDiscovery(db: AppDatabase, tenantId: string, subscriptionId: string, now: string): Promise<void> {
+ await db.execute("UPDATE homes_visit_reminders SET status='cancelled',updated_at=$1 WHERE tenant_id=$2 AND status='waiting' AND visit_id IN (SELECT v.id FROM homes_self_visits v JOIN homes_matches m ON m.id=v.match_id WHERE m.subscription_id=$3)",[now,tenantId,subscriptionId]);
+ await db.execute("UPDATE homes_match_alerts SET status='suppressed',updated_at=$1 WHERE tenant_id=$2 AND status IN ('pending','reconciling') AND match_id IN (SELECT id FROM homes_matches WHERE subscription_id=$3)",[now,tenantId,subscriptionId]);
+ await db.execute("UPDATE homes_matches SET status='stale',updated_at=$1 WHERE tenant_id=$2 AND subscription_id=$3 AND status NOT IN ('stale','expired')",[now,tenantId,subscriptionId]);
+}

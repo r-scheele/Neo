@@ -6,6 +6,7 @@ import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "./cap
 import { runtimeCapabilityTruth } from "./capability-runtime";
 import { documentationResponseForPath } from "./documentation";
 import { queueSnapshot, runDurableWorkerOnce } from "./durable-queue";
+import { drainHomesMediaCleanup } from "./verticals/homes/homes-media-variants";
 import { apiUrl, applicationUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "./env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "./identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "./nin-verification";
@@ -163,11 +164,16 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   });
   let workerRunning = false;
   let shuttingDown = false;
+  let lastHomesMediaCleanup = 0;
   const runWorker = async () => {
     if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
     workerRunning = true;
     input.onWorkerStateChange?.(true);
     try {
+      if (Date.now() - lastHomesMediaCleanup >= 30_000) {
+        lastHomesMediaCleanup = Date.now();
+        await drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined);
+      }
       for (let index = 0; index < 50 && !shuttingDown; index += 1) {
         if (input.workerEnabled?.() === false) break;
         const result = await runDurableWorkerOnce(db, workerHandlers);

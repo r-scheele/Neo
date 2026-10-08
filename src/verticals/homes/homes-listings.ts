@@ -12,6 +12,7 @@ import {
   findOpenDomainConfirmation,
 } from "../../platform/domain-confirmation";
 import type { IncomingUploadFile, UploadStorage } from "../../uploads";
+import { homesCostBreakdown } from "./homes-costs";
 
 export type HomesListingStatus = "draft" | "review" | "published" | "expired" | "withdrawn" | "rejected";
 export type HomesListingMediaClassification = "interior" | "walkthrough" | "exterior" | "surroundings";
@@ -39,6 +40,7 @@ export type HomesListing = {
   rentMinorUnits?: number;
   currency?: "NGN";
   rentPeriod?: "monthly" | "annual";
+  rentPeriodsDueUpfront?: number;
   feesConfirmed: boolean;
   availabilityDate?: string;
   latitude?: number;
@@ -62,7 +64,11 @@ export type HomesListingFee = {
   label: string;
   amountMinorUnits: number;
   currency: "NGN";
-  cadence: "one_time" | "monthly" | "annual";
+  cadence: "one_time" | "monthly" | "annual" | "unknown";
+  dueTiming: "upfront" | "later" | "unknown";
+  refundable?: boolean;
+  periodsDueUpfront?: number;
+  sourceEventId: string;
 };
 
 export type HomesListingMedia = {
@@ -105,12 +111,12 @@ type ParticipantRow = {
 type ListingRow = {
   id: string; tenant_id: string; owner_participant_id: string; conversation_identity: string; source_route_id: string; source_event_id: string;
   status: HomesListingStatus; apartment_type: string | null; rent_minor_units: string | number | null; currency: "NGN" | null;
-  rent_period: "monthly" | "annual" | null; fees_confirmed: boolean; availability_date: string | null; latitude: string | number | null;
+  rent_period: "monthly" | "annual" | null; rent_periods_due_upfront: number | null; fees_confirmed: boolean; availability_date: string | null; latitude: string | number | null;
   longitude: string | number | null; location_source: HomesListing["locationSource"] | null; location_provenance_event_id: string | null;
   area_label: string | null; version: number; review_digest: string | null; expires_at: string | null; published_at: string | null;
   withdrawn_at: string | null; rejected_at: string | null; created_at: string; updated_at: string;
 };
-type FeeRow = { id: string; listing_id: string; label: string; amount_minor_units: string | number; currency: "NGN"; cadence: HomesListingFee["cadence"] };
+type FeeRow = { id: string; listing_id: string; label: string; amount_minor_units: string | number; currency: "NGN"; cadence: HomesListingFee["cadence"]; due_timing: HomesListingFee["dueTiming"]; refundable: boolean | null; upfront_periods: number | null; source_event_id: string };
 type MediaRow = {
   id: string; listing_id: string; owner_participant_id: string; classification: HomesListingMediaClassification; media_type: "photo" | "video";
   status: HomesListingMediaStatus; provider: string; provider_media_id: string; provider_message_id: string; original_name: string;
@@ -285,6 +291,7 @@ export async function updateHomesListingDetails(
     apartmentType?: string;
     rentMinorUnits?: number;
     rentPeriod?: "monthly" | "annual";
+    rentPeriodsDueUpfront?: number;
     availabilityDate?: string;
     areaLabel?: string;
     feesConfirmed?: boolean;
@@ -295,6 +302,7 @@ export async function updateHomesListingDetails(
     throw new Error("Homes rent must be a positive integer in minor units.");
   }
   if (input.rentMinorUnits !== undefined && !input.rentPeriod) throw new Error("Homes rent period is required with rent.");
+  if (input.rentPeriodsDueUpfront !== undefined && (!Number.isSafeInteger(input.rentPeriodsDueUpfront) || input.rentPeriodsDueUpfront < 0 || input.rentPeriodsDueUpfront > 24)) throw new Error("Homes upfront rent periods must be between 0 and 24; zero means unknown.");
   if (input.availabilityDate !== undefined) validDate(input.availabilityDate, "Homes availability date");
   if (input.apartmentType !== undefined) boundedText(input.apartmentType, "Apartment type", 120);
   if (input.areaLabel !== undefined) {
@@ -303,7 +311,7 @@ export async function updateHomesListingDetails(
       throw new Error("Homes public area must be a neighbourhood or district, not an exact street address.");
     }
   }
-  const fields = [input.apartmentType, input.rentMinorUnits, input.availabilityDate, input.areaLabel, input.feesConfirmed]
+  const fields = [input.apartmentType, input.rentMinorUnits, input.rentPeriodsDueUpfront, input.availabilityDate, input.areaLabel, input.feesConfirmed]
     .filter((value) => value !== undefined);
   if (fields.length === 0) throw new Error("Homes listing update requires at least one supplied field.");
   return await mutateDraft(db, input, "listing_details_updated", async (transaction, listing, now) => {
@@ -313,6 +321,7 @@ export async function updateHomesListingDetails(
         rent_minor_units = CASE WHEN $3 THEN $4 ELSE rent_minor_units END,
         currency = CASE WHEN $3 THEN 'NGN' ELSE currency END,
         rent_period = CASE WHEN $3 THEN $5 ELSE rent_period END,
+        rent_periods_due_upfront = CASE WHEN $14 THEN $15 WHEN $3 AND rent_period IS DISTINCT FROM $5 THEN NULL ELSE rent_periods_due_upfront END,
         availability_date = CASE WHEN $6 THEN $7 ELSE availability_date END,
         area_label = CASE WHEN $8 THEN $9 ELSE area_label END,
         fees_confirmed = CASE WHEN $10 THEN $11 ELSE fees_confirmed END,
@@ -323,7 +332,7 @@ export async function updateHomesListingDetails(
         input.availabilityDate !== undefined, input.availabilityDate ?? null,
         input.areaLabel !== undefined, input.areaLabel ?? null,
         input.feesConfirmed !== undefined, input.feesConfirmed ?? false,
-        now, listing.id],
+        now, listing.id, input.rentPeriodsDueUpfront !== undefined, input.rentPeriodsDueUpfront ?? null],
     );
     return {
       apartmentTypeChanged: input.apartmentType !== undefined,
@@ -342,6 +351,9 @@ export async function replaceHomesListingFee(
     label: string;
     amountMinorUnits: number;
     cadence: HomesListingFee["cadence"];
+    dueTiming?: HomesListingFee["dueTiming"];
+    refundable?: boolean;
+    periodsDueUpfront?: number;
     sourceEventId: string;
     traceId: string;
     now?: string;
@@ -349,19 +361,25 @@ export async function replaceHomesListingFee(
 ): Promise<HomesListing> {
   const label = boundedText(input.label, "Homes fee label", 100);
   if (!Number.isSafeInteger(input.amountMinorUnits) || input.amountMinorUnits < 0) throw new Error("Homes fee must be a non-negative integer in minor units.");
+  if (!["one_time", "monthly", "annual", "unknown"].includes(input.cadence) || (input.dueTiming !== undefined && !["upfront", "later", "unknown"].includes(input.dueTiming)) || (input.refundable !== undefined && typeof input.refundable !== "boolean")) throw new Error("Homes fee timing and refundability are invalid.");
+  if (input.periodsDueUpfront !== undefined && (!Number.isSafeInteger(input.periodsDueUpfront) || input.periodsDueUpfront < 0 || input.periodsDueUpfront > 24)) throw new Error("Homes fee upfront periods must be between 0 and 24.");
   return await mutateDraft(db, input, "listing_fee_replaced", async (transaction, listing, now) => {
+    const currentFees = await listHomesListingFees(transaction, input);
+    const nextFees = [...currentFees.filter((fee) => fee.label !== label), { ...input, label, dueTiming: input.dueTiming ?? "unknown" }];
+    if (homesCostBreakdown({ ...listing, feesConfirmed: false }, nextFees).lines.join("\n").length > 400) throw new Error("Homes fee detail exceeds the safe WhatsApp review size. This listing must stay private until a fuller review is available.");
     await transaction.execute(
       `INSERT INTO homes_listing_fees (
-         id, tenant_id, listing_id, owner_participant_id, label, amount_minor_units, currency, cadence, source_event_id, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'NGN', $7, $8, $9, $10)
+         id, tenant_id, listing_id, owner_participant_id, label, amount_minor_units, currency, cadence, due_timing, refundable, upfront_periods, source_event_id, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'NGN', $7, $11, $12, $13, $8, $9, $10)
        ON CONFLICT (tenant_id, listing_id, label) DO UPDATE SET
          amount_minor_units = EXCLUDED.amount_minor_units, cadence = EXCLUDED.cadence,
+         due_timing = EXCLUDED.due_timing, refundable = EXCLUDED.refundable, upfront_periods = EXCLUDED.upfront_periods,
          source_event_id = EXCLUDED.source_event_id, updated_at = EXCLUDED.updated_at`,
-      [randomUUID(), input.tenantId, listing.id, input.ownerParticipantId, label, input.amountMinorUnits, input.cadence, input.sourceEventId, now, now],
+      [randomUUID(), input.tenantId, listing.id, input.ownerParticipantId, label, input.amountMinorUnits, input.cadence, input.sourceEventId, now, now, input.dueTiming ?? "unknown", input.refundable ?? null, input.periodsDueUpfront ?? null],
     );
     await transaction.execute(
-      "UPDATE homes_listings SET fees_confirmed = TRUE, status = 'draft', review_digest = NULL, version = version + 1, updated_at = $1 WHERE id = $2",
-      [now, listing.id],
+      "UPDATE homes_listings SET fees_confirmed = $3, status = 'draft', review_digest = NULL, version = version + 1, updated_at = $1 WHERE id = $2",
+      [now, listing.id, false],
     );
     return { feeLabel: label, amountRecorded: true, cadence: input.cadence };
   });
@@ -426,7 +444,7 @@ export async function addHomesListingMedia(
 export async function listHomesListingFees(db: AppDatabase, scope: HomesListingScope): Promise<HomesListingFee[]> {
   await getHomesListingOwned(db, scope);
   const rows = await db.query<FeeRow>(
-    "SELECT id, listing_id, label, amount_minor_units, currency, cadence FROM homes_listing_fees WHERE tenant_id = $1 AND listing_id = $2 AND owner_participant_id = $3 ORDER BY label, id",
+    "SELECT id, listing_id, label, amount_minor_units, currency, cadence, due_timing, refundable, upfront_periods, source_event_id FROM homes_listing_fees WHERE tenant_id = $1 AND listing_id = $2 AND owner_participant_id = $3 ORDER BY label, id",
     [scope.tenantId, scope.listingId, scope.ownerParticipantId],
   );
   return rows.map(mapFee);
@@ -454,6 +472,7 @@ export async function homesListingMissingFields(db: AppDatabase, scope: HomesLis
   if (listing.latitude === undefined || listing.longitude === undefined) missing.push("canonical location");
   if (!listing.apartmentType) missing.push("apartment type");
   if (!listing.rentMinorUnits || !listing.rentPeriod) missing.push("rent and period");
+  if (listing.rentPeriodsDueUpfront === undefined) missing.push("rent periods due upfront");
   if (!listing.feesConfirmed) missing.push("associated fees");
   if (!listing.availabilityDate) missing.push("availability date");
   if (!listing.areaLabel) missing.push("safe area label");
@@ -629,21 +648,22 @@ export async function reportHomesListing(
 }
 
 export function homesListingReviewSummary(listing: HomesListing, fees: HomesListingFee[], media: HomesListingMedia[]): string {
-  const feeSummary = fees.length > 0
-    ? fees.map((fee) => `${fee.label}: ${formatNaira(fee.amountMinorUnits)} ${fee.cadence.replace("_", " ")}`).join("; ")
-    : "No associated fees declared";
+  const costs = homesCostBreakdown(listing, fees);
   const interiorCount = media.filter((item) => item.classification === "interior" || item.classification === "walkthrough").length;
   const exteriorCount = media.filter((item) => item.classification === "exterior" || item.classification === "surroundings").length;
-  return [
+  const summary = [
     `Review listing v${listing.version}`,
     `Type: ${required(listing.apartmentType, "Apartment type")}`,
     `Rent: ${formatNaira(requiredNumber(listing.rentMinorUnits, "Rent"))} ${listing.rentPeriod}`,
-    `Fees: ${feeSummary}`,
+    ...costs.lines,
+    `Upfront: ${formatNaira(costs.knownUpfrontMinorUnits)} ${costs.complete ? "total (supplier-reported)" : "known subtotal; total incomplete"}`,
     `Available: ${required(listing.availabilityDate, "Availability")}`,
     `Area: ${required(listing.areaLabel, "Area label")}`,
     "Canonical location: privately captured",
     `Private media ready: ${interiorCount} interior/walkthrough, ${exteriorCount} exterior/surroundings`,
   ].join("\n");
+  if (summary.length > 980) throw new Error("Homes listing review exceeds the safe WhatsApp message size.");
+  return summary;
 }
 
 async function mutateDraft(
@@ -750,13 +770,14 @@ function listingReviewDigest(listing: HomesListing, fees: HomesListingFee[], med
     rentMinorUnits: listing.rentMinorUnits,
     currency: listing.currency,
     rentPeriod: listing.rentPeriod,
+    rentPeriodsDueUpfront: listing.rentPeriodsDueUpfront,
     feesConfirmed: listing.feesConfirmed,
     availabilityDate: listing.availabilityDate,
     latitude: listing.latitude,
     longitude: listing.longitude,
     locationSource: listing.locationSource,
     areaLabel: listing.areaLabel,
-    fees: fees.map((fee) => ({ label: fee.label, amountMinorUnits: fee.amountMinorUnits, cadence: fee.cadence })),
+    fees: fees.map((fee) => ({ label: fee.label, amountMinorUnits: fee.amountMinorUnits, cadence: fee.cadence, dueTiming: fee.dueTiming, refundable: fee.refundable, periodsDueUpfront: fee.periodsDueUpfront, sourceEventId: fee.sourceEventId })),
     media: media.map((item) => ({ id: item.id, classification: item.classification, contentSha256: item.contentSha256 })),
   }))).digest("hex");
 }
@@ -812,7 +833,7 @@ function mapListing(row: ListingRow): HomesListing {
     status: row.status, ...(row.apartment_type ? { apartmentType: row.apartment_type } : {}),
     ...(row.rent_minor_units !== null ? { rentMinorUnits: Number(row.rent_minor_units) } : {}),
     ...(row.currency ? { currency: row.currency } : {}), ...(row.rent_period ? { rentPeriod: row.rent_period } : {}),
-    feesConfirmed: Boolean(row.fees_confirmed), ...(row.availability_date ? { availabilityDate: row.availability_date } : {}),
+    feesConfirmed: Boolean(row.fees_confirmed), ...(row.rent_periods_due_upfront !== null ? { rentPeriodsDueUpfront: Number(row.rent_periods_due_upfront) } : {}), ...(row.availability_date ? { availabilityDate: row.availability_date } : {}),
     ...(row.latitude !== null ? { latitude: Number(row.latitude) } : {}), ...(row.longitude !== null ? { longitude: Number(row.longitude) } : {}),
     ...(row.location_source ? { locationSource: row.location_source } : {}),
     ...(row.location_provenance_event_id ? { locationProvenanceEventId: row.location_provenance_event_id } : {}),
@@ -824,7 +845,7 @@ function mapListing(row: ListingRow): HomesListing {
 }
 
 function mapFee(row: FeeRow): HomesListingFee {
-  return { id: row.id, listingId: row.listing_id, label: row.label, amountMinorUnits: Number(row.amount_minor_units), currency: row.currency, cadence: row.cadence };
+  return { id: row.id, listingId: row.listing_id, label: row.label, amountMinorUnits: Number(row.amount_minor_units), currency: row.currency, cadence: row.cadence, dueTiming: row.due_timing, ...(row.refundable !== null ? { refundable: row.refundable } : {}), ...(row.upfront_periods !== null ? { periodsDueUpfront: row.upfront_periods } : {}), sourceEventId: row.source_event_id };
 }
 
 function mapMedia(row: MediaRow): HomesListingMedia {

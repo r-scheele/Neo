@@ -26,7 +26,7 @@ test("MV-04 search subscriptions are private, consented, version-bound, pausable
     const scope = { tenantId: "neo-homes", actorId: "+2348000000061", participantId: created.participant.id, subscriptionId: created.subscription.id, conversationIdentity: "homes-primary:+2348000000061" };
     let search = await updateHomesSearch(db, {
       ...scope, expectedVersion: 1, apartmentType: "Two-bedroom flat", areaLabel: "Wuse 2, Abuja",
-      maxRentMinorUnits: 4_000_000_00, maxRentPeriod: "annual", feeTreatment: "rent_plus_disclosed_fees", moveInStart: "2026-09-01", moveInEnd: "2026-09-30",
+      maxRentMinorUnits: 4_000_000_00, maxRentPeriod: "annual", maxUpfrontMinorUnits: 450_000_000, feeTreatment: "rent_plus_disclosed_fees", moveInStart: "2026-09-01", moveInEnd: "2026-09-30",
       maxDistanceKm: 15, mobilityPreferenceConfirmed: true, notificationPreference: "standard", notificationConsent: true,
       expiresAt: "2026-10-03T10:00:00.000Z", sourceEventId: "search-details", traceId: "trace-search-details", now: "2026-08-03T10:01:00.000Z",
     });
@@ -54,6 +54,8 @@ test("MV-04 search subscriptions are private, consented, version-bound, pausable
     assert.equal(search.notificationConsent, false);
     assert.equal(search.referenceLatitude, undefined);
     assert.equal(search.areaLabel, undefined);
+    assert.equal(search.maxUpfrontMinorUnits, undefined);
+    assert.equal(search.unresolvedBudgetMinorUnits, undefined);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_search_events WHERE subscription_id = $1", [search.id]))!.count >= 8, true);
     await assert.rejects(() => db.execute("UPDATE homes_search_events SET event_type = 'changed' WHERE subscription_id = $1", [search.id]), /immutable/);
   } finally { await db.close(); }
@@ -70,8 +72,10 @@ test("MV-04 natural WhatsApp demand capture activates one consented search and r
   };
   try {
     const started = await turn("Abeg I need 2 bedroom around Gwarinpa, nothing pass ₦4m.");
-    assert.equal(started.message.messageType, "interactive");
-    assert.match(started.message.body ?? "", /When do you need it/i);
+    assert.equal(started.outcome, "homes_search_clarification_needed");
+    assert.match(started.message.body ?? "", /₦4m.*rent limit.*total upfront/i);
+    const budgetResolved = await turn("Annual rent");
+    assert.match(budgetResolved.message.body ?? "", /When do you need it/i);
     assert.match((await turn("Help")).message.body ?? "", /When do you need it/i);
     const consent = await turn("This month", { messageType: "interactive" });
     assert.equal(consent.message.messageType, "interactive");
@@ -125,7 +129,7 @@ test("MV-04 keeps every clear criterion in a follow-up and asks only about ambig
     assert.equal(clarification.outcome, "homes_search_clarification_needed");
     assert.doesNotMatch(clarification.message.body ?? "", /Which area do you want/i);
     assert.match(clarification.message.body ?? "", /1 bedroom flat.*Jabi/i);
-    assert.match(clarification.message.body ?? "", /₦2m.*annual or monthly/i);
+    assert.match(clarification.message.body ?? "", /₦2m.*monthly or annual/i);
     assert.match(clarification.message.body ?? "", /FMC.*share.*WhatsApp location/i);
 
     const saved = await db.queryOne<{ apartment_type: string | null; area_label: string | null; max_rent_minor_units: number | null }>(
@@ -176,12 +180,64 @@ test("MV-04 declining match alerts keeps the captured search private and inactiv
     return await processHomesConversation(db, { tenantId: "neo-homes", conversationIdentity: "homes-primary:+2348000000064", routeId: "homes-primary", sourceEventId: event.eventId, traceId: `trace-no-alert-${sequence}`, event, provider: mockWhatsAppProvider, now: "2026-08-11T12:00:00.000Z" });
   };
   try {
-    await turn("I need a studio in Wuse under ₦2m");
+    await turn("I need a studio in Wuse, my entire budget is ₦2m");
     await turn("Immediately", "interactive");
     const declined = await turn("No thanks", "interactive");
     assert.equal(declined.outcome, "homes_search_saved_private");
     assert.match(declined.message.body ?? "", /not active/i);
     assert.deepEqual(await db.queryOne("SELECT status, notification_consent FROM homes_search_subscriptions"), { status: "draft", notification_consent: false });
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM platform_pending_confirmations"))?.count, 0);
+  } finally { await db.close(); }
+});
+
+test("Homes budgets preserve meaning, reuse unresolved cash, and allow a total-only reviewed search", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  let sequence = 0;
+  const turn = async (body: string) => {
+    const id = `budget-${++sequence}`;
+    return await processHomesConversation(db, { tenantId: "neo-homes", conversationIdentity: "homes-primary:+2348000000066", routeId: "homes-primary", sourceEventId: id, traceId: id,
+      event: { eventId: id, providerMessageId: id, fromPhoneNumber: "+2348000000066", messageType: "text", body, rawPayload: {} }, provider: mockWhatsAppProvider, now: "2026-08-03T12:00:00.000Z" });
+  };
+  try {
+    const first = await turn("I need a two-bedroom flat in Gwarinpa, budget ₦3m, this month");
+    assert.equal(first.outcome, "homes_search_clarification_needed");
+    assert.deepEqual(await db.queryOne("SELECT area_label, max_rent_minor_units, max_rent_period, max_upfront_minor_units, unresolved_budget_minor_units FROM homes_search_subscriptions"),
+      { area_label: "Gwarinpa", max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: null, unresolved_budget_minor_units: 300_000_000 });
+    await turn("Help");
+    const consent = await turn("Total upfront");
+    assert.match(consent.message.body ?? "", /notify you/i);
+    assert.deepEqual(await db.queryOne("SELECT max_rent_minor_units, max_rent_period, max_upfront_minor_units, unresolved_budget_minor_units FROM homes_search_subscriptions"),
+      { max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: 300_000_000, unresolved_budget_minor_units: null });
+    const reviewed = await turn("Notify me");
+    assert.equal(reviewed.outcome, "homes_search_review_ready");
+    assert.match(reviewed.message.body ?? "", /Maximum rent: not specified/);
+    const token = reviewed.message.interactive?.type === "button" ? reviewed.message.interactive.buttons[0]!.id : "";
+    const correction = await turn("My entire budget is ₦2.8m");
+    assert.equal(correction.outcome, "homes_search_review_ready");
+    assert.equal((await turn(token)).outcome, "homes_search_confirmation_rejected");
+    const currentToken = correction.message.interactive?.type === "button" ? correction.message.interactive.buttons[0]!.id : "";
+    assert.equal((await turn(currentToken)).outcome, "homes_search_active");
+    assert.equal((await turn(currentToken)).outcome, "homes_search_confirmation_rejected");
+  } finally { await db.close(); }
+});
+
+test("Both Homes deletion paths erase cash caps and unresolved budgets", async () => {
+  const { deleteHomesParticipantData } = await import("../src/verticals/homes/homes-privacy");
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    for (const [index, mode] of ["search", "participant"].entries()) {
+      const phone = `+234800000006${7 + index}`;
+      const conversationIdentity = `homes-primary:${phone}`;
+      const created = await createOrResumeHomesSearchDraft(db, { tenantId: "neo-homes", actorId: phone, phoneNumber: phone, conversationIdentity, sourceRouteId: "homes-primary", sourceEventId: `delete-${mode}`, traceId: mode });
+      const scope = { tenantId: "neo-homes", actorId: phone, participantId: created.participant.id, subscriptionId: created.subscription.id, conversationIdentity };
+      const search = await updateHomesSearch(db, { ...scope, expectedVersion: 1, maxUpfrontMinorUnits: 300_000_000, unresolvedBudgetMinorUnits: 250_000_000, sourceEventId: `budget-${mode}`, traceId: mode });
+      if (mode === "search") {
+        const review = await stageHomesSearchAction(db, { ...scope, action: "delete_search", expectedVersion: search.version, sourceEventId: "delete-review-fields", traceId: mode, now: "2026-08-03T12:00:00.000Z", expiresAt: "2026-08-03T12:15:00.000Z" });
+        await confirmHomesSearchAction(db, { ...scope, action: "delete_search", token: review.token, confirmationEventId: "delete-fields", traceId: mode, now: "2026-08-03T12:01:00.000Z" });
+      } else await deleteHomesParticipantData(db, { tenantId: scope.tenantId, participantId: scope.participantId, actorId: phone, sourceEventId: "delete-participant-fields", traceId: mode });
+      assert.deepEqual(await db.queryOne("SELECT max_upfront_minor_units, unresolved_budget_minor_units FROM homes_search_subscriptions WHERE id = $1", [search.id]), { max_upfront_minor_units: null, unresolved_budget_minor_units: null });
+    }
   } finally { await db.close(); }
 });

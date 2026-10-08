@@ -458,6 +458,42 @@ test("Meta WhatsApp provider sends product image previews with captions", async 
   }
 });
 
+test("Meta WhatsApp provider attaches native reply buttons to image and video descriptions", async () => {
+  const originalFetch = globalThis.fetch;
+  const payloads: any[] = [];
+  globalThis.fetch = (async (_url, init) => {
+    payloads.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ messages: [{ id: `wamid.media.${payloads.length}` }] }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone" });
+    const buttons = [{ id: "homes:costs:matched-home", title: "View costs" }, { id: "homes:save:matched-home", title: "Save home" }];
+    for (const kind of ["image", "video"] as const) {
+      for (const mediaUrl of [`https://neo.example/homes/${kind}/fixture`, `meta:${kind}:uploaded-fixture`]) {
+        const body = "Two-bedroom flat in Gwarinpa. Shared by the supplier, not checked by Neo.";
+        const message = { toPhoneNumber: "+2349074721412", messageType: kind, body, mediaUrl, interactive: { type: "button" as const, body, buttons } };
+        await provider.sendMessage(message);
+        const wire = payloads.at(-1);
+        assert.equal(wire.type, "interactive");
+        assert.equal(wire.interactive.type, "button");
+        assert.equal(wire.interactive.body.text, body);
+        assert.deepEqual(wire.interactive.header, { type: kind, [kind]: mediaUrl.startsWith("meta:") ? { id: "uploaded-fixture" } : { link: mediaUrl } });
+        assert.deepEqual(wire.interactive.action.buttons, buttons.map(reply => ({ type: "reply", reply })));
+        const sent = payloads.length;
+        for (const invalid of [
+          { ...message, body: "different description" },
+          { ...message, interactive: { ...message.interactive, headerText: "conflicting header" } },
+          { ...message, body: "x".repeat(1025), interactive: { ...message.interactive, body: "x".repeat(1025) } },
+          { ...message, interactive: { ...message.interactive, buttons: [{ id: "valid", title: "x".repeat(21) }] } },
+          { ...message, interactive: { ...message.interactive, buttons: [{ id: "x".repeat(257), title: "Valid" }] } },
+          { ...message, interactive: { ...message.interactive, buttons: Array.from({ length: 4 }, (_, index) => ({ id: String(index), title: "Too many" })) } },
+        ]) await assert.rejects(async () => await provider.sendMessage(invalid));
+        assert.equal(payloads.length, sent, "invalid media interactions never reach Meta");
+      }
+    }
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("Meta WhatsApp provider sends native product lists and Flows", async () => {
   const originalFetch = globalThis.fetch;
   const payloads: any[] = [];

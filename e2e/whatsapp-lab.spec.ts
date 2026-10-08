@@ -5,10 +5,9 @@ test("buyer can complete checkout and the seller can accept the paid order", asy
   await page.getByTestId("lab-buyer-input").fill("I need black loafers size 42");
   await page.getByTestId("lab-send-buyer").click();
   const buyer = page.getByTestId("lab-buyer-messages");
-  await expect(buyer.getByRole("button", { name: "1. Black Leather Loafers" })).toBeVisible();
-  await buyer.getByRole("button", { name: "1. Black Leather Loafers" }).click();
-  await expect(buyer.getByRole("button", { name: "View options" })).toBeVisible();
-  await buyer.getByRole("button", { name: "View options" }).click();
+  await buyer.getByRole("button", { name: "View options" }).last().click();
+  await page.getByRole("dialog", { name: "WhatsApp choices" }).getByRole("button", { name: "1. Black Leather Loafers" }).click();
+  await buyer.locator(".message.outbound").filter({ hasText: "You selected" }).last().getByRole("button", { name: "View options" }).click();
 
   const flow = page.getByTestId("lab-flow-screen");
   await expect(flow).toContainText("Products from this shop");
@@ -38,7 +37,8 @@ test("buyer can complete checkout and the seller can accept the paid order", asy
   await expect(seller).toContainText(/payment confirmed|prepare the order/i);
   await page.getByTestId("lab-seller-input").fill("What orders do I have today?");
   await page.getByTestId("lab-send-seller").click();
-  await seller.getByRole("button", { name: /^1\. Black Leather Loafers/ }).click();
+  await seller.getByRole("button", { name: "Choose order" }).last().click();
+  await page.getByRole("dialog", { name: "WhatsApp choices" }).getByRole("button", { name: /^1\. Black Leather Loafers/ }).click();
   await expect(seller).toContainText(/review order|accept order/i);
   await seller.getByRole("button", { name: "Accept order" }).click();
   await seller.getByRole("button", { name: "Confirm acceptance" }).click();
@@ -135,12 +135,13 @@ test("an impatient seller can publish an exact product and the buyer can complet
   await page.getByTestId("lab-buyer-input").fill("where this Plugged Clear Protective Phone Case abeg i need am now");
   await page.getByTestId("lab-send-buyer").click();
   await expect(buyer).toContainText(/You’re looking for Plugged Clear Protective Phone Case/i);
-  const exactProduct = buyer.getByRole("button", { name: /^1\. Plugged Clear Prot/ }).last();
+  await buyer.getByRole("button", { name: "View options" }).last().click();
+  const exactProduct = page.getByRole("dialog", { name: "WhatsApp choices" }).getByRole("button", { name: /^1\. Plugged Clear Prot/ });
   await expect(exactProduct).toBeVisible();
   const buyerImagesBeforeSelection = await buyerProductImages.count();
   await exactProduct.click();
   await expectImageCountToIncrease(buyerProductImages, buyerImagesBeforeSelection);
-  await buyer.getByRole("button", { name: "View options" }).click();
+  await buyer.locator(".message.outbound").filter({ hasText: "You selected" }).last().getByRole("button", { name: "View options" }).click();
 
   const flow = page.getByTestId("lab-flow-screen");
   await expect(flow).toContainText("Products from this shop");
@@ -184,7 +185,8 @@ test("an impatient seller can publish an exact product and the buyer can complet
   await viewOrders.click();
   await expect(seller).not.toContainText(/NEO-\d{8}-[A-Z0-9]+/);
   const sellerImagesBeforeOrderDetail = await sellerProductImages.count();
-  await seller.getByRole("button", { name: /^1\. Plugged Clear Prot/ }).last().click();
+  await seller.getByRole("button", { name: "Choose order" }).last().click();
+  await page.getByRole("dialog", { name: "WhatsApp choices" }).getByRole("button", { name: /^1\. Plugged Clear Prot/ }).click();
   await expectImageCountToIncrease(sellerProductImages, sellerImagesBeforeOrderDetail);
   await seller.getByRole("button", { name: "Accept order" }).click();
   const sellerImagesBeforeAcceptance = await sellerProductImages.count();
@@ -245,7 +247,8 @@ test("Homes publishes a mover's listing, finds it for an eligible seeker, and re
   await expect(mover).toContainText(/What type of home is it/i, { timeout: 8_000 });
   for (const [answer, expectedReply] of [
     ["2 bed", /What is the rent and period/i],
-    ["3.2m annual", /Are there associated fees/i],
+    ["3.2m annual", /How many years of rent/i],
+    ["1 year upfront", /Add each mandatory fee/i],
     ["no fees", /When is it available/i],
     ["2026-09-15", /What area can Neo show/i],
     ["Gwarinpa", /Send a private interior/i],
@@ -256,12 +259,15 @@ test("Homes publishes a mover's listing, finds it for an eligible seeker, and re
   await expect(mover.getByRole("button", { name: "Confirm publish" })).toBeVisible({ timeout: 8_000 });
   await mover.getByRole("button", { name: "Confirm publish" }).click();
   await expect(mover).toContainText(/listing is published/i);
+  await moverSend("share listing photos with matched renters");
+  await mover.getByRole("button", { name: "Confirm permission" }).click();
+  await expect(mover).toContainText(/Permission recorded for approved photos only/i);
 
   for (const [answer, expectedReply] of [
     ["I need a place", /What type of apartment do you need/i],
     ["2 bed", /Which area do you want/i],
-    ["Gwarinpa", /What is the most you want to pay/i],
-    ["3.5m annual", /When do you need it/i],
+    ["Gwarinpa", /What is your budget/i],
+    ["₦3.5m rent a year", /When do you need it/i],
   ] as const) await seekerSend(answer, expectedReply);
   await seeker.getByRole("button", { name: "Just looking", exact: true }).click();
   await expect(seeker).toContainText(/Should Neo notify you/i, { timeout: 8_000 });
@@ -273,7 +279,9 @@ test("Homes publishes a mover's listing, finds it for an eligible seeker, and re
 
   await seeker.getByRole("button", { name: "I'm interested" }).click();
   await seeker.getByRole("button", { name: "Confirm interest" }).click();
-  await expect(seeker.getByRole("img", { name: "Image sent by Neo" })).toHaveCount(2, { timeout: 8_000 });
+  const coverPhoto = seeker.getByRole("img", { name: "Image sent by Neo" }).last();
+  await expect(coverPhoto).toBeVisible({ timeout: 8_000 });
+  await expect.poll(() => coverPhoto.evaluate((image) => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
   await expect(mover.getByRole("button", { name: "Review consent" })).toBeVisible({ timeout: 8_000 });
   await mover.getByRole("button", { name: "Review consent" }).click();
   await mover.getByRole("button", { name: "Confirm sharing" }).click();

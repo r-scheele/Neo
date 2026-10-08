@@ -23,9 +23,9 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
       [input.tenantId, input.participantId],
     );
     for (const search of searches) {
-      await transaction.execute(`UPDATE homes_search_subscriptions SET status = 'deleted', apartment_type = NULL, area_label = NULL,
+      await transaction.execute(`UPDATE homes_search_subscriptions SET status = 'deleted', hard_requirements=NULL,preferences=NULL, apartment_type = NULL, area_label = NULL,
         reference_latitude = NULL, reference_longitude = NULL, reference_location_source = NULL, reference_location_event_id = NULL,
-        max_rent_minor_units = NULL, currency = NULL, max_rent_period = NULL, fee_treatment = NULL, move_in_start = NULL,
+        max_rent_minor_units = NULL, currency = NULL, max_rent_period = NULL, max_upfront_minor_units = NULL, unresolved_budget_minor_units = NULL, fee_treatment = NULL, move_in_start = NULL,
         move_in_end = NULL, max_distance_km = NULL, desired_travel_minutes = NULL, travel_mode = NULL,
         mobility_preference_confirmed = FALSE, notification_preference = NULL, notification_consent = FALSE,
         notification_consent_at = NULL, notification_consent_event_id = NULL, review_digest = NULL, deleted_at = $1,
@@ -42,6 +42,14 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
       version = version + 1, updated_at = $2 WHERE tenant_id = $3 AND owner_participant_id = $4 AND status IN ('draft','review','published')`,
     [now, now, input.tenantId, input.participantId]);
     await transaction.execute("UPDATE homes_listing_media SET status = 'removed', removed_at = $1 WHERE tenant_id = $2 AND owner_participant_id = $3 AND status <> 'removed'", [now, input.tenantId, input.participantId]);
+    await transaction.execute(`INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at)
+      SELECT i.storage_key,i.tenant_id,i.media_id,$1 FROM homes_media_images i JOIN homes_listing_media m ON m.id=i.media_id AND m.tenant_id=i.tenant_id
+      WHERE i.tenant_id=$2 AND m.owner_participant_id=$3 ON CONFLICT DO NOTHING`, [now, input.tenantId, input.participantId]);
+    await transaction.execute(`INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at)
+      SELECT c.storage_key,c.tenant_id,c.media_id,$1 FROM homes_media_chapters c JOIN homes_listing_media m ON m.id=c.media_id AND m.tenant_id=c.tenant_id
+      WHERE c.tenant_id=$2 AND m.owner_participant_id=$3 ON CONFLICT DO NOTHING`, [now, input.tenantId, input.participantId]);
+    await transaction.execute('DELETE FROM homes_media_images WHERE tenant_id=$1 AND media_id IN (SELECT id FROM homes_listing_media WHERE tenant_id=$1 AND owner_participant_id=$2)', [input.tenantId, input.participantId]);
+    await transaction.execute('DELETE FROM homes_media_chapters WHERE tenant_id=$1 AND media_id IN (SELECT id FROM homes_listing_media WHERE tenant_id=$1 AND owner_participant_id=$2)', [input.tenantId, input.participantId]);
     const alerts = await transaction.execute(`UPDATE homes_match_alerts SET status = 'suppressed', updated_at = $1
       WHERE tenant_id = $2 AND status IN ('pending','reconciling') AND (recipient_participant_id = $3 OR match_id IN (
         SELECT id FROM homes_matches WHERE tenant_id = $2 AND (seeker_participant_id = $3 OR lister_participant_id = $3)
@@ -57,6 +65,14 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     await transaction.execute(`UPDATE homes_access_payment_evidence SET evidence_json = '{}', amount_minor_units = NULL, currency = NULL,
       updated_at = $1 WHERE tenant_id = $2 AND participant_id = $3`, [now, input.tenantId, input.participantId]);
     await transaction.execute("UPDATE homes_listing_reports SET details = NULL, updated_at = $1 WHERE tenant_id = $2 AND reporter_participant_id = $3", [now, input.tenantId, input.participantId]);
+    await transaction.execute("DELETE FROM homes_renter_context WHERE tenant_id=$1 AND participant_id=$2",[input.tenantId,input.participantId]);
+    await transaction.execute("DELETE FROM homes_media_dispatches WHERE tenant_id=$1 AND participant_id=$2",[input.tenantId,input.participantId]);
+    await transaction.execute("DELETE FROM homes_media_preference WHERE tenant_id=$1 AND participant_id=$2",[input.tenantId,input.participantId]);
+    await transaction.execute("DELETE FROM homes_shortlist WHERE tenant_id=$1 AND participant_id=$2",[input.tenantId,input.participantId]);
+    await transaction.execute("UPDATE homes_operations_tasks SET status='cancelled',context_json='{}',question='',reply='',version=version+1 WHERE tenant_id=$1 AND participant_id=$2",[input.tenantId,input.participantId]);
+    await transaction.execute("UPDATE homes_self_visits SET status='cancelled',slot_at=NULL,preferred_slots='',meeting_details='',meeting_authorized=FALSE,charges_text='Unknown',access_evidence='',outcome='',version=version+1 WHERE tenant_id=$1 AND participant_id=$2",[input.tenantId,input.participantId]);
+    await clearHomesJourneyConfirmations(transaction,input.tenantId,input.participantId);
+    await transaction.execute("UPDATE homes_visit_reminders SET status='cancelled' WHERE tenant_id=$1 AND participant_id=$2",[input.tenantId,input.participantId]);
     await transaction.execute("UPDATE homes_participants SET canonical_phone = $1, updated_at = $2 WHERE id = $3", [
       `deleted:${createHash("sha256").update(`${input.tenantId}:${participant.canonical_phone}`).digest("hex")}`,
       now,
@@ -72,4 +88,11 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     });
     return { searchesDeleted: searches.length, listingsWithdrawn: listings.changes, alertsSuppressed: alerts.changes };
   });
+}
+
+export async function clearHomesJourneyConfirmations(db:AppDatabase,tenantId:string,participantId:string,subscriptionId?:string):Promise<void>{
+  await db.execute(`UPDATE platform_pending_confirmations SET canonical_payload_json='{}',displayed_summary='Homes personal data deleted',actor_id='deleted:' || id,session_id='deleted:' || id,result_json=NULL,confirmation_event_id=NULL,status='invalidated',updated_at=$1
+    WHERE tenant_id=$2 AND domain='homes' AND (
+      (action_type='accept_self_visit' AND subject_id IN (SELECT v.id FROM homes_self_visits v JOIN homes_matches m ON m.id=v.match_id AND m.tenant_id=v.tenant_id WHERE v.tenant_id=$2 AND v.participant_id=$3 AND ($4::text IS NULL OR m.subscription_id=$4)))
+      OR ($4::text IS NULL AND action_type IN ('permit_matched_media','permit_matched_videos') AND subject_id IN (SELECT id FROM homes_listings WHERE tenant_id=$2 AND owner_participant_id=$3)))`,[new Date().toISOString(),tenantId,participantId,subscriptionId??null]);
 }
