@@ -69,7 +69,7 @@
     "test:homes": "npm run db:test:ensure && NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --test --test-concurrency=1 --import tsx --test-reporter=spec test/homes-*.test.ts test/platform-channel-routing.test.ts"
   },
   "devDependencies": {
-    "@playwright/test": "^1.62.1",
+    "@playwright/test": "^1.64.0",
     "@types/node": "latest",
     "@types/pg": "^8.23.1",
     "typescript": "latest"
