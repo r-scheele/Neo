@@ -1,105 +1,86 @@
-# Neo
+# Neo Homes
 
-![Neo](assets/brand/neo/neo-logo.png)
+One workspace for the Neo Homes products:
 
-Neo is the parent brand for distinct, carefully separated products. Neo Commerce is the current WhatsApp-first product for Nigeria. Neo Commerce and Neo Homes can each run an open conversation-testing beta on their own dedicated WhatsApp route while payment, courier, payout, administration, and provider-certification boundaries remain closed.
+| Workspace | Path | What it is |
+| --- | --- | --- |
+| `@neo/homes-mobile` | `apps/homes-mobile` | The Neo iOS/Android app (Expo Router, React Native). Apartment discovery, search, listings, introductions, privacy, urgency passes, inspections and staff tools. |
+| `@neo/api` | `services/neo-api` | The Neo backend: the HTTP API the app talks to, the WhatsApp Homes conversation, the Commerce conversation and checkout, and the durable worker. |
+| &mdash; | `services/neo-api/src/homes` | Homes business code: the Homes WhatsApp conversation and replies, the Homes domain (listings, searches, matching, access, costs, media, privacy, inspections), and the mobile Homes API (`mobile-*`). |
+| &mdash; | `services/neo-api/src/commerce` | Commerce business code: catalog, orders, checkout flows, buyers, sellers, payouts, support and the Commerce conversation. |
+| &mdash; | `services/neo-api/src/shared` | Shared infrastructure both products use: database and migrations, durable in/outbox queue, audit, observability, providers, uploads, HTTP transport (`web.ts`), environment, the generic conversation runtime and `platform/*`. |
+| &mdash; | `services/neo-api/src/entry` | Composition roots only: `dev-server.ts` (server + wiring), `openapi.ts`, `web.ts` routes. |
 
-Buyers use one conversation to find products, compare offers, review a checkout, pay, track an order, and get help. Sellers use the same channel plus a protected workspace to manage their shop, catalogue, orders, customers, and payout status.
+There is no `packages/*` workspace yet: no runtime module is imported by both the app and the API. See `docs/SEPARATION.md` for why and where a shared contract would go.
 
-The important architectural rule is simple:
+Migrations, tests, scripts and assets live next to the service that owns them (`services/neo-api/db`,
+`services/neo-api/test`, `services/neo-api/scripts`, `services/neo-api/assets`). The mobile app owns
+its own `assets/` and `tests/`.
 
-> The language model helps Neo understand a person. It never decides what is true and it never authorizes a commerce effect.
+The mobile app and the backend share one canonical Homes identity and one PostgreSQL database.
+There is no second account system, no second database and no copied Homes domain: the app's session
+is the WhatsApp participant, and the API resolves ownership from that session on the server.
 
-Prices, stock, ownership, payments, delivery, refunds, payouts, and user-facing claims come from deterministic backend services and verified provider evidence.
+## Prerequisites
 
-## Brand system
+- Node 24 (`node --version`).
+- PostgreSQL 17 for the backend. The local container used during development listens on
+  `127.0.0.1:5549` with user `neo`, password `neo`, database `neo_homes_mobile_dev` (canonical
+  local records) and `neo_test` (disposable test schemas).
+- Xcode 27 with the iPhone 18 Pro simulator for native checks.
 
-Use the approved assets and one typed source of truth in `src/brand.ts`:
+## Start the backend
 
-- **Neo** is the parent brand: `/` and shared documentation/legal surfaces.
-- **Neo Commerce** is the active commerce product: `/commerce`, Commerce web workspace, Commerce WhatsApp route, and Commerce Flow/template profile.
-- **Neo Homes** is a separate, unavailable-by-default product: `/homes`, the Homes Lab scenario, and only a distinct Homes WhatsApp route when its separate number, credential, profile, and qualification evidence exist. When its explicit open-beta flag is enabled, the Homes website links directly to that dedicated WhatsApp route for feedback testing.
-
-The asset paths are stable and deliberate: `assets/brand/neo/`, `assets/brand/commerce/`, and `assets/brand/homes/`. Do not copy a mark between verticals or make a provider/profile change from a code change alone. Run `npm run brand:meta:audit` for a read-only route/profile audit before any Meta work; it reports only non-sensitive route hashes and an explicit action status.
-
-## Start here
-
-Read the [engineering handbook](docs/handbook/README.md) in order. It is the canonical explanation of the current system:
-
-1. [What Neo is](docs/handbook/01-what-neo-is.md)
-2. [System architecture](docs/handbook/02-system-architecture.md)
-3. [How a message becomes an outcome](docs/handbook/03-message-lifecycle.md)
-4. [The conversation engine](docs/handbook/04-conversation-engine.md)
-5. [Commerce workflows](docs/handbook/05-commerce-workflows.md)
-6. [Reliability, safety, and operations](docs/handbook/06-reliability-safety-operations.md)
-7. [How to extend Neo](docs/handbook/07-extending-neo.md)
-
-Use [docs/README.md](docs/README.md) to find journey contracts, runbooks, audits, and historical decision records.
-
-## Run Neo locally
-
-Requirements: Node.js 24, npm, and Docker.
-
-```sh
-cp .env.example .env
-npm ci
-npm run db:start
-npm run env:check
-npm run db:migrate
+```bash
+cd services/neo-api
+APP_ENV=local PROCESS_ROLE=web PORT=9090 HOST=127.0.0.1 \
+DATABASE_URL=postgresql://neo:neo@127.0.0.1:5549/neo_homes_mobile_dev \
+MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
+MOCK_IDENTITY_PROVIDER=true MOCK_LOGISTICS_PROVIDER=true \
+HOMES_ENABLED=true HOMES_SUPPLY_ENABLED=true HOMES_DEMAND_ENABLED=true HOMES_MATCHING_ENABLED=true \
+HOMES_URGENCY_ACCESS_ENABLED=true HOMES_CLOSED_BETA_ENABLED=true HOMES_OPEN_BETA_ENABLED=true \
+HOMES_ACCESS_SANDBOX_SECRET=local-sandbox-secret \
+WHATSAPP_NUMBER_ROUTES='[...]' \
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000). Local development uses PostgreSQL 17 and safe provider doubles by default.
+`WHATSAPP_NUMBER_ROUTES` is the JSON route directory; the exact local value used for verification is in
+`docs/RUNBOOK.md`. Migrations run automatically on start.
 
-Use the [sanitized environment setup reference](docs/ENVIRONMENT_SETUP.md) to map each provider, credential group, local stub, and affected feature before enabling anything outside the safe defaults.
+## Start the app
 
-## Verify a change
-
-```sh
-npm run env:check
-npm run typecheck
-npm run docs:check
-npm test
-npm run ai:benchmark:baseline
-npm audit --omit=dev
-git diff --check
+```bash
+cd apps/homes-mobile
+EXPO_PUBLIC_HOMES_API_URL=http://127.0.0.1:9090 \
+EXPO_PUBLIC_LOCAL_API_URL=http://127.0.0.1:9090 \
+npx expo start --port 8090 --host lan
 ```
 
-These are diagnostic checks, not release evidence. A WhatsApp release is eligible for production only after the exact candidate produces both protected artifacts in the [real staging and physical-device end-to-end gate](docs/WHATSAPP_STAGING_E2E.md): backend evidence through a separate Meta test WABA, public HTTPS, deployed workers and real sandbox/test providers, plus buyer/seller/Flow evidence from the official WhatsApp client on an owner-approved USB-connected physical Android. The runner preserves the phone's existing WhatsApp state and never requires a factory reset. Production is never the first test environment.
+Then open `exp://127.0.0.1:8090` in Expo Go on the simulator, or press `i` in the Expo terminal.
+Sign in with a canonical WhatsApp number that exists in the database (for the local seed data:
+`0800 000 0071`). In `APP_ENV=local` the mock WhatsApp provider returns the verification code to the
+sign-in screen, so the code is filled in automatically.
 
-## Repository map
+## Checks
 
-| Path | Responsibility |
-| --- | --- |
-| `src/platform/` | Reusable, domain-neutral conversation execution contracts |
-| `src/commerce-conversation-*.ts` | Commerce registrations and adapters for Platform Core |
-| `src/verticals/homes/` | Isolated, default-off Neo Homes MV-03–MV-07 loop: free supply, consented demand, selective matching, mutual-consent introduction, optional urgency grants, privacy, and qualification |
-| `src/whatsapp.ts` | WhatsApp channel integration and conversation facade |
-| `src/whatsapp-routing.ts` | Exact Meta business-account and phone-number routing into registered verticals |
-| `src/web.ts` | Public and protected server-rendered web surfaces |
-| `src/provider-runtime.ts` | Verified callback receipt and durable provider dispatch |
-| `src/merchant-system-connectors.ts` | Capability-specific, default-off merchant-system connections, projections, reads, confirmed writes, and reconciliation |
-| `src/catalog.ts`, `src/orders.ts`, `src/payments.ts`, `src/shipments.ts` | Deterministic commerce authorities |
-| `src/finance/` | Settlement policy, immutable ledger, and reconciliation |
-| `db/migrations/` | Forward-only PostgreSQL schema and invariants |
-| `test/` | Unit, integration, concurrency, security, and journey tests |
-| `scripts/` | Explicit operational and evaluation commands |
-| `docs/` | Handbook, product contracts, runbooks, audits, and history |
+```bash
+# backend
+cd services/neo-api
+npm run typecheck
+NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test npm test
 
-## Current operating boundary
+# mobile
+cd apps/homes-mobile
+npx tsc --noEmit
+npx expo lint
+node --test --test-concurrency=1 tests/homes-*.test.mjs
+```
 
-The repository proves a strong deterministic core and broad local PostgreSQL coverage. That is not the same as public operational readiness.
+The backend test runner creates a fresh PostgreSQL schema per database handle and drops nothing in
+the canonical `neo_homes_mobile_dev` database.
 
-- Core commerce paths are implemented and locally verified.
-- The buyer checkout Flow and selected provider paths have a documented closed-beta lane, but current deployed state must be verified from protected runtime evidence.
-- General live refunds, payouts, and courier operation remain gated by kill switches, exact-target certification, and reconciliation evidence.
-- Registered cross-domain privacy deletion/anonymisation, exact legal holds and postconditions are implemented behind a default-off destructive-execution switch; external provider completion still requires reviewed evidence.
-- Durable redacted lifecycle instrumentation, exact journey drivers, convergence scanners and outcome funnels are implemented; production baselines, alert delivery and exact-target operational evidence remain incomplete.
-- Neo Commerce and Neo Homes have separate, default-off open-conversation switches. Enabling one accepts any valid WhatsApp sender only on that product's exact route; it does not enable provider side effects or certify a public transactional launch.
-- Neo Homes MV-03 through MV-07 are implemented and production has an isolated, connected Homes route with its own number, credential, session, queue, profiles, and business state. The open Homes conversation beta remains distinct from payment, courier, administration, urgency purchase, and provider certification.
+## What is deliberately not in this workspace
 
-See [Capability status and roadmap](docs/handbook/08-capability-status-and-roadmap.md) for the evidence vocabulary and current boundaries.
-
-## Security
-
-Report security issues privately to the repository owner. Do not open a public issue containing credentials, customer data, private provider payloads, or exploit detail.
+- No Clerk, Sanity or PostHog dependency: the app uses the canonical WhatsApp-backed Homes identity.
+- No generated `ios/` or `android/` directories: native config lives in `apps/homes-mobile/app.json`.
+- No stored credentials: `.env` files are gitignored; the mobile app only ever talks to the backend.

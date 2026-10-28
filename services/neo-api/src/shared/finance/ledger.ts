@@ -1,0 +1,915 @@
+import { randomUUID } from "node:crypto";
+
+import { getAffiliateCampaign, getAffiliateLink, type CampaignRecord } from "../../commerce/affiliates";
+import { insertAuditLogAsync } from "../audit";
+import type { AppDatabase } from "../db";
+import type { Currency, PayoutRecipientType } from "../domain";
+import { getOrder, type OrderItemRecord, type OrderRecord } from "../../commerce/orders";
+import type { PaymentRecord } from "../payments";
+import {
+  ACTIVE_SETTLEMENT_POLICY_VERSION,
+  allocateSettlement,
+  percentageOfMinorUnits,
+  type SettlementAllocation,
+  type SettlementReleaseState,
+} from "./settlement-policy";
+
+export type FinancialAccountOwnerType = "platform" | "merchant" | "creator" | "courier" | "provider";
+export type FinancialAccountClass = "asset" | "liability" | "revenue" | "expense";
+export type JournalDirection = "debit" | "credit";
+
+export type FinancialAccount = {
+  id: string;
+  ownerType: FinancialAccountOwnerType;
+  ownerId: string;
+  accountCode: string;
+  accountClass: FinancialAccountClass;
+  normalSide: JournalDirection;
+  currency: Currency;
+  createdAt: string;
+};
+
+export type FinancialJournalEntry = {
+  id: string;
+  journalTransactionId: string;
+  account: FinancialAccount;
+  entryIndex: number;
+  direction: JournalDirection;
+  amount: number;
+  memo: string;
+  createdAt: string;
+};
+
+export type FinancialJournalTransaction = {
+  id: string;
+  transactionType: string;
+  sourceType: string;
+  sourceId: string;
+  sourceEventId: string;
+  idempotencyKey: string;
+  policyVersion: string;
+  currency: Currency;
+  debitTotal: number;
+  creditTotal: number;
+  reversalOfTransactionId?: string;
+  description: string;
+  occurredAt: string;
+  createdAt: string;
+  entries: FinancialJournalEntry[];
+};
+
+export type RecipientSettlementBalance = {
+  held: number;
+  available: number;
+  total: number;
+};
+
+export type SettlementAdjustmentOwners = {
+  merchant: number;
+  creator: number;
+  courier: number;
+  neo: number;
+};
+
+export type SettlementNegativeBalance = {
+  ownerType: PayoutRecipientType;
+  ownerId: string;
+  currency: Currency;
+  amount: number;
+};
+
+type AccountInput = Omit<FinancialAccount, "id" | "createdAt">;
+type EntryInput = {
+  account: AccountInput;
+  direction: JournalDirection;
+  amount: number;
+  memo: string;
+};
+
+type AccountRow = {
+  id: string;
+  owner_type: FinancialAccountOwnerType;
+  owner_id: string;
+  account_code: string;
+  account_class: FinancialAccountClass;
+  normal_side: JournalDirection;
+  currency: Currency;
+  created_at: string;
+};
+
+type TransactionRow = {
+  id: string;
+  transaction_type: string;
+  source_type: string;
+  source_id: string;
+  source_event_id: string;
+  idempotency_key: string;
+  policy_version: string;
+  currency: Currency;
+  debit_total: number;
+  credit_total: number;
+  reversal_of_transaction_id: string | null;
+  description: string;
+  occurred_at: string;
+  created_at: string;
+};
+
+type EntryRow = {
+  id: string;
+  journal_transaction_id: string;
+  entry_index: number;
+  direction: JournalDirection;
+  amount: number;
+  memo: string;
+  created_at: string;
+  account_id: string;
+  owner_type: FinancialAccountOwnerType;
+  owner_id: string;
+  account_code: string;
+  account_class: FinancialAccountClass;
+  normal_side: JournalDirection;
+  currency: Currency;
+  account_created_at: string;
+};
+
+type SettlementPayment = Pick<PaymentRecord, "id" | "amount" | "currency" | "confirmedAt" | "providerFee">;
+
+export async function postJournalTransaction(
+  db: AppDatabase,
+  input: {
+    transactionType: string;
+    sourceType: string;
+    sourceId: string;
+    sourceEventId: string;
+    idempotencyKey: string;
+    policyVersion: string;
+    currency: Currency;
+    reversalOfTransactionId?: string;
+    description: string;
+    occurredAt: string;
+    entries: EntryInput[];
+  },
+): Promise<FinancialJournalTransaction> {
+  const entries = input.entries.filter((entry) => entry.amount !== 0);
+  for (const entry of entries) {
+    assertPositiveMinorUnits(entry.amount, "Journal entry amount");
+    if (entry.account.currency !== input.currency) throw new Error("Financial journal entries must use the transaction currency.");
+  }
+  const debitTotal = sumEntries(entries, "debit");
+  const creditTotal = sumEntries(entries, "credit");
+  if (debitTotal !== creditTotal) throw new Error("Financial journal transaction must balance per currency.");
+
+  return await db.withAdvisoryLock(`financial-journal:${input.idempotencyKey}`, async () => await db.transaction(async (transaction) => {
+    const now = new Date().toISOString();
+    const id = randomUUID();
+    const inserted = await transaction.execute(
+      `INSERT INTO financial_journal_transactions (
+        id, transaction_type, source_type, source_id, source_event_id, idempotency_key,
+        policy_version, currency, debit_total, credit_total, reversal_of_transaction_id,
+        description, occurred_at, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+      ON CONFLICT DO NOTHING`,
+      [
+        id,
+        required(input.transactionType, "Journal transaction type"),
+        required(input.sourceType, "Journal source type"),
+        required(input.sourceId, "Journal source id"),
+        required(input.sourceEventId, "Journal source event id"),
+        required(input.idempotencyKey, "Journal idempotency key"),
+        required(input.policyVersion, "Settlement policy version"),
+        input.currency,
+        debitTotal,
+        creditTotal,
+        input.reversalOfTransactionId ?? null,
+        required(input.description, "Journal description"),
+        required(input.occurredAt, "Journal occurrence time"),
+        now,
+      ],
+    );
+
+    if (inserted.changes === 0) {
+      const existing = await journalTransactionByIdentity(transaction, input.idempotencyKey, input.sourceType, input.sourceEventId, input.transactionType);
+      if (!existing) throw new Error("Financial journal idempotency conflict could not be resolved.");
+      assertEquivalentJournal(existing, input, entries, debitTotal, creditTotal);
+      return existing;
+    }
+
+    for (const [entryIndex, entry] of entries.entries()) {
+      const account = await ensureFinancialAccount(transaction, entry.account, now);
+      await transaction.execute(
+        `INSERT INTO financial_journal_entries (
+          id, journal_transaction_id, account_id, entry_index, direction, amount, memo, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [randomUUID(), id, account.id, entryIndex, entry.direction, entry.amount, required(entry.memo, "Journal entry memo"), now],
+      );
+    }
+
+    const posted = await getJournalTransaction(transaction, id);
+    await insertAuditLogAsync(transaction, {
+      actor: { actorType: "system", actorId: "financial-ledger" },
+      action: input.reversalOfTransactionId ? "financial_journal.reversed" : "financial_journal.posted",
+      entityType: "financial_journal_transaction",
+      entityId: posted.id,
+      before: null,
+      after: posted,
+    });
+    return posted;
+  }));
+}
+
+export async function reverseJournalTransaction(
+  db: AppDatabase,
+  input: {
+    transactionId: string;
+    sourceType: string;
+    sourceId: string;
+    sourceEventId: string;
+    idempotencyKey: string;
+    description: string;
+    occurredAt: string;
+  },
+): Promise<FinancialJournalTransaction> {
+  const original = await getJournalTransaction(db, input.transactionId);
+  if (original.reversalOfTransactionId) throw new Error("A reversal transaction cannot itself be reversed.");
+  const existingReversal = await db.queryOne<{ id: string; idempotency_key: string }>(
+    "SELECT id, idempotency_key FROM financial_journal_transactions WHERE reversal_of_transaction_id = $1",
+    [original.id],
+  );
+  if (existingReversal) {
+    if (existingReversal.idempotency_key === input.idempotencyKey) return await getJournalTransaction(db, existingReversal.id);
+    throw new Error("Financial journal transaction has already been reversed.");
+  }
+  return await postJournalTransaction(db, {
+    transactionType: "reversal",
+    sourceType: input.sourceType,
+    sourceId: input.sourceId,
+    sourceEventId: input.sourceEventId,
+    idempotencyKey: input.idempotencyKey,
+    policyVersion: original.policyVersion,
+    currency: original.currency,
+    reversalOfTransactionId: original.id,
+    description: input.description,
+    occurredAt: input.occurredAt,
+    entries: original.entries.map((entry) => ({
+      account: accountInput(entry.account),
+      direction: entry.direction === "debit" ? "credit" : "debit",
+      amount: entry.amount,
+      memo: `Reversal: ${entry.memo}`,
+    })),
+  });
+}
+
+export async function getJournalTransaction(db: AppDatabase, id: string): Promise<FinancialJournalTransaction> {
+  const row = await db.queryOne<TransactionRow>("SELECT * FROM financial_journal_transactions WHERE id = $1", [id]);
+  if (!row) throw new Error(`Financial journal transaction not found: ${id}`);
+  return await mapJournalTransaction(db, row);
+}
+
+export async function postPaymentCaptureAllocation(
+  db: AppDatabase,
+  input: { order: OrderRecord; payment: SettlementPayment; sourceEventId: string },
+): Promise<{ allocation: SettlementAllocation; creatorId?: string; transaction: FinancialJournalTransaction }> {
+  const settlement = await settlementForOrder(db, input.order, input.payment, "held");
+  const transaction = await postJournalTransaction(db, {
+    transactionType: "capture_allocation",
+    sourceType: "payment",
+    sourceId: input.payment.id,
+    sourceEventId: input.sourceEventId,
+    idempotencyKey: `payment:${input.payment.id}:capture-allocation`,
+    policyVersion: settlement.allocation.policyVersion,
+    currency: input.payment.currency,
+    description: `Captured payment allocation for order ${input.order.orderNumber}.`,
+    occurredAt: input.payment.confirmedAt ?? input.order.updatedAt,
+    entries: captureEntries(input.order, settlement.allocation, settlement.creatorId),
+  });
+  await applyOutstandingSettlementRecovery(db, {
+    paymentId: input.payment.id,
+    currency: input.payment.currency,
+    merchantId: input.order.merchantId,
+    creatorId: settlement.creatorId,
+  });
+  return { ...settlement, transaction };
+}
+
+export async function settlementAllocationForPayment(
+  db: AppDatabase,
+  input: { order: OrderRecord; payment: SettlementPayment },
+): Promise<{ allocation: SettlementAllocation; creatorId?: string }> {
+  return await settlementForOrder(db, input.order, input.payment, "held");
+}
+
+export async function ensurePaymentSettlement(
+  db: AppDatabase,
+  input: { order: OrderRecord; payment: SettlementPayment; releaseState: SettlementReleaseState },
+): Promise<{
+  allocation: SettlementAllocation;
+  creatorId?: string;
+  capture: FinancialJournalTransaction;
+  release?: FinancialJournalTransaction;
+}> {
+  const captured = await postPaymentCaptureAllocation(db, {
+    order: input.order,
+    payment: input.payment,
+    sourceEventId: `payment:${input.payment.id}:confirmed`,
+  });
+  if (input.releaseState !== "releasable") return { allocation: captured.allocation, creatorId: captured.creatorId, capture: captured.transaction };
+
+  const releasedSettlement = await settlementForOrder(db, input.order, input.payment, "releasable");
+  const releaseEntries = payableReleaseEntries(input.order, captured.allocation, captured.creatorId);
+  const release = await postJournalTransaction(db, {
+    transactionType: "payable_release",
+    sourceType: "payment",
+    sourceId: input.payment.id,
+    sourceEventId: `order:${input.order.id}:completed`,
+    idempotencyKey: `payment:${input.payment.id}:payable-release`,
+    policyVersion: captured.allocation.policyVersion,
+    currency: input.payment.currency,
+    description: `Released completed-order payables for ${input.order.orderNumber}.`,
+    occurredAt: input.order.updatedAt,
+    entries: releaseEntries,
+  });
+  return { allocation: releasedSettlement.allocation, creatorId: captured.creatorId, capture: captured.transaction, release };
+}
+
+export async function recipientSettlementBalance(
+  db: AppDatabase,
+  input: { paymentId: string; recipientType: PayoutRecipientType; recipientId: string; currency: Currency },
+): Promise<RecipientSettlementBalance> {
+  const rows = await db.query<{ account_code: string; balance: number }>(
+    `SELECT financial_accounts.account_code,
+            SUM(CASE WHEN financial_journal_entries.direction = 'credit'
+                     THEN financial_journal_entries.amount ELSE -financial_journal_entries.amount END) AS balance
+     FROM financial_journal_entries
+     INNER JOIN financial_accounts ON financial_accounts.id = financial_journal_entries.account_id
+     INNER JOIN financial_journal_transactions ON financial_journal_transactions.id = financial_journal_entries.journal_transaction_id
+     WHERE financial_journal_transactions.source_type = 'payment'
+       AND financial_journal_transactions.source_id = $1
+       AND financial_journal_transactions.currency = $2
+       AND financial_accounts.owner_type = $3
+       AND financial_accounts.owner_id = $4
+     GROUP BY financial_accounts.account_code`,
+    [input.paymentId, input.currency, input.recipientType, input.recipientId],
+  );
+  const heldCode = `${input.recipientType}_payable_held`;
+  const availableCode = `${input.recipientType}_payable_available`;
+  const held = rows.find((row) => row.account_code === heldCode)?.balance ?? 0;
+  const available = rows.find((row) => row.account_code === availableCode)?.balance ?? 0;
+  assertNonNegativeBalance(held, "Held settlement balance");
+  assertNonNegativeBalance(available, "Available settlement balance");
+  return { held, available, total: held + available };
+}
+
+export async function settlementRecoveryAllocatedForPayment(
+  db: AppDatabase,
+  input: { paymentId: string; ownerType: PayoutRecipientType; ownerId: string },
+): Promise<number> {
+  const row = await db.queryOne<{ amount: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS amount FROM settlement_recovery_allocations
+     WHERE recovery_payment_id = $1 AND owner_type = $2 AND owner_id = $3`,
+    [input.paymentId, input.ownerType, input.ownerId],
+  );
+  return row?.amount ?? 0;
+}
+
+export async function settlementNegativeBalance(
+  db: AppDatabase,
+  input: { ownerType: PayoutRecipientType; ownerId: string; currency: Currency },
+): Promise<SettlementNegativeBalance> {
+  const row = await db.queryOne<{ amount: number }>(
+    `SELECT amount FROM settlement_negative_balances
+     WHERE owner_type = $1 AND owner_id = $2 AND currency = $3`,
+    [input.ownerType, input.ownerId, input.currency],
+  );
+  return { ...input, amount: row?.amount ?? 0 };
+}
+
+export async function platformClearingBalance(db: AppDatabase, currency: Currency): Promise<number> {
+  const row = await db.queryOne<{ balance: number }>(
+    `SELECT COALESCE(SUM(CASE WHEN e.direction = 'debit' THEN e.amount ELSE -e.amount END), 0) AS balance
+     FROM financial_journal_entries e
+     INNER JOIN financial_accounts a ON a.id = e.account_id
+     WHERE a.owner_type = 'platform' AND a.owner_id = 'neo' AND a.account_code = 'psp_clearing' AND a.currency = $1`,
+    [currency],
+  );
+  return row?.balance ?? 0;
+}
+
+export async function postSettlementReserve(
+  db: AppDatabase,
+  input: {
+    paymentId: string;
+    orderId: string;
+    providerCaseReference: string;
+    currency: Currency;
+    merchantId: string;
+    creatorId?: string;
+    owners: Pick<SettlementAdjustmentOwners, "merchant" | "creator">;
+    reason: string;
+    occurredAt: string;
+  },
+): Promise<void> {
+  for (const owner of (["merchant", "creator"] as const)) {
+    const amount = input.owners[owner];
+    const ownerId = owner === "merchant" ? input.merchantId : input.creatorId;
+    if (amount === 0) continue;
+    if (!ownerId) throw new Error("Creator reserve requires the original creator owner.");
+    const existing = await db.queryOne<{ status: string }>(
+      "SELECT status FROM settlement_reserve_lots WHERE provider_case_reference = $1 AND owner_type = $2 AND owner_id = $3",
+      [input.providerCaseReference, owner, ownerId],
+    );
+    if (existing) {
+      if (existing.status !== "active") throw new Error("A terminal reserve lot cannot be reopened.");
+      continue;
+    }
+    const balance = await recipientSettlementBalance(db, { paymentId: input.paymentId, recipientType: owner, recipientId: ownerId, currency: input.currency });
+    const reservedFromAvailable = Math.min(amount, balance.available);
+    const journal = await postJournalTransaction(db, {
+      transactionType: "settlement_reserve",
+      sourceType: "payment",
+      sourceId: input.paymentId,
+      sourceEventId: `${input.providerCaseReference}:${owner}:reserve`,
+      idempotencyKey: `reserve:${input.providerCaseReference}:${owner}:${ownerId}`,
+      policyVersion: ACTIVE_SETTLEMENT_POLICY_VERSION,
+      currency: input.currency,
+      description: `Reserve ${owner} settlement for ${input.providerCaseReference}.`,
+      occurredAt: input.occurredAt,
+      entries: reservedFromAvailable === 0 ? [] : [
+        entry(recipientAccount(owner, ownerId, "available", input.currency), "debit", reservedFromAvailable, "Freeze available settlement during adjustment review."),
+        entry(recipientAccount(owner, ownerId, "held", input.currency), "credit", reservedFromAvailable, "Move disputed settlement into held balance."),
+      ],
+    });
+    await db.execute(
+      `INSERT INTO settlement_reserve_lots
+       (id, payment_id, order_id, provider_case_reference, owner_type, owner_id, amount, reserved_from_available,
+        currency, status, reason, created_at, released_at, consumed_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10, $11, NULL, NULL, $12)
+       ON CONFLICT DO NOTHING`,
+      [randomUUID(), input.paymentId, input.orderId, input.providerCaseReference, owner, ownerId, amount,
+        reservedFromAvailable, input.currency, input.reason, input.occurredAt, input.occurredAt],
+    );
+    void journal;
+  }
+}
+
+export async function releaseSettlementReserve(
+  db: AppDatabase,
+  input: { providerCaseReference: string; occurredAt: string },
+): Promise<void> {
+  const lots = await db.query<{
+    id: string; payment_id: string; owner_type: PayoutRecipientType; owner_id: string; currency: Currency; reserved_from_available: number; status: string;
+  }>("SELECT * FROM settlement_reserve_lots WHERE provider_case_reference = $1 ORDER BY created_at, id", [input.providerCaseReference]);
+  for (const lot of lots) {
+    if (lot.status === "released") continue;
+    if (lot.status !== "active") throw new Error("Consumed reserve lots cannot be released.");
+    await postJournalTransaction(db, {
+      transactionType: "settlement_reserve_release",
+      sourceType: "payment",
+      sourceId: lot.payment_id,
+      sourceEventId: `${input.providerCaseReference}:${lot.owner_type}:release`,
+      idempotencyKey: `reserve:${input.providerCaseReference}:${lot.owner_type}:${lot.owner_id}:release`,
+      policyVersion: ACTIVE_SETTLEMENT_POLICY_VERSION,
+      currency: lot.currency,
+      description: `Release settlement reserve ${input.providerCaseReference}.`,
+      occurredAt: input.occurredAt,
+      entries: lot.reserved_from_available === 0 ? [] : [
+        entry(recipientAccount(lot.owner_type, lot.owner_id, "held", lot.currency), "debit", lot.reserved_from_available, "Release held adjustment reserve."),
+        entry(recipientAccount(lot.owner_type, lot.owner_id, "available", lot.currency), "credit", lot.reserved_from_available, "Restore eligible settlement after case resolution."),
+      ],
+    });
+    await db.execute("UPDATE settlement_reserve_lots SET status = 'released', released_at = $1, updated_at = $2 WHERE id = $3 AND status = 'active'", [input.occurredAt, input.occurredAt, lot.id]);
+  }
+}
+
+export async function postPaymentAdjustmentLedger(
+  db: AppDatabase,
+  input: {
+    paymentId: string;
+    order: OrderRecord;
+    currency: Currency;
+    owners: SettlementAdjustmentOwners;
+    adjustmentType: "refund" | "reversal" | "chargeback";
+    sourceEventId: string;
+    providerCaseReference: string;
+    occurredAt: string;
+    creatorId?: string;
+  },
+): Promise<{ transaction: FinancialJournalTransaction; negativeBalances: SettlementNegativeBalance[] }> {
+  const amount = Object.values(input.owners).reduce((sum, value) => sum + value, 0);
+  assertPositiveMinorUnits(amount, "Payment adjustment amount");
+  const entries: EntryInput[] = [];
+  const shortages: Array<{ ownerType: PayoutRecipientType; ownerId: string; amount: number }> = [];
+  for (const ownerType of (["merchant", "creator"] as const)) {
+    const ownerAmount = input.owners[ownerType];
+    if (ownerAmount === 0) continue;
+    const ownerId = ownerType === "merchant" ? input.order.merchantId : input.creatorId;
+    if (!ownerId) throw new Error("Creator adjustment requires the original creator owner.");
+    const balance = await recipientSettlementBalance(db, { paymentId: input.paymentId, recipientType: ownerType, recipientId: ownerId, currency: input.currency });
+    const held = Math.min(ownerAmount, balance.held);
+    const available = Math.min(ownerAmount - held, balance.available);
+    const shortage = ownerAmount - held - available;
+    entries.push(entry(recipientAccount(ownerType, ownerId, "held", input.currency), "debit", held, `Reverse held ${ownerType} ownership.`));
+    entries.push(entry(recipientAccount(ownerType, ownerId, "available", input.currency), "debit", available, `Reverse available ${ownerType} ownership.`));
+    if (shortage > 0) {
+      entries.push(entry(recoveryAccount(ownerType, ownerId, input.currency), "debit", shortage, `Record paid ${ownerType} loss for future recovery.`));
+      shortages.push({ ownerType, ownerId, amount: shortage });
+    }
+  }
+  entries.push(entry(platformAccount("courier_payable", "liability", "credit", input.currency), "debit", input.owners.courier, "Reverse original courier allocation."));
+  entries.push(entry(platformAccount("neo_service_revenue", "revenue", "credit", input.currency), "debit", input.owners.neo, "Reverse original Neo allocation."));
+  entries.push(entry(platformAccount("psp_clearing", "asset", "debit", input.currency), "credit", amount, "Record provider refund, reversal, or chargeback."));
+  const transaction = await postJournalTransaction(db, {
+    transactionType: `payment_${input.adjustmentType}`,
+    sourceType: "payment",
+    sourceId: input.paymentId,
+    sourceEventId: input.sourceEventId,
+    idempotencyKey: `payment-adjustment:${input.sourceEventId}`,
+    policyVersion: ACTIVE_SETTLEMENT_POLICY_VERSION,
+    currency: input.currency,
+    description: `${input.adjustmentType} ${input.providerCaseReference} against original payment allocation.`,
+    occurredAt: input.occurredAt,
+    entries,
+  });
+  const now = new Date().toISOString();
+  for (const shortage of shortages) {
+    await db.execute(
+      `INSERT INTO settlement_negative_balances (owner_type, owner_id, currency, amount, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (owner_type, owner_id, currency) DO UPDATE SET amount = settlement_negative_balances.amount + excluded.amount, updated_at = excluded.updated_at`,
+      [shortage.ownerType, shortage.ownerId, input.currency, shortage.amount, now, now],
+    );
+  }
+  await db.execute("UPDATE settlement_reserve_lots SET status = 'consumed', consumed_at = $1, updated_at = $2 WHERE provider_case_reference = $3 AND status = 'active'", [input.occurredAt, now, input.providerCaseReference]);
+  return {
+    transaction,
+    negativeBalances: await Promise.all(shortages.map(async (shortage) => await settlementNegativeBalance(db, { ownerType: shortage.ownerType, ownerId: shortage.ownerId, currency: input.currency }))),
+  };
+}
+
+export async function postPayoutTransferJournal(
+  db: AppDatabase,
+  input: {
+    attemptId: string;
+    paymentId: string;
+    recipientType: PayoutRecipientType;
+    recipientId: string;
+    amount: number;
+    currency: Currency;
+    occurredAt: string;
+  },
+): Promise<FinancialJournalTransaction> {
+  return await postJournalTransaction(db, {
+    transactionType: "payout_transfer",
+    sourceType: "payment",
+    sourceId: input.paymentId,
+    sourceEventId: `payout-transfer:${input.attemptId}:confirmed`,
+    idempotencyKey: `payout-transfer:${input.attemptId}:journal`,
+    policyVersion: ACTIVE_SETTLEMENT_POLICY_VERSION,
+    currency: input.currency,
+    description: `Confirmed ${input.recipientType} payout transfer ${input.attemptId}.`,
+    occurredAt: input.occurredAt,
+    entries: [
+      entry(recipientAccount(input.recipientType, input.recipientId, "available", input.currency), "debit", input.amount, "Consume funded recipient payout balance."),
+      entry(platformAccount("psp_clearing", "asset", "debit", input.currency), "credit", input.amount, "Record provider payout from clearing balance."),
+    ],
+  });
+}
+
+export async function backfillConfirmedPaymentLedger(db: AppDatabase): Promise<{ processed: number; posted: number }> {
+  const rows = await db.query<{ id: string; order_id: string; amount: number; currency: Currency; confirmed_at: string | null }>(
+    `SELECT id, order_id, amount, currency, confirmed_at
+     FROM payments
+     WHERE status = 'confirmed'
+     ORDER BY confirmed_at ASC, created_at ASC, id ASC`,
+  );
+  let posted = 0;
+  for (const row of rows) {
+    const before = await db.queryOne<{ id: string }>(
+      "SELECT id FROM financial_journal_transactions WHERE idempotency_key = $1",
+      [`payment:${row.id}:capture-allocation`],
+    );
+    const order = await getOrder(db, row.order_id);
+    await ensurePaymentSettlement(db, {
+      order,
+      payment: { id: row.id, amount: row.amount, currency: row.currency, confirmedAt: row.confirmed_at ?? undefined },
+      releaseState: order.status === "completed" ? "releasable" : "held",
+    });
+    if (!before) posted += 1;
+  }
+  return { processed: rows.length, posted };
+}
+
+export function calculateCreatorCommission(
+  campaign: Pick<CampaignRecord, "commissionType" | "commissionValue" | "productIds">,
+  order: { items: Array<Pick<OrderItemRecord, "productId" | "priceSnapshot" | "quantity">> },
+): number {
+  const productIds = new Set(campaign.productIds);
+  const commissionableSubtotal = order.items.reduce(
+    (sum, item) => sum + (productIds.has(item.productId) ? item.priceSnapshot * item.quantity : 0),
+    0,
+  );
+  if (commissionableSubtotal <= 0) throw new Error("Order does not contain a commissionable campaign product.");
+  return campaign.commissionType === "fixed"
+    ? campaign.commissionValue
+    : percentageOfMinorUnits(commissionableSubtotal, campaign.commissionValue);
+}
+
+async function settlementForOrder(
+  db: AppDatabase,
+  order: OrderRecord,
+  payment: SettlementPayment,
+  releaseState: SettlementReleaseState,
+): Promise<{ allocation: SettlementAllocation; creatorId?: string }> {
+  let creatorId: string | undefined;
+  let creatorCommission = 0;
+  if (order.attributionId) {
+    const link = await getAffiliateLink(db, order.attributionId);
+    const campaign = await getAffiliateCampaign(db, link.campaignId);
+    creatorId = link.creatorId;
+    creatorCommission = calculateCreatorCommission(campaign, order);
+  }
+  return {
+    creatorId,
+    allocation: allocateSettlement({
+      policyVersion: ACTIVE_SETTLEMENT_POLICY_VERSION,
+      order,
+      capturedAmount: payment.amount,
+      creatorCommission,
+    pspCharge: payment.providerFee,
+      taxAmount: 0,
+      releaseState,
+    }),
+  };
+}
+
+function captureEntries(order: OrderRecord, allocation: SettlementAllocation, creatorId: string | undefined): EntryInput[] {
+  if (allocation.capturedOwners.creator > 0 && !creatorId) throw new Error("Creator allocation requires a creator owner.");
+  return [
+    entry(platformAccount("psp_clearing", "asset", "debit", allocation.currency), "debit", allocation.capturedAmount, "Provider-funded captured amount."),
+    entry(recipientAccount("merchant", order.merchantId, "held", allocation.currency), "credit", allocation.capturedOwners.merchant, "Merchant merchandise proceeds held until release."),
+    entry(recipientAccount("creator", creatorId ?? "unattributed", "held", allocation.currency), "credit", allocation.capturedOwners.creator, "Creator commission held until release."),
+    entry(platformAccount("courier_payable", "liability", "credit", allocation.currency), "credit", allocation.capturedOwners.courier, "Courier delivery payable."),
+    entry(platformAccount("neo_service_revenue", "revenue", "credit", allocation.currency), "credit", allocation.capturedOwners.neo, "Neo service revenue."),
+  ];
+}
+
+function payableReleaseEntries(order: OrderRecord, allocation: SettlementAllocation, creatorId: string | undefined): EntryInput[] {
+  return [
+    entry(recipientAccount("merchant", order.merchantId, "held", allocation.currency), "debit", allocation.netOwners.merchant, "Release merchant held proceeds."),
+    entry(recipientAccount("merchant", order.merchantId, "available", allocation.currency), "credit", allocation.netOwners.merchant, "Fund merchant available payout balance."),
+    entry(recipientAccount("creator", creatorId ?? "unattributed", "held", allocation.currency), "debit", allocation.netOwners.creator, "Release creator held commission."),
+    entry(recipientAccount("creator", creatorId ?? "unattributed", "available", allocation.currency), "credit", allocation.netOwners.creator, "Fund creator available payout balance."),
+  ];
+}
+
+function entry(account: AccountInput, direction: JournalDirection, amount: number, memo: string): EntryInput {
+  return { account, direction, amount, memo };
+}
+
+function platformAccount(accountCode: string, accountClass: FinancialAccountClass, normalSide: JournalDirection, currency: Currency): AccountInput {
+  return { ownerType: "platform", ownerId: "neo", accountCode, accountClass, normalSide, currency };
+}
+
+function recipientAccount(recipientType: PayoutRecipientType, recipientId: string, state: "held" | "available", currency: Currency): AccountInput {
+  return {
+    ownerType: recipientType,
+    ownerId: recipientId,
+    accountCode: `${recipientType}_payable_${state}`,
+    accountClass: "liability",
+    normalSide: "credit",
+    currency,
+  };
+}
+
+function recoveryAccount(recipientType: PayoutRecipientType, recipientId: string, currency: Currency): AccountInput {
+  return {
+    ownerType: recipientType,
+    ownerId: recipientId,
+    accountCode: `${recipientType}_recovery_receivable`,
+    accountClass: "asset",
+    normalSide: "debit",
+    currency,
+  };
+}
+
+async function applyOutstandingSettlementRecovery(
+  db: AppDatabase,
+  input: { paymentId: string; currency: Currency; merchantId: string; creatorId?: string },
+): Promise<void> {
+  for (const ownerType of (["merchant", "creator"] as const)) {
+    const ownerId = ownerType === "merchant" ? input.merchantId : input.creatorId;
+    if (!ownerId) continue;
+    await db.transaction(async (transaction) => {
+      const existing = await transaction.queryOne<{ id: string }>(
+        `SELECT id FROM settlement_recovery_allocations
+         WHERE owner_type = $1 AND owner_id = $2 AND recovery_payment_id = $3`,
+        [ownerType, ownerId, input.paymentId],
+      );
+      if (existing) return;
+      const negative = await settlementNegativeBalance(transaction, { ownerType, ownerId, currency: input.currency });
+      if (negative.amount === 0) return;
+      const balance = await recipientSettlementBalance(transaction, { paymentId: input.paymentId, recipientType: ownerType, recipientId: ownerId, currency: input.currency });
+      const amount = Math.min(negative.amount, balance.held);
+      if (amount === 0) return;
+      const source = await transaction.queryOne<{ source_id: string }>(
+        `SELECT t.source_id
+         FROM financial_journal_transactions t
+         INNER JOIN financial_journal_entries e ON e.journal_transaction_id = t.id
+         INNER JOIN financial_accounts a ON a.id = e.account_id
+         WHERE t.transaction_type IN ('payment_refund', 'payment_reversal', 'payment_chargeback')
+           AND a.owner_type = $1 AND a.owner_id = $2 AND a.account_code = $3 AND e.direction = 'debit'
+         ORDER BY t.occurred_at ASC, t.id ASC LIMIT 1`,
+        [ownerType, ownerId, `${ownerType}_recovery_receivable`],
+      );
+      if (!source) throw new Error("Negative balance has no immutable source adjustment.");
+      const now = new Date().toISOString();
+      const claimed = await transaction.execute(
+        `UPDATE settlement_negative_balances SET amount = amount - $1, updated_at = $2
+         WHERE owner_type = $3 AND owner_id = $4 AND currency = $5 AND amount >= $1`,
+        [amount, now, ownerType, ownerId, input.currency],
+      );
+      if (claimed.changes !== 1) return;
+      const journal = await postJournalTransaction(transaction, {
+        transactionType: "negative_balance_recovery",
+        sourceType: "payment",
+        sourceId: input.paymentId,
+        sourceEventId: `payment:${input.paymentId}:${ownerType}:negative-recovery`,
+        idempotencyKey: `payment:${input.paymentId}:${ownerType}:negative-recovery`,
+        policyVersion: ACTIVE_SETTLEMENT_POLICY_VERSION,
+        currency: input.currency,
+        description: `Offset ${ownerType} negative balance from new settlement.`,
+        occurredAt: now,
+        entries: [
+          entry(recipientAccount(ownerType, ownerId, "held", input.currency), "debit", amount, "Apply new held proceeds to prior paid loss."),
+          entry(recoveryAccount(ownerType, ownerId, input.currency), "credit", amount, "Reduce outstanding settlement recovery receivable."),
+        ],
+      });
+      await transaction.execute(
+        `INSERT INTO settlement_recovery_allocations
+         (id, owner_type, owner_id, currency, negative_source_payment_id, recovery_payment_id, amount, journal_transaction_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT DO NOTHING`,
+        [randomUUID(), ownerType, ownerId, input.currency, source.source_id, input.paymentId, amount, journal.id, now],
+      );
+    });
+  }
+}
+
+async function ensureFinancialAccount(db: AppDatabase, input: AccountInput, now: string): Promise<FinancialAccount> {
+  await db.execute(
+    `INSERT INTO financial_accounts (
+      id, owner_type, owner_id, account_code, account_class, normal_side, currency, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    ON CONFLICT (owner_type, owner_id, account_code, currency) DO NOTHING`,
+    [randomUUID(), input.ownerType, required(input.ownerId, "Financial account owner"), required(input.accountCode, "Financial account code"), input.accountClass, input.normalSide, input.currency, now],
+  );
+  const row = await db.queryOne<AccountRow>(
+    `SELECT * FROM financial_accounts
+     WHERE owner_type = $1 AND owner_id = $2 AND account_code = $3 AND currency = $4`,
+    [input.ownerType, input.ownerId, input.accountCode, input.currency],
+  );
+  if (!row) throw new Error("Financial account was not persisted.");
+  if (row.account_class !== input.accountClass || row.normal_side !== input.normalSide) {
+    throw new Error("Financial account identity conflicts with its immutable classification.");
+  }
+  return mapAccount(row);
+}
+
+async function journalTransactionByIdentity(
+  db: AppDatabase,
+  idempotencyKey: string,
+  sourceType: string,
+  sourceEventId: string,
+  transactionType: string,
+): Promise<FinancialJournalTransaction | undefined> {
+  const row = await db.queryOne<TransactionRow>(
+    `SELECT * FROM financial_journal_transactions
+     WHERE idempotency_key = $1 OR (source_type = $2 AND source_event_id = $3 AND transaction_type = $4)
+     ORDER BY CASE WHEN idempotency_key = $1 THEN 0 ELSE 1 END
+     LIMIT 1`,
+    [idempotencyKey, sourceType, sourceEventId, transactionType],
+  );
+  return row ? await mapJournalTransaction(db, row) : undefined;
+}
+
+async function mapJournalTransaction(db: AppDatabase, row: TransactionRow): Promise<FinancialJournalTransaction> {
+  const entries = (await db.query<EntryRow>(
+    `SELECT financial_journal_entries.*,
+            financial_accounts.owner_type, financial_accounts.owner_id, financial_accounts.account_code,
+            financial_accounts.account_class, financial_accounts.normal_side, financial_accounts.currency,
+            financial_accounts.created_at AS account_created_at
+     FROM financial_journal_entries
+     INNER JOIN financial_accounts ON financial_accounts.id = financial_journal_entries.account_id
+     WHERE financial_journal_entries.journal_transaction_id = $1
+     ORDER BY financial_journal_entries.entry_index ASC`,
+    [row.id],
+  )).map(mapEntry);
+  return {
+    id: row.id,
+    transactionType: row.transaction_type,
+    sourceType: row.source_type,
+    sourceId: row.source_id,
+    sourceEventId: row.source_event_id,
+    idempotencyKey: row.idempotency_key,
+    policyVersion: row.policy_version,
+    currency: row.currency,
+    debitTotal: row.debit_total,
+    creditTotal: row.credit_total,
+    reversalOfTransactionId: row.reversal_of_transaction_id ?? undefined,
+    description: row.description,
+    occurredAt: row.occurred_at,
+    createdAt: row.created_at,
+    entries,
+  };
+}
+
+function assertEquivalentJournal(
+  existing: FinancialJournalTransaction,
+  input: Parameters<typeof postJournalTransaction>[1],
+  entries: EntryInput[],
+  debitTotal: number,
+  creditTotal: number,
+): void {
+  const sameHeader = existing.transactionType === input.transactionType
+    && existing.sourceType === input.sourceType
+    && existing.sourceId === input.sourceId
+    && existing.policyVersion === input.policyVersion
+    && existing.currency === input.currency
+    && existing.debitTotal === debitTotal
+    && existing.creditTotal === creditTotal
+    && existing.reversalOfTransactionId === input.reversalOfTransactionId;
+  const expectedEntries = entries.map((entry) => comparableEntry(entry.account, entry.direction, entry.amount));
+  const actualEntries = existing.entries.map((entry) => comparableEntry(accountInput(entry.account), entry.direction, entry.amount));
+  if (!sameHeader || JSON.stringify(actualEntries) !== JSON.stringify(expectedEntries)) {
+    throw new Error("Financial journal idempotency key or source event was reused with a different posting.");
+  }
+}
+
+function mapEntry(row: EntryRow): FinancialJournalEntry {
+  return {
+    id: row.id,
+    journalTransactionId: row.journal_transaction_id,
+    account: mapAccount({
+      id: row.account_id,
+      owner_type: row.owner_type,
+      owner_id: row.owner_id,
+      account_code: row.account_code,
+      account_class: row.account_class,
+      normal_side: row.normal_side,
+      currency: row.currency,
+      created_at: row.account_created_at,
+    }),
+    entryIndex: row.entry_index,
+    direction: row.direction,
+    amount: row.amount,
+    memo: row.memo,
+    createdAt: row.created_at,
+  };
+}
+
+function mapAccount(row: AccountRow): FinancialAccount {
+  return {
+    id: row.id,
+    ownerType: row.owner_type,
+    ownerId: row.owner_id,
+    accountCode: row.account_code,
+    accountClass: row.account_class,
+    normalSide: row.normal_side,
+    currency: row.currency,
+    createdAt: row.created_at,
+  };
+}
+
+function accountInput(account: FinancialAccount): AccountInput {
+  return {
+    ownerType: account.ownerType,
+    ownerId: account.ownerId,
+    accountCode: account.accountCode,
+    accountClass: account.accountClass,
+    normalSide: account.normalSide,
+    currency: account.currency,
+  };
+}
+
+function comparableEntry(account: AccountInput, direction: JournalDirection, amount: number) {
+  return { ownerType: account.ownerType, ownerId: account.ownerId, accountCode: account.accountCode, accountClass: account.accountClass, normalSide: account.normalSide, currency: account.currency, direction, amount };
+}
+
+function sumEntries(entries: EntryInput[], direction: JournalDirection): number {
+  const total = entries.reduce((sum, entry) => sum + (entry.direction === direction ? entry.amount : 0), 0);
+  if (!Number.isSafeInteger(total)) throw new Error("Financial journal total exceeds safe integer minor units.");
+  return total;
+}
+
+function assertPositiveMinorUnits(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${label} must be a positive integer in minor units.`);
+}
+
+function assertNonNegativeBalance(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${label} cannot be negative.`);
+}
+
+function required(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error(`${label} is required.`);
+  return trimmed;
+}

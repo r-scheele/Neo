@@ -1,0 +1,96 @@
+/**
+ * Shared HTTP access for map, routing and amenity providers.
+ *
+ * Every provider is called with a stable, identifying User-Agent. The OSM
+ * routing and tile services require it, and a generic library User-Agent gets
+ * traffic blocked.
+ */
+
+export type HomesProviderFetchOutcome =
+  | { ok: true; status: number; body: unknown }
+  | { ok: false; kind: "network" | "http" | "parse"; message: string; status?: number };
+
+export type HomesProviderHttpOptions = {
+  userAgent: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+};
+
+const DEFAULT_TIMEOUT_MS = 8_000;
+let publicRoutingNextRequestAt = 0;
+
+
+export async function homesProviderFetchJson(
+  url: string,
+  init: RequestInit | undefined,
+  options: HomesProviderHttpOptions,
+): Promise<HomesProviderFetchOutcome> {
+  // The community routing host permits at most one request per second.
+  if (new URL(url).hostname === "routing.openstreetmap.de") {
+    const waitMs = Math.max(0, publicRoutingNextRequestAt - Date.now());
+    if (waitMs > 8000) return { ok: false, kind: "network", message: "The route service is busy. Try again shortly." };
+    publicRoutingNextRequestAt = Date.now() + waitMs + 1100;
+    if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  try {
+    const response = await fetchImpl(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        "user-agent": options.userAgent,
+        accept: "application/json",
+        ...(init?.headers as Record<string, string> | undefined),
+      },
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      return { ok: false, kind: "http", status: response.status, message: `Provider responded with ${response.status}.` };
+    }
+    try {
+      const body: unknown = JSON.parse(text);
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Invalid provider response");
+      return { ok: true, status: response.status, body };
+    } catch {
+      return { ok: false, kind: "parse", status: response.status, message: "Provider returned a response that was not JSON." };
+    }
+  } catch (error) {
+    const aborted = error instanceof Error && (error.name === "AbortError" || /abort/i.test(error.message));
+    return {
+      ok: false,
+      kind: "network",
+      message: aborted ? "The provider did not respond in time." : "The provider could not be reached.",
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function homesProviderFetchBuffer(
+  url: string,
+  init: RequestInit | undefined,
+  options: HomesProviderHttpOptions,
+): Promise<{ ok: true; status: number; body: Buffer; contentType: string } | { ok: false; message: string }> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  try {
+    const response = await fetchImpl(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        "user-agent": options.userAgent,
+        ...(init?.headers as Record<string, string> | undefined),
+      },
+    });
+    if (!response.ok) return { ok: false, message: `Tile provider responded with ${response.status}.` };
+    const body = Buffer.from(await response.arrayBuffer());
+    return { ok: true, status: response.status, body, contentType: response.headers.get("content-type") ?? "image/png" };
+  } catch {
+    return { ok: false, message: "The tile provider could not be reached." };
+  } finally {
+    clearTimeout(timeout);
+  }
+}

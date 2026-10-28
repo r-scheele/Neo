@@ -1,0 +1,66 @@
+# Local runbook
+
+## Backend (port 9090)
+
+Run from `services/neo-api`. The database is PostgreSQL on `127.0.0.1:5549`
+(user `neo`, password `neo`). `neo_homes_mobile_dev` holds the canonical local records;
+`neo_test` holds disposable per-run test schemas.
+
+```bash
+cd services/neo-api
+APP_ENV=local PROCESS_ROLE=web PORT=9090 HOST=127.0.0.1 \
+DATABASE_URL=postgresql://neo:neo@127.0.0.1:5549/neo_homes_mobile_dev \
+MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
+MOCK_IDENTITY_PROVIDER=true MOCK_LOGISTICS_PROVIDER=true \
+HOMES_ENABLED=true HOMES_SUPPLY_ENABLED=true HOMES_DEMAND_ENABLED=true \
+HOMES_MATCHING_ENABLED=true HOMES_URGENCY_ACCESS_ENABLED=true \
+HOMES_CLOSED_BETA_ENABLED=true HOMES_OPEN_BETA_ENABLED=true \
+HOMES_ACCESS_SANDBOX_SECRET=local-sandbox-secret \
+WHATSAPP_NUMBER_ROUTES='[{"routeId":"commerce-primary","businessAccountId":"waba-commerce","phoneNumberId":"phone-commerce","displayPhoneNumber":"+2348012345678","tenantId":"neo","domain":"commerce","environment":"local","eventContractVersion":"neo-commerce-provider-events-v1","turnContractVersion":"neo-commerce-whatsapp-turn-v1","credentialProfileId":"commerce-meta-primary","credentialVersion":"commerce-meta-2026-08-a","featureProfileId":"commerce-whatsapp-primary","templateProfileId":"commerce-templates-primary","flowProfileId":"commerce-flows-primary","evidenceProfileId":"commerce-release-primary","enabled":true},{"routeId":"homes-primary","businessAccountId":"waba-homes","phoneNumberId":"phone-homes","displayPhoneNumber":"+2348098765432","tenantId":"neo-homes","domain":"homes","environment":"local","eventContractVersion":"neo-homes-provider-events-v1","turnContractVersion":"neo-homes-whatsapp-turn-v1","credentialProfileId":"homes-meta-primary","credentialVersion":"homes-meta-2026-10-a","featureProfileId":"homes-whatsapp-primary","templateProfileId":"homes-templates-primary","flowProfileId":"homes-flows-primary","evidenceProfileId":"homes-release-primary","enabled":true}]' \
+npm run dev
+```
+
+`HOMES_ACCESS_SANDBOX_SECRET` only takes effect when `APP_ENV=local` and
+`MOCK_PAYMENT_PROVIDER=true`. Without a provider the checkout stays pending with
+`provider_unavailable` and the app says so; it never fakes a purchase.
+
+## Mobile app (Metro on 8090)
+
+```bash
+cd apps/homes-mobile
+EXPO_PUBLIC_HOMES_API_URL=http://127.0.0.1:9090 \
+EXPO_PUBLIC_LOCAL_API_URL=http://127.0.0.1:9090 \
+npx expo start --port 8090 --host lan
+```
+
+Open `exp://127.0.0.1:8090` in Expo Go on the iPhone simulator.
+`EXPO_PUBLIC_HOMES_API_URL` must point at the backend, not at Metro.
+
+## Sign-in for local QA
+
+The mock WhatsApp provider returns the verification code in the challenge
+response, and the sign-in screen fills it automatically. Use a canonical number
+that exists in the database; the local demo participant is `0800 000 0071`.
+
+## Sandbox payment callback (local only)
+
+The sandbox provider signs callbacks with `HOMES_ACCESS_SANDBOX_SECRET` over the
+JSON body. A local callback is:
+
+```bash
+CID=<checkout id>
+BODY='{"eventId":"sandbox-'"$CID"'","type":"payment_confirmed","checkoutReference":"'"$CID"'","providerReference":"sandbox_'"${CID//-/}"'","amountMinorUnits":150000,"currency":"NGN","occurredAt":"2026-10-26T10:05:00.000Z"}'
+SIG=$(printf %s "$BODY" | openssl dgst -sha256 -hmac local-sandbox-secret -hex | sed 's/^.* //')
+curl -s -X POST http://127.0.0.1:9090/api/homes/access-passes/webhook \
+  -H "content-type: application/json" -H "x-homes-access-signature: $SIG" -d "$BODY"
+```
+
+Then refresh the checkout screen in the app and tap Activate.
+
+## Database facts
+
+- Migrations run automatically at server start and live in `services/neo-api/db/migrations`.
+- `100_homes_alert_priority.sql` adds `outbox_commands.priority` (default 100) so a paid
+  priority-10 alert can be claimed before standard work.
+- Test runs create a fresh `neo_test_<uuid>` schema per database handle and never write to
+  `neo_homes_mobile_dev`.

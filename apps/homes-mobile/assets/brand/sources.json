@@ -1,0 +1,23 @@
+{
+  "assets": [
+    {
+      "file": "neo-logo.png",
+      "source": "/Users/Abdul/Desktop/code/neo-app/assets/brand/neo/neo-logo.png",
+      "use": "Full original Neo logo on dark onboarding and splash surfaces."
+    },
+    {
+      "file": "neo-mark.png",
+      "source": "/Users/Abdul/Desktop/code/neo-app/assets/brand/neo/neo-mark.png",
+      "use": "Original Neo mark alone in light headers and app icons."
+    },
+    {
+      "file": "apartment-interior.jpg",
+      "photographer": "Max Vakhtbovych",
+      "source": "https://www.pexels.com/photo/interior-of-modern-apartment-living-room-6588599/",
+      "download": "https://images.pexels.com/photos/6588599/pexels-photo-6588599.jpeg?auto=compress&cs=tinysrgb&w=1200",
+      "license": "https://www.pexels.com/license/",
+      "checked": "2026-10-21",
+      "use": "Illustrative onboarding or home banner only, never actual listing media. No location, availability, inspection or endorsement is asserted."
+    }
+  ]
+}

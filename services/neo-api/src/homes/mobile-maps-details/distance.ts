@@ -1,0 +1,282 @@
+import type { AppDatabase } from "../../shared/db";
+import { recordHomesTravelEvidence } from "../homes-matching";
+import { homesSafeViewportFor } from "./location";
+import { homesGreatCircleDistanceKm } from "./geo";
+import { homesCachedRoute, homesCoordinateKey, homesStoreRoute } from "./providers/cache";
+import type {
+  HomesDistanceComparisonSummary,
+  HomesRouteDistanceEstimate,
+  HomesRoutingProviderAdapter,
+  HomesStraightLineDistanceSummary,
+  HomesTravelMode,
+} from "./types";
+
+export const HOMES_TRAVEL_MODES: readonly HomesTravelMode[] = ["driving", "walking", "transit"];
+
+export type HomesMatchLocationContext = {
+  distanceBasis?: "public_area" | "property";
+  tenantId: string;
+  listingId: string;
+  subscriptionId: string;
+  listingLatitude?: number;
+  listingLongitude?: number;
+  searchLatitude?: number;
+  searchLongitude?: number;
+  listingAreaLabel?: string;
+  maxDistanceKm?: number;
+  desiredTravelMinutes?: number;
+  travelMode?: HomesTravelMode;
+};
+
+/** All pre-consent observations use one fixed public point, never the hidden property. */
+export function homesClientDistanceContext(context: HomesMatchLocationContext, precisionAuthorized = false): HomesMatchLocationContext {
+  if (precisionAuthorized) return { ...context, distanceBasis: "property" };
+  if (context.listingLatitude === undefined || context.listingLongitude === undefined) return { ...context, distanceBasis: "public_area" };
+  const viewport = homesSafeViewportFor({ latitude: context.listingLatitude, longitude: context.listingLongitude }, context.listingAreaLabel);
+  return { ...context, listingLatitude: viewport.approximateCenter.latitude, listingLongitude: viewport.approximateCenter.longitude, distanceBasis: "public_area" };
+}
+
+/**
+ * Straight-line distance between the seeker's private reference and the
+ * property. It is a great-circle measurement on a sphere, so it is reported
+ * with `evidenceType: "great_circle"` and is never presented as a road,
+ * walking or transit distance.
+ */
+export function homesStraightLineSummary(context: HomesMatchLocationContext): HomesStraightLineDistanceSummary {
+  const maxDistanceKm = context.maxDistanceKm ?? null;
+  if (context.searchLatitude === undefined || context.searchLongitude === undefined
+    || context.listingLatitude === undefined || context.listingLongitude === undefined) {
+    return {
+      distanceBasis: context.distanceBasis ?? "property",
+      distanceKm: null,
+      evidenceType: null,
+      withinSearchLimit: null,
+      maxDistanceKm,
+      explanation: "Straight-line distance needs both a reference point and a property point. One of them is missing.",
+    };
+  }
+  const distanceKm = homesGreatCircleDistanceKm(
+    { latitude: context.searchLatitude, longitude: context.searchLongitude },
+    { latitude: context.listingLatitude, longitude: context.listingLongitude },
+  );
+  return {
+    distanceBasis: context.distanceBasis ?? "property",
+    distanceKm,
+    evidenceType: "great_circle",
+    withinSearchLimit: maxDistanceKm === null || context.distanceBasis === "public_area" ? null : distanceKm <= maxDistanceKm,
+    maxDistanceKm,
+    explanation: context.distanceBasis === "public_area" ? "Approximate distance to the public area centre, not the private property pin. The exact measurement stays private for matching." : "Straight-line distance is measured as the crow flies. It is not a driving, walking or transit route.",
+  };
+}
+
+function unavailableEstimate(
+  travelMode: HomesTravelMode,
+  provider: string,
+  attribution: string,
+  reason: string,
+  desiredTravelMinutes: number | null,
+): HomesRouteDistanceEstimate {
+  return {
+    distanceBasis: "property",
+    status: "unavailable",
+    travelMode,
+    provider,
+    attribution,
+    routeDistanceMeters: null,
+    routeDistanceKm: null,
+    durationMinutes: null,
+    observedAt: null,
+    freshUntil: null,
+    evidenceId: null,
+    withinDesiredTravelMinutes: null,
+    desiredTravelMinutes,
+    reason,
+    privacyRedacted: true,
+  };
+}
+
+/**
+ * A real route distance and time from a routing provider.
+ *
+ * The provider is asked for distance and duration only. No geometry is
+ * requested, the provider's own payload is never returned, and the result
+ * carries no coordinate, so a route can never leak where a hidden property is.
+ */
+export async function homesRouteEstimate(context: HomesMatchLocationContext, travelMode: HomesTravelMode, provider: HomesRoutingProviderAdapter | undefined, options: { now?: string; freshnessSeconds?: number } = {}): Promise<HomesRouteDistanceEstimate> {
+  return { ...await privateRouteEstimate(context, travelMode, provider, options), distanceBasis: context.distanceBasis ?? "property" };
+}
+
+async function privateRouteEstimate(
+  context: HomesMatchLocationContext,
+  travelMode: HomesTravelMode,
+  provider: HomesRoutingProviderAdapter | undefined,
+  options: { now?: string; freshnessSeconds?: number } = {},
+): Promise<HomesRouteDistanceEstimate> {
+  const desiredTravelMinutes = context.desiredTravelMinutes ?? null;
+  const attribution = provider?.attribution ?? "No routing provider is configured";
+  if (!provider) {
+    return unavailableEstimate(travelMode, "none", attribution, "No routing provider is configured for this deployment.", desiredTravelMinutes);
+  }
+  if (context.searchLatitude === undefined || context.searchLongitude === undefined
+    || context.listingLatitude === undefined || context.listingLongitude === undefined) {
+    return {
+      ...unavailableEstimate(travelMode, provider.provider, attribution, "A route needs both a reference point and a property point. One of them is missing.", desiredTravelMinutes),
+      status: "missing_coordinates",
+    };
+  }
+  const cacheKey = `${context.tenantId}:${provider.provider}:${travelMode}:${homesCoordinateKey(context.searchLatitude, context.searchLongitude)}:${homesCoordinateKey(context.listingLatitude, context.listingLongitude)}`;
+  const cachedCandidate = homesCachedRoute(cacheKey);
+  const cached = cachedCandidate && Date.parse(cachedCandidate.observedAt) <= Date.parse(options.now ?? new Date().toISOString()) ? cachedCandidate : undefined;
+  const result = cached ?? await provider.computeRoute({
+    originLatitude: context.searchLatitude,
+    originLongitude: context.searchLongitude,
+    destinationLatitude: context.listingLatitude,
+    destinationLongitude: context.listingLongitude,
+    travelMode,
+    ...(options.now ? { now: options.now } : {}),
+  });
+  if (!cached && result.status === "ok") {
+    homesStoreRoute(cacheKey, result, (options.freshnessSeconds ?? 900) * 1000);
+  }
+  if (result.status !== "ok") {
+    return {
+      distanceBasis: context.distanceBasis ?? "property",
+      status: result.status === "provider_error" ? "provider_error" : "unavailable",
+      travelMode,
+      provider: result.provider,
+      attribution: result.attribution,
+      routeDistanceMeters: null,
+      routeDistanceKm: null,
+      durationMinutes: null,
+      observedAt: result.observedAt,
+      freshUntil: result.freshUntil,
+      evidenceId: null,
+      withinDesiredTravelMinutes: null,
+      desiredTravelMinutes,
+      ...(result.reason ? { reason: result.reason } : {}),
+      privacyRedacted: true,
+    };
+  }
+  if (!Number.isFinite(result.distanceMeters) || !Number.isFinite(result.durationSeconds)
+    || (result.distanceMeters ?? -1) < 0 || (result.durationSeconds ?? -1) < 0
+    || !Number.isFinite(Date.parse(result.observedAt)) || !Number.isFinite(Date.parse(result.freshUntil))
+    || Date.parse(result.observedAt) > Date.parse(options.now ?? new Date().toISOString())
+    || Date.parse(result.freshUntil) <= Date.parse(options.now ?? new Date().toISOString())) {
+    return unavailableEstimate(travelMode, result.provider, result.attribution, "The routing provider has no fresh, valid route estimate.", desiredTravelMinutes);
+  }
+  const durationMinutes = result.durationSeconds === undefined ? null : Math.max(1, Math.ceil(result.durationSeconds / 60));
+  return {
+    distanceBasis: context.distanceBasis ?? "property",
+    status: "ok",
+    travelMode,
+    provider: result.provider,
+    attribution: result.attribution,
+    routeDistanceMeters: Math.round(result.distanceMeters ?? 0),
+    routeDistanceKm: Math.round((result.distanceMeters ?? 0) / 10) / 100,
+    durationMinutes,
+    observedAt: result.observedAt,
+    freshUntil: result.freshUntil,
+    evidenceId: null,
+    withinDesiredTravelMinutes: context.distanceBasis !== "public_area" && durationMinutes !== null && desiredTravelMinutes !== null ? durationMinutes <= desiredTravelMinutes : null,
+    desiredTravelMinutes,
+    privacyRedacted: true,
+  };
+}
+
+/**
+ * The straight-line measurement and the provider route for every travel mode,
+ * side by side. The two are never merged: a route distance is not a
+ * straight-line distance and is not labelled as one.
+ */
+export async function homesDistanceComparison(
+  context: HomesMatchLocationContext,
+  provider: HomesRoutingProviderAdapter | undefined,
+  options: { now?: string; freshnessSeconds?: number } = {},
+): Promise<HomesDistanceComparisonSummary> {
+  const routesByMode = {} as Record<HomesTravelMode, HomesRouteDistanceEstimate>;
+  for (const mode of HOMES_TRAVEL_MODES) {
+    routesByMode[mode] = await homesRouteEstimate(context, mode, provider, options);
+  }
+  return {
+    matchId: "",
+    listingId: context.listingId,
+    subscriptionId: context.subscriptionId,
+    straightLine: homesStraightLineSummary(context),
+    routesByMode,
+    activeTravelMode: context.travelMode ?? "driving",
+  };
+}
+
+/**
+ * Records fresh provider travel evidence for a listing and search.
+ *
+ * This is the write side of travel-time matching: the Homes matcher reads
+ * `homes_travel_evidence` when a search asks for a maximum travel time, and
+ * until a provider answer is recorded there is no evidence to match on.
+ */
+export async function homesRefreshTravelEvidence(
+  db: AppDatabase,
+  context: HomesMatchLocationContext,
+  provider: HomesRoutingProviderAdapter | undefined,
+  options: { now?: string; freshnessSeconds?: number } = {},
+): Promise<{ estimate: HomesRouteDistanceEstimate; evidenceId: string | null }> {
+  const travelMode = context.travelMode ?? "driving";
+  const estimate = await homesRouteEstimate({ ...context, travelMode }, travelMode, provider, options);
+  if (estimate.status !== "ok" || estimate.durationMinutes === null || !estimate.observedAt || !estimate.freshUntil) {
+    return { estimate, evidenceId: null };
+  }
+  const evidenceId = await recordHomesTravelEvidence(db, {
+    tenantId: context.tenantId,
+    listingId: context.listingId,
+    subscriptionId: context.subscriptionId,
+    provider: estimate.provider,
+    travelMode,
+    durationMinutes: estimate.durationMinutes,
+    observedAt: estimate.observedAt,
+    freshUntil: estimate.freshUntil,
+    providerReference: `${estimate.provider}:${travelMode}:${estimate.routeDistanceMeters ?? 0}:${estimate.durationMinutes}`,
+    ...(options.now ? { now: options.now } : {}),
+  });
+  return { estimate: { ...estimate, evidenceId }, evidenceId };
+}
+
+/** Prepare real travel evidence before the first time-limited match exists. */
+export async function homesRefreshSearchTravelEvidence(
+  db: AppDatabase,
+  scope: { tenantId: string; participantId: string; subscriptionId: string },
+  providers: { routing?: HomesRoutingProviderAdapter },
+  options: { now?: string; afterListingId?: string } = {},
+): Promise<{ recorded: number; unavailable: number; nextListingId: string | null }> {
+  const now = options.now ?? new Date().toISOString();
+  const search = await db.queryOne<{
+    reference_latitude: string | number | null; reference_longitude: string | number | null;
+    desired_travel_minutes: number | null; travel_mode: HomesTravelMode | null; max_distance_km: string | number | null;
+    status: string; version: number;
+  }>(`SELECT reference_latitude, reference_longitude, desired_travel_minutes, travel_mode, max_distance_km, status, version
+      FROM homes_search_subscriptions WHERE tenant_id = $1 AND participant_id = $2 AND id = $3 AND status <> 'deleted'`,
+    [scope.tenantId, scope.participantId, scope.subscriptionId]);
+  if (!search) throw new Error("Homes search unavailable.");
+  if (search.status !== "active" || search.desired_travel_minutes === null || !search.travel_mode) return { recorded: 0, unavailable: 0, nextListingId: null };
+  if (search.reference_latitude === null || search.reference_longitude === null) return { recorded: 0, unavailable: 1, nextListingId: null };
+  const listings = await db.query<{ id: string; latitude: string | number; longitude: string | number }>(
+    `SELECT id, latitude, longitude FROM homes_listings WHERE tenant_id = $1 AND status = 'published'
+      AND (expires_at IS NULL OR expires_at > $2) AND latitude IS NOT NULL AND longitude IS NOT NULL
+      AND id > $3 ORDER BY id LIMIT 11`, [scope.tenantId, now, options.afterListingId ?? ""]);
+  let recorded = 0;
+  let unavailable = 0;
+  for (const listing of listings.slice(0, 10)) {
+    const current = await db.queryOne<{ version: number; status: string }>("SELECT version, status FROM homes_search_subscriptions WHERE id = $1 AND tenant_id = $2 AND participant_id = $3", [scope.subscriptionId, scope.tenantId, scope.participantId]);
+    if (!current || current.version !== search.version || current.status !== "active") throw new Error("Homes search changed. Refresh matches again.");
+    const context: HomesMatchLocationContext = {
+      ...scope, listingId: listing.id,
+      listingLatitude: Number(listing.latitude), listingLongitude: Number(listing.longitude),
+      searchLatitude: Number(search.reference_latitude), searchLongitude: Number(search.reference_longitude),
+      desiredTravelMinutes: search.desired_travel_minutes, travelMode: search.travel_mode,
+      ...(search.max_distance_km !== null ? { maxDistanceKm: Number(search.max_distance_km) } : {}),
+    };
+    if (homesStraightLineSummary(context).withinSearchLimit === false) continue;
+    const result = await homesRefreshTravelEvidence(db, context, providers.routing, { now });
+    if (result.evidenceId) recorded += 1; else unavailable += 1;
+  }
+  return { recorded, unavailable, nextListingId: listings.length > 10 ? listings[9]!.id : null };
+}

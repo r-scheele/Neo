@@ -1,0 +1,106 @@
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/preflight.css" layer(base);
+@import "tailwindcss/utilities.css";
+
+@import "nativewind/theme";
+
+/* Roam design tokens. Values marked * were estimated from the design sheet. */
+@theme {
+  /* Only Roam colors exist; Tailwind's default palette is removed. */
+  --color-*: initial;
+  --color-primary: #ffc629;
+  --color-primary-soft: #fef6dc; /* * */
+  --color-lavender: #c9b4ff;
+  --color-lavender-soft: #f3f0ff; /* * */
+  --color-lavender-muted: #e6dfff; /* * icon tile on lavender cards */
+  --color-accent: #5b3df5; /* * */
+  --color-ink: #0b0b1a;
+  --color-ink-muted: #6b7280;
+  --color-ink-subtle: #9aa1b4; /* * */
+  --color-surface: #ffffff;
+  --color-surface-muted: #f4f5f7;
+  --color-border: #e5e7eb;
+  --color-glass: rgba(255, 255, 255, 0.7);
+  --color-scrim: rgba(11, 11, 26, 0.45); /* * dark glass pill on photos */
+  --color-scrim-border: rgba(255, 255, 255, 0.35); /* * */
+  --color-success: #1a7f50; /* * */
+  --color-success-soft: #e3f4ec; /* * */
+  --color-danger: #e03a45; /* * */
+  --color-danger-soft: #fde4ea; /* * */
+  --color-promo-soft: #fee9f0; /* * */
+  --color-info: #1d3fbf; /* * */
+  --color-info-soft: #eaf0fd; /* * */
+
+  /* 4pt grid: p-1 = 4, p-4 = 16, p-12 = 48. */
+  --spacing: 4px;
+
+  --font-jakarta: "PlusJakartaSans-Regular";
+  --font-jakarta-medium: "PlusJakartaSans-Medium";
+  --font-jakarta-semibold: "PlusJakartaSans-SemiBold";
+  --font-jakarta-bold: "PlusJakartaSans-Bold";
+
+  /* Type ramp. Use through <Text variant>, not directly.
+     Line heights are unitless ratios: NativeWind multiplies them by the font size. */
+  --text-*: initial;
+  --text-display: 56px;
+  --text-display--line-height: 1; /* 56px */
+  --text-display--letter-spacing: -1px; /* * */
+  --text-jumbo: 52px; /* * home headline */
+  --text-jumbo--line-height: 0.9; /* 47px; tighter clips the cap tops on iOS */
+  --text-jumbo--letter-spacing: -2px; /* * */
+  --text-hero: 44px; /* * onboarding headline */
+  --text-hero--line-height: 0.9545; /* 42px */
+  --text-hero--letter-spacing: -1.5px; /* * */
+  --text-headline: 40px; /* * auth headline */
+  --text-headline--line-height: 1; /* 40px */
+  --text-headline--letter-spacing: -1.5px; /* * */
+  --text-heading: 28px;
+  --text-heading--line-height: 1.2143; /* 34px */
+  --text-heading--letter-spacing: -0.5px; /* * */
+  --text-stay-title: 30px; /* * stay details title */
+  --text-stay-title--line-height: 1.0667; /* 32px */
+  --text-stay-title--letter-spacing: -1px; /* * */
+  --text-stat: 22px; /* * profile stats */
+  --text-stat--line-height: 1.2727; /* 28px */
+  --text-stat--letter-spacing: -0.5px; /* * */
+  --text-card-title: 18px; /* * search result title */
+  --text-card-title--line-height: 1.0667; /* 19.2px */
+  --text-card-title--letter-spacing: -0.3px; /* * */
+  --text-title: 20px; /* * */
+  --text-title--line-height: 1.3; /* 26px */
+  --text-subtitle: 16px; /* * */
+  --text-subtitle--line-height: 1.375; /* 22px */
+  --text-body: 16px;
+  --text-body--line-height: 1.5; /* 24px */
+  --text-lead: 16px; /* * onboarding body */
+  --text-lead--line-height: 1.25; /* 20px */
+  /* Single-line TextInputs only. No line height on purpose: one makes iOS draw
+     a second line inside the field. */
+  --text-input: 17px; /* * search bar */
+  --text-label: 15px; /* * */
+  --text-label--line-height: 1.3333; /* 20px */
+  --text-button: 17px;
+  --text-button--line-height: 1.2941; /* 22px */
+  --text-caption: 14px;
+  --text-caption--line-height: 1.4286; /* 20px */
+  --text-footnote: 12px; /* * */
+  --text-segment: 13px; /* segmented control label; fits three options on 390 */
+  --text-segment--line-height: 1.3846;
+  --text-footnote--line-height: 1.3333; /* 16px */
+
+  --radius-*: initial;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 24px;
+
+  --shadow-*: initial;
+  --shadow-card: 0 1px 2px rgba(11, 11, 26, 0.05); /* * */
+  --shadow-raised: 0 4px 12px rgba(11, 11, 26, 0.08); /* * */
+  --shadow-overlay: 0 8px 24px rgba(11, 11, 26, 0.12); /* * */
+}
+
+:root {
+  /* Native rem defaults to 14; keep rem-based utilities on the same scale as web. */
+  font-size: 16px;
+}
