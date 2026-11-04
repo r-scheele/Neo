@@ -903,6 +903,11 @@ export function publicHomesAreaLabel(value: string | null | undefined): string |
   return value && !looksLikeExactStreetAddress(value) ? value : undefined;
 }
 
+export function publicHomesApartmentReference(listingId: string): string {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(listingId)
+    ? `Apartment ${listingId.slice(0, 8).toUpperCase()}` : "Apartment";
+}
+
 function safePathPart(value: string): string {
   const part = value.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 80);
   if (!part) throw new Error("Homes storage scope is invalid.");

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
-import { publicHomesAreaLabel } from "./homes-listings";
+import { publicHomesApartmentReference } from "./homes-listings";
 import { homesListingDisclosure } from "./mobile-maps-details/disclosure";
 import { homesGreatCircleDistanceKm } from "./mobile-maps-details/geo";
 import { homesSafeViewportFor } from "./mobile-maps-details/location";
@@ -124,7 +124,7 @@ export async function homesWorkplaceComparisons(db: AppDatabase, input: HomesWor
       km = Number(straightLineKilometres(workplace.point, target).toFixed(exact ? 2 : 1));
     }
     return { matchId: row.match_id, listingId: row.listing_id, workplaceLabel: workplace.label!, distanceKm: km,
-      publicApartmentLabel: `Apartment, ${publicHomesAreaLabel(row.area_label) ?? "area not supplied"}`,
+      publicApartmentLabel: publicHomesApartmentReference(row.listing_id),
       distanceBasis: basis, approximate: !exact, measurement: "straight_line",
       explanation: !workplace.point ? "Choose a location for your workplace to compare distance."
         : exact ? "Straight-line comparison uses the property location after mutual consent and location disclosure permission. This is not a driving route."

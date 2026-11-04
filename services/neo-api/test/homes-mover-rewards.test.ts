@@ -74,7 +74,7 @@ test("stable typed disclosure keeps the test-only thank-you separate from Total 
     assert.equal(review.disclosure.sandbox, true);
     assert.match(review.disclosure.ifNoHandover, /no thank-you is due/);
     assert.match(review.disclosure.thirdPartyFeesNotice, /separately disclosed/);
-    assert.equal(review.disclosure.publicApartmentLabel, "Apartment, Jabi near FMC, Abuja");
+    assert.equal(review.disclosure.publicApartmentLabel, `Apartment ${f.listingId.slice(0, 8).toUpperCase()}`);
     await assert.rejects(acceptHomesRewardDisclosure(f.db, { ...f.seeker, rewardId: review.rewardId, digest: "changed", accepted: true, sourceEventId: "wrong" }), /exact/);
     await assert.rejects(acceptHomesRewardDisclosure(f.db, { tenantId: f.tenantId, participantId: f.outsiderId, rewardId: review.rewardId, digest: review.digest, accepted: true, sourceEventId: "outsider" }), /exact/);
     await declareHomesListingRelationship(f.db, { ...f.mover, listingId: f.listingId, expectedVersion: 1, relationshipCode: "landlord", sourceEventId: "landlord" });
@@ -85,11 +85,11 @@ test("stable typed disclosure keeps the test-only thank-you separate from Total 
 test("a prepared thank-you never discloses an exact address through its public apartment label", async () => {
   const f = await distanceMoverFixture();
   try {
-    await f.db.execute("UPDATE homes_listings SET area_label='12 Secret Street, Jabi, Abuja' WHERE id=$1", [f.listingId]);
+    await f.db.execute("UPDATE homes_listings SET area_label='Flat B, Secret Close, Jabi, Abuja' WHERE id=$1", [f.listingId]);
     await f.db.execute("UPDATE homes_listings SET apartment_type='1 bedroom flat, 45 Hidden Road, Abuja' WHERE id=$1", [f.listingId]);
     const review = await reviewed(f);
-    assert.equal(review.disclosure.publicApartmentLabel, "Apartment, area not supplied");
-    assert.doesNotMatch(JSON.stringify(review.disclosure), /Secret Street|Hidden Road/);
+    assert.equal(review.disclosure.publicApartmentLabel, `Apartment ${f.listingId.slice(0, 8).toUpperCase()}`);
+    assert.doesNotMatch(JSON.stringify(review.disclosure), /Secret Close|Hidden Road/);
     const status = await homesMoverThankYouStatus(f.db, { ...f.seeker, rewardId: review.rewardId, evidence: fixtureEvidence });
     assert.equal(status.disclosure.publicApartmentLabel, review.disclosure.publicApartmentLabel);
   } finally { await f.db.close(); }
