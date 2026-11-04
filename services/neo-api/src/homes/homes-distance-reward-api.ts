@@ -3,7 +3,7 @@ import type { PaymentProvider } from "../shared/payments";
 import { homesWorkplace, homesWorkplaceComparisons, saveHomesWorkplace, type HomesWorkplacePoint, type HomesWorkplaceScope } from "./homes-workplaces";
 import {
   acceptHomesRewardDisclosure, confirmHomesRewardHandover, declareHomesListingRelationship,
-  homesListingRelationships, homesRewardHandoverReview, prepareHomesRewardDisclosure, reviewHomesMoverDeclaration,
+  homesListingRelationships, homesRewardDisclosureForDisplay, homesRewardHandoverReview, prepareHomesRewardDisclosure, reviewHomesMoverDeclaration,
   type HomesRewardEvidenceReader, type HomesRewardStaffScope,
   HOMES_MOVER_DECLARATION,
   reportHomesRewardProblem,
@@ -80,7 +80,7 @@ export async function handleHomesDistanceRewardRequest(request: Request, deps: H
     if (path === "/api/homes/mover-rewards" && method === "GET") {
       const rows = await deps.db.query<{ id: string; listing_id: string; match_id: string; disclosure_json: string }>(
         "SELECT id,listing_id,match_id,disclosure_json FROM homes_mover_rewards WHERE tenant_id=$1 AND (seeker_participant_id=$2 OR mover_participant_id=$2) ORDER BY updated_at DESC,id LIMIT 50", [scope.tenantId, scope.participantId]);
-      return json(200, { rewards: rows.map(({ disclosure_json, ...row }) => ({ ...row, publicApartmentLabel: (JSON.parse(disclosure_json) as { publicApartmentLabel: string }).publicApartmentLabel })) });
+      return json(200, { rewards: rows.map(({ disclosure_json, ...row }) => ({ ...row, publicApartmentLabel: homesRewardDisclosureForDisplay(disclosure_json).publicApartmentLabel })) });
     }
     if (path === "/api/homes/mover-rewards/declaration" && method === "POST") {
       await declareHomesListingRelationship(deps.db, { ...scope, listingId: text(body, "listingId"), expectedVersion: integer(body, "expectedVersion"),

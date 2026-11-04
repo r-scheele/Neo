@@ -9,11 +9,13 @@ import { reconcileFinancialPeriod } from "../src/shared/finance/reconciliation";
 import type { RuntimeEnv } from "../src/shared/env";
 import { distanceMoverFixture, sandboxAmountMinorUnits, seedHomesRewardInspection } from "./homes-distance-mover-fixture";
 
-test("actual app routing resolves canonical accounts and the durable worker allocates a signed sandbox capture", async (context) => {
+for (const mockPayments of [true, false]) test(mockPayments
+  ? "mock payment mode never initializes a real sandbox checkout even when a TEST key exists"
+  : "actual app routing resolves canonical accounts and the durable worker allocates a signed sandbox capture", async (context) => {
   const f=await distanceMoverFixture();
   const key="sk_test_integration_offline_only";
   const env:RuntimeEnv={APP_ENV:"local",APP_URL:"http://127.0.0.1:18092",HOMES_ENABLED:true,RUN_LIVE_INTEGRATION_TESTS:false,
-    MOCK_WHATSAPP_PROVIDER:true,MOCK_AI_PROVIDER:true,MOCK_PAYMENT_PROVIDER:true,MOCK_LOGISTICS_PROVIDER:true,MOCK_IDENTITY_PROVIDER:true,MOCK_UPLOAD_PROVIDER:true,
+    MOCK_WHATSAPP_PROVIDER:true,MOCK_AI_PROVIDER:true,MOCK_PAYMENT_PROVIDER:mockPayments,MOCK_LOGISTICS_PROVIDER:true,MOCK_IDENTITY_PROVIDER:true,MOCK_UPLOAD_PROVIDER:true,
     AUTH_SESSION_SECRET:"local-integration-fixture-only",PAYSTACK_SECRET_KEY:key,CLOSED_BETA_REAL_MONEY_ENABLED:false,PAYOUT_TRANSFERS_ENABLED:false};
   let workerEnabled=false;
   const server=createAppServer({db:f.db,env,workerEnabled:()=>workerEnabled});
@@ -61,6 +63,14 @@ test("actual app routing resolves canonical accounts and the durable worker allo
     assert.notEqual((await pay()).response.status,200);
     for(const [token,sourceEventId] of [[seeker,"seeker"],[mover,"mover"]])
       assert.equal((await request("/api/homes/mover-rewards/handover/confirm",{rewardId,handoverDigest:handover.data.handoverDigest,confirmed:true,sourceEventId},token)).response.status,200);
+    if (mockPayments) {
+      const blocked = await pay();
+      assert.equal(blocked.response.status, 503);
+      assert.equal(blocked.data.error, "sandbox_unavailable");
+      assert.equal(checkouts, 0);
+      assert.equal((await f.db.queryOne<{ count: number }>("SELECT COUNT(*)::integer AS count FROM homes_reward_payment_attempts"))?.count, 0);
+      return;
+    }
     assert.equal((await pay()).data.status,"pending");assert.equal((await pay()).data.status,"pending");assert.equal(checkouts,1);
     const reward=await f.db.queryOne<{provider_reference:string}>("SELECT provider_reference FROM homes_mover_rewards WHERE id=$1",[rewardId]);
     const raw=JSON.stringify({event:"charge.success",data:{id:"offline-integration-charge",reference:reward!.provider_reference,status:"success",amount:sandboxAmountMinorUnits,fees:0,currency:"NGN",metadata:{orderId:rewardId,orderNumber:reward!.provider_reference},paid_at:new Date().toISOString()}});

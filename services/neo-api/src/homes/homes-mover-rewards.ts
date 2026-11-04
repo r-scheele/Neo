@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import { getUser } from "../commerce/commerce";
+import { publicHomesAreaLabel } from "./homes-listings";
 import type { HomesWorkplaceScope } from "./homes-workplaces";
 import { enqueueHomesDeviceNotification } from "./mobile-privacy-notifications/notifications";
 
@@ -49,6 +50,15 @@ export type HomesMoverThankYouDisclosureV1 = {
   paymentAmountMinorUnits: number;
   thirdPartyFeesNotice: string;
 };
+
+export function homesRewardDisclosureForDisplay(disclosureJson: string): HomesMoverThankYouDisclosureV1 {
+  const disclosure = JSON.parse(disclosureJson) as HomesMoverThankYouDisclosureV1;
+  const label = disclosure?.publicApartmentLabel;
+  const separator = typeof label === "string" ? label.indexOf(", ") : -1;
+  // Refuse old signed sandbox disclosures with private addresses instead of silently rewriting them.
+  if (separator < 0 || !publicHomesAreaLabel(label.slice(separator + 2))) throw new Error("This saved thank-you disclosure needs a new private review.");
+  return disclosure;
+}
 
 export async function homesListingRelationships(db: AppDatabase) {
   return await db.query<{ code: string; label: string; outgoing_occupant: boolean }>("SELECT code,label,outgoing_occupant FROM homes_listing_relationships ORDER BY label");
@@ -138,7 +148,7 @@ export async function prepareHomesRewardDisclosure(db: AppDatabase, input: Homes
     const amount = minorUnits(policy.amount_minor_units);
     const disclosure: HomesMoverThankYouDisclosureV1 = { schemaVersion: "homes-mover-thank-you-v1", notice: HOMES_MOVER_DISCLOSURE,
       sandbox: true, policyVersion: policy.version, listingId: listing.id, listingVersion: listing.version, matchId: input.matchId,
-      publicApartmentLabel: `${listing.apartment_type ?? "Apartment"}, ${listing.area_label ?? "area not supplied"}`,
+      publicApartmentLabel: `${listing.apartment_type ?? "Apartment"}, ${publicHomesAreaLabel(listing.area_label) ?? "area not supplied"}`,
       neoAgentFeeMinorUnits: 0, thankYouMinorUnits: amount, currency: "NGN",
       recipient: "The verified person moving out", due: "Only after both people independently confirm a successful handover.",
       ifNoHandover: "If the handover does not happen, no thank-you is due. Do not pay before handover.",

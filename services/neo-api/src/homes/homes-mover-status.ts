@@ -1,7 +1,7 @@
 import type { AppDatabase } from "../shared/db";
 import type { HomesWorkplaceScope } from "./homes-workplaces";
 import {
-  getHomesMoverReward, minorUnits, requireRewardParty, requireRewardStaff, validateHomesReward,
+  getHomesMoverReward, homesRewardDisclosureForDisplay, minorUnits, requireRewardParty, requireRewardStaff, validateHomesReward,
   type HomesMoverThankYouDisclosureV1, type HomesRewardEvidenceReader, type HomesRewardStaffScope,
 } from "./homes-mover-rewards";
 
@@ -52,7 +52,7 @@ export async function homesMoverThankYouStatus(db: AppDatabase, input: HomesWork
   if (reward.payment_status === "cancelled") { moverState = "rejected_or_reversed"; seekerState = "not_due_yet"; explanation = "This thank-you was cancelled. No new payment is due."; }
   const seeker = reward.seeker_participant_id === input.participantId;
   return { schemaVersion: "homes-mover-thank-you-status-v1", rewardId: reward.id, listingId: reward.listing_id, matchId: reward.match_id,
-    viewer: seeker ? "seeker" : "outgoing_occupant", disclosure: JSON.parse(reward.disclosure_json) as HomesMoverThankYouDisclosureV1,
+    viewer: seeker ? "seeker" : "outgoing_occupant", disclosure: homesRewardDisclosureForDisplay(reward.disclosure_json),
     disclosureDigest: reward.disclosure_digest, accepted: !!reward.accepted_at, seekerConfirmedHandover: !!reward.seeker_confirmed_at,
     outgoingOccupantConfirmedHandover: !!reward.mover_confirmed_at, seekerState, moverState, explanation,
     canPay: seeker && both && current && handoverAllowed && ["not_due", "failed"].includes(reward.payment_status),

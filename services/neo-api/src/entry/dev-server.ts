@@ -152,7 +152,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappProvider: homesWhatsAppProvider,
     whatsappRoute: homesRoute,
     featureHandlers: [
-      homesMobileDistanceRewardHandler({ sandboxPaymentProvider: env.APP_ENV !== "production" && env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")
+      homesMobileDistanceRewardHandler({ sandboxPaymentProvider: (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_PAYMENT_PROVIDER === false && env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")
         ? createHomesRewardSandboxPaymentProvider({ secretKey: env.PAYSTACK_SECRET_KEY }) : undefined }),
       createRentalCostsHandler({ onPublishedChange: async (costDb, change) => {
         const listing = await costDb.queryOne<{ source_route_id: string }>("SELECT source_route_id FROM homes_listings WHERE tenant_id=$1 AND id=$2", [change.tenantId, change.listingId]);

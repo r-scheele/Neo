@@ -18,6 +18,25 @@ async function apiFixture() {
   return { ...f, deps, request };
 }
 
+test("saved unsafe sandbox disclosures fail closed in list and status without rewriting signed records", async () => {
+  const f = await apiFixture();
+  try {
+    const prepared = await handleHomesDistanceRewardRequest(f.request("mover-rewards/reviews", "POST", { matchId: f.matchId, sourceEventId: "private-review" }), f.deps);
+    assert.equal(prepared?.status, 200);
+    const review = await prepared!.json() as { rewardId: string; disclosure: Record<string, unknown> };
+    assert.equal((await handleHomesDistanceRewardRequest(f.request("mover-rewards"), f.deps))?.status, 200);
+    const unsafe = JSON.stringify({ ...review.disclosure, publicApartmentLabel: "1 bedroom flat, 12 Secret Street, Jabi, Abuja" });
+    await f.db.execute("UPDATE homes_mover_rewards SET disclosure_json=$1 WHERE id=$2", [unsafe, review.rewardId]);
+    const before = await f.db.queryOne("SELECT disclosure_json,disclosure_digest FROM homes_mover_rewards WHERE id=$1", [review.rewardId]);
+    for (const path of ["mover-rewards", `mover-rewards/status?rewardId=${review.rewardId}`]) {
+      const refused = await handleHomesDistanceRewardRequest(f.request(path), f.deps);
+      assert.equal(refused?.status, 409);
+      assert.doesNotMatch(await refused!.text(), /Secret Street|12 Secret/);
+    }
+    assert.deepEqual(await f.db.queryOne("SELECT disclosure_json,disclosure_digest FROM homes_mover_rewards WHERE id=$1", [review.rewardId]), before);
+  } finally { await f.db.close(); }
+});
+
 test("workplace API resolves the account from the session and ignores body/query account IDs", async () => {
   const f = await apiFixture();
   try {

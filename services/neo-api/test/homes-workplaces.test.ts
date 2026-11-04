@@ -40,6 +40,15 @@ test("comparison uses approximate public location before consent and exact prope
     assert.equal(comparison.approximate, true);
     assert.equal(comparison.distanceBasis, "public_area");
     assert.equal(comparison.measurement, "straight_line");
+    assert.equal(comparison.publicApartmentLabel, "1 bedroom flat, Jabi near FMC, Abuja");
+    for (const area of ["12 Secret Street, Jabi, Abuja", "Flat 2, Secret Close, Jabi, Abuja"]) {
+      await f.db.execute("UPDATE homes_listings SET area_label=$1 WHERE id=$2", [area, f.listingId]);
+      const hidden = (await homesWorkplaceComparisons(f.db, { ...f.seeker, matchId: f.matchId }))[0]!;
+      assert.equal(hidden.publicApartmentLabel, "1 bedroom flat, area not supplied");
+      assert.doesNotMatch(JSON.stringify(hidden), /Secret Street|Secret Close|Flat 2/);
+      assert.equal(hidden.distanceBasis, "public_area");
+    }
+    await f.db.execute("UPDATE homes_listings SET area_label='Jabi near FMC, Abuja' WHERE id=$1", [f.listingId]);
     assert.ok(comparison.distanceKm! > 8 && comparison.distanceKm! < 15);
     assert.equal("durationMinutes" in comparison, false);
     assert.equal("latitude" in comparison, false);
