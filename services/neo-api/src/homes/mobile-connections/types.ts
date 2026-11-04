@@ -1,3 +1,4 @@
+import type { RentalCostBreakdown } from "../homes-rental-costs";
 /**
  * Typed contracts for the Neo Homes mobile interest and introductions lane.
  *
@@ -40,6 +41,7 @@ export type HomesConnectionListingSummary = {
   /** Why this listing matched the seeker's search. */
   reasons: string[];
   /** Supplier reported costs. Never an amount the platform invented. */
+  rentalCosts?: RentalCostBreakdown;
   upfront: { knownMinorUnits: number; complete: boolean; unknowns: string[]; lines: string[] };
 };
 
@@ -82,6 +84,7 @@ export type HomesConnection = {
   introductionId: string;
   matchId: string;
   interestId: string;
+  viewerParty: "seeker" | "lister";
   listing: HomesConnectionListingSummary;
   otherParty: HomesConnectionContact | null;
   contact: HomesConnectionContactProjection;

@@ -46,6 +46,7 @@ export type HomesConnectionMatchRow = {
   rent_periods_due_upfront: number | null;
   availability_date: string | null;
   fees_confirmed: boolean;
+  rental_costs_json: string | null;
   listing_status: string;
   listing_expires_at: string | null;
   search_status: string;
@@ -63,7 +64,7 @@ const MATCH_SELECT = `
     m.lister_participant_id AS lister_participant_id, m.eligibility_digest AS eligibility_digest, m.reason_json AS reason_json,
     l.apartment_type AS apartment_type, l.area_label AS area_label, l.rent_minor_units AS rent_minor_units,
     l.rent_period AS rent_period, l.rent_periods_due_upfront AS rent_periods_due_upfront,
-    l.availability_date AS availability_date, l.fees_confirmed AS fees_confirmed,
+    l.availability_date AS availability_date, l.fees_confirmed AS fees_confirmed, l.rental_costs_json,
     l.status AS listing_status, l.expires_at AS listing_expires_at,
     s.status AS search_status, s.expires_at AS search_expires_at, s.notification_consent AS notification_consent
   FROM homes_matches m
@@ -81,7 +82,7 @@ const REQUEST_SELECT = `
     m.lister_participant_id AS lister_participant_id, m.eligibility_digest AS eligibility_digest, m.reason_json AS reason_json,
     l.apartment_type AS apartment_type, l.area_label AS area_label, l.rent_minor_units AS rent_minor_units,
     l.rent_period AS rent_period, l.rent_periods_due_upfront AS rent_periods_due_upfront,
-    l.availability_date AS availability_date, l.fees_confirmed AS fees_confirmed,
+    l.availability_date AS availability_date, l.fees_confirmed AS fees_confirmed, l.rental_costs_json,
     l.status AS listing_status, l.expires_at AS listing_expires_at,
     s.status AS search_status, s.expires_at AS search_expires_at, s.notification_consent AS notification_consent,
     c.status AS lister_consent, intro.id AS introduction_id, intro.introduced_at AS introduced_at
@@ -130,6 +131,7 @@ export async function connectionListingSummary(
       rentPeriod: row.rent_period ?? undefined,
       rentPeriodsDueUpfront: row.rent_periods_due_upfront ?? undefined,
       feesConfirmed: row.fees_confirmed,
+      ...(row.rental_costs_json ? { rentalCosts: JSON.parse(row.rental_costs_json) } : {}),
     },
     fees.map((fee) => ({
       label: fee.label,
@@ -150,6 +152,7 @@ export async function connectionListingSummary(
     rentPeriod: row.rent_period,
     availabilityDate: row.availability_date,
     reasons: parseReasons(row.reason_json),
+    ...(costs.rentalCosts ? { rentalCosts: costs.rentalCosts } : {}),
     upfront: { knownMinorUnits: costs.knownUpfrontMinorUnits, complete: costs.complete, unknowns: costs.unknowns, lines: costs.lines },
   };
 }
@@ -177,9 +180,9 @@ export function connectionListerConsent(row: Pick<HomesConnectionMatchRow, "inte
 export function connectionNextStep(row: HomesConnectionMatchRow, status: HomesConnectionRequestStatus): string {
   switch (status) {
     case "awaiting_confirmation":
-      return "You are reviewing this apartment. Send your interest to let the person moving out know.";
+      return "You are reviewing this apartment. Send your interest to let the person who listed this apartment know.";
     case "awaiting_approval":
-      return "Your interest was sent. The person moving out has to agree before contact details are shared.";
+      return "Your interest was sent. The person who listed this apartment has to agree before contact details are shared.";
     case "introduced":
       return "Both of you agreed. You can now talk directly and arrange a visit.";
     case "declined":
@@ -256,13 +259,13 @@ export async function readHomesConnectionContact(db: AppDatabase, scope: HomesCo
 export async function listIntroducedConnections(
   db: AppDatabase,
   scope: HomesConnectionsScope,
-): Promise<Array<{ introductionId: string; matchId: string; interestId: string; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }>> {
+): Promise<Array<{ introductionId: string; matchId: string; interestId: string; viewerParty: "seeker" | "lister"; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }>> {
   const rows = await db.query<HomesConnectionMatchRow>(
     `${REQUEST_SELECT} WHERE i.tenant_id = $1 AND (m.seeker_participant_id = $2 OR m.lister_participant_id = $2) AND intro.id IS NOT NULL
       ORDER BY intro.introduced_at DESC, intro.id DESC LIMIT 50`,
     [scope.tenantId, scope.participantId],
   );
-  const connections: Array<{ introductionId: string; matchId: string; interestId: string; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }> = [];
+  const connections: Array<{ introductionId: string; matchId: string; interestId: string; viewerParty: "seeker" | "lister"; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }> = [];
   for (const row of rows) {
     const otherPartyId = row.seeker_participant_id === scope.participantId ? row.lister_participant_id : row.seeker_participant_id;
     const contact = await readHomesConnectionContact(db, scope, otherPartyId);
@@ -270,6 +273,7 @@ export async function listIntroducedConnections(
       introductionId: row.introduction_id!,
       matchId: row.match_id,
       interestId: row.interest_id!,
+      viewerParty: row.seeker_participant_id === scope.participantId ? "seeker" : "lister",
       listing: await connectionListingSummary(db, scope, row),
       otherPartyPhone: contact.canonicalPhone,
       contact,

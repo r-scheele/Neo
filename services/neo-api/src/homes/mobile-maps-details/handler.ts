@@ -6,6 +6,7 @@ import { homesApartmentDetailProjection, homesPrepareApartmentMedia } from "./ap
 import { homesListingDisclosure } from "./disclosure";
 import { homesNearbyAmenities } from "./amenities";
 import { homesAreaCatalog } from "./area-catalog";
+import { homesFindPublicPlaces } from "./places";
 import { homesClientDistanceContext, homesDistanceComparison, homesRouteEstimate, homesRefreshTravelEvidence, type HomesMatchLocationContext } from "./distance";
 import {
   homesListingLocationOwnerProjection,
@@ -72,6 +73,12 @@ export async function homesMobileMapsDetailsHandler(ctx: HomesMapsDetailsRouteCo
 async function handleMapsDetails(ctx: HomesMapsDetailsRouteContext, providers: HomesMapsProviderSet): Promise<boolean> {
   const path = ctx.pathname;
   const method = ctx.method.toUpperCase();
+
+  if (path === "/api/homes/maps-details/places" && method === "GET") {
+    await ctx.requireSession();
+    ctx.sendJson(200, { places: await homesFindPublicPlaces(ctx.url.searchParams.get("q") ?? "") });
+    return true;
+  }
 
   const tileMatch = /^\/api\/homes\/maps-details\/tiles\/(\d{1,2})\/(\d{1,7})\/(\d{1,7})\.png$/.exec(path);
   if (tileMatch) {

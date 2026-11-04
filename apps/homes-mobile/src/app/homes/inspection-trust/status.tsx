@@ -1,13 +1,15 @@
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { useState } from "react";
-import { Image, RefreshControl, ScrollView, View } from "react-native";
+import { useCallback, useState } from "react";
+import { KeyboardAvoidingView, Platform, RefreshControl, ScrollView, View } from "react-native";
 
 import { Skeleton, Text } from "@/components/ui";
+import { useLocalAuth } from "@/lib/auth/local-session";
 import { inspectionErrorMessage, useInspectionRequest } from "@/features/homes/inspection-trust/hooks";
 import { useInspectionTrust } from "@/features/homes/inspection-trust/provider";
-import { cancellationOutcome, canCancel, canDispute, formatSlotTime } from "@/features/homes/inspection-trust/state";
-import type { InspectionEvidence } from "@/features/homes/inspection-trust/types";
+import { InspectorReportForm } from "@/features/homes/inspection-trust/components/inspector-report-form";
+import { ReportCard } from "@/features/homes/inspection-trust/components/report-card";
+import { cancellationOutcome, canCancel, canDispute, formatSlotTime, inspectionDisputeReviewAlert } from "@/features/homes/inspection-trust/state";
 import {
   ErrorBanner,
   Field,
@@ -23,19 +25,18 @@ import {
   inspectionTimeline,
   naira,
 } from "@/features/homes/trust-flow";
-import { EvidenceGrid, FactRows, ReportChecklist, useAgentName, useListingLookup } from "@/features/homes/trust-flow/inspection-ui";
+import { FactRows, useAgentName, useListingLookup } from "@/features/homes/trust-flow/inspection-ui";
 
 /**
  * One inspection, from the request through the report. It shows the same
  * five-step timeline the handoff uses, the booked facts, and a dispute route
  * that keeps the report on file while staff decide.
  */
-const CLOCK_NOW = Date.now();
-
 export default function InspectionStatusScreen() {
   const params = useLocalSearchParams<{ requestId?: string }>();
   const router = useRouter();
   const client = useInspectionTrust();
+  const { session } = useLocalAuth();
   const { data, error, retry, refresh, refreshing, refreshError, clearRefreshError } = useInspectionRequest(params.requestId);
   const lookup = useListingLookup();
 
@@ -46,16 +47,19 @@ export default function InspectionStatusScreen() {
   const [disputeOpen, setDisputeOpen] = useState(false);
   const [disputeReason, setDisputeReason] = useState("");
   const [disputeDetails, setDisputeDetails] = useState("");
-  const [photoUri, setPhotoUri] = useState<string | null>(null);
-  const [photoBusy, setPhotoBusy] = useState(false);
-  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [clockNow, setClockNow] = useState(Date.now);
+  useFocusEffect(useCallback(() => {
+    const timer = setInterval(() => setClockNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []));
 
   const request = data?.request;
   const booking = data?.booking;
   const report = data?.report ?? null;
-  const listing = lookup(request?.listingId);
+  const listing = request?.listingSummary ?? lookup(request?.listingId);
   const agentName = useAgentName(request?.listingId, booking?.agentId ?? request?.agentId);
-  const now = CLOCK_NOW + (data?.clockOffsetMs ?? 0);
+  const now = clockNow + (data?.clockOffsetMs ?? 0);
+  const isRequester = !!session && session.participantId === request?.requesterParticipantId;
   const outcome = cancellationOutcome(booking, now);
 
   const back = () => {
@@ -111,30 +115,17 @@ export default function InspectionStatusScreen() {
     }
   };
 
-  const openPhoto = async (evidence: InspectionEvidence) => {
-    setPhotoBusy(true);
-    setPhotoError(null);
-    try {
-      const photo = await client.getPhoto(evidence.requestId, evidence.id);
-      setPhotoUri(photo.uri);
-    } catch {
-      setPhotoError("This photo could not be loaded.");
-    } finally {
-      setPhotoBusy(false);
-    }
-  };
-
-  const alert = request ? inspectionStatusAlert(request.status) : null;
-  const photos = (data?.evidence ?? []).filter((item) => item.kind === "photo");
+  const alert = request ? inspectionDisputeReviewAlert(request) ?? inspectionStatusAlert(request.status) : null;
   const timeline = request ? inspectionTimeline(request.status) : [];
 
   return (
-    <View className="flex-1 bg-surface">
+    <KeyboardAvoidingView className="flex-1 bg-surface" behavior={Platform.OS === "ios" ? "padding" : undefined}>
       <StatusBar style="dark" />
       <ScrollView
         className="flex-1"
         contentInsetAdjustmentBehavior="never"
         contentContainerClassName="pb-10"
+        keyboardShouldPersistTaps="handled"
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}
       >
         <PageHeading title="Inspection" onBack={back} />
@@ -154,12 +145,14 @@ export default function InspectionStatusScreen() {
             <ErrorBanner message={inspectionErrorMessage(refreshError)} onRetry={clearRefreshError} />
           </View>
         ) : null}
+        {error && data ? <View className="mt-3 px-5"><ErrorBanner message={inspectionErrorMessage(error)} onRetry={retry} /></View> : null}
 
         {!data ? (
           error ? (
             <View className="mt-4 px-5">
               <ErrorBanner message={inspectionErrorMessage(error)} onRetry={retry} />
             </View>
+
           ) : (
             <View className="mt-6 gap-4 px-5">
               <Skeleton className="h-56 w-full rounded-lg" />
@@ -204,39 +197,40 @@ export default function InspectionStatusScreen() {
                     rows={[
                       { label: "Time", value: booking ? formatSlotTime(booking.startsAt) : "Not scheduled" },
                       { label: "Agent", value: agentName ?? (booking ? "Inspection agent" : "Not assigned") },
+                      ...(booking ? [{ label: "Inspection fee", value: naira(booking.feeMinorUnits) }] : []),
                     ]}
                   />
+                  {booking ? <View className="mt-2 gap-1"><Text variant="label">Booked scope</Text><Text variant="caption" tone="muted">{booking.scope}</Text></View> : null}
                 </View>
               </View>
             </View>
 
-            {booking && !data.canSubmitEvidence && canCancel(booking, now) ? (
+            {request?.status === "awaiting_confirmation" && request.quote && isRequester ? (
+              <View className="mt-6 px-5">
+                <FlowButton title="Review quote and choose a time" onPress={() => router.push({ pathname: "/homes/inspection-trust/confirm", params: { requestId: request.id } })} />
+              </View>
+            ) : null}
+
+            {booking && isRequester && canCancel(booking, now) ? (
               <View className="mt-6 items-center px-5">
                 <FlowButton title="Cancel inspection" variant="text" tone="danger" onPress={() => setCancelOpen(true)} />
               </View>
             ) : null}
 
-            {report || photos.length > 0 ? (
+            {booking && data.canSubmitEvidence && !report && ["confirmed", "rescheduled", "in_progress"].includes(booking.status) ? (
+              <View className="mt-6 px-5">
+                {now >= Date.parse(booking.startsAt) ? <InspectorReportForm booking={booking} refresh={refresh} />
+                  : <FlowAlert message={`You can add observations when the visit starts: ${formatSlotTime(booking.startsAt)}.`} />}
+              </View>
+            ) : null}
+
+            {report || data.evidence.length > 0 ? (
               <View className="mt-8 px-5">
-                <Text variant="title" accessibilityRole="header">
-                  Report
-                </Text>
-                <EvidenceGrid photos={photos} onOpen={(evidence) => void openPhoto(evidence)} />
-                {report ? <ReportChecklist report={report} /> : null}
-                {photoBusy ? (
-                  <Text variant="caption" tone="muted" className="mt-3">
-                    Loading the photo…
-                  </Text>
-                ) : null}
-                {photoError ? (
-                  <Text variant="caption" tone="danger" className="mt-3">
-                    {photoError}
-                  </Text>
-                ) : null}
-                {booking && canDispute(booking) && request!.status !== "disputed" ? (
+                <ReportCard report={report} evidence={data.evidence} />
+                {booking && isRequester && canDispute(booking) && request!.status !== "disputed" ? (
                   <View className="mt-4 gap-1">
                     <Text variant="caption" tone="muted">
-                      You can dispute the report within 48 hours.
+                      You can dispute this report.
                     </Text>
                     <View className="flex-row">
                       <TextLink label="Dispute this report" onPress={() => setDisputeOpen(true)} className="min-h-9" />
@@ -285,16 +279,6 @@ export default function InspectionStatusScreen() {
         </View>
       </FlowSheet>
 
-      <FlowSheet visible={!!photoUri} title="Inspection photo" onClose={() => setPhotoUri(null)}>
-        {photoUri ? (
-          <View className="mt-3">
-            <Image source={{ uri: photoUri }} resizeMode="contain" className="h-72 w-full rounded-lg" accessibilityLabel="Inspection evidence photo" />
-          </View>
-        ) : null}
-        <View className="mb-2 mt-4">
-          <FlowButton title="Close" variant="secondary" onPress={() => setPhotoUri(null)} />
-        </View>
-      </FlowSheet>
-    </View>
+    </KeyboardAvoidingView>
   );
 }

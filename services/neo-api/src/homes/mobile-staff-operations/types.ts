@@ -5,6 +5,7 @@ import type { AppDatabase } from "../../shared/db";
 import type { UserRole } from "../../shared/domain";
 import type { HomesAccessGrant, HomesAccessProduct } from "../homes-access";
 import type { HomesListingMediaClassification, HomesListingMediaStatus, HomesListingStatus } from "../homes-listings";
+import type { InspectionAgent, InspectionRequest, InspectionService, InspectionSlot } from "../mobile-inspection-trust/types";
 
 export type StaffRole = Extract<UserRole, "super_admin" | "ops_admin" | "support_admin">;
 
@@ -23,6 +24,7 @@ export type StaffActor = {
 };
 
 export type StaffCapability = {
+  canManageInspections: boolean;
   canModerateListings: boolean;
   canReviewAbuseReports: boolean;
   canManageAccessPasses: boolean;
@@ -131,6 +133,8 @@ export type StaffAbuseReportItem = {
   reason: string;
   details?: string;
   status: StaffAbuseReportStatus;
+  escalation?: { reason: string; actorUserId: string; createdAt: string };
+  inspectionDispute?: { requestId?: string };
   outcomeReason?: string;
   reviewedByUserId?: string;
   reviewedAt?: string;
@@ -267,6 +271,9 @@ export type StaffLaunchControlsState = {
 };
 
 export type StaffActionType =
+  | "register_inspection_agent"
+  | "publish_inspection_slots"
+  | "assign_inspection_agent"
   | "create_access_product"
   | "expire_access_grant"
   | "add_approved_tester"
@@ -290,6 +297,9 @@ export type StaffConsequentialConfirmationStage = {
 };
 
 export type StaffOperationsOverview = {
+  inspectionAgents: (InspectionAgent & { slots: InspectionSlot[] })[];
+  inspectionRequests: (InspectionRequest & { listingLabel: string; eligibleAgentIds: string[] })[];
+  inspectionServices: readonly InspectionService[];
   capability: StaffCapabilitySummary;
   listings: StaffModerationListingItem[];
   abuseReports: StaffAbuseReportItem[];

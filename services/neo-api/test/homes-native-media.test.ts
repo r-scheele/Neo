@@ -1,3 +1,4 @@
+import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -99,6 +100,7 @@ test('Homes native preview, complete requested gallery, preference, video chapte
     listing = addedVideo.listing;
     const addedSecondVideo = await addHomesListingMedia(db, storage, { ...ls, expectedVersion: listing.version, classification: 'walkthrough', provider: 'mock', providerMediaId: 'native-video-second', providerMessageId: 'native-video-second', sourceEventId: 'native-video-second', traceId: 'native-video-second', file: { contentType: 'video/mp4', fileName: 'second-synthetic-codec-test.mp4', data: secondVideo }, now: new Date(Date.parse(now) + 1000).toISOString() });
     listing = addedSecondVideo.listing;
+    listing = await confirmFixtureRentalCosts(db, ls, now);
     const review = await stageHomesListingPublication(db, { ...ls, expectedVersion: listing.version, sourceEventId: 'native-review', traceId: 'native-review', expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(), now });
     listing = await publishHomesListing(db, { ...ls, token: review.token, confirmationEventId: 'native-publish', traceId: 'native-publish', now });
     const searchDraft = await createOrResumeHomesSearchDraft(db, { tenantId: 'neo-homes', phoneNumber: phone, actorId: phone, conversationIdentity: 'homes:renter', sourceRouteId: 'homes-primary', sourceEventId: 'native-search', traceId: 'native-search', now });
@@ -109,7 +111,8 @@ test('Homes native preview, complete requested gallery, preference, video chapte
     const matched = await evaluateHomesSearchMatches(db, { tenantId: 'neo-homes', subscriptionId: search.id, routeId: 'homes-primary', channelAddress: { businessAccountId: 'waba', phoneNumberId: 'homes' }, sourceEventId: 'native-match', traceId: 'native-match', now });
     const match = matched.eligible[0]!;
     assert.ok(match);
-    await db.execute('UPDATE homes_listings SET fees_confirmed=FALSE WHERE id=$1', [listing.id]);
+    // This preview case exercises a legacy disclosure with unconfirmed charges.
+    await db.execute('UPDATE homes_listings SET fees_confirmed=FALSE,rental_costs_json=NULL WHERE id=$1', [listing.id]);
     let sequence = 0;
     const turn = (body: string, eventId = `native-turn-${++sequence}`) => processHomesConversation(db, { tenantId: 'neo-homes', conversationIdentity: 'homes:renter', routeId: 'homes-primary', sourceEventId: eventId, traceId: eventId, provider: mockWhatsAppProvider, uploadStorage: storage, mediaConfig: { baseUrl: 'http://127.0.0.1:3290', secret: 'native-secret' }, event: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, messageType: 'text', body, rawPayload: {} } });
     const supplierTurn = (body: string) => { const eventId=`native-supplier-${++sequence}`; return processHomesConversation(db, { tenantId: 'neo-homes', conversationIdentity: ls.conversationIdentity, routeId: 'homes-primary', sourceEventId: eventId, traceId: eventId, provider: mockWhatsAppProvider, uploadStorage: storage, mediaConfig: { baseUrl: 'http://127.0.0.1:3290', secret: 'native-secret' }, event: { eventId, providerMessageId: eventId, fromPhoneNumber: supplierPhone, messageType: 'text', body, rawPayload: {} } }); };
@@ -133,8 +136,8 @@ test('Homes native preview, complete requested gallery, preference, video chapte
     const preview = await turn(`homes:detail:${match.id}`);
     assert.equal(preview.message.messageType, 'image');
     assert.match(preview.message.body ?? '', /Here's a two-bedroom flat in Gwarinpa \(Home [a-f0-9]{8}\)/);
-    assert.match(preview.message.body ?? '', /known upfront cost is ₦3,000,000.*incomplete/s);
-    assert.match(preview.message.body ?? '', /incomplete:.*confirm.*other mandatory fees/i);
+    assert.match(preview.message.body ?? '', /Total package not confirmed.*₦3,000,000/s);
+    assert.match(preview.message.body ?? '', /Lister to confirm:.*other mandatory fees/i);
     assert.match(preview.message.body ?? '', /metadata says it was taken on 6 Oct 2026.*haven't verified that date/s);
     assert.equal((await db.queryOne<{capture_date:string|null}>('SELECT capture_date FROM homes_listing_media WHERE id=$1',[photoIds[0]]))?.capture_date,null,'date comes from the private original without storing another metadata record');
     assert.match((await turn(`homes:detail:${match.id}`)).message.body ?? '', /metadata says it was taken on 6 Oct 2026/,'existing uploads read their original metadata too');

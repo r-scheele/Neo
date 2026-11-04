@@ -549,9 +549,9 @@ async function seedListing(db: AppDatabase, ownerParticipantId: string, latitude
   await db.execute(
     `INSERT INTO homes_listings (
        id, tenant_id, owner_participant_id, conversation_identity, source_route_id, source_event_id, status,
-       apartment_type, rent_minor_units, currency, rent_period, fees_confirmed, availability_date, area_label,
+       apartment_type, rent_minor_units, currency, rent_period, rent_periods_due_upfront, fees_confirmed, availability_date, area_label,
        latitude, longitude, location_source, location_provenance_event_id, version, published_at, created_at, updated_at
-     ) VALUES ($1, $2, $3, $4, 'homes-primary', $5, 'published', 'Two-bedroom flat', 350000000, 'NGN', 'annual', TRUE,
+     ) VALUES ($1, $2, $3, $4, 'homes-primary', $5, 'published', 'Two-bedroom flat', 350000000, 'NGN', 'annual', 1, TRUE,
        '2026-11-01', 'Gwarinpa, Abuja', $6, $7, 'whatsapp_shared_location', $8, 1, $9, $9, $9)`,
     [id, TENANT, ownerParticipantId, "homes-primary:listing", `listing:${id}`, latitude, longitude, `location:${id}`, NOW],
   );

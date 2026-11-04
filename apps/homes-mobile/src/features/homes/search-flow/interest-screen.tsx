@@ -1,3 +1,4 @@
+import { RentalCostBreakdownView } from "@/features/homes/rental-costs/cost-breakdown";
 import { ScrollView, View } from "react-native";
 
 import { Pill } from "@/components/homes/handoff";
@@ -36,7 +37,7 @@ function ListingLine({ listing, size = 56 }: { listing: HomesConnectionListingSu
         <Text variant="caption" tone="muted" className="mt-1 tabular-nums">{rent}</Text>
         {listing ? (
           <Text variant="footnote" tone="muted" className="mt-0.5">
-            Upfront {formatNaira(listing.upfront.knownMinorUnits)}{listing.upfront.complete ? "" : " · some fees unconfirmed"}
+            {listing.upfront.complete ? `Total package: ${formatNaira(listing.upfront.knownMinorUnits)}` : `Total package not confirmed. Known charges: ${formatNaira(listing.upfront.knownMinorUnits)}`}
           </Text>
         ) : null}
       </View>
@@ -80,12 +81,13 @@ export function InterestConfirmSheet({
         <ListingLine listing={listing} />
       </Card>
 
+      {listing?.rentalCosts ? <ScrollView className="mt-4 max-h-96"><RentalCostBreakdownView costs={listing.rentalCosts} thankYou={listing.moverThankYou} /></ScrollView> : <Text>Total package not confirmed. Review all disclosed charges with the lister.</Text>}
       <View className="mt-5">
         <SectionLabel>What you are agreeing to</SectionLabel>
         <View className="mt-2 gap-2">
           <View className="flex-row items-start gap-2.5">
             <View className="mt-2 size-1.5 rounded-full bg-ink" />
-            <Text className="flex-1">Sending interest shares your contact details only if the person moving out agrees in return.</Text>
+            <Text className="flex-1">Sending interest shares your contact details only if the person who listed this apartment agrees in return.</Text>
           </View>
           <View className="flex-row items-start gap-2.5">
             <View className="mt-2 size-1.5 rounded-full bg-ink" />
@@ -203,7 +205,7 @@ export function InterestStatusScreen({
   const waiting = status === "awaiting_confirmation" || status === "awaiting_approval";
   const successTile = status === "introduced" || waiting || justSent;
   const body = waiting || justSent
-    ? "Your interest was sent. The person moving out has to agree before contact details are shared."
+    ? "Your interest was sent. The person who listed this apartment has to agree before contact details are shared."
     : null;
 
   return (

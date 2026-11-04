@@ -16,6 +16,10 @@ import type {
 
 export { LocalApiError as HomesMapsApiError };
 
+export function homesFindPublicPlaces(query: string): Promise<{ places: { label: string; coordinate: { latitude: number; longitude: number } }[] }> {
+  return apiJson(`/api/homes/maps-details/places?q=${encodeURIComponent(query)}`);
+}
+
 export function homesMapsConfig(): Promise<HomesMapsConfig> {
   return apiJson<HomesMapsConfig>("/api/homes/maps-details/config");
 }

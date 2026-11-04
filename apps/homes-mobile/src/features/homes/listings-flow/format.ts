@@ -106,7 +106,8 @@ export function listingTitle(draft: { apartmentType?: string; areaLabel?: string
   return parts.length > 0 ? parts.join(" · ") : "Apartment listing";
 }
 
-export function feesSummary(draft: Pick<HomesListingDraft, "fees" | "feesConfirmed">): string {
+export function feesSummary(draft: Pick<HomesListingDraft, "fees" | "feesConfirmed" | "rentalCosts">): string {
+  if (draft.rentalCosts) return draft.rentalCosts.charges.map(fee => `${fee.label}: ${fee.amountMinorUnits === undefined ? "Not yet confirmed" : formatNaira(fee.amountMinorUnits)} (${fee.inclusion === "included" ? "included" : fee.inclusion === "separate" ? "paid separately" : "not yet confirmed"})`).join(" · ") || "No other disclosed charges";
   if (draft.fees.length > 0) {
     return draft.fees
       .map((fee) => `${fee.label} ${formatNaira(fee.amountMinorUnits)}`)
@@ -198,6 +199,7 @@ export const REVIEW_ROWS: ReviewRow[] = [
     missingFields: ["lister role"],
     value: (draft) => {
       if (draft.listerRole === "moving_out") return "I'm moving out";
+      if (draft.listerRole === "landlord") return "I'm the landlord";
       if (draft.listerRole === "agent") return draft.agencyName ? `Agent · ${draft.agencyName}` : "I'm an agent";
       return "—";
     },

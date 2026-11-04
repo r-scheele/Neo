@@ -1,6 +1,6 @@
 import { Redirect, useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useState } from "react";
-import { Pressable, View } from "react-native";
+import { Linking, Pressable, View } from "react-native";
 
 import { Button, Text } from "@/components/ui";
 import { useLocalAuth } from "@/lib/auth/local-session";
@@ -32,6 +32,7 @@ export default function Verify() {
   const [challengeId, setChallengeId] = useState(initialChallengeId);
   const [masked, setMasked] = useState(maskedPhone);
   const [code, setCode] = useState(() => (initialChallengeId ? preview ?? "" : ""));
+  const [hasCodePreview, setHasCodePreview] = useState(Boolean(preview));
   const [invalid, setInvalid] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string>();
   const [notice, setNotice] = useState<{ tone: "info" | "danger"; message: string }>();
@@ -98,6 +99,7 @@ export default function Verify() {
       setChallengeId(challenge.challengeId);
       setMasked(challenge.maskedPhone);
       setCode(challenge.verificationCodePreview ?? "");
+      setHasCodePreview(Boolean(challenge.verificationCodePreview));
       setCooldown(RESEND_SECONDS);
     } catch (caught) {
       const failure = resendFailure(caught);
@@ -114,13 +116,21 @@ export default function Verify() {
     <AuthScaffold
       onBack={back}
       title={"Enter your\ncode"}
-      body={`We sent a 6-digit code to ${masked ?? "your WhatsApp"}. Enter it here to open your Neo account.`}
+      body={hasCodePreview
+        ? "Your local test code is filled in below. No WhatsApp message was sent. Verify it to open your Neo account."
+        : `Enter the 6-digit code from WhatsApp for ${masked ?? "your number"} to open your Neo account. Delivery may take a moment.`}
       notice={notice?.message}
       noticeTone={notice?.tone}
       onDismissNotice={() => setNotice(undefined)}
       footer={
         <>
           <Button title="Verify and continue" loading={verifying} disabled={!canVerify} onPress={() => void verify()} />
+          <Button title="Open WhatsApp" variant="secondary" disabled={verifying || resending} onPress={() => {
+            setNotice(undefined);
+            void Linking.openURL("whatsapp://").catch(() => {
+              setNotice({ tone: "danger", message: "WhatsApp couldn’t open. Open it on your phone, then return here with the code." });
+            });
+          }} />
           <AuthLink prompt="Wrong number?" action="Use another number" disabled={verifying} onPress={useAnotherNumber} />
         </>
       }

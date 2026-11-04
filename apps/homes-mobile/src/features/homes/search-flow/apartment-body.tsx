@@ -1,3 +1,4 @@
+import { RentalCostBreakdownView } from "@/features/homes/rental-costs/cost-breakdown";
 import { Image } from "expo-image";
 import { useState } from "react";
 import { Linking, Pressable, ScrollView, View, useWindowDimensions } from "react-native";
@@ -196,11 +197,12 @@ export function ApartmentBody({
 
       <View className="px-5">
         <Card>
+          {detail.costs.rentalCosts ? <RentalCostBreakdownView costs={detail.costs.rentalCosts} thankYou={detail.moverThankYou} /> : <>
           <Text variant="label" className="font-jakarta-semibold">Costs are supplier-reported</Text>
           <View className="mt-2">
             <KeyValueRow
               first
-              label="Rent due upfront"
+              label="Rent"
               value={
                 detail.costs.rentUpfront
                   ? `${formatNaira(detail.costs.rentUpfront.amountMinorUnits)} for ${detail.costs.rentUpfront.periods} ${detail.costs.rentUpfront.period === "monthly" ? "month" : "year"}${detail.costs.rentUpfront.periods === 1 ? "" : "s"}`
@@ -212,11 +214,11 @@ export function ApartmentBody({
               value={detail.costs.fees.length > 0 ? formatNaira(otherFeesOf(detail)) : "Not confirmed"}
             />
             <KeyValueRow
-              label="Known total"
+              label={detail.costs.complete ? "Total package" : "Total package not confirmed"}
               value={`${formatNaira(detail.costs.knownUpfrontMinorUnits)}${detail.costs.complete ? "" : " · incomplete"}`}
             />
           </View>
-          <Text variant="footnote" tone="muted" className="mt-2">{detail.costNarrative}</Text>
+          <Text variant="footnote" tone="muted" className="mt-2">{detail.costNarrative}</Text></>}
         </Card>
       </View>
 

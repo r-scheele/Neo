@@ -24,9 +24,10 @@ export const listingBadgeTone: Record<ListingStatus, "primary" | "success" | "pr
 
 /** Naira amounts are held in minor units, so ₦150,000 is 15000000. */
 export function formatNaira(minorUnits: number | undefined): string {
-  if (minorUnits === undefined || !Number.isFinite(minorUnits)) return "—";
-  const major = minorUnits / 100;
-  return `₦${major.toLocaleString("en-NG", { maximumFractionDigits: 2 })}`;
+  if (minorUnits === undefined || !Number.isSafeInteger(minorUnits) || minorUnits < 0) return "—";
+  const amount = BigInt(minorUnits);
+  const fraction = amount % BigInt(100);
+  return `₦${(amount / BigInt(100)).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")}${fraction ? `.${String(fraction).padStart(2, "0").replace(/0$/, "")}` : ""}`;
 }
 
 export function formatRent(minorUnits: number | undefined, period: "monthly" | "annual" | undefined): string {
@@ -38,18 +39,20 @@ export function formatRent(minorUnits: number | undefined, period: "monthly" | "
 
 /** Reads what a lister typed into the rent field and returns minor units. */
 export function parseRentToMinorUnits(input: string): number | undefined {
-  const cleaned = input.replace(/[₦,\s]/g, "").trim();
-  if (!cleaned) return undefined;
-  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) return undefined;
-  const value = Number(cleaned);
-  if (!Number.isFinite(value) || value <= 0) return undefined;
-  const minorUnits = Math.round(value * 100);
-  return Number.isSafeInteger(minorUnits) ? minorUnits : undefined;
+  const match = /^(?:₦\s*|NGN\s*)?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)\s*(k|m|million)?$/i.exec(input.trim());
+  if (!match) return undefined;
+  const [whole, decimal = ""] = match[1]!.replaceAll(",", "").split(".");
+  const multiplier = !match[2] ? BigInt(1) : match[2].toLowerCase() === "k" ? BigInt(1000) : BigInt(1000000);
+  const amount = (BigInt(whole!) * BigInt(100) + BigInt(decimal.padEnd(2, "0"))) * multiplier;
+  return amount > BigInt(0) && amount <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(amount) : undefined;
 }
 
 export function formatMinorUnitsForInput(minorUnits: number | undefined): string {
   if (minorUnits === undefined) return "";
-  return String(minorUnits / 100);
+  if (!Number.isSafeInteger(minorUnits) || minorUnits < 0) return "";
+  const amount = BigInt(minorUnits);
+  const fraction = amount % BigInt(100);
+  return `${amount / BigInt(100)}${fraction ? `.${String(fraction).padStart(2, "0").replace(/0$/, "")}` : ""}`;
 }
 
 export function formatAvailability(availabilityDate: string | undefined): string {
@@ -90,7 +93,7 @@ export function missingFieldCountLabel(count: number): string {
 export function missingFieldSentence(field: string): string {
   switch (field) {
     case "lister role":
-      return "Say whether you are moving out or representing the apartment as an agent.";
+      return "Say whether you are moving out, the landlord or an agent.";
     case "canonical location":
       return "Pin the property so matches can be measured. The exact location stays private.";
     case "apartment type":
@@ -98,7 +101,10 @@ export function missingFieldSentence(field: string): string {
     case "rent and period":
       return "Add the rent and whether it is monthly or yearly.";
     case "rent periods due upfront":
-      return "Say how many rent periods are due upfront.";
+      case "rent payment period":
+      return "Say how many rent periods are included in Total package.";
+    case "cost breakdown review":
+      return "Review and confirm the itemised Total package and charges paid separately.";
     case "associated fees":
       return "Add any other fees, or confirm there are none.";
     case "availability date":

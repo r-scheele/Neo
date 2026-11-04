@@ -12,7 +12,8 @@ import {
   findOpenDomainConfirmation,
 } from "../shared/platform/domain-confirmation";
 import type { IncomingUploadFile, UploadStorage } from "../shared/uploads";
-import { homesCostBreakdown } from "./homes-costs";
+import type { RentalCostBreakdown } from "./homes-rental-costs";
+import { formatNaira, homesCostBreakdown } from "./homes-costs";
 
 export type HomesListingStatus = "draft" | "review" | "published" | "expired" | "withdrawn" | "rejected";
 export type HomesListingMediaClassification = "interior" | "walkthrough" | "exterior" | "surroundings";
@@ -41,6 +42,7 @@ export type HomesListing = {
   currency?: "NGN";
   rentPeriod?: "monthly" | "annual";
   rentPeriodsDueUpfront?: number;
+  rentalCosts?: RentalCostBreakdown;
   feesConfirmed: boolean;
   availabilityDate?: string;
   latitude?: number;
@@ -113,6 +115,7 @@ type ListingRow = {
   status: HomesListingStatus; apartment_type: string | null; rent_minor_units: string | number | null; currency: "NGN" | null;
   rent_period: "monthly" | "annual" | null; rent_periods_due_upfront: number | null; fees_confirmed: boolean; availability_date: string | null; latitude: string | number | null;
   longitude: string | number | null; location_source: HomesListing["locationSource"] | null; location_provenance_event_id: string | null;
+  rental_costs_json: string | null;
   area_label: string | null; version: number; review_digest: string | null; expires_at: string | null; published_at: string | null;
   withdrawn_at: string | null; rejected_at: string | null; created_at: string; updated_at: string;
 };
@@ -302,7 +305,7 @@ export async function updateHomesListingDetails(
     throw new Error("Homes rent must be a positive integer in minor units.");
   }
   if (input.rentMinorUnits !== undefined && !input.rentPeriod) throw new Error("Homes rent period is required with rent.");
-  if (input.rentPeriodsDueUpfront !== undefined && (!Number.isSafeInteger(input.rentPeriodsDueUpfront) || input.rentPeriodsDueUpfront < 0 || input.rentPeriodsDueUpfront > 24)) throw new Error("Homes upfront rent periods must be between 0 and 24; zero means unknown.");
+  if (input.rentPeriodsDueUpfront !== undefined && (!Number.isSafeInteger(input.rentPeriodsDueUpfront) || input.rentPeriodsDueUpfront < 0 || input.rentPeriodsDueUpfront > 24)) throw new Error("Homes rent payment periods must be between 0 and 24; zero means unknown.");
   if (input.availabilityDate !== undefined) validDate(input.availabilityDate, "Homes availability date");
   if (input.apartmentType !== undefined) boundedText(input.apartmentType, "Apartment type", 120);
   if (input.areaLabel !== undefined) {
@@ -362,7 +365,7 @@ export async function replaceHomesListingFee(
   const label = boundedText(input.label, "Homes fee label", 100);
   if (!Number.isSafeInteger(input.amountMinorUnits) || input.amountMinorUnits < 0) throw new Error("Homes fee must be a non-negative integer in minor units.");
   if (!["one_time", "monthly", "annual", "unknown"].includes(input.cadence) || (input.dueTiming !== undefined && !["upfront", "later", "unknown"].includes(input.dueTiming)) || (input.refundable !== undefined && typeof input.refundable !== "boolean")) throw new Error("Homes fee timing and refundability are invalid.");
-  if (input.periodsDueUpfront !== undefined && (!Number.isSafeInteger(input.periodsDueUpfront) || input.periodsDueUpfront < 0 || input.periodsDueUpfront > 24)) throw new Error("Homes fee upfront periods must be between 0 and 24.");
+  if (input.periodsDueUpfront !== undefined && (!Number.isSafeInteger(input.periodsDueUpfront) || input.periodsDueUpfront < 0 || input.periodsDueUpfront > 24)) throw new Error("Homes included fee periods must be between 0 and 24.");
   return await mutateDraft(db, input, "listing_fee_replaced", async (transaction, listing, now) => {
     const currentFees = await listHomesListingFees(transaction, input);
     const nextFees = [...currentFees.filter((fee) => fee.label !== label), { ...input, label, dueTiming: input.dueTiming ?? "unknown" }];
@@ -474,6 +477,7 @@ export async function homesListingMissingFields(db: AppDatabase, scope: HomesLis
   if (!listing.rentMinorUnits || !listing.rentPeriod) missing.push("rent and period");
   if (listing.rentPeriodsDueUpfront === undefined) missing.push("rent periods due upfront");
   if (!listing.feesConfirmed) missing.push("associated fees");
+  if (!listing.rentalCosts || listing.rentalCosts.rentMinorUnits !== listing.rentMinorUnits || listing.rentalCosts.rentPeriod !== listing.rentPeriod || listing.rentalCosts.rentPeriods !== listing.rentPeriodsDueUpfront || listing.rentalCosts.errors.length) missing.push("cost breakdown review");
   if (!listing.availabilityDate) missing.push("availability date");
   if (!listing.areaLabel) missing.push("safe area label");
   if (!media.some((item) => item.status === "private_draft" && (item.classification === "interior" || item.classification === "walkthrough"))) {
@@ -501,7 +505,7 @@ export async function stageHomesListingPublication(
     }
   }
   const missing = await homesListingMissingFields(db, input);
-  if (missing.length > 0) throw new Error(`Homes listing is incomplete: ${missing.join(", ")}.`);
+  if (missing.length > 0) throw new Error(`Homes listing is incomplete: ${missing.map(field => field === "rent periods due upfront" ? "rent periods included in Total package" : field).join(", ")}.`);
   return await db.transaction(async (transaction) => {
     const current = await lockOwnedListing(transaction, input);
     assertMutableDraft(current, input.expectedVersion);
@@ -656,13 +660,13 @@ export function homesListingReviewSummary(listing: HomesListing, fees: HomesList
     `Type: ${required(listing.apartmentType, "Apartment type")}`,
     `Rent: ${formatNaira(requiredNumber(listing.rentMinorUnits, "Rent"))} ${listing.rentPeriod}`,
     ...costs.lines,
-    `Upfront: ${formatNaira(costs.knownUpfrontMinorUnits)} ${costs.complete ? "total (supplier-reported)" : "known subtotal; total incomplete"}`,
+    ...(listing.rentalCosts ? [] : [`Total package${costs.complete ? "" : " not confirmed, known charges"}: ${formatNaira(costs.knownUpfrontMinorUnits)}`]),
     `Available: ${required(listing.availabilityDate, "Availability")}`,
     `Area: ${required(listing.areaLabel, "Area label")}`,
     "Canonical location: privately captured",
     `Private media ready: ${interiorCount} interior/walkthrough, ${exteriorCount} exterior/surroundings`,
   ].join("\n");
-  if (summary.length > 980) throw new Error("Homes listing review exceeds the safe WhatsApp message size.");
+  if (summary.length > 30000) throw new Error("Homes listing review exceeds the supported itemised review size.");
   return summary;
 }
 
@@ -680,6 +684,7 @@ async function mutateDraft(
     if (duplicate) return await getHomesListingOwned(transaction, input);
     const current = await lockOwnedListing(transaction, input);
     assertMutableDraft(current, input.expectedVersion);
+    if (current.rentalCosts && ["listing_fee_replaced", "listing_details_updated"].includes(eventType) && (eventType === "listing_fee_replaced" || (input as {rentMinorUnits?: number}).rentMinorUnits !== undefined || (input as {feesConfirmed?: boolean}).feesConfirmed !== undefined || (input as {rentPeriodsDueUpfront?: number}).rentPeriodsDueUpfront !== undefined || (input as {rentPeriod?: string}).rentPeriod !== undefined)) throw new Error("Review the complete rental costs to change rent or fees.");
     const now = input.now ?? new Date().toISOString();
     const metadata = await mutate(transaction, current, now);
     const updated = await getHomesListingOwned(transaction, input);
@@ -772,6 +777,7 @@ function listingReviewDigest(listing: HomesListing, fees: HomesListingFee[], med
     rentPeriod: listing.rentPeriod,
     rentPeriodsDueUpfront: listing.rentPeriodsDueUpfront,
     feesConfirmed: listing.feesConfirmed,
+    rentalCosts: listing.rentalCosts,
     availabilityDate: listing.availabilityDate,
     latitude: listing.latitude,
     longitude: listing.longitude,
@@ -833,6 +839,7 @@ function mapListing(row: ListingRow): HomesListing {
     status: row.status, ...(row.apartment_type ? { apartmentType: row.apartment_type } : {}),
     ...(row.rent_minor_units !== null ? { rentMinorUnits: Number(row.rent_minor_units) } : {}),
     ...(row.currency ? { currency: row.currency } : {}), ...(row.rent_period ? { rentPeriod: row.rent_period } : {}),
+    ...(row.rental_costs_json ? { rentalCosts: JSON.parse(row.rental_costs_json) as RentalCostBreakdown } : {}),
     feesConfirmed: Boolean(row.fees_confirmed), ...(row.rent_periods_due_upfront !== null ? { rentPeriodsDueUpfront: Number(row.rent_periods_due_upfront) } : {}), ...(row.availability_date ? { availabilityDate: row.availability_date } : {}),
     ...(row.latitude !== null ? { latitude: Number(row.latitude) } : {}), ...(row.longitude !== null ? { longitude: Number(row.longitude) } : {}),
     ...(row.location_source ? { locationSource: row.location_source } : {}),
@@ -896,6 +903,11 @@ export function publicHomesAreaLabel(value: string | null | undefined): string |
   return value && !looksLikeExactStreetAddress(value) ? value : undefined;
 }
 
+export function publicHomesApartmentReference(listingId: string): string {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(listingId)
+    ? `Apartment ${listingId.slice(0, 8).toUpperCase()}` : "Apartment";
+}
+
 function safePathPart(value: string): string {
   const part = value.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 80);
   if (!part) throw new Error("Homes storage scope is invalid.");
@@ -907,10 +919,6 @@ function canonicalValue(value: unknown): unknown {
   if (!value || typeof value !== "object") return value;
   return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([, item]) => item !== undefined)
     .sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => [key, canonicalValue(item)]));
-}
-
-function formatNaira(minorUnits: number): string {
-  return `₦${(minorUnits / 100).toLocaleString("en-NG", { minimumFractionDigits: minorUnits % 100 ? 2 : 0, maximumFractionDigits: 2 })}`;
 }
 
 function isUniqueViolation(error: unknown): boolean {

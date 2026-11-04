@@ -118,6 +118,8 @@ export type InspectionRequest = {
   id: string;
   tenantId: string;
   listingId: string;
+  listingSummary?: { apartmentType: string | null; areaLabel: string | null; rentMinorUnits: number | null; rentPeriod: string | null };
+  disputeReview?: { status: "open" | "reviewing" | "resolved" | "dismissed"; reason?: string; escalatedAt?: string; updatedAt: string };
   requesterParticipantId: string;
   agentId?: string;
   status: InspectionRequestStatus;

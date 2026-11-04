@@ -38,7 +38,7 @@ export async function startDraft(): Promise<{ draft: HomesListingDraft; created:
 
 export async function saveRole(
   listingId: string,
-  input: { listerRole: "moving_out" | "agent"; agencyName?: string },
+  input: { listerRole: "moving_out" | "landlord" | "agent"; agencyName?: string },
 ): Promise<HomesListingDraft> {
   const result = await listingsJson<{ draft: HomesListingDraft }>(listingsPaths.role(listingId), {
     method: "PUT",

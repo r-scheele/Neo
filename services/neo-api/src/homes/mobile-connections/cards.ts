@@ -37,7 +37,7 @@ export function interestConfirmCard(input: {
     id: `interest-confirm:${input.interestId}`,
     type: "interest_confirm_card",
     title: "Send your interest",
-    subtitle: "The person moving out has to agree before contact details are shared.",
+    subtitle: "The person who listed this apartment has to agree before contact details are shared.",
     version: 1,
     requiresExplicitConfirmation: true,
     data: {
@@ -46,7 +46,7 @@ export function interestConfirmCard(input: {
       listing: input.listing,
       status: input.status,
       reviewExpiresAt: input.reviewExpiresAt,
-      consentNote: "Sending interest shares your contact details only if the person moving out agrees in return.",
+      consentNote: "Sending interest shares your contact details only if the person who listed this apartment agrees in return.",
     },
     actions: [
       {

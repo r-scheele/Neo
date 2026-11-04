@@ -363,8 +363,8 @@ function requireNumber(value: unknown, field: string): number {
 }
 
 function requireListerRole(value: unknown): HomesListerRole {
-  if (value !== "moving_out" && value !== "agent") {
-    throw new HomesListingsError("invalid_request", "Choose whether you are moving out or listing as an agent.", 400);
+  if (value !== "moving_out" && value !== "landlord" && value !== "agent") {
+    throw new HomesListingsError("invalid_request", "Choose whether you are moving out, a landlord or an agent.", 400);
   }
   return value;
 }

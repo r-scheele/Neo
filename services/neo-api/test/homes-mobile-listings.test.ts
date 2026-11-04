@@ -1,3 +1,6 @@
+import { stageRentalCostReview, confirmRentalCostReview } from "../src/homes/homes-rental-costs";
+import { processHomesSupplyConversation } from "../src/homes/homes-conversation";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -94,6 +97,10 @@ async function completeDraft(
     areaLabel: "Gwarinpa, Abuja",
   });
   draft = await confirmHomesMobileListingNoFees(db, session, { listingId: draft.id, expectedVersion: draft.version });
+  const scope = { tenantId: TENANT, actorId: started.listing.ownerParticipantId, ownerParticipantId: started.listing.ownerParticipantId, listingId: draft.id, conversationIdentity: started.listing.conversationIdentity };
+  const costReview = await stageRentalCostReview(db, { ...scope, expectedVersion: draft.version, requestKey: "complete-cost-review", costs: { rent: "150000", rentPeriod: "monthly", rentPeriods: 1, charges: [], otherChargesConfirmed: true, enteredTotalPackage: "150000" } });
+  await confirmRentalCostReview(db, { ...scope, reviewId: costReview.id, digest: costReview.digest, confirmed: true });
+  draft = await mustDraft(db, session, draft.id);
   draft = await setHomesMobileListingLocation(db, session, {
     listingId: draft.id,
     expectedVersion: draft.version,
@@ -696,9 +703,46 @@ test("MV-L16 canonical boundary rejects named street addresses and impossible da
     }
     await assert.rejects(() => updateHomesMobileListingDetails(db, session, {listingId: draft.id, expectedVersion: draft.version, availabilityDate: "2026-02-31"}),
       (error: unknown) => error instanceof HomesListingsError && error.code === "invalid_request");
-    draft = await updateHomesMobileListingDetails(db, session, {listingId: draft.id, expectedVersion: draft.version, rentMinorUnits: 12000050, rentPeriod: "monthly"});
+    await assert.rejects(() => updateHomesMobileListingDetails(db, session, {listingId: draft.id, expectedVersion: draft.version, rentMinorUnits: 12000050, rentPeriod: "monthly"}));
+    const owned = await db.queryOne<{ owner_participant_id: string; conversation_identity: string }>("SELECT owner_participant_id,conversation_identity FROM homes_listings WHERE id=$1", [draft.id]);
+    const scope = {tenantId:TENANT, actorId:owned!.owner_participant_id, ownerParticipantId:owned!.owner_participant_id, listingId:draft.id, conversationIdentity:owned!.conversation_identity};
+    const costs = await stageRentalCostReview(db,{...scope,expectedVersion:draft.version,requestKey:"precise-kobo",costs:{rent:"120000.50",rentPeriod:"monthly",rentPeriods:1,charges:[],otherChargesConfirmed:true,enteredTotalPackage:"120000.50"}});
+    await confirmRentalCostReview(db,{...scope,reviewId:costs.id,digest:costs.digest,confirmed:true});
+    draft = await mustDraft(db,session,draft.id);
     const review = await stageHomesMobileListingReview(db, session, {listingId: draft.id, expectedVersion: draft.version});
     assert.match(review.summary, /Rent: ₦120,000\.5/);
-    assert.match(review.summary, /Upfront: ₦120,000\.5/);
+    assert.match(review.summary, /Total package: ₦120,000\.5/);
+  } finally { await db.close(); }
+});
+
+
+test("long itemised rental reviews remain complete in the app and cannot become oversized WhatsApp confirmations", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const session = sessionFor("+2348000000351");
+    const draft = await completeDraft(db, memoryStorage().storage, session);
+    const owner = (await db.queryOne<{ owner_participant_id: string }>("SELECT owner_participant_id FROM homes_listings WHERE id=$1", [draft.id]))!.owner_participant_id;
+    const conversationIdentity = `${ROUTE}:${session.canonicalPhone}`;
+    const scope = { tenantId: TENANT, actorId: owner, ownerParticipantId: owner, listingId: draft.id, conversationIdentity };
+    const costs = { rent: "150000", rentPeriod: "monthly" as const, rentPeriods: 1, enteredTotalPackage: "150000", otherChargesConfirmed: true,
+      charges: Array.from({ length: 30 }, (_, index) => ({ feeTypeId: "other", feePolicyVersion: 1, customName: `Disclosed estate charge ${index + 1} for shared building facilities and maintenance`, explanation: "This synthetic disclosed charge is collected separately before moving in.", amount: "1000", inclusion: "separate" as const, paymentStage: "before_move_in", refundable: false })) };
+    const review = await stageRentalCostReview(db, { ...scope, expectedVersion: draft.version, requestKey: "long-cost-review", costs });
+    const confirmed = await confirmRentalCostReview(db, { ...scope, reviewId: review.id, digest: review.digest, confirmed: true });
+    const appReview = await stageHomesMobileListingReview(db, session, { listingId: draft.id, expectedVersion: confirmed.confirmedListingVersion! });
+    assert.ok(appReview.summary.length > 4000);
+    assert.match(appReview.summary, /Disclosed estate charge 30/);
+    assert.equal(appReview.rentalCosts.charges.length, 30);
+    assert.equal(appReview.rentalCosts.totalPackageMinorUnits, 15000000);
+    const phone = session.canonicalPhone;
+    const whatsapp = await processHomesSupplyConversation(db, { tenantId: TENANT, conversationIdentity,
+      routeId: ROUTE, sourceEventId: "long-review-resume", traceId: "long-review-resume", provider: mockWhatsAppProvider,
+      event: { eventId: "long-review-resume", providerMessageId: "long-review-resume", fromPhoneNumber: phone, messageType: "text", body: "resume", rawPayload: {} } });
+    assert.equal(whatsapp.outcome, "homes_listing_review_in_app");
+    assert.equal(whatsapp.message.messageType, "text");
+    assert.match(whatsapp.message.body!, /review every charge/);
+    assert.ok(whatsapp.message.body!.length <= 1024);
+    assert.equal(whatsapp.message.interactive, undefined);
   } finally { await db.close(); }
 });

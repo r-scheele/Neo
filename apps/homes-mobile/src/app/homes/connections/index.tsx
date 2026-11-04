@@ -6,7 +6,7 @@ import { EmptyBlock, ListGroup, PhotoSlot, Pill } from "@/components/homes/hando
 import { LoadError } from "@/components/load-error";
 import { Alert, Icon, SegmentedControl, Skeleton, Text } from "@/components/ui";
 import { cn } from "@/lib/cn";
-import { needsSignIn, useConnectionsOverview } from "@/features/homes/connections";
+import { connectionDetailPath, needsSignIn, useConnectionsOverview } from "@/features/homes/connections";
 
 
 type Tab = "requests" | "people" | "connections";
@@ -116,10 +116,10 @@ export default function HomesConnectionsScreen() {
                     <ConnectionRow
                       key={connection.introductionId}
                       first={index === 0}
-                      title={connection.otherParty?.name ?? "Connection"}
+                      title={listingTitle(connection.listing)}
                       meta={`Introduced ${formatDate(connection.introducedAt)}`}
                       status="introduced"
-                      onPress={() => open(`/homes/connections/request/${connection.interestId}`)}
+                      onPress={() => open(connectionDetailPath(connection))}
                     />
                   ))}
                 </ListGroup>

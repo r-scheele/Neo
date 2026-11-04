@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { formatNaira as naira, rentalBudgetLimits } from "../homes-costs";
 /**
  * Neo Homes mobile — search-agent service.
  *
@@ -76,7 +77,7 @@ export const homesCanonicalSearchPlanner: HomesSearchPlanner = {
     });
     const questions: string[] = [];
     if (extraction.ambiguousRentBudget) {
-      questions.push(`Is ${extraction.ambiguousRentBudget.display} your rent limit or your total upfront cash limit?`);
+      questions.push(`Is ${extraction.ambiguousRentBudget.display} your rent limit or your Total package limit?`);
     }
     if (extraction.proximityReference) {
       questions.push(`To use "close to ${extraction.proximityReference}", share that place on the map and set a maximum distance.`);
@@ -85,7 +86,7 @@ export const homesCanonicalSearchPlanner: HomesSearchPlanner = {
       status: "ok",
       source: "homes_canonical_capture",
       criteria: extraction.criteria,
-      ...(questions.length > 0 ? { clarification: questions.join(" ") } : {}),
+      ...(questions.length > 0 ? { clarification: questions[0] } : {}),
     };
   },
 };
@@ -107,7 +108,7 @@ export type HomesSearchAgent = {
 };
 
 export function createHomesSearchAgent(options: { planner?: HomesSearchPlanner } = {}): HomesSearchAgent {
-  return { planner: options.planner ?? unavailableHomesSearchPlanner };
+  return { planner: options.planner ?? homesCanonicalSearchPlanner };
 }
 
 /* ------------------------------------------------------------------ */
@@ -145,10 +146,6 @@ export class HomesSearchAgentError extends Error {
 /* Cards                                                               */
 /* ------------------------------------------------------------------ */
 
-function naira(minorUnits: number): string {
-  return `₦${(minorUnits / 100).toLocaleString("en-NG", { maximumFractionDigits: 2 })}`;
-}
-
 function canEditSearch(search: HomesSearchSubscription): boolean {
   return ["draft", "active", "paused"].includes(search.status);
 }
@@ -180,13 +177,11 @@ export function buildCriteriaCard(search: HomesSearchSubscription, missingFields
 }
 
 export function buildBudgetCard(search: HomesSearchSubscription, budgetQuestion?: string): HomesGenerativeCard<"budget_rent_fee_card", HomesBudgetRentFeeCardData> {
-  const subtitle = search.maxRentMinorUnits
-    ? `${naira(search.maxRentMinorUnits)} ${search.maxRentPeriod ?? ""}`.trim()
-    : search.maxUpfrontMinorUnits
-      ? `${naira(search.maxUpfrontMinorUnits)} upfront`
-      : search.unresolvedBudgetMinorUnits
-        ? `${naira(search.unresolvedBudgetMinorUnits)} — needs a meaning`
-        : "No budget set yet";
+  const { packageMaximum, rentMaximum } = rentalBudgetLimits(search);
+  const subtitle = search.unresolvedBudgetMinorUnits
+    ? `${naira(search.unresolvedBudgetMinorUnits)}, meaning to confirm`
+    : packageMaximum !== undefined ? `${naira(packageMaximum)} Total package`
+      : rentMaximum !== undefined ? `${naira(rentMaximum)} ${search.maxRentPeriod ?? ""}`.trim() : "No budget set yet";
   return {
     id: `search-budget:${search.id}`,
     type: "budget_rent_fee_card",
@@ -201,6 +196,7 @@ export function buildBudgetCard(search: HomesSearchSubscription, budgetQuestion?
       ...(search.maxRentPeriod ? { maxRentPeriod: search.maxRentPeriod } : {}),
       ...(search.maxUpfrontMinorUnits !== undefined ? { maxUpfrontMinorUnits: search.maxUpfrontMinorUnits } : {}),
       ...(search.unresolvedBudgetMinorUnits !== undefined ? { unresolvedBudgetMinorUnits: search.unresolvedBudgetMinorUnits } : {}),
+      allowIncompleteCosts: search.allowIncompleteCosts ?? false,
       ...(search.feeTreatment ? { feeTreatment: search.feeTreatment } : {}),
       ...(budgetQuestion ? { budgetQuestion } : {}),
     },
@@ -420,7 +416,7 @@ export function buildMatchExplanation(
   projection: HomesMatchProjection,
   property: HomesPropertyDetail,
 ): HomesMatchExplanation {
-  const rentLimitMinorUnits = projection.max_rent_minor_units === null ? undefined : Number(projection.max_rent_minor_units);
+  const { packageMaximum, rentMaximum: rentLimitMinorUnits } = rentalBudgetLimits({ maxRentMinorUnits: projection.max_rent_minor_units === null ? undefined : Number(projection.max_rent_minor_units), maxUpfrontMinorUnits: projection.max_upfront_minor_units === null ? undefined : Number(projection.max_upfront_minor_units), feeTreatment: projection.fee_treatment ?? undefined });
   const annualLimitMinorUnits = rentLimitMinorUnits === undefined
     ? undefined
     : rentLimitMinorUnits * (projection.max_rent_period === "monthly" ? 12 : 1);
@@ -432,13 +428,11 @@ export function buildMatchExplanation(
       met: property.reasons.includes("apartment type") ? true : null,
       detail: `You asked for ${projection.search_apartment_type ?? "any type"}; this one is ${property.apartmentType}.`,
     },
-    {
+    ...(annualLimitMinorUnits === undefined ? [] : [{
       label: "Budget",
-      met: annualLimitMinorUnits === undefined ? null : annualTotal <= annualLimitMinorUnits,
-      detail: annualLimitMinorUnits === undefined
-        ? "No rent limit is set on this search yet."
-        : `Annual ${projection.fee_treatment === "rent_plus_disclosed_fees" ? "rent and disclosed fees" : "rent"} ${naira(annualTotal)} against your limit of ${naira(annualLimitMinorUnits)}.`,
-    },
+      met: annualTotal <= annualLimitMinorUnits,
+      detail: `Annual rent ${naira(annualTotal)} against your limit of ${naira(annualLimitMinorUnits)}.`,
+    }]),
     {
       label: "Location",
       met: projection.distance_km !== null ? (projection.max_distance_km === null ? null : Number(projection.distance_km) <= Number(projection.max_distance_km)) : property.reasons.includes("area") ? true : null,
@@ -454,13 +448,13 @@ export function buildMatchExplanation(
         : "The supplier has not confirmed an availability date.",
     },
   ];
-  if (projection.max_upfront_minor_units !== null) {
+  if (packageMaximum !== undefined) {
     checks.push({
-      label: "Upfront cash",
-      met: property.costs.complete ? property.costs.knownUpfrontMinorUnits <= Number(projection.max_upfront_minor_units) : null,
+      label: "Maximum Total package",
+      met: property.costs.complete ? property.costs.knownUpfrontMinorUnits <= packageMaximum : null,
       detail: property.costs.complete
-        ? `Known upfront ${naira(property.costs.knownUpfrontMinorUnits)} against your limit of ${naira(Number(projection.max_upfront_minor_units))}.`
-        : `Upfront total is incomplete: ${property.costs.unknowns.join(", ")}.`,
+        ? `Known included charges ${naira(property.costs.knownUpfrontMinorUnits)} against your limit of ${naira(packageMaximum)}.`
+        : `Total package not confirmed: ${property.costs.unknowns.join(", ")}.`,
     });
   }
   const data: HomesMatchExplanationCardData = {
@@ -525,7 +519,7 @@ export async function buildMatchesScreen(db: AppDatabase, session: HomesMobileSe
 export type HomesSearchAgentCommand =
   | { type: "create_draft" }
   | { type: "set_criteria"; searchId: string; expectedVersion: number; payload: { apartmentType?: string; areaLabel?: string; moveInStart?: string; moveInEnd?: string; hardRequirements?: string; preferences?: string } }
-  | { type: "set_budget"; searchId: string; expectedVersion: number; payload: { maxRentMinorUnits?: number; maxRentPeriod?: "monthly" | "annual"; maxUpfrontMinorUnits?: number; feeTreatment?: "rent_only" | "rent_plus_disclosed_fees" } }
+  | { type: "set_budget"; searchId: string; expectedVersion: number; payload: { maxRentMinorUnits?: number; maxRentPeriod?: "monthly" | "annual"; maxUpfrontMinorUnits?: number; feeTreatment?: "rent_only" | "rent_plus_disclosed_fees"; allowIncompleteCosts?: boolean } }
   | { type: "consent_alerts"; searchId: string; expectedVersion: number; payload: { consent: boolean; notificationPreference?: "standard" | "instant" } }
   | { type: "stage_action"; searchId: string; expectedVersion: number; action: HomesSearchAction }
   | { type: "confirm_action"; searchId: string; action: HomesSearchAction; confirmationId: string }

@@ -134,7 +134,7 @@ export function inspectionStatusAlert(status: InspectionRequestStatus): Inspecti
     case "expired":
       return { title: "Expired", detail: "The quote ran out before it was confirmed. Ask for a new one.", tone: "danger" };
     case "disputed":
-      return { title: "Disputed", detail: "Homes staff will look at your dispute. The inspection report stays on file until they decide.", tone: "danger" };
+      return { title: "Disputed", detail: "Homes staff will look at this dispute. The inspection report stays on file until they decide.", tone: "danger" };
     default:
       return { title: words(status), detail: "", tone: "neutral" };
   }

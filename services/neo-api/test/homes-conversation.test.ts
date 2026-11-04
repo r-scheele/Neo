@@ -1,3 +1,4 @@
+import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -94,12 +95,16 @@ test("MV-03 WhatsApp supply resumes one private draft and publishes only the rev
     await turn({ body: "2026-09-01" });
     const interior = await turn({ messageType: "video", body: "walkthrough", media: { id: "media-walkthrough", kind: "video", mimeType: "video/mp4" } });
     assert.match(interior.message.body ?? "", /exterior|surroundings/i);
-    const review = await turn({ messageType: "image", body: "outside", media: { id: "media-exterior", kind: "image", mimeType: "image/jpeg" } });
+    const costsPrompt = await turn({ messageType: "image", body: "outside", media: { id: "media-exterior", kind: "image", mimeType: "image/jpeg" } });
+    assert.match(costsPrompt.message.body ?? "", /itemised Total package/);
+    const captured = await db.queryOne<{ id: string; owner_participant_id: string; conversation_identity: string }>("SELECT id,owner_participant_id,conversation_identity FROM homes_listings WHERE source_route_id='homes-primary'");
+    await confirmFixtureRentalCosts(db, { tenantId: "neo-homes", actorId: "+2348000000051", ownerParticipantId: captured!.owner_participant_id, listingId: captured!.id, conversationIdentity: captured!.conversation_identity }, "2026-08-03T10:14:30.000Z");
+    const review = await turn({ body: "resume" });
     assert.equal(review.outcome, "homes_listing_review_ready");
     assert.equal(review.message.messageType, "interactive");
     assert.ok((review.message.body ?? "").length <= 1024);
-    assert.match(review.message.body ?? "", /₦3,800,000 total \(supplier-reported\)/);
-    assert.match(review.message.body ?? "", /Caution deposit.*refundable/);
+    assert.match(review.message.body ?? "", /Total package: ₦3,800,000/);
+    assert.match(review.message.body ?? "", /Caution fee.*refundable/);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_fees"))?.count, 2);
     assert.deepEqual(await db.queryOne("SELECT label, amount_minor_units, upfront_periods FROM homes_listing_fees WHERE label = $1", ["Service charge"]), { label: "Service charge", amount_minor_units: 25_000_000, upfront_periods: 1 });
     assert.doesNotMatch(review.message.body ?? "", /9\.0765|7\.3986|media-walkthrough|homes\//);

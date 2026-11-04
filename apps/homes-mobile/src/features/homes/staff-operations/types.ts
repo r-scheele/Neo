@@ -4,9 +4,12 @@
  * shown here.
  */
 
+import type { InspectionAgentCard, InspectionRequest, InspectionService, InspectionSlot } from "../inspection-trust/types";
+
 export type StaffRole = "super_admin" | "ops_admin" | "support_admin";
 
 export type StaffCapability = {
+  canManageInspections: boolean;
   canModerateListings: boolean;
   canReviewAbuseReports: boolean;
   canManageAccessPasses: boolean;
@@ -84,6 +87,8 @@ export type StaffAbuseReportItem = {
   reason: string;
   details?: string;
   status: "open" | "reviewing" | "resolved" | "dismissed";
+  escalation?: { reason: string; actorUserId: string; createdAt: string };
+  inspectionDispute?: { requestId?: string };
   outcomeReason?: string;
   reviewedByUserId?: string;
   reviewedAt?: string;
@@ -192,6 +197,9 @@ export type StaffLaunchControls = {
 };
 
 export type StaffOverview = {
+  inspectionAgents: StaffInspectionAgent[];
+  inspectionRequests: (InspectionRequest & { listingLabel: string; eligibleAgentIds: string[] })[];
+  inspectionServices: InspectionService[];
   capability: StaffCapabilitySummary;
   listings: StaffListingItem[];
   abuseReports: StaffAbuseReportItem[];
@@ -200,6 +208,15 @@ export type StaffOverview = {
   activityHistory: StaffActivityEntry[];
   dashboard: StaffDashboard;
   launchControls: StaffLaunchControls;
+};
+
+export type StaffInspectionAgent = Omit<InspectionAgentCard, "rating" | "openSlotCount"> & {
+  participantId: string;
+  status: "active" | "paused" | "retired";
+  approvedAt: string;
+  approvalReference: string;
+  version: number;
+  slots: InspectionSlot[];
 };
 
 export type StaffConfirmationStage = {
@@ -212,6 +229,9 @@ export type StaffConfirmationStage = {
 };
 
 export type StaffActionType =
+  | "register_inspection_agent"
+  | "publish_inspection_slots"
+  | "assign_inspection_agent"
   | "create_access_product"
   | "expire_access_grant"
   | "add_approved_tester"

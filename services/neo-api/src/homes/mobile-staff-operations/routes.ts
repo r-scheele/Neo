@@ -23,6 +23,7 @@ export type StaffRouteOptions = {
 };
 
 const ACTION_TYPES: readonly StaffActionType[] = [
+  "register_inspection_agent", "publish_inspection_slots", "assign_inspection_agent",
   "create_access_product", "expire_access_grant", "add_approved_tester", "approve_verified", "reject_verified", "revoke_verified",
   "reject_listing",
   "resolve_abuse_report",

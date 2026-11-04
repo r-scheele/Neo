@@ -95,7 +95,7 @@ export async function processHomesDemandConversation(
     if(candidates.length!==1)return response("homes_search_edit_ambiguous","Name the search you want to change. No search changed.",0);
     draft=candidates[0];
     const amountEdit=body.match(/^(?:raise|lower)(?: it| (?:the )?budget)?\s+to\s+(.+)$/i);
-    if(amountEdit){if(draft.maxRentMinorUnits&&!draft.maxUpfrontMinorUnits)body=`rent ${amountEdit[1]} ${draft.maxRentPeriod}`;else if(draft.maxUpfrontMinorUnits&&!draft.maxRentMinorUnits)body=`total upfront ${amountEdit[1]}`;else return response('homes_search_edit_clarification','Which limit should change: rent or total upfront cash? Nothing changed.',0,draft.id);}
+    if(amountEdit){if(draft.maxRentMinorUnits&&!draft.maxUpfrontMinorUnits)body=`rent ${amountEdit[1]} ${draft.maxRentPeriod}`;else if(draft.maxUpfrontMinorUnits&&!draft.maxRentMinorUnits)body=`total upfront ${amountEdit[1]}`;else return response('homes_search_edit_clarification','Which limit should change: rent only or Total package? Nothing changed.',0,draft.id);}
     if(/^remove\b/i.test(body))return response("homes_search_edit_clarification","Send the replacement area. Neo will not silently broaden your search.",0,draft.id);
   }
 
@@ -224,7 +224,7 @@ async function stageAction(db: AppDatabase, input: { tenantId: string; conversat
 function clarificationPrompt(extracted: HomesDemandCriteriaExtraction): string | undefined {
   const questions: string[] = [];
   if (extracted.ambiguousRentBudget) {
-    questions.push(`Is ${extracted.ambiguousRentBudget.display} your rent limit or your total upfront cash limit? For rent, include monthly or annual, for example “rent ${extracted.ambiguousRentBudget.display} per year”.`);
+    questions.push(`Is ${extracted.ambiguousRentBudget.display} your rent limit or your Total package limit? For rent, include monthly or annual, for example “rent ${extracted.ambiguousRentBudget.display} per year”.`);
   }
   if (extracted.proximityReference) {
     questions.push(`To use “close to ${extracted.proximityReference}”, please share that place as a WhatsApp location and tell me the maximum distance or travel time you would accept.`);
@@ -253,8 +253,8 @@ function demandPrompt(field?: string): WhatsAppOutboundMessagePayload {
   const body = ({
     "apartment type": "What type of apartment do you need? For example: two-bedroom flat.",
     "desired area or reference location": "Which area do you want? You can type a neighbourhood or privately share a WhatsApp reference location.",
-    "maximum rent": "What is your budget? Say rent with monthly or annual, or total upfront cash including rent and fees. For example: ₦3.5m rent a year, or ₦4m total upfront.",
-    "maximum upfront cash": "What is the most cash you can pay upfront, including rent and fees? For example: ₦4m total upfront.",
+    "maximum rent": "What is your budget? Say rent only with monthly or annual, or Total package for rent and included charges. For example: ₦3.5m rent a year, or ₦4m Total package.",
+    "maximum upfront cash": "What is your Maximum Total package for rent and included charges? For example: ₦4m Total package.",
   } as Record<string, string>)[field ?? ""] ?? "Continue your apartment search when ready.";
   return homesReply(body, field ? [] : [{ id: "resume", title: "Continue search" }]);
 }

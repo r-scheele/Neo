@@ -27,17 +27,17 @@ test("Homes intake separates stated caps without inventing rent from move timing
   assert.deepEqual(entire, { maxUpfrontMinorUnits: 300_000_000 });
 });
 
-test("Homes upfront cash counts every rent period and refundable deposits while exposing unknowns", () => {
+test("Homes Total package counts every rent period and refundable deposits while exposing unknowns", () => {
   const listing = { rentMinorUnits: 250_000_000, rentPeriod: "annual" as const, rentPeriodsDueUpfront: 2, feesConfirmed: true };
   const deposit = { label: "Deposit", amountMinorUnits: 20_000_000, cadence: "one_time" as const, dueTiming: "upfront" as const, refundable: true, sourceEventId: "fee-source" };
   const cost = homesCostBreakdown(listing, [deposit]);
   assert.equal(cost.knownUpfrontMinorUnits, 520_000_000);
   assert.equal(cost.complete, true);
   const description=homesCostDescription(cost);
-  assert.match(description,/supplier says you'll need ₦5,000,000 upfront for 2 years of rent/);
-  assert.match(description,/Deposit costs ₦200,000.*one-time charge; due upfront.*refundable/s);
-  assert.match(description,/total upfront cost is ₦5,200,000/);
-  assert.match(description,/For comparison, one year of rent plus the disclosed fees comes to ₦2,700,000/);
+  assert.match(description,/Rent is ₦5,000,000 for 2 years/);
+  assert.match(description,/Deposit: ₦200,000.*one-time charge; included in Total package.*refundable/s);
+  assert.match(description,/Total package: ₦5,200,000/);
+  assert.equal(cost.annualRentPlusFeesMinorUnits, 270_000_000);
   assert.doesNotMatch(description,/Costs are supplier-reported:|Rent due upfront:|Unknowns:|Normalized annual/);
   assert.match(cost.lines.join("\n"), /Deposit.*refundable/);
   assert.equal(homesCostBreakdown({ ...listing, rentPeriodsDueUpfront: 0 }, [deposit]).complete, false);
@@ -46,8 +46,8 @@ test("Homes upfront cash counts every rent period and refundable deposits while 
   assert.equal(homesCostBreakdown(listing, [{ ...deposit, cadence: "unknown" }]).complete, false);
   const recurring = { ...deposit, cadence: "monthly" as const };
   const uncertain=homesCostDescription(homesCostBreakdown({...listing,feesConfirmed:false},[{...recurring,refundable:undefined,dueTiming:'unknown'}]));
-  assert.match(uncertain,/charged each month; the due date is unconfirmed/);assert.match(uncertain,/don't yet know if it's refundable/);assert.match(uncertain,/incomplete:.*Deposit due time.*other mandatory fees/s);
-  assert.match(homesCostDescription(homesCostBreakdown(listing,[{...recurring,periodsDueUpfront:3,refundable:false}])),/3 periods upfront/);
+  assert.match(uncertain,/charged each month; payment timing not yet confirmed/);assert.match(uncertain,/don't yet know if it's refundable/);assert.match(uncertain,/Total package not confirmed.*Deposit due time.*other mandatory fees/s);
+  assert.match(homesCostDescription(homesCostBreakdown(listing,[{...recurring,periodsDueUpfront:3,refundable:false}])),/Payment covers 3 periods/);
   assert.equal(homesCostBreakdown(listing, [recurring]).complete, false);
   assert.equal(homesCostBreakdown(listing, [{ ...recurring, periodsDueUpfront: 3 }]).knownUpfrontMinorUnits, 560_000_000);
   assert.throws(() => homesCostBreakdown({ ...listing, rentMinorUnits: Number.MAX_SAFE_INTEGER }, []), /safe minor units/);

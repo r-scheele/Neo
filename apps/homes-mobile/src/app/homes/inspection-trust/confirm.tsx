@@ -1,241 +1,96 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { ScrollView, View } from "react-native";
 
-import { Icon, Skeleton, Text } from "@/components/ui";
-import { inspectionErrorMessage } from "@/features/homes/inspection-trust/hooks";
-import { inspectionTrustErrorMessage } from "@/features/homes/inspection-trust/client";
+import { Skeleton, Text } from "@/components/ui";
+import { useLocalAuth } from "@/lib/auth/local-session";
+import { inspectionErrorMessage, useInspectionRequest } from "@/features/homes/inspection-trust/hooks";
 import { useInspectionTrust } from "@/features/homes/inspection-trust/provider";
-import type { InspectionRequest, InspectionSlot } from "@/features/homes/inspection-trust/types";
-import {
-  ErrorBanner,
-  FlowAlert,
-  FlowButton,
-  FlowSheet,
-  PageHeading,
-  SummaryRows,
-  ScreenFooter,
-  dateTimeLabel,
-  naira,
-} from "@/features/homes/trust-flow";
-import { ListingSummaryCard, QuotePanel, SCOPE_CHOICES } from "@/features/homes/trust-flow/inspection-ui";
+import { formatSlotTime } from "@/features/homes/inspection-trust/state";
+import { QuoteCard } from "@/features/homes/inspection-trust/components/quote-card";
+import { SlotPicker } from "@/features/homes/inspection-trust/components/slot-picker";
+import { ErrorBanner, FlowAlert, FlowButton, FlowSheet, PageHeading, SummaryRows, ScreenFooter } from "@/features/homes/trust-flow";
+import { ListingSummaryCard, useAgentName } from "@/features/homes/trust-flow/inspection-ui";
 
-type SheetState = "ready" | "confirming" | "payment-unavailable" | "quote-changed" | "confirmed";
-
-/** The explicit confirmation sheet for one inspection booking. */
+/** The requester reviews recorded terms and deliberately chooses an open time. */
 export default function ConfirmInspectionScreen() {
-  const params = useLocalSearchParams<{ requestId?: string; slotId?: string }>();
+  const params = useLocalSearchParams<{ requestId?: string }>();
   const router = useRouter();
   const client = useInspectionTrust();
+  const { session } = useLocalAuth();
+  const { data, error, retry, refresh } = useInspectionRequest(params.requestId);
+  const request = data?.request;
+  const slots = data?.slots ?? [];
+  const [selectedSlotId, setSelectedSlotId] = useState<string>();
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const agentName = useAgentName(request?.listingId, request?.agentId);
 
-  const [request, setRequest] = useState<InspectionRequest | null>(null);
-  const [slots, setSlots] = useState<InspectionSlot[]>([]);
-  const [selectedSlotId, setSelectedSlotId] = useState<string | undefined>(params.slotId);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [sheet, setSheet] = useState<SheetState>("ready");
-  const [sheetError, setSheetError] = useState<string | null>(null);
-  const [previousFee, setPreviousFee] = useState<number | undefined>(undefined);
-
-  const load = useCallback(async () => {
-    if (!params.requestId) return;
-    try {
-      const result = await client.getRequest(params.requestId);
-      setRequest(result.request);
-      setSlots(result.slots);
-      setSelectedSlotId((current) => current ?? result.request.chosenSlotId ?? result.slots[0]?.id);
-      setError(null);
-    } catch (caught) {
-      setError(inspectionErrorMessage(caught as Error));
-    } finally {
-      setLoading(false);
-    }
-  }, [client, params.requestId]);
-
-  useEffect(() => {
-    if (!params.requestId) return;
-    let active = true;
-    const run = async () => {
-      await load();
-      if (!active) return;
-    };
-    void run();
-    return () => {
-      active = false;
-    };
-  }, [load, params.requestId]);
-
-  const back = () => {
-    if (router.canGoBack()) router.back();
-    else router.replace("/homes/inspection-trust" as never);
-  };
-
-  const openRequests = () => {
-    router.replace("/homes/inspection-trust/requests" as never);
-  };
-
+  const back = () => router.canGoBack() ? router.back() : router.replace("/homes/inspection-trust/requests" as never);
+  const openStatus = () => router.replace({ pathname: "/homes/inspection-trust/status", params: { requestId: params.requestId } });
   const quote = request?.quote;
-  const selectedSlot = slots.find((slot) => slot.id === selectedSlotId) ?? slots[0];
+  const selectedSlot = slots.find(slot => slot.id === selectedSlotId);
+  const ownRequest = !!session && session.participantId === request?.requesterParticipantId;
+  const canBook = ownRequest && request?.status === "awaiting_confirmation" && !!quote && quote.feeMinorUnits === 0 && !!selectedSlot;
 
   const confirm = async () => {
-    if (!request || !quote || !selectedSlot) return;
-    setSheet("confirming");
-    setSheetError(null);
+    if (!canBook || !request || !quote || !selectedSlot || busy) return;
+    setBusy(true);
+    setActionError(null);
     try {
       await client.confirm({ requestId: request.id, slotId: selectedSlot.id, expectedQuoteVersion: quote.quoteVersion });
-      setSheet("confirmed");
+      setReviewOpen(false);
+      setConfirmed(true);
     } catch (caught) {
-      const code = (caught as { code?: string }).code ?? "";
-      if (code === "stale_quote" || code === "quote_expired" || code === "slot_taken") {
-        setPreviousFee(quote.feeMinorUnits);
-        setSheetError(inspectionTrustErrorMessage(code, "The quote changed. Read it again before you confirm."));
-        setSheet("quote-changed");
-        await load();
-      } else if (code.includes("payment")) {
-        setSheet("payment-unavailable");
-      } else {
-        setSheetError(inspectionErrorMessage(caught as Error));
-        setSheet("ready");
-      }
-    }
+      setActionError(inspectionErrorMessage(caught as Error));
+      setReviewOpen(false);
+      setSelectedSlotId(undefined);
+      await refresh();
+    } finally { setBusy(false); }
   };
 
-  const closeSheet = () => {
-    router.back();
-  };
-
-  return (
-    <View className="flex-1 bg-surface">
-      <StatusBar style="dark" />
-      <ScrollView className="flex-1" contentInsetAdjustmentBehavior="never" contentContainerClassName="pb-8">
-        <PageHeading
-          title="Inspection"
-          subtitle="Tell the agent what to check. You read the quote and choose the time before anything is booked."
-          onBack={back}
-        />
-
-        {error ? (
-          <View className="mt-3 px-5">
-            <ErrorBanner message={error} onRetry={() => void load()} />
-          </View>
-        ) : null}
-
-        {loading ? (
-          <View className="mt-6 gap-4 px-5">
-            <Skeleton className="h-20 w-full rounded-lg" />
-            <Skeleton className="h-44 w-full rounded-lg" />
-          </View>
-        ) : request ? (
-          <>
-            <View className="mt-6 px-5">
-              <ListingSummaryCard listingId={request.listingId} />
-            </View>
-            <View className="mt-6 px-5">
-              <Text variant="label" className="mb-2 font-jakarta-medium">
-                What should the agent check
-              </Text>
-              <View className="flex-row flex-wrap gap-2">
-                {SCOPE_CHOICES.map((choice) => (
-                  <View key={choice} className="h-11 flex-row items-center gap-1.5 rounded-sm border border-border bg-surface px-3.5">
-                    <Text variant="label">{choice}</Text>
-                  </View>
-                ))}
-              </View>
-              <View className="mt-3">
-                <QuotePanel
-                  quote={quote}
-                  agentName={undefined}
-                  slot={selectedSlot}
-                  pill={{ label: request.status === "pending_assignment" ? "Requested" : "Quote ready", tone: request.status === "pending_assignment" ? "attention" : "success" }}
-                  previousFeeMinorUnits={sheet === "quote-changed" ? previousFee : undefined}
-                />
-              </View>
-            </View>
-          </>
-        ) : null}
-      </ScrollView>
-
-      <ScreenFooter showNote={false}>
-        <FlowButton title="See my requests" variant="secondary" onPress={openRequests} />
-      </ScreenFooter>
-
-      <FlowSheet
-        visible={!loading && !!request && sheet !== "confirmed"}
-        title={sheet === "payment-unavailable" ? "Payment unavailable" : sheet === "quote-changed" ? "Quote changed" : "Confirm inspection"}
-        onClose={() => {
-          if (sheet !== "confirming") closeSheet();
-        }}
-      >
-        {sheetError ? (
-          <View className="mt-3">
-            <FlowAlert tone="danger" message={sheetError} onDismiss={() => setSheetError(null)} />
-          </View>
-        ) : null}
-        {sheet === "payment-unavailable" ? (
-          <View className="mt-3">
-            <FlowAlert tone="danger" title="Payment unavailable" message="No payment was taken." />
-          </View>
-        ) : null}
-
-        <View className="mt-4">
-          <SummaryRows
-            rows={[
-              { label: "Fee", value: quote ? naira(quote.feeMinorUnits) : "—" },
-              { label: "Date and time", value: selectedSlot ? dateTimeLabel(selectedSlot.startsAt) : "—" },
-            ]}
-          />
-        </View>
-
-        <View className="mt-4">
-          <Text variant="label" className="font-jakarta-semibold">
-            Included
-          </Text>
-          <View className="mt-2 gap-2">
-            {["Dated photos", "Condition notes", "Seller-present visit"].map((item) => (
-              <View key={item} className="flex-row items-center gap-2.5">
-                <Icon name="check" size={16} tone="success" />
-                <Text variant="body">{item}</Text>
-              </View>
-            ))}
-          </View>
-        </View>
-
-        <View className="mb-2 mt-5 gap-3">
-          <FlowButton
-            title="Confirm inspection"
-            loading={sheet === "confirming"}
-            onPress={() => void confirm()}
-          />
-          <FlowButton title="Not now" variant="secondary" disabled={sheet === "confirming"} onPress={closeSheet} />
-        </View>
-        <Text variant="caption" tone="muted" className="mb-2 text-center">
-          You can dispute the report within 48 hours.
-        </Text>
-      </FlowSheet>
-
-      <FlowSheet visible={sheet === "confirmed"} onClose={openRequests}>
-        <View className="items-center pb-1 pt-2">
-          <View className="size-14 items-center justify-center rounded-md bg-lavender-soft">
-            <Icon name="calendar" size={28} tone="accent" />
-          </View>
-          <Text variant="title" accessibilityRole="header" className="mt-4">
-            Visit scheduled
-          </Text>
-          <Text variant="caption" tone="muted" className="mt-2">
-            {selectedSlot ? dateTimeLabel(selectedSlot.startsAt) : "—"}
-          </Text>
-        </View>
-        <View className="mt-5">
-          <ListingSummaryCard listingId={request?.listingId} />
-        </View>
-        <View className="mb-2 mt-5 gap-3">
-          <FlowButton title="See my requests" variant="secondary" onPress={openRequests} />
-        </View>
-        <Text variant="caption" tone="muted" className="mb-2 text-center">
-          You can dispute the report within 48 hours.
-        </Text>
-      </FlowSheet>
-    </View>
-  );
+  return <View className="flex-1 bg-surface">
+    <StatusBar style="dark" />
+    <ScrollView className="flex-1" contentInsetAdjustmentBehavior="never" contentContainerClassName="pb-8">
+      <PageHeading title="Review inspection" subtitle="Read the offered scope and cancellation terms, then choose your visit time." onBack={back} />
+      <View className="gap-4 px-5 pt-4">
+        {error && <ErrorBanner message={inspectionErrorMessage(error)} onRetry={retry} />}
+        {!params.requestId && <FlowAlert message="That inspection request was not found. Go back to My inspections." />}
+        {actionError && <FlowAlert tone="danger" message={actionError} onDismiss={() => setActionError(null)} />}
+        {!data && !error && params.requestId ? <><Skeleton className="h-20 w-full rounded-lg" /><Skeleton className="h-44 w-full rounded-lg" /></> : request && <>
+          <ListingSummaryCard listingId={request.listingId} summary={request.listingSummary} />
+          <Text variant="label">Inspector: {agentName ?? "Assigned inspection agent"}</Text>
+          <Text variant="caption" tone="muted">You requested: {request.scope}</Text>
+          {quote ? <QuoteCard quote={quote} /> : <FlowAlert message="Homes is still finding an inspector. No visit is booked." />}
+          {!ownRequest && <FlowAlert message="Only the renter who requested this inspection can book it." />}
+          {quote && ownRequest && request.status === "awaiting_confirmation" && <>
+            {quote.feeMinorUnits > 0 && <FlowAlert message="Payment is not available. This quote cannot be booked here and no money will be collected." />}
+            <Text variant="title">Choose a visit time</Text>
+            <SlotPicker slots={slots} selectedSlotId={selectedSlotId} onSelect={slot => setSelectedSlotId(slot.id)} emptyMessage="No open times right now. Return to My inspections and refresh later to check for new times. Nothing is booked." />
+          </>}
+        </>}
+      </View>
+    </ScrollView>
+    <ScreenFooter showNote={false}>
+      <FlowButton title="Review booking" disabled={!canBook || busy} onPress={() => setReviewOpen(true)} />
+    </ScreenFooter>
+    <FlowSheet visible={reviewOpen} title="Confirm inspection" onClose={() => { if (!busy) setReviewOpen(false); }}>
+      <View className="mt-4 gap-4">
+        <SummaryRows rows={[{ label: "Inspector", value: agentName ?? "Assigned inspection agent" }, { label: "Time", value: selectedSlot ? `${formatSlotTime(selectedSlot.startsAt)} to ${formatSlotTime(selectedSlot.endsAt)}` : "Choose a time" }]} />
+        {quote && <QuoteCard quote={quote} />}
+        <FlowButton title="Confirm inspection" disabled={!canBook} loading={busy} onPress={confirm} />
+        <FlowButton title="Not now" variant="secondary" disabled={busy} onPress={() => setReviewOpen(false)} />
+      </View>
+    </FlowSheet>
+    <FlowSheet visible={confirmed} title="Visit scheduled" onClose={openStatus}>
+      <View className="mt-4 gap-4">
+        <Text>{selectedSlot ? formatSlotTime(selectedSlot.startsAt) : "Visit scheduled"}</Text>
+        <Text variant="caption" tone="muted">No payment was taken. Your inspection and report will appear in My inspections.</Text>
+        <FlowButton title="View my inspection" onPress={openStatus} />
+      </View>
+    </FlowSheet>
+  </View>;
 }

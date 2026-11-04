@@ -1,3 +1,4 @@
+import { RentalCostBreakdownView } from "@/features/homes/rental-costs/cost-breakdown";
 import { StatusBar } from "expo-status-bar";
 import { useRouter } from "expo-router";
 import { useState } from "react";
@@ -94,7 +95,7 @@ export function ReviewView({ listingId }: { listingId?: string }) {
   };
 
   const confirmPublish = async () => {
-    if (!data || !staged) return;
+    if (!data || !staged?.rentalCosts || !checked || publishing) return;
     setPublishing(true);
     setFailure(undefined);
     try {
@@ -306,13 +307,14 @@ export function ReviewView({ listingId }: { listingId?: string }) {
           </View>
         ) : null}
         <View className="mt-4">
+          {staged?.rentalCosts ? <RentalCostBreakdownView costs={staged.rentalCosts} review /> : <FlowAlert tone="danger" message="The itemised costs could not be loaded. Review the listing again before publishing." />}
           <SummaryRows rows={publishSummaryRows(data)} />
         </View>
         <Pressable
           accessibilityRole="checkbox"
           accessibilityState={{ checked }}
           onPress={() => setChecked((value) => !value)}
-          disabled={publishing}
+          disabled={publishing || !staged?.rentalCosts}
           className="mt-3 min-h-12 flex-row items-center gap-3 active:opacity-70"
         >
           <View className={checked ? "size-6 items-center justify-center rounded-sm bg-ink" : "size-6 items-center justify-center rounded-sm border border-ink-muted bg-surface"}>
@@ -323,7 +325,7 @@ export function ReviewView({ listingId }: { listingId?: string }) {
           </Text>
         </Pressable>
         <View className="mb-2 mt-3 gap-3">
-          <FlowButton title="Publish listing" loading={publishing} disabled={!checked} onPress={() => void confirmPublish()} />
+          <FlowButton title="Publish listing" loading={publishing} disabled={!checked || !staged?.rentalCosts} onPress={() => void confirmPublish()} />
           <FlowButton title="Keep private" variant="secondary" disabled={publishing} onPress={() => void keepPrivate()} />
         </View>
       </FlowSheet>

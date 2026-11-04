@@ -1,3 +1,4 @@
+import { formatMinorUnitsForInput } from "@/features/homes/listings/format";
 import { ScrollView, View } from "react-native";
 
 import { ListGroup, ListRow, Pill } from "@/components/homes/handoff";
@@ -7,8 +8,8 @@ import type { AlertConsentData, BudgetData, SearchCriteriaData } from "@/feature
 import {
   formatDateRange,
   formatNaira,
-  formatRentLimit,
   formatRentPeriodWord,
+  searchBudgetRows,
 } from "./format";
 import {
   BottomBar,
@@ -35,11 +36,13 @@ export type DetailValues = {
   maxRentPeriod: "monthly" | "annual";
   maxUpfront: string;
   feeTreatment: "rent_only" | "rent_plus_disclosed_fees";
+  budgetMeaningConfirmed?: boolean;
+  allowIncompleteCosts?: boolean;
 };
 
 const FEES_LABEL: Record<DetailValues["feeTreatment"], string> = {
   rent_only: "Rent only",
-  rent_plus_disclosed_fees: "Rent plus disclosed fees",
+  rent_plus_disclosed_fees: "Total package",
 };
 
 /* ------------------------------------------------------------------ */
@@ -168,12 +171,18 @@ export function capturedChips(criteria?: SearchCriteriaData, budget?: BudgetData
   const chips: CapturedChip[] = [];
   if (criteria?.apartmentType) chips.push({ icon: "home", label: criteria.apartmentType });
   if (criteria?.areaLabel) chips.push({ icon: "marker", label: criteria.areaLabel });
-  if (budget?.maxRentMinorUnits) {
+  if (criteria?.hardRequirements) chips.push({ icon: "home", label: criteria.hardRequirements });
+  if (criteria?.preferences) chips.push({ icon: "marker", label: criteria.preferences });
+  if (budget?.unresolvedBudgetMinorUnits) {
+    chips.push({ icon: "card", label: `${formatNaira(budget.unresolvedBudgetMinorUnits)}, meaning to confirm` });
+  } else if (budget?.maxRentMinorUnits) {
     const period = formatRentPeriodWord(budget.maxRentPeriod);
     chips.push({
       icon: "card",
       label: `${formatNaira(budget.maxRentMinorUnits)}${period ? ` ${period}` : ""}`,
     });
+  } else if (budget?.maxUpfrontMinorUnits) {
+    chips.push({ icon: "card", label: formatNaira(budget.maxUpfrontMinorUnits) });
   }
   const moveIn = formatDateRange(criteria?.moveInStart, criteria?.moveInEnd);
   chips.push({ icon: "calendar", label: moveIn ?? "Move-in" });
@@ -189,10 +198,12 @@ export function detailValuesFrom(criteria?: SearchCriteriaData, budget?: BudgetD
     apartmentType: criteria?.apartmentType ?? "",
     areaLabel: criteria?.areaLabel ?? "",
     moveInStart: criteria?.moveInStart ?? "",
-    maxRent: budget?.maxRentMinorUnits ? String(budget.maxRentMinorUnits / 100) : "",
+    maxRent: budget?.unresolvedBudgetMinorUnits ? formatMinorUnitsForInput(budget.unresolvedBudgetMinorUnits) : budget?.maxRentMinorUnits ? formatMinorUnitsForInput(budget.maxRentMinorUnits) : "",
     maxRentPeriod: budget?.maxRentPeriod ?? "annual",
-    maxUpfront: budget?.maxUpfrontMinorUnits ? String(budget.maxUpfrontMinorUnits / 100) : "",
-    feeTreatment: budget?.feeTreatment ?? "rent_only",
+    maxUpfront: !budget?.unresolvedBudgetMinorUnits && budget?.maxUpfrontMinorUnits ? formatMinorUnitsForInput(budget.maxUpfrontMinorUnits) : "",
+    feeTreatment: budget?.unresolvedBudgetMinorUnits ? "rent_only" : budget?.maxUpfrontMinorUnits ? "rent_plus_disclosed_fees" : budget?.feeTreatment ?? "rent_only",
+    budgetMeaningConfirmed: !budget?.unresolvedBudgetMinorUnits,
+    allowIncompleteCosts: budget?.allowIncompleteCosts ?? false,
   };
 }
 
@@ -241,6 +252,10 @@ export function DetailsStep({
       values.maxRent.trim() ||
       values.maxUpfront.trim(),
   );
+  const selectedMeaning = values.budgetMeaningConfirmed === false ? undefined : values.feeTreatment;
+  const chooseMeaning = (feeTreatment: DetailValues["feeTreatment"]) => onChange({ feeTreatment, budgetMeaningConfirmed: true,
+    maxRent: feeTreatment === "rent_only" ? values.maxRent || values.maxUpfront : "",
+    maxUpfront: feeTreatment === "rent_plus_disclosed_fees" ? values.maxUpfront || values.maxRent : "" });
 
   return (
     <View className="flex-1 bg-surface">
@@ -290,8 +305,18 @@ export function DetailsStep({
         </Text>
 
         <View className="gap-5">
-          <Field
-            label="Rent amount"
+          {values.budgetMeaningConfirmed === false ? <Text>Does your captured budget mean rent only or Total package? You do not need to type the amount again.</Text> : null}
+          <View accessibilityRole="radiogroup" accessibilityLabel="Match using" className="gap-3">
+            <Text variant="label">Match using</Text>
+            <Button title="Rent only" accessibilityLabel="Match using rent only" accessibilityRole="radio" accessibilityState={{ checked: selectedMeaning === "rent_only", disabled: saving }}
+              variant={selectedMeaning === "rent_only" ? "primary" : "secondary"} icon={selectedMeaning === "rent_only" ? <Text>✓</Text> : undefined}
+              onPress={() => chooseMeaning("rent_only")} disabled={saving} />
+            <Button title="Total package" accessibilityLabel="Match using Total package" accessibilityRole="radio" accessibilityState={{ checked: selectedMeaning === "rent_plus_disclosed_fees", disabled: saving }}
+              variant={selectedMeaning === "rent_plus_disclosed_fees" ? "primary" : "secondary"} icon={selectedMeaning === "rent_plus_disclosed_fees" ? <Text>✓</Text> : undefined}
+              onPress={() => chooseMeaning("rent_plus_disclosed_fees")} disabled={saving} />
+          </View>
+          {values.feeTreatment === "rent_only" ? <><Field
+            label="Maximum rent"
             value={values.maxRent}
             onChangeText={(maxRent) => onChange({ maxRent })}
             placeholder="4,000,000"
@@ -299,7 +324,7 @@ export function DetailsStep({
             keyboardType="number-pad"
             invalid={invalidRent}
             message={rentMessage}
-            disabled={saving}
+            disabled={saving || values.budgetMeaningConfirmed === false}
           />
           <Segments
             options={[
@@ -308,10 +333,11 @@ export function DetailsStep({
             ]}
             value={values.maxRentPeriod}
             onChange={(maxRentPeriod) => onChange({ maxRentPeriod })}
-            disabled={saving}
+            disabled={saving || values.budgetMeaningConfirmed === false}
           />
+          </> : <><Text>The most you want to pay for rent and included move-in charges. Charges paid separately stay visible.</Text>
           <Field
-            label="Upfront cash limit (optional)"
+            label="Maximum Total package"
             value={values.maxUpfront}
             onChangeText={(maxUpfront) => onChange({ maxUpfront })}
             placeholder="1,000,000"
@@ -319,21 +345,11 @@ export function DetailsStep({
             keyboardType="number-pad"
             invalid={invalidUpfront}
             message={upfrontMessage}
-            disabled={saving}
+            disabled={saving || values.budgetMeaningConfirmed === false}
           />
-          <View className="gap-2">
-            <Text variant="label">Fees</Text>
-            <Segments
-              small
-              options={[
-                { value: "rent_plus_disclosed_fees", label: "Rent plus disclosed fees" },
-                { value: "rent_only", label: "Rent only" },
-              ]}
-              value={values.feeTreatment}
-              onChange={(feeTreatment) => onChange({ feeTreatment })}
-              disabled={saving}
-            />
-          </View>
+          </>}
+          <TextAction title={values.allowIncompleteCosts ? "Selected: Allow possible matches with incomplete costs" : "Allow possible matches with incomplete costs"} onPress={() => onChange({ allowIncompleteCosts: !values.allowIncompleteCosts })} />
+
         </View>
 
         <ListGroup>
@@ -348,7 +364,7 @@ export function DetailsStep({
       </ScrollView>
 
       <BottomBar>
-        <Button title="Save" loading={saving} disabled={saving || !dirty} onPress={onSave} />
+        <Button title="Save" loading={saving} disabled={saving || !dirty || values.budgetMeaningConfirmed === false} onPress={onSave} />
       </BottomBar>
     </View>
   );
@@ -364,10 +380,6 @@ export function reviewRows(
 ): InfoRowData[] {
   const missing = new Set(criteria?.missingFields ?? []);
   const moveIn = formatDateRange(criteria?.moveInStart, criteria?.moveInEnd);
-  const annual =
-    budget?.maxRentMinorUnits === undefined
-      ? undefined
-      : budget.maxRentMinorUnits * (budget.maxRentPeriod === "monthly" ? 12 : 1);
   return [
     {
       icon: "home",
@@ -387,25 +399,12 @@ export function reviewRows(
       value: moveIn ?? "Not set",
       missing: missing.has("move-in date"),
     },
-    {
-      icon: "card",
-      label: "Annual budget",
-      value: annual === undefined ? "Not set" : formatNaira(annual),
-    },
-    {
-      icon: "card",
-      label: "Rent limit",
-      value: formatRentLimit(budget?.maxRentMinorUnits, budget?.maxRentPeriod),
-      missing: missing.has("maximum rent"),
-    },
-    {
-      icon: "card",
-      label: "Upfront cash limit",
-      value: budget?.maxUpfrontMinorUnits ? formatNaira(budget.maxUpfrontMinorUnits) : "Not set",
-    },
+    ...(criteria?.hardRequirements ? [{ icon: "home" as const, label: "Must-haves", value: criteria.hardRequirements }] : []),
+    ...(criteria?.preferences ? [{ icon: "marker" as const, label: "Preferences", value: criteria.preferences }] : []),
+    ...searchBudgetRows(budget).map(row => ({ icon: "card" as const, ...row, missing: missing.has("maximum rent") })),
     {
       icon: "policy",
-      label: "Fees",
+      label: "Match using",
       value: budget?.feeTreatment ? FEES_LABEL[budget.feeTreatment] : "Not chosen yet",
     },
   ];

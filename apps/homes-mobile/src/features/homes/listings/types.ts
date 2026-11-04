@@ -1,10 +1,11 @@
+import type { RentalCostBreakdown } from "../rental-costs/types";
 /**
  * The typed shapes the mobile app exchanges with the Homes listings service.
  * They mirror the lane's backend contract exactly; the shared generative UI
  * host renders the card payloads these screens return.
  */
 
-export type HomesListerRole = "moving_out" | "agent";
+export type HomesListerRole = "moving_out" | "landlord" | "agent";
 
 export type HomesListingStatus = "draft" | "review" | "published" | "expired" | "withdrawn" | "rejected";
 
@@ -61,6 +62,7 @@ export type HomesListingDraft = {
   currency?: "NGN";
   rentPeriod?: "monthly" | "annual";
   rentPeriodsDueUpfront?: number;
+  rentalCosts?: RentalCostBreakdown;
   feesConfirmed: boolean;
   availabilityDate?: string;
   areaLabel?: string;
@@ -103,6 +105,7 @@ export type HomesListingReview = {
   reviewDigest: string;
   confirmationToken: string;
   summary: string;
+  rentalCosts?: RentalCostBreakdown;
   expiresAt: string;
   missingFields: string[];
   fees: HomesListingFee[];

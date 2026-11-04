@@ -2,6 +2,7 @@ import type {
   InspectionAgentCard,
   InspectionBooking,
   InspectionEvidence,
+  InspectionRequest,
   InspectionRequestStatus,
   InspectionService,
   InspectionSlot,
@@ -13,6 +14,21 @@ import type {
  * The words and the rules of the feature, kept away from the screens so
  * they can be tested on their own.
  */
+
+/** Staff follow-up stays attached to the authorised inspection and its report. */
+export function inspectionDisputeReviewAlert(request: InspectionRequest) {
+  const review = request.disputeReview;
+  if (request.status !== "disputed" || !review) return null;
+  if (review.status === "resolved" || review.status === "dismissed") {
+    return { tone: "info" as const, title: review.status === "resolved" ? "Dispute resolved" : "Dispute dismissed",
+      detail: "The inspection report stays on file. This is not a property approval." };
+  }
+  if (review.status === "reviewing" && review.escalatedAt) {
+    return { tone: "info" as const, title: "Further review requested",
+      detail: [review.reason, "This dispute remains open for follow-up. The inspection report stays on file."].filter(Boolean).join(" ") };
+  }
+  return null;
+}
 
 /** Naira amounts arrive in minor units, one hundred to the naira. */
 export function formatNaira(minorUnits: number): string {
@@ -27,13 +43,14 @@ export function formatNaira(minorUnits: number): string {
 export function formatSlotTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString("en-NG", {
+  return `${date.toLocaleString("en-NG", {
+    timeZone: "Africa/Lagos",
     weekday: "short",
     day: "numeric",
     month: "short",
     hour: "2-digit",
     minute: "2-digit",
-  });
+  })} WAT`;
 }
 
 export function formatDate(iso: string | undefined): string {

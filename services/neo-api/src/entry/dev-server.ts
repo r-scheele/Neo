@@ -13,13 +13,18 @@ import { createHomesSearchAgentHandler } from "../homes/mobile-search-agent";
 import { homesMobileMapsDetailsHandler } from "../homes/mobile-maps-details/handler";
 import { homesRefreshSearchTravelEvidence } from "../homes/mobile-maps-details/distance";
 import { homesMapsProviders } from "../homes/mobile-maps-details/providers/instance";
-import { evaluateHomesSearchMatches } from "../homes/homes-matching";
+import { evaluateHomesSearchMatches, evaluateHomesListingMatches, queueHomesRentalCostChangeNotifications } from "../homes/homes-matching";
+import { RentalCostError } from "../homes/homes-rental-costs";
+import { createRentalCostsHandler } from "../homes/homes-rental-costs-mobile";
 import { createHomesListingsRouteHandler } from "../homes/mobile-listings";
 import { handleHomesMobileConnectionsRoute } from "../homes/mobile-connections";
 import { handleHomesMobileAccessPassRoute } from "../homes/mobile-access-passes";
 import { createInspectionTrustStaffPort, inspectionTrustFeatureHandler } from "../homes/mobile-inspection-trust";
 import { createHomesStaffOperationsHandler } from "../homes/mobile-staff-operations";
 import { createHomesMobileRouter } from "../homes/homes-mobile-router";
+import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes/homes-mobile-auth";
+import { homesMobileDistanceRewardHandler } from "../homes/homes-mobile-distance-reward";
+import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-payments";
 import { apiUrl, applicationUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
@@ -115,21 +120,6 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       return { status: "ready" };
     },
   });
-  const homesMobileRouter = createHomesMobileRouter({
-    db,
-    env,
-    whatsappProvider,
-    featureHandlers: [
-      handleHomesMobileConnectionsRoute,
-      createHomesListingsRouteHandler({ storage: uploadStorage }),
-      homesMobileMapsDetailsHandler,
-      homesSearchHandler,
-      HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER,
-      handleHomesMobileAccessPassRoute,
-      async (ctx) => await inspectionTrustFeatureHandler(ctx, uploadStorage),
-      createHomesStaffOperationsHandler({ inspectionTrust: createInspectionTrustStaffPort(db) }),
-    ],
-  });
   const rawWhatsAppProvidersByRouteId = input.whatsappProvidersByRouteId
     ?? createWhatsAppRouteProviders(env, whatsappChannelRoutes, rawWhatsAppProvider, Boolean(input.whatsappProvider));
   const whatsappCertificationTargetsByRouteId = new Map([...whatsappRoutesById.values()].map((route) => {
@@ -151,6 +141,38 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       ),
     ];
   }));
+  const homesRoute = whatsappRoutesById.get(HOMES_MOBILE_DEFAULT_ROUTE_ID);
+  const homesWhatsAppProvider = homesRoute?.enabled && homesRoute.domain === "homes"
+    && homesRoute.tenantId === HOMES_MOBILE_DEFAULT_TENANT_ID && homesRoute.environment === env.APP_ENV
+    ? whatsappProvidersByRouteId.get(homesRoute.routeId)
+    : !whatsappChannelRoutes && (env.APP_ENV === "local" || env.APP_ENV === "test") ? whatsappProvider : undefined;
+  const homesMobileRouter = createHomesMobileRouter({
+    db,
+    env,
+    whatsappProvider: homesWhatsAppProvider,
+    whatsappRoute: homesRoute,
+    featureHandlers: [
+      homesMobileDistanceRewardHandler({ sandboxPaymentProvider: (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_PAYMENT_PROVIDER === false && env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")
+        ? createHomesRewardSandboxPaymentProvider({ secretKey: env.PAYSTACK_SECRET_KEY }) : undefined }),
+      createRentalCostsHandler({ onPublishedChange: async (costDb, change) => {
+        const listing = await costDb.queryOne<{ source_route_id: string }>("SELECT source_route_id FROM homes_listings WHERE tenant_id=$1 AND id=$2", [change.tenantId, change.listingId]);
+        const route = listing && whatsappRoutesById.get(listing.source_route_id);
+        if (!env.HOMES_MATCHING_ENABLED || !route?.enabled || route.domain !== "homes" || route.tenantId !== change.tenantId || route.environment !== env.APP_ENV) throw new RentalCostError("Costs", "The Homes channel must be configured before published costs can change.", 503);
+        const sourceEventId = `rental-cost-change:${change.listingId}:v${change.listingVersion}`;
+        const input = { tenantId: change.tenantId, listingId: change.listingId, listingVersion: change.listingVersion, routeId: route.routeId, channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId }, sourceEventId, traceId: sourceEventId };
+        await queueHomesRentalCostChangeNotifications(costDb, input);
+        await evaluateHomesListingMatches(costDb, { ...input, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false });
+      } }),
+      handleHomesMobileConnectionsRoute,
+      createHomesListingsRouteHandler({ storage: uploadStorage }),
+      homesMobileMapsDetailsHandler,
+      homesSearchHandler,
+      HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER,
+      handleHomesMobileAccessPassRoute,
+      async (ctx) => await inspectionTrustFeatureHandler(ctx, uploadStorage),
+      createHomesStaffOperationsHandler({ inspectionTrust: createInspectionTrustStaffPort(db) }),
+    ],
+  });
   const paymentProvider = createCertifiedPaymentProvider(db, rawPaymentProvider, {
     payment: providerCertificationGate(env, certificationTargets.payment),
     refund: providerCertificationGate(env, certificationTargets.refund),
@@ -203,6 +225,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     homesUrgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false,
     homesClosedBeta: homesBetaPolicy,
     whatsappProvidersByRouteId,
+    homesMobileAuth: { env, route: homesRoute },
   });
   let workerRunning = false;
   let shuttingDown = false;

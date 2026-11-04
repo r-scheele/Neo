@@ -1,3 +1,5 @@
+import { publicRentalCostBreakdown } from "../homes-costs";
+import type { RentalCostBreakdown } from "../homes-rental-costs";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
@@ -61,6 +63,7 @@ type ListingRow = {
   rent_period: "monthly" | "annual" | null;
   rent_periods_due_upfront: number | null;
   fees_confirmed: boolean;
+  rental_costs_json: string | null;
   availability_date: string | null;
   latitude: string | number | null;
   longitude: string | number | null;
@@ -77,7 +80,7 @@ type ListingRow = {
 };
 
 const LISTING_COLUMNS = `id, tenant_id, owner_participant_id, conversation_identity, source_route_id, source_event_id,
-  status, apartment_type, rent_minor_units, currency, rent_period, rent_periods_due_upfront, fees_confirmed,
+  status, apartment_type, rent_minor_units, currency, rent_period, rent_periods_due_upfront, fees_confirmed, rental_costs_json,
   availability_date, latitude, longitude, location_source, area_label, version, review_digest, expires_at,
   published_at, withdrawn_at, rejected_at, created_at, updated_at`;
 
@@ -232,8 +235,8 @@ export async function setHomesMobileListingRole(
 ): Promise<HomesMobileListingOwnerView> {
   const owner = await resolveHomesMobileListingOwner(db, session);
   const listing = await findOwnedListing(db, { tenantId: owner.tenantId, ownerParticipantId: owner.participantId, listingId: input.listingId });
-  if (!["moving_out", "agent"].includes(input.listerRole)) {
-    throw new HomesListingsError("invalid_request", "Choose whether you are moving out or listing as an agent.", 400);
+  if (!["moving_out", "landlord", "agent"].includes(input.listerRole)) {
+    throw new HomesListingsError("invalid_request", "Choose whether you are moving out, a landlord or an agent.", 400);
   }
   const agencyName = input.agencyName?.trim();
   if (input.listerRole === "agent" && !agencyName) {
@@ -391,6 +394,7 @@ export async function removeHomesMobileListingFee(
       tenantId: owner.tenantId, ownerParticipantId: owner.participantId, listingId: listing.id,
     }, true);
     assertEditableDraft(current);
+    if (current.rentalCosts) throw new HomesListingsError("not_editable", "Review the complete rental costs to remove a charge.", 409);
     const fee = await transaction.queryOne<{ id: string }>(
       "SELECT id FROM homes_listing_fees WHERE id = $1 AND tenant_id = $2 AND listing_id = $3 AND owner_participant_id = $4",
       [input.feeId, owner.tenantId, listing.id, owner.participantId],
@@ -595,6 +599,7 @@ export type HomesMobilePublicationReview = {
   reviewDigest: string;
   confirmationToken: string;
   summary: string;
+  rentalCosts: RentalCostBreakdown;
   expiresAt: string;
   missingFields: string[];
   fees: HomesMobileListingFeeView[];
@@ -615,10 +620,11 @@ export async function stageHomesMobileListingReview(
   if (!profile) {
     throw new HomesListingsError(
       "incomplete_listing",
-      "Choose whether you are moving out or listing as an agent before you publish.",
+      "Choose whether you are moving out, the landlord or an agent before you publish.",
       422,
     );
   }
+  if (!listing.rentalCosts) throw new HomesListingsError("incomplete_listing", "Review and confirm the itemised rental costs before publishing.", 422);
   const staged = await withHomesListingsErrors(() => stageHomesListingPublication(db, {
     ...scope,
     expectedVersion: input.expectedVersion,
@@ -634,6 +640,7 @@ export async function stageHomesMobileListingReview(
     reviewDigest: staged.listing.reviewDigest ?? "",
     confirmationToken: staged.token,
     summary: staged.summary,
+    rentalCosts: publicRentalCostBreakdown(staged.listing.rentalCosts!),
     expiresAt,
     missingFields,
     fees: (await listHomesListingFees(db, scope)).map(mapFeeView),
@@ -770,6 +777,7 @@ export async function getHomesMobilePublishedListing(
     currency: row.currency ?? undefined,
     rentPeriod: row.rent_period ?? undefined,
     rentPeriodsDueUpfront: row.rent_periods_due_upfront ?? undefined,
+    ...(row.rental_costs_json ? { rentalCosts: publicRentalCostBreakdown(JSON.parse(row.rental_costs_json)) } : {}),
     feesConfirmed: Boolean(row.fees_confirmed),
     availabilityDate: row.availability_date ?? undefined,
     areaLabel: publicHomesAreaLabel(row.area_label),
@@ -837,6 +845,7 @@ async function buildOwnerView(
   const missingFields = await homesListingMissingFields(db, scope);
   const profile = await readListerProfile(db, listing.tenantId, listing.id);
   if (!profile) missingFields.unshift("lister role");
+
   const steps = buildListingSteps({ listing, fees, media, missingFields, profile });
   const nextStep = steps.find((step) => !step.complete) ?? steps[steps.length - 1]!;
   return {
@@ -850,6 +859,7 @@ async function buildOwnerView(
     currency: listing.currency,
     rentPeriod: listing.rentPeriod,
     rentPeriodsDueUpfront: listing.rentPeriodsDueUpfront,
+    rentalCosts: listing.rentalCosts,
     feesConfirmed: listing.feesConfirmed,
     availabilityDate: listing.availabilityDate,
     areaLabel: listing.areaLabel,
@@ -905,9 +915,9 @@ function buildListingSteps(input: {
     },
     {
       id: "fees",
-      title: "Other fees",
-      prompt: "Add any other fees, or confirm there are none.",
-      complete: !missing.has("associated fees"),
+      title: "Total package",
+      prompt: "Review rent, included charges and charges paid separately.",
+      complete: !missing.has("associated fees") && !missing.has("cost breakdown review"),
       missingField: "associated fees",
     },
     {
@@ -1009,6 +1019,7 @@ function mapListingRow(row: ListingRow): HomesListing {
     ...(row.currency ? { currency: row.currency } : {}),
     ...(row.rent_period ? { rentPeriod: row.rent_period } : {}),
     ...(row.rent_periods_due_upfront !== null ? { rentPeriodsDueUpfront: row.rent_periods_due_upfront } : {}),
+    ...(row.rental_costs_json ? { rentalCosts: JSON.parse(row.rental_costs_json) } : {}),
     feesConfirmed: Boolean(row.fees_confirmed),
     ...(row.availability_date ? { availabilityDate: row.availability_date } : {}),
     ...(row.latitude !== null ? { latitude: Number(row.latitude) } : {}),

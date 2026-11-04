@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useFocusEffect } from "expo-router";
+import { useCallback, useState } from "react";
 
 import { InspectionTrustError } from "./client";
 import { useInspectionTrust } from "./provider";
@@ -29,7 +30,7 @@ function useInspectionResource<T>(key: string | undefined, load: (signal: AbortS
   const [refreshFailed, setRefreshFailed] = useState<{ key: string; error: Error } | null>(null);
   const [attempt, setAttempt] = useState(0);
 
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     if (!key) return;
     const controller = new AbortController();
     load(controller.signal)
@@ -43,7 +44,7 @@ function useInspectionResource<T>(key: string | undefined, load: (signal: AbortS
       });
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, attempt]);
+  }, [key, attempt]));
 
   const retry = useCallback(() => {
     setFailed(null);

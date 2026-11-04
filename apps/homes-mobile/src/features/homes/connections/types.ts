@@ -1,8 +1,10 @@
+import type { RentalCostBreakdown, MoverThankYouDisplay } from "../rental-costs/types";
+import { formatNaira } from "../listings/format";
 /**
  * Typed contracts for the Neo Homes interest and introductions screens.
  *
  * These mirror the backend lane at
- * `src/verticals/homes/mobile-connections` in the canonical backend. The
+ * `services/neo-api/src/homes/mobile-connections` in the canonical backend. The
  * shapes only carry what the consent rules allow: a request never carries a
  * contact number or an exact location before both people agreed.
  */
@@ -26,6 +28,8 @@ export type HomesConnectionListingSummary = {
   rentPeriod: "monthly" | "annual" | null;
   availabilityDate: string | null;
   reasons: string[];
+  rentalCosts?: RentalCostBreakdown;
+  moverThankYou?: MoverThankYouDisplay;
   upfront: { knownMinorUnits: number; complete: boolean; unknowns: string[]; lines: string[] };
 };
 
@@ -54,6 +58,7 @@ export type HomesConnection = {
   introductionId: string;
   matchId: string;
   interestId: string;
+  viewerParty: "seeker" | "lister";
   listing: HomesConnectionListingSummary;
   otherParty: { name: string | null; phone: string } | null;
   contact: { visible: boolean; canonicalPhone: string | null; basis: string };
@@ -136,9 +141,9 @@ export function connectionStatusTone(status: HomesConnectionRequestStatus): "pri
 /** A rent amount the way the app writes it. */
 export function formatRent(minorUnits: number | null, period: "monthly" | "annual" | null): string {
   if (minorUnits === null) return "Rent not confirmed";
-  const amount = `₦${(minorUnits / 100).toLocaleString("en-NG", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+  const amount = formatNaira(minorUnits);
   if (!period) return amount;
-  return `${amount} ${period === "monthly" ? "monthly" : "annual"}`;
+  return `${amount} ${period === "monthly" ? "a month" : "a year"}`;
 }
 
 /** The date a home becomes available, or a plain fallback. */

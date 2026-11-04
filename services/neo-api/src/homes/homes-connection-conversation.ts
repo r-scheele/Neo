@@ -29,6 +29,7 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
   if (interestClick) {
     try {
       const staged = await stageHomesInterest(db, { tenantId: input.tenantId, matchId: interestClick[1], seekerParticipantId: participant.id, actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, sourceEventId: input.sourceEventId, traceId: input.traceId, expiresAt: new Date(Date.parse(now) + 15 * 60_000).toISOString(), now });
+      if (`${staged.summary}\n\nConfirm your interest?`.length > 1024) return text("homes_interest_review_in_app", "Open this apartment in Neo Homes to review every included charge and charge paid separately before confirming interest.", 1, staged.interestId);
       return interactive("homes_interest_review_ready", `${staged.summary}\n\nConfirm your interest?`, staged.token, "Confirm interest", staged.interestId);
     } catch { return text("homes_interest_rejected", "That match is no longer current or does not belong to your search. Nothing changed.", 0); }
   }
@@ -58,7 +59,7 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
         await queueHomesMatchMediaNotifications(db, { tenantId: input.tenantId, matchId: confirmed.matchId, seekerParticipantId: participant.id, routeId: input.routeId, channelAddress: input.event.channelAddress, traceId: input.traceId, now });
         await queueHomesListerConsentNotification(db, { tenantId: input.tenantId, matchId: confirmed.matchId, interestId: confirmed.interestId, listerParticipantId: confirmed.listerParticipantId, routeId: input.routeId, channelAddress: input.event.channelAddress, sourceEventId: input.sourceEventId, traceId: input.traceId });
       }
-      return text("homes_interest_expressed", "Your interest was sent. No contact details were shared. Neo will ask the person moving out for consent.", 1, confirmed.interestId, [{ id: `homes:withdraw-interest:${confirmed.interestId}`, title: "Withdraw interest" }, { id: "my options", title: "Current options" }]);
+      return text("homes_interest_expressed", "Your interest was sent. No contact details were shared. Neo will ask the person who listed this apartment for consent.", 1, confirmed.interestId, [{ id: `homes:withdraw-interest:${confirmed.interestId}`, title: "Withdraw interest" }, { id: "my options", title: "Current options" }]);
     } catch { return text("homes_interest_confirmation_rejected", "That interest confirmation is stale, expired, or not yours. Nothing changed.", 0); }
   }
   if (/^confirm:homes:consent_introduction:/i.test(body)) {

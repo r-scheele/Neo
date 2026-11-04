@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createUser } from "../src/commerce/commerce";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { listAbuseReports, resolveAbuseReport } from "../src/homes/mobile-staff-operations/abuse";
+import { confirmStaffOperation, stageStaffOperation } from "../src/homes/mobile-staff-operations/service";
 import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
 import {
   cancelInspectionBooking,
@@ -84,6 +87,13 @@ test("a quote can only be confirmed once, and a stale quote is refused", async (
     const otherGuest = await resolveInspectionActor(db, { tenantId: TENANT, participantId: otherParticipant.id });
     await assert.rejects(() => getInspectionRequest(db, otherGuest, request.id), /cannot see this inspection request/);
 
+    const visible = await getInspectionRequest(db, guest, request.id);
+    assert.deepEqual(visible.listingSummary, { apartmentType: "Two-bedroom flat", areaLabel: "Gwarinpa, Abuja", rentMinorUnits: 350_000_000, rentPeriod: "annual" });
+    assert.deepEqual(Object.keys(visible.listingSummary!).sort(), ["apartmentType", "areaLabel", "rentMinorUnits", "rentPeriod"], "inspection context never includes private coordinates, owner identity or contacts");
+    await db.execute("UPDATE homes_listings SET area_label = '18 Hidden Road, Abuja' WHERE id = $1", [listing.id]);
+    assert.equal((await getInspectionRequest(db, guest, request.id)).listingSummary?.areaLabel, null, "exact street address stays private");
+    await db.execute("UPDATE homes_listings SET area_label = 'Gwarinpa, Abuja' WHERE id = $1", [listing.id]);
+
     await assert.rejects(
       () => confirmInspectionBooking(db, guest, { requestId: request.id, slotId: slots[0]!.id, expectedQuoteVersion: 99, sourceEventId: "confirm-stale", traceId: "trace:stale", now: NOW }),
       /quote changed/,
@@ -94,6 +104,7 @@ test("a quote can only be confirmed once, and a stale quote is refused", async (
     });
     assert.equal(confirmed.booking.status, "confirmed");
     assert.equal(confirmed.request.status, "confirmed");
+    assert.equal((await listInspectionRequests(db, guest))[0]?.listingSummary?.apartmentType, "Two-bedroom flat");
     const slot = await db.queryOne<{ status: string }>("SELECT status FROM homes_inspection_agent_slots WHERE id = $1", [slots[0]!.id]);
     assert.equal(slot?.status, "booked");
 
@@ -225,9 +236,37 @@ test("a guest can dispute a finished inspection and staff see it as a report", a
     assert.equal(report?.status, "open");
     assert.match(report?.reason ?? "", /inspection_dispute/);
 
+    const staff = await createUser(db, { phoneNumber: "+2348000000513", roles: ["ops_admin"], name: "Emeka Nwosu" });
+    const staffActor = { userId: staff.id, role: "ops_admin" as const, tenantId: TENANT, phoneNumber: staff.phoneNumber, sessionId: "staff-dispute-follow-up" };
+    const reason = "Rehearsal only. Please clarify water reliability; no property approval.";
+    const escalatedAt = new Date().toISOString();
+    const escalation = { actor: staffActor, reportId: dispute.reportId, outcome: "escalated" as const, outcomeReason: reason,
+      sourceEventId: "staff-escalates-dispute", traceId: "dispute-follow-up", now: escalatedAt };
+    await assert.rejects(() => resolveAbuseReport(db, escalation), /Review and agree to share/);
+    assert.equal((await listAbuseReports(db, staffActor)).find(row => row.id === dispute.reportId)?.escalation, undefined);
+    const shared = await stageStaffOperation(db, staffActor, { actionType: "resolve_abuse_report", subjectId: dispute.reportId, reason,
+      options: { outcome: "escalated", shareFollowup: "true" }, now: escalatedAt, expiresAt: new Date(Date.parse(escalatedAt) + 600_000).toISOString() });
+    await confirmStaffOperation(db, staffActor, { actionType: "resolve_abuse_report", subjectId: dispute.reportId, token: shared.token,
+      sourceEventId: "staff-escalates-dispute", traceId: "dispute-follow-up", now: escalatedAt });
+    assert.equal((await listAbuseReports(db, staffActor)).find(row => row.id === dispute.reportId)?.inspectionDispute?.requestId, request.id);
+    const support = await createUser(db, { phoneNumber: "+2348000000514", roles: ["support_admin"], name: "Zainab Yusuf" });
+    const supportReports = await listAbuseReports(db, { userId: support.id, role: "support_admin", tenantId: TENANT, phoneNumber: support.phoneNumber, sessionId: "support-dispute-follow-up" });
+    assert.deepEqual(supportReports.find(row => row.id === dispute.reportId)?.inspectionDispute, {}, "support must not be offered an unauthorised private-inspection action");
+    for (const participant of [guest, inspector]) {
+      const saved = await getInspectionRequest(db, participant, request.id);
+      assert.deepEqual(saved.disputeReview, { status: "reviewing", reason, escalatedAt, updatedAt: escalatedAt });
+      assert.equal("actorUserId" in saved.disputeReview!, false);
+    }
+    await resolveAbuseReport(db, { actor: staffActor, reportId: dispute.reportId, outcome: "resolved", outcomeReason: "Private staff investigation note.",
+      sourceEventId: "staff-final-dispute", traceId: "dispute-follow-up", now: new Date(Date.parse(escalatedAt) + 60_000).toISOString() });
+    const decided = await getInspectionRequest(db, guest, request.id);
+    assert.equal(decided.disputeReview?.status, "resolved");
+    assert.equal(decided.disputeReview?.reason, undefined, "internal staff decision notes must not become a participant message");
+
     const otherParticipant = await getOrCreateHomesParticipant(db, { tenantId: TENANT, phoneNumber: "+2348000000512", now: NOW });
     const otherGuest = await resolveInspectionActor(db, { tenantId: TENANT, participantId: otherParticipant.id });
     await assert.rejects(() => listInspectionEvidence(db, otherGuest, request.id), /cannot see this inspection evidence/);
+    await assert.rejects(() => getInspectionRequest(db, otherGuest, request.id), /cannot see this inspection request/);
     const seen = await listInspectionRequests(db, otherGuest);
     assert.deepEqual(seen, []);
   } finally {

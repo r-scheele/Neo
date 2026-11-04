@@ -1,4 +1,5 @@
 import type { AppDatabase } from "../../shared/db";
+import { normalizeNigerianWhatsAppPhone } from "../../shared/phone";
 import {
   confirmHomesAccessGrant,
   createHomesAccessProduct,
@@ -104,8 +105,7 @@ export async function findParticipantForStaff(
 ): Promise<{ participantId: string; phoneMasked: string }> {
   assertStaffTenant(actor, actor.tenantId);
   requireStaffCapability(actor, "canManageAccessPasses");
-  const phone = phoneNumber.trim();
-  if (!phone) throw new Error("A phone number is required to find a Homes participant.");
+  const phone = normalizeNigerianWhatsAppPhone(phoneNumber);
   const row = await db.queryOne<{ id: string; canonical_phone: string }>(
     "SELECT id, canonical_phone FROM homes_participants WHERE tenant_id = $1 AND canonical_phone = $2",
     [actor.tenantId, phone],

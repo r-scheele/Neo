@@ -1,3 +1,4 @@
+import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -13,6 +14,7 @@ import {
   homesListingMissingFields,
   listHomesListingMedia,
   publicHomesAreaLabel,
+  publicHomesApartmentReference,
   publishHomesListing,
   replaceHomesListingFee,
   reportHomesListing,
@@ -21,6 +23,13 @@ import {
   setHomesListingLocation,
   withdrawHomesListing,
 } from "../src/homes/homes-listings";
+
+test("public apartment references use only a validated listing identifier, never free-text location", () => {
+  assert.equal(publicHomesApartmentReference("a1b2c3d4-1234-5678-9abc-123456789abc"), "Apartment A1B2C3D4");
+  for (const value of ["12 Secret Street, Jabi", "Flat B, Secret Close, Jabi", "Apartment at ten Secret Street", "", "a1b2c3d4-private-address"]) {
+    assert.equal(publicHomesApartmentReference(value), "Apartment");
+  }
+});
 
 test("MV-03 listing draft is owner-scoped, resumable, private, review-bound, and published once", async () => {
   const db = openTestDatabase();
@@ -154,7 +163,7 @@ test("MV-03 listing draft is owner-scoped, resumable, private, review-bound, and
       file: { contentType: "image/jpeg", fileName: "building.jpg", data: jpeg },
       now: "2026-08-03T10:05:00.000Z",
     });
-    listing = exterior.listing;
+    listing = await confirmFixtureRentalCosts(db, scope, "2026-08-03T10:05:30.000Z");
     assert.deepEqual(await homesListingMissingFields(db, scope), []);
 
     const staged = await stageHomesListingPublication(db, {

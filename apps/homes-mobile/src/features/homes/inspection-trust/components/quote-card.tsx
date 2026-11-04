@@ -2,7 +2,7 @@ import { View } from "react-native";
 
 import { Icon, Text } from "@/components/ui";
 
-import { formatDate, formatNaira } from "../state";
+import { formatSlotTime, formatNaira } from "../state";
 import type { InspectionQuote } from "../types";
 
 /**
@@ -41,7 +41,7 @@ export function QuoteCard({ quote }: { quote: InspectionQuote }) {
             <Text variant="caption" tone="muted">
               Quote holds until
             </Text>
-            <Text variant="caption">{formatDate(quote.expiresAt)}</Text>
+            <Text variant="caption">{formatSlotTime(quote.expiresAt)}</Text>
           </View>
         ) : null}
       </View>

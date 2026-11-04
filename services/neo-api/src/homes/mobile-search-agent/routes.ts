@@ -142,6 +142,7 @@ export function createHomesSearchAgentHandler(options: HomesSearchAgentRouteOpti
             searchId: search.id,
             expectedVersion: expectedVersion(body),
             payload: {
+              ...(body.allowIncompleteCosts !== undefined ? { allowIncompleteCosts: requiredBoolean(body, "allowIncompleteCosts") } : {}),
               ...(optionalInteger(body, "maxRentMinorUnits") !== undefined ? { maxRentMinorUnits: optionalInteger(body, "maxRentMinorUnits") } : {}),
               ...(optionalEnum(body, "maxRentPeriod", ["monthly", "annual"]) !== undefined ? { maxRentPeriod: optionalEnum(body, "maxRentPeriod", ["monthly", "annual"]) as "monthly" | "annual" } : {}),
               ...(optionalInteger(body, "maxUpfrontMinorUnits") !== undefined ? { maxUpfrontMinorUnits: optionalInteger(body, "maxUpfrontMinorUnits") } : {}),

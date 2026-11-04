@@ -8,6 +8,7 @@ import { Alert, Button, IconButton, Skeleton, Text, TextField } from "@/componen
 import {
   HomesAreaPicker,
   HomesMapView,
+  HomesPlaceSearch,
   homesSaveListingLocation,
   useHomesAreaCatalog,
   useHomesListingLocation,
@@ -101,6 +102,8 @@ export default function HomesListingLocationScreen() {
           <Text variant="body" tone="muted">
             Drop the exact pin of the home, then name the public area renters will see. A street address is not allowed as a public label.
           </Text>
+
+          <HomesPlaceSearch initialQuery={projection.areaLabel ?? ""} onSelect={setBrowseCenter} />
 
           <HomesMapView
             center={center}

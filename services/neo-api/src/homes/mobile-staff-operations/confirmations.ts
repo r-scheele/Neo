@@ -22,6 +22,9 @@ export type StaffConfirmationPayload = {
 };
 
 const PAYLOAD_VERSIONS = {
+  register_inspection_agent: "homes-staff-inspection-approval-v1",
+  publish_inspection_slots: "homes-staff-inspection-availability-v1",
+  assign_inspection_agent: "homes-staff-inspection-assignment-v1",
   create_access_product: "homes-staff-create-product-v1",
   expire_access_grant: "homes-staff-expire-grant-v1",
   add_approved_tester: "homes-staff-add-tester-v1",
@@ -41,6 +44,9 @@ export const STAFF_CONFIRMATION = defineDomainConfirmationRegistration<"homes", 
   domain: "homes",
   actionContractVersion: "neo-homes-staff-actions-v1",
   codecs: {
+    register_inspection_agent: { payloadSchemaVersion: PAYLOAD_VERSIONS.register_inspection_agent, validate: validatePayload },
+    publish_inspection_slots: { payloadSchemaVersion: PAYLOAD_VERSIONS.publish_inspection_slots, validate: validatePayload },
+    assign_inspection_agent: { payloadSchemaVersion: PAYLOAD_VERSIONS.assign_inspection_agent, validate: validatePayload },
     create_access_product: { payloadSchemaVersion: PAYLOAD_VERSIONS.create_access_product, validate: validatePayload },
     expire_access_grant: { payloadSchemaVersion: PAYLOAD_VERSIONS.expire_access_grant, validate: validatePayload },
     add_approved_tester: { payloadSchemaVersion: PAYLOAD_VERSIONS.add_approved_tester, validate: validatePayload },

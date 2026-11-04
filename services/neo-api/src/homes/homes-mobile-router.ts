@@ -5,6 +5,9 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AppDatabase } from "../shared/db";
 import { applicationUrl, apiUrl, type RuntimeEnv } from "../shared/env";
 import type { WhatsAppProvider } from "../shared/whatsapp";
+import type { ChannelRoute } from "../shared/platform/channel-routing";
+import { enqueueOutboxCommand } from "../shared/durable-queue";
+import { homesMobileAuthMessage, homesMobileAuthRouteAvailable, type HomesMobileAuthDeliveryPayload } from "./homes-mobile-auth-delivery";
 import {
   buildHomesParticipantOverview,
   consumeHomesMobileAuthChallenge,
@@ -43,13 +46,10 @@ export type HomesMobileFeatureHandler = (ctx: HomesMobileRouteContext) => Promis
 export type HomesMobileRouterInput = {
   db: AppDatabase;
   env: RuntimeEnv;
-  whatsappProvider: WhatsAppProvider;
+  whatsappProvider?: WhatsAppProvider;
+  whatsappRoute?: ChannelRoute;
   featureHandlers?: HomesMobileFeatureHandler[];
 };
-
-/** Approved AUTHENTICATION template on the Homes WhatsApp number. */
-const AUTH_TEMPLATE_NAME = "neo_homes_auth_v1";
-const AUTH_TEMPLATE_LANGUAGE = "en_US";
 
 export type HomesMobileRouter = {
   handle: (ctx: Omit<HomesMobileRouteContext, "requireSession" | "requireStaffSession" | "readJsonBody" | "sendJson">) => Promise<boolean>;
@@ -93,7 +93,7 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
     }
     // Signed provider callbacks are not app sessions; their handler verifies
     // the provider signature and answers 503 when no provider is configured.
-    const signedCallback = pathname === "/api/homes/access-passes/webhook";
+    const signedCallback = pathname === "/api/homes/access-passes/webhook" || pathname === "/api/homes/mover-rewards/provider/paystack";
     const readRawBody = async (): Promise<string> => {
       if (!pathname.startsWith("/api/homes/auth/") && !signedCallback) await requireSession();
       const bodyLimit = /^\/api\/homes\/listings\/draft\/[^/]+\/media$/.test(pathname) ? 28 * 1024 * 1024
@@ -231,6 +231,27 @@ async function handleChallenge(ctx: HomesMobileRouteContext, input: HomesMobileR
   if (input.env.APP_ENV !== "local" && input.env.APP_ENV !== "test" && (!input.whatsappProvider || input.whatsappProvider.name === "mock")) {
     throw new HomesMobileRequestError(503, "verification_unavailable", "WhatsApp verification is unavailable.");
   }
+  const queued = input.env.WHATSAPP_DELIVERY_MODE === "outbox";
+  if ((input.env.APP_ENV === "production" && !queued) || (queued && !homesMobileAuthRouteAvailable(input.whatsappRoute, input.env, input.whatsappProvider))) {
+    throw new HomesMobileRequestError(503, "verification_unavailable", "WhatsApp verification is unavailable.");
+  }
+  await requireHomesAdmission(ctx.db, ctx.env, phone);
+  if (queued) {
+    const challenge = await ctx.db.transaction(async transaction => {
+      const challenge = await createHomesMobileAuthChallenge(transaction, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID,
+        routeId: input.whatsappRoute!.routeId, phoneNumber: phone, mode: body.mode === "whatsapp_link" ? "whatsapp_link" : "whatsapp_code", codeSecret: input.env.AUTH_SESSION_SECRET });
+      const key = `homes_auth_challenge:${challenge.challengeId}`;
+      await enqueueOutboxCommand<HomesMobileAuthDeliveryPayload>(transaction, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, domain: "homes",
+        commandContractVersion: "neo-homes-provider-commands-v1", commandType: "whatsapp_send", aggregateType: "homes_auth_challenge", aggregateId: challenge.challengeId,
+        actionId: key, idempotencyKey: key, orderingSequence: 0, provider: input.whatsappProvider!.name, traceId: key,
+        payload: { kind: "homes_mobile_auth_v1", challengeId: challenge.challengeId, routeId: input.whatsappRoute!.routeId, sourceEventId: key,
+          message: { messageType: "template", toPhoneNumber: challenge.canonicalPhone } } });
+      return challenge;
+    });
+    ctx.sendJson(200, { ok: true, challengeId: challenge.challengeId, canonicalPhone: challenge.canonicalPhone, maskedPhone: challenge.maskedPhone,
+      expiresAt: challenge.expiresAt, deliveryChannel: "whatsapp", deliveryStatus: "queued" });
+    return;
+  }
   const challenge = await createHomesMobileAuthChallenge(ctx.db, {
     tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID,
     routeId: HOMES_MOBILE_DEFAULT_ROUTE_ID,
@@ -238,7 +259,6 @@ async function handleChallenge(ctx: HomesMobileRouteContext, input: HomesMobileR
     mode: body.mode === "whatsapp_link" ? "whatsapp_link" : "whatsapp_code",
   });
 
-  await requireHomesAdmission(ctx.db, ctx.env, challenge.canonicalPhone);
   const delivered = await deliverChallengeCode(input, challenge.canonicalPhone, challenge.code).catch((error) => {
     console.error("homes.mobile.challenge_delivery_failed", error instanceof Error ? error.message : String(error));
     throw new HomesMobileRequestError(502, "code_delivery_failed", "We could not send your verification code. Please try again.");
@@ -338,30 +358,7 @@ async function handleProfileUpdate(ctx: HomesMobileRouteContext): Promise<void> 
 async function deliverChallengeCode(input: HomesMobileRouterInput, phoneNumber: string, code: string): Promise<boolean> {
   const provider = input.whatsappProvider;
   if (!provider || provider.name === "mock") return false;
-  // Business-initiated messages must use an approved template. Sending the raw
-  // text only works inside an open service window, which sign-in never has.
-  await provider.sendMessage({
-    toPhoneNumber: phoneNumber,
-    messageType: "template",
-    template: {
-      name: AUTH_TEMPLATE_NAME,
-      languageCode: AUTH_TEMPLATE_LANGUAGE,
-      components: [
-        {
-          type: "body",
-          parameters: [{ type: "text", text: code }],
-        },
-        // The approved authentication template carries a COPY_CODE button; Meta
-        // rejects the send unless the button also receives the code.
-        {
-          type: "button",
-          sub_type: "url",
-          index: "0",
-          parameters: [{ type: "text", text: code }],
-        },
-      ],
-    },
-  });
+  await provider.sendMessage(homesMobileAuthMessage(phoneNumber, code));
   return true;
 }
 

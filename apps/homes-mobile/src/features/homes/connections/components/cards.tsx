@@ -47,8 +47,8 @@ export function ListingSummary({ listing }: { listing: HomesConnectionListingSum
       )}
       <Text variant="footnote" tone="muted">
         {listing.upfront.complete
-          ? `Upfront ${formatRent(listing.upfront.knownMinorUnits, null)}, as the person moving out reported it.`
-          : `Known upfront ${formatRent(listing.upfront.knownMinorUnits, null)}. Still to confirm: ${listing.upfront.unknowns.join(", ") || "the total"}.`}
+          ? `Total package ${formatRent(listing.upfront.knownMinorUnits, null)}, as disclosed in this listing.`
+          : `Total package not confirmed, known charges ${formatRent(listing.upfront.knownMinorUnits, null)}. Still to confirm: ${listing.upfront.unknowns.join(", ") || "the total"}.`}
       </Text>
     </View>
   );
