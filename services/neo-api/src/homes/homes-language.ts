@@ -49,6 +49,9 @@ function extractHomesDemandCriteria(
   const fallbackArea = directArea ? undefined : proximity;
   const area = directArea?.[1] ?? fallbackArea?.[1];
   if (area) result.areaLabel = area.trim();
+  if (directArea && proximity) {
+    result.preferences = [result.preferences, `Close to ${proximity[1].trim()}`].filter(Boolean).join("; ");
+  }
 
   const clauses = body.replace(/(?<=\d),(?=\d)/g, "").split(/[,;]|\b(?:and|with)\b|\.(?:\s+|$)/i);
   const budgets = clauses.flatMap((clause) => {

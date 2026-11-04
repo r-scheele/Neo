@@ -531,6 +531,14 @@ test("MC-18 mobile interest is approved through WhatsApp into the same connectio
     assert.equal(connections.length, 1);
     assert.equal(connections[0]?.interestId, review.interestId);
     assert.equal(connections[0]?.otherPartyPhone, LISTER_PHONE);
+    assert.equal(connections[0]?.viewerParty, "seeker");
+    const lister = await listerScope(db);
+    assert.equal((await listIntroducedConnections(db, lister))[0]?.viewerParty, "lister");
+    for (const [session, party] of [[seeker, "seeker"], [lister, "lister"]] as const) {
+      const response = await runHandler(db, { pathname: "/api/homes/connections/connections", session });
+      assert.equal(response.status, 200);
+      assert.equal((response.body as { connections: { viewerParty: string }[] }).connections[0]?.viewerParty, party);
+    }
     assert.equal((await listSeekerInterestRequests(db, seeker, NOW))[0]?.status, "introduced");
   } finally { await db.close(); }
 });

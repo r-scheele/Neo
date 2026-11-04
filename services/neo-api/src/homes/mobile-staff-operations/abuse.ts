@@ -1,7 +1,7 @@
 import type { AppDatabase } from "../../shared/db";
 
 import { recordPlatformAudit, recordStaffActionEvent } from "./audit";
-import { assertStaffTenant, requireStaffCapability } from "./capability";
+import { assertStaffTenant, requireStaffCapability, staffCapabilitiesFor } from "./capability";
 import type { StaffAbuseReportItem, StaffAbuseReportStatus, StaffActor } from "./types";
 
 type AbuseReportRow = {
@@ -12,6 +12,9 @@ type AbuseReportRow = {
   reason: string;
   details: string | null;
   status: StaffAbuseReportStatus;
+  escalation_reason: string | null;
+  escalated_by_user_id: string | null;
+  escalated_at: string | null;
   outcome_reason: string | null;
   reviewed_by_user_id: string | null;
   reviewed_at: string | null;
@@ -23,9 +26,20 @@ type AbuseReportRow = {
   listing_area_label: string | null;
   listing_apartment_type: string | null;
   listing_version: number;
+  inspection_request_id: string | null;
 };
 
-export const STAFF_ABUSE_OUTCOMES = ["resolved", "dismissed"] as const;
+const REPORT_WITH_LISTING = `SELECT reports.*, listings.status AS listing_status, listings.area_label AS listing_area_label,
+  listings.apartment_type AS listing_apartment_type, listings.version AS listing_version,
+  (SELECT event.request_id FROM homes_inspection_events event JOIN homes_inspection_requests request
+    ON request.id = event.request_id AND request.tenant_id = event.tenant_id AND request.listing_id = reports.listing_id
+    AND request.requester_participant_id = reports.reporter_participant_id
+    WHERE event.tenant_id = reports.tenant_id AND event.listing_id = reports.listing_id
+      AND event.event_type = 'inspection_disputed' AND (event.metadata_json::jsonb ->> 'reportId') = reports.id
+    ORDER BY event.created_at DESC, event.id DESC LIMIT 1) AS inspection_request_id
+  FROM homes_listing_reports reports JOIN homes_listings listings ON listings.id = reports.listing_id AND listings.tenant_id = reports.tenant_id`;
+
+export const STAFF_ABUSE_OUTCOMES = ["resolved", "dismissed", "escalated"] as const;
 
 export type StaffAbuseOutcome = (typeof STAFF_ABUSE_OUTCOMES)[number];
 
@@ -39,24 +53,19 @@ export async function listAbuseReports(
   const status = input.status?.trim();
   const limit = Math.min(Math.max(input.limit ?? 50, 1), 200);
   const rows = await db.query<AbuseReportRow>(
-    `SELECT reports.*, listings.status AS listing_status, listings.area_label AS listing_area_label,
-            listings.apartment_type AS listing_apartment_type, listings.version AS listing_version
-     FROM homes_listing_reports reports
-     JOIN homes_listings listings ON listings.id = reports.listing_id AND listings.tenant_id = reports.tenant_id
-     WHERE reports.tenant_id = $1
+    `${REPORT_WITH_LISTING} WHERE reports.tenant_id = $1
        AND ($2::text IS NULL OR reports.status = $2)
        AND ($3::text IS NULL OR reports.listing_id = $3)
      ORDER BY reports.created_at DESC, reports.id DESC
      LIMIT $4 OFFSET $5`,
     [actor.tenantId, status || null, input.listingId?.trim() || null, limit, input.offset ?? 0],
   );
-  return rows.map(mapReport);
+  return rows.map(row => mapReport(row, actor));
 }
 
 /**
- * Reviewing a report records what staff decided and why. The outcome is
- * immutable once written, so a second attempt with the same event id is a
- * no-op instead of a second decision.
+ * Final decisions are immutable. Escalation records a separate reason and
+ * keeps the report in review, including existing open-case safety checks.
  */
 export async function resolveAbuseReport(
   db: AppDatabase,
@@ -65,6 +74,7 @@ export async function resolveAbuseReport(
     reportId: string;
     outcome: StaffAbuseOutcome;
     outcomeReason: string;
+    shareFollowup?: boolean;
     sourceEventId: string;
     traceId: string;
     now?: string;
@@ -73,25 +83,30 @@ export async function resolveAbuseReport(
   const actor = input.actor;
   assertStaffTenant(actor, actor.tenantId);
   requireStaffCapability(actor, "canReviewAbuseReports");
-  if (!STAFF_ABUSE_OUTCOMES.includes(input.outcome)) throw new Error("Homes abuse outcome must be resolved or dismissed.");
+  if (!STAFF_ABUSE_OUTCOMES.includes(input.outcome)) throw new Error("Choose resolved, dismissed or escalated.");
   const outcomeReason = input.outcomeReason.trim();
   if (!outcomeReason) throw new Error("Homes abuse outcome requires a recorded reason.");
   if (!input.sourceEventId.trim()) throw new Error("Homes abuse outcome requires a source event id.");
   const now = input.now ?? new Date().toISOString();
   const result = await db.transaction(async (transaction) => {
     const current = await transaction.queryOne<AbuseReportRow>(
-      `SELECT reports.*, listings.status AS listing_status, listings.area_label AS listing_area_label,
-              listings.apartment_type AS listing_apartment_type, listings.version AS listing_version
-       FROM homes_listing_reports reports
-       JOIN homes_listings listings ON listings.id = reports.listing_id AND listings.tenant_id = reports.tenant_id
-       WHERE reports.id = $1 AND reports.tenant_id = $2 FOR UPDATE OF reports`,
+      `${REPORT_WITH_LISTING} WHERE reports.id = $1 AND reports.tenant_id = $2 FOR UPDATE OF reports`,
       [input.reportId, actor.tenantId],
     );
     if (!current) throw new Error("Homes abuse report is not available in this tenant.");
-    if (current.status === "resolved" || current.status === "dismissed") {
+    if (current.status === "resolved" || current.status === "dismissed" || (input.outcome === "escalated" && current.escalated_at)) {
       return { report: current, changed: false, fromStatus: current.status };
     }
-    const changed = await transaction.execute(
+    if (input.outcome === "escalated" && current.inspection_request_id && !input.shareFollowup) {
+      throw new Error("Review and agree to share this follow-up message with the renter and assigned inspection agent. Update the app if that review is not shown.");
+    }
+    const changed = input.outcome === "escalated" ? await transaction.execute(
+      `UPDATE homes_listing_reports
+       SET status = 'reviewing', escalation_reason = $1, escalated_by_user_id = $2, escalated_at = $3,
+           version = version + 1, updated_at = $3
+       WHERE id = $4 AND tenant_id = $5 AND status IN ('open','reviewing') AND escalated_at IS NULL`,
+      [outcomeReason, actor.userId, now, current.id, actor.tenantId],
+    ) : await transaction.execute(
       `UPDATE homes_listing_reports
        SET status = $1, outcome_reason = $2, reviewed_by_user_id = $3, reviewed_at = $4, version = version + 1, updated_at = $5
        WHERE id = $6 AND tenant_id = $7 AND status IN ('open','reviewing')`,
@@ -99,11 +114,7 @@ export async function resolveAbuseReport(
     );
     if (Number(changed.changes) !== 1) throw new Error("Homes abuse report changed before the outcome was recorded.");
     const updated = await transaction.queryOne<AbuseReportRow>(
-      `SELECT reports.*, listings.status AS listing_status, listings.area_label AS listing_area_label,
-              listings.apartment_type AS listing_apartment_type, listings.version AS listing_version
-       FROM homes_listing_reports reports
-       JOIN homes_listings listings ON listings.id = reports.listing_id AND listings.tenant_id = reports.tenant_id
-       WHERE reports.id = $1 AND reports.tenant_id = $2`,
+      `${REPORT_WITH_LISTING} WHERE reports.id = $1 AND reports.tenant_id = $2`,
       [current.id, actor.tenantId],
     );
     return { report: updated ?? current, changed: true, fromStatus: current.status };
@@ -128,10 +139,10 @@ export async function resolveAbuseReport(
       entityType: "homes_listing_report",
       entityId: input.reportId,
       before: { status: result.fromStatus },
-      after: { status: input.outcome, outcomeReason, listingId: result.report.listing_id },
+      after: { status: result.report.status, ...(input.outcome === "escalated" ? { escalationReason: outcomeReason } : { outcomeReason }), listingId: result.report.listing_id },
     });
   }
-  return mapReport(result.report);
+  return mapReport(result.report, actor);
 }
 
 /**
@@ -152,11 +163,7 @@ export async function startAbuseReportReview(
     [now, input.reportId, actor.tenantId],
   );
   const row = await db.queryOne<AbuseReportRow>(
-    `SELECT reports.*, listings.status AS listing_status, listings.area_label AS listing_area_label,
-            listings.apartment_type AS listing_apartment_type, listings.version AS listing_version
-     FROM homes_listing_reports reports
-     JOIN homes_listings listings ON listings.id = reports.listing_id AND listings.tenant_id = reports.tenant_id
-     WHERE reports.id = $1 AND reports.tenant_id = $2`,
+    `${REPORT_WITH_LISTING} WHERE reports.id = $1 AND reports.tenant_id = $2`,
     [input.reportId, actor.tenantId],
   );
   if (!row) throw new Error("Homes abuse report is not available in this tenant.");
@@ -176,10 +183,10 @@ export async function startAbuseReportReview(
       now,
     });
   }
-  return mapReport(row);
+  return mapReport(row, actor);
 }
 
-function mapReport(row: AbuseReportRow): StaffAbuseReportItem {
+function mapReport(row: AbuseReportRow, actor: StaffActor): StaffAbuseReportItem {
   return {
     id: row.id,
     tenantId: row.tenant_id,
@@ -192,6 +199,12 @@ function mapReport(row: AbuseReportRow): StaffAbuseReportItem {
     reason: row.reason,
     ...(row.details ? { details: row.details } : {}),
     status: row.status,
+    ...(row.inspection_request_id ? { inspectionDispute: {
+      ...(staffCapabilitiesFor(actor.role).canManageInspections ? { requestId: row.inspection_request_id } : {}),
+    } } : {}),
+    ...(row.escalation_reason && row.escalated_by_user_id && row.escalated_at ? {
+      escalation: { reason: row.escalation_reason, actorUserId: row.escalated_by_user_id, createdAt: row.escalated_at },
+    } : {}),
     ...(row.outcome_reason ? { outcomeReason: row.outcome_reason } : {}),
     ...(row.reviewed_by_user_id ? { reviewedByUserId: row.reviewed_by_user_id } : {}),
     ...(row.reviewed_at ? { reviewedAt: row.reviewed_at } : {}),

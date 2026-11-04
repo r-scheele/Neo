@@ -256,13 +256,13 @@ export async function readHomesConnectionContact(db: AppDatabase, scope: HomesCo
 export async function listIntroducedConnections(
   db: AppDatabase,
   scope: HomesConnectionsScope,
-): Promise<Array<{ introductionId: string; matchId: string; interestId: string; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }>> {
+): Promise<Array<{ introductionId: string; matchId: string; interestId: string; viewerParty: "seeker" | "lister"; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }>> {
   const rows = await db.query<HomesConnectionMatchRow>(
     `${REQUEST_SELECT} WHERE i.tenant_id = $1 AND (m.seeker_participant_id = $2 OR m.lister_participant_id = $2) AND intro.id IS NOT NULL
       ORDER BY intro.introduced_at DESC, intro.id DESC LIMIT 50`,
     [scope.tenantId, scope.participantId],
   );
-  const connections: Array<{ introductionId: string; matchId: string; interestId: string; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }> = [];
+  const connections: Array<{ introductionId: string; matchId: string; interestId: string; viewerParty: "seeker" | "lister"; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }> = [];
   for (const row of rows) {
     const otherPartyId = row.seeker_participant_id === scope.participantId ? row.lister_participant_id : row.seeker_participant_id;
     const contact = await readHomesConnectionContact(db, scope, otherPartyId);
@@ -270,6 +270,7 @@ export async function listIntroducedConnections(
       introductionId: row.introduction_id!,
       matchId: row.match_id,
       interestId: row.interest_id!,
+      viewerParty: row.seeker_participant_id === scope.participantId ? "seeker" : "lister",
       listing: await connectionListingSummary(db, scope, row),
       otherPartyPhone: contact.canonicalPhone,
       contact,

@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomInt, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
@@ -230,7 +230,7 @@ type PlatformUserRow = {
  */
 export async function createHomesMobileAuthChallenge(
   db: AppDatabase,
-  input: { tenantId?: string; routeId?: string; phoneNumber: string; mode?: "whatsapp_code" | "whatsapp_link"; now?: string },
+  input: { tenantId?: string; routeId?: string; phoneNumber: string; mode?: "whatsapp_code" | "whatsapp_link"; codeSecret?: string; now?: string },
 ): Promise<HomesMobileAuthChallenge> {
   const tenantId = input.tenantId?.trim() || HOMES_MOBILE_DEFAULT_TENANT_ID;
   const routeId = input.routeId?.trim() || HOMES_MOBILE_DEFAULT_ROUTE_ID;
@@ -249,7 +249,7 @@ export async function createHomesMobileAuthChallenge(
     "SELECT id FROM homes_mobile_auth_challenges WHERE tenant_id = $1 AND canonical_phone = $2 AND created_at >= $3 ORDER BY created_at DESC LIMIT 1",
     [tenantId, canonicalPhone, new Date(nowMs - challengeResendWindowMs()).toISOString()],
   );
-  if (recent) throw new HomesMobileAuthError("challenge_rate_limited", "A verification code was just sent. Please wait before requesting another.");
+  if (recent) throw new HomesMobileAuthError("challenge_rate_limited", "A verification code was just requested. Please wait before requesting another.");
 
   const windowCount = await db.queryOne<{ count: string }>(
     "SELECT COUNT(*) AS count FROM homes_mobile_auth_challenges WHERE tenant_id = $1 AND canonical_phone = $2 AND created_at >= $3",
@@ -260,7 +260,8 @@ export async function createHomesMobileAuthChallenge(
   }
 
   const id = randomUUID();
-  const code = String(randomInt(1_000_000)).padStart(6, "0");
+  const code = input.codeSecret === undefined ? String(randomInt(1_000_000)).padStart(6, "0")
+    : deriveHomesMobileAuthCode(input.codeSecret, tenantId, routeId, canonicalPhone, id);
   const expiresAt = new Date(nowMs + CHALLENGE_TTL_MS).toISOString();
   await db.execute(
     "INSERT INTO homes_mobile_auth_challenges (id, tenant_id, route_id, canonical_phone, mode, code_hash, attempts, expires_at, consumed_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,0,$7,NULL,$8)",
@@ -269,6 +270,21 @@ export async function createHomesMobileAuthChallenge(
 
   return { challengeId: id, canonicalPhone, maskedPhone: maskHomesPhone(canonicalPhone), mode, code, expiresAt };
   });
+}
+
+export function deriveHomesMobileAuthCode(secret: string, tenantId: string, routeId: string, phone: string, challengeId: string): string {
+  if (!secret.trim()) throw new Error("WhatsApp verification secret is unavailable.");
+  const digest = createHmac("sha256", secret).update(JSON.stringify(["neo-homes-mobile-auth-v1", tenantId, routeId, phone, challengeId])).digest("hex");
+  return (BigInt(`0x${digest}`) % 1_000_000n).toString().padStart(6, "0");
+}
+
+export async function pendingHomesMobileAuthCode(db: AppDatabase, input: { tenantId: string; routeId: string; phone: string; challengeId: string; secret: string; now: string }): Promise<string | undefined> {
+  const row = await db.queryOne<ChallengeRow>("SELECT * FROM homes_mobile_auth_challenges WHERE tenant_id=$1 AND id=$2", [input.tenantId, input.challengeId]);
+  if (!row || row.route_id !== input.routeId || row.canonical_phone !== input.phone || row.consumed_at || row.attempts >= CHALLENGE_ATTEMPT_LIMIT || Date.parse(row.expires_at) <= Date.parse(input.now)) return undefined;
+  const latest = await db.queryOne<{ id: string }>("SELECT id FROM homes_mobile_auth_challenges WHERE tenant_id=$1 AND route_id=$2 AND canonical_phone=$3 ORDER BY created_at DESC, id DESC LIMIT 1", [input.tenantId, input.routeId, input.phone]);
+  if (latest?.id !== row.id) return undefined;
+  const code = deriveHomesMobileAuthCode(input.secret, input.tenantId, input.routeId, input.phone, row.id);
+  return hashChallengeCode(input.tenantId, row.id, code) === row.code_hash ? code : undefined;
 }
 
 /**

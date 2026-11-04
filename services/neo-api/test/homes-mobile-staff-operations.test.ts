@@ -235,6 +235,52 @@ test("abuse report review records an outcome exactly once", async () => {
   }
 });
 
+test("an inspection dispute can be escalated without a false final outcome or changing another case", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const { opsAdmin, supportAdmin, actorFor } = await staffFixture(db);
+    const actor = actorFor(opsAdmin, "ops_admin");
+    const concurrentActor = actorFor(supportAdmin, "support_admin");
+    const listing = await draftListing(db, "+2348000000914", "listing-for-dispute-escalation");
+    const reporter = await draftListing(db, "+2348000000915", "reporter-for-dispute-escalation");
+    const reportInput = { tenantId: TENANT, listingId: listing.listing.id, reporterParticipantId: reporter.participant.id };
+    const report = await reportHomesListing(db, { ...reportInput, reason: "inspection_dispute:Water reliability", sourceEventId: "escalated-report" });
+    const other = await reportHomesListing(db, { ...reportInput, reason: "Separate complaint", sourceEventId: "untouched-report" });
+    const reason = "Rehearsal only. Water source, storage and backup need clarification; no physical property approval.";
+    const staged = await stageStaffOperation(db, actor, { actionType: "resolve_abuse_report", subjectId: report.id,
+      reason, options: { outcome: "escalated" }, expiresAt: confirmationWindow() });
+    const stale = await stageStaffOperation(db, concurrentActor, { actionType: "resolve_abuse_report", subjectId: report.id,
+      reason: "A concurrent decision before escalation.", options: { outcome: "resolved" }, expiresAt: confirmationWindow() });
+    assert.equal((await listAbuseReports(db, actor)).find(row => row.id === report.id)?.status, "open", "review alone must not write an outcome");
+    const confirmed = await confirmStaffOperation(db, actor, { actionType: "resolve_abuse_report", subjectId: report.id,
+      token: staged.token, sourceEventId: "confirm-escalation", traceId: "escalation" });
+    assert.equal(confirmed.outcome, "escalated");
+    const reports = await listAbuseReports(db, actor);
+    const escalated = reports.find(row => row.id === report.id)!;
+    assert.equal(escalated.status, "reviewing", "escalation must stay in open-case queues and safety checks");
+    assert.equal(escalated.escalation?.reason, reason);
+    assert.equal(escalated.escalation?.actorUserId, actor.userId);
+    assert.ok(escalated.escalation?.createdAt);
+    assert.equal(escalated.outcomeReason, undefined, "escalation must not claim a final decision");
+    assert.equal(escalated.reviewedAt, undefined);
+    assert.equal(reports.find(row => row.id === other.id)?.status, "open");
+    assert.equal(reports.find(row => row.id === other.id)?.version, 1);
+    await assert.rejects(() => confirmStaffOperation(db, concurrentActor, { actionType: "resolve_abuse_report", subjectId: report.id,
+      token: stale.token, sourceEventId: "stale-final-decision", traceId: "escalation" }), /changed/i);
+    const final = await stageStaffOperation(db, actor, { actionType: "resolve_abuse_report", subjectId: report.id,
+      reason: "Rehearsal clarification recorded, no property certification.", options: { outcome: "resolved" }, expiresAt: confirmationWindow() });
+    await confirmStaffOperation(db, actor, { actionType: "resolve_abuse_report", subjectId: report.id,
+      token: final.token, sourceEventId: "final-after-escalation", traceId: "escalation" });
+    const resolved = (await listAbuseReports(db, actor)).find(row => row.id === report.id)!;
+    assert.equal(resolved.status, "resolved");
+    assert.deepEqual(resolved.escalation, escalated.escalation, "the recorded escalation remains attributable after a final decision");
+    assert.equal((await db.query<{ outcome: string }>("SELECT outcome FROM homes_staff_action_events WHERE subject_id = $1 AND outcome = 'escalated'", [report.id])).length, 1);
+  } finally {
+    await db.close();
+  }
+});
+
 test("access passes reuse the Homes access rules and stay closed while urgency access is disabled", async () => {
   const db = openTestDatabase();
   await runMigrations(db);

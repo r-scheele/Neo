@@ -5,6 +5,7 @@ import { Pressable, RefreshControl, ScrollView, View } from "react-native";
 import { ListGroup, Pill } from "@/components/homes/handoff";
 import { Icon, Skeleton, Text } from "@/components/ui";
 import { inspectionErrorMessage, useInspectionRequests } from "@/features/homes/inspection-trust/hooks";
+import { inspectionDisputeReviewAlert } from "@/features/homes/inspection-trust/state";
 import { CenteredEmpty, dateLabel, ErrorBanner, PageHeading, requestPill } from "@/features/homes/trust-flow";
 import { useListingLookup } from "@/features/homes/trust-flow/inspection-ui";
 
@@ -65,18 +66,19 @@ export default function InspectionRequestsScreen() {
             <CenteredEmpty
               icon="calendar"
               title="No inspections yet"
-              message="When you ask for an inspection of a listing, it appears here with its quote, its time and its report."
+              message="Your inspection requests and assigned visits appear here with their quotes, times and reports."
             />
           </View>
         ) : (
           <View className="mt-6 px-5">
             <ListGroup>
               {data.map((request, index) => {
-                const listing = lookup(request.listingId);
+                const listing = request.listingSummary ?? lookup(request.listingId);
                 const title = listing
                   ? [listing.apartmentType, listing.areaLabel].filter(Boolean).join(" · ")
                   : "Apartment listing";
-                const pill = requestPill(request.status);
+                const review = inspectionDisputeReviewAlert(request);
+                const pill = review ? { label: review.title, tone: review.tone } : requestPill(request.status);
                 return (
                   <View key={request.id}>
                     <View className={index === 0 ? "" : "border-t border-border"}>

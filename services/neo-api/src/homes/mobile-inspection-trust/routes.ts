@@ -1,7 +1,7 @@
 import type { AppDatabase } from "../../shared/db";
 import type { UploadStorage } from "../../shared/uploads";
 import { InspectionTrustError, resolveInspectionActor, requireStaff, inspectionNotFound } from "./authorization";
-import { listEligibleInspectionAgents, listInspectionAgentSlots, publishInspectionAgentSlots, registerInspectionAgent } from "./agents";
+import { listEligibleInspectionAgents, listInspectionAgentSlots } from "./agents";
 import { disputeInspection, getInspectionReport, listInspectionEvidence, readInspectionEvidencePhoto, rateInspectionAgent, submitInspectionEvidence, submitInspectionReport } from "./evidence";
 import { cancelInspectionBooking, confirmInspectionBooking, getInspectionBooking, getInspectionBookingForRequest, getInspectionRequest, listInspectionRequests, listRequestSlots, requestInspection, rescheduleInspectionBooking } from "./requests";
 import { evaluateListingRiskSignals, getListingTrustSummary, listOperationsReviewQueue, recordIdentityCheck, reviewListingRiskSignal, reviewListingVerification } from "./trust";
@@ -316,43 +316,6 @@ const ROUTES: RouteDefinition[] = [
         sourceEventId: String(body.sourceEventId ?? traceId),
       });
       return { identityCheck: check };
-    },
-  },
-  {
-    method: "POST",
-    path: "/api/homes/inspection-trust/operations/agents",
-    description: "Registers an inspection agent from an authoritative record.",
-    handle: async ({ db, actor, body }) => {
-      const agent = await registerInspectionAgent(db, actor, {
-        participantId: String(body.participantId ?? ""),
-        displayName: String(body.displayName ?? ""),
-        city: String(body.city ?? ""),
-        serviceArea: String(body.serviceArea ?? ""),
-        services: (body.services ?? []) as never,
-        ...(body.languages ? { languages: (body.languages as string[]) } : {}),
-        inspectionFeeMinorUnits: Number(body.inspectionFeeMinorUnits ?? 0),
-        ...(body.feeCadence ? { feeCadence: String(body.feeCadence) as "per_inspection" | "per_visit" } : {}),
-        cancellationWindowHours: Number(body.cancellationWindowHours ?? 0),
-        ...(body.cancellationFeeMinorUnits !== undefined ? { cancellationFeeMinorUnits: Number(body.cancellationFeeMinorUnits) } : {}),
-        scopeSummary: String(body.scopeSummary ?? ""),
-        approvalReference: String(body.approvalReference ?? ""),
-        approvedAt: String(body.approvedAt ?? ""),
-        approvalExpiresAt: String(body.approvalExpiresAt ?? ""),
-        ...(body.status ? { status: String(body.status) as "active" | "paused" } : {}),
-      });
-      return { agent };
-    },
-  },
-  {
-    method: "POST",
-    path: "/api/homes/inspection-trust/operations/agents/:agentId/slots",
-    description: "Publishes the times an inspection agent is open.",
-    handle: async ({ db, actor, params, body }) => {
-      const slots = await publishInspectionAgentSlots(db, actor, {
-        agentId: params.agentId!,
-        slots: (body.slots ?? []) as { startsAt: string; endsAt: string }[],
-      });
-      return { slots };
     },
   },
   {

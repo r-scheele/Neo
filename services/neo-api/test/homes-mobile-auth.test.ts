@@ -16,6 +16,16 @@ const ROUTE_ID = "homes-primary";
 const PHONE_A = "+2348000000071";
 const PHONE_B = "+2348000000072";
 
+function authRoute(domain: "homes" | "commerce", environment: "test" | "production" = "test") {
+  return {
+    routeId: `${domain}-primary`, businessAccountId: `${domain}-local`, phoneNumberId: `${domain}-local`,
+    displayPhoneNumber: domain === "homes" ? "+2348000001998" : "+2348000001999", tenantId: domain === "homes" ? TENANT_ID : "neo", domain,
+    environment, eventContractVersion: `neo-${domain}-provider-events-v1`, turnContractVersion: `neo-${domain}-whatsapp-turn-v1`,
+    credentialProfileId: `${domain}-mock`, credentialVersion: "test-only", featureProfileId: domain,
+    templateProfileId: domain, flowProfileId: domain, evidenceProfileId: domain, enabled: true,
+  };
+}
+
 const testEnv: RuntimeEnv = {
   APP_ENV: "test",
   APP_URL: "http://127.0.0.1:3000",
@@ -335,7 +345,7 @@ test("canonical auth rejects cross-origin forms, survives lookup failure and bou
 test("production beta admission applies before verification returns a session, including removed approval", async () => {
   const db = openTestDatabase();
   await runMigrations(db);
-  const env: RuntimeEnv = { ...testEnv, APP_ENV: "production", HOMES_ENABLED: true, HOMES_CLOSED_BETA_ENABLED: true, HOMES_OPEN_BETA_ENABLED: false, HOMES_CLOSED_BETA_PHONE_NUMBERS: [PHONE_A, PHONE_B] };
+  const env: RuntimeEnv = { ...testEnv, APP_ENV: "production", WHATSAPP_DELIVERY_MODE: "outbox", HOMES_ENABLED: true, HOMES_CLOSED_BETA_ENABLED: true, HOMES_OPEN_BETA_ENABLED: false, HOMES_CLOSED_BETA_PHONE_NUMBERS: [PHONE_A, PHONE_B], WHATSAPP_NUMBER_ROUTES: JSON.stringify([authRoute("homes", "production")]) };
   let sent = 0;
   const provider = { ...mockWhatsAppProvider, name: "meta" as const, async sendMessage() { sent++; throw new Error("No provider sends allowed in admission test"); } };
   const server = createAppServer({ db, env, whatsappProvider: provider });
@@ -438,5 +448,100 @@ test("challenge delivery uses the approved authentication template", async () =>
     assert.equal("verificationCodePreview" in (response.body as object), false);
   } finally {
     await close(server);
+    await db.close();
   }
+});
+
+test("mobile verification uses the Homes route provider and never the default Commerce provider", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const sent = { homes: 0, commerce: 0 };
+  const provider = (domain: keyof typeof sent) => ({
+    ...mockWhatsAppProvider,
+    name: "meta" as const,
+    async sendMessage() { sent[domain]++; return { providerMessageId: `${domain}-auth`, status: "sent" as const }; },
+  });
+  const commerce = provider("commerce");
+  const server = createAppServer({ db, env: { ...testEnv, WHATSAPP_NUMBER_ROUTES: JSON.stringify([authRoute("homes"), authRoute("commerce")]) },
+    whatsappProvider: commerce, whatsappProvidersByRouteId: new Map([[ROUTE_ID, provider("homes")], ["commerce-primary", commerce]]) });
+  const baseUrl = await listen(server);
+  try {
+    const response = await postJson(`${baseUrl}/api/homes/auth/challenge`, { phone: PHONE_A });
+    assert.equal(response.status, 200);
+    assert.deepEqual(sent, { homes: 1, commerce: 0 });
+  } finally { await close(server); await db.close(); }
+});
+
+test("production verification fails closed without an enabled Homes route", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  let sent = 0;
+  const server = createAppServer({ db, env: { ...testEnv, APP_ENV: "production", HOMES_ENABLED: true, HOMES_OPEN_BETA_ENABLED: true },
+    whatsappProvider: { ...mockWhatsAppProvider, name: "meta", async sendMessage() { sent++; return { providerMessageId: "unexpected" }; } } });
+  const baseUrl = await listen(server);
+  try {
+    const response = await postJson(`${baseUrl}/api/homes/auth/challenge`, { phone: PHONE_A });
+    assert.equal(response.status, 503);
+    assert.equal((response.body as { error: string }).error, "verification_unavailable");
+    assert.equal(sent, 0);
+  } finally { await close(server); await db.close(); }
+});
+
+test("outbox sign-in queues a reference without sending or storing its verification template", async () => {
+  const db = openTestDatabase(); await runMigrations(db);
+  let sent = 0;
+  const provider = { ...mockWhatsAppProvider, name: "meta", async sendMessage() { sent++; return { providerMessageId: "queued-auth" }; } };
+  const server = createAppServer({ db, env: { ...testEnv, WHATSAPP_DELIVERY_MODE: "outbox", WHATSAPP_NUMBER_ROUTES: JSON.stringify([authRoute("homes")]) }, whatsappProvider: provider, whatsappProvidersByRouteId: new Map([[ROUTE_ID, provider]]) });
+  const baseUrl = await listen(server);
+  try {
+    const response = await postJson(`${baseUrl}/api/homes/auth/challenge`, { phone: PHONE_A });
+    assert.equal(response.status, 200);
+    assert.equal(sent, 0);
+    const body = response.body as { deliveryStatus: string; verificationCodePreview?: string; challengeId: string };
+    assert.equal(body.deliveryStatus, "queued");
+    assert.equal(body.verificationCodePreview, undefined);
+    const commands = await db.query<{ tenant_id: string; domain: string; canonical_payload_json: string; idempotency_key: string }>("SELECT tenant_id, domain, canonical_payload_json, idempotency_key FROM outbox_commands");
+    assert.equal(commands.length, 1);
+    const payload = JSON.parse(commands[0].canonical_payload_json);
+    assert.equal(commands[0].tenant_id, TENANT_ID);
+    assert.equal(commands[0].domain, "homes");
+    assert.equal(commands[0].idempotency_key, `homes_auth_challenge:${body.challengeId}`);
+    assert.equal(payload.challengeId, body.challengeId);
+    assert.equal(payload.routeId, ROUTE_ID);
+    assert.deepEqual(payload.message, { messageType: "template", toPhoneNumber: PHONE_A });
+    assert.equal(payload.code, undefined);
+    assert.equal(payload.template, undefined);
+  } finally { await close(server); await db.close(); }
+});
+
+test("queued sign-in fails closed before insertion and rolls back a failed enqueue", async () => {
+  const db = openTestDatabase(); await runMigrations(db);
+  let sent = 0;
+  const provider = { ...mockWhatsAppProvider, name: "meta", async sendMessage() { sent++; return { providerMessageId: "must-not-send" }; } };
+  try {
+    const variants: Partial<RuntimeEnv>[] = [
+      { AUTH_SESSION_SECRET: "" },
+      { WHATSAPP_NUMBER_ROUTES: JSON.stringify([{ ...authRoute("homes"), enabled: false }]) },
+      { WHATSAPP_NUMBER_ROUTES: JSON.stringify([authRoute("commerce")]) },
+      { APP_ENV: "production", WHATSAPP_DELIVERY_MODE: "direct", HOMES_ENABLED: true, HOMES_OPEN_BETA_ENABLED: true, WHATSAPP_NUMBER_ROUTES: JSON.stringify([authRoute("homes", "production")]) },
+    ];
+    for (const variant of variants) {
+      const server = createAppServer({ db, env: { ...testEnv, WHATSAPP_DELIVERY_MODE: "outbox", WHATSAPP_NUMBER_ROUTES: JSON.stringify([authRoute("homes")]), ...variant }, whatsappProvider: provider, whatsappProvidersByRouteId: new Map([[ROUTE_ID, provider]]) });
+      const base = await listen(server);
+      try { assert.equal((await postJson(`${base}/api/homes/auth/challenge`, { phone: PHONE_A })).status, 503); }
+      finally { await close(server); }
+    }
+    const execute = db.execute.bind(db);
+    db.execute = async (sql, params) => {
+      if (sql.includes("INSERT INTO outbox_commands")) throw new Error("Injected queue insertion failure");
+      return await execute(sql, params);
+    };
+    const server = createAppServer({ db, env: { ...testEnv, WHATSAPP_DELIVERY_MODE: "outbox", WHATSAPP_NUMBER_ROUTES: JSON.stringify([authRoute("homes")]) }, whatsappProvider: provider, whatsappProvidersByRouteId: new Map([[ROUTE_ID, provider]]) });
+    const base = await listen(server);
+    try { assert.equal((await postJson(`${base}/api/homes/auth/challenge`, { phone: PHONE_A })).status, 500); }
+    finally { await close(server); db.execute = execute; }
+    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_mobile_auth_challenges"))?.count), 0);
+    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands"))?.count), 0);
+    assert.equal(sent, 0);
+  } finally { await db.close(); }
 });

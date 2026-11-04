@@ -25,8 +25,8 @@ export async function homesProviderFetchJson(
   init: RequestInit | undefined,
   options: HomesProviderHttpOptions,
 ): Promise<HomesProviderFetchOutcome> {
-  // The community routing host permits at most one request per second.
-  if (new URL(url).hostname === "routing.openstreetmap.de") {
+  // The public routing and place-search hosts permit one request per second.
+  if (["routing.openstreetmap.de", "nominatim.openstreetmap.org"].includes(new URL(url).hostname)) {
     const waitMs = Math.max(0, publicRoutingNextRequestAt - Date.now());
     if (waitMs > 8000) return { ok: false, kind: "network", message: "The route service is busy. Try again shortly." };
     publicRoutingNextRequestAt = Date.now() + waitMs + 1100;

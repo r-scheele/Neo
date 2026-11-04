@@ -10,6 +10,7 @@ import type {
   InspectionEvidence,
   InspectionQuote,
   InspectionReport,
+  InspectionRequest,
   InspectionSlot,
 } from "@/features/homes/inspection-trust/types";
 
@@ -55,12 +56,15 @@ export function ListingSummaryCard({
   listingId,
   fallbackLabel,
   compact,
+  summary,
 }: {
   listingId: string | undefined;
   fallbackLabel?: string;
   compact?: boolean;
+  summary?: InspectionRequest["listingSummary"];
 }) {
-  const listing = useListingLookup()(listingId);
+  const ownedListing = useListingLookup()(listingId);
+  const listing = summary ?? ownedListing;
   const title =
     listing && (listing.apartmentType || listing.areaLabel)
       ? [listing.apartmentType, listing.areaLabel].filter(Boolean).join(" · ")
@@ -169,7 +173,7 @@ export function DisputePrompt({ onPress }: { onPress: () => void }) {
   return (
     <View className="gap-1 px-0">
       <Text variant="caption" tone="muted">
-        You can dispute the report within 48 hours.
+        You can dispute this report.
       </Text>
       <View className="flex-row">
         <TextLink label="Dispute this report" onPress={onPress} className="min-h-9" />

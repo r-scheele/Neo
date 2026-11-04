@@ -3,7 +3,7 @@ import { useState } from "react";
 
 import { Button } from "@/components/ui";
 import { useLocalAuth } from "@/lib/auth/local-session";
-import { AuthLink, AuthScaffold } from "@/features/homes/entry-flow/auth-scaffold";
+import { AuthScaffold } from "@/features/homes/entry-flow/auth-scaffold";
 import { EntryField } from "@/features/homes/entry-flow/entry-field";
 import { signInFailure } from "@/features/homes/entry-flow/auth-errors";
 
@@ -70,7 +70,7 @@ export default function SignIn() {
     <AuthScaffold
       onBack={back}
       title={"Welcome to\nNeo"}
-      body="Sign in with the same WhatsApp number you use with Neo. Your searches, listings and matches come with you."
+      body="Enter your WhatsApp number to create or open your Neo account. Your searches, listings and matches stay together."
       notice={notice?.message}
       noticeTone={notice?.tone}
       onDismissNotice={() => setNotice(undefined)}
@@ -83,7 +83,6 @@ export default function SignIn() {
             disabled={busy || !!fieldError}
             onPress={() => void sendCode()}
           />
-          <AuthLink prompt="First time on Neo?" action="Start on WhatsApp" onPress={() => router.push("/sign-up" as never)} />
         </>
       }
     >

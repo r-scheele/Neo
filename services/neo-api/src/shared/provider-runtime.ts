@@ -4,12 +4,13 @@ import type { AuditActor } from "./audit";
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "../commerce/commerce-conversation-domain";
 import type { AppDatabase } from "./db";
-import type { AppEnv } from "./env";
+import type { AppEnv, RuntimeEnv } from "./env";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
 import { HOMES_DOMAIN_MODULE } from "../homes/homes-domain";
 import { processHomesConversation } from "../homes/homes-conversation";
 import { homesNativeMediaAllowed, refreshHomesNativeMediaUrl } from "../homes/homes-native-media";
 import { homesReply } from "../homes/homes-replies";
+import { deliverHomesMobileAuthCommand, type HomesMobileAuthDeliveryPayload } from "../homes/homes-mobile-auth-delivery";
 import { deliverHomesDomainNotification, type HomesDomainNotificationCommandPayload } from "../homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
@@ -103,6 +104,7 @@ export type RuntimeWorkerDependencies = {
   homesClosedBeta?: ClosedBetaPolicy;
   whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>;
   domainQueueRegistrations?: DomainQueueRegistration[];
+  homesMobileAuth?: { env: RuntimeEnv; route?: ChannelRoute };
 };
 
 export function createOutboxWhatsAppProvider(
@@ -699,6 +701,12 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
     },
     outbox: {
       whatsapp_send: async (_database, command) => {
+        if ((command.payload as Partial<HomesMobileAuthDeliveryPayload>).kind === "homes_mobile_auth_v1") {
+          if (!dependencies.homesMobileAuth) throw new Error("Homes mobile verification delivery is not configured.");
+          return await deliverHomesMobileAuthCommand(db, command as OutboxCommand<HomesMobileAuthDeliveryPayload>, {
+            ...dependencies.homesMobileAuth, provider: dependencies.whatsappProvidersByRouteId?.get(dependencies.homesMobileAuth.route?.routeId ?? ""),
+          });
+        }
         const typed = command as OutboxCommand<WhatsAppSendCommandPayload>;
         return await deliverWhatsAppOutboxCommand(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId), dependencies.identityHashSecret);
       },

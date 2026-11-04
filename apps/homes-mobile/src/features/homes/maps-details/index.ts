@@ -20,6 +20,7 @@ export { HomesAreaPicker } from "./components/area-picker";
 export { HomesDistanceCard } from "./components/distance-card";
 export { HomesDistanceFilter } from "./components/distance-filter";
 export { HomesMapView } from "./components/map-view";
+export { HomesPlaceSearch } from "./components/place-search";
 export {
   homesAmenityCategoryLabel,
   homesFormatDistanceKm,

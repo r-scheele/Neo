@@ -61,9 +61,12 @@ export function HomesMapView({
 }: HomesMapViewProps) {
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [zoom, setZoom] = useState(initialZoom);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [pan, setPan] = useState({ x: 0, y: 0, center });
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  if (pan.center.latitude !== center.latitude || pan.center.longitude !== center.longitude) {
+    setPan({ x: 0, y: 0, center });
+  }
   const viewCenter = homesCoordinateAtViewportPoint(center, zoom, size.width, size.height, size.width / 2 + pan.x, size.height / 2 + pan.y);
 
   const onLayout = (event: LayoutChangeEvent) => {
@@ -89,7 +92,7 @@ export function HomesMapView({
           const { locationX, locationY } = event.nativeEvent;
           if (failed) return;
           onPress(homesCoordinateAtViewportPoint(viewCenter, zoom, size.width, size.height, locationX, locationY));
-          setPan({ x: 0, y: 0 });
+          setPan({ x: 0, y: 0, center });
         }}
       >
         {tiles.map((tile) => (

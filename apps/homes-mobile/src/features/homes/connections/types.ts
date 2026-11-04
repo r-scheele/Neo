@@ -2,7 +2,7 @@
  * Typed contracts for the Neo Homes interest and introductions screens.
  *
  * These mirror the backend lane at
- * `src/verticals/homes/mobile-connections` in the canonical backend. The
+ * `services/neo-api/src/homes/mobile-connections` in the canonical backend. The
  * shapes only carry what the consent rules allow: a request never carries a
  * contact number or an exact location before both people agreed.
  */
@@ -54,6 +54,7 @@ export type HomesConnection = {
   introductionId: string;
   matchId: string;
   interestId: string;
+  viewerParty: "seeker" | "lister";
   listing: HomesConnectionListingSummary;
   otherParty: { name: string | null; phone: string } | null;
   contact: { visible: boolean; canonicalPhone: string | null; basis: string };

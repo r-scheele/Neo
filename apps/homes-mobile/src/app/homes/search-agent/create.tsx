@@ -59,6 +59,7 @@ export default function CreateSearchScreen() {
   const [loadFailure, setLoadFailure] = useState<string>();
 
   const [form, setForm] = useState<DetailValues>(detailValuesFrom());
+  const [detailsBudgetSource, setDetailsBudgetSource] = useState<string>();
   const [feeTouched, setFeeTouched] = useState(false);
   const [savingDetails, setSavingDetails] = useState(false);
   const [detailsSaved, setDetailsSaved] = useState(false);
@@ -124,8 +125,13 @@ export default function CreateSearchScreen() {
   };
 
   const openDetails = () => {
-    setForm(detailValuesFrom(draft.criteria, draft.budget));
-    setFeeTouched(false);
+    const budgetSource = draft.budget?.unresolvedBudgetMinorUnits ? JSON.stringify([draft.budget.searchId, draft.budget.unresolvedBudgetMinorUnits]) : undefined;
+    const retainBudget = budgetSource !== undefined && budgetSource === detailsBudgetSource;
+    const next = detailValuesFrom(draft.criteria, draft.budget);
+    setForm(current => retainBudget ? { ...next, maxRent: current.maxRent, maxRentPeriod: current.maxRentPeriod, maxUpfront: current.maxUpfront,
+      feeTreatment: current.feeTreatment, budgetMeaningConfirmed: current.budgetMeaningConfirmed } : next);
+    setDetailsBudgetSource(budgetSource);
+    if (!retainBudget) setFeeTouched(false);
     setRentInvalid(false);
     setUpfrontInvalid(false);
     setDetailsError(undefined);
@@ -145,6 +151,10 @@ export default function CreateSearchScreen() {
 
   const saveDetails = async () => {
     if (!draft.criteria) return;
+    if (draft.budget?.unresolvedBudgetMinorUnits && form.budgetMeaningConfirmed !== true) {
+      setDetailsError("Choose whether your captured budget means rent or total upfront cash.");
+      return;
+    }
     const rent = parseAmount(form.maxRent);
     const upfront = parseAmount(form.maxUpfront);
     if (rent === "invalid" || upfront === "invalid") {
@@ -188,6 +198,7 @@ export default function CreateSearchScreen() {
       }
 
       if (finalScreen) setScreen(finalScreen);
+      agent.clearNotice();
       setDetailsSaved(true);
     } catch (failure) {
       setDetailsError(messageOf(failure));
@@ -291,6 +302,7 @@ export default function CreateSearchScreen() {
           values={form}
           onChange={(patch) => {
             if (patch.feeTreatment) setFeeTouched(true);
+            if (patch.budgetMeaningConfirmed) agent.clearNotice();
             setForm((current) => ({ ...current, ...patch }));
           }}
           onSave={() => void saveDetails()}

@@ -1,4 +1,4 @@
-import { useLocalSearchParams } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 
@@ -34,16 +34,21 @@ const OUTCOME_LABELS: Record<Outcome, string> = {
   escalated: "Escalate",
 };
 
-function reportHistory(report: StaffAbuseReportItem, now: string): TimelineEntry[] {
+function reportHistory(report: StaffAbuseReportItem): TimelineEntry[] {
+  const closed = report.status === "resolved" || report.status === "dismissed";
   return [
     { label: "Report sent", state: "done", detail: dateTimeLabel(report.createdAt) },
-    { label: "In review", state: "current", now: true, detail: dateTimeLabel(report.reviewedAt ?? now) },
+    { label: report.status === "open" ? "Awaiting review" : "In review", state: closed || report.escalation ? "done" : "current",
+      ...(!report.escalation && !closed ? { detail: dateTimeLabel(report.updatedAt) } : {}) },
+    ...(report.escalation ? [{ label: "Escalated for follow-up", state: closed ? "done" as const : "current" as const, detail: dateTimeLabel(report.escalation.createdAt) }] : []),
+    ...(closed ? [{ label: words(report.status), state: "done" as const, detail: dateTimeLabel(report.reviewedAt ?? report.updatedAt) }] : []),
   ];
 }
 
 /** One abuse report: facts, history, and the single recorded outcome. */
 export default function StaffAbuseDetailScreen() {
   const params = useLocalSearchParams<{ id?: string }>();
+  const router = useRouter();
   const back = useStaffBack();
   const { data, loading, error, retry, refresh } = useStaffResource(`staff-abuse-${params.id}`, async () => {
     const result = await staffApi.reports({ limit: 100, offset: 0 });
@@ -69,6 +74,7 @@ export default function StaffAbuseDetailScreen() {
     }
     if (!reason.trim()) {
       setReasonMissing(true);
+      setFormError("Add a reason.");
       return;
     }
     setBusy(true);
@@ -77,7 +83,7 @@ export default function StaffAbuseDetailScreen() {
       const result = await staffApi.stageAction("resolve_abuse_report", {
         subjectId: report.id,
         reason: reason.trim(),
-        options: { outcome },
+        options: { outcome, ...(outcome === "escalated" && report.inspectionDispute ? { shareFollowup: "true" } : {}) },
       });
       setStaged({ token: result.token });
       setConfirmOpen(true);
@@ -154,6 +160,7 @@ export default function StaffAbuseDetailScreen() {
   const closed = report.status === "resolved" || report.status === "dismissed";
   const outcomeLabel = outcome ? OUTCOME_LABELS[outcome] : "";
   const listingLabel = [report.listingApartmentType || "Apartment", report.listingAreaLabel || "Area not supplied"].join(" · ");
+  const inspectionRequestId = report.inspectionDispute?.requestId;
 
   return (
     <StaffGate>
@@ -164,13 +171,13 @@ export default function StaffAbuseDetailScreen() {
           <View className="mt-4 px-5">
             <FlowAlert tone="success" title="Recorded" message={`${words(recorded.outcome)} · ${dateTimeLabel(recorded.at)} · Staff`} />
             <Text variant="caption" tone="muted" className="mt-3">
-              Outcome recorded. It cannot be changed.
+              {recorded.outcome === "escalated" ? "Escalation recorded. This report remains open for follow-up." : "Outcome recorded. It cannot be changed."}
             </Text>
           </View>
         ) : null}
-        {formError && !confirmOpen ? (
-          <View className="mt-3 px-5">
-            <FlowAlert tone="danger" message={formError} onDismiss={() => setFormError(null)} />
+        {report.escalation ? (
+          <View className="mt-4 px-5">
+            <FlowAlert tone="info" title={closed ? "Earlier escalation" : "Escalated for follow-up"} message={report.escalation.reason} />
           </View>
         ) : null}
 
@@ -201,6 +208,12 @@ export default function StaffAbuseDetailScreen() {
                 No evidence attachment is exposed by the service.
               </Text>
             </View>
+            {inspectionRequestId ? (
+              <View className="mt-3">
+                <FlowButton title="Open inspection report" variant="secondary"
+                  onPress={() => router.push(`/homes/inspection-trust/status?requestId=${encodeURIComponent(inspectionRequestId)}` as never)} />
+              </View>
+            ) : null}
           </View>
         </View>
 
@@ -208,7 +221,7 @@ export default function StaffAbuseDetailScreen() {
           <Text variant="label" className="mb-2 font-jakarta-semibold">
             History
           </Text>
-          <Timeline items={reportHistory(report, new Date().toISOString())} />
+          <Timeline items={reportHistory(report)} />
         </View>
 
         {!closed && !recorded ? (
@@ -224,7 +237,7 @@ export default function StaffAbuseDetailScreen() {
                 Outcome
               </Text>
               <View className="h-11 flex-row rounded-xl border border-border bg-surface-muted">
-                {(Object.keys(OUTCOME_LABELS) as Outcome[]).map((option) => {
+                {(Object.keys(OUTCOME_LABELS) as Outcome[]).filter(option => option !== "escalated" || !report.escalation).map((option) => {
                   const selected = outcome === option;
                   return (
                     <Pressable
@@ -248,16 +261,22 @@ export default function StaffAbuseDetailScreen() {
 
             <View className="mt-3 px-5">
               <Field
-                label="Reason"
+                label={outcome === "escalated" && report.inspectionDispute ? "Shared follow-up message" : "Reason"}
                 value={reason}
                 onChangeText={(value) => {
                   setReason(value);
-                  if (value.trim()) setReasonMissing(false);
+                  if (value.trim()) {
+                    setReasonMissing(false);
+                    setFormError(null);
+                  }
                 }}
-                placeholder="Why this outcome is right"
+                placeholder={outcome === "escalated" && report.inspectionDispute ? "What needs clarification" : "Why this outcome is right"}
                 multiline
                 editable={!busy}
               />
+              {outcome === "escalated" && report.inspectionDispute ? (
+                <Text variant="caption" tone="muted" className="mt-2">Shared with the renter and assigned inspection agent. Keep internal staff notes out of this message.</Text>
+              ) : null}
               {reasonMissing ? (
                 <Text variant="caption" tone="danger" className="mt-2">
                   Add a reason.
@@ -292,6 +311,11 @@ export default function StaffAbuseDetailScreen() {
       </ScrollView>
 
       <ScreenFooter showNote={false}>
+        {formError && !confirmOpen ? (
+          <View className="mb-3">
+            <FlowAlert tone="danger" message={formError} onDismiss={() => setFormError(null)} />
+          </View>
+        ) : null}
         {closed || recorded ? (
           <FlowButton title="Back to queue" onPress={back} />
         ) : (
@@ -305,7 +329,8 @@ export default function StaffAbuseDetailScreen() {
         rows={[
           { label: "Report", value: reportReasonLabel(report.reason) },
           { label: "Outcome", value: outcomeLabel },
-          { label: "Reason", value: reason.trim() || "—" },
+          ...(outcome === "escalated" && report.inspectionDispute ? [{ label: "Shared with", value: "The renter and assigned inspection agent" }] : []),
+          { label: outcome === "escalated" && report.inspectionDispute ? "Shared message" : "Reason", value: reason.trim() || "—" },
         ]}
         confirmLabel={outcomeLabel}
         busy={busy}

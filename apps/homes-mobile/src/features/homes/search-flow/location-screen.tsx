@@ -278,6 +278,7 @@ export function LocationPickerScreen({
   choosingArea,
   areas,
   selectedAreaLabel,
+  publicAreaSearch,
   onPressMap,
   onSelectRadius,
   onUseLocation,
@@ -300,6 +301,7 @@ export function LocationPickerScreen({
   choosingArea: boolean;
   areas: { id: string; label: string }[];
   selectedAreaLabel: string | null;
+  publicAreaSearch?: import("react").ReactNode;
   onPressMap: (coordinate: HomesMapCoordinate) => void;
   onSelectRadius: (value: number) => void;
   onUseLocation: () => void;
@@ -340,6 +342,7 @@ export function LocationPickerScreen({
             <Text tone="muted" className="mt-2">
               Public areas only. Nothing about your exact place is shared.
             </Text>
+            <View className="mt-4">{publicAreaSearch}</View>
             <View className="mt-4 flex-row flex-wrap gap-2">
               {areas.length === 0 ? (
                 <Text variant="caption" tone="muted">

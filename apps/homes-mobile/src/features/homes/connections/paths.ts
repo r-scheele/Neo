@@ -5,7 +5,15 @@
  * server, and so the client and the backend cannot drift apart silently.
  */
 
+import type { HomesConnection } from "./types";
+
 export const HOMES_CONNECTIONS_BASE = "/api/homes/connections";
+
+export function connectionDetailPath(connection: Pick<HomesConnection, "viewerParty" | "matchId" | "interestId">): string {
+  return connection.viewerParty === "seeker"
+    ? `/homes/connections/interest/${encodeURIComponent(connection.matchId)}`
+    : `/homes/connections/request/${encodeURIComponent(connection.interestId)}`;
+}
 
 export type HomesConnectionPath =
   | `${typeof HOMES_CONNECTIONS_BASE}/interests`

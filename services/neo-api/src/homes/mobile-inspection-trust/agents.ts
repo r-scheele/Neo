@@ -5,7 +5,7 @@ import { inspectionBadRequest, inspectionConflict, inspectionForbidden, inspecti
 import { boundedInteger, boundedText, isoTimestamp, normalizeArea, optionalText, parseJsonArray, sha256 } from "./support";
 import type { InspectionAgent, InspectionAgentCard, InspectionService, InspectionSlot, ResolvedInspectionActor } from "./types";
 
-const INSPECTION_SERVICES: readonly InspectionService[] = ["listing_inspection", "move_in_check", "condition_report", "fraud_screening"];
+export const INSPECTION_SERVICES: readonly InspectionService[] = ["listing_inspection", "move_in_check", "condition_report", "fraud_screening"];
 
 type AgentRow = {
   id: string;
@@ -180,11 +180,15 @@ export async function publishInspectionAgentSlots(
     throw inspectionForbidden("Only the agent or Homes staff can publish inspection times.");
   }
   const now = input.now ?? new Date().toISOString();
+  if (agent.status !== "active") throw inspectionConflict("Activate the inspector's approval before publishing visit times.");
   const created: InspectionSlot[] = [];
   for (const slot of input.slots ?? []) {
     const startsAt = isoTimestamp(slot.startsAt, "Slot start");
     const endsAt = isoTimestamp(slot.endsAt, "Slot end");
     if (Date.parse(endsAt) <= Date.parse(startsAt)) throw inspectionBadRequest("A slot must end after it starts.");
+    if (Date.parse(startsAt) < Date.parse(agent.approvedAt) || Date.parse(endsAt) > Date.parse(agent.approvalExpiresAt)) {
+      throw inspectionBadRequest("Visit times must fall within the inspector's approval dates.");
+    }
     const existing = await db.queryOne<SlotRow>("SELECT * FROM homes_inspection_agent_slots WHERE tenant_id = $1 AND agent_id = $2 AND starts_at = $3", [actor.tenantId, agent.id, startsAt]);
     if (existing) {
       if (existing.ends_at !== endsAt) throw inspectionConflict("That slot already has a different end time.");
@@ -210,6 +214,12 @@ export async function getInspectionAgent(db: AppDatabase, actor: ResolvedInspect
   return row ? mapAgent(row) : undefined;
 }
 
+export async function listInspectionAgentOperations(db: AppDatabase, actor: ResolvedInspectionActor): Promise<InspectionAgent[]> {
+  requireStaff(actor);
+  const rows = await db.query<AgentRow>("SELECT * FROM homes_inspection_agents WHERE tenant_id = $1 ORDER BY display_name, id LIMIT 100", [actor.tenantId]);
+  return rows.map(mapAgent);
+}
+
 /** An agent may be offered only when the record is active, approved and unexpired. */
 export function isAgentEligible(agent: { status: string; approvalExpiresAt: string; approvedAt?: string }, now: string): boolean {
   if (agent.status !== "active") return false;
@@ -226,10 +236,16 @@ export function agentCoversArea(agent: { city: string; serviceArea: string }, ar
   if (agent.serviceArea.split(",").some((token) => token.trim() === "*")) return true;
   const tokens = agent.serviceArea.split(",").map((token) => normalizeArea(token)).filter(Boolean);
   
-  const area = normalizeArea(areaLabel);
-  if (!area) return tokens.includes(normalizeArea(agent.city));
-  if (normalizeArea(agent.city) && area.includes(normalizeArea(agent.city))) return true;
-  return tokens.some((token) => area.includes(token) || token.includes(area));
+  const location = (areaLabel ?? "").split(/\b(?:near|close to|beside|opposite|behind|next to|off|by)\b/i)[0];
+  const components = location.split(",").map(normalizeArea).filter(Boolean);
+  const district = components[0];
+  if (!district) return false;
+  const city = normalizeArea(agent.city);
+  return tokens.some(token => token === district || (token === city && components.includes(city)));
+}
+
+export function canInspectListing(agent: Pick<InspectionAgent, "status" | "approvedAt" | "approvalExpiresAt" | "city" | "serviceArea"> & { services: readonly string[] }, areaLabel: string | null | undefined, now: string): boolean {
+  return isAgentEligible(agent, now) && agent.services.includes("listing_inspection") && agentCoversArea(agent, areaLabel);
 }
 
 /**
@@ -258,8 +274,7 @@ export async function listEligibleInspectionAgents(
   const eligible: InspectionAgentCard[] = [];
   for (const row of rows) {
     const agent = mapAgent(row);
-    if (!isAgentEligible(agent, now)) continue;
-    if (!agentCoversArea(agent, listing.area_label)) continue;
+    if (!canInspectListing(agent, listing.area_label, now)) continue;
     const slots = await db.queryOne<{ count: string }>(
       "SELECT COUNT(*) AS count FROM homes_inspection_agent_slots WHERE tenant_id = $1 AND agent_id = $2 AND status = 'open' AND starts_at > $3",
       [input.tenantId, agent.id, now],

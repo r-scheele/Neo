@@ -1,8 +1,10 @@
 import { recordStaffActionEvent } from "./audit";
 import type { AppDatabase } from "../../shared/db";
+import { INSPECTION_SERVICES } from "../mobile-inspection-trust/agents";
+import { applyStaffInspectionOperation, inspectionOffer, inspectionOperationSummary, staffInspectionAgents, staffInspectionRequests } from "./inspections";
 
 import { listActivityHistory } from "./activity";
-import { listAbuseReports, resolveAbuseReport, type StaffAbuseOutcome } from "./abuse";
+import { listAbuseReports, resolveAbuseReport, STAFF_ABUSE_OUTCOMES, type StaffAbuseOutcome } from "./abuse";
 import { requireStaffCapability, assertStaffTenant, staffCapabilitySummary } from "./capability";
 import { claimStaffAction, completeStaffAction, stageStaffAction, staffActionDigest } from "./confirmations";
 import { staffPerformanceDashboard } from "./dashboard";
@@ -50,7 +52,9 @@ export async function staffOperationsOverview(
     staffPerformanceDashboard(db, actor),
     readLaunchControls(db, actor),
   ]);
-  return { capability, listings, abuseReports, accessProducts, accessGrants, activityHistory, dashboard, launchControls };
+  const inspectionAgents = capability.canManageInspections ? await staffInspectionAgents(db, actor) : [];
+  const inspectionRequests = capability.canManageInspections ? await staffInspectionRequests(db, actor) : [];
+  return { capability, listings, abuseReports, accessProducts, accessGrants, activityHistory, dashboard, launchControls, inspectionAgents, inspectionRequests, inspectionServices: capability.canManageInspections ? INSPECTION_SERVICES : [] };
 }
 
 export async function staffOperationsCard(db: AppDatabase, actor: StaffActor): Promise<StaffOperationsCard> {
@@ -67,6 +71,8 @@ export async function staffOperationsCard(db: AppDatabase, actor: StaffActor): P
 }
 
 export const STAFF_ACTION_CAPABILITIES: Record<StaffActionType, keyof StaffCapability> = {
+  register_inspection_agent: "canManageInspections", publish_inspection_slots: "canManageInspections",
+  assign_inspection_agent: "canManageInspections",
   reject_listing: "canModerateListings", resolve_abuse_report: "canReviewAbuseReports",
   create_access_product: "canManageAccessPasses", activate_access_grant: "canManageAccessPasses",
   revoke_access_grant: "canManageAccessPasses", expire_access_grant: "canManageAccessPasses",
@@ -98,6 +104,10 @@ export async function stageStaffOperation(
   const reason = input.reason.trim();
   if (!reason) throw new Error("Homes staff actions require a reason.");
   const options = { ...input.options };
+  if ((input.actionType === "register_inspection_agent" || input.actionType === "publish_inspection_slots") && Number(options.expectedVersion) !== subject.version) {
+    throw new Error("The inspector record changed. Refresh and review the current approval again.");
+  }
+  if (input.actionType === "assign_inspection_agent") Object.assign(options, await inspectionOffer(db, actor, input.subjectId, options.agentId ?? "", input.now));
   if (input.actionType === "approve_verified" && (!input.options?.expiresAt || !Number.isFinite(Date.parse(input.options.expiresAt)) || Date.parse(input.options.expiresAt) <= Date.parse(input.now ?? new Date().toISOString()))) throw new Error("Badge approval requires an explicit future expiry.");
   if (input.actionType.endsWith("_verified")) {
     if (!input.inspectionTrust?.reviewVerifiedBadge) throw new Error("Inspection review is unavailable until the inspection service is connected.");
@@ -120,13 +130,13 @@ export async function stageStaffOperation(
       throw new Error("Homes urgency access is disabled for this tenant. Enable the launch flag before granting a pass.");
     }
   }
-  if (input.actionType === "resolve_abuse_report" && options.outcome !== "resolved" && options.outcome !== "dismissed") throw new Error("Choose resolved or dismissed.");
+  if (input.actionType === "resolve_abuse_report" && !STAFF_ABUSE_OUTCOMES.some(outcome => outcome === options.outcome)) throw new Error("Choose resolved, dismissed or escalated.");
   if (input.actionType === "create_access_product") {
     const benefits: unknown = JSON.parse(options.benefits ?? "[]");
     if (!options.code?.trim() || !Number.isInteger(Number(options.version ?? 1)) || Number(options.version ?? 1) < 1 || !Number.isInteger(Number(options.durationHours)) || Number(options.durationHours) <= 0 || !Array.isArray(benefits) || benefits.length === 0 || benefits.some(value => typeof value !== "string")) throw new Error("A product needs a code, positive version, whole duration hours and supported benefits.");
   }
   if (input.actionType === "add_approved_tester" && !/^\+\d{8,15}$/.test(options.phoneNumber ?? "")) throw new Error("Use an international tester phone number.");
-  const summary = staffSummary(input.actionType, subject, reason, options);
+  const summary = staffSummary(input.actionType, subject, reason, options, input.now);
   return await stageStaffAction(db, {
     actor,
     actionType: input.actionType,
@@ -180,6 +190,23 @@ type StaffSubject = { version: number; label: string };
 
 async function staffSubject(db: AppDatabase, actor: StaffActor, actionType: StaffActionType, subjectId: string, lock = false, options: Record<string, string> = {}): Promise<StaffSubject> {
   const suffix = lock ? " FOR UPDATE" : "";
+  if (actionType === "assign_inspection_agent") {
+    const request = await db.queryOne<{ version: number; listing_id: string }>("SELECT version, listing_id FROM homes_inspection_requests WHERE tenant_id = $1 AND id = $2" + suffix, [actor.tenantId, subjectId]);
+    if (!request) throw new Error("That inspection request is not available in this tenant.");
+    const listing = await db.queryOne<{ apartment_type: string; area_label: string }>("SELECT apartment_type, area_label FROM homes_listings WHERE tenant_id = $1 AND id = $2", [actor.tenantId, request.listing_id]);
+    return { version: request.version, label: [listing?.apartment_type, listing?.area_label].filter(Boolean).join(" · ") || "Apartment" };
+  }
+  if (actionType === "register_inspection_agent") {
+    const participant = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE tenant_id = $1 AND id = $2" + suffix, [actor.tenantId, subjectId]);
+    if (!participant) throw new Error("That person must first sign in to Neo Homes in this tenant.");
+    const agent = await db.queryOne<{ version: number }>("SELECT version FROM homes_inspection_agents WHERE tenant_id = $1 AND participant_id = $2" + suffix, [actor.tenantId, subjectId]);
+    return { version: agent?.version ?? 0, label: `inspection agent ${maskPhone(participant.canonical_phone)}` };
+  }
+  if (actionType === "publish_inspection_slots") {
+    const agent = await db.queryOne<{ version: number; display_name: string }>("SELECT version, display_name FROM homes_inspection_agents WHERE tenant_id = $1 AND id = $2" + suffix, [actor.tenantId, subjectId]);
+    if (!agent) throw new Error("That inspection agent is not available in this tenant.");
+    return { version: agent.version, label: agent.display_name };
+  }
   if (actionType === "reject_listing" || actionType.endsWith("_verified")) {
     const row = await db.queryOne<{ version: number }>("SELECT version FROM homes_listings WHERE id = $1 AND tenant_id = $2" + suffix, [subjectId, actor.tenantId]);
     if (!row) throw new Error("Homes listing is not available in this tenant.");
@@ -219,8 +246,10 @@ async function staffSubject(db: AppDatabase, actor: StaffActor, actionType: Staf
   return { version: row.version, label: `approved tester ${subjectId}` };
 }
 
-function staffSummary(actionType: StaffActionType, subject: StaffSubject, reason: string, options: Record<string, string>): string {
+function staffSummary(actionType: StaffActionType, subject: StaffSubject, reason: string, options: Record<string, string>, now = new Date().toISOString()): string {
   const label = subject.label;
+  if (actionType === "assign_inspection_agent") return `For ${label}: ${options.assignmentSummary} Reason: ${reason}`;
+  if (actionType === "register_inspection_agent" || actionType === "publish_inspection_slots") return `${inspectionOperationSummary(actionType, label, options, now)} Reason: ${reason}`;
   if (actionType === "reject_listing") return `Reject ${label} (v${subject.version}). Reason: ${reason}`;
   if (actionType === "resolve_abuse_report") return `Record abuse report ${label} as ${options.outcome ?? "resolved"}. Reason: ${reason}`;
   if (actionType === "activate_access_grant") return `Activate ${options.productLabel} for ${label}. Reason: ${reason}`;
@@ -242,6 +271,7 @@ async function applyStaffOperation(
   options: Record<string, string>,
   context: { sourceEventId: string; traceId: string; now?: string },
 ): Promise<{ outcome: string; detail?: unknown }> {
+  if (actionType === "register_inspection_agent" || actionType === "publish_inspection_slots" || actionType === "assign_inspection_agent") return await applyStaffInspectionOperation(db, actor, actionType, subjectId, subjectVersion, reason, options, context);
   if (actionType === "create_access_product") {
     const product = await createAccessProduct(db, actor, { code: options.code ?? "", version: Number(options.version ?? 1), durationHours: Number(options.durationHours), benefits: JSON.parse(options.benefits ?? "[]"), reason, status: "active", ...context });
     return { outcome: product.status };
@@ -266,17 +296,18 @@ async function applyStaffOperation(
     return { outcome: "rejected", detail: { status: listing.status, version: listing.version } };
   }
   if (actionType === "resolve_abuse_report") {
-    const outcome = (options.outcome === "dismissed" ? "dismissed" : "resolved") as StaffAbuseOutcome;
+    const outcome = options.outcome as StaffAbuseOutcome;
     const report = await resolveAbuseReport(db, {
       actor,
       reportId: subjectId,
       outcome,
       outcomeReason: reason,
+      shareFollowup: options.shareFollowup === "true",
       sourceEventId: context.sourceEventId,
       traceId: context.traceId,
       now: context.now,
     });
-    return { outcome: report.status, detail: { status: report.status } };
+    return { outcome: report.status === "reviewing" && report.escalation ? "escalated" : report.status, detail: { status: report.status } };
   }
   if (actionType === "activate_access_grant") {
     const participantId = subjectId;

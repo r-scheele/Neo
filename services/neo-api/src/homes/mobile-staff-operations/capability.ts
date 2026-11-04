@@ -6,6 +6,7 @@ const CAPABILITIES: Record<StaffRole, StaffCapability> = {
   // Support reviews abuse reports and reads history and metrics, but never
   // moderates supply, grants access, or changes launch flags.
   support_admin: {
+    canManageInspections: false,
     canModerateListings: false,
     canReviewAbuseReports: true,
     canManageAccessPasses: false,
@@ -16,6 +17,7 @@ const CAPABILITIES: Record<StaffRole, StaffCapability> = {
   // Ops moderates supply, reviews reports, and manages access passes. Launch
   // flags stay with super admin because they gate production access.
   ops_admin: {
+    canManageInspections: true,
     canModerateListings: true,
     canReviewAbuseReports: true,
     canManageAccessPasses: true,
@@ -24,6 +26,7 @@ const CAPABILITIES: Record<StaffRole, StaffCapability> = {
     canManageLaunchControls: false,
   },
   super_admin: {
+    canManageInspections: true,
     canModerateListings: true,
     canReviewAbuseReports: true,
     canManageAccessPasses: true,

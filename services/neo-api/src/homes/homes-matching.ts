@@ -587,7 +587,14 @@ async function deliverIntroductionNotification(db: AppDatabase, command: OutboxC
 }
 async function participantPhone(db: AppDatabase, tenantId: string, participantId: string): Promise<string> { const row = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [participantId, tenantId]); if (!row) throw new Error("Homes participant contact is unavailable."); return row.canonical_phone; }
 function mapMatch(row: MatchRow): HomesMatch { return { id: row.id, tenantId: row.tenant_id, listingId: row.listing_id, listingVersion: row.listing_version, subscriptionId: row.subscription_id, subscriptionVersion: row.subscription_version, seekerParticipantId: row.seeker_participant_id, listerParticipantId: row.lister_participant_id, status: row.status, eligibilityDigest: row.eligibility_digest, reasons: JSON.parse(row.reason_json) as string[], annualTotalMinorUnits: Number(row.annual_total_minor_units), ...(row.distance_km !== null ? { distanceKm: Number(row.distance_km), distanceEvidenceType: "great_circle" as const } : {}), ...(row.travel_evidence_id ? { travelEvidenceId: row.travel_evidence_id } : {}), createdAt: row.created_at, updatedAt: row.updated_at }; }
-function sameApartmentType(left: string | null, right: string | null): boolean { const normalize = (value: string | null) => (value ?? "").toLowerCase().replace(/bed(?:room)?/g, "bedroom").replace(/[^a-z0-9]+/g, " ").trim(); const a = normalize(left); const b = normalize(right); return Boolean(a && b && (a.includes(b) || b.includes(a) || a.match(/\d|one|two|three|four/)?.[0] === b.match(/\d|one|two|three|four/)?.[0])); }
+function sameApartmentType(left: string | null, right: string | null): boolean {
+  const numbers: Record<string, string> = { one: "1", two: "2", three: "3", four: "4" };
+  const normalize = (value: string | null) => (value ?? "").toLowerCase()
+    .replace(/bed(?:room)?/g, "bedroom").replace(/[^a-z0-9]+/g, " ")
+    .replace(/\b(one|two|three|four)\b/g, word => numbers[word]).replace(/\bapartment\b/g, "flat").trim();
+  const a = normalize(left); const b = normalize(right);
+  return Boolean(a && b && (` ${a} `.includes(` ${b} `) || ` ${b} `.includes(` ${a} `)));
+}
 function normalizeArea(value: string | null): string { return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim(); }
 function sameArea(listingArea: string | null, searchArea: string | null): boolean {
   const listing = normalizeArea(listingArea);

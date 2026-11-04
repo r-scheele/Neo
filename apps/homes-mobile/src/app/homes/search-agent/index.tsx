@@ -1,10 +1,10 @@
 import { StatusBar } from "expo-status-bar";
-import { useRouter } from "expo-router";
-import { useCallback, useEffect, useState } from "react";
+import { useFocusEffect, useRouter } from "expo-router";
+import { useCallback, useState } from "react";
 import { RefreshControl, ScrollView, View } from "react-native";
 
 import { IconTile } from "@/components/homes/handoff";
-import { Alert, Button, Text } from "@/components/ui";
+import { Alert, Button, IconButton, Text } from "@/components/ui";
 import { Wordmark } from "@/components/brand/wordmark";
 import { searchAgentApi } from "@/features/homes/search-agent/api";
 
@@ -51,13 +51,14 @@ export default function HomesHome() {
     }
   }, []);
 
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     let active = true;
     searchAgentApi
       .bootstrap()
       .then((bootstrap) => {
         if (!active) return;
         setCounts({ searches: bootstrap.home?.searchesCount ?? 0, active: bootstrap.home?.activeCount ?? 0 });
+        setError(undefined);
       })
       .catch((failure: Error) => {
         if (!active) return;
@@ -69,7 +70,7 @@ export default function HomesHome() {
     return () => {
       active = false;
     };
-  }, []);
+  }, []));
 
   const open = (route: string) => {
     try {
@@ -86,6 +87,11 @@ export default function HomesHome() {
       refreshControl={<RefreshControl refreshing={loading} onRefresh={() => { setLoading(true); setError(undefined); void load(); }} />}
     >
       <StatusBar style="dark" />
+
+      <View className="mb-4">
+        <IconButton icon="chevronLeft" variant="outline" size="nav" accessibilityLabel="Back"
+          onPress={() => router.canGoBack() ? router.back() : router.replace("/home")} />
+      </View>
 
       <View className="flex-row items-center justify-between">
         <Wordmark size="md" />

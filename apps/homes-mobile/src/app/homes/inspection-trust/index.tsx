@@ -65,6 +65,11 @@ export default function InspectionTrustScreen() {
       >
         <PageHeading title="Listing trust" subtitle="Check the apartment against the listing, with dated photos." onBack={back} />
 
+        <View className="mt-4 px-5">
+          <Button title="My inspections" onPress={() => router.push("/homes/inspection-trust/requests")} />
+          <Text variant="caption" tone="muted" className="mt-2">Find your requests, assigned visits, quotes and reports.</Text>
+        </View>
+
         {banner ? (
           <View className="mt-3 px-5">
             <ErrorBanner message={banner.message} onRetry={banner.retry} />
@@ -96,7 +101,7 @@ export default function InspectionTrustScreen() {
             <Text tone="muted" className="mt-3 max-w-[300px] text-center">
               Open a listing from your Homes matches to request an inspection.
             </Text>
-            <Button title="See inspection agents" variant="secondary" className="mt-6" onPress={openAgents} />
+            <Button title="See matches" variant="secondary" className="mt-6" onPress={() => router.push("/homes/search-agent/matches")} />
           </View>
         ) : (
           <>

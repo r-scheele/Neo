@@ -24,6 +24,16 @@ export default function StaffHubScreen() {
   const pendingListings = data ? data.listings.filter((listing) => listing.status === "review").length : 0;
   const openReports = data ? data.abuseReports.filter((report) => report.status === "open" || report.status === "reviewing").length : 0;
   const activeTesters = data ? data.launchControls.approvedTesters.filter((tester) => tester.status === "active").length : 0;
+  const pendingInspections = data?.inspectionRequests.filter(request => request.status === "pending_assignment").length ?? 0;
+  const tools = data ? [
+    { allowed: data.capability.canModerateListings, icon: "flag" as const, title: "Listing moderation", subtitle: "Pending, reported and rejected listings", path: "/homes/staff-operations/moderation", count: pendingListings },
+    { allowed: data.capability.canManageInspections, icon: "personCheck" as const, title: "Inspection operations", subtitle: "Inspector approvals, visit times and waiting requests", path: "/homes/staff-operations/inspections", count: pendingInspections },
+    { allowed: data.capability.canReviewAbuseReports, icon: "shield" as const, title: "Abuse review", subtitle: "Reports by severity", path: "/homes/staff-operations/abuse", count: openReports },
+    { allowed: data.capability.canManageAccessPasses, icon: "ticket" as const, title: "Access passes", subtitle: "Grant and revoke passes", path: "/homes/staff-operations/passes", count: undefined },
+    { allowed: data.capability.canViewAuditHistory, icon: "history" as const, title: "Activity history", subtitle: "Audit history by actor, subject and action", path: "/homes/staff-operations/audit", count: undefined },
+    { allowed: data.capability.canViewPerformanceDashboard, icon: "chart" as const, title: "Performance", subtitle: "Recorded numbers by date range", path: "/homes/staff-operations/performance", count: undefined },
+    { allowed: data.capability.canManageLaunchControls, icon: "rocket" as const, title: "Launch controls", subtitle: "Feature flags, testers and launch checklist", path: "/homes/staff-operations/launch", count: activeTesters },
+  ].filter(tool => tool.allowed) : [];
 
   const open = (path: string) => router.push(path as never);
 
@@ -53,46 +63,9 @@ export default function StaffHubScreen() {
             <SkeletonRows count={6} />
           ) : (
             <ListGroup>
-              <StaffRow
-                first
-                icon={<TrustIcon name="flag" size={22} tone="ink" />}
-                title="Listing moderation"
-                subtitle="Pending, reported and rejected listings"
-                trailing={<CountBadge value={pendingListings} />}
-                onPress={() => open("/homes/staff-operations/moderation")}
-              />
-              <StaffRow
-                icon={<TrustIcon name="shield" size={22} tone="ink" />}
-                title="Abuse review"
-                subtitle="Reports by severity"
-                trailing={<CountBadge value={openReports} />}
-                onPress={() => open("/homes/staff-operations/abuse")}
-              />
-              <StaffRow
-                icon={<TrustIcon name="ticket" size={22} tone="ink" />}
-                title="Access passes"
-                subtitle="Grant and revoke passes"
-                onPress={() => open("/homes/staff-operations/passes")}
-              />
-              <StaffRow
-                icon={<TrustIcon name="history" size={22} tone="ink" />}
-                title="Activity history"
-                subtitle="Audit history by actor, subject and action"
-                onPress={() => open("/homes/staff-operations/audit")}
-              />
-              <StaffRow
-                icon={<TrustIcon name="chart" size={22} tone="ink" />}
-                title="Performance"
-                subtitle="Recorded numbers by date range"
-                onPress={() => open("/homes/staff-operations/performance")}
-              />
-              <StaffRow
-                icon={<TrustIcon name="rocket" size={22} tone="ink" />}
-                title="Launch controls"
-                subtitle="Feature flags, testers and launch checklist"
-                trailing={<CountBadge value={activeTesters} />}
-                onPress={() => open("/homes/staff-operations/launch")}
-              />
+              {tools.map((tool, index) => <StaffRow key={tool.path} first={index === 0}
+                icon={<TrustIcon name={tool.icon} size={22} tone="ink" />} title={tool.title} subtitle={tool.subtitle}
+                trailing={tool.count === undefined ? undefined : <CountBadge value={tool.count} />} onPress={() => open(tool.path)} />)}
             </ListGroup>
           )}
         </View>

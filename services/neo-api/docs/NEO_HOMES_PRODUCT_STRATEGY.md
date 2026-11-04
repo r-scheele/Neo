@@ -6,7 +6,7 @@
 
 Neo Homes is a WhatsApp-first apartment discovery and distribution network that connects apartment seekers with people moving out and agents listing real available homes.
 
-The existing MVP captures a real apartment, finds relevant demand and introduces the two people. The 7 October 2026 backlog expands the planned first release into property review, self-visits and later inspection services. That direction supersedes the earlier inspection non-goal; the implementation described below remains a bounded cost/intake slice.
+The existing MVP captures a real apartment, finds relevant demand and introduces the two people. The Neo app contract also includes an unpaid inspection journey: request, authorised agent assignment, quote and time confirmation, private evidence, report, and staff dispute follow-up. This extends the earlier inspection non-goal. Real dispatch, payment collection and public release still require their separate operational and release gates.
 
 ## The four MVP jobs
 
@@ -46,7 +46,7 @@ Neo does not broadcast every listing to every user. A travel estimate must ident
 
 An interested searcher reviews the matched listing and explicitly asks to connect. Neo then obtains the required consent and introduces the person moving in to the person moving out.
 
-Introduction remains the current implemented terminal outcome. Planned self-visits and inspection services will extend it only when their access, operations and financial gates exist. The current release does not implement those services or collect rent.
+Introduction remains the WhatsApp discovery handoff. The Neo app and its Homes API additionally record unpaid inspection bookings, evidence, reports and disputes. A booking records an agreed time and scope; it does not dispatch a real inspector, collect a payment or certify a property. Native verification and protected delivery are required before a release claim.
 
 ## WhatsApp-first interaction contract
 
@@ -119,7 +119,7 @@ The MVP does not provide:
 - mandatory monthly subscriptions or pay-to-browse access;
 - broad listing broadcasts or engagement-driven notification volume.
 
-Inspection booking is now planned in the 7 October backlog, but its quote, capacity, consent, evidence, payment, refund and payout work remains unimplemented.
+Inspection requests, approved agent capacity, quotes, unpaid booking confirmation, evidence, reports and staff dispute follow-up are included in the Neo app contract. An escalation keeps a dispute open and records a shared follow-up message after staff review. Internal final-decision notes remain staff-only. Real inspection payment collection, refunds, payouts and dispatch are not provided by this journey.
 
 ## Bounded delivery sequence
 
@@ -142,7 +142,7 @@ MV-03 through MV-07 are locally implemented behind default-off flags.
 - MV-06 owns versioned provider-neutral access products, evidence, and deterministic grants for bounded example durations and benefits. It is default off, requires exact activation review, has no billing mutation, and is never read by relevance matching.
 - MV-07 owns independent Homes flags, mutually exclusive Homes allowlist/open access modes, exact route/environment validation, release/commit/image/WABA/phone qualification fingerprints, false-until-evidenced certification, lifecycle/queue monitoring, and a rollback that disables Homes without redirecting anything to Commerce.
 
-Migrations `077` through `080` and `084`, `086` through `090` contain only Homes-owned business records and no Commerce foreign keys. Core supplies generic confirmations, queues, uploads, routing, and lifecycle contracts; apartment vocabulary stays under `src/verticals/homes/`. Normal listing, search, alert, interest, consent, and introduction work is WhatsApp-native and creates no order, payment, inspection, escrow, tenancy, or property-management record.
+Migrations `077` through `080` and `084`, `086` through `090` contain only Homes-owned business records and no Commerce foreign keys. Core supplies generic confirmations, queues, uploads, routing, and lifecycle contracts; the Homes domain lives in `services/neo-api/src/homes`, with the app in `apps/homes-mobile`. WhatsApp listing, search, alert, interest, consent and introduction actions create no order, payment, inspection, escrow, tenancy or property-management record. The app's separate inspection actions use the same canonical identity and the Homes inspection records introduced by `096`; staff follow-up uses `099` and `104` without creating a Commerce payment.
 
 On 9 August 2026, Meta returned a distinct Homes `phone_number_id` after SMS verification. Meta account verification approved a separate long-lived Homes token with only `whatsapp_business_management` and `whatsapp_business_messaging`; it is stored only in production's protected `WHATSAPP_ROUTE_ACCESS_TOKENS` map as `homes-meta-primary` at credential version `homes-meta-2026-08-a`. Preview has no production credential. On 11 August 2026, a protected read confirmed the Homes number as `Neo Homes`, `VERIFIED`, and `CONNECTED`. After explicit owner authorization, production enabled `homes-primary` plus the Homes feature, supply, demand, matching, and Homes beta flags; urgency access remains disabled. The later open-beta configuration removed the Homes allowlist and invite-token requirement so any valid WhatsApp sender can test the isolated Homes conversation. Commerce stayed independently enabled on its existing route. Public health reports both routes enabled and provider-bound. No order, payment, shipment, reservation, courier action, or urgency purchase was created by that activation. Open testing is not provider certification or a certified public transactional launch. Rollback disables the Homes route and feature flags without redirecting to Commerce. Official-client qualification is shared release evidence and may use an owner-approved existing Android without reset; it is not a Homes-specific prerequisite for sending or receiving.
 

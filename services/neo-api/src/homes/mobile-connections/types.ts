@@ -82,6 +82,7 @@ export type HomesConnection = {
   introductionId: string;
   matchId: string;
   interestId: string;
+  viewerParty: "seeker" | "lister";
   listing: HomesConnectionListingSummary;
   otherParty: HomesConnectionContact | null;
   contact: HomesConnectionContactProjection;

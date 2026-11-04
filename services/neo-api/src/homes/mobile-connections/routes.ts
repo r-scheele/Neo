@@ -177,6 +177,7 @@ async function runRoute(
           introductionId: connection.introductionId,
           matchId: connection.matchId,
           interestId: connection.interestId,
+          viewerParty: connection.viewerParty,
           listing: connection.listing,
           otherParty: connection.otherPartyPhone ? { name: null, phone: connection.otherPartyPhone } : null,
           contact: connection.contact,

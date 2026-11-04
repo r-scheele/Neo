@@ -7,6 +7,8 @@ import {
   canDispute,
   canReschedule,
   formatNaira,
+  formatSlotTime,
+  inspectionDisputeReviewAlert,
   requestStatusCopy,
   sortAgents,
   trustSummaryLines,
@@ -15,6 +17,35 @@ import {
 import { createInspectionTrustClient, InspectionTrustError, inspectionTrustErrorMessage } from "../src/features/homes/inspection-trust/client.ts";
 
 const NOW = Date.parse("2026-10-21T09:00:00.000Z");
+
+test("staff escalation reaches the participant as open follow-up, retaining the report and recorded reason", () => {
+  const alert = inspectionDisputeReviewAlert({ status: "disputed", disputeReview: { status: "reviewing",
+    reason: "Water reliability needs clarification.", escalatedAt: "2026-11-04T19:00:00Z", updatedAt: "2026-11-04T19:00:00Z" } });
+  assert.equal(alert.title, "Further review requested");
+  assert.match(alert.detail, /Water reliability needs clarification/);
+  assert.match(alert.detail, /remains open/);
+  assert.match(alert.detail, /report stays on file/);
+});
+
+test("a final dispute decision takes precedence over past escalation and never claims property approval", () => {
+  const alert = inspectionDisputeReviewAlert({ status: "disputed", disputeReview: { status: "resolved",
+    reason: "Private staff note.", escalatedAt: "2026-11-04T19:00:00Z", updatedAt: "2026-11-04T20:00:00Z" } });
+  assert.equal(alert.title, "Dispute resolved");
+  assert.doesNotMatch(alert.detail, /Private staff note/);
+  assert.match(alert.detail, /not a property approval/);
+  assert.equal(inspectionDisputeReviewAlert({ status: "confirmed" }), null);
+});
+
+test("Nigerian visit times do not change when the device uses another timezone", () => {
+  const previous = process.env.TZ;
+  try {
+    process.env.TZ = "America/Toronto";
+    assert.match(formatSlotTime("2026-11-04T16:15:00.000Z"), /17:15.*WAT|05:15.*WAT/);
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
 
 const agent = (overrides = {}) => ({
   id: "agent-1",

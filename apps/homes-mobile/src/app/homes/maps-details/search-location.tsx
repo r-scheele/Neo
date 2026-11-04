@@ -4,6 +4,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { View } from "react-native";
 
 import {
+  HomesPlaceSearch,
   homesSaveDistanceFilter,
   homesSaveSearchLocation,
   useHomesAreaCatalog,
@@ -37,6 +38,7 @@ export default function HomesSearchLocationScreen() {
   const location = useHomesSearchLocation(subscriptionId);
 
   const projection = location.data;
+  const [browseCenter, setBrowseCenter] = useState<HomesMapCoordinate | null>(null);
   const [pin, setPin] = useState<HomesMapCoordinate | null>(null);
   const [selectedRadius, setSelectedRadius] = useState<number | null>(null);
   const [choosingArea, setChoosingArea] = useState(false);
@@ -46,7 +48,7 @@ export default function HomesSearchLocationScreen() {
 
   const existingPin = projection?.ownerDraftPinPreview ?? null;
   const viewportCenter = projection?.safeViewport.approximateCenter ?? { latitude: 9.0765, longitude: 7.3986 };
-  const center = pin ?? existingPin ?? viewportCenter;
+  const center = browseCenter ?? pin ?? existingPin ?? viewportCenter;
   const radius = selectedRadius ?? projection?.maxDistanceKm ?? 3;
 
   const saveLocation = async (input: { referencePin?: HomesMapCoordinate; areaLabel?: string }) => {
@@ -84,7 +86,7 @@ export default function HomesSearchLocationScreen() {
   };
 
   const useLocation = () => {
-    const chosen = pin ?? existingPin;
+    const chosen = pin ?? (browseCenter ? null : existingPin);
     if (!chosen) {
       setNotice("Tap the map to drop your private pin first.");
       return;
@@ -106,7 +108,7 @@ export default function HomesSearchLocationScreen() {
       <StatusBar style="dark" />
       <LocationPickerScreen
         center={center}
-        pin={pin ?? existingPin}
+        pin={pin ?? (browseCenter ? null : existingPin)}
         privacyRadiusMeters={pin ? null : projection?.safeViewport.privacyRadiusMeters ?? null}
         viewportCenter={viewportCenter}
         tileAttribution={config.data?.tileAttribution}
@@ -115,10 +117,17 @@ export default function HomesSearchLocationScreen() {
         error={failure ?? catalog.error?.message}
         notice={notice}
         choosingArea={choosingArea}
+        publicAreaSearch={<HomesPlaceSearch initialQuery={projection?.areaLabel ?? ""} onSelect={(coordinate) => {
+          setBrowseCenter(coordinate);
+          setPin(null);
+          setChoosingArea(false);
+          setNotice("Public area found. Tap the map to choose your private reference pin.");
+        }} />}
         areas={(catalog.data?.areas ?? []).map((area) => ({ id: area.id, label: area.label }))}
         selectedAreaLabel={projection?.areaLabel ?? null}
         onPressMap={(coordinate) => {
           setPin(coordinate);
+          setBrowseCenter(coordinate);
           setNotice(undefined);
         }}
         onSelectRadius={(value) => setSelectedRadius(value)}

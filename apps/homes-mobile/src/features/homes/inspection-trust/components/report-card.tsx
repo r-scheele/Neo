@@ -46,7 +46,7 @@ export function ReportCard({ report, evidence }: { report?: InspectionReport | n
       {lines.length > 0 ? (
         <View className="mt-4 gap-2">
           {lines.map((line) => (
-            <View key={line.label} className="flex-row items-center justify-between">
+            <View key={line.label} className="gap-1">
               <Text variant="caption" tone="muted">
                 {line.label}
               </Text>

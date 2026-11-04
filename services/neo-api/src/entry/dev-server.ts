@@ -20,6 +20,7 @@ import { handleHomesMobileAccessPassRoute } from "../homes/mobile-access-passes"
 import { createInspectionTrustStaffPort, inspectionTrustFeatureHandler } from "../homes/mobile-inspection-trust";
 import { createHomesStaffOperationsHandler } from "../homes/mobile-staff-operations";
 import { createHomesMobileRouter } from "../homes/homes-mobile-router";
+import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes/homes-mobile-auth";
 import { apiUrl, applicationUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
@@ -115,21 +116,6 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       return { status: "ready" };
     },
   });
-  const homesMobileRouter = createHomesMobileRouter({
-    db,
-    env,
-    whatsappProvider,
-    featureHandlers: [
-      handleHomesMobileConnectionsRoute,
-      createHomesListingsRouteHandler({ storage: uploadStorage }),
-      homesMobileMapsDetailsHandler,
-      homesSearchHandler,
-      HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER,
-      handleHomesMobileAccessPassRoute,
-      async (ctx) => await inspectionTrustFeatureHandler(ctx, uploadStorage),
-      createHomesStaffOperationsHandler({ inspectionTrust: createInspectionTrustStaffPort(db) }),
-    ],
-  });
   const rawWhatsAppProvidersByRouteId = input.whatsappProvidersByRouteId
     ?? createWhatsAppRouteProviders(env, whatsappChannelRoutes, rawWhatsAppProvider, Boolean(input.whatsappProvider));
   const whatsappCertificationTargetsByRouteId = new Map([...whatsappRoutesById.values()].map((route) => {
@@ -151,6 +137,27 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       ),
     ];
   }));
+  const homesRoute = whatsappRoutesById.get(HOMES_MOBILE_DEFAULT_ROUTE_ID);
+  const homesWhatsAppProvider = homesRoute?.enabled && homesRoute.domain === "homes"
+    && homesRoute.tenantId === HOMES_MOBILE_DEFAULT_TENANT_ID && homesRoute.environment === env.APP_ENV
+    ? whatsappProvidersByRouteId.get(homesRoute.routeId)
+    : !whatsappChannelRoutes && (env.APP_ENV === "local" || env.APP_ENV === "test") ? whatsappProvider : undefined;
+  const homesMobileRouter = createHomesMobileRouter({
+    db,
+    env,
+    whatsappProvider: homesWhatsAppProvider,
+    whatsappRoute: homesRoute,
+    featureHandlers: [
+      handleHomesMobileConnectionsRoute,
+      createHomesListingsRouteHandler({ storage: uploadStorage }),
+      homesMobileMapsDetailsHandler,
+      homesSearchHandler,
+      HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER,
+      handleHomesMobileAccessPassRoute,
+      async (ctx) => await inspectionTrustFeatureHandler(ctx, uploadStorage),
+      createHomesStaffOperationsHandler({ inspectionTrust: createInspectionTrustStaffPort(db) }),
+    ],
+  });
   const paymentProvider = createCertifiedPaymentProvider(db, rawPaymentProvider, {
     payment: providerCertificationGate(env, certificationTargets.payment),
     refund: providerCertificationGate(env, certificationTargets.refund),
@@ -203,6 +210,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     homesUrgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false,
     homesClosedBeta: homesBetaPolicy,
     whatsappProvidersByRouteId,
+    homesMobileAuth: { env, route: homesRoute },
   });
   let workerRunning = false;
   let shuttingDown = false;

@@ -85,7 +85,7 @@ export const homesCanonicalSearchPlanner: HomesSearchPlanner = {
       status: "ok",
       source: "homes_canonical_capture",
       criteria: extraction.criteria,
-      ...(questions.length > 0 ? { clarification: questions.join(" ") } : {}),
+      ...(questions.length > 0 ? { clarification: questions[0] } : {}),
     };
   },
 };
@@ -107,7 +107,7 @@ export type HomesSearchAgent = {
 };
 
 export function createHomesSearchAgent(options: { planner?: HomesSearchPlanner } = {}): HomesSearchAgent {
-  return { planner: options.planner ?? unavailableHomesSearchPlanner };
+  return { planner: options.planner ?? homesCanonicalSearchPlanner };
 }
 
 /* ------------------------------------------------------------------ */

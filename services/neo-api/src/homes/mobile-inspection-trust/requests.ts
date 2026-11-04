@@ -2,10 +2,11 @@ import { inspectionMutation } from "./mutation";
 import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
+import { publicHomesAreaLabel } from "../homes-listings";
 import { inspectionBadRequest, inspectionConflict, inspectionForbidden, inspectionNotFound, requireRole, requireActiveInspector } from "./authorization";
-import { agentCoversArea, isAgentEligible } from "./agents";
-import { boundedText, isoTimestamp, optionalText } from "./support";
-import type { InspectionBooking, InspectionBookingStatus, InspectionQuote, InspectionRequest, InspectionRequestStatus, InspectionSlot, ResolvedInspectionActor } from "./types";
+import { canInspectListing, getInspectionAgent } from "./agents";
+import { boundedText, isoTimestamp, optionalText, parseJsonArray } from "./support";
+import type { InspectionAgentStatus, InspectionBooking, InspectionBookingStatus, InspectionQuote, InspectionRequest, InspectionRequestStatus, InspectionSlot, ResolvedInspectionActor } from "./types";
 
 const QUOTE_VALID_HOURS = 24;
 
@@ -15,9 +16,9 @@ async function requireCurrentSupply(db: AppDatabase, tenantId: string, listingId
   if (!listing || listing.status !== "published" || (listing.expires_at && Date.parse(listing.expires_at) <= Date.parse(now))) {
     throw inspectionConflict("This listing is no longer available for inspection.", "listing_unavailable");
   }
-  const agent = await db.queryOne<{ status: string; approved_at: string; approval_expires_at: string; city: string; service_area: string; inspection_fee_minor_units: string | number; scope_summary: string; cancellation_window_hours: number; cancellation_fee_minor_units: string | number }>(
-    "SELECT status, approved_at, approval_expires_at, city, service_area, inspection_fee_minor_units, scope_summary, cancellation_window_hours, cancellation_fee_minor_units FROM homes_inspection_agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE", [tenantId, agentId]);
-  if (!agent || !isAgentEligible({ status: agent.status, approvalExpiresAt: agent.approval_expires_at }, now) || Date.parse(agent.approved_at) > Date.parse(now) || !agentCoversArea({ city: agent.city, serviceArea: agent.service_area }, listing.area_label)) {
+  const agent = await db.queryOne<{ status: InspectionAgentStatus; approved_at: string; approval_expires_at: string; city: string; service_area: string; services: string; inspection_fee_minor_units: string | number; scope_summary: string; cancellation_window_hours: number; cancellation_fee_minor_units: string | number }>(
+    "SELECT status, approved_at, approval_expires_at, city, service_area, services, inspection_fee_minor_units, scope_summary, cancellation_window_hours, cancellation_fee_minor_units FROM homes_inspection_agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE", [tenantId, agentId]);
+  if (!agent || !canInspectListing({ status: agent.status, approvedAt: agent.approved_at, approvalExpiresAt: agent.approval_expires_at, city: agent.city, serviceArea: agent.service_area, services: parseJsonArray(agent.services) }, listing.area_label, now)) {
     throw inspectionConflict("This inspection agent is no longer eligible for this listing.", "agent_unavailable");
   }
   return {
@@ -52,7 +53,31 @@ type RequestRow = {
   version: number;
   created_at: string;
   updated_at: string;
+  listing_apartment_type?: string | null;
+  listing_area_label?: string | null;
+  listing_rent_minor_units?: string | number | null;
+  listing_rent_period?: string | null;
+  dispute_review_status?: "open" | "reviewing" | "resolved" | "dismissed" | null;
+  dispute_review_reason?: string | null;
+  dispute_escalated_at?: string | null;
+  dispute_review_updated_at?: string | null;
 };
+
+const REQUEST_WITH_LISTING = `SELECT r.*, l.apartment_type AS listing_apartment_type, l.area_label AS listing_area_label,
+  l.rent_minor_units AS listing_rent_minor_units, l.rent_period AS listing_rent_period,
+  dispute.status AS dispute_review_status, dispute.reason AS dispute_review_reason,
+  dispute.escalated_at AS dispute_escalated_at, dispute.updated_at AS dispute_review_updated_at
+  FROM homes_inspection_requests r LEFT JOIN homes_listings l ON l.tenant_id = r.tenant_id AND l.id = r.listing_id
+  LEFT JOIN LATERAL (
+    SELECT report.status, report.escalated_at, report.updated_at,
+      CASE WHEN report.status = 'reviewing' THEN report.escalation_reason ELSE NULL END AS reason
+    FROM homes_inspection_events event JOIN homes_listing_reports report
+      ON report.id = (event.metadata_json::jsonb ->> 'reportId') AND report.tenant_id = event.tenant_id
+      AND report.listing_id = event.listing_id AND report.reporter_participant_id = r.requester_participant_id
+    WHERE r.status = 'disputed' AND event.tenant_id = r.tenant_id AND event.request_id = r.id
+      AND event.listing_id = r.listing_id AND event.event_type = 'inspection_disputed'
+    ORDER BY event.created_at DESC, event.id DESC LIMIT 1
+  ) dispute ON TRUE`;
 
 type BookingRow = {
   id: string;
@@ -104,9 +129,21 @@ function mapRequest(row: RequestRow): InspectionRequest {
     id: row.id,
     tenantId: row.tenant_id,
     listingId: row.listing_id,
+    ...(row.listing_apartment_type !== undefined ? { listingSummary: {
+      apartmentType: row.listing_apartment_type,
+      areaLabel: publicHomesAreaLabel(row.listing_area_label) ?? null,
+      rentMinorUnits: row.listing_rent_minor_units == null ? null : Number(row.listing_rent_minor_units),
+      rentPeriod: row.listing_rent_period ?? null,
+    } } : {}),
     requesterParticipantId: row.requester_participant_id,
     ...(row.agent_id ? { agentId: row.agent_id } : {}),
     status: row.status as InspectionRequestStatus,
+    ...(row.dispute_review_status ? { disputeReview: {
+      status: row.dispute_review_status,
+      ...(row.dispute_review_reason ? { reason: row.dispute_review_reason } : {}),
+      ...(row.dispute_escalated_at ? { escalatedAt: row.dispute_escalated_at } : {}),
+      updatedAt: row.dispute_review_updated_at ?? row.updated_at,
+    } } : {}),
     scope: row.scope,
     ...(row.note ? { note: row.note } : {}),
     ...(quote ? { quote } : {}),
@@ -230,23 +267,13 @@ export async function requestInspection(
     let quoteExpiresAt: string | undefined;
 
     if (input.agentId) {
-      const agentRow = await db.queryOne<{
-        id: string; status: string; city: string; service_area: string; inspection_fee_minor_units: string | number;
-        cancellation_window_hours: number; cancellation_fee_minor_units: string | number; scope_summary: string; approval_expires_at: string; approved_at: string;
-      }>("SELECT * FROM homes_inspection_agents WHERE tenant_id = $1 AND id = $2", [actor.tenantId, input.agentId]);
-      if (!agentRow) throw inspectionNotFound("That inspection agent was not found.");
-      if (!isAgentEligible({ status: agentRow.status, approvalExpiresAt: agentRow.approval_expires_at, approvedAt: agentRow.approved_at }, now)) {
-        throw inspectionConflict("That inspection agent is not taking bookings right now.");
-      }
-      if (!agentCoversArea({ city: agentRow.city, serviceArea: agentRow.service_area }, listing.area_label)) {
-        throw inspectionConflict("That inspection agent does not cover this listing's area.");
-      }
-      agentId = agentRow.id;
-      fee = Number(agentRow.inspection_fee_minor_units);
+      const supply = await requireCurrentSupply(db, actor.tenantId, listing.id, input.agentId, now);
+      agentId = input.agentId;
+      fee = supply.feeMinorUnits;
       currency = "NGN";
-      quoteScope = agentRow.scope_summary;
-      window = agentRow.cancellation_window_hours;
-      cancellationFee = Number(agentRow.cancellation_fee_minor_units);
+      quoteScope = supply.scope;
+      window = supply.cancellationWindowHours;
+      cancellationFee = supply.cancellationFeeMinorUnits;
       quoteExpiresAt = new Date(Date.parse(now) + QUOTE_VALID_HOURS * 3_600_000).toISOString();
     }
 
@@ -279,6 +306,39 @@ export async function listRequestSlots(db: AppDatabase, actor: ResolvedInspectio
     [actor.tenantId, request.agentId, at],
   );
   return rows.map(mapSlot);
+}
+
+export async function inspectionAssignmentDetails(db: AppDatabase, actor: ResolvedInspectionActor, requestId: string, agentId: string, now = new Date().toISOString()) {
+  requireRole(actor, "staff_operations");
+  const request = await getInspectionRequest(db, actor, requestId);
+  if (request.status !== "pending_assignment") throw inspectionConflict("This request is no longer waiting for an agent.");
+  const supply = await requireCurrentSupply(db, actor.tenantId, request.listingId, agentId, now);
+  const captured = await db.queryOne<{ listing_version: number }>("SELECT listing_version FROM homes_inspection_requests WHERE tenant_id = $1 AND id = $2", [actor.tenantId, requestId]);
+  if (captured?.listing_version !== supply.listingVersion) throw inspectionConflict("The listing changed. The renter needs to review it again.", "stale_quote");
+  const agent = await getInspectionAgent(db, actor, agentId);
+  if (!agent) throw inspectionNotFound("That inspection agent was not found.");
+  return { request, agent, supply };
+}
+
+/** Staff offers recorded terms; only the requester can confirm a visit time. */
+export async function assignInspectionAgent(db: AppDatabase, actor: ResolvedInspectionActor, input: { requestId: string; agentId: string; expectedAgentVersion: number; sourceEventId: string; traceId: string; now?: string }): Promise<InspectionRequest> {
+  return await inspectionMutation(db, actor, "assignInspectionAgent", input, async transaction => {
+    requireRole(actor, "staff_operations");
+    await transaction.queryOne("SELECT id FROM homes_inspection_requests WHERE tenant_id = $1 AND id = $2 FOR UPDATE", [actor.tenantId, input.requestId]);
+    const now = input.now ?? new Date().toISOString();
+    const { request, agent, supply } = await inspectionAssignmentDetails(transaction, actor, input.requestId, input.agentId, now);
+    if (agent.version !== input.expectedAgentVersion) throw inspectionConflict("The agent's terms changed. Review the offer again.", "stale_quote");
+    await transaction.execute(`UPDATE homes_inspection_requests SET agent_id = $1, status = 'awaiting_confirmation', quote_fee_minor_units = $2,
+      currency = 'NGN', quote_scope = $3, quote_cancellation_window_hours = $4, quote_cancellation_fee_minor_units = $5,
+      quote_version = quote_version + 1, quote_expires_at = $6, version = version + 1, updated_at = $7
+      WHERE tenant_id = $8 AND id = $9 AND version = $10`,
+      [agent.id, supply.feeMinorUnits, supply.scope, supply.cancellationWindowHours, supply.cancellationFeeMinorUnits,
+        new Date(Date.parse(now) + QUOTE_VALID_HOURS * 3_600_000).toISOString(), now, actor.tenantId, request.id, request.version]);
+    await inspectionEvent(transaction, { tenantId: actor.tenantId, requestId: request.id, listingId: request.listingId, actorRole: "staff_operations",
+      eventType: "inspection_agent_offered", fromStatus: request.status, toStatus: "awaiting_confirmation", version: request.version + 1,
+      sourceEventId: input.sourceEventId, traceId: input.traceId, metadata: { agentId: agent.id }, now });
+    return mapRequest((await transaction.queryOne<RequestRow>("SELECT * FROM homes_inspection_requests WHERE tenant_id = $1 AND id = $2", [actor.tenantId, request.id]))!);
+  });
 }
 
 /**
@@ -480,7 +540,7 @@ export async function getInspectionRequest(
   actor: ResolvedInspectionActor,
   requestId: string,
 ): Promise<InspectionRequest> {
-  const row = await db.queryOne<RequestRow>("SELECT * FROM homes_inspection_requests WHERE tenant_id = $1 AND id = $2", [actor.tenantId, requestId]);
+  const row = await db.queryOne<RequestRow>(`${REQUEST_WITH_LISTING} WHERE r.tenant_id = $1 AND r.id = $2`, [actor.tenantId, requestId]);
   if (!row) throw inspectionNotFound("That inspection request was not found.");
   if (!canSeeRequest(actor, row)) throw inspectionForbidden("You cannot see this inspection request.");
   if (!actor.staffRole && actor.participantId !== row.requester_participant_id) await requireActiveInspector(db, actor);
@@ -536,21 +596,21 @@ export async function listInspectionRequests(
   // screen is the state in the records.
   await expireStaleInspectionRequests(db, actor.tenantId);
   const limit = Math.min(Math.max(input.limit ?? 25, 1), 100);
-  const conditions: string[] = ["tenant_id = $1"];
+  const conditions: string[] = ["r.tenant_id = $1"];
   const params: unknown[] = [actor.tenantId];
   if (!actor.staffRole) {
     if (!actor.participantId) throw inspectionForbidden("Sign in to see inspection requests.");
     if (actor.agentId) await requireActiveInspector(db, actor);
     params.push(actor.participantId, actor.agentId ?? "");
-    conditions.push(`(requester_participant_id = $2 OR (agent_id IS NOT NULL AND agent_id = $3))`);
+    conditions.push(`(r.requester_participant_id = $2 OR (r.agent_id IS NOT NULL AND r.agent_id = $3))`);
   }
   if (input.status) {
     params.push(input.status);
-    conditions.push(`status = $${params.length}`);
+    conditions.push(`r.status = $${params.length}`);
   }
   params.push(limit);
   const rows = await db.query<RequestRow>(
-    `SELECT * FROM homes_inspection_requests WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC, id LIMIT $${params.length}`,
+    `${REQUEST_WITH_LISTING} WHERE ${conditions.join(" AND ")} ORDER BY r.created_at DESC, r.id LIMIT $${params.length}`,
     params,
   );
   return rows.map(mapRequest);
