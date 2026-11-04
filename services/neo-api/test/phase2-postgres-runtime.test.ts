@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1820,7 +1820,14 @@ test("SQLite to Postgres copy verifies rows, checksums, foreign keys, money, and
   const schema = `neo_copy_${crypto.randomUUID().replaceAll("-", "")}`;
   const source = openMigrationSourceDatabase(sqliteUrl);
   try {
-    await runMigrations(source);
+    // Legacy imports predate the PostgreSQL-only mobile inspection schema.
+    const legacyMigrations = join(directory, "legacy-migrations");
+    mkdirSync(legacyMigrations);
+    const migrationSource = new URL("../db/migrations/", import.meta.url);
+    for (const name of readdirSync(migrationSource).filter(name => name.endsWith(".sql") && Number.parseInt(name, 10) < 96)) {
+      copyFileSync(new URL(name, migrationSource), join(legacyMigrations, name));
+    }
+    await runMigrations(source, legacyMigrations);
     await createUser(source, { phoneNumber: "+2348000000099", roles: ["buyer"] });
   } finally {
     await source.close();

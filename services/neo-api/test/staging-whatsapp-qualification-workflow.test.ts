@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import test from "node:test";
 
 const workflow = readFileSync(
-  resolve(process.cwd(), ".github/workflows/staging-whatsapp-qualification.yml"),
+  new URL("../../../.github/workflows/staging-whatsapp-qualification.yml", import.meta.url),
   "utf8",
 );
 
@@ -43,7 +42,7 @@ test("staging qualification runs the real gate and uploads only its fixed signed
   assert.match(workflow, /run: npm run e2e:staging:whatsapp/);
   assert.match(workflow, /uses: actions\/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7\.0\.1/);
   assert.match(workflow, /name: neo-whatsapp-staging-e2e-v2/);
-  assert.match(workflow, /path: artifacts\/whatsapp-staging-e2e\/evidence\.json/);
+  assert.match(workflow, /path: services\/neo-api\/artifacts\/whatsapp-staging-e2e\/evidence\.json/);
   assert.match(workflow, /if-no-files-found: error/);
   assert.match(workflow, /overwrite: false/);
   assert.doesNotMatch(workflow, /\bcurl\b|\bssh\b|coolify|kubectl|docker\s+(?:push|run)/i);

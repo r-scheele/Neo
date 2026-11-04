@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import test from "node:test";
 
 const workflow = readFileSync(
-  resolve(process.cwd(), ".github/workflows/operations-convergence.yml"),
+  new URL("../../../.github/workflows/operations-convergence.yml", import.meta.url),
   "utf8",
 );
 

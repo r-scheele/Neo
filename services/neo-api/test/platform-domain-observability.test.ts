@@ -53,7 +53,7 @@ test("arbitrary domains register deterministic evaluation suites", () => {
 });
 
 test("Core observability contains no Commerce metrics or fixtures", async () => {
-  const source = await readFile(new URL("../src/platform/domain-observability.ts", import.meta.url), "utf8");
+  const source = await readFile(new URL("../src/shared/platform/domain-observability.ts", import.meta.url), "utf8");
   for (const term of ["commerce", "catalogue", "product", "seller", "buyer", "checkout", "order"]) {
     assert.doesNotMatch(source, new RegExp(`\\b${term}\\b`, "i"));
   }

@@ -126,7 +126,7 @@ test("Commerce registers every grounded response purpose and historical composer
 });
 
 test("Core response composition contains no Commerce vocabulary", async () => {
-  const source = await readFile(new URL("../src/platform/domain-response.ts", import.meta.url), "utf8");
+  const source = await readFile(new URL("../src/shared/platform/domain-response.ts", import.meta.url), "utf8");
   for (const term of ["commerce", "product", "catalogue", "seller", "buyer", "checkout", "order"]) {
     assert.doesNotMatch(source, new RegExp(`\\b${term}\\b`, "i"));
   }

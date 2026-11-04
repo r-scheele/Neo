@@ -67,7 +67,7 @@ test("Core provider contracts contain no domain-specific provider meaning", asyn
   assert.deepEqual(Object.keys(COMMERCE_CONVERSATION_PROVIDER_REGISTRATION.events).sort(), [
     "logistics_callback", "payment_adjustment_callback", "payment_callback", "payout_callback", "whatsapp_message", "whatsapp_status",
   ]);
-  const source = await readFile(new URL("../src/platform/domain-provider.ts", import.meta.url), "utf8");
+  const source = await readFile(new URL("../src/shared/platform/domain-provider.ts", import.meta.url), "utf8");
   for (const term of ["commerce", "whatsapp", "payment", "logistics", "payout", "operation"]) {
     assert.doesNotMatch(source, new RegExp(`\\b${term}\\b`, "i"));
   }

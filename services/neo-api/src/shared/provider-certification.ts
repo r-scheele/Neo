@@ -290,7 +290,7 @@ export function providerCertificationTargetsFromEnv(env: RuntimeEnv, providers: 
     payment: target(environment, "payment", paymentProvider, `${paymentProvider}:payments-v1`, paymentCredentialVersion, callback(callbackBase, `/webhooks/${paymentProvider}`)),
     refund: target(environment, "refund", paymentProvider, `${paymentProvider}:refunds-v1`, paymentCredentialVersion, callback(callbackBase, `/webhooks/${paymentProvider}`)),
     logistics: target(environment, "logistics", logisticsProvider, `${logisticsProvider}:logistics-v1`, env.LOGISTICS_CREDENTIAL_VERSION ?? "unversioned", callback(callbackBase, `/webhooks/${logisticsProvider}`)),
-    object_storage: target(environment, "object_storage", "minio", "minio-object-storage-v1", env.UPLOAD_CREDENTIAL_VERSION ?? "unversioned"),
+    object_storage: target(environment, "object_storage", "minio", "minio-object-storage-v2", env.UPLOAD_CREDENTIAL_VERSION ?? "unversioned"),
     identity: target(environment, "identity", providers.identity ?? (env.MOCK_NIN_PROVIDER ? "mock" : env.NIN_PROVIDER ?? "dojah"), `${providers.identity ?? (env.NIN_PROVIDER ?? "dojah")}:nin-identity-v1`, env.IDENTITY_CREDENTIAL_VERSION ?? "unversioned"),
     payout: target(environment, "payout", providers.payout, `${providers.payout}:payouts-v1`, env.PAYOUT_CREDENTIAL_VERSION ?? "unversioned", callback(callbackBase, providers.payout === "paystack" ? "/webhooks/paystack" : "/webhooks/payout")),
   };
