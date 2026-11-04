@@ -105,6 +105,6 @@ test("Commerce separates execution progress from typed checkpoint memory and pre
 });
 
 test("Core workflow lifecycle has no Commerce vocabulary", async () => {
-  const core = await readFile(new URL("../src/platform/domain-workflow.ts", import.meta.url), "utf8");
+  const core = await readFile(new URL("../src/shared/platform/domain-workflow.ts", import.meta.url), "utf8");
   assert.doesNotMatch(core, /product|buyer|seller|cart|checkout|order|commerce/i);
 });

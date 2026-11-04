@@ -516,7 +516,7 @@ test("requires the selected provider key when AI mock mode is disabled", () => {
       readEnv({
         MOCK_AI_PROVIDER: "false",
       }),
-    (error) => error instanceof EnvError && error.message.includes("AI_DRAFT_PROVIDER=openai requires OPENAI_API_KEY or AI_DRAFT_API_KEY."),
+    (error) => error instanceof EnvError && error.message.includes("AI_DRAFT_PROVIDER=openai requires OPENAI_API_KEY, AI_DRAFT_API_KEY or DEEPSEEK_API_KEY."),
   );
 
   assert.throws(

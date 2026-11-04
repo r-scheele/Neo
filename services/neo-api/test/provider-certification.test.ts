@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { afterEach, beforeEach, mock } from "node:test";
 
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound } from "../src/shared/closed-beta";
 import { openDatabase, openTestDatabase, testPostgresDatabaseUrl, runMigrations, type AppDatabase } from "../src/shared/db";
 import { receiveInboxEvent } from "../src/shared/durable-queue";
 import type { PaymentProvider } from "../src/shared/payments";
+import type { RuntimeEnv } from "../src/shared/env";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp";
 import {
   assertProviderCertification,
@@ -17,6 +18,7 @@ import {
   createCertifiedUploadStorage,
   getProviderCertificationRun,
   providerCertificationOperationsPage,
+  providerCertificationTargetsFromEnv,
   recordProviderCertification,
   requiredCertificationChecks,
   revokeProviderCertification,
@@ -34,6 +36,33 @@ const target: ProviderCertificationTarget = {
   credentialVersion: "paystack-2026-07-a",
   callbackUrl: "https://api.neo.example/webhooks/paystack?ignored=secret",
 };
+
+// Certification fixtures must not expire as the wall clock advances.
+beforeEach(() => mock.timers.enable({ apis: ["Date"], now: new Date("2026-07-20T00:00:00.000Z") }));
+afterEach(() => mock.timers.reset());
+
+test("S3 storage requires new adapter certification and rejects an otherwise valid old approval", async () => {
+  await withDatabase(async db => {
+    const current = providerCertificationTargetsFromEnv({ APP_ENV: "production", APP_URL: "https://api.neo.example", UPLOAD_CREDENTIAL_VERSION: "storage-a" } as RuntimeEnv,
+      { whatsapp: "meta", payment: "paystack", logistics: "manual", payout: "paystack" }).object_storage;
+    assert.equal(current.adapterVersion, "minio-object-storage-v2");
+    const previous = { ...current, adapterVersion: "minio-object-storage-v1" };
+    const oldRun = await recordProviderCertification(db, passedInput(previous, "old-storage"));
+    assert.equal((await validProviderCertification(db, previous))?.id, oldRun.id);
+    assert.equal(await validProviderCertification(db, current), undefined);
+    let puts = 0;
+    const storage = createCertifiedUploadStorage(db, {
+      async get() { return Buffer.from("existing"); }, async remove() {}, async put() { puts += 1; },
+    }, { required: true, target: current });
+    await assert.rejects(storage.put("new", { contentType: "image/png", data: Buffer.from("private") }), /disabled because/);
+    assert.equal(puts, 0);
+    assert.equal((await storage.get("existing")).toString(), "existing");
+    await storage.remove("cleanup");
+    await recordProviderCertification(db, passedInput(current, "new-storage"));
+    await storage.put("new", { contentType: "image/png", data: Buffer.from("private") });
+    assert.equal(puts, 1);
+  });
+});
 
 test("records immutable exact-version certification evidence and rejects changed replay", async () => {
   await withDatabase(async (db) => {

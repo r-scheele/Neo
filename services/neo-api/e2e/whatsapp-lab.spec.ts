@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { deriveHomesMobileAuthCode, HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from "../src/homes/homes-mobile-auth";
 
 test("buyer can complete checkout and the seller can accept the paid order", async ({ page }) => {
   await page.goto("/");
@@ -223,7 +224,7 @@ test("an impatient seller can publish an exact product and the buyer can complet
   await expect(seller).not.toContainText(/NEO-\d{8}-[A-Z0-9]+/);
 });
 
-test("Homes publishes a mover's listing, finds it for an eligible seeker, and requires mutual consent before introduction", async ({ page }) => {
+test("Homes reviews costs through the app API, publishes through chat, and requires mutual consent before introduction", async ({ page, request }) => {
   await page.goto("/");
   await page.getByTestId("lab-scenario").selectOption("homes");
   await page.getByTestId("lab-select-scenario").click();
@@ -248,7 +249,7 @@ test("Homes publishes a mover's listing, finds it for an eligible seeker, and re
   for (const [answer, expectedReply] of [
     ["2 bed", /What is the rent and period/i],
     ["3.2m annual", /How many years of rent/i],
-    ["1 year upfront", /Add each mandatory fee/i],
+    ["1 year", /Add each charge with its amount/i],
     ["no fees", /When is it available/i],
     ["2026-09-15", /What area can Neo show/i],
     ["Gwarinpa", /Send a private interior/i],
@@ -256,6 +257,44 @@ test("Homes publishes a mover's listing, finds it for an eligible seeker, and re
   await page.getByTestId("lab-attach-media-homes-mover").click();
   await expect(mover).toContainText(/Now send a private exterior/i, { timeout: 8_000 });
   await page.getByTestId("lab-attach-media-homes-mover").click();
+  await expect(mover).toContainText(/review its itemised Total package/i, { timeout: 8_000 });
+  await expect(mover.getByRole("button", { name: "Confirm publish" })).toHaveCount(0);
+
+  // Cost review is an explicit app handoff, not a WhatsApp-only publication flow.
+  const appUrl = `http://127.0.0.1:${process.env.PLAYWRIGHT_LAB_APP_PORT ?? 4200}`;
+  const challengeResponse = await request.post(`${appUrl}/api/homes/auth/challenge`, { data: { phone: "+2348090000111", mode: "whatsapp_code" } });
+  expect(challengeResponse.status()).toBe(200);
+  const challenge = await challengeResponse.json();
+  // The loopback lab queues delivery and does not expose template codes in its snapshot.
+  const code = deriveHomesMobileAuthCode("neo-whatsapp-lab-session-secret", HOMES_MOBILE_DEFAULT_TENANT_ID, HOMES_MOBILE_DEFAULT_ROUTE_ID, "+2348090000111", challenge.challengeId);
+  const verifiedResponse = await request.post(`${appUrl}/api/homes/auth/verify`, {
+    headers: { "x-roam-platform": "native" },
+    data: { challengeId: challenge.challengeId, code },
+  });
+  expect(verifiedResponse.status()).toBe(200);
+  const verified = await verifiedResponse.json();
+  expect(verified.session.canonicalPhone).toBe("+2348090000111");
+  const headers = { authorization: `Bearer ${verified.token}`, "x-roam-platform": "native" };
+  const listingsResponse = await request.get(`${appUrl}/api/homes/listings`, { headers });
+  expect(listingsResponse.status()).toBe(200);
+  const { listings } = await listingsResponse.json();
+  expect(listings).toHaveLength(1);
+  const costUrl = `${appUrl}/api/homes/rental-costs/listings/${listings[0].id}`;
+  const costsResponse = await request.get(costUrl, { headers });
+  expect(costsResponse.status()).toBe(200);
+  const { input, listingVersion } = await costsResponse.json();
+  expect(input.charges).toEqual([]);
+  const reviewResponse = await request.post(`${costUrl}/review`, { headers, data: {
+    expectedVersion: listingVersion, requestKey: `lab-cost-review:${listings[0].id}`,
+    costs: { ...input, enteredTotalPackage: "3.2m", otherChargesConfirmed: true },
+  } });
+  expect(reviewResponse.status()).toBe(200);
+  const { review } = await reviewResponse.json();
+  expect(review.breakdown).toMatchObject({ complete: true, totalPackageMinorUnits: 320000000, calculatedTotalPackageMinorUnits: 320000000, errors: [], unknowns: [] });
+  const confirmedResponse = await request.post(`${costUrl}/confirm`, { headers, data: { reviewId: review.id, digest: review.digest, confirmed: true } });
+  expect(confirmedResponse.status()).toBe(200);
+  expect((await confirmedResponse.json()).review.confirmedListingVersion).toBe(listingVersion + 1);
+  await moverSend("resume");
   await expect(mover.getByRole("button", { name: "Confirm publish" })).toBeVisible({ timeout: 8_000 });
   await mover.getByRole("button", { name: "Confirm publish" }).click();
   await expect(mover).toContainText(/listing is published/i);

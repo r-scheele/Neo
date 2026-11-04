@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import test from "node:test";
 
-const workflowPath = resolve(process.cwd(), ".github/workflows/production-promotion.yml");
+const workflowPath = new URL("../../../.github/workflows/production-promotion.yml", import.meta.url);
 const workflow = readFileSync(workflowPath, "utf8");
 const authorize = section("  authorize-production-promotion:", "  authorize-closed-beta-lab-promotion:");
 const labAuthorize = section("  authorize-closed-beta-lab-promotion:", "  manual-promotion-hold:");

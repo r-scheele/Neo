@@ -137,6 +137,6 @@ test("Commerce state behavior is preserved behind the generic contract without C
   assert.equal(synchronized.buyer.quantity, 2);
   assert.deepEqual(synchronized.buyer.activeProductIds, ["product-1"]);
 
-  const core = await readFile(new URL("../src/platform/domain-conversation.ts", import.meta.url), "utf8");
+  const core = await readFile(new URL("../src/shared/platform/domain-conversation.ts", import.meta.url), "utf8");
   assert.doesNotMatch(core, /product|buyer|seller|cart|checkout|order|commerce/i);
 });

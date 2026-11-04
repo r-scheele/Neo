@@ -65,7 +65,7 @@ test("domain replay validates every exact frozen binding and version fail closed
 });
 
 test("Core replay contains no Commerce branches or I/O imports", async () => {
-  const source = await readFile(new URL("../src/platform/domain-replay.ts", import.meta.url), "utf8");
+  const source = await readFile(new URL("../src/shared/platform/domain-replay.ts", import.meta.url), "utf8");
   for (const term of ["commerce", "database", "provider", "whatsapp", "product", "order"]) {
     assert.doesNotMatch(source, new RegExp(`\\b${term}\\b`, "i"));
   }

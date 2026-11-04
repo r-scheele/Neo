@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 
 const workflow = readFileSync(
-  resolve(process.cwd(), ".github/workflows/physical-android-whatsapp-device-qualification.yml"),
+  new URL("../../../.github/workflows/physical-android-whatsapp-device-qualification.yml", import.meta.url),
   "utf8",
 );
 const runner = readFileSync(
@@ -57,7 +57,7 @@ test("device qualification consumes the exact successful backend artifact and ex
 
 test("device qualification uploads fixed signed evidence and screenshots without deployment or production providers", () => {
   assert.match(workflow, /name: neo-whatsapp-device-e2e-v2/);
-  assert.match(workflow, /path: artifacts\/whatsapp-device-e2e/);
+  assert.match(workflow, /path: services\/neo-api\/artifacts\/whatsapp-device-e2e/);
   assert.match(workflow, /if-no-files-found: error/);
   assert.match(workflow, /overwrite: false/);
   assert.match(workflow, /performs no production deployment/);

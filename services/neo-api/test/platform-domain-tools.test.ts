@@ -207,7 +207,7 @@ test("Commerce registers the complete existing tool surface and keeps plan parit
 
 test("Core tool orchestration has no imports from Commerce implementations", async () => {
   const source = await import("node:fs/promises").then(({ readFile }) => readFile(
-    new URL("../src/platform/domain-tools.ts", import.meta.url),
+    new URL("../src/shared/platform/domain-tools.ts", import.meta.url),
     "utf8",
   ));
 

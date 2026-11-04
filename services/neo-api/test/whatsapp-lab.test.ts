@@ -3,6 +3,8 @@ import test from "node:test";
 
 import { startWhatsAppLab } from "../src/shared/whatsapp-lab";
 import { createMetaWhatsAppProvider, type WhatsAppOutboundMessage } from "../src/shared/whatsapp";
+import { openDatabase } from "../src/shared/db";
+import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 
 const testPostgresUrl = process.env.NEO_TEST_POSTGRES_URL
   ?? process.env.POSTGRES_DATABASE_URL
@@ -449,6 +451,18 @@ test("WhatsApp Lab retains actually delivered Homes photos and videos after link
   for (const value of ["Two-bedroom flat", "₦3.5m annual", "1 year upfront", "No more fees", new Date().toISOString().slice(0, 10)]) await text(supplier, value);
   await post("/api/media", { phoneNumber: supplier, mediaType: "video", caption: "walkthrough" });
   await post("/api/media", { phoneNumber: supplier, mediaType: "image", caption: "outside" });
+  // This media fixture uses the canonical cost service; the browser test covers the app API handoff.
+  const db = openDatabase(labDatabaseUrl("neo_lab_media_retention"));
+  try {
+    const listing = await db.queryOne<{ id: string; owner_participant_id: string; conversation_identity: string }>(
+      `SELECT l.id, l.owner_participant_id, l.conversation_identity FROM homes_listings l
+       JOIN homes_participants p ON p.id=l.owner_participant_id AND p.tenant_id=l.tenant_id
+       WHERE l.tenant_id=$1 AND p.canonical_phone=$2`, ["neo-homes", supplier]);
+    assert.ok(listing);
+    await confirmFixtureRentalCosts(db, { tenantId: "neo-homes", listingId: listing.id, ownerParticipantId: listing.owner_participant_id,
+      conversationIdentity: listing.conversation_identity, actorId: supplier }, new Date().toISOString());
+  } finally { await db.close(); }
+  await text(supplier, "resume");
   await choose(supplier, "Confirm publish");
   for (const kind of ["photos", "videos"]) {
     await text(supplier, `share listing ${kind} with matched renters`);

@@ -29,6 +29,6 @@ test("planner contracts fail closed across domains and invalid provider output",
 });
 
 test("Core planner mechanics contain no domain vocabulary", async () => {
-  const source = await readFile(new URL("../src/platform/domain-planner.ts", import.meta.url), "utf8");
+  const source = await readFile(new URL("../src/shared/platform/domain-planner.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /commerce|product|buyer|seller|finance|transfer|healthcare|patient/i);
 });

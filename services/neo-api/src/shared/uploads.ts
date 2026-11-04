@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { Client as MinioClient } from "minio";
+import { CreateBucketCommand, DeleteObjectCommand, GetObjectCommand, HeadBucketCommand, HeadObjectCommand, PutObjectCommand, S3Client, type BucketLocationConstraint } from "@aws-sdk/client-s3";
 
 import type { AppDatabase } from "./db";
 import type { RuntimeEnv } from "./env";
@@ -84,10 +84,10 @@ export function createMinioCanaryStorageFromEnv(
 ): MinioCanaryStorage {
   const { bucket, client } = minioClientFromEnv(env, credential);
   return {
-    bucketExists: () => client.bucketExists(bucket),
+    bucketExists: () => minioBucketExists(client, bucket),
     async objectExists(key) {
       try {
-        await client.statObject(bucket, key);
+        await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
         return true;
       } catch (error) {
         if (isMissingMinioObject(error)) return false;
@@ -95,16 +95,13 @@ export function createMinioCanaryStorageFromEnv(
       }
     },
     async get(key) {
-      const stream = await client.getObject(bucket, key);
-      const chunks: Buffer[] = [];
-      for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      return Buffer.concat(chunks);
+      return readMinioObject(client, bucket, key);
     },
     async put(key, file) {
-      await client.putObject(bucket, key, file.data, file.data.byteLength, { "Content-Type": file.contentType });
+      await client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: file.data, ContentType: file.contentType }));
     },
     async remove(key) {
-      await client.removeObject(bucket, key);
+      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
     },
   };
 }
@@ -251,9 +248,12 @@ function createMinioUploadStorage(env: RuntimeEnv): UploadStorage {
   let ready: Promise<void> | undefined;
 
   async function ensureBucket(): Promise<void> {
-    ready ??= client.bucketExists(bucket).then(async (exists) => {
+    ready ??= minioBucketExists(client, bucket).then(async (exists) => {
       if (!exists) {
-        await client.makeBucket(bucket, region);
+        await client.send(new CreateBucketCommand({
+          Bucket: bucket,
+          ...(region === "us-east-1" ? {} : { CreateBucketConfiguration: { LocationConstraint: region as BucketLocationConstraint } }),
+        }));
       }
     });
     await ready;
@@ -262,42 +262,55 @@ function createMinioUploadStorage(env: RuntimeEnv): UploadStorage {
   return {
     async get(key) {
       await ensureBucket();
-      const stream = await client.getObject(bucket, key);
-      const chunks: Buffer[] = [];
-      for await (const chunk of stream) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      }
-      return Buffer.concat(chunks);
+      return readMinioObject(client, bucket, key);
     },
     async put(key, file) {
       await ensureBucket();
-      await client.putObject(bucket, key, file.data, file.data.byteLength, { "Content-Type": file.contentType });
+      await client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: file.data, ContentType: file.contentType }));
     },
     async remove(key) {
       await ensureBucket();
-      await client.removeObject(bucket, key);
+      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
     },
   };
 }
 
-function minioClientFromEnv(env: RuntimeEnv, credential: "current" | "invalid"): { bucket: string; client: MinioClient } {
+function minioClientFromEnv(env: RuntimeEnv, credential: "current" | "invalid"): { bucket: string; client: S3Client } {
   const endpoint = new URL(required(env.MINIO_ENDPOINT, "MINIO_ENDPOINT"));
   const bucket = required(env.MINIO_BUCKET, "MINIO_BUCKET");
   return {
     bucket,
-    client: new MinioClient({
-      accessKey: credential === "current" ? required(env.MINIO_ACCESS_KEY, "MINIO_ACCESS_KEY") : "invalid-provider-canary-access",
-      endPoint: endpoint.hostname,
-      port: endpoint.port ? Number(endpoint.port) : endpoint.protocol === "https:" ? 443 : 80,
-      secretKey: credential === "current" ? required(env.MINIO_SECRET_KEY, "MINIO_SECRET_KEY") : "invalid-provider-canary-secret",
-      useSSL: endpoint.protocol === "https:",
+    client: new S3Client({
+      credentials: {
+        accessKeyId: credential === "current" ? required(env.MINIO_ACCESS_KEY, "MINIO_ACCESS_KEY") : "invalid-provider-canary-access",
+        secretAccessKey: credential === "current" ? required(env.MINIO_SECRET_KEY, "MINIO_SECRET_KEY") : "invalid-provider-canary-secret",
+      },
+      endpoint: endpoint.origin,
+      region: env.MINIO_REGION ?? "us-east-1",
+      forcePathStyle: true,
     }),
   };
 }
 
 function isMissingMinioObject(error: unknown): boolean {
-  const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+  const code = error instanceof Error ? error.name : "";
   return code === "NoSuchKey" || code === "NotFound";
+}
+
+async function minioBucketExists(client: S3Client, bucket: string): Promise<boolean> {
+  try {
+    await client.send(new HeadBucketCommand({ Bucket: bucket }));
+    return true;
+  } catch (error) {
+    if (isMissingMinioObject(error)) return false;
+    throw error;
+  }
+}
+
+async function readMinioObject(client: S3Client, bucket: string, key: string): Promise<Buffer> {
+  const { Body } = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+  if (!Body) throw new Error("Object storage returned no body.");
+  return Buffer.from(await Body.transformToByteArray());
 }
 
 function localUploadPath(root: string, key: string): string {
