@@ -124,7 +124,7 @@ export async function homesWorkplaceComparisons(db: AppDatabase, input: HomesWor
       km = Number(straightLineKilometres(workplace.point, target).toFixed(exact ? 2 : 1));
     }
     return { matchId: row.match_id, listingId: row.listing_id, workplaceLabel: workplace.label!, distanceKm: km,
-      publicApartmentLabel: `${row.apartment_type ?? "Apartment"}, ${publicHomesAreaLabel(row.area_label) ?? "area not supplied"}`,
+      publicApartmentLabel: `Apartment, ${publicHomesAreaLabel(row.area_label) ?? "area not supplied"}`,
       distanceBasis: basis, approximate: !exact, measurement: "straight_line",
       explanation: !workplace.point ? "Choose a location for your workplace to compare distance."
         : exact ? "Straight-line comparison uses the property location after mutual consent and location disclosure permission. This is not a driving route."

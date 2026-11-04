@@ -54,9 +54,9 @@ export type HomesMoverThankYouDisclosureV1 = {
 export function homesRewardDisclosureForDisplay(disclosureJson: string): HomesMoverThankYouDisclosureV1 {
   const disclosure = JSON.parse(disclosureJson) as HomesMoverThankYouDisclosureV1;
   const label = disclosure?.publicApartmentLabel;
-  const separator = typeof label === "string" ? label.indexOf(", ") : -1;
+  const prefix = "Apartment, ";
   // Refuse old signed sandbox disclosures with private addresses instead of silently rewriting them.
-  if (separator < 0 || !publicHomesAreaLabel(label.slice(separator + 2))) throw new Error("This saved thank-you disclosure needs a new private review.");
+  if (typeof label !== "string" || !label.startsWith(prefix) || !publicHomesAreaLabel(label.slice(prefix.length))) throw new Error("This saved thank-you disclosure needs a new private review.");
   return disclosure;
 }
 
@@ -148,7 +148,7 @@ export async function prepareHomesRewardDisclosure(db: AppDatabase, input: Homes
     const amount = minorUnits(policy.amount_minor_units);
     const disclosure: HomesMoverThankYouDisclosureV1 = { schemaVersion: "homes-mover-thank-you-v1", notice: HOMES_MOVER_DISCLOSURE,
       sandbox: true, policyVersion: policy.version, listingId: listing.id, listingVersion: listing.version, matchId: input.matchId,
-      publicApartmentLabel: `${listing.apartment_type ?? "Apartment"}, ${publicHomesAreaLabel(listing.area_label) ?? "area not supplied"}`,
+      publicApartmentLabel: `Apartment, ${publicHomesAreaLabel(listing.area_label) ?? "area not supplied"}`,
       neoAgentFeeMinorUnits: 0, thankYouMinorUnits: amount, currency: "NGN",
       recipient: "The verified person moving out", due: "Only after both people independently confirm a successful handover.",
       ifNoHandover: "If the handover does not happen, no thank-you is due. Do not pay before handover.",

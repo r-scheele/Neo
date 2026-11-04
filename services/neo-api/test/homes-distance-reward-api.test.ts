@@ -25,7 +25,7 @@ test("saved unsafe sandbox disclosures fail closed in list and status without re
     assert.equal(prepared?.status, 200);
     const review = await prepared!.json() as { rewardId: string; disclosure: Record<string, unknown> };
     assert.equal((await handleHomesDistanceRewardRequest(f.request("mover-rewards"), f.deps))?.status, 200);
-    const unsafe = JSON.stringify({ ...review.disclosure, publicApartmentLabel: "1 bedroom flat, 12 Secret Street, Jabi, Abuja" });
+    const unsafe = JSON.stringify({ ...review.disclosure, publicApartmentLabel: "1 bedroom flat at 12 Secret Street, Jabi, Abuja" });
     await f.db.execute("UPDATE homes_mover_rewards SET disclosure_json=$1 WHERE id=$2", [unsafe, review.rewardId]);
     const before = await f.db.queryOne("SELECT disclosure_json,disclosure_digest FROM homes_mover_rewards WHERE id=$1", [review.rewardId]);
     for (const path of ["mover-rewards", `mover-rewards/status?rewardId=${review.rewardId}`]) {
