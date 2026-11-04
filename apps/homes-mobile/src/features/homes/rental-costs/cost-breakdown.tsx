@@ -70,4 +70,3 @@ export function ListingCosts({ listingId, staff = false }: { listingId: string; 
   if (!state.costs) return <Text>Total package not confirmed. The lister must review the structured costs.</Text>;
   return <RentalCostBreakdownView costs={state.costs} review />;
 }
-
