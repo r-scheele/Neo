@@ -1,5 +1,9 @@
 name: Operations Convergence Scan
 
+defaults:
+  run:
+    working-directory: services/neo-api
+
 on:
   schedule:
     - cron: "7,22,37,52 * * * *"
@@ -25,6 +29,7 @@ jobs:
 
     steps:
       - name: Validate protected scanner configuration
+        working-directory: .
         run: |
           node <<'NODE'
           if (!process.env.DATABASE_URL?.trim()) throw new Error("The protected operations database target is required.");
@@ -45,6 +50,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: services/neo-api/package-lock.json
 
       - name: Install exact dependencies
         run: npm ci

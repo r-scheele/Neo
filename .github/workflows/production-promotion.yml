@@ -1,5 +1,9 @@
 name: Production Promotion Authorization
 
+defaults:
+  run:
+    working-directory: services/neo-api
+
 run-name: Production promotion authorization / ${{ inputs.mode }}
 
 on:
@@ -71,6 +75,7 @@ jobs:
 
     steps:
       - name: Validate protected promotion inputs
+        working-directory: .
         run: |
           node <<'NODE'
           const required = [
@@ -224,7 +229,7 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: neo-whatsapp-staging-e2e-v2
-          path: artifacts/whatsapp-staging-e2e
+          path: services/neo-api/artifacts/whatsapp-staging-e2e
           repository: ${{ github.repository }}
           run-id: ${{ vars.PROMOTION_QUALIFICATION_CI_RUN_ID }}
           github-token: ${{ github.token }}
@@ -233,7 +238,7 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: neo-whatsapp-device-e2e-v2
-          path: artifacts/whatsapp-device-e2e
+          path: services/neo-api/artifacts/whatsapp-device-e2e
           repository: ${{ github.repository }}
           run-id: ${{ vars.PROMOTION_DEVICE_CI_RUN_ID }}
           github-token: ${{ github.token }}
@@ -263,6 +268,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: services/neo-api/package-lock.json
 
       - name: Install exact candidate dependencies
         run: npm ci
@@ -274,7 +280,7 @@ jobs:
           import {
             sha256ReleaseQualificationJson,
             sha256ReleaseQualificationValue,
-          } from "./src/release-qualification.ts";
+          } from "./src/shared/release-qualification.ts";
 
           const flow = JSON.parse(readFileSync("assets/whatsapp-flows/buyer-checkout.json", "utf8"));
           const flowSha256 = sha256ReleaseQualificationJson(flow);
@@ -342,6 +348,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: services/neo-api/package-lock.json
 
       - name: Install exact candidate dependencies
         run: npm ci
@@ -353,7 +360,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: neo-closed-beta-lab-promotion-v1
-          path: artifacts/closed-beta-lab-promotion/evidence.json
+          path: services/neo-api/artifacts/closed-beta-lab-promotion/evidence.json
           if-no-files-found: error
           retention-days: 14
           overwrite: false
@@ -383,6 +390,7 @@ jobs:
       PROMOTION_CONSUMPTION_ENABLED: ${{ vars.PROMOTION_CONSUMPTION_ENABLED }}
     steps:
       - name: Confirm attestation consumption is disabled
+        working-directory: .
         run: |
           if [ "${PROMOTION_CONSUMPTION_ENABLED}" != "false" ]; then
             echo "::error::Set the protected PROMOTION_CONSUMPTION_ENABLED variable to false before recording a manual hold."
@@ -397,6 +405,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Keep the workflow fail-closed
+        working-directory: .
         run: |
           echo "::error::Production promotion remains manually held; no authorization was issued."
           exit 1

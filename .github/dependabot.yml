@@ -1,13 +1,19 @@
 version: 2
 updates:
   - package-ecosystem: npm
-    directory: /
+    directory: /services/neo-api
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
       development-dependencies:
         dependency-type: development
+
+  - package-ecosystem: npm
+    directory: /apps/homes-mobile
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
 
   - package-ecosystem: github-actions
     directory: /

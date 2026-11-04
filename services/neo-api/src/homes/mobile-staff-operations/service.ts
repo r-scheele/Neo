@@ -1,0 +1,343 @@
+import { recordStaffActionEvent } from "./audit";
+import type { AppDatabase } from "../../shared/db";
+
+import { listActivityHistory } from "./activity";
+import { listAbuseReports, resolveAbuseReport, type StaffAbuseOutcome } from "./abuse";
+import { requireStaffCapability, assertStaffTenant, staffCapabilitySummary } from "./capability";
+import { claimStaffAction, completeStaffAction, stageStaffAction, staffActionDigest } from "./confirmations";
+import { staffPerformanceDashboard } from "./dashboard";
+import { listModerationListings, rejectStaffListing } from "./moderation";
+import {
+  assertOperationsGrantAvailable,
+  maskPhone,
+  createAccessProduct,
+  expireStaffAccessGrant,
+  confirmStaffAccessGrant,
+  listAccessGrants,
+  listAccessProducts,
+  revokeStaffAccessGrant,
+  stageStaffAccessGrant,
+} from "./passes";
+import { addApprovedTester, readLaunchControls, revokeApprovedTester, updateLaunchFlags } from "./launch";
+import type {
+  StaffCapability,
+  StaffActionType,
+  StaffActor,
+  StaffConsequentialConfirmationStage,
+  StaffInspectionTrustPort,
+  StaffOperationsCard,
+  StaffOperationsOverview,
+} from "./types";
+
+export type StaffServiceOptions = {
+  inspectionTrust?: StaffInspectionTrustPort;
+};
+
+export async function staffOperationsOverview(
+  db: AppDatabase,
+  actor: StaffActor,
+  options: StaffServiceOptions = {},
+): Promise<StaffOperationsOverview> {
+  const capability = staffCapabilitySummary(actor);
+  const [listings, abuseReports, accessProducts, accessGrants, activityHistory, dashboard, launchControls] = await Promise.all([
+    capability.canModerateListings
+      ? listModerationListings(db, actor, { limit: 25, inspectionTrust: options.inspectionTrust })
+      : Promise.resolve([]),
+    capability.canReviewAbuseReports ? listAbuseReports(db, actor, { limit: 25 }) : Promise.resolve([]),
+    capability.canManageAccessPasses ? listAccessProducts(db, actor) : Promise.resolve([]),
+    capability.canManageAccessPasses ? listAccessGrants(db, actor, { limit: 25 }) : Promise.resolve([]),
+    capability.canViewAuditHistory ? listActivityHistory(db, actor, { limit: 25 }) : Promise.resolve([]),
+    staffPerformanceDashboard(db, actor),
+    readLaunchControls(db, actor),
+  ]);
+  return { capability, listings, abuseReports, accessProducts, accessGrants, activityHistory, dashboard, launchControls };
+}
+
+export async function staffOperationsCard(db: AppDatabase, actor: StaffActor): Promise<StaffOperationsCard> {
+  requireStaffCapability(actor, "canViewAuditHistory");
+  const count = async (sql: string) => Number((await db.queryOne<{ value: string }>(sql, [actor.tenantId]))?.value ?? 0);
+  const launch = await readLaunchControls(db, actor);
+  return {
+    kind: "homes_staff_operations_summary", tenantId: actor.tenantId, role: actor.role,
+    pendingModerationCount: await count("SELECT COUNT(*) AS value FROM homes_listings WHERE tenant_id = $1 AND status = 'review'"),
+    openAbuseReportsCount: await count("SELECT COUNT(*) AS value FROM homes_listing_reports WHERE tenant_id = $1 AND status IN ('open','reviewing')"),
+    activeAccessGrantsCount: await count("SELECT COUNT(*) AS value FROM homes_access_grants WHERE tenant_id = $1 AND status = 'active' AND (expires_at IS NULL OR expires_at::timestamptz > CURRENT_TIMESTAMP)"),
+    activeApprovedTestersCount: launch.activeTesterCount, homesEnabled: launch.flags.homesEnabled, route: "/homes/staff-operations",
+  };
+}
+
+export const STAFF_ACTION_CAPABILITIES: Record<StaffActionType, keyof StaffCapability> = {
+  reject_listing: "canModerateListings", resolve_abuse_report: "canReviewAbuseReports",
+  create_access_product: "canManageAccessPasses", activate_access_grant: "canManageAccessPasses",
+  revoke_access_grant: "canManageAccessPasses", expire_access_grant: "canManageAccessPasses",
+  update_launch_flags: "canManageLaunchControls", add_approved_tester: "canManageLaunchControls", revoke_approved_tester: "canManageLaunchControls",
+  approve_verified: "canModerateListings", reject_verified: "canModerateListings", revoke_verified: "canModerateListings",
+};
+
+/**
+ * Consequential staff actions run in two steps: the staff member reviews a
+ * staged confirmation, then confirms it. The staged payload binds the action
+ * to the exact subject version and reason, so a later change cannot be
+ * applied by an old confirmation.
+ */
+export async function stageStaffOperation(
+  db: AppDatabase,
+  actor: StaffActor,
+  input: {
+    actionType: StaffActionType;
+    subjectId: string;
+    reason: string;
+    options?: Record<string, string>;
+    expiresAt: string;
+    now?: string;
+    inspectionTrust?: StaffInspectionTrustPort;
+  },
+): Promise<StaffConsequentialConfirmationStage> {
+  requireStaffCapability(actor, STAFF_ACTION_CAPABILITIES[input.actionType]);
+  const subject = await staffSubject(db, actor, input.actionType, input.subjectId, false, input.options ?? {});
+  const reason = input.reason.trim();
+  if (!reason) throw new Error("Homes staff actions require a reason.");
+  const options = { ...input.options };
+  if (input.actionType === "approve_verified" && (!input.options?.expiresAt || !Number.isFinite(Date.parse(input.options.expiresAt)) || Date.parse(input.options.expiresAt) <= Date.parse(input.now ?? new Date().toISOString()))) throw new Error("Badge approval requires an explicit future expiry.");
+  if (input.actionType.endsWith("_verified")) {
+    if (!input.inspectionTrust?.reviewVerifiedBadge) throw new Error("Inspection review is unavailable until the inspection service is connected.");
+    const evidence = await input.inspectionTrust.getListingTrustEvidence({ tenantId: actor.tenantId, listingId: input.subjectId, listingVersion: subject.version });
+    if (!evidence) throw new Error("No inspection evidence is available for this listing.");
+    options.trustDigest = staffActionDigest(evidence);
+  }
+  if (input.actionType === "activate_access_grant") {
+    if (options.participantId && options.participantId !== input.subjectId) throw new Error("Pass participant must match the reviewed subject.");
+    const products = await listAccessProducts(db, actor);
+    if (!products.some(product => product.id === options.productId && product.status === "active")) throw new Error("Choose an active access product in this tenant.");
+    await assertOperationsGrantAvailable(db, actor, input.subjectId, options.productId);
+    const product = products.find(product => product.id === options.productId)!;
+    options.productDigest = staffActionDigest(product);
+    options.productLabel = `${product.code} v${product.version}, ${product.durationHours} hours, ${product.benefits.join(", ")}`;
+  }
+  if (input.actionType === "activate_access_grant") {
+    const launchControls = await readLaunchControls(db, actor);
+    if (!launchControls.flags.urgencyAccessEnabled) {
+      throw new Error("Homes urgency access is disabled for this tenant. Enable the launch flag before granting a pass.");
+    }
+  }
+  if (input.actionType === "resolve_abuse_report" && options.outcome !== "resolved" && options.outcome !== "dismissed") throw new Error("Choose resolved or dismissed.");
+  if (input.actionType === "create_access_product") {
+    const benefits: unknown = JSON.parse(options.benefits ?? "[]");
+    if (!options.code?.trim() || !Number.isInteger(Number(options.version ?? 1)) || Number(options.version ?? 1) < 1 || !Number.isInteger(Number(options.durationHours)) || Number(options.durationHours) <= 0 || !Array.isArray(benefits) || benefits.length === 0 || benefits.some(value => typeof value !== "string")) throw new Error("A product needs a code, positive version, whole duration hours and supported benefits.");
+  }
+  if (input.actionType === "add_approved_tester" && !/^\+\d{8,15}$/.test(options.phoneNumber ?? "")) throw new Error("Use an international tester phone number.");
+  const summary = staffSummary(input.actionType, subject, reason, options);
+  return await stageStaffAction(db, {
+    actor,
+    actionType: input.actionType,
+    subjectId: input.subjectId,
+    subjectVersion: subject.version,
+    reason,
+    options,
+    displayedSummary: summary,
+    expiresAt: input.expiresAt,
+    now: input.now,
+  });
+}
+
+export async function confirmStaffOperation(
+  db: AppDatabase,
+  actor: StaffActor,
+  input: {
+    actionType: StaffActionType;
+    subjectId: string;
+    token: string;
+    sourceEventId: string;
+    traceId: string;
+    now?: string;
+    inspectionTrust?: StaffInspectionTrustPort;
+  },
+): Promise<{ actionType: StaffActionType; subjectId: string; outcome: string; detail?: unknown }> {
+  requireStaffCapability(actor, STAFF_ACTION_CAPABILITIES[input.actionType]);
+  return await db.transaction(async (transaction) => {
+    await transaction.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`homes-staff:${actor.tenantId}`]);
+    const claimed = await claimStaffAction(transaction, { ...input, actor });
+    const payload = claimed.payload;
+    const subject = await staffSubject(transaction, actor, input.actionType, input.subjectId, true, payload.options);
+    const expectedDigest = staffActionDigest({ actionType: payload.actionType, subjectId: payload.subjectId, subjectVersion: payload.subjectVersion, reason: payload.reason, options: payload.options });
+    if (subject.version !== payload.subjectVersion || expectedDigest !== payload.digest) throw new Error("Homes staff subject changed after review. Nothing was changed.");
+    if (input.actionType.endsWith("_verified")) {
+      const trust = input.inspectionTrust;
+      if (!trust?.reviewVerifiedBadge) throw new Error("Inspection review is unavailable until the inspection service is connected.");
+      const evidence = await trust.getListingTrustEvidence({ tenantId: actor.tenantId, listingId: input.subjectId, listingVersion: subject.version });
+      if (!evidence || staffActionDigest(evidence) !== payload.options.trustDigest) throw new Error("Inspection evidence changed after review. Review it again.");
+      await trust.reviewVerifiedBadge({ tenantId: actor.tenantId, listingId: input.subjectId, listingVersion: subject.version, actorUserId: actor.userId, decision: input.actionType as "approve_verified" | "reject_verified" | "revoke_verified", reason: payload.reason, expiresAt: payload.options.expiresAt, sourceEventId: claimed.id, traceId: input.traceId, now: input.now });
+    }
+    const outcome = input.actionType.endsWith("_verified") ? { outcome: input.actionType } : await applyStaffOperation(transaction, actor, input.actionType, input.subjectId, payload.subjectVersion, payload.reason, payload.options, { sourceEventId: claimed.id, traceId: input.traceId, now: input.now });
+    if (input.actionType.endsWith("_verified")) await recordStaffActionEvent(transaction, { tenantId: actor.tenantId, actorUserId: actor.userId, actorRole: actor.role, actionType: input.actionType, subjectType: "homes_staff_confirmation", subjectId: input.subjectId, reason: payload.reason, outcome: outcome.outcome, sourceEventId: claimed.id, traceId: input.traceId, metadata: { confirmationId: claimed.id }, now: input.now });
+    const result = { actionType: input.actionType, subjectId: input.subjectId, outcome: outcome.outcome };
+    await completeStaffAction(transaction, { actor, confirmationId: claimed.id, result, now: input.now });
+    return result;
+  });
+}
+
+type StaffSubject = { version: number; label: string };
+
+async function staffSubject(db: AppDatabase, actor: StaffActor, actionType: StaffActionType, subjectId: string, lock = false, options: Record<string, string> = {}): Promise<StaffSubject> {
+  const suffix = lock ? " FOR UPDATE" : "";
+  if (actionType === "reject_listing" || actionType.endsWith("_verified")) {
+    const row = await db.queryOne<{ version: number }>("SELECT version FROM homes_listings WHERE id = $1 AND tenant_id = $2" + suffix, [subjectId, actor.tenantId]);
+    if (!row) throw new Error("Homes listing is not available in this tenant.");
+    return { version: row.version, label: `listing ${subjectId}` };
+  }
+  if (actionType === "resolve_abuse_report") {
+    const row = await db.queryOne<{ version: number }>("SELECT version FROM homes_listing_reports WHERE id = $1 AND tenant_id = $2" + suffix, [subjectId, actor.tenantId]);
+    if (!row) throw new Error("Homes abuse report is not available in this tenant.");
+    return { version: row.version, label: `abuse report ${subjectId}` };
+  }
+  if (actionType === "activate_access_grant") {
+    const row = await db.queryOne<{ id: string; canonical_phone: string }>("SELECT id, canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2" + suffix, [subjectId, actor.tenantId]);
+    if (!row) throw new Error("Homes participant is not available in this tenant.");
+    return { version: 0, label: `participant ${maskPhone(row.canonical_phone)} (${subjectId})` };
+  }
+  if (actionType === "revoke_access_grant" || actionType === "expire_access_grant") {
+    const row = await db.queryOne<{ version: number }>("SELECT version FROM homes_access_grants WHERE id = $1 AND tenant_id = $2" + suffix, [subjectId, actor.tenantId]);
+    if (!row) throw new Error("Homes access grant is not available in this tenant.");
+    return { version: row.version, label: `access pass ${subjectId}` };
+  }
+  if (actionType === "add_approved_tester") {
+    assertStaffTenant(actor, subjectId);
+    const row = await db.queryOne<{ version: number }>("SELECT version FROM homes_approved_testers WHERE tenant_id = $1 AND phone_number = $2" + suffix, [actor.tenantId, options.phoneNumber ?? ""]);
+    return { version: row?.version ?? 0, label: subjectId };
+  }
+  if (actionType === "create_access_product") {
+    assertStaffTenant(actor, subjectId);
+    return { version: 0, label: subjectId };
+  }
+  if (actionType === "update_launch_flags") {
+    assertStaffTenant(actor, subjectId);
+    const row = await db.queryOne<{ version: number }>("SELECT version FROM homes_staff_launch_controls WHERE tenant_id = $1" + suffix, [subjectId]);
+    return { version: row?.version ?? 0, label: `launch controls for ${subjectId}` };
+  }
+  const row = await db.queryOne<{ version: number }>("SELECT version FROM homes_approved_testers WHERE id = $1 AND tenant_id = $2" + suffix, [subjectId, actor.tenantId]);
+  if (!row) throw new Error("Homes approved tester is not available in this tenant.");
+  return { version: row.version, label: `approved tester ${subjectId}` };
+}
+
+function staffSummary(actionType: StaffActionType, subject: StaffSubject, reason: string, options: Record<string, string>): string {
+  const label = subject.label;
+  if (actionType === "reject_listing") return `Reject ${label} (v${subject.version}). Reason: ${reason}`;
+  if (actionType === "resolve_abuse_report") return `Record abuse report ${label} as ${options.outcome ?? "resolved"}. Reason: ${reason}`;
+  if (actionType === "activate_access_grant") return `Activate ${options.productLabel} for ${label}. Reason: ${reason}`;
+  if (actionType === "revoke_access_grant") return `Revoke access pass ${label} (v${subject.version}). Reason: ${reason}`;
+  if (actionType === "update_launch_flags") return `Change Homes launch flags for ${label}: ${options.flags}. Reason: ${reason}`;
+  if (actionType.endsWith("_verified")) return `${actionType.replaceAll("_", " ")} for ${label}${options.expiresAt ? ` until ${options.expiresAt}` : ""}. Reason: ${reason}`;
+  if (actionType === "create_access_product") return `Create ${options.code} v${options.version ?? 1}, ${options.durationHours} hours, benefits ${options.benefits}. Reason: ${reason}`;
+  if (actionType === "add_approved_tester") return `Approve tester ${options.phoneNumber} for ${label}. Reason: ${reason}`;
+  return `${actionType.replaceAll("_", " ")} for ${label}. Reason: ${reason}`;
+}
+
+async function applyStaffOperation(
+  db: AppDatabase,
+  actor: StaffActor,
+  actionType: StaffActionType,
+  subjectId: string,
+  subjectVersion: number,
+  reason: string,
+  options: Record<string, string>,
+  context: { sourceEventId: string; traceId: string; now?: string },
+): Promise<{ outcome: string; detail?: unknown }> {
+  if (actionType === "create_access_product") {
+    const product = await createAccessProduct(db, actor, { code: options.code ?? "", version: Number(options.version ?? 1), durationHours: Number(options.durationHours), benefits: JSON.parse(options.benefits ?? "[]"), reason, status: "active", ...context });
+    return { outcome: product.status };
+  }
+  if (actionType === "add_approved_tester") {
+    const tester = await addApprovedTester(db, { actor, phoneNumber: options.phoneNumber ?? "", note: reason, ...context });
+    return { outcome: tester.status };
+  }
+  if (actionType === "expire_access_grant") {
+    const result = await expireStaffAccessGrant(db, actor, { grantId: subjectId, reason, ...context });
+    return { outcome: result.status };
+  }
+  if (actionType === "reject_listing") {
+    const listing = await rejectStaffListing(db, {
+      actor,
+      listingId: subjectId,
+      reason,
+      sourceEventId: context.sourceEventId,
+      traceId: context.traceId,
+      now: context.now,
+    });
+    return { outcome: "rejected", detail: { status: listing.status, version: listing.version } };
+  }
+  if (actionType === "resolve_abuse_report") {
+    const outcome = (options.outcome === "dismissed" ? "dismissed" : "resolved") as StaffAbuseOutcome;
+    const report = await resolveAbuseReport(db, {
+      actor,
+      reportId: subjectId,
+      outcome,
+      outcomeReason: reason,
+      sourceEventId: context.sourceEventId,
+      traceId: context.traceId,
+      now: context.now,
+    });
+    return { outcome: report.status, detail: { status: report.status } };
+  }
+  if (actionType === "activate_access_grant") {
+    const participantId = subjectId;
+    const product = (await listAccessProducts(db, actor)).find(product => product.id === options.productId);
+    if (!product || staffActionDigest(product) !== options.productDigest) throw new Error("Access product changed after review.");
+    const launchControls = await readLaunchControls(db, actor);
+    if (!launchControls.flags.urgencyAccessEnabled) {
+      throw new Error("Homes urgency access is disabled for this tenant. Enable the launch flag before granting a pass.");
+    }
+    const staged = await stageStaffAccessGrant(db, actor, {
+      participantId,
+      productId: options.productId ?? "",
+      urgencyAccessEnabled: true,
+      expiresAt: options.expiresAt ?? new Date(Date.now() + 15 * 60_000).toISOString(),
+      sourceEventId: context.sourceEventId,
+      traceId: context.traceId,
+      now: context.now,
+    });
+    const activated = await confirmStaffAccessGrant(db, actor, {
+      participantId,
+      grantId: staged.grant.id,
+      token: staged.token,
+      urgencyAccessEnabled: true,
+      reason,
+      sourceEventId: `${context.sourceEventId}:activate`,
+      traceId: context.traceId,
+      now: context.now,
+    });
+    return { outcome: activated.status, detail: { grantId: activated.id, expiresAt: activated.expiresAt ?? null } };
+  }
+  if (actionType === "revoke_access_grant") {
+    const grant = await revokeStaffAccessGrant(db, actor, {
+      participantId: (await db.queryOne<{ participant_id: string }>("SELECT participant_id FROM homes_access_grants WHERE id = $1 AND tenant_id = $2", [subjectId, actor.tenantId]))!.participant_id,
+      grantId: subjectId,
+      reason,
+      sourceEventId: context.sourceEventId,
+      traceId: context.traceId,
+      now: context.now,
+    });
+    return { outcome: grant.status, detail: { grantId: grant.id } };
+  }
+  if (actionType === "update_launch_flags") {
+    const flags = JSON.parse(options.flags ?? "{}");
+    const state = await updateLaunchFlags(db, {
+      actor,
+      flags,
+      reason,
+      expectedVersion: subjectVersion,
+      sourceEventId: context.sourceEventId,
+      traceId: context.traceId,
+      now: context.now,
+    });
+    return { outcome: "flags_updated", detail: { flags: state.flags, version: state.version } };
+  }
+  const tester = await revokeApprovedTester(db, {
+    actor,
+    testerId: subjectId,
+    reason,
+    sourceEventId: context.sourceEventId,
+    traceId: context.traceId,
+    now: context.now,
+  });
+  return { outcome: tester.status, detail: { testerId: tester.id } };
+}

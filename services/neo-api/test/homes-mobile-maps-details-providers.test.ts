@@ -1,0 +1,347 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+
+import { homesAreaCatalog } from "../src/homes/mobile-maps-details/area-catalog";
+import { homesPublicAreaFor } from "../src/homes/mobile-maps-details/location";
+import { homesNearbyAmenities } from "../src/homes/mobile-maps-details/amenities";
+import { homesRouteEstimate } from "../src/homes/mobile-maps-details/distance";
+import { homesGreatCircleDistanceKm, homesCoordinateInTile, homesLooksLikeExactStreetAddress, homesTileCoordinateAt } from "../src/homes/mobile-maps-details/geo";
+import { createGoogleRoutingAdapter, createOsrmRoutingAdapter, createOpenRouteServiceRoutingAdapter } from "../src/homes/mobile-maps-details/providers/routing";
+import { createGooglePlacesAmenitiesAdapter, createOverpassAmenitiesAdapter } from "../src/homes/mobile-maps-details/providers/amenities";
+import { homesMapsProvidersFromEnv } from "../src/homes/mobile-maps-details/providers/registry";
+
+type StubRequest = { url: string; method: string; body: string };
+
+async function startStub(handler: (request: StubRequest) => { status: number; body: string; contentType?: string }): Promise<{ url: string; requests: StubRequest[]; close: () => Promise<void> }> {
+  const requests: StubRequest[] = [];
+  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const entry = { url: req.url ?? "", method: req.method ?? "GET", body: Buffer.concat(chunks).toString("utf8") };
+      requests.push(entry);
+      const outcome = handler(entry);
+      res.writeHead(outcome.status, { "content-type": outcome.contentType ?? "application/json" });
+      res.end(outcome.body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    requests,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+test("MD-43 the OSRM adapter reads a real route answer and asks for no geometry", async () => {
+  const stub = await startStub(() => ({
+    status: 200,
+    body: JSON.stringify({ code: "Ok", routes: [{ distance: 4213.7, duration: 512.4, geometry: "should-never-be-requested" }] }),
+  }));
+  try {
+    const adapter = createOsrmRoutingAdapter({
+      baseUrlByMode: { driving: `${stub.url}/routed-car` },
+      userAgent: "NeoHomesMobile/1.0 (test)",
+    });
+    const result = await adapter.computeRoute({
+      originLatitude: 9.0765,
+      originLongitude: 7.3986,
+      destinationLatitude: 9.11,
+      destinationLongitude: 7.405,
+      travelMode: "driving",
+      now: "2026-10-21T10:00:00.000Z",
+    });
+    assert.equal(result.status, "ok");
+    assert.equal(result.distanceMeters, 4213.7);
+    assert.equal(result.durationSeconds, 512.4);
+    assert.equal(result.travelMode, "driving");
+    assert.equal(result.provider, "osrm");
+    assert.match(result.attribution, /OSRM/);
+    assert.match(result.attribution, /OpenStreetMap/);
+    assert.equal(result.observedAt, "2026-10-21T10:00:00.000Z");
+    assert.ok(Date.parse(result.freshUntil) > Date.parse(result.observedAt));
+    assert.equal(stub.requests.length, 1);
+    assert.match(stub.requests[0]!.url, /\/routed-car\/route\/v1\/driving\/7\.3986,9\.0765;7\.405,9\.11/);
+    assert.match(stub.requests[0]!.url, /overview=false/);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("MD-43 the OSRM adapter reports a missing route as unavailable and never invents a distance", async () => {
+  const stub = await startStub(() => ({ status: 200, body: JSON.stringify({ code: "NoRoute", routes: [] }) }));
+  try {
+    const adapter = createOsrmRoutingAdapter({ baseUrlByMode: { driving: `${stub.url}/routed-car` }, userAgent: "NeoHomesMobile/1.0 (test)" });
+    const result = await adapter.computeRoute({
+      originLatitude: 9.0765, originLongitude: 7.3986, destinationLatitude: 6.428, destinationLongitude: 3.421, travelMode: "driving",
+    });
+    assert.equal(result.status, "unavailable");
+    assert.equal(result.distanceMeters, undefined);
+    assert.equal(result.durationSeconds, undefined);
+    assert.match(result.reason ?? "", /No route/i);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("MD-43 a travel mode the provider does not publish stays unavailable", async () => {
+  const adapter = createOsrmRoutingAdapter({ baseUrlByMode: { driving: "https://example.invalid/routed-car" }, userAgent: "NeoHomesMobile/1.0 (test)" });
+  const result = await adapter.computeRoute({
+    originLatitude: 9.0765, originLongitude: 7.3986, destinationLatitude: 9.11, destinationLongitude: 7.405, travelMode: "transit",
+  });
+  assert.equal(result.status, "unavailable");
+  assert.match(result.reason ?? "", /does not publish transit/i);
+  assert.equal(result.distanceMeters, undefined);
+});
+
+test("MD-43 a provider failure is a provider error, not a zero distance", async () => {
+  const stub = await startStub(() => ({ status: 503, body: JSON.stringify({ error: "busy" }) }));
+  try {
+    const adapter = createOsrmRoutingAdapter({ baseUrlByMode: { walking: `${stub.url}/routed-foot` }, userAgent: "NeoHomesMobile/1.0 (test)" });
+    const result = await adapter.computeRoute({
+      originLatitude: 9.0765, originLongitude: 7.3986, destinationLatitude: 9.11, destinationLongitude: 7.405, travelMode: "walking",
+    });
+    assert.equal(result.status, "provider_error");
+    assert.equal(result.distanceMeters, undefined);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("MD-43 an unreachable provider is unavailable rather than an error", async () => {
+  const adapter = createOsrmRoutingAdapter({ baseUrlByMode: { driving: "http://127.0.0.1:1/routed-car" }, userAgent: "NeoHomesMobile/1.0 (test)" });
+  const result = await adapter.computeRoute({
+    originLatitude: 9.0765, originLongitude: 7.3986, destinationLatitude: 9.11, destinationLongitude: 7.405, travelMode: "driving",
+  });
+  assert.equal(result.status, "unavailable");
+  assert.equal(result.distanceMeters, undefined);
+});
+
+test("MD-43 the Google Routes adapter reads distance and duration and keeps the key on the request", async () => {
+  const stub = await startStub(() => ({
+    status: 200,
+    body: JSON.stringify({ routes: [{ distanceMeters: 8123, duration: "734s" }] }),
+  }));
+  try {
+    const adapter = createGoogleRoutingAdapter({ apiKey: "server-side-test-key", userAgent: "NeoHomesMobile/1.0 (test)", endpoint: `${stub.url}/computeRoutes` });
+    const result = await adapter.computeRoute({
+      originLatitude: 9.0765, originLongitude: 7.3986, destinationLatitude: 6.428, destinationLongitude: 3.421, travelMode: "transit", now: "2026-10-21T10:00:00.000Z",
+    });
+    assert.equal(result.status, "ok");
+    assert.equal(result.distanceMeters, 8123);
+    assert.equal(result.durationSeconds, 734);
+    assert.equal(result.travelMode, "transit");
+    assert.equal(stub.requests[0]?.method, "POST");
+    assert.match(String(stub.requests[0]?.body ?? ""), /"travelMode":"TRANSIT"/);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("MD-43 the openrouteservice adapter reads its own answer shape", async () => {
+  const stub = await startStub(() => ({
+    status: 200,
+    body: JSON.stringify({ features: [{ properties: { summary: { distance: 5300.5, duration: 640.2 } } }] }),
+  }));
+  try {
+    const adapter = createOpenRouteServiceRoutingAdapter({ apiKey: "server-side-test-key", userAgent: "NeoHomesMobile/1.0 (test)", endpoint: `${stub.url}/directions` });
+    const result = await adapter.computeRoute({
+      originLatitude: 9.0765, originLongitude: 7.3986, destinationLatitude: 9.11, destinationLongitude: 7.405, travelMode: "driving",
+    });
+    assert.equal(result.status, "ok");
+    assert.equal(result.distanceMeters, 5300.5);
+    assert.equal(result.durationSeconds, 640.2);
+    assert.match(stub.requests[0]!.url, /\/directions\/driving-car\?start=7\.3986,9\.0765&end=7\.405,9\.11/);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("MD-43 the Overpass adapter reads real place tags and keeps their categories", async () => {
+  const stub = await startStub(() => ({
+    status: 200,
+    body: JSON.stringify({
+      elements: [
+        { type: "node", id: 1, lat: 9.078, lon: 7.4, tags: { amenity: "hospital", name: "Gwarinpa General Hospital" } },
+        { type: "way", id: 2, center: { lat: 9.081, lon: 7.401 }, tags: { shop: "supermarket", name: "Shoprite Gwarinpa" } },
+        { type: "node", id: 3, lat: 9.09, lon: 7.41, tags: { amenity: "bench", name: "A bench" } },
+        { type: "node", id: 4, lat: 9.09, lon: 7.41, tags: { amenity: "school" } },
+      ],
+    }),
+  }));
+  try {
+    const adapter = createOverpassAmenitiesAdapter({ endpoint: `${stub.url}/interpreter`, userAgent: "NeoHomesMobile/1.0 (test)" });
+    const result = await adapter.searchNearby({ latitude: 9.0765, longitude: 7.3986, radiusMeters: 1500, limit: 10, now: "2026-10-21T10:00:00.000Z" });
+    assert.equal(result.status, "ok");
+    assert.equal(result.candidates.length, 2);
+    assert.equal(result.candidates[0]?.name, "Gwarinpa General Hospital");
+    assert.equal(result.candidates[0]?.category, "healthcare");
+    assert.equal(result.candidates[1]?.category, "groceries");
+    assert.match(result.attribution, /OpenStreetMap/);
+    const sentQuery = decodeURIComponent(stub.requests[0]!.body);
+    assert.match(sentQuery, /around:1500,9\.0765,7\.3986/);
+    assert.match(sentQuery, /hospital/);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("MD-13 the Google Places adapter maps place types to Homes categories", async () => {
+  const stub = await startStub(() => ({
+    status: 200,
+    body: JSON.stringify({
+      places: [
+        { id: "place-1", displayName: { text: "Wuse Pharmacy" }, location: { latitude: 9.08, longitude: 7.4 }, types: ["pharmacy", "health"] },
+        { id: "place-2", displayName: { text: "Mystery" }, location: { latitude: 9.081, longitude: 7.401 }, types: ["hair_care"] },
+      ],
+    }),
+  }));
+  try {
+    const adapter = createGooglePlacesAmenitiesAdapter({ apiKey: "server-side-test-key", userAgent: "NeoHomesMobile/1.0 (test)", endpoint: `${stub.url}/places:searchNearby` });
+    const result = await adapter.searchNearby({ latitude: 9.0765, longitude: 7.3986, radiusMeters: 1200 });
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.category, "healthcare");
+    assert.match(result.attribution, /Google/);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("MD-43 the default provider set needs no key and publishes driving and walking routes", () => {
+  const providers = homesMapsProvidersFromEnv({});
+  assert.ok(providers.routing);
+  assert.equal(providers.routing.provider, "osrm");
+  assert.deepEqual([...providers.routing.supportedTravelModes].sort(), ["driving", "walking"]);
+  assert.ok(providers.amenities);
+  assert.equal(providers.amenities.provider, "overpass");
+  assert.ok(providers.tiles);
+  assert.match(providers.tiles.tileUrlTemplate, /\{z\}\/\{x\}\/\{y\}/);
+  assert.match(providers.tiles.attribution, /OpenStreetMap/);
+});
+
+test("MD-43 a Google key upgrades the provider set and keeps transit available", () => {
+  const providers = homesMapsProvidersFromEnv({ HOMES_MAPS_GOOGLE_API_KEY: "server-side-test-key" });
+  assert.equal(providers.routing?.provider, "google_routes");
+  assert.deepEqual([...providers.routing!.supportedTravelModes].sort(), ["driving", "transit", "walking"]);
+  assert.equal(providers.amenities?.provider, "google_places");
+});
+
+test("MD-43 straight-line distance is a great-circle measurement and is not a route", () => {
+  const maitamaToVictoria = homesGreatCircleDistanceKm({ latitude: 9.0855, longitude: 7.49 }, { latitude: 6.428, longitude: 3.421 });
+  assert.ok(maitamaToVictoria > 500 && maitamaToVictoria < 580, `unexpected distance ${maitamaToVictoria}`);
+  assert.equal(homesGreatCircleDistanceKm({ latitude: 9.0855, longitude: 7.49 }, { latitude: 9.0855, longitude: 7.49 }), 0);
+});
+
+test("MD-05 a tap on a tile maps back to the coordinate under it", () => {
+  const coordinate = { latitude: 9.0765, longitude: 7.3986 };
+  const tile = homesTileCoordinateAt(coordinate, 14);
+  const back = homesCoordinateInTile(tile, 0.5, 0.5);
+  assert.ok(Math.abs(back.latitude - coordinate.latitude) < 0.01);
+  assert.ok(Math.abs(back.longitude - coordinate.longitude) < 0.01);
+});
+
+test("MD-20 a public area label may not read as an exact street address", () => {
+  assert.equal(homesLooksLikeExactStreetAddress("Gwarinpa"), false);
+  assert.equal(homesLooksLikeExactStreetAddress("Lekki Phase 1"), false);
+  assert.equal(homesLooksLikeExactStreetAddress("12 Ozumba Mbadiwe Avenue"), true);
+  assert.equal(homesLooksLikeExactStreetAddress("Plot 14, Gwarinpa"), true);
+});
+
+
+test("MD-43 malformed routing numbers and null payloads never become a zero-distance route", async () => {
+  for (const payload of [null, { code: "Ok", routes: [{ distance: null, duration: null }] }]) {
+    const stub = await startStub(() => ({ status: 200, body: JSON.stringify(payload) }));
+    try {
+      const adapter = createOsrmRoutingAdapter({ baseUrlByMode: { driving: stub.url }, userAgent: "NeoHomesMobile/1.0 (test)" });
+      const result = await adapter.computeRoute({ originLatitude: 9, originLongitude: 7, destinationLatitude: 9.1, destinationLongitude: 7.1, travelMode: "driving" });
+      assert.notEqual(result.status, "ok");
+      assert.equal(result.distanceMeters, undefined);
+      assert.equal(result.durationSeconds, undefined);
+    } finally { await stub.close(); }
+  }
+});
+
+test("MD-43 Google driving requests use documented traffic option and geometry-free field mask", async () => {
+  let sent: RequestInit | undefined;
+  const adapter = createGoogleRoutingAdapter({ apiKey: "test-only-key", userAgent: "NeoHomesMobile/1.0 (test)", fetchImpl: async (_url, init) => {
+    sent = init;
+    return new Response(JSON.stringify({ routes: [{ distanceMeters: 2000, duration: "301s" }] }), { status: 200 });
+  } });
+  const result = await adapter.computeRoute({ originLatitude: 9, originLongitude: 7, destinationLatitude: 9.1, destinationLongitude: 7.1, travelMode: "driving" });
+  assert.equal(result.status, "ok");
+  const body = JSON.parse(String(sent?.body));
+  assert.equal(body.routingPreference, "TRAFFIC_AWARE");
+  assert.equal((sent?.headers as Record<string, string>)["x-goog-fieldmask"], "routes.distanceMeters,routes.duration");
+  assert.equal(JSON.stringify(result).includes("test-only-key"), false);
+});
+
+test("MDP-CORR-04 malformed place members and provider errors remain errors, not empty places", async () => {
+  for (const payload of [{ elements: [null] }, { remark: "Query timed out" }]) {
+    const adapter = createOverpassAmenitiesAdapter({ userAgent: "NeoHomesMobile/1.0 (test)", fetchImpl: async () => new Response(JSON.stringify(payload)) });
+    const result = await adapter.searchNearby({ latitude: 9, longitude: 7, radiusMeters: 1500 });
+    assert.equal(result.status, "provider_error"); assert.deepEqual(result.candidates, []);
+  }
+  for (const payload of [{ places: [null] }, { error: { code: 429, message: "private provider payload" } }]) {
+    const adapter = createGooglePlacesAmenitiesAdapter({ apiKey: "test-only-key", userAgent: "NeoHomesMobile/1.0 (test)", fetchImpl: async () => new Response(JSON.stringify(payload)) });
+    const result = await adapter.searchNearby({ latitude: 9, longitude: 7, radiusMeters: 1500 });
+    assert.equal(result.status, "provider_error"); assert.deepEqual(result.candidates, []);
+    assert.equal(JSON.stringify(result).includes("private provider payload"), false);
+  }
+});
+
+
+test("MDP-PRIV-05 unknown provider codes and null routes never echo raw errors", async () => {
+  for (const payload of [{ code: "PRIVATE_COORDINATE_OR_KEY_MARKER", routes: [] }, { code: "Ok", routes: [null] }, { code: "Ok", routes: { length: 1 } }]) {
+    const adapter = createOsrmRoutingAdapter({ baseUrlByMode: { driving: "https://local-test.invalid" }, userAgent: "NeoHomesMobile/1.0 (test)", fetchImpl: async () => new Response(JSON.stringify(payload)) });
+    const result = await adapter.computeRoute({ originLatitude: 9, originLongitude: 7, destinationLatitude: 9.1, destinationLongitude: 7.1, travelMode: "driving" });
+    assert.equal(result.status, "provider_error"); assert.equal(JSON.stringify(result).includes("PRIVATE_COORDINATE_OR_KEY_MARKER"), false);
+  }
+});
+
+test("MD-43 a future cached observation cannot satisfy an earlier matching evaluation", async () => {
+  const context = { tenantId: "clock-test", listingId: "clock-listing", subscriptionId: "clock-search", listingLatitude: 9.1, listingLongitude: 7.4, searchLatitude: 9.2, searchLongitude: 7.5 };
+  let calls = 0;
+  const provider = { provider: "clock-test", attribution: "Local test", supportedTravelModes: ["driving" as const], async computeRoute(input: { now?: string }) {
+    calls += 1;
+    const observedAt = input.now ?? new Date().toISOString();
+    return { status: "ok" as const, provider: "clock-test", attribution: "Local test", travelMode: "driving" as const, distanceMeters: 1000, durationSeconds: 300, observedAt, freshUntil: new Date(Date.parse(observedAt) + 900000).toISOString(), providerReference: "local-test" };
+  } };
+  await homesRouteEstimate(context, "driving", provider);
+  const earlier = await homesRouteEstimate(context, "driving", provider, { now: "2026-08-03T12:01:00.000Z" });
+  assert.equal(calls, 2); assert.equal(earlier.observedAt, "2026-08-03T12:01:00.000Z");
+});
+
+
+test("MDP-REL-06 retry after a place-provider failure reaches the recovered provider", async () => {
+  let calls = 0;
+  const provider = { provider: "retry-test", attribution: "Local test", async searchNearby() {
+    calls += 1;
+    return { status: calls === 1 ? "unavailable" as const : "ok" as const, provider: "retry-test", attribution: "Local test", observedAt: new Date().toISOString(), candidates: [] };
+  } };
+  const context = { matchId: "retry", listingId: "retry", areaLabel: "Public area", listingLatitude: 9.1, listingLongitude: 7.4 };
+  assert.equal((await homesNearbyAmenities(context, provider)).status, "unavailable");
+  assert.equal((await homesNearbyAmenities(context, provider)).status, "empty");
+  assert.equal(calls, 2);
+});
+
+
+test("S2 public maps labels suppress legacy street values in ids, catalogues and nearby responses", async () => {
+  const unsafe = ["12 Secret Street", "Secret Street 12", "١٢ Secret str", "12 Secret Highway", "１２ Secret Road"];
+  for (const label of unsafe) {
+    const area = homesPublicAreaFor({ latitude: 9.0765, longitude: 7.3986 }, label);
+    assert.equal(area.id, "unlabelled");
+    assert.equal(area.label, "Area not provided");
+    const nearby = await homesNearbyAmenities({ tenantId: "qa", listingId: "qa", matchId: "qa", areaLabel: label }, undefined);
+    assert.equal(nearby.areaLabel, "Area unknown");
+    assert.ok(!JSON.stringify({ area, nearby }).includes(label));
+  }
+  for (const label of ["Wuse 2", "Lekki Phase 1"]) {
+    assert.equal(homesPublicAreaFor(undefined, label).label, label);
+  }
+  const db = { query: async () => [...unsafe, "Wuse 2", "Lekki Phase 1"].map(area_label => ({ area_label, latitude: 9.0765, longitude: 7.3986 })) };
+  const catalogue = await homesAreaCatalog(db as unknown as Parameters<typeof homesAreaCatalog>[0], { tenantId: "qa", participantId: "qa" });
+  assert.deepEqual(catalogue.map(area => area.label), ["Lekki Phase 1", "Wuse 2"]);
+});

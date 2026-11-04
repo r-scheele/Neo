@@ -1,0 +1,604 @@
+import { createHash, randomUUID } from "node:crypto";
+
+import { publicHomesAreaLabel } from "./homes-listings";
+import { homesAccessAlertDeliveryPlan } from "./mobile-access-passes/access-pass-entitlements";
+import { applicationUrl, readEnv } from "../shared/env";
+import { homesMediaPreview, homesNativeMediaAllowed } from "./homes-native-media";
+import { homesPropertyDetail } from "./homes-renter-journey";
+import { homesCostBreakdown, type HomesCostFee } from "./homes-costs";
+import type { AppDatabase } from "../shared/db";
+import { enqueueOutboxCommand, DeferredCommandError, type OutboxCommand } from "../shared/durable-queue";
+import type { UploadStorage } from "../shared/uploads";
+import {
+  claimDomainConfirmation,
+  completeDomainConfirmation,
+  createDomainConfirmation,
+  defineDomainConfirmationRegistration,
+  findOpenDomainConfirmation,
+} from "../shared/platform/domain-confirmation";
+import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../shared/whatsapp";
+
+export type HomesMatch = {
+  id: string; tenantId: string; listingId: string; listingVersion: number; subscriptionId: string; subscriptionVersion: number;
+  seekerParticipantId: string; listerParticipantId: string; status: "eligible" | "interested" | "declined" | "introduced" | "stale" | "expired";
+  eligibilityDigest: string; reasons: string[]; annualTotalMinorUnits: number; distanceKm?: number; distanceEvidenceType?: "great_circle";
+  travelEvidenceId?: string; createdAt: string; updatedAt: string;
+};
+
+export type HomesMatchAlertCommandPayload = {
+  kind?: "match_alert";
+  alertId: string;
+  matchId: string;
+  routeId: string;
+  channelAddress: { businessAccountId: string; phoneNumberId: string; routeId: string };
+  toPhoneNumber: string;
+};
+export type HomesDomainNotificationCommandPayload = HomesMatchAlertCommandPayload | {
+  kind: "match_media";
+  matchId: string;
+  seekerParticipantId: string;
+  mediaId: string;
+  routeId: string;
+  channelAddress: { businessAccountId: string; phoneNumberId: string; routeId: string };
+  toPhoneNumber: string;
+} | {
+  kind: "lister_consent";
+  matchId: string;
+  interestId: string;
+  listerParticipantId: string;
+  routeId: string;
+  channelAddress: { businessAccountId: string; phoneNumberId: string; routeId: string };
+  toPhoneNumber: string;
+} | {
+  kind: "introduction";
+  introductionId: string;
+  recipientParticipantId: string;
+  otherPhoneNumber: string;
+  routeId: string;
+  channelAddress: { businessAccountId: string; phoneNumberId: string; routeId: string };
+  toPhoneNumber: string;
+};
+
+type ListingRow = {
+  id: string; tenant_id: string; owner_participant_id: string; conversation_identity: string; source_route_id: string; status: string;
+  apartment_type: string | null; rent_minor_units: string | number | null; rent_period: "monthly" | "annual" | null;
+  rent_periods_due_upfront: number | null; fees_confirmed: boolean;
+  availability_date: string | null; latitude: string | number | null; longitude: string | number | null; area_label: string | null;
+  version: number; expires_at: string | null; published_at: string | null; created_at: string; updated_at: string;
+};
+type SearchRow = {
+  id: string; tenant_id: string; participant_id: string; conversation_identity: string; source_route_id: string; status: string;
+  apartment_type: string | null; area_label: string | null; reference_latitude: string | number | null; reference_longitude: string | number | null;
+  hard_requirements: string | null; preferences: string | null; max_upfront_minor_units: string | number | null;
+  max_rent_minor_units: string | number | null; max_rent_period: "monthly" | "annual" | null; fee_treatment: "rent_only" | "rent_plus_disclosed_fees" | null;
+  move_in_start: string | null; move_in_end: string | null; max_distance_km: string | number | null; desired_travel_minutes: number | null;
+  travel_mode: "driving" | "walking" | "transit" | null; notification_preference: "standard" | "instant" | null;
+  notification_consent: boolean; version: number; expires_at: string | null; created_at: string; updated_at: string;
+};
+type MatchRow = {
+  id: string; tenant_id: string; listing_id: string; listing_version: number; subscription_id: string; subscription_version: number;
+  seeker_participant_id: string; lister_participant_id: string; status: HomesMatch["status"]; eligibility_digest: string; reason_json: string;
+  annual_total_minor_units: string | number; distance_km: string | number | null; distance_evidence_type: "great_circle" | null;
+  travel_evidence_id: string | null; created_at: string; updated_at: string;
+};
+type MatchAlertListing = {
+  apartment_type: string | null;
+  area_label: string | null;
+  rent_minor_units: string | number | null;
+  rent_period: "monthly" | "annual" | null;
+  availability_date: string | null;
+  rent_periods_due_upfront: number | null; fees_confirmed: boolean;
+};
+export type InterestPayload = { matchId: string; listingId: string; listingVersion: number; subscriptionId: string; subscriptionVersion: number; seekerParticipantId: string; eligibilityDigest: string };
+export type ConsentPayload = { matchId: string; interestId: string; listingId: string; listingVersion: number; listerParticipantId: string; eligibilityDigest: string };
+
+export const INTEREST_CONFIRMATION = defineDomainConfirmationRegistration<"homes", "express_interest", InterestPayload>({
+  schemaVersion: "neo-domain-confirmation-registration-v1", domain: "homes", actionContractVersion: "neo-homes-interest-actions-v1",
+  codecs: { express_interest: { payloadSchemaVersion: "neo-homes-interest-v1", validate(payload) { if (!payload?.matchId || !payload.listingId || !payload.subscriptionId || !payload.seekerParticipantId || !/^[a-f0-9]{64}$/.test(payload.eligibilityDigest)) throw new Error("Homes interest requires an exact match binding."); } } },
+});
+export const CONSENT_CONFIRMATION = defineDomainConfirmationRegistration<"homes", "consent_introduction", ConsentPayload>({
+  schemaVersion: "neo-domain-confirmation-registration-v1", domain: "homes", actionContractVersion: "neo-homes-introduction-actions-v1",
+  codecs: { consent_introduction: { payloadSchemaVersion: "neo-homes-introduction-consent-v1", validate(payload) { if (!payload?.matchId || !payload.interestId || !payload.listerParticipantId || !/^[a-f0-9]{64}$/.test(payload.eligibilityDigest)) throw new Error("Homes introduction consent requires an exact match and lister binding."); } } },
+});
+
+export async function recordHomesTravelEvidence(db: AppDatabase, input: {
+  tenantId: string; listingId: string; subscriptionId: string; provider: string; travelMode: "driving" | "walking" | "transit";
+  durationMinutes: number; observedAt: string; freshUntil: string; providerReference: string; now?: string;
+}): Promise<string> {
+  if (!Number.isInteger(input.durationMinutes) || input.durationMinutes <= 0 || input.freshUntil <= input.observedAt || !input.provider.trim()) throw new Error("Homes travel evidence must be positive, sourced, and fresh after observation.");
+  const hash = sha256(input.providerReference);
+  const existing = await db.queryOne<{ id: string }>("SELECT id FROM homes_travel_evidence WHERE tenant_id = $1 AND listing_id = $2 AND subscription_id = $3 AND provider = $4 AND travel_mode = $5 AND observed_at = $6", [input.tenantId, input.listingId, input.subscriptionId, input.provider, input.travelMode, input.observedAt]);
+  if (existing) return existing.id;
+  const id = randomUUID(); const now = input.now ?? new Date().toISOString();
+  await db.execute(`INSERT INTO homes_travel_evidence (id, tenant_id, listing_id, subscription_id, evidence_type, provider, travel_mode, duration_minutes, observed_at, fresh_until, provider_reference_hash, created_at)
+    VALUES ($1, $2, $3, $4, 'provider_route_time', $5, $6, $7, $8, $9, $10, $11)`, [id, input.tenantId, input.listingId, input.subscriptionId, input.provider, input.travelMode, input.durationMinutes, input.observedAt, input.freshUntil, hash, now]);
+  return id;
+}
+
+export async function evaluateHomesListingMatches(db: AppDatabase, input: {
+  tenantId: string; listingId: string; subscriptionId?: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string; now?: string; urgencyAccessEnabled?: boolean;
+}): Promise<{ eligible: HomesMatch[]; queuedAlerts: number }> {
+  const now = input.now ?? new Date().toISOString();
+  const listing = await db.queryOne<ListingRow>("SELECT * FROM homes_listings WHERE id = $1 AND tenant_id = $2", [input.listingId, input.tenantId]);
+  if (!listing || listing.status !== "published" || !listing.published_at || listing.expires_at && listing.expires_at <= now) return { eligible: [], queuedAlerts: 0 };
+  const fees = await matchCostFees(db, input.tenantId, listing.id);
+  const searches = await db.query<SearchRow>(
+    input.subscriptionId
+      ? "SELECT * FROM homes_search_subscriptions WHERE tenant_id = $1 AND status = 'active' AND notification_consent = TRUE AND (expires_at IS NULL OR expires_at > $2) AND id = $3 ORDER BY id"
+      : "SELECT * FROM homes_search_subscriptions WHERE tenant_id = $1 AND status = 'active' AND notification_consent = TRUE AND (expires_at IS NULL OR expires_at > $2) ORDER BY id",
+    input.subscriptionId ? [input.tenantId, now, input.subscriptionId] : [input.tenantId, now],
+  );
+  const eligible: HomesMatch[] = [];
+  let queuedAlerts = 0;
+  for (const search of searches) {
+    if (search.participant_id === listing.owner_participant_id) continue;
+    const decision = await matchDecision(db, listing, fees, search, now);
+    if (!decision.eligible) continue;
+    const match = await upsertMatch(db, listing, search, decision, now);
+    eligible.push(match);
+    if (await queueMatchAlert(db, match, search, input, now)) queuedAlerts += 1;
+  }
+  return { eligible, queuedAlerts };
+}
+
+export async function evaluateHomesSearchMatches(db: AppDatabase, input: {
+  tenantId: string; subscriptionId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string; now?: string; urgencyAccessEnabled?: boolean;
+}): Promise<{ eligible: HomesMatch[]; queuedAlerts: number }> {
+  const now = input.now ?? new Date().toISOString();
+  const listings = await db.query<{ id: string }>(
+    "SELECT id FROM homes_listings WHERE tenant_id = $1 AND status = 'published' AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at > $2) ORDER BY id",
+    [input.tenantId, now],
+  );
+  const eligible: HomesMatch[] = [];
+  let queuedAlerts = 0;
+  for (const listing of listings) {
+    const evaluated = await evaluateHomesListingMatches(db, { ...input, listingId: listing.id, now });
+    eligible.push(...evaluated.eligible);
+    queuedAlerts += evaluated.queuedAlerts;
+  }
+  return { eligible, queuedAlerts };
+}
+
+export async function deliverHomesDomainNotification(db: AppDatabase, command: OutboxCommand<HomesDomainNotificationCommandPayload>, provider: WhatsAppProvider, storage?: UploadStorage, mediaConfig?: { baseUrl: string; secret: string }, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
+  if (command.payload.kind === "match_media") return await deliverHomesMatchMedia(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "match_media" }>>, provider, storage, mediaConfig);
+  if (command.payload.kind === "lister_consent") return await deliverListerConsentNotification(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "lister_consent" }>>, provider);
+  if (command.payload.kind === "introduction") return await deliverIntroductionNotification(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, provider);
+  return await deliverHomesMatchAlert(db, command as OutboxCommand<HomesMatchAlertCommandPayload>, provider, options);
+}
+
+export async function queueHomesMatchMediaNotifications(db: AppDatabase, input: {
+  tenantId: string; matchId: string; seekerParticipantId: string; routeId: string;
+  channelAddress: { businessAccountId: string; phoneNumberId: string }; traceId: string; now?: string;
+}): Promise<string[]> {
+  const now = input.now ?? new Date().toISOString();
+  const match = await currentMatchEligibility(db, input.matchId, now, true);
+  if (!match || match.status !== "interested" || match.seekerParticipantId !== input.seekerParticipantId) return [];
+  const consent = await db.queryOne<{ status: string }>("SELECT status FROM homes_introduction_consents WHERE tenant_id = $1 AND match_id = $2 AND participant_id = $3 AND party = 'seeker'", [input.tenantId, match.id, input.seekerParticipantId]);
+  if (consent?.status !== "consented") return [];
+  const seeker = await participantPhone(db, input.tenantId, input.seekerParticipantId);
+  const media = await db.query<{ id: string }>(`SELECT m.id FROM homes_listing_media m JOIN homes_listings l ON l.tenant_id=m.tenant_id AND l.id=m.listing_id AND l.owner_participant_id=m.owner_participant_id
+    LEFT JOIN homes_media_preference p ON p.tenant_id=m.tenant_id AND p.participant_id=$3
+    WHERE m.tenant_id=$1 AND m.listing_id=$2 AND m.status='approved' AND m.media_type='photo' AND l.matched_media_permission=TRUE
+      AND COALESCE(p.mode,'standard') IN ('standard','photos_only') AND m.classification IN ('interior','exterior','surroundings')
+    ORDER BY CASE m.classification WHEN 'interior' THEN 0 ELSE 1 END,m.created_at,m.id LIMIT 1`, [input.tenantId, match.listingId, input.seekerParticipantId]);
+  const commands: string[] = [];
+  for (const item of media) {
+    const queued = await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
+      tenantId: input.tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+      aggregateType: "homes_match", aggregateId: match.id,
+      payload: { kind: "match_media", matchId: match.id, seekerParticipantId: input.seekerParticipantId, mediaId: item.id, routeId: input.routeId,
+        channelAddress: { ...input.channelAddress, routeId: input.routeId }, toPhoneNumber: seeker },
+      idempotencyKey: `homes-match-media:${match.id}:${item.id}`, orderingSequence: 0, provider: "meta", traceId: input.traceId,
+    });
+    commands.push(queued.command.id);
+  }
+  return commands;
+}
+
+export async function deliverHomesMatchAlert(db: AppDatabase, command: OutboxCommand<HomesMatchAlertCommandPayload>, provider: WhatsAppProvider, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
+  const alert = await db.queryOne<{ status: string; eligibility_digest: string }>("SELECT status, eligibility_digest FROM homes_match_alerts WHERE id = $1 AND tenant_id = $2", [command.payload.alertId, command.tenantId]);
+  if (!alert) throw new Error("Homes match alert is not available in this tenant.");
+  if (alert.status === "suppressed") return { providerReference: `homes-alert:${command.payload.alertId}:suppressed` };
+  const staffOwned = await db.queryOne("SELECT t.id FROM homes_operations_tasks t JOIN homes_match_alerts a ON a.recipient_participant_id=t.participant_id AND a.tenant_id=t.tenant_id WHERE a.id=$1 AND t.kind='support' AND t.status='claimed'", [command.payload.alertId]);
+  if (staffOwned) { await db.execute("UPDATE homes_match_alerts SET status='suppressed',error_code='staff_owned',updated_at=$1 WHERE id=$2", [new Date().toISOString(),command.payload.alertId]); return { providerReference: `homes-alert:${command.payload.alertId}:staff-owned` }; }
+  if (alert.status === "delivered") return { providerReference: `homes-alert:${command.payload.alertId}:delivered` };
+  const now = new Date().toISOString();
+  const current = await currentMatchEligibility(db, command.payload.matchId, now);
+  if (!current || current.eligibilityDigest !== alert.eligibility_digest) {
+    await db.execute("UPDATE homes_match_alerts SET status = 'suppressed', error_code = 'ineligible_before_delivery', updated_at = $1 WHERE id = $2", [now, command.payload.alertId]);
+    return { providerReference: `homes-alert:${command.payload.alertId}:suppressed` };
+  }
+  const plan = homesUrgencyAccessRolloutEnabled(options?.urgencyAccessEnabled)
+    ? await homesAccessAlertDeliveryPlan(db, { tenantId: command.tenantId ?? current.tenantId, participantId: current.seekerParticipantId, listedAt: command.createdAt, now })
+    : undefined;
+  if (plan && Date.parse(now) < Date.parse(plan.deliverAfter)) throw new DeferredCommandError(plan.deliverAfter);
+  const listing = await db.queryOne<MatchAlertListing>(
+    "SELECT apartment_type, area_label, rent_minor_units, rent_period, rent_periods_due_upfront, fees_confirmed, availability_date FROM homes_listings WHERE id = $1 AND tenant_id = $2",
+    [current.listingId, command.tenantId],
+  );
+  if (!listing) throw new Error("Homes match listing is unavailable before delivery.");
+  const message = matchAlertMessage(current, listing, await matchCostFees(db, current.tenantId, current.listingId));
+  const delivery = await provider.sendMessage({
+    toPhoneNumber: command.payload.toPhoneNumber,
+    ...message,
+    channelAddress: command.payload.channelAddress,
+    commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId },
+  });
+  const deliveredAt = new Date().toISOString();
+  await db.execute("UPDATE homes_match_alerts SET status = 'delivered', provider_reference_hash = $1, delivered_at = $2, updated_at = $3 WHERE id = $4 AND status = 'pending'", [sha256(delivery.providerMessageId), deliveredAt, deliveredAt, command.payload.alertId]);
+  await connectionEvent(db, { tenantId: command.tenantId ?? current.tenantId, subjectType: "alert", subjectId: command.payload.alertId, actorId: "homes-worker", eventType: "match_alert_delivered", sourceEventId: command.id, traceId: command.traceId, metadata: { delivered: true }, now: deliveredAt });
+  return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
+}
+
+export async function queueHomesListerConsentNotification(db: AppDatabase, input: {
+  tenantId: string; matchId: string; interestId: string; listerParticipantId: string; routeId: string;
+  channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string;
+}): Promise<string> {
+  const phone = await participantPhone(db, input.tenantId, input.listerParticipantId);
+  const queued = await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
+    tenantId: input.tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+    aggregateType: "homes_match", aggregateId: input.matchId, payload: { kind: "lister_consent", matchId: input.matchId, interestId: input.interestId,
+      listerParticipantId: input.listerParticipantId, routeId: input.routeId, channelAddress: { ...input.channelAddress, routeId: input.routeId }, toPhoneNumber: phone },
+    idempotencyKey: `homes-lister-consent:${input.interestId}`, orderingSequence: 0, provider: "meta", traceId: input.traceId,
+  });
+  return queued.command.id;
+}
+
+export async function queueHomesIntroductionNotifications(db: AppDatabase, input: {
+  tenantId: string; introductionId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; traceId: string;
+}): Promise<string[]> {
+  const introduction = await db.queryOne<{ match_id: string; seeker_participant_id: string; lister_participant_id: string }>("SELECT match_id, seeker_participant_id, lister_participant_id FROM homes_introductions WHERE id = $1 AND tenant_id = $2", [input.introductionId, input.tenantId]);
+  if (!introduction) throw new Error("Homes introduction is unavailable.");
+  const seekerPhone = await participantPhone(db, input.tenantId, introduction.seeker_participant_id);
+  const listerPhone = await participantPhone(db, input.tenantId, introduction.lister_participant_id);
+  const commands: string[] = [];
+  for (const recipient of [{ id: introduction.seeker_participant_id, phone: seekerPhone, other: listerPhone }, { id: introduction.lister_participant_id, phone: listerPhone, other: seekerPhone }]) {
+    const queued = await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
+      tenantId: input.tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+      aggregateType: "homes_match", aggregateId: introduction.match_id, payload: { kind: "introduction", introductionId: input.introductionId,
+        recipientParticipantId: recipient.id, otherPhoneNumber: recipient.other, routeId: input.routeId,
+        channelAddress: { ...input.channelAddress, routeId: input.routeId }, toPhoneNumber: recipient.phone },
+      idempotencyKey: `homes-introduction:${input.introductionId}:${recipient.id}`, orderingSequence: 1, provider: "meta", traceId: input.traceId,
+    });
+    commands.push(queued.command.id);
+  }
+  return commands;
+}
+
+export async function declineHomesMatch(db: AppDatabase, input: { tenantId: string; matchId: string; seekerParticipantId: string; sourceEventId: string; traceId: string; now?: string }): Promise<void> {
+  const now = input.now ?? new Date().toISOString();
+  const changed = await db.execute("UPDATE homes_matches SET status = 'declined', updated_at = $1 WHERE id = $2 AND tenant_id = $3 AND seeker_participant_id = $4 AND status = 'eligible'", [now, input.matchId, input.tenantId, input.seekerParticipantId]);
+  if (Number(changed.changes) !== 1) throw new Error("Homes match is not available to decline.");
+  await connectionEvent(db, { tenantId: input.tenantId, subjectType: "match", subjectId: input.matchId, actorId: input.seekerParticipantId, eventType: "match_declined", sourceEventId: input.sourceEventId, traceId: input.traceId, metadata: {}, now });
+}
+
+export async function declineHomesIntroduction(db: AppDatabase, input: { tenantId: string; matchId: string; listerParticipantId: string; sourceEventId: string; traceId: string; now?: string }): Promise<void> {
+  await db.transaction(async (transaction) => {
+    const now = input.now ?? new Date().toISOString();
+    await transaction.queryOne("SELECT id FROM homes_interests WHERE tenant_id = $1 AND match_id = $2 FOR UPDATE", [input.tenantId, input.matchId]);
+    const changed = await transaction.execute("UPDATE homes_matches SET status = 'declined', updated_at = $1 WHERE id = $2 AND tenant_id = $3 AND lister_participant_id = $4 AND status = 'interested'", [now, input.matchId, input.tenantId, input.listerParticipantId]);
+    if (Number(changed.changes) !== 1) throw new Error("Homes introduction is not available to decline.");
+    await transaction.execute("UPDATE homes_interests SET status = 'declined', updated_at = $1 WHERE tenant_id = $2 AND match_id = $3 AND status = 'expressed'", [now, input.tenantId, input.matchId]);
+    await connectionEvent(transaction, { tenantId: input.tenantId, subjectType: "match", subjectId: input.matchId, actorId: input.listerParticipantId, eventType: "introduction_declined", sourceEventId: input.sourceEventId, traceId: input.traceId, metadata: {}, now });
+  });
+}
+
+export async function withdrawHomesInterest(db: AppDatabase, input: { tenantId: string; interestId: string; seekerParticipantId: string; sourceEventId: string; traceId: string; now?: string }): Promise<void> {
+  await db.transaction(async (transaction) => {
+    const now = input.now ?? new Date().toISOString();
+    const interest = await transaction.queryOne<{ match_id: string; status: string }>("SELECT match_id, status FROM homes_interests WHERE id = $1 AND tenant_id = $2 AND seeker_participant_id = $3 FOR UPDATE", [input.interestId, input.tenantId, input.seekerParticipantId]);
+    if (!interest || !["review", "expressed"].includes(interest.status)) throw new Error("Homes interest is not available to withdraw.");
+    const introduction = await transaction.queryOne("SELECT id FROM homes_introductions WHERE tenant_id = $1 AND match_id = $2", [input.tenantId, interest.match_id]);
+    if (introduction) throw new Error("An introduced Homes interest cannot be withdrawn.");
+    await transaction.execute("UPDATE homes_interests SET status = 'withdrawn', updated_at = $1 WHERE id = $2 AND tenant_id = $3", [now, input.interestId, input.tenantId]);
+    await transaction.execute("UPDATE homes_matches SET status = 'declined', updated_at = $1 WHERE id = $2 AND tenant_id = $3 AND status IN ('eligible','interested')", [now, interest.match_id, input.tenantId]);
+    await connectionEvent(transaction, { tenantId: input.tenantId, subjectType: "interest", subjectId: input.interestId, actorId: input.seekerParticipantId, eventType: "interest_withdrawn", sourceEventId: input.sourceEventId, traceId: input.traceId, metadata: {}, now });
+  });
+}
+
+export async function stageHomesInterest(db: AppDatabase, input: {
+  tenantId: string; matchId: string; seekerParticipantId: string; actorId: string; conversationIdentity: string; sourceEventId: string; traceId: string; expiresAt: string; now?: string;
+}): Promise<{ interestId: string; summary: string; token: string }> {
+  const now = input.now ?? new Date().toISOString();
+  const match = await currentMatchEligibility(db, input.matchId, now);
+  if (!match || match.seekerParticipantId !== input.seekerParticipantId || match.status !== "eligible") throw new Error("Homes interest requires a current eligible match owned by this searcher.");
+  const reviewDigest = sha256([match.id, match.listingId, match.listingVersion, match.subscriptionId, match.subscriptionVersion, match.eligibilityDigest, input.seekerParticipantId].join(":"));
+  let interest = await db.queryOne<{ id: string }>("SELECT id FROM homes_interests WHERE tenant_id = $1 AND match_id = $2 AND seeker_participant_id = $3", [input.tenantId, match.id, input.seekerParticipantId]);
+  if (!interest) {
+    interest = { id: randomUUID() };
+    await db.execute(`INSERT INTO homes_interests (id, tenant_id, match_id, listing_id, listing_version, subscription_id, subscription_version, seeker_participant_id, status, review_digest, created_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'review', $9, $10, $11)`, [interest.id, input.tenantId, match.id, match.listingId, match.listingVersion, match.subscriptionId, match.subscriptionVersion, input.seekerParticipantId, reviewDigest, now, now]);
+  }
+  const summary = `Request an introduction for this ${match.reasons.join(", ")} match. Your contact is shared only if the person moving out also consents.`;
+  const open = await findOpenDomainConfirmation(db, INTEREST_CONFIRMATION, { tenantId: input.tenantId, actorId: input.actorId, subjectId: interest.id, sessionId: input.conversationIdentity, actionType: "express_interest" });
+  if (open && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { interestId: interest.id, summary: open.confirmation.displayedSummary, token: open.token };
+  const confirmation = await createDomainConfirmation(db, INTEREST_CONFIRMATION, {
+    tenantId: input.tenantId, actionType: "express_interest", actorId: input.actorId, subjectType: "homes_interest", subjectId: interest.id,
+    sessionId: input.conversationIdentity, payload: { matchId: match.id, listingId: match.listingId, listingVersion: match.listingVersion, subscriptionId: match.subscriptionId, subscriptionVersion: match.subscriptionVersion, seekerParticipantId: input.seekerParticipantId, eligibilityDigest: match.eligibilityDigest },
+    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-interest:${interest.id}:${reviewDigest}`, now,
+  });
+  return { interestId: interest.id, summary, token: confirmation.token };
+}
+
+export async function confirmHomesInterest(db: AppDatabase, input: {
+  tenantId: string; interestId: string; seekerParticipantId: string; actorId: string; conversationIdentity: string; token: string; confirmationEventId: string; traceId: string; now?: string;
+}): Promise<{ interestId: string; matchId: string; listerParticipantId: string }> {
+  return await db.transaction(async (transaction) => {
+    await transaction.queryOne<{ status: string; match_id: string }>("SELECT status, match_id FROM homes_interests WHERE id = $1 AND tenant_id = $2 FOR UPDATE", [input.interestId, input.tenantId]);
+    const now = input.now ?? new Date().toISOString();
+    const confirmation = await claimDomainConfirmation(transaction, INTEREST_CONFIRMATION, { tenantId: input.tenantId, token: input.token, actorId: input.actorId, subjectId: input.interestId, sessionId: input.conversationIdentity, confirmationEventId: input.confirmationEventId, now });
+    const match = await currentMatchEligibility(transaction, confirmation.payload.matchId, now);
+    if (!match || match.status !== "eligible" || match.seekerParticipantId !== input.seekerParticipantId || match.listingVersion !== confirmation.payload.listingVersion || match.subscriptionVersion !== confirmation.payload.subscriptionVersion || match.eligibilityDigest !== confirmation.payload.eligibilityDigest) throw new Error("Homes match changed after interest review.");
+    const changed = await transaction.execute("UPDATE homes_interests SET status = 'expressed', expressed_at = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4 AND status = 'review' AND seeker_participant_id = $5", [now, now, input.interestId, input.tenantId, input.seekerParticipantId]);
+    if (Number(changed.changes) !== 1) throw new Error("Homes interest is no longer open.");
+    await transaction.execute("UPDATE homes_matches SET status = 'interested', updated_at = $1 WHERE id = $2 AND status = 'eligible'", [now, match.id]);
+    await transaction.execute(`INSERT INTO homes_introduction_consents (id, tenant_id, match_id, interest_id, participant_id, party, status, match_digest, consented_at, source_event_id, created_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5, 'seeker', 'consented', $6, $7, $8, $9, $10) ON CONFLICT (tenant_id, match_id, party) DO NOTHING`, [randomUUID(), input.tenantId, match.id, input.interestId, input.seekerParticipantId, match.eligibilityDigest, now, input.confirmationEventId, now, now]);
+    await completeDomainConfirmation(transaction, INTEREST_CONFIRMATION, { tenantId: input.tenantId, id: confirmation.id, result: { interestId: input.interestId, status: "expressed" }, now });
+    await connectionEvent(transaction, { tenantId: input.tenantId, subjectType: "interest", subjectId: input.interestId, actorId: input.actorId, eventType: "interest_expressed", sourceEventId: input.confirmationEventId, traceId: input.traceId, metadata: { currentMatch: true }, now });
+    return { interestId: input.interestId, matchId: match.id, listerParticipantId: match.listerParticipantId };
+  });
+}
+
+export async function stageHomesListerConsent(db: AppDatabase, input: {
+  tenantId: string; matchId: string; interestId: string; listerParticipantId: string; actorId: string; conversationIdentity: string; expiresAt: string; now?: string;
+}): Promise<{ summary: string; token: string }> {
+  const now = input.now ?? new Date().toISOString();
+  const match = await getMatch(db, input.matchId);
+  const interest = await db.queryOne<{ status: string }>("SELECT status FROM homes_interests WHERE id = $1 AND tenant_id = $2 AND match_id = $3", [input.interestId, input.tenantId, match.id]);
+  if (!interest || interest.status !== "expressed" || match.status !== "interested" || match.listerParticipantId !== input.listerParticipantId || !(await currentMatchEligibility(db, match.id, now, true))) throw new Error("Homes introduction consent requires a current expressed interest for this lister.");
+  const summary = `A qualified searcher asked to connect about your listing. Share both WhatsApp numbers with each other? The workflow ends after introduction.`;
+  const open = await findOpenDomainConfirmation(db, CONSENT_CONFIRMATION, { tenantId: input.tenantId, actorId: input.actorId, subjectId: input.interestId, sessionId: input.conversationIdentity, actionType: "consent_introduction" });
+  if (open && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { summary: open.confirmation.displayedSummary, token: open.token };
+  const confirmation = await createDomainConfirmation(db, CONSENT_CONFIRMATION, {
+    tenantId: input.tenantId, actionType: "consent_introduction", actorId: input.actorId, subjectType: "homes_interest", subjectId: input.interestId,
+    sessionId: input.conversationIdentity, payload: { matchId: match.id, interestId: input.interestId, listingId: match.listingId, listingVersion: match.listingVersion, listerParticipantId: input.listerParticipantId, eligibilityDigest: match.eligibilityDigest },
+    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-lister-consent:${input.interestId}:${match.eligibilityDigest}`, now,
+  });
+  return { summary, token: confirmation.token };
+}
+
+export async function confirmHomesListerConsent(db: AppDatabase, input: {
+  tenantId: string; matchId: string; interestId: string; listerParticipantId: string; actorId: string; conversationIdentity: string; token: string; confirmationEventId: string; traceId: string; now?: string;
+}): Promise<{ introductionId: string; seekerPhone: string; listerPhone: string }> {
+  return await db.transaction(async (transaction) => {
+    const interestState = await transaction.queryOne<{ status: string; match_id: string }>("SELECT status, match_id FROM homes_interests WHERE id = $1 AND tenant_id = $2 FOR UPDATE", [input.interestId, input.tenantId]);
+    const now = input.now ?? new Date().toISOString();
+    const confirmation = await claimDomainConfirmation(transaction, CONSENT_CONFIRMATION, { tenantId: input.tenantId, token: input.token, actorId: input.actorId, subjectId: input.interestId, sessionId: input.conversationIdentity, confirmationEventId: input.confirmationEventId, now });
+    if (!interestState || interestState.status !== "expressed" || interestState.match_id !== input.matchId) throw new Error("Homes interest is no longer open.");
+    const match = await currentMatchEligibility(transaction, input.matchId, now, true);
+    if (!match || match.status !== "interested" || match.id !== confirmation.payload.matchId || match.listingVersion !== confirmation.payload.listingVersion || match.eligibilityDigest !== confirmation.payload.eligibilityDigest || match.listerParticipantId !== input.listerParticipantId) throw new Error("Homes match changed before introduction consent.");
+    const seekerConsent = await transaction.queryOne<{ status: string }>("SELECT status FROM homes_introduction_consents WHERE tenant_id = $1 AND match_id = $2 AND party = 'seeker'", [input.tenantId, match.id]);
+    if (seekerConsent?.status !== "consented") throw new Error("The searcher has not consented to this introduction.");
+    await transaction.execute(`INSERT INTO homes_introduction_consents (id, tenant_id, match_id, interest_id, participant_id, party, status, match_digest, consented_at, source_event_id, created_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5, 'lister', 'consented', $6, $7, $8, $9, $10) ON CONFLICT (tenant_id, match_id, party) DO NOTHING`, [randomUUID(), input.tenantId, match.id, input.interestId, input.listerParticipantId, match.eligibilityDigest, now, input.confirmationEventId, now, now]);
+    const introductionDigest = sha256([input.tenantId, match.id, input.interestId, match.seekerParticipantId, match.listerParticipantId, match.eligibilityDigest].join(":"));
+    let introduction = await transaction.queryOne<{ id: string }>("SELECT id FROM homes_introductions WHERE tenant_id = $1 AND match_id = $2", [input.tenantId, match.id]);
+    if (!introduction) {
+      introduction = { id: randomUUID() };
+      await transaction.execute(`INSERT INTO homes_introductions (id, tenant_id, match_id, interest_id, listing_id, subscription_id, seeker_participant_id, lister_participant_id, status, introduction_digest, introduced_at, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'introduced', $9, $10, $11)`, [introduction.id, input.tenantId, match.id, input.interestId, match.listingId, match.subscriptionId, match.seekerParticipantId, match.listerParticipantId, introductionDigest, now, now]);
+      await transaction.execute("UPDATE homes_matches SET status = 'introduced', updated_at = $1 WHERE id = $2", [now, match.id]);
+    }
+    await completeDomainConfirmation(transaction, CONSENT_CONFIRMATION, { tenantId: input.tenantId, id: confirmation.id, result: { introductionId: introduction.id, status: "introduced" }, now });
+    const phones = await transaction.query<{ id: string; canonical_phone: string }>("SELECT id, canonical_phone FROM homes_participants WHERE id IN ($1, $2)", [match.seekerParticipantId, match.listerParticipantId]);
+    const seekerPhone = phones.find((row) => row.id === match.seekerParticipantId)?.canonical_phone;
+    const listerPhone = phones.find((row) => row.id === match.listerParticipantId)?.canonical_phone;
+    if (!seekerPhone || !listerPhone) throw new Error("Homes introduction contacts are unavailable.");
+    await connectionEvent(transaction, { tenantId: input.tenantId, subjectType: "introduction", subjectId: introduction.id, actorId: input.actorId, eventType: "mutual_consent_introduction_created", sourceEventId: input.confirmationEventId, traceId: input.traceId, metadata: { terminalOutcome: true }, now });
+    return { introductionId: introduction.id, seekerPhone, listerPhone };
+  });
+}
+
+export async function homesMetrics(db: AppDatabase, tenantId: string): Promise<Record<string, number | null>> {
+  const scalar = async (sql: string): Promise<number | null> => {
+    const value = (await db.queryOne<{ value: string | number | null }>(sql, [tenantId]))?.value;
+    return value === null || value === undefined ? null : Number(value);
+  };
+  return {
+    listingsWithCanonicalCoordinates: await scalar("SELECT COUNT(*) AS value FROM homes_listings WHERE tenant_id = $1 AND latitude IS NOT NULL AND longitude IS NOT NULL"),
+    listingsWithExteriorMedia: await scalar("SELECT COUNT(DISTINCT listing_id) AS value FROM homes_listing_media WHERE tenant_id = $1 AND classification IN ('exterior','surroundings') AND status = 'approved'"),
+    qualifiedMatches: await scalar("SELECT COUNT(*) AS value FROM homes_matches WHERE tenant_id = $1"),
+    deliveredAlerts: await scalar("SELECT COUNT(*) AS value FROM homes_match_alerts WHERE tenant_id = $1 AND status = 'delivered'"),
+    interests: await scalar("SELECT COUNT(*) AS value FROM homes_interests WHERE tenant_id = $1 AND status = 'expressed'"),
+    introductions: await scalar("SELECT COUNT(*) AS value FROM homes_introductions WHERE tenant_id = $1"),
+    notificationOptOuts: await scalar("SELECT COUNT(*) AS value FROM homes_search_events WHERE tenant_id = $1 AND event_type IN ('search_paused','search_deleted','search_expired')"),
+    abuseReports: await scalar("SELECT COUNT(*) AS value FROM homes_listing_reports WHERE tenant_id = $1"),
+    listingCompletionSecondsAverage: await scalar("SELECT AVG(EXTRACT(EPOCH FROM (published_at::timestamptz - created_at::timestamptz))) AS value FROM homes_listings WHERE tenant_id = $1 AND published_at IS NOT NULL"),
+    publicationToFirstInterestSecondsAverage: await scalar(`SELECT AVG(EXTRACT(EPOCH FROM (first_interest.expressed_at::timestamptz - listings.published_at::timestamptz))) AS value
+      FROM homes_listings listings JOIN LATERAL (
+        SELECT MIN(interests.expressed_at) AS expressed_at FROM homes_interests interests WHERE interests.tenant_id = listings.tenant_id AND interests.listing_id = listings.id AND interests.expressed_at IS NOT NULL
+      ) first_interest ON first_interest.expressed_at IS NOT NULL WHERE listings.tenant_id = $1 AND listings.published_at IS NOT NULL`),
+    qualifiedMatchRate: await scalar("SELECT CASE WHEN COUNT(DISTINCT subscription_id) = 0 THEN 0 ELSE COUNT(*)::numeric / COUNT(DISTINCT subscription_id) END AS value FROM homes_matches WHERE tenant_id = $1"),
+    alertToInterestRate: await scalar(`SELECT CASE WHEN delivered.value = 0 THEN 0 ELSE interested.value::numeric / delivered.value END AS value FROM
+      (SELECT COUNT(*) AS value FROM homes_match_alerts WHERE tenant_id = $1 AND status = 'delivered') delivered,
+      (SELECT COUNT(*) AS value FROM homes_interests WHERE tenant_id = $1 AND status = 'expressed') interested`),
+    introductionRate: await scalar(`SELECT CASE WHEN interested.value = 0 THEN 0 ELSE introduced.value::numeric / interested.value END AS value FROM
+      (SELECT COUNT(*) AS value FROM homes_interests WHERE tenant_id = $1 AND status = 'expressed') interested,
+      (SELECT COUNT(*) AS value FROM homes_introductions WHERE tenant_id = $1) introduced`),
+    duplicateOrAbuseRate: await scalar(`SELECT CASE WHEN listings.value = 0 THEN 0 ELSE reports.value::numeric / listings.value END AS value FROM
+      (SELECT COUNT(*) AS value FROM homes_listings WHERE tenant_id = $1) listings,
+      (SELECT COUNT(*) AS value FROM homes_listing_reports WHERE tenant_id = $1) reports`),
+    notificationOptOutRate: await scalar(`SELECT CASE WHEN activated.value = 0 THEN 0 ELSE opted_out.value::numeric / activated.value END AS value FROM
+      (SELECT COUNT(*) AS value FROM homes_search_events WHERE tenant_id = $1 AND event_type = 'search_activated') activated,
+      (SELECT COUNT(*) AS value FROM homes_search_events WHERE tenant_id = $1 AND event_type IN ('search_paused','search_deleted','search_expired')) opted_out`),
+  };
+}
+
+async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCostFee[], search: SearchRow, now: string): Promise<{ eligible: boolean; reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string }> {
+  const annualRent = Number(listing.rent_minor_units ?? 0) * (listing.rent_period === "monthly" ? 12 : 1);
+  const annualMaximum = search.max_rent_minor_units === null ? undefined : Number(search.max_rent_minor_units) * (search.max_rent_period === "monthly" ? 12 : 1);
+  const costs = homesCostBreakdown(costListing(listing), fees);
+  const annualTotal = search.fee_treatment === "rent_plus_disclosed_fees" ? costs.annualRentPlusFeesMinorUnits ?? annualRent : annualRent;
+  const reject = { eligible: false, reasons: [], annualTotal };
+  if(search.hard_requirements) return reject; // Unconfirmed extra must-haves need staff sourcing, never silent weakening.
+  if (search.fee_treatment === "rent_plus_disclosed_fees" && costs.annualRentPlusFeesMinorUnits === undefined) return reject;
+  if (!listing.rent_period || !Number.isSafeInteger(annualTotal) || annualTotal <= 0 || !sameApartmentType(listing.apartment_type, search.apartment_type)) return reject;
+  if (annualMaximum !== undefined && (!search.max_rent_period || !Number.isSafeInteger(annualMaximum) || annualTotal > annualMaximum)) return reject;
+  if (search.max_upfront_minor_units !== null && (!costs.complete || costs.knownUpfrontMinorUnits > Number(search.max_upfront_minor_units))) return reject;
+  if (annualMaximum === undefined && search.max_upfront_minor_units === null) return reject;
+  const availableBy = search.move_in_end ?? search.move_in_start;
+  if (!listing.availability_date || !availableBy || listing.availability_date > availableBy) return { eligible: false, reasons: [], annualTotal };
+  let distanceKm: number | undefined;
+  if (search.reference_latitude !== null && search.reference_longitude !== null && listing.latitude !== null && listing.longitude !== null) {
+    distanceKm = haversine(Number(listing.latitude), Number(listing.longitude), Number(search.reference_latitude), Number(search.reference_longitude));
+    if (search.max_distance_km !== null && distanceKm > Number(search.max_distance_km)) return { eligible: false, reasons: [], annualTotal, distanceKm };
+  } else if (!sameArea(listing.area_label, search.area_label)) return { eligible: false, reasons: [], annualTotal };
+  let travelEvidenceId: string | undefined;
+  if (search.desired_travel_minutes !== null) {
+    const evidence = await db.queryOne<{ id: string; duration_minutes: number }>(`SELECT id, duration_minutes FROM homes_travel_evidence WHERE tenant_id = $1 AND listing_id = $2 AND subscription_id = $3 AND travel_mode = $4 AND fresh_until > $5 AND observed_at >= $6 AND observed_at >= $7 ORDER BY observed_at DESC, id DESC LIMIT 1`, [search.tenant_id, listing.id, search.id, search.travel_mode, now, search.updated_at, listing.updated_at]);
+    if (!evidence || evidence.duration_minutes > search.desired_travel_minutes) return { eligible: false, reasons: [], annualTotal, distanceKm };
+    travelEvidenceId = evidence.id;
+  }
+  return { eligible: true, annualTotal, distanceKm, travelEvidenceId, reasons: ["apartment type", ...(annualMaximum !== undefined ? [search.fee_treatment === "rent_plus_disclosed_fees" ? "annual rent and disclosed fees limit" : "rent limit"] : []), ...(search.max_upfront_minor_units !== null ? ["upfront cash limit"] : []), "availability", ...(distanceKm !== undefined ? ["straight-line distance"] : ["area"]), ...(travelEvidenceId ? ["fresh provider travel evidence"] : [])] };
+}
+
+async function upsertMatch(db: AppDatabase, listing: ListingRow, search: SearchRow, decision: { reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string }, now: string): Promise<HomesMatch> {
+  const digest = sha256(JSON.stringify({ listingId: listing.id, listingVersion: listing.version, subscriptionId: search.id, subscriptionVersion: search.version, annualTotal: decision.annualTotal, distanceKm: decision.distanceKm, travelEvidenceId: decision.travelEvidenceId, reasons: decision.reasons }));
+  let row = await db.queryOne<MatchRow>("SELECT * FROM homes_matches WHERE tenant_id = $1 AND listing_id = $2 AND listing_version = $3 AND subscription_id = $4 AND subscription_version = $5", [listing.tenant_id, listing.id, listing.version, search.id, search.version]);
+  if (!row) {
+    const id = randomUUID();
+    await db.execute(`INSERT INTO homes_matches (id, tenant_id, listing_id, listing_version, subscription_id, subscription_version, seeker_participant_id, lister_participant_id, status, eligibility_digest, reason_json, annual_total_minor_units, distance_km, distance_evidence_type, travel_evidence_id, created_at, updated_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'eligible',$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT DO NOTHING`, [id, listing.tenant_id, listing.id, listing.version, search.id, search.version, search.participant_id, listing.owner_participant_id, digest, JSON.stringify(decision.reasons), decision.annualTotal, decision.distanceKm ?? null, decision.distanceKm !== undefined ? "great_circle" : null, decision.travelEvidenceId ?? null, now, now]);
+    row = await db.queryOne<MatchRow>("SELECT * FROM homes_matches WHERE tenant_id = $1 AND listing_id = $2 AND listing_version = $3 AND subscription_id = $4 AND subscription_version = $5", [listing.tenant_id, listing.id, listing.version, search.id, search.version]);
+  }
+  if (!row) throw new Error("Homes match creation did not converge.");
+  return mapMatch(row);
+}
+
+// The paid urgency benefits are a rollout. Off means the alert path behaves
+// exactly as it did before passes existed: no wait, standard queue order.
+// The owning services receive the validated RuntimeEnv flag from their entry
+// points. There is deliberately no process.env fallback: a `.env` value is not
+// process.env, and a split would silently drop the paid benefit and the wait.
+function homesUrgencyAccessRolloutEnabled(explicit?: boolean): boolean {
+  return explicit === true;
+}
+
+async function queueMatchAlert(db: AppDatabase, match: HomesMatch, search: SearchRow, input: { tenantId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string; urgencyAccessEnabled?: boolean }, now: string): Promise<boolean> {
+  const phone = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [search.participant_id, input.tenantId]);
+  if (!phone) return false;
+  const idempotencyKey = `homes-match-alert:${match.id}:${match.eligibilityDigest}`;
+  let alert = await db.queryOne<{ id: string; outbox_command_id: string | null }>("SELECT id, outbox_command_id FROM homes_match_alerts WHERE idempotency_key = $1", [idempotencyKey]);
+  if (alert?.outbox_command_id) return false;
+  if (!alert) {
+    alert = { id: randomUUID(), outbox_command_id: null };
+    await db.execute(`INSERT INTO homes_match_alerts (id, tenant_id, match_id, recipient_participant_id, route_id, conversation_identity, eligibility_digest, status, idempotency_key, created_at, updated_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10) ON CONFLICT DO NOTHING`, [alert.id, input.tenantId, match.id, search.participant_id, input.routeId, search.conversation_identity, match.eligibilityDigest, idempotencyKey, now, now]);
+    alert = await db.queryOne<{ id: string; outbox_command_id: string | null }>("SELECT id, outbox_command_id FROM homes_match_alerts WHERE idempotency_key = $1", [idempotencyKey]);
+  }
+  if (!alert || alert.outbox_command_id) return false;
+  const plan = homesUrgencyAccessRolloutEnabled(input.urgencyAccessEnabled)
+    ? await homesAccessAlertDeliveryPlan(db, { tenantId: input.tenantId, participantId: search.participant_id, listedAt: now, now })
+    : undefined;
+  const queued = await enqueueOutboxCommand<HomesMatchAlertCommandPayload>(db, {
+    tenantId: input.tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+    aggregateType: "homes_subscription", aggregateId: search.id, payload: { alertId: alert.id, matchId: match.id, routeId: input.routeId, channelAddress: { ...input.channelAddress, routeId: input.routeId }, toPhoneNumber: phone.canonical_phone },
+    idempotencyKey, orderingSequence: 0, priority: plan?.priority ?? 100, notBefore: plan?.deliverAfter ?? now, now, provider: "meta", traceId: input.traceId,
+  });
+  await db.execute("UPDATE homes_match_alerts SET outbox_command_id = $1, updated_at = $2 WHERE id = $3 AND outbox_command_id IS NULL", [queued.command.id, now, alert.id]);
+  await connectionEvent(db, { tenantId: input.tenantId, subjectType: "alert", subjectId: alert.id, actorId: "homes-matcher", eventType: "match_alert_queued", sourceEventId: input.sourceEventId, traceId: input.traceId, metadata: { relevant: true }, now });
+  return true;
+}
+
+export async function currentMatchEligibility(db: AppDatabase, matchId: string, now: string, allowInterested = false): Promise<HomesMatch | undefined> {
+  const row = await db.queryOne<MatchRow & { listing_status: string; listing_expires_at: string | null; search_status: string; consent: boolean; search_expires_at: string | null }>(`SELECT m.*, l.status AS listing_status, l.expires_at AS listing_expires_at, s.status AS search_status, s.notification_consent AS consent, s.expires_at AS search_expires_at
+    FROM homes_matches m JOIN homes_listings l ON l.id = m.listing_id JOIN homes_search_subscriptions s ON s.id = m.subscription_id WHERE m.id = $1`, [matchId]);
+  if (!row || row.listing_status !== "published" || row.listing_expires_at && row.listing_expires_at <= now || row.search_status !== "active" || !row.consent || row.search_expires_at && row.search_expires_at <= now || row.listing_version !== (await db.queryOne<{ version: number }>("SELECT version FROM homes_listings WHERE id = $1", [row.listing_id]))?.version || row.subscription_version !== (await db.queryOne<{ version: number }>("SELECT version FROM homes_search_subscriptions WHERE id = $1", [row.subscription_id]))?.version || (!allowInterested && row.status !== "eligible") || (allowInterested && !["eligible", "interested"].includes(row.status))) return undefined;
+  return mapMatch(row);
+}
+async function getMatch(db: AppDatabase, id: string): Promise<HomesMatch> { const row = await db.queryOne<MatchRow>("SELECT * FROM homes_matches WHERE id = $1", [id]); if (!row) throw new Error("Homes match was not found."); return mapMatch(row); }
+function matchAlertMessage(match: HomesMatch, listing: MatchAlertListing, fees: HomesCostFee[]): Pick<WhatsAppOutboundMessage, "messageType" | "body" | "interactive"> {
+  const distance = match.distanceKm !== undefined ? ` It is ${match.distanceKm.toFixed(1)} km straight-line from your private reference.` : "";
+  const rent = listing.rent_minor_units && listing.rent_period ? `${formatNaira(Number(listing.rent_minor_units))} ${listing.rent_period}` : "Ask before connecting";
+  const costs = homesCostBreakdown(costListing(listing), fees);
+  const body = [
+    "One apartment matches your search.",
+    "",
+    `${listing.apartment_type ?? "Apartment"} • ${publicHomesAreaLabel(listing.area_label) ?? "Area shared privately"}`,
+    `Rent: ${rent}`,
+    ...costs.lines,
+    `Upfront: ${formatNaira(costs.knownUpfrontMinorUnits)} ${costs.complete ? "total (supplier-reported)" : "known subtotal; total incomplete"}`,
+    "Confirm the terms before paying.",
+    `Available: ${listing.availability_date ?? "Ask before connecting"}`,
+    `Why it matches: ${match.reasons.join(", ")}.${distance}`,
+    "",
+    "Address and contacts stay private until mutual consent. Travel time needs fresh provider evidence and is never guaranteed.",
+  ].join("\n");
+  if (body.length > 1024) throw new Error("Homes match card exceeds the safe WhatsApp message size.");
+  return { messageType: "interactive", body, interactive: { type: "button", body, buttons: [{ id: `homes:interest:${match.id}`, title: "I'm interested" }, { id: `homes:decline:${match.id}`, title: "Not for me" }] } };
+}
+function costListing(listing: Pick<ListingRow, "rent_minor_units" | "rent_period" | "rent_periods_due_upfront" | "fees_confirmed">) {
+  return { rentMinorUnits: listing.rent_minor_units === null ? undefined : Number(listing.rent_minor_units), rentPeriod: listing.rent_period ?? undefined,
+    rentPeriodsDueUpfront: listing.rent_periods_due_upfront ?? undefined, feesConfirmed: listing.fees_confirmed };
+}
+async function matchCostFees(db: AppDatabase, tenantId: string, listingId: string): Promise<HomesCostFee[]> {
+  const rows = await db.query<{ label: string; amount_minor_units: string | number; cadence: HomesCostFee["cadence"]; due_timing: HomesCostFee["dueTiming"]; refundable: boolean | null; upfront_periods: number | null; source_event_id: string }>(
+    "SELECT label, amount_minor_units, cadence, due_timing, refundable, upfront_periods, source_event_id FROM homes_listing_fees WHERE tenant_id = $1 AND listing_id = $2 ORDER BY label, id", [tenantId, listingId]);
+  return rows.map((fee) => ({ label: fee.label, amountMinorUnits: Number(fee.amount_minor_units), cadence: fee.cadence, dueTiming: fee.due_timing,
+    ...(fee.refundable !== null ? { refundable: fee.refundable } : {}), ...(fee.upfront_periods !== null ? { periodsDueUpfront: fee.upfront_periods } : {}), sourceEventId: fee.source_event_id }));
+}
+async function deliverListerConsentNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "lister_consent" }>>, provider: WhatsAppProvider): Promise<{ providerReference: string; response?: unknown }> {
+  const match = await currentMatchEligibility(db, command.payload.matchId, command.createdAt, true);
+  const interest = await db.queryOne<{ status: string }>("SELECT status FROM homes_interests WHERE id = $1 AND tenant_id = $2 AND match_id = $3 AND seeker_participant_id = $4", [command.payload.interestId, command.tenantId, command.payload.matchId, match?.seekerParticipantId ?? ""]);
+  if (!match || match.status !== "interested" || match.listerParticipantId !== command.payload.listerParticipantId || interest?.status !== "expressed") return { providerReference: `homes-consent:${command.payload.interestId}:suppressed` };
+  const body = "A qualified searcher is interested in your listing. Review whether to share both WhatsApp numbers. No contact details have been shared yet.";
+  const delivery = await provider.sendMessage({ toPhoneNumber: command.payload.toPhoneNumber, messageType: "interactive", body, interactive: { type: "button", body, buttons: [{ id: `homes:lister-consent:${match.id}:${command.payload.interestId}`, title: "Review consent" }, { id: `homes:lister-decline:${match.id}`, title: "Decline" }] }, channelAddress: command.payload.channelAddress, commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId } });
+  return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
+}
+async function deliverHomesMatchMedia(
+  db: AppDatabase,
+  command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "match_media" }>>,
+  provider: WhatsAppProvider,
+  storage: UploadStorage | undefined,
+  mediaConfig?: { baseUrl: string; secret: string },
+): Promise<{ providerReference: string; response?: unknown }> {
+  const match = await currentMatchEligibility(db, command.payload.matchId, command.createdAt, true);
+  const consent = match && await db.queryOne<{ status: string }>("SELECT status FROM homes_introduction_consents WHERE tenant_id = $1 AND match_id = $2 AND participant_id = $3 AND party = 'seeker'", [command.tenantId, match.id, command.payload.seekerParticipantId]);
+  if (!match || match.status !== "interested" || match.seekerParticipantId !== command.payload.seekerParticipantId || consent?.status !== "consented") {
+    return { providerReference: `homes-match-media:${command.payload.mediaId}:suppressed` };
+  }
+  const scope = { tenantId: command.tenantId, participantId: command.payload.seekerParticipantId };
+  const detail = await homesPropertyDetail(db, scope, match.id, true);
+  if (!storage) throw new Error("Homes match media delivery requires private storage.");
+  const env = mediaConfig ? undefined : readEnv();
+  const secret = mediaConfig?.secret ?? env?.AUTH_SESSION_SECRET;
+  if (!secret) throw new Error("Homes media secret unavailable.");
+  const config = { baseUrl: mediaConfig?.baseUrl ?? applicationUrl(env!), secret };
+  const preview = await homesMediaPreview(db, { tenantId: command.tenantId, sourceEventId: command.id, routeId: command.payload.routeId, uploadStorage: storage, mediaConfig: config }, scope, detail, command.payload.mediaId);
+  // Older queued videos and revoked media must never bypass the shared native media boundary.
+  if (!preview.message.mediaUrl || !await homesNativeMediaAllowed(db, new URL(preview.message.mediaUrl), config.secret, command.payload.toPhoneNumber, command.payload.routeId)) {
+    return { providerReference: `homes-match-media:${command.payload.mediaId}:suppressed` };
+  }
+  const delivery = await provider.sendMessage({
+    ...preview.message,
+    toPhoneNumber: command.payload.toPhoneNumber,
+    channelAddress: command.payload.channelAddress,
+    commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId },
+  });
+  return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
+}
+async function deliverIntroductionNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, provider: WhatsAppProvider): Promise<{ providerReference: string; response?: unknown }> {
+  const introduction = await db.queryOne<{ status: string; seeker_participant_id: string; lister_participant_id: string }>("SELECT status, seeker_participant_id, lister_participant_id FROM homes_introductions WHERE id = $1 AND tenant_id = $2", [command.payload.introductionId, command.tenantId]);
+  if (!introduction || introduction.status !== "introduced" || ![introduction.seeker_participant_id, introduction.lister_participant_id].includes(command.payload.recipientParticipantId)) return { providerReference: `homes-introduction:${command.payload.introductionId}:suppressed` };
+  const body = `Both people consented. You can now contact the other person on ${command.payload.otherPhoneNumber}. This introduction is Neo Homes' terminal MVP outcome; Neo has not arranged rent, inspection, escrow, or tenancy.`;
+  const delivery = await provider.sendMessage({ toPhoneNumber: command.payload.toPhoneNumber, messageType: "text", body, channelAddress: command.payload.channelAddress, commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId } });
+  return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
+}
+async function participantPhone(db: AppDatabase, tenantId: string, participantId: string): Promise<string> { const row = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [participantId, tenantId]); if (!row) throw new Error("Homes participant contact is unavailable."); return row.canonical_phone; }
+function mapMatch(row: MatchRow): HomesMatch { return { id: row.id, tenantId: row.tenant_id, listingId: row.listing_id, listingVersion: row.listing_version, subscriptionId: row.subscription_id, subscriptionVersion: row.subscription_version, seekerParticipantId: row.seeker_participant_id, listerParticipantId: row.lister_participant_id, status: row.status, eligibilityDigest: row.eligibility_digest, reasons: JSON.parse(row.reason_json) as string[], annualTotalMinorUnits: Number(row.annual_total_minor_units), ...(row.distance_km !== null ? { distanceKm: Number(row.distance_km), distanceEvidenceType: "great_circle" as const } : {}), ...(row.travel_evidence_id ? { travelEvidenceId: row.travel_evidence_id } : {}), createdAt: row.created_at, updatedAt: row.updated_at }; }
+function sameApartmentType(left: string | null, right: string | null): boolean { const normalize = (value: string | null) => (value ?? "").toLowerCase().replace(/bed(?:room)?/g, "bedroom").replace(/[^a-z0-9]+/g, " ").trim(); const a = normalize(left); const b = normalize(right); return Boolean(a && b && (a.includes(b) || b.includes(a) || a.match(/\d|one|two|three|four/)?.[0] === b.match(/\d|one|two|three|four/)?.[0])); }
+function normalizeArea(value: string | null): string { return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim(); }
+function sameArea(listingArea: string | null, searchArea: string | null): boolean {
+  const listing = normalizeArea(listingArea);
+  const search = normalizeArea(searchArea);
+  if (!listing || !search) return false;
+  if (listing === search) return true;
+  const listingParts = (listingArea ?? "").split(",").map((part) => normalizeArea(part)).filter(Boolean);
+  const searchParts = (searchArea ?? "").split(",").map((part) => normalizeArea(part)).filter(Boolean);
+  return listingParts[0] === searchParts[0] && (listingParts.length === 1 || searchParts.length === 1);
+}
+function haversine(lat1: number, lon1: number, lat2: number, lon2: number): number { const rad = Math.PI / 180; const a = Math.sin((lat2 - lat1) * rad / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin((lon2 - lon1) * rad / 2) ** 2; return Math.round(6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 1000) / 1000; }
+async function connectionEvent(db: AppDatabase, input: { tenantId: string; subjectType: "match" | "alert" | "interest" | "consent" | "introduction"; subjectId: string; actorId: string; eventType: string; sourceEventId: string; traceId: string; metadata: Record<string, unknown>; now: string }): Promise<void> { await db.execute(`INSERT INTO homes_connection_events (id,tenant_id,subject_type,subject_id,actor_id,event_type,source_event_id,trace_id,metadata_json,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`, [randomUUID(), input.tenantId, input.subjectType, input.subjectId, input.actorId, input.eventType, input.sourceEventId, input.traceId, JSON.stringify(input.metadata), input.now]); }
+function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
+function formatNaira(minorUnits: number): string { return new Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN", maximumFractionDigits: 0 }).format(minorUnits / 100); }
