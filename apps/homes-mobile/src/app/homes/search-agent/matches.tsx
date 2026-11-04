@@ -9,12 +9,15 @@ import { Alert, Button, EmptyState, Icon, IconButton, Skeleton, Text } from "@/c
 import { formatNaira } from "@/features/homes/listings/format";
 import { GenerativeScreenView, type MatchExplanationData as MatchData } from "@/features/homes/search-agent/cards";
 import { useSearchAgent } from "@/features/homes/search-agent/use-search-agent";
+import { useHomesWorkplaceComparisons } from "@/features/homes/distance-reward/query";
+import { HomesWorkplaceDistance } from "@/features/homes/distance-reward/workplace-distance";
 
 // Features 12, 14 and 15, rendered with the shipped match card.
 export default function MyMatchesScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const agent = useSearchAgent({ onNavigate: (route) => router.push(route as never) });
+  const workplaces = useHomesWorkplaceComparisons();
   const [query, setQuery] = useState("");
   const [sortDescending, setSortDescending] = useState(true);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -69,6 +72,9 @@ export default function MyMatchesScreen() {
 
       {agent.error ? <Alert message={agent.error} tone="danger" onDismiss={agent.clearError} className="mt-4" /> : null}
       {agent.notice ? <Alert message={agent.notice} onDismiss={agent.clearNotice} className="mt-4" /> : null}
+      <Button title="Compare workplace distance" variant="secondary" onPress={() => router.push("/homes/workplace-comparison" as never)} />
+      <Button title="Your mover thank-yous" variant="secondary" onPress={() => router.push("/homes/mover-thank-you" as never)} />
+      {workplaces.failure && <Alert message={workplaces.failure} tone="danger" />}
 
       <View className="mt-6 flex-row items-center gap-3">
         <View className="h-14 flex-1 flex-row items-center gap-3 rounded-xl border border-border px-4">
@@ -101,11 +107,13 @@ export default function MyMatchesScreen() {
         <View className="mt-6 gap-4">
           {matches.map((card) => {
             const data = card.data as unknown as MatchData;
+            const workplace = workplaces.comparisons.find((comparison) => comparison.matchId === data.matchId);
             const isOpen = !!expanded[card.id];
             const details = card.actions?.find((action) => action.id === "details");
             const decline = card.actions?.find((action) => action.id === "decline");
             return (
               <View key={card.id} className="rounded-lg border border-border bg-surface p-4">
+                {workplace && <HomesWorkplaceDistance comparison={workplace} />}
                 <View className="flex-row gap-4">
                   <PhotoSlot width={120} height={150} />
                   <View className="min-w-0 flex-1">

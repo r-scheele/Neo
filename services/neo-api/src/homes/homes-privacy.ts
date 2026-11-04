@@ -18,6 +18,8 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
       [input.tenantId, input.participantId],
     );
     if (!participant) throw new Error("Homes participant was not found in this tenant.");
+    await transaction.execute("DELETE FROM homes_workplaces WHERE tenant_id=$1 AND participant_id=$2", [input.tenantId, input.participantId]);
+    await transaction.execute("DELETE FROM homes_workplace_changes WHERE tenant_id=$1 AND participant_id=$2", [input.tenantId, input.participantId]);
     const searches = await transaction.query<{ id: string; version: number; status: string }>(
       "SELECT id, version, status FROM homes_search_subscriptions WHERE tenant_id = $1 AND participant_id = $2 AND status <> 'deleted' FOR UPDATE",
       [input.tenantId, input.participantId],

@@ -93,7 +93,7 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
     }
     // Signed provider callbacks are not app sessions; their handler verifies
     // the provider signature and answers 503 when no provider is configured.
-    const signedCallback = pathname === "/api/homes/access-passes/webhook";
+    const signedCallback = pathname === "/api/homes/access-passes/webhook" || pathname === "/api/homes/mover-rewards/provider/paystack";
     const readRawBody = async (): Promise<string> => {
       if (!pathname.startsWith("/api/homes/auth/") && !signedCallback) await requireSession();
       const bodyLimit = /^\/api\/homes\/listings\/draft\/[^/]+\/media$/.test(pathname) ? 28 * 1024 * 1024

@@ -30,6 +30,7 @@ export default function StaffHubScreen() {
     { allowed: data.capability.canManageInspections, icon: "personCheck" as const, title: "Inspection operations", subtitle: "Inspector approvals, visit times and waiting requests", path: "/homes/staff-operations/inspections", count: pendingInspections },
     { allowed: data.capability.canReviewAbuseReports, icon: "shield" as const, title: "Abuse review", subtitle: "Reports by severity", path: "/homes/staff-operations/abuse", count: openReports },
     { allowed: data.capability.canManageAccessPasses, icon: "ticket" as const, title: "Access passes", subtitle: "Grant and revoke passes", path: "/homes/staff-operations/passes", count: undefined },
+    { allowed: data.capability.canViewAuditHistory, icon: "history" as const, title: "Mover thank-you review", subtitle: "Occupancy checks and payment review", path: "/homes/mover-review", count: undefined },
     { allowed: data.capability.canViewAuditHistory, icon: "history" as const, title: "Activity history", subtitle: "Audit history by actor, subject and action", path: "/homes/staff-operations/audit", count: undefined },
     { allowed: data.capability.canViewPerformanceDashboard, icon: "chart" as const, title: "Performance", subtitle: "Recorded numbers by date range", path: "/homes/staff-operations/performance", count: undefined },
     { allowed: data.capability.canManageLaunchControls, icon: "rocket" as const, title: "Launch controls", subtitle: "Feature flags, testers and launch checklist", path: "/homes/staff-operations/launch", count: activeTesters },

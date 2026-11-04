@@ -7,6 +7,8 @@ import type { AppDatabase } from "./db";
 import type { AppEnv, RuntimeEnv } from "./env";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
 import { HOMES_DOMAIN_MODULE } from "../homes/homes-domain";
+import { processHomesRewardPaymentInbox } from "../homes/homes-mover-payments";
+import { homesRewardEvidenceFromRecords } from "../homes/homes-mover-evidence";
 import { processHomesConversation } from "../homes/homes-conversation";
 import { homesNativeMediaAllowed, refreshHomesNativeMediaUrl } from "../homes/homes-native-media";
 import { homesReply } from "../homes/homes-replies";
@@ -640,6 +642,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
     eventContractVersion: "neo-homes-provider-events-v1",
     commandContractVersion: "neo-homes-provider-commands-v1",
     inbox: {
+      homes_mover_payment_callback: async (_database, event) => await processHomesRewardPaymentInbox(db, { inboxEventId: event.id, evidence: homesRewardEvidenceFromRecords }),
       whatsapp_status: async () => ({ ignored: true }),
       whatsapp_message: async (_database, queuedEvent) => {
         const event = queuedEvent as InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">;

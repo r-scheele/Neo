@@ -36,6 +36,12 @@
       ],
       "expo-secure-store",
       [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Allow Neo to use your location only when you choose a private workplace or destination."
+        }
+      ],
+      [
         "expo-image-picker",
         {
           "photosPermission": "Allow Neo to select apartment photos, videos and private inspection evidence.",

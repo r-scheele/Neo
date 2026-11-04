@@ -13,6 +13,8 @@ import {
 import type { HomesTravelMode } from "@/features/homes/maps-details/types";
 import { ApartmentBody } from "@/features/homes/search-flow/apartment-body";
 import { BottomBar, Card, NavBack, Notice } from "@/features/homes/search-flow/ui";
+import { HomesMatchWorkplaceDistance } from "@/features/homes/distance-reward/workplace-distance";
+import { HomesMoverThankYouEntry } from "@/features/homes/distance-reward/thank-you-entry";
 
 function messageOf(error: unknown): string {
   return error instanceof Error && error.message
@@ -101,6 +103,7 @@ export default function HomesApartmentDetailScreen() {
         ) : null}
 
         {projection ? (
+          <>
           <ApartmentBody
             detail={projection}
             mode={travelMode}
@@ -109,6 +112,11 @@ export default function HomesApartmentDetailScreen() {
             onRefreshTravel={() => void refreshTravel()}
             refreshingTravel={refreshingTravel}
           />
+          <View className="gap-4 px-5 pt-4 pb-14">
+            <HomesMatchWorkplaceDistance matchId={projection.matchId} />
+            <HomesMoverThankYouEntry matchId={projection.matchId} />
+          </View>
+          </>
         ) : detail.error ? (
           <View className="gap-4 px-5 pt-16">
             <View className="gap-2">

@@ -29,9 +29,11 @@ export async function proxyHomesRequest(request: Request, path: string): Promise
   const authorization = request.headers.get("authorization");
   const cookie = request.headers.get("cookie");
   const contentType = request.headers.get("content-type");
+  const origin = request.headers.get("origin");
   if (authorization) headers.set("authorization", authorization);
   if (cookie) headers.set("cookie", cookie);
   if (contentType) headers.set("content-type", contentType);
+  if (origin) headers.set("origin", origin);
   const platform = request.headers.get("x-roam-platform");
   if (platform) headers.set("x-roam-platform", platform);
 
@@ -70,7 +72,7 @@ export async function proxyHomesRequest(request: Request, path: string): Promise
       body,
       redirect: "manual",
     });
-    const payload = await response.text();
+    const payload = await response.arrayBuffer();
     const responseHeaders = new Headers({ "Cache-Control": "no-store" });
     const setCookie = response.headers.get("set-cookie");
     if (setCookie) responseHeaders.set("set-cookie", setCookie);

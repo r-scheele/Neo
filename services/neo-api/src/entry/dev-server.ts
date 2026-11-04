@@ -23,6 +23,8 @@ import { createInspectionTrustStaffPort, inspectionTrustFeatureHandler } from ".
 import { createHomesStaffOperationsHandler } from "../homes/mobile-staff-operations";
 import { createHomesMobileRouter } from "../homes/homes-mobile-router";
 import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes/homes-mobile-auth";
+import { homesMobileDistanceRewardHandler } from "../homes/homes-mobile-distance-reward";
+import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-payments";
 import { apiUrl, applicationUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
@@ -150,6 +152,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappProvider: homesWhatsAppProvider,
     whatsappRoute: homesRoute,
     featureHandlers: [
+      homesMobileDistanceRewardHandler({ sandboxPaymentProvider: env.APP_ENV !== "production" && env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")
+        ? createHomesRewardSandboxPaymentProvider({ secretKey: env.PAYSTACK_SECRET_KEY }) : undefined }),
       createRentalCostsHandler({ onPublishedChange: async (costDb, change) => {
         const listing = await costDb.queryOne<{ source_route_id: string }>("SELECT source_route_id FROM homes_listings WHERE tenant_id=$1 AND id=$2", [change.tenantId, change.listingId]);
         const route = listing && whatsappRoutesById.get(listing.source_route_id);
