@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
-import * as format from '../src/features/homes/search-flow/format.ts';
+import * as money from '../src/features/homes/listings/format.ts';
 import { readCreateScreen } from '../src/features/homes/search-flow/cards.ts';
 
 const criteria = { searchId: 'own-search', version: 2, apartmentType: '1 bedroom flat', areaLabel: 'Jabi', preferences: 'Close to FMC', missingFields: ['maximum rent', 'move-in date'] };
@@ -16,9 +16,11 @@ function load(path, modules) {
   vm.runInNewContext(compiled, { exports, require: name => { assert.ok(modules[name], name); return modules[name]; } });
   return exports;
 }
+const format = load('src/features/homes/search-flow/format.ts', { '../listings/format': money });
 const steps = load('src/features/homes/search-flow/create-steps.tsx', {
   'react/jsx-runtime': { jsx: element, jsxs: element }, 'react-native': components,
   '@/components/homes/handoff': components, '@/components/ui': components, './ui': components, './format': format,
+  '@/features/homes/listings/format': money,
 });
 function nodes(tree) {
   const result = [], pending = [tree];
@@ -38,7 +40,7 @@ test('capture shows the supplied budget and FMC and prefills the amount without 
 });
 
 test('both captured-budget meanings move the supplied amount to the right existing field', () => {
-  for (const [label, target] of [['Rent limit', 'maxRent'], ['Total upfront limit', 'maxUpfront']]) {
+  for (const [label, target] of [['Rent only', 'maxRent'], ['Total package', 'maxUpfront']]) {
     let values = steps.detailValuesFrom(criteria, budget);
     const tree = steps.DetailsStep({ values, onChange: patch => { values = { ...values, ...patch }; }, onSave() {}, onBack() {}, areaLabel: 'Jabi', saving: false });
     const button = nodes(tree).find(node => node.type === 'Button' && node.props.title === label);
@@ -60,6 +62,7 @@ test('Back keeps the chosen meaning and saving sends the existing budget contrac
     'react/jsx-runtime': { jsx: element, jsxs: element }, 'react-native': components, 'expo-status-bar': { StatusBar: 'StatusBar' },
     'expo-router': { useFocusEffect() {}, useLocalSearchParams: () => ({}), useRouter: () => ({ canGoBack: () => true, back() {}, push() {} }) },
     '@/components/homes/handoff': components, '@/components/ui': components,
+    '@/features/homes/listings/format': money,
     '@/features/homes/search-agent/api': { searchAgentApi: { async setCriteria(...args) { calls.push(['criteria', ...args]); return screen; }, async setBudget(...args) { calls.push(['budget', ...args]); return screen; } } },
     '@/features/homes/search-agent/use-search-agent': { useSearchAgent: () => agent },
     '@/features/homes/search-flow/cards': { readCreateScreen },
@@ -71,7 +74,7 @@ test('Back keeps the chosen meaning and saving sends the existing budget contrac
   details.onSave(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls.length, 0, 'an unresolved meaning must not save a guessed rent');
   details = render().find(node => node.type === 'DetailsStep').props;
-  const choice = nodes(steps.DetailsStep(details)).find(node => node.type === 'Button' && node.props.title === 'Rent limit');
+  const choice = nodes(steps.DetailsStep(details)).find(node => node.type === 'Button' && node.props.title === 'Rent only');
   choice.props.onPress();
   render().find(node => node.type === 'DetailsStep').props.onBack();
   assert.equal(render().find(node => node.type === 'DescribeStep').props.notice, undefined, 'do not ask an answered budget question again');

@@ -109,6 +109,8 @@ test('actual and legacy match cards distinguish annual rent, Total package and p
     'react-native': ui, 'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0 }) },
     '@/components/homes/handoff': ui, '@/components/ui': ui, '@/features/homes/listings/format': money,
     '@/features/homes/search-agent/cards': matchCards,
+    '@/features/homes/distance-reward/query': { useHomesWorkplaceComparisons: () => ({ comparisons: [], failure: null }) },
+    '@/features/homes/distance-reward/workplace-distance': { HomesWorkplaceDistance: 'HomesWorkplaceDistance' },
     '@/features/homes/search-agent/use-search-agent': { useSearchAgent: () => ({ cards: [], screen: { state: 'ready', cards: [activeCard] }, loading: false }) },
   }).default;
   const confirmed = text(Matches());

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
-import { canCancel, canDispute } from '../src/features/homes/inspection-trust/state.ts';
+import { canCancel, canDispute, inspectionDisputeReviewAlert } from '../src/features/homes/inspection-trust/state.ts';
 
 const request = {
   id: 'request-own', listingId: 'listing-connected', requesterParticipantId: 'renter-own',
@@ -38,7 +38,7 @@ function screen(file, participantId, data = request, bundle = {}) {
     '@/lib/auth/local-session': { useLocalAuth: () => ({ session: { participantId } }) },
     '@/features/homes/inspection-trust/hooks': { useInspectionRequest: () => ({ data: { request: data, slots: [slot], evidence: [], ...bundle }, refresh: async () => {}, refreshing: false }), inspectionErrorMessage: error => error.message },
     '@/features/homes/inspection-trust/provider': { useInspectionTrust: () => client },
-    '@/features/homes/inspection-trust/state': { cancellationOutcome: () => ({ feeMinorUnits: 0 }), canCancel, canDispute, formatSlotTime: value => value },
+    '@/features/homes/inspection-trust/state': { cancellationOutcome: () => ({ feeMinorUnits: 0 }), canCancel, canDispute, inspectionDisputeReviewAlert, formatSlotTime: value => value },
     '@/features/homes/inspection-trust/client': { inspectionTrustErrorMessage: (_, fallback) => fallback },
     '@/features/homes/inspection-trust/components/quote-card': { QuoteCard: 'QuoteCard' },
     '@/features/homes/inspection-trust/components/slot-picker': { SlotPicker: 'SlotPicker' },

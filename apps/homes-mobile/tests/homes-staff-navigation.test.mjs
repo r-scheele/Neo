@@ -75,7 +75,7 @@ test('an empty inspection entry opens real recovery and existing-request screens
 test('the routed staff hub offers only the tools allowed by the server capability', () => {
   const names = ['CountBadge', 'ErrorBanner', 'PageHeading', 'SkeletonRows', 'StaffGate', 'StaffRow', 'TrustIcon'];
   for (const [allowed, expected] of [
-    [['canReviewAbuseReports', 'canViewAuditHistory'], ['Abuse review', 'Activity history']],
+    [['canReviewAbuseReports', 'canViewAuditHistory'], ['Abuse review', 'Activity history', 'Mover thank-you review']],
     [['canManageInspections'], ['Inspection operations']],
     [['canManageLaunchControls'], ['Launch controls']],
     [[], []],
