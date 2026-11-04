@@ -6,7 +6,7 @@ import { View } from "react-native";
 import { searchAgentApi } from "@/features/homes/search-agent/api";
 import { useSearchAgent } from "@/features/homes/search-agent/use-search-agent";
 import { groupSearchCards, type SearchGroup } from "@/features/homes/search-flow/cards";
-import { formatRentLimit } from "@/features/homes/search-flow/format";
+import { searchBudgetRows } from "@/features/homes/search-flow/format";
 import { SearchesScreen } from "@/features/homes/search-flow/searches-screen";
 
 function messageOf(error: unknown): string {
@@ -127,7 +127,7 @@ export default function MySearchesScreen() {
           group
             ? {
                 title: `${group.criteria.apartmentType ?? "Apartment"} · ${group.criteria.areaLabel ?? "Area not set"}`,
-                rentLimit: formatRentLimit(group.budget?.maxRentMinorUnits, group.budget?.maxRentPeriod),
+                budgetRows: searchBudgetRows(group.budget),
               }
             : null
         }

@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
 
+const typeExports = {};
+const moneyExports = {};
+const compile = path => ts.transpileModule(readFileSync(new URL(path, import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+new Function('exports', compile('../src/features/homes/listings/format.ts'))(moneyExports);
+new Function('exports', 'require', compile('../src/features/homes/connections/types.ts'))(typeExports, name => {
+  assert.equal(name, '../listings/format'); return moneyExports;
+});
 import {
   consentConfirmBody,
   confirmConsentPath,
@@ -19,7 +28,7 @@ import {
   newRequestId,
   withdrawInterestPath,
 } from '../src/features/homes/connections/paths.ts';
-import {
+const {
   connectionStatusLabels,
   connectionStatusTone,
   formatAvailability,
@@ -27,7 +36,7 @@ import {
   readInterestConfirmCard,
   readMutualConsentCard,
   isExpiredReview,
-} from '../src/features/homes/connections/types.ts';
+} = typeExports;
 
 const listing = {
   matchId: 'match-1',

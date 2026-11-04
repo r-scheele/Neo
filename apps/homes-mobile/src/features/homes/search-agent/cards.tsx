@@ -1,3 +1,5 @@
+import { parseRentToMinorUnits, formatMinorUnitsForInput, formatNaira } from "@/features/homes/listings/format";
+import { searchBudgetRows } from "@/features/homes/search-flow/format";
 /**
  * Neo Homes mobile — generative card renderer.
  *
@@ -39,6 +41,7 @@ export type BudgetData = {
   unresolvedBudgetMinorUnits?: number;
   feeTreatment?: "rent_only" | "rent_plus_disclosed_fees";
   budgetQuestion?: string;
+  allowIncompleteCosts?: boolean;
 };
 
 export type AlertConsentData = {
@@ -100,9 +103,7 @@ export type InterestData = {
 
 export type CardActionHandler = (action: HomesGenerativeCardAction, payloadOverride?: Record<string, unknown>) => void;
 
-export function formatNaira(minorUnits: number): string {
-  return `₦${(minorUnits / 100).toLocaleString("en-NG", { maximumFractionDigits: 2 })}`;
-}
+export { formatNaira };
 
 function CardShell({
   title,
@@ -243,99 +244,44 @@ export function SearchCriteriaCard({
 /* Budget and fees                                                     */
 /* ------------------------------------------------------------------ */
 
-export function BudgetCard({
-  card,
-  data,
-  onAction,
-  busy,
-}: {
-  card: HomesGenerativeCard;
-  data: BudgetData;
-  onAction: CardActionHandler;
-  busy?: boolean;
-}) {
+export function BudgetCard({ card, data, onAction, busy }: { card: HomesGenerativeCard; data: BudgetData; onAction: CardActionHandler; busy?: boolean }) {
   const [editing, setEditing] = useState(false);
-  const [upfront, setUpfront] = useState(data.maxUpfrontMinorUnits ? String(data.maxUpfrontMinorUnits / 100) : "");
-  const [inputError, setInputError] = useState<string>();
-  const [amount, setAmount] = useState(data.maxRentMinorUnits ? String(data.maxRentMinorUnits / 100) : "");
+  const [basis, setBasis] = useState<"rent_only" | "rent_plus_disclosed_fees">(data.maxUpfrontMinorUnits ? "rent_plus_disclosed_fees" : data.feeTreatment ?? "rent_only");
+  const [amount, setAmount] = useState("");
   const [period, setPeriod] = useState<"monthly" | "annual">(data.maxRentPeriod ?? "annual");
-  const [fees, setFees] = useState<"rent_only" | "rent_plus_disclosed_fees">(data.feeTreatment ?? "rent_only");
-
-  const action = card.actions?.find((item) => item.action.actionType === "homes.search.set_budget");
-
+  const [allowIncomplete, setAllowIncomplete] = useState(data.allowIncompleteCosts ?? false);
+  const [inputError, setInputError] = useState<string>();
+  const [meaningChosen, setMeaningChosen] = useState(!data.unresolvedBudgetMinorUnits);
+  const action = card.actions?.find(item => item.action.actionType === "homes.search.set_budget");
+  const openEditor = () => {
+    const value = data.unresolvedBudgetMinorUnits ?? data.maxUpfrontMinorUnits ?? data.maxRentMinorUnits;
+    setAmount(formatMinorUnitsForInput(value));
+    setMeaningChosen(!data.unresolvedBudgetMinorUnits); setInputError(undefined); setEditing(true);
+  };
   const save = () => {
-    const rentText = amount.replace(/,/g, "").trim();
-    const upfrontText = upfront.replace(/,/g, "").trim();
-    const parsed = Number(rentText);
-    const upfrontValue = upfrontText ? Number(upfrontText) : undefined;
-    if (!action) return;
-    if (!/^\d+(?:\.\d{1,2})?$/.test(rentText) || !Number.isSafeInteger(Math.round(parsed * 100)) || parsed <= 0 || (upfrontValue !== undefined && (!/^\d+(?:\.\d{1,2})?$/.test(upfrontText) || !Number.isSafeInteger(Math.round(upfrontValue * 100)) || upfrontValue <= 0))) { setInputError("Enter a positive amount with up to two decimal places."); return; }
-    setInputError(undefined);
-    onAction(action, {
-      searchId: data.searchId,
-      maxRentMinorUnits: Math.round(parsed * 100),
-      maxRentPeriod: period,
-      feeTreatment: fees,
-      ...(upfrontValue !== undefined ? { maxUpfrontMinorUnits: Math.round(upfrontValue * 100) } : {}),
-    });
+    const parsed = parseRentToMinorUnits(amount);
+    if (!action || parsed === undefined) { setInputError("Budget: enter a positive Naira amount, for example 2m."); return; }
+    onAction(action, { searchId: data.searchId, feeTreatment: basis, allowIncompleteCosts: allowIncomplete,
+      ...(basis === "rent_only" ? { maxRentMinorUnits: parsed, maxRentPeriod: period } : { maxUpfrontMinorUnits: parsed }) });
     setEditing(false);
   };
-
-  return (
-    <CardShell title={card.title} subtitle={card.subtitle}>
-      <View className="gap-2">
-        <Row label="Rent limit" value={data.maxRentMinorUnits ? `${formatNaira(data.maxRentMinorUnits)} ${data.maxRentPeriod ?? ""}` : "Not set"} />
-        <Row label="Upfront cash limit" value={data.maxUpfrontMinorUnits ? formatNaira(data.maxUpfrontMinorUnits) : "Not set"} />
-        <Row
-          label="Fees"
-          value={
-            data.feeTreatment === "rent_plus_disclosed_fees"
-              ? "Rent limit includes disclosed fees"
-              : data.feeTreatment === "rent_only"
-                ? "Rent limit only; fees are separate"
-                : "Not chosen yet"
-          }
-        />
-        {data.unresolvedBudgetMinorUnits ? <Row label="Needs a meaning" value={formatNaira(data.unresolvedBudgetMinorUnits)} /> : null}
-      </View>
-
-      {data.budgetQuestion ? (
-        <Text variant="caption" tone="info">
-          {data.budgetQuestion}
-        </Text>
-      ) : null}
-
-      {editing ? (
-        <View className="gap-3">
-          <TextField label="Maximum rent (₦)" value={amount} onChangeText={setAmount} keyboardType="number-pad" placeholder="4000000" />
-          <TextField label="Maximum upfront cash (₦, optional)" value={upfront} onChangeText={setUpfront} keyboardType="number-pad" />
-          {inputError ? <Text tone="danger">{inputError}</Text> : null}
-          <SegmentedControl
-            options={[
-              { value: "monthly", label: "Monthly" },
-              { value: "annual", label: "Annual" },
-            ]}
-            value={period}
-            onChange={setPeriod}
-          />
-          <SegmentedControl
-            options={[
-              { value: "rent_only", label: "Rent only" },
-              { value: "rent_plus_disclosed_fees", label: "With fees" },
-            ]}
-            value={fees}
-            onChange={setFees}
-          />
-          <View className="flex-row gap-2">
-            <Button title="Save" size="sm" loading={busy} onPress={save} />
-            <Button title="Cancel" size="sm" variant="secondary" onPress={() => setEditing(false)} />
-          </View>
-        </View>
-      ) : (
-        <ActionRow actions={card.actions ?? []} onAction={(item) => (item.action.actionType === "homes.search.set_budget" ? setEditing(true) : onAction(item))} busy={busy} />
-      )}
-    </CardShell>
-  );
+  return <CardShell title={card.title} subtitle={card.subtitle}>
+    {searchBudgetRows(data).map(row => <Row key={row.label} label={row.label} value={row.value} />)}
+    <Text variant="footnote">The most you want to pay for rent and included move-in charges. Separately paid charges stay visible.</Text>
+    {data.unresolvedBudgetMinorUnits ? <Text>Does your {formatNaira(data.unresolvedBudgetMinorUnits)} budget mean rent only or Total package?</Text> : null}
+    {editing ? <View className="gap-3">
+      <Button title="Match using rent only" variant={basis === "rent_only" && meaningChosen ? "primary" : "secondary"} onPress={() => { setBasis("rent_only"); setMeaningChosen(true); }} />
+      <Button title="Match using Total package" variant={basis === "rent_plus_disclosed_fees" && meaningChosen ? "primary" : "secondary"} onPress={() => { setBasis("rent_plus_disclosed_fees"); setMeaningChosen(true); }} />
+      {meaningChosen ? <>
+        <TextField label={basis === "rent_only" ? "Maximum rent (₦)" : "Maximum Total package (₦)"} value={amount} onChangeText={setAmount} />
+        {basis === "rent_only" ? <SegmentedControl options={[{ value: "monthly", label: "Monthly" }, { value: "annual", label: "Annual" }]} value={period} onChange={setPeriod} /> : null}
+        <Button title={allowIncomplete ? "Selected: Allow possible matches with incomplete costs" : "Allow possible matches with incomplete costs"} variant="secondary" onPress={() => setAllowIncomplete(!allowIncomplete)} />
+        {inputError ? <Text accessibilityRole="alert" tone="danger">{inputError}</Text> : null}
+        <Button title="Save budget" loading={busy} onPress={save} />
+      </> : null}
+      <Button title="Cancel" variant="secondary" onPress={() => setEditing(false)} />
+    </View> : <ActionRow actions={card.actions ?? []} onAction={item => item.action.actionType === "homes.search.set_budget" ? openEditor() : onAction(item)} busy={busy} />}
+  </CardShell>;
 }
 
 /* ------------------------------------------------------------------ */
@@ -453,8 +399,8 @@ export function MatchExplanationCard({
     <CardShell title={card.title} subtitle={card.subtitle}>
       <View className="gap-2">
         <Row label="Area" value={data.areaLabel} />
-        <Row label="Annual cost" value={formatNaira(data.annualTotalMinorUnits)} />
-        <Row label="Upfront" value={`${formatNaira(data.knownUpfrontMinorUnits)}${data.costsComplete ? "" : " (incomplete)"}`} />
+        <Row label="Annual rent" value={formatNaira(data.annualTotalMinorUnits)} />
+        <Row label={data.costsComplete ? "Total package" : "Total package not confirmed"} value={`${formatNaira(data.knownUpfrontMinorUnits)}${data.costsComplete ? "" : " (incomplete)"}`} />
         {data.availableFrom ? <Row label="Available from" value={data.availableFrom} /> : null}
         {data.distanceKm !== undefined ? <Row label="Distance" value={`${data.distanceKm.toFixed(1)} km straight-line`} /> : null}
       </View>
@@ -502,7 +448,7 @@ export function InterestConfirmCard({
   return (
     <CardShell title={card.title} subtitle={card.subtitle}>
       <Text variant="caption" tone="muted">
-        Your contact details are shared only if the person moving out also agrees.
+        Your contact details are shared only if the person who listed this apartment also agrees.
       </Text>
       <ActionRow actions={card.actions ?? []} onAction={onAction} busy={busy} />
     </CardShell>

@@ -37,6 +37,10 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
         input.sourceEventId, input.traceId, JSON.stringify({ personalCriteriaCleared: true }), now,
       ]);
     }
+    await transaction.execute("DELETE FROM homes_rental_cost_drafts WHERE tenant_id=$1 AND owner_participant_id=$2", [input.tenantId, input.participantId]);
+    await transaction.execute(`UPDATE homes_rental_cost_reviews SET input_json=(input_json::jsonb-'originalDescription')::text,breakdown_json=(breakdown_json::jsonb-'originalDescription')::text,
+      previous_breakdown_json=CASE WHEN previous_breakdown_json IS NULL THEN NULL ELSE (previous_breakdown_json::jsonb-'originalDescription')::text END WHERE tenant_id=$1 AND owner_participant_id=$2`, [input.tenantId, input.participantId]);
+    await transaction.execute("UPDATE homes_listings SET rental_costs_json=(rental_costs_json::jsonb-'originalDescription')::text WHERE tenant_id=$1 AND owner_participant_id=$2 AND rental_costs_json IS NOT NULL", [input.tenantId, input.participantId]);
     const listings = await transaction.execute(`UPDATE homes_listings SET status = 'withdrawn', latitude = NULL, longitude = NULL,
       location_source = NULL, location_provenance_event_id = NULL, review_digest = NULL, withdrawn_at = $1,
       version = version + 1, updated_at = $2 WHERE tenant_id = $3 AND owner_participant_id = $4 AND status IN ('draft','review','published')`,

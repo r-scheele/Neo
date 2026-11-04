@@ -8,6 +8,7 @@ import {
   createOrResumeHomesSearchDraft,
   getHomesSearchOwned,
   homesSearchMissingFields,
+  searchReviewSummary,
   setHomesSearchReferenceLocation,
   stageHomesSearchAction,
   updateHomesSearch,
@@ -24,6 +25,7 @@ test("MV-04 search subscriptions are private, consented, version-bound, pausable
       sourceEventId: "search-start", traceId: "trace-search-start", now: "2026-08-03T10:00:00.000Z",
     });
     const scope = { tenantId: "neo-homes", actorId: "+2348000000061", participantId: created.participant.id, subscriptionId: created.subscription.id, conversationIdentity: "homes-primary:+2348000000061" };
+    assert.match(searchReviewSummary({ ...created.subscription, maxUpfrontMinorUnits: Number.MAX_SAFE_INTEGER }, "activate_search"), /Maximum Total package: ₦90,071,992,547,409\.91/);
     let search = await updateHomesSearch(db, {
       ...scope, expectedVersion: 1, apartmentType: "Two-bedroom flat", areaLabel: "Wuse 2, Abuja",
       maxRentMinorUnits: 4_000_000_00, maxRentPeriod: "annual", maxUpfrontMinorUnits: 450_000_000, feeTreatment: "rent_plus_disclosed_fees", moveInStart: "2026-09-01", moveInEnd: "2026-09-30",
@@ -73,7 +75,7 @@ test("MV-04 natural WhatsApp demand capture activates one consented search and r
   try {
     const started = await turn("Abeg I need 2 bedroom around Gwarinpa, nothing pass ₦4m.");
     assert.equal(started.outcome, "homes_search_clarification_needed");
-    assert.match(started.message.body ?? "", /₦4m.*rent limit.*total upfront/i);
+    assert.match(started.message.body ?? "", /₦4m.*rent limit.*Total package/i);
     const budgetResolved = await turn("Annual rent");
     assert.match(budgetResolved.message.body ?? "", /When do you need it/i);
     assert.match((await turn("Help")).message.body ?? "", /When do you need it/i);
@@ -211,7 +213,8 @@ test("Homes budgets preserve meaning, reuse unresolved cash, and allow a total-o
       { max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: 300_000_000, unresolved_budget_minor_units: null });
     const reviewed = await turn("Notify me");
     assert.equal(reviewed.outcome, "homes_search_review_ready");
-    assert.match(reviewed.message.body ?? "", /Maximum rent: not specified/);
+    assert.match(reviewed.message.body ?? "", /Maximum Total package: ₦3,000,000/);
+    assert.doesNotMatch(reviewed.message.body ?? "", /Maximum rent/);
     const token = reviewed.message.interactive?.type === "button" ? reviewed.message.interactive.buttons[0]!.id : "";
     const correction = await turn("My entire budget is ₦2.8m");
     assert.equal(correction.outcome, "homes_search_review_ready");

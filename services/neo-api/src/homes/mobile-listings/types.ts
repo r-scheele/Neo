@@ -1,3 +1,4 @@
+import type { RentalCostBreakdown } from "../homes-rental-costs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { AppDatabase } from "../../shared/db";
@@ -64,7 +65,7 @@ export class HomesListingsError extends Error {
   }
 }
 
-export type HomesListerRole = "moving_out" | "agent";
+export type HomesListerRole = "moving_out" | "landlord" | "agent";
 
 export type HomesListingDraftStepId =
   | "role"
@@ -124,6 +125,7 @@ export type HomesMobileListingOwnerView = {
   currency?: "NGN";
   rentPeriod?: "monthly" | "annual";
   rentPeriodsDueUpfront?: number;
+  rentalCosts?: RentalCostBreakdown;
   feesConfirmed: boolean;
   availabilityDate?: string;
   areaLabel?: string;
@@ -156,6 +158,7 @@ export type HomesMobileListingPublicView = {
   currency?: "NGN";
   rentPeriod?: "monthly" | "annual";
   rentPeriodsDueUpfront?: number;
+  rentalCosts?: RentalCostBreakdown;
   feesConfirmed: boolean;
   availabilityDate?: string;
   areaLabel?: string;

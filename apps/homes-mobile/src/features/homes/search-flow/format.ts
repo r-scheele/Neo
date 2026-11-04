@@ -6,14 +6,26 @@
  * screens, so those strings live here once.
  */
 
+import { formatMinorUnitsForInput, formatNaira as formatListingNaira } from "../listings/format";
+import type { BudgetData } from "../search-agent/cards";
+
 export function formatNaira(minorUnits: number | null | undefined): string {
-  if (minorUnits === null || minorUnits === undefined || !Number.isFinite(minorUnits)) return "Not set";
-  return `\u20a6${(minorUnits / 100).toLocaleString("en-NG", { maximumFractionDigits: 2 })}`;
+  if (minorUnits === null || minorUnits === undefined || !Number.isSafeInteger(minorUnits) || minorUnits < 0) return "Not set";
+  return formatListingNaira(minorUnits);
 }
 
 export function formatNairaInput(minorUnits: number | null | undefined): string {
   if (minorUnits === null || minorUnits === undefined || !Number.isFinite(minorUnits)) return "";
-  return String(minorUnits / 100);
+  return formatMinorUnitsForInput(minorUnits);
+}
+
+export function searchBudgetRows(budget?: BudgetData): { label: string; value: string }[] {
+  if (budget?.unresolvedBudgetMinorUnits) return [{ label: "Captured budget", value: `${formatNaira(budget.unresolvedBudgetMinorUnits)}, meaning to confirm` }];
+  const rows = [];
+  const packageLimit = budget?.maxUpfrontMinorUnits ?? (budget?.feeTreatment === "rent_plus_disclosed_fees" ? budget.maxRentMinorUnits : undefined);
+  if (packageLimit) rows.push({ label: "Maximum Total package", value: formatNaira(packageLimit) });
+  if (budget?.maxRentMinorUnits && budget.feeTreatment !== "rent_plus_disclosed_fees") rows.push({ label: "Maximum rent", value: formatRentLimit(budget.maxRentMinorUnits, budget.maxRentPeriod) });
+  return rows.length ? rows : [{ label: "Budget", value: "Not set" }];
 }
 
 export function formatDateShort(value: string | null | undefined): string | null {

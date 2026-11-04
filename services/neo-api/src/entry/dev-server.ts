@@ -13,7 +13,9 @@ import { createHomesSearchAgentHandler } from "../homes/mobile-search-agent";
 import { homesMobileMapsDetailsHandler } from "../homes/mobile-maps-details/handler";
 import { homesRefreshSearchTravelEvidence } from "../homes/mobile-maps-details/distance";
 import { homesMapsProviders } from "../homes/mobile-maps-details/providers/instance";
-import { evaluateHomesSearchMatches } from "../homes/homes-matching";
+import { evaluateHomesSearchMatches, evaluateHomesListingMatches, queueHomesRentalCostChangeNotifications } from "../homes/homes-matching";
+import { RentalCostError } from "../homes/homes-rental-costs";
+import { createRentalCostsHandler } from "../homes/homes-rental-costs-mobile";
 import { createHomesListingsRouteHandler } from "../homes/mobile-listings";
 import { handleHomesMobileConnectionsRoute } from "../homes/mobile-connections";
 import { handleHomesMobileAccessPassRoute } from "../homes/mobile-access-passes";
@@ -148,6 +150,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappProvider: homesWhatsAppProvider,
     whatsappRoute: homesRoute,
     featureHandlers: [
+      createRentalCostsHandler({ onPublishedChange: async (costDb, change) => {
+        const listing = await costDb.queryOne<{ source_route_id: string }>("SELECT source_route_id FROM homes_listings WHERE tenant_id=$1 AND id=$2", [change.tenantId, change.listingId]);
+        const route = listing && whatsappRoutesById.get(listing.source_route_id);
+        if (!env.HOMES_MATCHING_ENABLED || !route?.enabled || route.domain !== "homes" || route.tenantId !== change.tenantId || route.environment !== env.APP_ENV) throw new RentalCostError("Costs", "The Homes channel must be configured before published costs can change.", 503);
+        const sourceEventId = `rental-cost-change:${change.listingId}:v${change.listingVersion}`;
+        const input = { tenantId: change.tenantId, listingId: change.listingId, listingVersion: change.listingVersion, routeId: route.routeId, channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId }, sourceEventId, traceId: sourceEventId };
+        await queueHomesRentalCostChangeNotifications(costDb, input);
+        await evaluateHomesListingMatches(costDb, { ...input, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false });
+      } }),
       handleHomesMobileConnectionsRoute,
       createHomesListingsRouteHandler({ storage: uploadStorage }),
       homesMobileMapsDetailsHandler,

@@ -1,3 +1,5 @@
+import type { RentalCostBreakdown, MoverThankYouDisplay } from "../rental-costs/types";
+import { formatNaira } from "../listings/format";
 /**
  * Typed contracts for the Neo Homes interest and introductions screens.
  *
@@ -26,6 +28,8 @@ export type HomesConnectionListingSummary = {
   rentPeriod: "monthly" | "annual" | null;
   availabilityDate: string | null;
   reasons: string[];
+  rentalCosts?: RentalCostBreakdown;
+  moverThankYou?: MoverThankYouDisplay;
   upfront: { knownMinorUnits: number; complete: boolean; unknowns: string[]; lines: string[] };
 };
 
@@ -137,9 +141,9 @@ export function connectionStatusTone(status: HomesConnectionRequestStatus): "pri
 /** A rent amount the way the app writes it. */
 export function formatRent(minorUnits: number | null, period: "monthly" | "annual" | null): string {
   if (minorUnits === null) return "Rent not confirmed";
-  const amount = `₦${(minorUnits / 100).toLocaleString("en-NG", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+  const amount = formatNaira(minorUnits);
   if (!period) return amount;
-  return `${amount} ${period === "monthly" ? "monthly" : "annual"}`;
+  return `${amount} ${period === "monthly" ? "a month" : "a year"}`;
 }
 
 /** The date a home becomes available, or a plain fallback. */

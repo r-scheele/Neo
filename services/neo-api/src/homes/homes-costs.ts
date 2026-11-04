@@ -1,3 +1,12 @@
+import type { RentalCostBreakdown } from "./homes-rental-costs";
+
+export function rentalBudgetLimits(input: { maxRentMinorUnits?: number; maxUpfrontMinorUnits?: number; feeTreatment?: "rent_only" | "rent_plus_disclosed_fees" }) {
+  return {
+    packageMaximum: input.maxUpfrontMinorUnits ?? (input.feeTreatment === "rent_plus_disclosed_fees" ? input.maxRentMinorUnits : undefined),
+    rentMaximum: input.feeTreatment === "rent_plus_disclosed_fees" ? undefined : input.maxRentMinorUnits,
+  };
+}
+
 export type HomesCostFee = {
   label: string;
   amountMinorUnits: number;
@@ -9,27 +18,33 @@ export type HomesCostFee = {
 };
 
 export function homesCostBreakdown(
-  listing: { rentMinorUnits?: number; rentPeriod?: "monthly" | "annual"; rentPeriodsDueUpfront?: number; feesConfirmed: boolean },
+  listing: { rentMinorUnits?: number; rentPeriod?: "monthly" | "annual"; rentPeriodsDueUpfront?: number; feesConfirmed: boolean; rentalCosts?: RentalCostBreakdown },
   fees: HomesCostFee[],
-): { knownUpfrontMinorUnits: number; complete: boolean; lines: string[]; unknowns: string[]; annualRentPlusFeesMinorUnits?: number; rentUpfront?: { amountMinorUnits: number; periods: number; period: 'monthly' | 'annual' }; fees: HomesCostFee[] } {
+): { knownUpfrontMinorUnits: number; complete: boolean; lines: string[]; unknowns: string[]; annualRentPlusFeesMinorUnits?: number; rentUpfront?: { amountMinorUnits: number; periods: number; period: 'monthly' | 'annual' }; fees: HomesCostFee[]; rentalCosts?: RentalCostBreakdown } {
+  if (listing.rentalCosts) {
+    const cost = publicRentalCostBreakdown(listing.rentalCosts);
+    return { knownUpfrontMinorUnits: cost.calculatedTotalPackageMinorUnits, complete: cost.complete, lines: rentalCostLines(cost), unknowns: cost.unknowns,
+      ...(cost.complete ? { annualRentPlusFeesMinorUnits: cost.totalPackageMinorUnits } : {}),
+      rentUpfront: { amountMinorUnits: cost.rentTotalMinorUnits, periods: cost.rentPeriods, period: cost.rentPeriod }, fees: [], rentalCosts: cost };
+  }
   const lines: string[] = ["Costs are supplier-reported:"];
   const unknowns: string[] = [];
   let knownUpfrontMinorUnits = 0;
   if (listing.rentMinorUnits && listing.rentPeriod && listing.rentPeriodsDueUpfront) {
     const rentDue = listing.rentMinorUnits * listing.rentPeriodsDueUpfront;
-    if (!Number.isSafeInteger(rentDue)) throw new Error("Homes upfront rent exceeds safe minor units.");
+    if (!Number.isSafeInteger(rentDue)) throw new Error("Homes included rent exceeds safe minor units.");
     knownUpfrontMinorUnits = rentDue;
-    lines.push(`Rent due upfront: ${formatNaira(rentDue)} (${listing.rentPeriodsDueUpfront} ${listing.rentPeriod === "monthly" ? "month" : "year"}${listing.rentPeriodsDueUpfront === 1 ? "" : "s"})`);
-  } else { unknowns.push("rent periods due upfront"); lines.push("Rent due upfront: unknown"); }
+    lines.push(`Rent: ${formatNaira(rentDue)} (${listing.rentPeriodsDueUpfront} ${listing.rentPeriod === "monthly" ? "month" : "year"}${listing.rentPeriodsDueUpfront === 1 ? "" : "s"})`);
+  } else { unknowns.push("rent payment period"); lines.push("Rent: not yet confirmed"); }
   for (const fee of fees) {
     if (!Number.isSafeInteger(fee.amountMinorUnits) || fee.amountMinorUnits < 0) throw new Error("Homes fee exceeds safe minor units.");
     const refund = fee.refundable === undefined ? "refundability unknown" : fee.refundable ? "refundable" : "non-refundable";
-    lines.push(`${fee.label}: ${formatNaira(fee.amountMinorUnits)} (${fee.cadence.replace("_", " ")}, ${fee.dueTiming === "unknown" ? "due time unknown" : `due ${fee.dueTiming}`}, ${refund}${fee.dueTiming === "upfront" && fee.cadence !== "one_time" ? `, upfront periods ${fee.periodsDueUpfront || "unknown"}` : ""})`);
+    lines.push(`${fee.label}: ${formatNaira(fee.amountMinorUnits)} (${fee.cadence.replace("_", " ")}, ${fee.dueTiming === "upfront" ? "included in Total package" : fee.dueTiming === "later" ? "paid separately, due later" : "payment timing not yet confirmed"}, ${refund}${fee.dueTiming === "upfront" && fee.cadence !== "one_time" ? `, payment periods ${fee.periodsDueUpfront || "not yet confirmed"}` : ""})`);
     if (fee.dueTiming === "upfront") {
       const periods = fee.cadence === "one_time" ? 1 : fee.periodsDueUpfront;
-      if (periods === undefined || periods === 0 || fee.cadence === "unknown") unknowns.push(`${fee.label} periods due upfront`);
+      if (periods === undefined || periods === 0 || fee.cadence === "unknown") unknowns.push(`${fee.label} payment periods`);
       else knownUpfrontMinorUnits += fee.amountMinorUnits * periods;
-      if (!Number.isSafeInteger(knownUpfrontMinorUnits)) throw new Error("Homes upfront cost exceeds safe minor units.");
+      if (!Number.isSafeInteger(knownUpfrontMinorUnits)) throw new Error("Homes Total package exceeds safe minor units.");
     } else if (fee.dueTiming === "unknown") unknowns.push(`${fee.label} due time`);
     if (fee.cadence === "unknown") unknowns.push(`${fee.label} cadence`);
   }
@@ -41,20 +56,39 @@ export function homesCostBreakdown(
 }
 
 export function homesCostDescription(cost: ReturnType<typeof homesCostBreakdown>, full = true): string {
+  if (cost.rentalCosts) return rentalCostLines(cost.rentalCosts, full).join(full ? "\n\n" : " ");
   const rent = cost.rentUpfront;
-  const lines = [rent ? `The supplier says you'll need ${formatNaira(rent.amountMinorUnits)} upfront for ${rent.periods} ${rent.period === 'monthly' ? 'month' : 'year'}${rent.periods === 1 ? '' : 's'} of rent.` : "The supplier hasn't confirmed the rent due upfront."];
+  const lines = [rent ? `Rent is ${formatNaira(rent.amountMinorUnits)} for ${rent.periods} ${rent.period === 'monthly' ? 'month' : 'year'}${rent.periods === 1 ? '' : 's'}.` : "Rent payment period is not yet confirmed."];
   if (full) for (const fee of cost.fees) {
     const cadence = fee.cadence === 'one_time' ? 'a one-time charge' : fee.cadence === 'monthly' ? 'charged each month' : fee.cadence === 'annual' ? 'charged each year' : "charged on a schedule the supplier hasn't confirmed";
-    const due = fee.dueTiming === 'upfront' ? 'due upfront' : fee.dueTiming === 'later' ? 'due later' : 'the due date is unconfirmed';
+    const due = fee.dueTiming === 'upfront' ? 'included in Total package' : fee.dueTiming === 'later' ? 'paid separately, due later' : 'payment timing not yet confirmed';
     const refund = fee.refundable === undefined ? "We don't yet know if it's refundable." : fee.refundable ? "It's refundable." : "It isn't refundable.";
-    lines.push(`${fee.label} costs ${formatNaira(fee.amountMinorUnits)}. It's ${cadence}; ${due}. ${refund}${fee.dueTiming === 'upfront' && fee.cadence !== 'one_time' ? fee.periodsDueUpfront ? ` You'll pay for ${fee.periodsDueUpfront} periods upfront.` : ' The number of periods due upfront is unconfirmed.' : ''}`);
+    lines.push(`${fee.label}: ${formatNaira(fee.amountMinorUnits)}. ${cadence}; ${due}. ${refund}${fee.dueTiming === 'upfront' && fee.cadence !== 'one_time' ? fee.periodsDueUpfront ? ` Payment covers ${fee.periodsDueUpfront} periods.` : ' Payment periods are not yet confirmed.' : ''}`);
   }
-  lines.push(cost.complete ? `The total upfront cost is ${formatNaira(cost.knownUpfrontMinorUnits)}.` : `The known upfront cost is ${formatNaira(cost.knownUpfrontMinorUnits)} so far. This is incomplete: we still need to confirm ${cost.unknowns.join(', ')}.`);
-  if (full && cost.annualRentPlusFeesMinorUnits !== undefined && (!cost.complete || cost.annualRentPlusFeesMinorUnits !== cost.knownUpfrontMinorUnits)) lines.push(`For comparison, one year of rent plus the disclosed fees comes to ${formatNaira(cost.annualRentPlusFeesMinorUnits)}.`);
+  lines.push(cost.complete ? `Total package: ${formatNaira(cost.knownUpfrontMinorUnits)}.` : `Total package not confirmed. Known charges: ${formatNaira(cost.knownUpfrontMinorUnits)}. Lister to confirm: ${cost.unknowns.join(', ')}.`);
   return lines.join(full ? '\n\n' : ' ');
+}
+
+export function rentalCostLines(cost: RentalCostBreakdown, full = true): string[] {
+  const lines = [cost.complete ? `Total package: ${formatNaira(cost.totalPackageMinorUnits!)}` : "Total package not confirmed", `Rent: ${formatNaira(cost.rentTotalMinorUnits)} (${cost.rentPeriods} ${cost.rentPeriod === "annual" ? "year" : "month"}${cost.rentPeriods === 1 ? "" : "s"})`];
+  if (full) for (const charge of cost.charges) {
+    const calculation = charge.percentageBasisPoints !== undefined ? `, ${charge.percentageBasisPoints / 100}% of ${formatNaira(charge.calculationBaseMinorUnits!)}` : "";
+    const state = charge.inclusion === "included" ? "included in Total package" : charge.inclusion === "separate" ? "paid separately" : "inclusion not yet confirmed";
+    const refund = charge.refundable === undefined ? "refundability not yet confirmed" : charge.refundable ? "refundable" : "non-refundable";
+    lines.push(`${charge.label}${calculation}: ${charge.amountMinorUnits === undefined ? "not yet confirmed" : formatNaira(charge.amountMinorUnits)} (${state}; ${charge.paymentTiming ?? "payment timing not yet confirmed"}; ${refund})`);
+  }
+  if (cost.unknowns.length) lines.push(`Lister to confirm: ${cost.unknowns.join("; ")}`);
+  if (full) lines.push(`Calculated Total package: ${formatNaira(cost.calculatedTotalPackageMinorUnits)}`, `Entered Total package: ${cost.enteredTotalPackageMinorUnits === undefined ? "not yet confirmed" : formatNaira(cost.enteredTotalPackageMinorUnits)}`);
+  return lines;
 }
 
 export function formatNaira(minorUnits: number): string {
   if (!Number.isSafeInteger(minorUnits) || minorUnits < 0) throw new Error("Homes amount exceeds safe minor units.");
-  return `₦${(minorUnits / 100).toLocaleString("en-NG", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+  const amount = BigInt(minorUnits); const fraction = amount % 100n;
+  return `₦${(amount / 100n).toLocaleString("en-NG")}${fraction ? `.${String(fraction).padStart(2, "0").replace(/0$/, "")}` : ""}`;
+}
+
+export function publicRentalCostBreakdown(cost: RentalCostBreakdown): RentalCostBreakdown {
+  const { originalDescription: _privateDescription, ...publicCosts } = cost;
+  return publicCosts;
 }

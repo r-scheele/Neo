@@ -1,0 +1,108 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { createOrResumeHomesListingDraft, homesListingReviewSummary } from "../src/homes/homes-listings";
+import { calculateRentalCosts, confirmRentalCostReview, extractRentalCosts, listRentalFeeTypes, parseRentalAmount, stageRentalCostReview, type RentalCostsInput } from "../src/homes/homes-rental-costs";
+import { homesCostBreakdown, rentalCostLines } from "../src/homes/homes-costs";
+
+const description = "A spacious and standard one bedroom apartment available for rent in 6th Avenue Gwarinpa.\nRent is 3m\nService charge is 100k\nA/L is 25%\nInspection fee is 15K\n\nTotal package is 3,850,000";
+test("Naira amounts use exact minor units and reject ambiguous or unsafe input", () => {
+  for (const value of ["3m", "3M", "3 million", "₦3m"]) assert.equal(parseRentalAmount(value), 300_000_000);
+  for (const value of ["100k", "100K", "100,000", "₦100,000"]) assert.equal(parseRentalAmount(value), 10_000_000);
+  for (const value of ["3,850,000", "₦3,850,000"]) assert.equal(parseRentalAmount(value), 385_000_000);
+  assert.equal(parseRentalAmount("1.23m"), 123_000_000);
+  assert.equal(parseRentalAmount("90071992547409.91"), Number.MAX_SAFE_INTEGER);
+  for (const value of ["-3m", "3m or 4m", "3.000m", "100,00", "3m negotiable", "Infinity", "NaN", "1e6", "90071992547409.92", "25%", "3m per year"]) assert.throws(() => parseRentalAmount(value));
+  assert.throws(() => parseRentalAmount("0", "Rent", false));
+});
+
+test("Gwarinpa extraction, fee policies, review, recalculation, ownership and retry persist in Postgres", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const policies = await listRentalFeeTypes(db);
+    assert.equal(policies.length, 7);
+    const extracted = extractRentalCosts(description, policies);
+    const feeOnly = extractRentalCosts("Service charge is 100k", policies);
+    for (const field of ["rent", "rentPeriod", "rentPeriods", "enteredTotalPackage", "otherChargesConfirmed"]) assert.equal(field in feeOnly.input, false, `Fee-only extraction cannot invent ${field}`);
+    assert.equal(extracted.apartmentType, "one bedroom");
+    assert.equal(extracted.areaLabel, "6th Avenue, Gwarinpa");
+    assert.equal(extracted.publicAreaLabel, "Gwarinpa");
+    assert.equal(extracted.originalDescription, description);
+    assert.equal(extracted.input.rent, "3m");
+    assert.equal(extracted.input.enteredTotalPackage, "3,850,000");
+    assert.equal(extracted.clarification, undefined);
+    assert.equal(extracted.input.charges!.length, 3);
+    const input: RentalCostsInput = { ...extracted.input, rentPeriod: "annual", rentPeriods: 1, otherChargesConfirmed: true } as RentalCostsInput;
+    const costs = calculateRentalCosts(input, policies);
+    assert.equal(costs.rentMinorUnits, 300_000_000);
+    assert.equal(costs.charges[1]!.percentageBasisPoints, 2500);
+    assert.equal(costs.charges[1]!.calculationBaseMinorUnits, 300_000_000);
+    assert.equal(costs.charges[1]!.amountMinorUnits, 75_000_000);
+    assert.equal(costs.charges[2]!.amountMinorUnits, 1_500_000);
+    assert.equal(costs.charges[2]!.inclusion, "separate");
+    assert.equal(costs.charges[2]!.paymentTiming, "Before inspection");
+    assert.equal(costs.totalPackageMinorUnits, 385_000_000);
+    assert.match(rentalCostLines(costs).join("\n"), /Inspection fee: ₦15,000 \(paid separately; Before inspection/);
+    const included = structuredClone(input); included.charges[2]!.inclusion = "included"; included.enteredTotalPackage = "3,865,000";
+    assert.equal(calculateRentalCosts(included, policies).totalPackageMinorUnits, 386_500_000);
+    const fixed = structuredClone(input); fixed.charges[1] = { ...fixed.charges[1]!, percentage: undefined, calculationBase: undefined, amount: "750k" };
+    assert.equal(calculateRentalCosts(fixed, policies).totalPackageMinorUnits, 385_000_000);
+    for (const total of ["3m", "4m"]) {
+      const mismatch = calculateRentalCosts({ ...input, enteredTotalPackage: total }, policies);
+      assert.equal(mismatch.totalPackageMinorUnits, undefined);
+      assert.equal(mismatch.errors[0]!.message, "Your included charges add up to ₦3,850,000. Review the Total package before publishing.");
+      assert.equal(mismatch.enteredTotalPackageMinorUnits, parseRentalAmount(total));
+    }
+    const unknown = structuredClone(input); unknown.charges[0]!.amount = "";
+    const incomplete = calculateRentalCosts(unknown, policies);
+    assert.equal(incomplete.complete, false); assert.equal(incomplete.charges[0]!.amountMinorUnits, undefined);
+    assert.equal(incomplete.totalPackageMinorUnits, undefined); assert.ok(incomplete.unknowns.some((s) => s.includes("Service charge: amount")));
+    assert.match(rentalCostLines(incomplete)[0]!, /Total package not confirmed/);
+    for (const percentage of ["0%", "101%", "-25%", "25 percent or 30%", "25.123%"])
+      assert.throws(() => calculateRentalCosts({ ...input, charges: [{ ...input.charges[1]!, percentage }] }, policies));
+    const custom = { feeTypeId: "other", feePolicyVersion: 1, amount: "10k", inclusion: "separate" as const, paymentStage: "recurring", refundable: false, customName: "Estate waste collection", explanation: "Estate waste collection for the first month" };
+    assert.equal(calculateRentalCosts({ ...input, charges: [...input.charges, custom] }, policies).totalPackageMinorUnits, 385_000_000);
+    assert.throws(() => calculateRentalCosts({ ...input, charges: [{ ...custom, explanation: "" }] }, policies));
+    assert.throws(() => calculateRentalCosts({ ...input, charges: [{ ...custom, inclusion: "included" }] }, policies), /due later/);
+    assert.throws(() => calculateRentalCosts({ ...input, charges: [{ ...input.charges[1]!, calculationBase: "unknown" }] }, policies.map(p => ({ ...p, percentageBases: ["unknown"] }))), /allowed percentage/);
+    assert.throws(() => calculateRentalCosts(input, policies.map((p) => p.id === "agreement" ? { ...p, active: false } : p)));
+    const ambiguous = extractRentalCosts(description.replace("100k", "100k or 150k"), policies);
+    assert.equal(ambiguous.input.rent, "3m"); assert.equal(ambiguous.input.charges!.length, 3);
+    assert.throws(() => calculateRentalCosts({...ambiguous.input,rentPeriod:"annual",rentPeriods:1,otherChargesConfirmed:true} as RentalCostsInput,policies), /Service charge/);
+    const ambiguousRent = extractRentalCosts(description.replace("3m\n", "3m per year or 4m monthly\n"), policies);
+    assert.equal(ambiguousRent.clarification?.field,"rent");
+    assert.equal(ambiguousRent.input.rent,"3m per year or 4m monthly");
+    assert.equal(ambiguous.clarification?.field, "Service charge");
+    const created = await createOrResumeHomesListingDraft(db, { tenantId: "neo", actorId: "+2348000000071", phoneNumber: "+2348000000071", conversationIdentity: "homes-primary:+2348000000071", sourceRouteId: "homes-primary", sourceEventId: "rental-start", traceId: "rental-start" });
+    const scope = { tenantId: "neo", actorId: created.participant.id, ownerParticipantId: created.participant.id, listingId: created.listing.id, conversationIdentity: created.listing.conversationIdentity };
+    const maximumCosts = calculateRentalCosts({ rent: "90071992547409.91", rentPeriod: "annual", rentPeriods: 1, charges: [], otherChargesConfirmed: true, enteredTotalPackage: "90071992547409.91" }, policies);
+    const maximumSummary = homesListingReviewSummary({ ...created.listing, apartmentType: "one bedroom", areaLabel: "Gwarinpa", availabilityDate: "2026-09-01", rentMinorUnits: Number.MAX_SAFE_INTEGER, rentPeriod: "annual", rentPeriodsDueUpfront: 1, feesConfirmed: true, rentalCosts: maximumCosts }, [], []);
+    assert.match(maximumSummary, /Rent: ₦90,071,992,547,409\.91/);
+    assert.doesNotMatch(maximumSummary, /₦90,071,992,547,409\.90/);
+    const review = await stageRentalCostReview(db, { ...scope, expectedVersion: created.listing.version, requestKey: "cost-review-1", costs: input });
+    assert.equal((await stageRentalCostReview(db, { ...scope, expectedVersion: created.listing.version, requestKey: "cost-review-1", costs: input })).id, review.id);
+    await assert.rejects(stageRentalCostReview(db, { ...scope, expectedVersion: created.listing.version, requestKey: "cost-review-1", costs: { ...input, rent: "4m" } }), /different costs/);
+    await assert.rejects(confirmRentalCostReview(db, { ...scope, ownerParticipantId: "other-person", reviewId: review.id, digest: review.digest, confirmed: true }), /not available/);
+    await assert.rejects(confirmRentalCostReview(db, { ...scope, reviewId: review.id, digest: review.digest, confirmed: false }), /complete itemised/);
+    const confirmed = await confirmRentalCostReview(db, { ...scope, reviewId: review.id, digest: review.digest, confirmed: true });
+    assert.equal(confirmed.confirmedListingVersion, 2);
+    assert.equal((await confirmRentalCostReview(db, { ...scope, reviewId: review.id, digest: review.digest, confirmed: true })).confirmedListingVersion, 2);
+    const row = await db.queryOne("SELECT rental_costs_json,version FROM homes_listings WHERE id=$1", [scope.listingId]);
+    assert.equal(row!.version, 2); assert.equal(JSON.parse(String(row!.rental_costs_json)).originalDescription, description);
+    const changed = { ...input, rent: "4m", enteredTotalPackage: "5.1m" };
+    const changedReview = await stageRentalCostReview(db, { ...scope, expectedVersion: 2, requestKey: "cost-review-2", costs: changed });
+    assert.equal(changedReview.previous!.totalPackageMinorUnits, 385_000_000);
+    assert.equal(changedReview.breakdown.charges[1]!.amountMinorUnits, 100_000_000);
+    assert.equal(changedReview.breakdown.totalPackageMinorUnits, 510_000_000);
+    assert.equal(JSON.parse(String((await db.queryOne("SELECT rental_costs_json FROM homes_listings WHERE id=$1", [scope.listingId]))!.rental_costs_json)).totalPackageMinorUnits, 385_000_000);
+    const badReview = await stageRentalCostReview(db, { ...scope, expectedVersion: 2, requestKey: "bad-total", costs: { ...input, enteredTotalPackage: "3m" } });
+    await assert.rejects(confirmRentalCostReview(db, { ...scope, reviewId: badReview.id, digest: badReview.digest, confirmed: true }), /included charges add up/);
+    await confirmRentalCostReview(db, { ...scope, reviewId: changedReview.id, digest: changedReview.digest, confirmed: true });
+    await assert.rejects(confirmRentalCostReview(db, { ...scope, reviewId: badReview.id, digest: badReview.digest, confirmed: true }), /Listing changed/);
+    const preserved = await db.queryOne("SELECT breakdown_json FROM homes_rental_cost_reviews WHERE id=$1", [review.id]);
+    assert.equal(JSON.parse(String(preserved!.breakdown_json)).totalPackageMinorUnits, 385_000_000);
+    const modern = homesCostBreakdown({ feesConfirmed: true, rentalCosts: costs }, []);
+    assert.equal(modern.knownUpfrontMinorUnits, 385_000_000); assert.equal(modern.complete, true);
+  } finally { await db.close(); }
+});

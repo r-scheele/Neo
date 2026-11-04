@@ -1,3 +1,4 @@
+import { ListingCosts } from "@/features/homes/rental-costs/cost-breakdown";
 import { StatusBar } from "expo-status-bar";
 import { useRouter } from "expo-router";
 import { useState } from "react";
@@ -192,6 +193,8 @@ export function PublishedView({ listingId }: { listingId?: string }) {
             {availabilitySentence(listing.availabilityDate)}
           </Text>
         </View>
+
+        <View className="mt-5 gap-4 px-5"><ListingCosts listingId={listing.id} /><FlowButton title="Review changed costs" variant="secondary" onPress={() => router.push(`/homes/listings/setup-3?listing=${listing.id}` as never)} /></View>
 
         <View className="mt-5 px-5">
           <ListGroup>

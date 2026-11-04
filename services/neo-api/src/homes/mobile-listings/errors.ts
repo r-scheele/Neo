@@ -37,6 +37,9 @@ export function mapHomesListingsError(error: unknown): HomesListingsError {
   if (/is incomplete/i.test(message)) {
     return new HomesListingsError("incomplete_listing", message.replace(/^Homes listing /, "Your listing "), 422);
   }
+  if (/^Review the complete rental costs/.test(message)) {
+    return new HomesListingsError("invalid_request", message, 400);
+  }
   if (/must be a supported private photo|Homes media must be between|content does not match|extension does not match|too large/i.test(message)) {
     return new HomesListingsError("upload_denied", message.replace(/^Homes /, "That "), 415);
   }

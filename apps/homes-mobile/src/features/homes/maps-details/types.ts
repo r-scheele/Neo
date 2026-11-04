@@ -1,3 +1,4 @@
+import type { RentalCostBreakdown, MoverThankYouDisplay } from "../rental-costs/types";
 /**
  * The shapes the maps and details lane reads from the Homes backend.
  *
@@ -141,6 +142,7 @@ export type HomesApprovedMediaProjection = {
 };
 
 export type HomesApartmentDetailProjection = {
+  moverThankYou?: MoverThankYouDisplay;
   matchId: string;
   listingId: string;
   subscriptionId: string;
@@ -156,6 +158,7 @@ export type HomesApartmentDetailProjection = {
   saved: boolean;
   note: string;
   costs: {
+    rentalCosts?: RentalCostBreakdown;
     knownUpfrontMinorUnits: number;
     complete: boolean;
     lines: string[];

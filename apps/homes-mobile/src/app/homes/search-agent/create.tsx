@@ -1,3 +1,4 @@
+import { parseRentToMinorUnits } from "@/features/homes/listings/format";
 import { StatusBar } from "expo-status-bar";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useMemo, useState } from "react";
@@ -21,7 +22,7 @@ import {
 
 type Step = "describe" | "details" | "review";
 
-const RENT_ERROR = "Enter a rent amount with digits only, like 4,000,000.";
+const RENT_ERROR = "Enter a clear Naira amount, like 4m or 4,000,000.";
 
 function messageOf(error: unknown): string {
   return error instanceof Error && error.message
@@ -31,12 +32,7 @@ function messageOf(error: unknown): string {
 
 /** Parses a naira amount into minor units, or `null` when empty. */
 function parseAmount(text: string): number | null | "invalid" {
-  const clean = text.replace(/[\u20a6,\s]/g, "").trim();
-  if (!clean) return null;
-  if (!/^\d+(?:\.\d{1,2})?$/.test(clean)) return "invalid";
-  const value = Number(clean);
-  if (!Number.isFinite(value) || value <= 0) return "invalid";
-  return Math.round(value * 100);
+  return text.trim() ? parseRentToMinorUnits(text) ?? "invalid" : null;
 }
 
 /**
@@ -125,12 +121,21 @@ export default function CreateSearchScreen() {
   };
 
   const openDetails = () => {
-    const budgetSource = draft.budget?.unresolvedBudgetMinorUnits ? JSON.stringify([draft.budget.searchId, draft.budget.unresolvedBudgetMinorUnits]) : undefined;
-    const retainBudget = budgetSource !== undefined && budgetSource === detailsBudgetSource;
+    const capturedBudgetKey = draft.budget?.unresolvedBudgetMinorUnits
+      ? JSON.stringify([draft.budget.searchId, draft.budget.unresolvedBudgetMinorUnits])
+      : undefined;
+    const retainBudget = capturedBudgetKey !== undefined && capturedBudgetKey === detailsBudgetSource;
     const next = detailValuesFrom(draft.criteria, draft.budget);
-    setForm(current => retainBudget ? { ...next, maxRent: current.maxRent, maxRentPeriod: current.maxRentPeriod, maxUpfront: current.maxUpfront,
-      feeTreatment: current.feeTreatment, budgetMeaningConfirmed: current.budgetMeaningConfirmed } : next);
-    setDetailsBudgetSource(budgetSource);
+    setForm(current => retainBudget ? {
+      ...next,
+      maxRent: current.maxRent,
+      maxRentPeriod: current.maxRentPeriod,
+      maxUpfront: current.maxUpfront,
+      feeTreatment: current.feeTreatment,
+      budgetMeaningConfirmed: current.budgetMeaningConfirmed,
+      allowIncompleteCosts: current.allowIncompleteCosts,
+    } : next);
+    setDetailsBudgetSource(capturedBudgetKey);
     if (!retainBudget) setFeeTouched(false);
     setRentInvalid(false);
     setUpfrontInvalid(false);
@@ -151,10 +156,7 @@ export default function CreateSearchScreen() {
 
   const saveDetails = async () => {
     if (!draft.criteria) return;
-    if (draft.budget?.unresolvedBudgetMinorUnits && form.budgetMeaningConfirmed !== true) {
-      setDetailsError("Choose whether your captured budget means rent or total upfront cash.");
-      return;
-    }
+    if (draft.budget?.unresolvedBudgetMinorUnits && form.budgetMeaningConfirmed !== true) { setDetailsError("Choose whether your captured budget means rent only or Total package."); return; }
     const rent = parseAmount(form.maxRent);
     const upfront = parseAmount(form.maxUpfront);
     if (rent === "invalid" || upfront === "invalid") {
@@ -189,7 +191,8 @@ export default function CreateSearchScreen() {
           budgetPayload.maxRentPeriod = form.maxRentPeriod;
         }
         if (upfront !== null) budgetPayload.maxUpfrontMinorUnits = upfront;
-        if (feeTouched || draft.budget.feeTreatment) budgetPayload.feeTreatment = form.feeTreatment;
+        budgetPayload.feeTreatment = form.feeTreatment;
+        budgetPayload.allowIncompleteCosts = form.allowIncompleteCosts ?? false;
 
         const updatedBudget = criteriaScreen?.cards.find((card) => card.type === "budget_rent_fee_card");
         const expectedVersion = (updatedBudget?.data as BudgetData | undefined)?.version ?? draft.budget.version;
@@ -314,7 +317,7 @@ export default function CreateSearchScreen() {
           invalidRent={rentInvalid}
           rentMessage={rentInvalid ? RENT_ERROR : undefined}
           invalidUpfront={upfrontInvalid}
-          upfrontMessage={upfrontInvalid ? "Enter the upfront amount with digits only, like 1,000,000." : undefined}
+          upfrontMessage={upfrontInvalid ? "Enter a clear Total package amount, like 1m or 1,000,000." : undefined}
           feeChanged={feeTouched}
           error={detailsError}
           onDismissError={() => setDetailsError(undefined)}

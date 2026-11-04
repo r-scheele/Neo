@@ -123,7 +123,8 @@ export async function stageHomesMobileInterest(
       seekerParticipantId: scope.participantId,
       eligibilityDigest: match.eligibility_digest,
     };
-    const summary = `Send your interest in this ${match.apartment_type ?? "apartment"} in ${publicHomesAreaLabel(match.area_label) ?? "a shared area"}. The person moving out has to agree before contact details are shared.`;
+    const costs = await connectionListingSummary(db, scope, match);
+    const summary = costs.upfront.lines.join("\n") + "\n\n" + `Send your interest in this ${match.apartment_type ?? "apartment"} in ${publicHomesAreaLabel(match.area_label) ?? "a shared area"}. The person who listed this apartment has to agree before contact details are shared.`;
     const expiresAt = new Date(Date.parse(now) + HOMES_MOBILE_REVIEW_MINUTES * 60_000).toISOString();
     const open = await findOpenDomainConfirmation(db, INTEREST_CONFIRMATION, {
       tenantId: scope.tenantId,
@@ -357,7 +358,7 @@ export async function confirmHomesMobileListerConsent(
       [interestId, scope.tenantId],
     );
     if (!request) throw new HomesConnectionsError("not_found", "That request is no longer available.");
-    if (request.seeker_participant_id === scope.participantId) throw new HomesConnectionsError("forbidden", "Only the person moving out can approve this.");
+    if (request.seeker_participant_id === scope.participantId) throw new HomesConnectionsError("forbidden", "Only the person who listed this apartment can approve this.");
     const introduction = await transaction.queryOne<{ id: string }>("SELECT id FROM homes_introductions WHERE tenant_id = $1 AND match_id = $2", [scope.tenantId, request.match_id]);
     if (confirmation.status === "completed" || introduction) {
       return await currentConsentResult(transaction, scope, interestId, true, now);

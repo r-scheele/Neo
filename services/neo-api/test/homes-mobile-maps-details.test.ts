@@ -1,3 +1,4 @@
+import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -546,8 +547,9 @@ async function seedListingDraft(db: AppDatabase, phone: string) {
 }
 
 async function seedListing(db: AppDatabase, phone: string) {
-  const draft = await seedListingDraft(db, phone);
+  let draft = await seedListingDraft(db, phone);
   const scope = { tenantId: TENANT, actorId: phone, ownerParticipantId: draft.ownerParticipantId, listingId: draft.id, conversationIdentity: `homes-primary:${phone}` };
+  draft = { ...await confirmFixtureRentalCosts(db, scope), ownerParticipantId: draft.ownerParticipantId };
   const review = await stageHomesListingPublication(db, { ...scope, expectedVersion: draft.version, sourceEventId: `review:${phone}`, traceId: `trace:review:${phone}`, expiresAt: "2026-08-03T10:30:00.000Z", now: "2026-08-03T10:05:00.000Z" });
   const published = await publishHomesListing(db, { ...scope, token: review.token, confirmationEventId: `publish:${phone}`, traceId: `trace:publish:${phone}`, now: "2026-08-03T10:06:00.000Z" });
   return { ...published, ownerParticipantId: draft.ownerParticipantId };
@@ -647,6 +649,7 @@ test("MDP-CORR-03 fresh approved WebP and video prepare without a prior WhatsApp
       const added = await addHomesListingMedia(db, mediaStorage, { ...scope, expectedVersion: draft.version, classification: file.classification, provider: "mock", providerMediaId: file.fileName, providerMessageId: file.fileName, sourceEventId: file.fileName, traceId: file.fileName, file, now: "2026-08-03T10:04:00.000Z" });
       draft = { ...added.listing, ownerParticipantId: draft.ownerParticipantId }; ids.push(added.media.id);
     }
+    draft = { ...await confirmFixtureRentalCosts(db, scope), ownerParticipantId: draft.ownerParticipantId };
     const review = await stageHomesListingPublication(db, { ...scope, expectedVersion: draft.version, sourceEventId: "media-review", traceId: "media-review", expiresAt: "2026-08-03T10:30:00.000Z", now: "2026-08-03T10:05:00.000Z" });
     await publishHomesListing(db, { ...scope, token: review.token, confirmationEventId: "media-publish", traceId: "media-publish", now: "2026-08-03T10:06:00.000Z" });
     const search = await seedSearch(db, SEEKER_PHONE); const match = await createMatch(db, draft.id, search.id);

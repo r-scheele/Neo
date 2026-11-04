@@ -1,4 +1,5 @@
 import type { HomesAmenityCategory, HomesRouteDistanceEstimate, HomesTravelMode } from "./types";
+import { formatNaira } from "../listings/format";
 
 export function homesFormatDistanceKm(distanceKm: number | null): string {
   if (distanceKm === null || !Number.isFinite(distanceKm)) return "Unknown";
@@ -50,8 +51,7 @@ export function homesRouteSummary(estimate: HomesRouteDistanceEstimate): string 
 }
 
 export function homesFormatNaira(minorUnits: number): string {
-  if (!Number.isFinite(minorUnits)) return "₦0";
-  return `₦${(minorUnits / 100).toLocaleString("en-NG", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+  return formatNaira(minorUnits);
 }
 
 export function homesFormatObservedAt(value: string | null): string {

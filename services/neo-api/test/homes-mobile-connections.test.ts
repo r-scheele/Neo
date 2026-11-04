@@ -1,3 +1,4 @@
+import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -48,6 +49,8 @@ test("MC-01 a seeker reviews an apartment and sends interest, and the lister see
 
     const review = await stageHomesMobileInterest(db, seeker, { matchId: match.id, now: NOW });
     assert.equal(review.status, "awaiting_confirmation");
+    assert.match(review.summary!, /person who listed this apartment/);
+    assert.doesNotMatch(review.summary!, /person moving out/);
     assert.ok(review.token);
     assert.equal(review.idempotent, false);
     const staged = await db.queryOne<{ status: string }>("SELECT status FROM homes_interests WHERE id = $1", [review.interestId]);
@@ -709,6 +712,7 @@ async function seedListing(db: AppDatabase, phone: string): Promise<HomesListing
   });
   listing = (await addHomesListingMedia(db, storage, { ...scope, expectedVersion: listing.version, classification: "interior", provider: "meta", providerMediaId: `inside:${phone}`, providerMessageId: `inside:${phone}`, sourceEventId: `inside:${phone}`, traceId: `trace:inside:${phone}`, file: { contentType: "image/jpeg", fileName: "inside.jpg", data: jpeg }, now: "2026-09-01T08:03:00.000Z" })).listing;
   listing = (await addHomesListingMedia(db, storage, { ...scope, expectedVersion: listing.version, classification: "exterior", provider: "meta", providerMediaId: `outside:${phone}`, providerMessageId: `outside:${phone}`, sourceEventId: `outside:${phone}`, traceId: `trace:outside:${phone}`, file: { contentType: "image/jpeg", fileName: "outside.jpg", data: jpeg }, now: "2026-09-01T08:04:00.000Z" })).listing;
+  listing = await confirmFixtureRentalCosts(db, scope, "2026-09-01T08:04:30.000Z");
   const review = await stageHomesListingPublication(db, { ...scope, expectedVersion: listing.version, sourceEventId: `review:${phone}`, traceId: `trace:review:${phone}`, expiresAt: "2026-09-01T08:30:00.000Z", now: "2026-09-01T08:05:00.000Z" });
   return await publishHomesListing(db, { ...scope, token: review.token, confirmationEventId: `publish:${phone}`, traceId: `trace:publish:${phone}`, now: "2026-09-01T08:06:00.000Z" });
 }

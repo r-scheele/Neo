@@ -114,6 +114,7 @@ export type HomesBudgetRentFeeCardData = {
   unresolvedBudgetMinorUnits?: number;
   feeTreatment?: "rent_only" | "rent_plus_disclosed_fees";
   budgetQuestion?: string;
+  allowIncompleteCosts?: boolean;
 };
 
 export type HomesSearchReviewConfirmCardData = {

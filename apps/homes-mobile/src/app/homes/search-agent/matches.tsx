@@ -6,21 +6,9 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { PhotoSlot } from "@/components/homes/handoff";
 import { Alert, Button, EmptyState, Icon, IconButton, Skeleton, Text } from "@/components/ui";
-import { GenerativeScreenView } from "@/features/homes/search-agent/cards";
+import { formatNaira } from "@/features/homes/listings/format";
+import { GenerativeScreenView, type MatchExplanationData as MatchData } from "@/features/homes/search-agent/cards";
 import { useSearchAgent } from "@/features/homes/search-agent/use-search-agent";
-
-type MatchCheck = { label: string; met: boolean | null; detail: string };
-type MatchData = {
-  matchId: string;
-  status: string;
-  apartmentType: string;
-  areaLabel: string;
-  annualTotalMinorUnits: number;
-  availableFrom?: string;
-  distanceKm?: number;
-  checks: MatchCheck[];
-  current: boolean;
-};
 
 // Features 12, 14 and 15, rendered with the shipped match card.
 export default function MyMatchesScreen() {
@@ -76,7 +64,7 @@ export default function MyMatchesScreen() {
       </View>
 
       <Text tone="muted" className="mt-2">
-        Only apartments that meet your confirmed search. Exact addresses and contacts stay private.
+        Possible matches have costs still to confirm. Exact addresses and contacts stay private.
       </Text>
 
       {agent.error ? <Alert message={agent.error} tone="danger" onDismiss={agent.clearError} className="mt-4" /> : null}
@@ -121,14 +109,6 @@ export default function MyMatchesScreen() {
                 <View className="flex-row gap-4">
                   <PhotoSlot width={120} height={150} />
                   <View className="min-w-0 flex-1">
-                    <View className="flex-row items-baseline gap-1.5">
-                      <Text variant="cardTitle" className="tabular-nums">
-                        {formatNaira(data.annualTotalMinorUnits)}
-                      </Text>
-                      <Text variant="caption" tone="muted">
-                        annual
-                      </Text>
-                    </View>
                     <Text variant="body" className="mt-1" numberOfLines={2}>
                       {data.apartmentType} · {data.areaLabel}
                     </Text>
@@ -143,6 +123,15 @@ export default function MyMatchesScreen() {
                       </Text>
                     ) : null}
                   </View>
+                </View>
+
+                <View className="mt-4 gap-1">
+                  <Text variant="label">{data.costsComplete ? "Total package" : "Possible match. Total package not confirmed"}</Text>
+                  <Text variant="cardTitle" className="tabular-nums">
+                    {data.costsComplete ? formatNaira(data.knownUpfrontMinorUnits) : `Known included charges: ${formatNaira(data.knownUpfrontMinorUnits)}`}
+                  </Text>
+                  <Text variant="caption" tone="muted">Annual rent: {formatNaira(data.annualTotalMinorUnits)}</Text>
+                  {!data.costsComplete ? <Text variant="footnote">Lister to confirm: {data.costUnknowns.join("; ") || "remaining mandatory charges"}.</Text> : null}
                 </View>
 
                 <Button
@@ -213,10 +202,6 @@ export default function MyMatchesScreen() {
       ) : null}
     </ScrollView>
   );
-}
-
-function formatNaira(minorUnits: number): string {
-  return `₦${Math.round(minorUnits / 100).toLocaleString("en-NG")}`;
 }
 
 function formatDate(value: string): string {

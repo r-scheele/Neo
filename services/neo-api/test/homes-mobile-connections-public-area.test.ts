@@ -39,6 +39,7 @@ test("MC-S2 existing interest review replay never returns a stored street addres
     subscriptionVersion: 1, seekerParticipantId: scope.participantId, eligibilityDigest: row.eligibility_digest };
   const db = {
     withAdvisoryLock: async (_key: string, action: () => Promise<unknown>) => action(),
+    query: async () => [],
     queryOne: async (sql: string) => {
       if (sql.includes("FROM homes_matches m")) return input;
       if (sql.includes("FROM homes_interests")) return { interest_id: "interest", status: "review" };

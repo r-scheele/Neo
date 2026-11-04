@@ -228,6 +228,9 @@ export async function processHomesSupplyConversation(
       expiresAt,
       now,
     });
+    if (`${staged.summary}\n\nPublish this listing?`.length > 1024) {
+      return result("homes_listing_review_in_app", text("Your itemised cost review is too long for a WhatsApp confirmation. Open this listing in Neo Homes to review every charge and confirm publication."), listing.id, 1);
+    }
     return result("homes_listing_review_ready", {
       messageType: "interactive",
       body: `${staged.summary}\n\nPublish this listing?`,
@@ -312,7 +315,7 @@ async function applyCorrection(
   const periodsMatch = body.match(/^(?:change|update|correct)\s+(?:the\s+)?upfront rent\s+(?:to\s+)?(.+)$/i);
   if (periodsMatch) {
     const periods = parseUpfrontPeriods(periodsMatch[1], listing.rentPeriod);
-    if (periods === undefined) throw new Error("Send upfront rent periods, for example 2 years upfront, or unknown.");
+    if (periods === undefined) throw new Error("State the rent payment period, for example 2 years, or not yet confirmed.");
     return await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, rentPeriodsDueUpfront: periods, sourceEventId, traceId, now });
   }
   const feeMatch = body.match(/^(?:add|change|update|correct)\s+(?:the\s+)?fee\s+(.+)$/i);
@@ -353,6 +356,7 @@ async function missingFields(db: AppDatabase, scope: HomesListingScope): Promise
   if (!listing.areaLabel) missing.push("safe area label");
   if (!media.some((item) => item.classification === "interior" || item.classification === "walkthrough")) missing.push("interior photo or walkthrough");
   if (!media.some((item) => item.classification === "exterior" || item.classification === "surroundings")) missing.push("exterior or surroundings media");
+  if (!listing.rentalCosts) missing.push("cost breakdown review");
   return missing;
 }
 
@@ -366,8 +370,9 @@ function nextPrompt(listing: HomesListing, missing: string[]): WhatsAppOutboundM
     "canonical location": "Share the property's WhatsApp location while you are at the property, or pin it on the map. The exact coordinates stay private.",
     "apartment type": "What type of home is it? For example: two-bedroom flat, self-contained room, or detached house.",
     "rent and period": "What is the rent and period? For example: ₦3,500,000 annual or ₦450,000 monthly.",
-    "rent periods due upfront": `How many ${listing.rentPeriod === "monthly" ? "months" : "years"} of rent must be paid upfront? For example: 1 ${listing.rentPeriod === "monthly" ? "month" : "year"} upfront. Choose Unknown if not confirmed.`,
-    "associated fees": "Add each mandatory fee separately with its amount, cadence, due time and refundability. For example: Service charge ₦250,000 annual 1 year upfront non-refundable. Choose when there are no more fees. Unknown details stay unknown.",
+    "rent periods due upfront": `How many ${listing.rentPeriod === "monthly" ? "months" : "years"} of rent are included in Total package? For example: 1 ${listing.rentPeriod === "monthly" ? "month" : "year"}. Choose Unknown if not confirmed.`,
+    "associated fees": "Add each charge with its amount, schedule, inclusion, payment timing and refundability. Example: Service charge ₦250,000 annual 1 year included non-refundable. Charges paid separately remain visible. Unknown details stay unconfirmed.",
+    "cost breakdown review": "Open this listing in Neo Homes and review its itemised Total package and charges paid separately before publication.",
     "availability date": "When is it available? Send the date as YYYY-MM-DD.",
     "safe area label": "What area can Neo show to seekers? Give an area only, such as Gwarinpa, Abuja. Do not send the exact address.",
     "interior photo or walkthrough": "Send a private interior photo or short walkthrough video. It will not be echoed back into chat.",
@@ -437,12 +442,12 @@ function parseFee(value: string): { label: string; amountMinorUnits: number; cad
   const amount = parseNaira(value);
   if (!amount) return undefined;
   const cadence = /\b(?:month|monthly|per month)\b/i.test(value) ? "monthly" : /\b(?:year|annual|annually|per year)\b/i.test(value) ? "annual" : /\bone[ -]time\b/i.test(value) ? "one_time" : "unknown";
-  const dueTiming = /\bupfront\b/i.test(value) ? "upfront" : /\blater\b/i.test(value) ? "later" : "unknown";
+  const dueTiming = /\b(?:upfront|included)\b/i.test(value) ? "upfront" : /\b(?:later|paid separately)\b/i.test(value) ? "later" : "unknown";
   const refundable = /\bnon[ -]?refundable\b/i.test(value) ? false : /\brefundable\b/i.test(value) ? true : undefined;
   const numberIndex = value.search(/[₦\d]/);
   const label = (numberIndex > 0 ? value.slice(0, numberIndex) : "").replace(/\b(?:monthly|annual|annually|one[ -]time|non[ -]?refundable|refundable|upfront|later)\b/gi, "").replace(/(?:NGN\s*)?[:=-]*$/i, "").trim();
   if (!label) return undefined;
-  const periodMatch = value.match(/\b(\d+)\s+(months?|years?|periods?)\s+(?:due\s+)?upfront\b/i);
+  const periodMatch = value.match(/\b(\d+)\s+(months?|years?|periods?)\s+(?:due\s+)?(?:upfront|included)\b/i);
   const periodsDueUpfront = periodMatch ? parseUpfrontPeriods(`${periodMatch[1]} ${periodMatch[2]}`, cadence === "monthly" ? "monthly" : "annual") : undefined;
   if (periodMatch && periodsDueUpfront === undefined) return undefined;
   return { label, amountMinorUnits: amount * 100, cadence, dueTiming, ...(periodsDueUpfront !== undefined ? { periodsDueUpfront } : {}), ...(refundable !== undefined ? { refundable } : {}) };

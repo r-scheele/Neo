@@ -1,3 +1,4 @@
+import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -17,8 +18,10 @@ import {
   createOrResumeHomesSearchDraft,
   stageHomesSearchAction,
   updateHomesSearch,
+  type HomesSearchSubscription,
 } from "../src/homes/homes-searches";
-import { buildCriteriaCard, buildBudgetCard, buildAlertConsentCard, buildMatchesScreen, buildMatchExplanationCard, listMatchProjections, homesCanonicalSearchPlanner, unavailableHomesSearchPlanner, type HomesSearchPlanner } from "../src/homes/mobile-search-agent/service";
+import { buildCriteriaCard, buildBudgetCard, buildAlertConsentCard, buildMatchesScreen, buildMatchExplanation, buildMatchExplanationCard, listMatchProjections, homesCanonicalSearchPlanner, unavailableHomesSearchPlanner, type HomesSearchPlanner, type HomesMatchProjection } from "../src/homes/mobile-search-agent/service";
+import { homesCostBreakdown } from "../src/homes/homes-costs";
 import { homesPropertyDetail } from "../src/homes/homes-renter-journey";
 import { evaluateHomesSearchMatches } from "../src/homes/homes-matching";
 import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
@@ -217,7 +220,7 @@ test("MV-MOB-03 natural-language capture fills the search and asks for a clarifi
     const captured = await call("POST", "/api/homes/search-agent/capture", { text: "I need 2 bedroom around Gwarinpa, nothing pass ₦4m." });
     assert.equal(captured.status, 200);
     assert.equal(captured.payload.outcome, "capture_clarification_needed");
-    assert.match(String(captured.payload.clarification), /rent limit.*total upfront/i);
+    assert.match(String(captured.payload.clarification), /rent limit.*Total package/i);
     const criteriaCard = cardOf(captured.payload.screen, "search_criteria_card");
     assert.equal((criteriaCard?.data as { apartmentType?: string }).apartmentType, "2 bedroom");
     assert.equal((criteriaCard?.data as { areaLabel?: string }).areaLabel, "Gwarinpa");
@@ -230,6 +233,68 @@ test("MV-MOB-03 natural-language capture fills the search and asks for a clarifi
     const tooLong = await call("POST", "/api/homes/search-agent/capture", { text: "x".repeat(601) });
     assert.equal(tooLong.status, 422);
   } finally { await db.close(); }
+});
+
+test("MV-MOB-03B the existing budget interface persists either meaning without losing captured criteria", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    for (const [index, meaning] of (["rent_only", "rent_plus_disclosed_fees"] as const).entries()) {
+      const session = await sessionFor(db, `+234800000028${index}`);
+      const call = harness(db, session);
+      const created = await call("POST", "/api/homes/search-agent/searches");
+      const criteria = cardOf(created.payload.screen, "search_criteria_card")?.data as { searchId: string; version: number };
+      const captured = await updateHomesSearch(db, {
+        tenantId: session.tenantId, participantId: session.participantId, actorId: session.participantId, conversationIdentity: session.conversationIdentity,
+        subscriptionId: criteria.searchId, expectedVersion: criteria.version,
+        sourceEventId: `captured-budget-${index}`, traceId: `captured-budget-${index}`,
+        apartmentType: "1 bedroom", areaLabel: "Jabi", preferences: "Close to FMC", unresolvedBudgetMinorUnits: 200000000,
+      });
+      const saved = await call("POST", `/api/homes/search-agent/searches/${captured.id}/budget`, {
+        expectedVersion: captured.version, feeTreatment: meaning,
+        ...(meaning === "rent_only" ? { maxRentMinorUnits: 200000000, maxRentPeriod: "annual" } : { maxUpfrontMinorUnits: 200000000 }),
+      });
+      assert.equal(saved.status, 200);
+      const reloaded = await call("GET", `/api/homes/search-agent/searches/${captured.id}`);
+      assert.equal(reloaded.status, 200);
+      const budget = cardOf(reloaded.payload.screen, "budget_rent_fee_card")?.data;
+      assert.equal(budget?.feeTreatment, meaning);
+      assert.equal(budget?.unresolvedBudgetMinorUnits, undefined);
+      assert.equal(budget?.[meaning === "rent_only" ? "maxRentMinorUnits" : "maxUpfrontMinorUnits"], 200000000);
+      assert.equal(budget?.[meaning === "rent_only" ? "maxUpfrontMinorUnits" : "maxRentMinorUnits"], undefined);
+      const retained = cardOf(reloaded.payload.screen, "search_criteria_card")?.data;
+      assert.equal(retained?.apartmentType, "1 bedroom");
+      assert.equal(retained?.areaLabel, "Jabi");
+      assert.equal(retained?.preferences, "Close to FMC");
+      const row = await db.queryOne<{ unresolved_budget_minor_units: number | null; fee_treatment: string }>(
+        "SELECT unresolved_budget_minor_units, fee_treatment FROM homes_search_subscriptions WHERE id = $1", [captured.id],
+      );
+      assert.equal(row?.unresolved_budget_minor_units, null);
+      assert.equal(row?.fee_treatment, meaning);
+    }
+  } finally { await db.close(); }
+});
+
+test("budget subtitles and match explanations keep legacy Total package meaning", () => {
+  const search: HomesSearchSubscription = { id: "legacy-package", tenantId: "neo-homes", participantId: "seeker", conversationIdentity: "homes-primary:seeker", sourceRouteId: "homes-primary", sourceEventId: "captured",
+    status: "active", maxRentMinorUnits: 100000000, maxRentPeriod: "annual", feeTreatment: "rent_plus_disclosed_fees", mobilityPreferenceConfirmed: true, notificationConsent: false,
+    version: 1, createdAt: "2026-08-03T12:00:00Z", updatedAt: "2026-08-03T12:00:00Z" };
+  assert.equal(buildBudgetCard(search).subtitle, "₦1,000,000 Total package");
+  assert.equal(buildBudgetCard({ ...search, unresolvedBudgetMinorUnits: 200000000 }).subtitle, "₦2,000,000, meaning to confirm");
+  const projection: HomesMatchProjection = { id: "match", subscription_id: search.id, status: "eligible", annual_total_minor_units: 240000000, distance_km: null, distance_evidence_type: null,
+    search_status: "active", max_distance_km: null, search_apartment_type: "one bedroom", search_area_label: "Gwarinpa", max_rent_minor_units: 100000000,
+    max_rent_period: "annual", max_upfront_minor_units: null, fee_treatment: "rent_plus_disclosed_fees", move_in_start: null, move_in_end: null };
+  const property: Awaited<ReturnType<typeof homesPropertyDetail>> = { id: "match", listingId: "listing", area: "Gwarinpa", apartmentType: "one bedroom", source: "listed", observedAt: search.createdAt,
+    availableFrom: null, reasons: ["apartment type", "area"], current: true, saved: false, note: "", media: [], costs: homesCostBreakdown({ rentMinorUnits: 20000000, rentPeriod: "monthly", rentPeriodsDueUpfront: 2, feesConfirmed: true }, []) };
+  for (const current of [projection, { ...projection, max_rent_minor_units: null, max_upfront_minor_units: 100000000 }]) {
+    const explanation = buildMatchExplanation(current, property);
+    const check = explanation.checks.find(check => check.label === "Maximum Total package");
+    assert.equal(check?.met, true);
+    assert.match(check?.detail ?? "", /₦400,000.*₦1,000,000/);
+    assert.equal(explanation.checks.some(check => check.label === "Budget"), false);
+    assert.doesNotMatch(JSON.stringify(explanation.checks), /Annual rent and disclosed fees|No rent limit/);
+  }
+  assert.equal(buildMatchExplanation({ ...projection, fee_treatment: "rent_only" }, property).checks.find(check => check.label === "Budget")?.met, false);
 });
 
 test("MV-MOB-04 matches explain themselves and the interest decision is owner scoped", async (context) => {
@@ -259,8 +324,8 @@ test("MV-MOB-04 matches explain themselves and the interest decision is owner sc
     const matchCard = cardOf(matchScreen, "match_explanation_card");
     assert.ok(matchCard);
     const checks = (matchCard?.data as { checks: Array<{ label: string; met: boolean | null }> }).checks;
-    assert.deepEqual(checks.map((check) => check.label), ["Apartment type", "Budget", "Location", "Timing"]);
-    assert.equal(checks.find((check) => check.label === "Budget")?.met, true);
+    assert.deepEqual(checks.map((check) => check.label), ["Apartment type", "Location", "Timing", "Maximum Total package"]);
+    assert.equal(checks.find((check) => check.label === "Maximum Total package")?.met, true);
     const matchId = (matchCard?.data as { matchId: string }).matchId;
     assert.doesNotMatch(JSON.stringify(matchCard?.data), /9\.0765|7\.3986|\+2348000000195/);
 
@@ -324,6 +389,7 @@ async function seedListing(db: AppDatabase, phone: string, area: string, latitud
   listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, apartmentType: "Two-bedroom flat", rentMinorUnits: 3_500_000_00, rentPeriod: "annual", rentPeriodsDueUpfront: 1, feesConfirmed: true, availabilityDate: "2026-09-01", areaLabel: area, sourceEventId: `details:${phone}`, traceId: `trace:details:${phone}`, now: "2026-08-03T10:02:00.000Z" });
   listing = (await addHomesListingMedia(db, storage, { ...scope, expectedVersion: listing.version, classification: "interior", provider: "meta", providerMediaId: `inside:${phone}`, providerMessageId: `inside:${phone}`, sourceEventId: `inside:${phone}`, traceId: `trace:inside:${phone}`, file: { contentType: "image/jpeg", fileName: "inside.jpg", data: jpeg }, now: "2026-08-03T10:03:00.000Z" })).listing;
   listing = (await addHomesListingMedia(db, storage, { ...scope, expectedVersion: listing.version, classification: "exterior", provider: "meta", providerMediaId: `outside:${phone}`, providerMessageId: `outside:${phone}`, sourceEventId: `outside:${phone}`, traceId: `trace:outside:${phone}`, file: { contentType: "image/jpeg", fileName: "outside.jpg", data: jpeg }, now: "2026-08-03T10:04:00.000Z" })).listing;
+  listing = await confirmFixtureRentalCosts(db, scope, "2026-08-03T10:04:30.000Z");
   const review = await stageHomesListingPublication(db, { ...scope, expectedVersion: listing.version, sourceEventId: `review:${phone}`, traceId: `trace:review:${phone}`, expiresAt: "2026-08-03T10:30:00.000Z", now: "2026-08-03T10:05:00.000Z" });
   return await publishHomesListing(db, { ...scope, token: review.token, confirmationEventId: `publish:${phone}`, traceId: `trace:publish:${phone}`, now: "2026-08-03T10:06:00.000Z" });
 }

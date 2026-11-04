@@ -76,7 +76,7 @@ export function HomesApartmentDetailCard({
       <View className="gap-2 rounded-3xl border border-border bg-surface p-4">
         <Text variant="stayTitle" accessibilityRole="header">{detail.apartmentType} in {detail.areaLabel}</Text>
         <Text variant="body" tone="muted">{detail.propertyNarrative}</Text>
-        <Text variant="title">{homesFormatNaira(detail.costs.knownUpfrontMinorUnits)} known upfront</Text>
+        <Text variant="title">{detail.costs.complete ? `Total package: ${homesFormatNaira(detail.costs.knownUpfrontMinorUnits)}` : `Total package not confirmed. Known charges: ${homesFormatNaira(detail.costs.knownUpfrontMinorUnits)}`}</Text>
         <Text variant="footnote" tone="muted">
           {detail.availableFrom ? `Available from ${detail.availableFrom}` : "Availability is not confirmed"}
         </Text>

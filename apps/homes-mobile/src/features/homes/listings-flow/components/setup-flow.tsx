@@ -1,23 +1,21 @@
+import { RentalCostSetup } from "@/features/homes/rental-costs/cost-editor";
 import { StatusBar } from "expo-status-bar";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 
 import { HomesMapView } from "@/features/homes/maps-details";
-import { Icon, SegmentedControl, Skeleton, Text } from "@/components/ui";
+import { Icon, Skeleton, Text } from "@/components/ui";
 import { LoadError } from "@/components/load-error";
 import {
-  confirmNoFees,
-  removeFee,
   removeMedia,
   saveDetails,
-  saveFee,
   saveRole,
   uploadMedia,
 } from "@/features/homes/listings/api";
-import { formatMinorUnitsForInput, formatNaira, isValidAvailabilityDate, parseRentToMinorUnits } from "@/features/homes/listings/format";
+import { isValidAvailabilityDate } from "@/features/homes/listings/format";
 import { mediaClientId, pickListingMedia } from "@/features/homes/listings/media-picker";
-import type { HomesListingDraft } from "@/features/homes/listings/types";
+import type { HomesListerRole, HomesListingDraft } from "@/features/homes/listings/types";
 import { useListingDraft } from "@/features/homes/listings/use-homes-listings";
 
 import {
@@ -118,6 +116,8 @@ export function SetupFlow({ step }: { step: number }) {
     );
   }
 
+  if (["rent", "fees"].includes(stepIndexToId(step))) return <RentalCostSetup draft={draft} refresh={refresh} back={back} />;
+
   // The form remounts when the canonical version changes, so every field seeds
   // itself from the saved draft without an effect that writes state.
   return (
@@ -151,17 +151,9 @@ function SetupScreen({
   const router = useRouter();
   const stepId = stepIndexToId(step);
 
-  const [role, setRole] = useState<"moving_out" | "agent">(draft.listerRole ?? "moving_out");
+  const [role, setRole] = useState<HomesListerRole>(draft.listerRole ?? "moving_out");
   const [agencyName, setAgencyName] = useState(draft.agencyName ?? "");
   const [apartmentType, setApartmentType] = useState(draft.apartmentType ?? "");
-  const [rent, setRent] = useState(formatMinorUnitsForInput(draft.rentMinorUnits));
-  const [period, setPeriod] = useState<"monthly" | "annual">(draft.rentPeriod ?? "monthly");
-  const [upfront, setUpfront] = useState(draft.rentPeriodsDueUpfront === undefined ? "" : String(draft.rentPeriodsDueUpfront));
-  const [noOtherFees, setNoOtherFees] = useState(draft.fees.length === 0 && draft.feesConfirmed);
-  const [feeLabel, setFeeLabel] = useState("");
-  const [feeAmount, setFeeAmount] = useState("");
-  const [feeCadence, setFeeCadence] = useState<"one_time" | "monthly" | "annual">("monthly");
-  const [feeDue, setFeeDue] = useState<"upfront" | "later">("upfront");
   const [date, setDate] = useState(draft.availabilityDate ?? "");
   const [availableNow, setAvailableNow] = useState(false);
   const [areaLabel, setAreaLabel] = useState(draft.areaLabel ?? "");
@@ -240,80 +232,6 @@ function SetupScreen({
         return;
       }
       const ok = await run(async () => (await saveDetails(draft.id, { expectedVersion: draft.version, apartmentType: apartmentType.trim() })).draft);
-      if (ok) {
-        if (target === "next") goToStep(step + 1);
-        else finishLater();
-      }
-      return;
-    }
-
-    if (stepId === "rent") {
-      const minorUnits = parseRentToMinorUnits(rent);
-      if (minorUnits === undefined) {
-        invalidate();
-        return;
-      }
-      const periods = upfront.trim() === "" ? undefined : Number(upfront.trim());
-      if (periods !== undefined && (!Number.isInteger(periods) || periods < 1)) {
-        invalidate();
-        return;
-      }
-      const ok = await run(
-        async () =>
-          (
-            await saveDetails(draft.id, {
-              expectedVersion: draft.version,
-              rentMinorUnits: minorUnits,
-              rentPeriod: period,
-              ...(periods !== undefined ? { rentPeriodsDueUpfront: periods } : {}),
-            })
-          ).draft,
-      );
-      if (ok) {
-        if (target === "next") goToStep(step + 1);
-        else finishLater();
-      }
-      return;
-    }
-
-    if (stepId === "fees") {
-      if (noOtherFees && draft.fees.length > 0) {
-        invalidate();
-        return;
-      }
-      if (noOtherFees) {
-        const ok = await run(async () => confirmNoFees(draft.id, draft.version));
-        if (ok) {
-          if (target === "next") goToStep(step + 1);
-          else finishLater();
-        }
-        return;
-      }
-      const minorUnits = parseRentToMinorUnits(feeAmount);
-      const hasDraftFee = feeLabel.trim().length > 0 || feeAmount.trim().length > 0;
-      if (hasDraftFee && (!feeLabel.trim() || minorUnits === undefined)) {
-        invalidate();
-        return;
-      }
-      if (!hasDraftFee && draft.fees.length === 0) {
-        invalidate();
-        return;
-      }
-      const ok = await run(async () => {
-        let current = draft;
-        if (hasDraftFee && minorUnits !== undefined) {
-          const added = await saveFee(draft.id, {
-            expectedVersion: current.version,
-            label: feeLabel.trim(),
-            amountMinorUnits: minorUnits,
-            cadence: feeCadence,
-            dueTiming: feeDue,
-          });
-          current = added.draft;
-        }
-        const confirmed = await saveDetails(draft.id, { expectedVersion: current.version, feesConfirmed: true });
-        return confirmed.draft;
-      });
       if (ok) {
         if (target === "next") goToStep(step + 1);
         else finishLater();
@@ -462,6 +380,7 @@ function SetupScreen({
             <View className="gap-3">
               <View accessibilityRole="radiogroup" className="gap-3">
                 <ChoiceCard icon="home" title="I'm moving out" selected={role === "moving_out"} onPress={() => { setRole("moving_out"); setValidation(false); }} />
+                <ChoiceCard icon="home" title="I'm the landlord" selected={role === "landlord"} onPress={() => { setRole("landlord"); setValidation(false); }} />
                 <ChoiceCard icon="listings" title="I'm an agent" selected={role === "agent"} onPress={() => { setRole("agent"); setValidation(false); }} />
               </View>
               {role === "agent" ? (
@@ -493,160 +412,6 @@ function SetupScreen({
               <View className="mt-4">
                 <FieldSuggestions items={APARTMENT_TYPE_SUGGESTIONS} onSelect={(value) => { setApartmentType(value); setValidation(false); }} />
               </View>
-            </View>
-          ) : null}
-
-          {stepId === "rent" ? (
-            <View>
-              <Field
-                label="Rent"
-                prefix="₦"
-                value={rent}
-                onChangeText={(value) => { setRent(value); setValidation(false); }}
-                placeholder="3500000"
-                keyboardType="number-pad"
-                helper="Other fees are added separately."
-                disabled={saving}
-              />
-              <View className="mt-5">
-                <SegmentedControl
-                  options={[
-                    { value: "monthly", label: "Monthly" },
-                    { value: "annual", label: "Annual" },
-                  ]}
-                  value={period}
-                  onChange={(value) => { setPeriod(value); setValidation(false); }}
-                />
-              </View>
-              <Field
-                label="Periods due upfront"
-                value={upfront}
-                onChangeText={(value) => { setUpfront(value); setValidation(false); }}
-                placeholder="1"
-                keyboardType="number-pad"
-                disabled={saving}
-                className="mt-5"
-                helper={
-                  draft.rentPeriodsDueUpfront === undefined
-                    ? "The service asks how many rent periods are paid before moving in."
-                    : undefined
-                }
-              />
-            </View>
-          ) : null}
-
-          {stepId === "fees" ? (
-            <View>
-              <SwitchRow
-                label="No other fees"
-                value={noOtherFees}
-                onValueChange={(value) => { setNoOtherFees(value); setValidation(false); }}
-                disabled={saving}
-              />
-              {!noOtherFees ? (
-                <View className="mt-4 rounded-lg border border-border bg-surface p-5">
-                  {draft.fees.length > 0 ? (
-                    <View className="mb-4">
-                      {draft.fees.map((fee) => (
-                        <View key={fee.id} className="flex-row items-center gap-3 border-b border-border py-3 last:border-b-0">
-                          <View className="min-w-0 flex-1">
-                            <Text variant="label">{fee.label}</Text>
-                            <Text variant="footnote" tone="muted">
-                              {feeCadenceLabel(fee.cadence)} · {formatNaira(fee.amountMinorUnits)}
-                            </Text>
-                          </View>
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={`Remove ${fee.label}`}
-                            hitSlop={6}
-                            onPress={() =>
-                              void run(async () => {
-                                const updated = await removeFee(draft.id, fee.id);
-                                return updated;
-                              })
-                            }
-                            className="size-11 items-center justify-center active:opacity-70"
-                          >
-                            <Icon name="close" size={18} tone="muted" />
-                          </Pressable>
-                        </View>
-                      ))}
-                    </View>
-                  ) : null}
-                  <View className="gap-4">
-                    <Field
-                      label="Label"
-                      value={feeLabel}
-                      onChangeText={(value) => { setFeeLabel(value); setValidation(false); }}
-                      placeholder="Service charge"
-                      disabled={saving}
-                    />
-                    <Field
-                      label="Amount"
-                      prefix="₦"
-                      value={feeAmount}
-                      onChangeText={(value) => { setFeeAmount(value); setValidation(false); }}
-                      placeholder="50000"
-                      keyboardType="number-pad"
-                      disabled={saving}
-                    />
-                    <View>
-                      <Text variant="label" className="mb-2 font-jakarta-medium">
-                        Cadence
-                      </Text>
-                      <SegmentedControl
-                        options={[
-                          { value: "one_time", label: "One-off" },
-                          { value: "monthly", label: "Monthly" },
-                          { value: "annual", label: "Annual" },
-                        ]}
-                        value={feeCadence}
-                        onChange={setFeeCadence}
-                      />
-                    </View>
-                    <View>
-                      <Text variant="label" className="mb-2 font-jakarta-medium">
-                        Due
-                      </Text>
-                      <SegmentedControl
-                        options={[
-                          { value: "upfront", label: "Due upfront" },
-                          { value: "later", label: "On move-in" },
-                        ]}
-                        value={feeDue}
-                        onChange={setFeeDue}
-                      />
-                    </View>
-                  </View>
-                  <View className="mt-3">
-                    <FlowButton
-                      title="Add another fee"
-                      variant="secondary"
-                      size="sm"
-                      disabled={saving}
-                      onPress={() =>
-                        void run(async () => {
-                          const minorUnits = parseRentToMinorUnits(feeAmount);
-                          if (!feeLabel.trim() || minorUnits === undefined) {
-                            invalidate();
-                            return undefined;
-                          }
-                          const added = await saveFee(draft.id, {
-                            expectedVersion: draft.version,
-                            label: feeLabel.trim(),
-                            amountMinorUnits: minorUnits,
-                            cadence: feeCadence,
-                            dueTiming: feeDue,
-                          });
-                          setFeeLabel("");
-                          setFeeAmount("");
-                          return added.draft;
-                        })
-                      }
-                    />
-                  </View>
-                </View>
-              ) : null}
             </View>
           ) : null}
 
@@ -1025,9 +790,3 @@ function SourceRow({
 }
 
 /** The service's own cadence wording; the app's helper returns "Yearly". */
-function feeCadenceLabel(cadence: "one_time" | "monthly" | "annual" | "unknown"): string {
-  if (cadence === "one_time") return "One-off";
-  if (cadence === "monthly") return "Monthly";
-  if (cadence === "annual") return "Annual";
-  return "Not stated";
-}

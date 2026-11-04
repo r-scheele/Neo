@@ -1,3 +1,4 @@
+import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -154,7 +155,7 @@ test("MV-03 listing draft is owner-scoped, resumable, private, review-bound, and
       file: { contentType: "image/jpeg", fileName: "building.jpg", data: jpeg },
       now: "2026-08-03T10:05:00.000Z",
     });
-    listing = exterior.listing;
+    listing = await confirmFixtureRentalCosts(db, scope, "2026-08-03T10:05:30.000Z");
     assert.deepEqual(await homesListingMissingFields(db, scope), []);
 
     const staged = await stageHomesListingPublication(db, {

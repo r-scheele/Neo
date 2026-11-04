@@ -7,7 +7,7 @@ import type { SearchGroup } from "./cards";
 import {
   formatDateRange,
   formatRelativeTime,
-  formatRentLimit,
+  searchBudgetRows,
   titleCase,
 } from "./format";
 import {
@@ -91,12 +91,12 @@ function SearchCard({
       <Text variant="cardTitle">{titleOf(group)}</Text>
 
       <View>
-        <View className="flex-row items-start justify-between gap-4 py-3">
-          <Text variant="caption" tone="muted" className="w-2/5 shrink-0">Rent limit</Text>
+        {searchBudgetRows(group.budget).map(row => <View key={row.label} className="flex-row items-start justify-between gap-4 py-3">
+          <Text variant="caption" tone="muted" className="w-2/5 shrink-0">{row.label}</Text>
           <Text variant="body" className="flex-1 text-right font-jakarta-medium tabular-nums">
-            {formatRentLimit(group.budget?.maxRentMinorUnits, group.budget?.maxRentPeriod)}
+            {row.value}
           </Text>
-        </View>
+        </View>)}
         <View className="mt-0 flex-row items-start justify-between gap-4 border-t border-border py-3">
           <Text variant="caption" tone="muted" className="w-1/3 shrink-0">Move-in</Text>
           <Text variant="label" numberOfLines={1} className="flex-1 text-right font-jakarta-medium tabular-nums">
@@ -176,7 +176,7 @@ export function SearchesScreen({
   error?: string;
   notice?: string;
   refreshing: boolean;
-  deleting?: { title: string; rentLimit: string } | null;
+  deleting?: { title: string; budgetRows: { label: string; value: string }[] } | null;
   deleteBusy: boolean;
   onRefresh: () => void;
   onRetry: () => void;
@@ -272,9 +272,7 @@ export function SearchesScreen({
           </Text>
           <Card variant="muted" className="mt-4">
             <Text variant="label" className="font-jakarta-semibold">{deleting.title}</Text>
-            <Text variant="caption" tone="muted" className="mt-1 tabular-nums">
-              Rent limit {deleting.rentLimit}
-            </Text>
+            {deleting.budgetRows.map(row => <Text key={row.label} variant="caption" tone="muted" className="mt-1 tabular-nums">{row.label}: {row.value}</Text>)}
           </Card>
           <View className="mt-6 gap-3">
             <DangerButton title="Delete" loading={deleteBusy} onPress={onConfirmDelete} />

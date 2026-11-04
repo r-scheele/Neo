@@ -1,3 +1,5 @@
+import { ListingCosts } from "@/features/homes/rental-costs/cost-breakdown";
+import { formatNaira } from "@/features/homes/listings/format";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, TextInput, View } from "react-native";
 import { Stack } from "expo-router";
@@ -130,8 +132,9 @@ function StaffWorkspace({ tenantId }: { tenantId: string }) {
         {data.listings.length === 0 && <Empty text="No listings to review." />}
         {data.listings.map(listing => <Card key={listing.id} title={`${listing.apartmentType || "Apartment draft"} · ${listing.areaLabel || "Area not supplied"}`}>
           <Text variant="caption" tone="muted">{words(listing.status)} · Version {listing.version}</Text><Text selectable>{listing.id}</Text>
-          <Text>{listing.rentMinorUnits === undefined ? "Rent not supplied" : `${listing.currency} ${(listing.rentMinorUnits / 100).toLocaleString()} / ${listing.rentPeriod}`}</Text>
+          <Text>{listing.rentMinorUnits === undefined ? "Rent not supplied" : `${formatNaira(listing.rentMinorUnits)} / ${listing.rentPeriod}`}</Text>
           <Text>Missing: {listing.missingFields.length ? listing.missingFields.map(words).join(", ") : "No required fields missing"}</Text>
+          <ListingCosts listingId={listing.id} staff />
           <Text>{listing.mediaSummary.approved} approved media · {listing.openReportCount} open reports</Text>
           <Text>Inspection: {words(listing.inspectionTrust.inspectionStatus)}. Badge: {words(listing.inspectionTrust.verifiedBadgeStatus)}.</Text>
           {listing.inspectionTrust.reportSummary && <Text>{listing.inspectionTrust.reportSummary}</Text>}

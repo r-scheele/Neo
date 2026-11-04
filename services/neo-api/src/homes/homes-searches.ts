@@ -11,6 +11,7 @@ import {
 import { homesAccessSearchCapacity } from "./mobile-access-passes/access-pass-entitlements";
 import { clearHomesJourneyConfirmations } from "./homes-privacy";
 import { getOrCreateHomesParticipant, type HomesParticipant } from "./homes-listings";
+import { formatNaira, rentalBudgetLimits } from "./homes-costs";
 
 export type HomesSearchStatus = "draft" | "active" | "paused" | "expired" | "deleted" | "completed";
 export type HomesSearchSubscription = {
@@ -33,6 +34,7 @@ export type HomesSearchSubscription = {
   currency?: "NGN";
   maxRentPeriod?: "monthly" | "annual";
   maxUpfrontMinorUnits?: number;
+  allowIncompleteCosts?: boolean;
   unresolvedBudgetMinorUnits?: number;
   feeTreatment?: "rent_only" | "rent_plus_disclosed_fees";
   moveInStart?: string;
@@ -78,6 +80,7 @@ type SearchRow = {
   reference_longitude: string | number | null; reference_location_source: HomesSearchSubscription["referenceLocationSource"] | null;
   reference_location_event_id: string | null; max_rent_minor_units: string | number | null; currency: "NGN" | null; max_rent_period: "monthly" | "annual" | null;
   max_upfront_minor_units: string | number | null;
+  allow_incomplete_costs: boolean;
   unresolved_budget_minor_units: string | number | null;
   fee_treatment: HomesSearchSubscription["feeTreatment"] | null; move_in_start: string | null; move_in_end: string | null;
   max_distance_km: string | number | null; desired_travel_minutes: number | null; travel_mode: HomesSearchSubscription["travelMode"] | null;
@@ -161,7 +164,7 @@ export async function getHomesSearchOwned(db: AppDatabase, scope: HomesSearchSco
 export async function updateHomesSearch(
   db: AppDatabase,
   input: HomesSearchScope & {
-    expectedVersion: number; sourceEventId: string; traceId: string; hardRequirements?: string; preferences?: string; apartmentType?: string; areaLabel?: string;
+    expectedVersion: number; sourceEventId: string; traceId: string; allowIncompleteCosts?: boolean; hardRequirements?: string; preferences?: string; apartmentType?: string; areaLabel?: string;
     maxRentMinorUnits?: number; maxRentPeriod?: "monthly" | "annual"; maxUpfrontMinorUnits?: number; unresolvedBudgetMinorUnits?: number; feeTreatment?: HomesSearchSubscription["feeTreatment"]; moveInStart?: string; moveInEnd?: string;
     maxDistanceKm?: number; desiredTravelMinutes?: number; travelMode?: HomesSearchSubscription["travelMode"];
     mobilityPreferenceConfirmed?: boolean;
@@ -171,25 +174,27 @@ export async function updateHomesSearch(
   if ((input.hardRequirements?.length??0)>1000 || (input.preferences?.length??0)>1000) throw new Error("Keep requirements and preferences under 1,000 characters.");
   if (input.maxRentMinorUnits !== undefined && (!Number.isSafeInteger(input.maxRentMinorUnits) || input.maxRentMinorUnits <= 0)) throw new Error("Homes maximum rent must be positive minor units.");
   if (input.maxRentMinorUnits !== undefined && !input.maxRentPeriod) throw new Error("Homes maximum rent requires monthly or annual period.");
-  if (input.maxUpfrontMinorUnits !== undefined && (!Number.isSafeInteger(input.maxUpfrontMinorUnits) || input.maxUpfrontMinorUnits <= 0)) throw new Error("Homes maximum upfront cash must be positive minor units.");
+  if (input.maxUpfrontMinorUnits !== undefined && (!Number.isSafeInteger(input.maxUpfrontMinorUnits) || input.maxUpfrontMinorUnits <= 0)) throw new Error("Homes Maximum Total package must be positive minor units.");
   if (input.unresolvedBudgetMinorUnits !== undefined && (!Number.isSafeInteger(input.unresolvedBudgetMinorUnits) || input.unresolvedBudgetMinorUnits <= 0)) throw new Error("Homes unresolved budget must be positive minor units.");
   if (input.maxDistanceKm !== undefined && (!Number.isFinite(input.maxDistanceKm) || input.maxDistanceKm <= 0 || input.maxDistanceKm > 500)) throw new Error("Homes maximum distance must be between 0 and 500 km.");
   if (input.desiredTravelMinutes !== undefined && (!Number.isInteger(input.desiredTravelMinutes) || input.desiredTravelMinutes <= 0 || input.desiredTravelMinutes > 600 || !input.travelMode)) throw new Error("Homes travel preference requires bounded minutes and a mode.");
   if (input.moveInStart) validDate(input.moveInStart); if (input.moveInEnd) validDate(input.moveInEnd);
   if (input.expiresAt) validTimestamp(input.expiresAt);
   if (input.notificationConsent === true && !input.notificationPreference) throw new Error("Homes notification consent requires a notification preference.");
+  if (input.allowIncompleteCosts !== undefined && typeof input.allowIncompleteCosts !== "boolean") throw new Error("Choose whether to allow incomplete costs.");
   const now = input.now ?? new Date().toISOString();
   return await mutateSearch(db, input, "search_criteria_updated", async (transaction, current) => {
     await transaction.execute(
       `UPDATE homes_search_subscriptions SET
+        allow_incomplete_costs = CASE WHEN $39 THEN $40 ELSE allow_incomplete_costs END,
         hard_requirements = CASE WHEN $35 THEN $36 ELSE hard_requirements END,
         preferences = CASE WHEN $37 THEN $38 ELSE preferences END,
         apartment_type = CASE WHEN $1 THEN $2 ELSE apartment_type END,
         area_label = CASE WHEN $3 THEN $4 ELSE area_label END,
-        max_rent_minor_units = CASE WHEN $5 THEN $6 ELSE max_rent_minor_units END,
+        max_rent_minor_units = CASE WHEN $8 AND $9 = 'rent_plus_disclosed_fees' AND $31 AND NOT $5 THEN NULL WHEN $5 THEN $6 ELSE max_rent_minor_units END,
         currency = CASE WHEN $5 OR $31 OR $33 THEN 'NGN' ELSE currency END,
-        max_rent_period = CASE WHEN $5 THEN $7 ELSE max_rent_period END,
-        max_upfront_minor_units = CASE WHEN $31 THEN $32 ELSE max_upfront_minor_units END,
+        max_rent_period = CASE WHEN $8 AND $9 = 'rent_plus_disclosed_fees' AND $31 AND NOT $5 THEN NULL WHEN $5 THEN $7 ELSE max_rent_period END,
+        max_upfront_minor_units = CASE WHEN $8 AND $9 = 'rent_only' THEN NULL WHEN $31 THEN $32 ELSE max_upfront_minor_units END,
         unresolved_budget_minor_units = CASE WHEN $33 THEN $34 WHEN $5 OR $31 THEN NULL ELSE unresolved_budget_minor_units END,
         fee_treatment = CASE WHEN $8 THEN $9 ELSE fee_treatment END,
         move_in_start = CASE WHEN $10 THEN $11 ELSE move_in_start END,
@@ -214,7 +219,7 @@ export async function updateHomesSearch(
         input.expiresAt !== undefined, input.expiresAt ?? null, now, current.id,
         input.maxUpfrontMinorUnits !== undefined, input.maxUpfrontMinorUnits ?? null,
         input.unresolvedBudgetMinorUnits !== undefined, input.unresolvedBudgetMinorUnits ?? null,
-        input.hardRequirements !== undefined, input.hardRequirements ?? null,input.preferences !== undefined,input.preferences ?? null],
+        input.hardRequirements !== undefined, input.hardRequirements ?? null,input.preferences !== undefined,input.preferences ?? null,input.allowIncompleteCosts !== undefined,input.allowIncompleteCosts ?? false],
     );
     return { fieldsUpdated: true, exactReferenceLocationChanged: false };
   });
@@ -356,15 +361,16 @@ export async function expireHomesSearch(db: AppDatabase, input: HomesSearchScope
 
 export function searchReviewSummary(search: HomesSearchSubscription, action: HomesSearchAction): string {
   const actionLabel = action.replace("_search", "").replace("_", " ");
+  const { packageMaximum: packageLimit, rentMaximum } = rentalBudgetLimits(search);
   return [
     `Review search v${search.version} — ${actionLabel}`,
     `Must-haves: ${search.hardRequirements??"none stated"}${search.hardRequirements?"; details unconfirmed, staff review required":""}`,
     `Preferences: ${search.preferences??"none stated"}; optional, not hard exclusions`,
     `Type: ${search.apartmentType ?? "not set"}`,
     `Area: ${search.areaLabel ?? (search.referenceLatitude !== undefined ? "private reference location" : "not set")}`,
-    `Maximum rent: ${search.maxRentMinorUnits ? `${formatNaira(search.maxRentMinorUnits)} ${search.maxRentPeriod}` : "not specified"}`,
-    `Maximum upfront cash: ${search.maxUpfrontMinorUnits ? formatNaira(search.maxUpfrontMinorUnits) : "not set"}`,
-    `Fees: ${search.maxUpfrontMinorUnits ? "all upfront rent and mandatory fees must fit the cash limit" : search.feeTreatment === "rent_plus_disclosed_fees" ? "annual rent and disclosed fees must fit the stated annual limit; upfront cash limit not specified" : "disclosed separately; upfront cash limit not specified"}`,
+    ...(rentMaximum !== undefined ? [`Maximum rent: ${formatNaira(rentMaximum)} ${search.maxRentPeriod}`] : []),
+    ...(packageLimit ? [`Maximum Total package: ${formatNaira(packageLimit)}`] : []),
+    `Fees: ${search.maxUpfrontMinorUnits ? "rent and included charges must fit Maximum Total package; separately paid charges are excluded" : search.feeTreatment === "rent_plus_disclosed_fees" ? "rent and included charges must fit the Total package limit" : "disclosed separately; Total package limit not specified"}`,
     `Move-in: ${search.moveInStart ?? "not set"}${search.moveInEnd ? ` to ${search.moveInEnd}` : ""}`,
     `Notifications: ${search.notificationPreference ?? "standard"}; consent ${search.notificationConsent ? "given" : "not given"}`,
     ...(search.maxDistanceKm ? [`Maximum distance: ${search.maxDistanceKm} km straight-line boundary`] : []),
@@ -425,6 +431,7 @@ function searchDigest(search: HomesSearchSubscription, targetStatus: string): st
 }
 function mapSearch(row: SearchRow): HomesSearchSubscription {
   return {
+    allowIncompleteCosts: Boolean(row.allow_incomplete_costs),
     id: row.id, tenantId: row.tenant_id, participantId: row.participant_id, conversationIdentity: row.conversation_identity,
     sourceRouteId: row.source_route_id, sourceEventId: row.source_event_id, status: row.status,
     ...(row.hard_requirements?{hardRequirements:row.hard_requirements}:{}),...(row.preferences?{preferences:row.preferences}:{}),
@@ -447,7 +454,6 @@ function mapSearch(row: SearchRow): HomesSearchSubscription {
 }
 function validDate(value: string): void { if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(`${value}T00:00:00Z`))) throw new Error("Homes date must use YYYY-MM-DD."); }
 function validTimestamp(value: string): void { if (!value || Number.isNaN(Date.parse(value))) throw new Error("Homes timestamp is invalid."); }
-function formatNaira(value: number): string { return new Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN", maximumFractionDigits: 0 }).format(value / 100); }
 
 async function suppressSearchDiscovery(db: AppDatabase, tenantId: string, subscriptionId: string, now: string): Promise<void> {
  await db.execute("UPDATE homes_visit_reminders SET status='cancelled',updated_at=$1 WHERE tenant_id=$2 AND status='waiting' AND visit_id IN (SELECT v.id FROM homes_self_visits v JOIN homes_matches m ON m.id=v.match_id WHERE m.subscription_id=$3)",[now,tenantId,subscriptionId]);

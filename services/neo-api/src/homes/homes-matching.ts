@@ -5,7 +5,7 @@ import { homesAccessAlertDeliveryPlan } from "./mobile-access-passes/access-pass
 import { applicationUrl, readEnv } from "../shared/env";
 import { homesMediaPreview, homesNativeMediaAllowed } from "./homes-native-media";
 import { homesPropertyDetail } from "./homes-renter-journey";
-import { homesCostBreakdown, type HomesCostFee } from "./homes-costs";
+import { formatNaira, homesCostBreakdown, rentalBudgetLimits, type HomesCostFee } from "./homes-costs";
 import type { AppDatabase } from "../shared/db";
 import { enqueueOutboxCommand, DeferredCommandError, type OutboxCommand } from "../shared/durable-queue";
 import type { UploadStorage } from "../shared/uploads";
@@ -34,6 +34,9 @@ export type HomesMatchAlertCommandPayload = {
   toPhoneNumber: string;
 };
 export type HomesDomainNotificationCommandPayload = HomesMatchAlertCommandPayload | {
+  kind: "rental_cost_change"; listingId: string; listingVersion: number; recipientParticipantId: string; routeId: string;
+  channelAddress: { businessAccountId: string; phoneNumberId: string; routeId: string }; toPhoneNumber: string;
+} | {
   kind: "match_media";
   matchId: string;
   seekerParticipantId: string;
@@ -62,14 +65,14 @@ export type HomesDomainNotificationCommandPayload = HomesMatchAlertCommandPayloa
 type ListingRow = {
   id: string; tenant_id: string; owner_participant_id: string; conversation_identity: string; source_route_id: string; status: string;
   apartment_type: string | null; rent_minor_units: string | number | null; rent_period: "monthly" | "annual" | null;
-  rent_periods_due_upfront: number | null; fees_confirmed: boolean;
+  rent_periods_due_upfront: number | null; fees_confirmed: boolean; rental_costs_json: string | null;
   availability_date: string | null; latitude: string | number | null; longitude: string | number | null; area_label: string | null;
   version: number; expires_at: string | null; published_at: string | null; created_at: string; updated_at: string;
 };
 type SearchRow = {
   id: string; tenant_id: string; participant_id: string; conversation_identity: string; source_route_id: string; status: string;
   apartment_type: string | null; area_label: string | null; reference_latitude: string | number | null; reference_longitude: string | number | null;
-  hard_requirements: string | null; preferences: string | null; max_upfront_minor_units: string | number | null;
+  hard_requirements: string | null; preferences: string | null; max_upfront_minor_units: string | number | null; allow_incomplete_costs: boolean;
   max_rent_minor_units: string | number | null; max_rent_period: "monthly" | "annual" | null; fee_treatment: "rent_only" | "rent_plus_disclosed_fees" | null;
   move_in_start: string | null; move_in_end: string | null; max_distance_km: string | number | null; desired_travel_minutes: number | null;
   travel_mode: "driving" | "walking" | "transit" | null; notification_preference: "standard" | "instant" | null;
@@ -87,7 +90,7 @@ type MatchAlertListing = {
   rent_minor_units: string | number | null;
   rent_period: "monthly" | "annual" | null;
   availability_date: string | null;
-  rent_periods_due_upfront: number | null; fees_confirmed: boolean;
+  rent_periods_due_upfront: number | null; fees_confirmed: boolean; rental_costs_json: string | null;
 };
 export type InterestPayload = { matchId: string; listingId: string; listingVersion: number; subscriptionId: string; subscriptionVersion: number; seekerParticipantId: string; eligibilityDigest: string };
 export type ConsentPayload = { matchId: string; interestId: string; listingId: string; listingVersion: number; listerParticipantId: string; eligibilityDigest: string };
@@ -100,6 +103,19 @@ export const CONSENT_CONFIRMATION = defineDomainConfirmationRegistration<"homes"
   schemaVersion: "neo-domain-confirmation-registration-v1", domain: "homes", actionContractVersion: "neo-homes-introduction-actions-v1",
   codecs: { consent_introduction: { payloadSchemaVersion: "neo-homes-introduction-consent-v1", validate(payload) { if (!payload?.matchId || !payload.interestId || !payload.listerParticipantId || !/^[a-f0-9]{64}$/.test(payload.eligibilityDigest)) throw new Error("Homes introduction consent requires an exact match and lister binding."); } } },
 });
+
+export async function queueHomesRentalCostChangeNotifications(db: AppDatabase, input: {
+  tenantId: string; listingId: string; listingVersion: number; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; traceId: string;
+}): Promise<void> {
+  const people = await db.query<{ id: string; canonical_phone: string }>(`SELECT DISTINCT p.id,p.canonical_phone FROM homes_participants p
+    JOIN homes_interests i ON i.tenant_id=p.tenant_id AND i.seeker_participant_id=p.id JOIN homes_search_subscriptions s ON s.id=i.subscription_id AND s.tenant_id=i.tenant_id
+    WHERE i.tenant_id=$1 AND i.listing_id=$2 AND i.status='expressed' AND s.notification_consent=TRUE AND s.status='active' AND (s.expires_at IS NULL OR s.expires_at > $3)`, [input.tenantId, input.listingId, new Date().toISOString()]);
+  for (const person of people) await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
+    tenantId: input.tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification", aggregateType: "homes_listing", aggregateId: input.listingId,
+    payload: { kind: "rental_cost_change", listingId: input.listingId, listingVersion: input.listingVersion, recipientParticipantId: person.id, routeId: input.routeId, channelAddress: { ...input.channelAddress, routeId: input.routeId }, toPhoneNumber: person.canonical_phone },
+    idempotencyKey: `homes-cost-change:${input.listingId}:v${input.listingVersion}:${person.id}`, orderingSequence: input.listingVersion, provider: "meta", traceId: input.traceId,
+  });
+}
 
 export async function recordHomesTravelEvidence(db: AppDatabase, input: {
   tenantId: string; listingId: string; subscriptionId: string; provider: string; travelMode: "driving" | "walking" | "transit";
@@ -160,6 +176,16 @@ export async function evaluateHomesSearchMatches(db: AppDatabase, input: {
 }
 
 export async function deliverHomesDomainNotification(db: AppDatabase, command: OutboxCommand<HomesDomainNotificationCommandPayload>, provider: WhatsAppProvider, storage?: UploadStorage, mediaConfig?: { baseUrl: string; secret: string }, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
+  if (command.payload.kind === "rental_cost_change") {
+    const payload = command.payload;
+    const allowed = await db.queryOne(`SELECT p.canonical_phone FROM homes_participants p JOIN homes_interests i ON i.tenant_id=p.tenant_id AND i.seeker_participant_id=p.id
+      JOIN homes_search_subscriptions s ON s.id=i.subscription_id AND s.tenant_id=i.tenant_id JOIN homes_listings l ON l.id=i.listing_id AND l.tenant_id=i.tenant_id
+      WHERE p.tenant_id=$1 AND p.id=$2 AND l.id=$3 AND l.status='published' AND l.version >= $4 AND i.status='expressed' AND s.notification_consent=TRUE AND s.status='active' AND (s.expires_at IS NULL OR s.expires_at > $5) AND (l.expires_at IS NULL OR l.expires_at > $5) LIMIT 1`, [command.tenantId, payload.recipientParticipantId, payload.listingId, payload.listingVersion, new Date().toISOString()]);
+    if (!allowed || allowed.canonical_phone !== payload.toPhoneNumber) return { providerReference: `rental-cost-change:${command.id}:suppressed` };
+    const result = await provider.sendMessage({ toPhoneNumber: payload.toPhoneNumber, messageType: "text", body: "An apartment you expressed interest in has changed its rental costs. Review its current itemised Total package and charges paid separately before confirming anything further.", channelAddress: payload.channelAddress,
+      commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10000, traceId: command.traceId } });
+    return { providerReference: result.providerMessageId, response: result.rawPayload };
+  }
   if (command.payload.kind === "match_media") return await deliverHomesMatchMedia(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "match_media" }>>, provider, storage, mediaConfig);
   if (command.payload.kind === "lister_consent") return await deliverListerConsentNotification(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "lister_consent" }>>, provider);
   if (command.payload.kind === "introduction") return await deliverIntroductionNotification(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, provider);
@@ -213,7 +239,7 @@ export async function deliverHomesMatchAlert(db: AppDatabase, command: OutboxCom
     : undefined;
   if (plan && Date.parse(now) < Date.parse(plan.deliverAfter)) throw new DeferredCommandError(plan.deliverAfter);
   const listing = await db.queryOne<MatchAlertListing>(
-    "SELECT apartment_type, area_label, rent_minor_units, rent_period, rent_periods_due_upfront, fees_confirmed, availability_date FROM homes_listings WHERE id = $1 AND tenant_id = $2",
+    "SELECT apartment_type, area_label, rent_minor_units, rent_period, rent_periods_due_upfront, fees_confirmed, rental_costs_json, availability_date FROM homes_listings WHERE id = $1 AND tenant_id = $2",
     [current.listingId, command.tenantId],
   );
   if (!listing) throw new Error("Homes match listing is unavailable before delivery.");
@@ -309,7 +335,9 @@ export async function stageHomesInterest(db: AppDatabase, input: {
     await db.execute(`INSERT INTO homes_interests (id, tenant_id, match_id, listing_id, listing_version, subscription_id, subscription_version, seeker_participant_id, status, review_digest, created_at, updated_at)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'review', $9, $10, $11)`, [interest.id, input.tenantId, match.id, match.listingId, match.listingVersion, match.subscriptionId, match.subscriptionVersion, input.seekerParticipantId, reviewDigest, now, now]);
   }
-  const summary = `Request an introduction for this ${match.reasons.join(", ")} match. Your contact is shared only if the person moving out also consents.`;
+  const costsListing = await db.queryOne<ListingRow>("SELECT * FROM homes_listings WHERE tenant_id=$1 AND id=$2", [input.tenantId, match.listingId]);
+  const costSummary = costsListing ? homesCostBreakdown(costListing(costsListing), await matchCostFees(db, input.tenantId, match.listingId)).lines.join("\n") : "Total package not confirmed";
+  const summary = costSummary + "\n\n" + `Request an introduction for this ${match.reasons.join(", ")} match. Your contact is shared only if the person who listed this apartment also consents.`;
   const open = await findOpenDomainConfirmation(db, INTEREST_CONFIRMATION, { tenantId: input.tenantId, actorId: input.actorId, subjectId: interest.id, sessionId: input.conversationIdentity, actionType: "express_interest" });
   if (open && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { interestId: interest.id, summary: open.confirmation.displayedSummary, token: open.token };
   const confirmation = await createDomainConfirmation(db, INTEREST_CONFIRMATION, {
@@ -324,7 +352,7 @@ export async function confirmHomesInterest(db: AppDatabase, input: {
   tenantId: string; interestId: string; seekerParticipantId: string; actorId: string; conversationIdentity: string; token: string; confirmationEventId: string; traceId: string; now?: string;
 }): Promise<{ interestId: string; matchId: string; listerParticipantId: string }> {
   return await db.transaction(async (transaction) => {
-    await transaction.queryOne<{ status: string; match_id: string }>("SELECT status, match_id FROM homes_interests WHERE id = $1 AND tenant_id = $2 FOR UPDATE", [input.interestId, input.tenantId]);
+    await lockInterestCostDisclosure(transaction, input.tenantId, input.interestId);
     const now = input.now ?? new Date().toISOString();
     const confirmation = await claimDomainConfirmation(transaction, INTEREST_CONFIRMATION, { tenantId: input.tenantId, token: input.token, actorId: input.actorId, subjectId: input.interestId, sessionId: input.conversationIdentity, confirmationEventId: input.confirmationEventId, now });
     const match = await currentMatchEligibility(transaction, confirmation.payload.matchId, now);
@@ -362,7 +390,7 @@ export async function confirmHomesListerConsent(db: AppDatabase, input: {
   tenantId: string; matchId: string; interestId: string; listerParticipantId: string; actorId: string; conversationIdentity: string; token: string; confirmationEventId: string; traceId: string; now?: string;
 }): Promise<{ introductionId: string; seekerPhone: string; listerPhone: string }> {
   return await db.transaction(async (transaction) => {
-    const interestState = await transaction.queryOne<{ status: string; match_id: string }>("SELECT status, match_id FROM homes_interests WHERE id = $1 AND tenant_id = $2 FOR UPDATE", [input.interestId, input.tenantId]);
+    const interestState = await lockInterestCostDisclosure(transaction, input.tenantId, input.interestId);
     const now = input.now ?? new Date().toISOString();
     const confirmation = await claimDomainConfirmation(transaction, CONSENT_CONFIRMATION, { tenantId: input.tenantId, token: input.token, actorId: input.actorId, subjectId: input.interestId, sessionId: input.conversationIdentity, confirmationEventId: input.confirmationEventId, now });
     if (!interestState || interestState.status !== "expressed" || interestState.match_id !== input.matchId) throw new Error("Homes interest is no longer open.");
@@ -388,6 +416,13 @@ export async function confirmHomesListerConsent(db: AppDatabase, input: {
     await connectionEvent(transaction, { tenantId: input.tenantId, subjectType: "introduction", subjectId: introduction.id, actorId: input.actorId, eventType: "mutual_consent_introduction_created", sourceEventId: input.confirmationEventId, traceId: input.traceId, metadata: { terminalOutcome: true }, now });
     return { introductionId: introduction.id, seekerPhone, listerPhone };
   });
+}
+
+async function lockInterestCostDisclosure(db: AppDatabase, tenantId: string, interestId: string) {
+  const interest = await db.queryOne<{ status: string; match_id: string }>("SELECT status, match_id FROM homes_interests WHERE id = $1 AND tenant_id = $2 FOR UPDATE", [interestId, tenantId]);
+  await db.queryOne(`SELECT l.id FROM homes_listings l JOIN homes_interests i ON i.listing_id=l.id AND i.tenant_id=l.tenant_id
+    WHERE i.id=$1 AND i.tenant_id=$2 FOR SHARE OF l`, [interestId, tenantId]);
+  return interest;
 }
 
 export async function homesMetrics(db: AppDatabase, tenantId: string): Promise<Record<string, number | null>> {
@@ -427,16 +462,18 @@ export async function homesMetrics(db: AppDatabase, tenantId: string): Promise<R
 
 async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCostFee[], search: SearchRow, now: string): Promise<{ eligible: boolean; reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string }> {
   const annualRent = Number(listing.rent_minor_units ?? 0) * (listing.rent_period === "monthly" ? 12 : 1);
-  const annualMaximum = search.max_rent_minor_units === null ? undefined : Number(search.max_rent_minor_units) * (search.max_rent_period === "monthly" ? 12 : 1);
+  const { packageMaximum, rentMaximum } = rentalBudgetLimits({ maxRentMinorUnits: search.max_rent_minor_units === null ? undefined : Number(search.max_rent_minor_units), maxUpfrontMinorUnits: search.max_upfront_minor_units === null ? undefined : Number(search.max_upfront_minor_units), feeTreatment: search.fee_treatment ?? undefined });
+  const annualMaximum = rentMaximum === undefined ? undefined : rentMaximum * (search.max_rent_period === "monthly" ? 12 : 1);
   const costs = homesCostBreakdown(costListing(listing), fees);
-  const annualTotal = search.fee_treatment === "rent_plus_disclosed_fees" ? costs.annualRentPlusFeesMinorUnits ?? annualRent : annualRent;
+  const annualTotal = annualRent;
   const reject = { eligible: false, reasons: [], annualTotal };
   if(search.hard_requirements) return reject; // Unconfirmed extra must-haves need staff sourcing, never silent weakening.
-  if (search.fee_treatment === "rent_plus_disclosed_fees" && costs.annualRentPlusFeesMinorUnits === undefined) return reject;
+  if (!costs.complete && !search.allow_incomplete_costs) return reject;
+  if (packageMaximum !== undefined && costs.knownUpfrontMinorUnits > packageMaximum) return reject;
   if (!listing.rent_period || !Number.isSafeInteger(annualTotal) || annualTotal <= 0 || !sameApartmentType(listing.apartment_type, search.apartment_type)) return reject;
-  if (annualMaximum !== undefined && (!search.max_rent_period || !Number.isSafeInteger(annualMaximum) || annualTotal > annualMaximum)) return reject;
-  if (search.max_upfront_minor_units !== null && (!costs.complete || costs.knownUpfrontMinorUnits > Number(search.max_upfront_minor_units))) return reject;
-  if (annualMaximum === undefined && search.max_upfront_minor_units === null) return reject;
+  if (annualMaximum !== undefined && (!search.max_rent_period || !Number.isSafeInteger(annualMaximum) || annualRent > annualMaximum)) return reject;
+
+  if (annualMaximum === undefined && packageMaximum === undefined) return reject;
   const availableBy = search.move_in_end ?? search.move_in_start;
   if (!listing.availability_date || !availableBy || listing.availability_date > availableBy) return { eligible: false, reasons: [], annualTotal };
   let distanceKm: number | undefined;
@@ -450,7 +487,7 @@ async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCo
     if (!evidence || evidence.duration_minutes > search.desired_travel_minutes) return { eligible: false, reasons: [], annualTotal, distanceKm };
     travelEvidenceId = evidence.id;
   }
-  return { eligible: true, annualTotal, distanceKm, travelEvidenceId, reasons: ["apartment type", ...(annualMaximum !== undefined ? [search.fee_treatment === "rent_plus_disclosed_fees" ? "annual rent and disclosed fees limit" : "rent limit"] : []), ...(search.max_upfront_minor_units !== null ? ["upfront cash limit"] : []), "availability", ...(distanceKm !== undefined ? ["straight-line distance"] : ["area"]), ...(travelEvidenceId ? ["fresh provider travel evidence"] : [])] };
+  return { eligible: true, annualTotal, distanceKm, travelEvidenceId, reasons: ["apartment type", ...(!costs.complete ? ["Possible match: Total package not confirmed; lister must confirm missing charges"] : []), ...(annualMaximum !== undefined ? [search.fee_treatment === "rent_plus_disclosed_fees" ? "Total package limit" : "rent limit"] : []), ...(search.max_upfront_minor_units !== null ? ["Total package limit"] : []), "availability", ...(distanceKm !== undefined ? ["straight-line distance"] : ["area"]), ...(travelEvidenceId ? ["fresh provider travel evidence"] : [])] };
 }
 
 async function upsertMatch(db: AppDatabase, listing: ListingRow, search: SearchRow, decision: { reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string }, now: string): Promise<HomesMatch> {
@@ -512,25 +549,28 @@ function matchAlertMessage(match: HomesMatch, listing: MatchAlertListing, fees: 
   const distance = match.distanceKm !== undefined ? ` It is ${match.distanceKm.toFixed(1)} km straight-line from your private reference.` : "";
   const rent = listing.rent_minor_units && listing.rent_period ? `${formatNaira(Number(listing.rent_minor_units))} ${listing.rent_period}` : "Ask before connecting";
   const costs = homesCostBreakdown(costListing(listing), fees);
-  const body = [
+  let body = [
     "One apartment matches your search.",
     "",
     `${listing.apartment_type ?? "Apartment"} • ${publicHomesAreaLabel(listing.area_label) ?? "Area shared privately"}`,
     `Rent: ${rent}`,
     ...costs.lines,
-    `Upfront: ${formatNaira(costs.knownUpfrontMinorUnits)} ${costs.complete ? "total (supplier-reported)" : "known subtotal; total incomplete"}`,
+    `Total package${costs.complete ? "" : " not confirmed, known charges"}: ${formatNaira(costs.knownUpfrontMinorUnits)}`,
     "Confirm the terms before paying.",
     `Available: ${listing.availability_date ?? "Ask before connecting"}`,
     `Why it matches: ${match.reasons.join(", ")}.${distance}`,
     "",
     "Address and contacts stay private until mutual consent. Travel time needs fresh provider evidence and is never guaranteed.",
   ].join("\n");
-  if (body.length > 1024) throw new Error("Homes match card exceeds the safe WhatsApp message size.");
+  if (body.length > 1024) body = ["One apartment matches your search.", `Rent: ${rent}`,
+    costs.complete ? `Total package: ${formatNaira(costs.knownUpfrontMinorUnits)}` : "Total package not confirmed.",
+    "Open this apartment in Neo Homes to review every included charge and charge paid separately before confirming interest.",
+    "Address and contacts stay private until mutual consent."].join("\n");
   return { messageType: "interactive", body, interactive: { type: "button", body, buttons: [{ id: `homes:interest:${match.id}`, title: "I'm interested" }, { id: `homes:decline:${match.id}`, title: "Not for me" }] } };
 }
-function costListing(listing: Pick<ListingRow, "rent_minor_units" | "rent_period" | "rent_periods_due_upfront" | "fees_confirmed">) {
+function costListing(listing: Pick<ListingRow, "rent_minor_units" | "rent_period" | "rent_periods_due_upfront" | "fees_confirmed" | "rental_costs_json">) {
   return { rentMinorUnits: listing.rent_minor_units === null ? undefined : Number(listing.rent_minor_units), rentPeriod: listing.rent_period ?? undefined,
-    rentPeriodsDueUpfront: listing.rent_periods_due_upfront ?? undefined, feesConfirmed: listing.fees_confirmed };
+    ...(listing.rental_costs_json ? { rentalCosts: JSON.parse(listing.rental_costs_json) } : {}), rentPeriodsDueUpfront: listing.rent_periods_due_upfront ?? undefined, feesConfirmed: listing.fees_confirmed };
 }
 async function matchCostFees(db: AppDatabase, tenantId: string, listingId: string): Promise<HomesCostFee[]> {
   const rows = await db.query<{ label: string; amount_minor_units: string | number; cadence: HomesCostFee["cadence"]; due_timing: HomesCostFee["dueTiming"]; refundable: boolean | null; upfront_periods: number | null; source_event_id: string }>(
@@ -608,4 +648,3 @@ function sameArea(listingArea: string | null, searchArea: string | null): boolea
 function haversine(lat1: number, lon1: number, lat2: number, lon2: number): number { const rad = Math.PI / 180; const a = Math.sin((lat2 - lat1) * rad / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin((lon2 - lon1) * rad / 2) ** 2; return Math.round(6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 1000) / 1000; }
 async function connectionEvent(db: AppDatabase, input: { tenantId: string; subjectType: "match" | "alert" | "interest" | "consent" | "introduction"; subjectId: string; actorId: string; eventType: string; sourceEventId: string; traceId: string; metadata: Record<string, unknown>; now: string }): Promise<void> { await db.execute(`INSERT INTO homes_connection_events (id,tenant_id,subject_type,subject_id,actor_id,event_type,source_event_id,trace_id,metadata_json,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`, [randomUUID(), input.tenantId, input.subjectType, input.subjectId, input.actorId, input.eventType, input.sourceEventId, input.traceId, JSON.stringify(input.metadata), input.now]); }
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
-function formatNaira(minorUnits: number): string { return new Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN", maximumFractionDigits: 0 }).format(minorUnits / 100); }
