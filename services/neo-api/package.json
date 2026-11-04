@@ -76,7 +76,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1162.0",
-    "pg": "^8.23.0",
+    "pg": "^8.23.1",
     "swagger-ui-dist": "^5.32.14",
     "tsx": "latest"
   }
