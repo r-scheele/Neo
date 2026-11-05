@@ -1,4 +1,5 @@
 import { useRouter } from "expo-router";
+import { useLocalAuth } from "@/lib/auth/local-session";
 import { StatusBar } from "expo-status-bar";
 import { useState } from "react";
 import { RefreshControl, ScrollView, View } from "react-native";
@@ -58,6 +59,18 @@ function requestTitle(request: HomesPrivacyRequest): string {
 
 /** Privacy and deletion: what stays private, deleting a search and deleting everything. */
 export default function HomesPrivacyScreen() {
+  const { isSignedIn } = useLocalAuth();
+  const router = useRouter();
+  if (isSignedIn) return <SignedInPrivacyScreen />;
+  return <ScrollView className="flex-1 bg-surface" contentContainerClassName="gap-4 px-5 pb-10">
+    <NavBack onPress={() => router.canGoBack() ? router.back() : router.replace("/settings")} />
+    <PageHeading title="Privacy" />
+    {PRIVATE_LINES.map(line => <Text key={line.text}>{line.text}</Text>)}
+    <Text>You can browse without a WhatsApp account. Sign in to review or delete your existing Homes information.</Text>
+  </ScrollView>;
+}
+
+function SignedInPrivacyScreen() {
   const router = useRouter();
   const privacy = useHomesPrivacy();
   const settings = useHomesNotificationSettings();

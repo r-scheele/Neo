@@ -19,6 +19,9 @@ import {
   type HomesSearchSubscription,
 } from "../../../platform/neo-api/src/homes/homes-searches";
 import { evaluateHomesSearchMatches } from "../../../platform/neo-api/src/homes/homes-matching";
+import { findHomesRequestedListings } from "../../../platform/neo-api/src/homes/homes-matching";
+import { getHomesMobilePublishedListing } from "../../../platform/neo-api/src/homes/mobile-listings/service";
+import { formatNaira, homesCostBreakdown } from "../../../platform/neo-api/src/homes/homes-costs";
 import type { HomesParticipant } from "../../../platform/neo-api/src/homes/homes-listings";
 import {
   extractHomesFollowUpDemandCriteria,
@@ -39,6 +42,12 @@ export async function processHomesDemandConversation(
   let participant = await findParticipant(db, input.tenantId, input.event.fromPhoneNumber);
   let draft = participant ? await findHomesSearchDraft(db, { tenantId: input.tenantId, participantId: participant.id, conversationIdentity: input.conversationIdentity }) : undefined;
   const actionFromToken = searchActionToken(body);
+  const requestedSearch = /^(?:find|show|search(?: for)?)(?: me)?(?: some| available)? (?:an? |more )?(?:apartments?|homes?|matches|flats?)(?: please)?[.!?]?$/i.test(body);
+  if (draft && requestedSearch) body = "resume";
+  if (!draft && participant && requestedSearch) {
+    const current = (await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id })).find(search => search.status === "active" || search.status === "paused");
+    if (current) return await requestedResults(db, input.tenantId, current, now);
+  }
 
   if (body === "homes:search:keep") {
     const current = draft ?? (participant
@@ -122,7 +131,9 @@ export async function processHomesDemandConversation(
     }
     const clarification = clarificationPrompt(extraction);
     if (clarification) return response("homes_search_clarification_needed", clarification, 1, draft.id);
-    return response("homes_search_started", demandPrompt((await homesSearchMissingFields(db, searchScope(input, participant, draft)))[0]), 1, draft.id);
+    const missing = await homesSearchMissingFields(db, searchScope(input, participant, draft));
+    if (missing.every(field => field === "notification consent")) return { ...await requestedResults(db, input.tenantId, draft, now), writes: 1 };
+    return response("homes_search_started", demandPrompt(missing[0]), 1, draft.id);
   }
 
   if (/^(?:resume|continue|hi|hello|hey|help|menu)$/i.test(body) && draft.unresolvedBudgetMinorUnits) {
@@ -140,7 +151,7 @@ export async function processHomesDemandConversation(
   } else if (!/^(?:resume|continue|hi|hello|hey|help|menu)$/i.test(body)) {
     const missing = (await homesSearchMissingFields(db, scope))[0];
     if (missing === "notification consent" && /^(?:no|no thanks|not now|don't notify me|do not notify me)$/i.test(body)) {
-      return response("homes_search_saved_private", homesReply("Okay. Your search is saved privately but is not active, and Neo will not send match alerts.", [{ id: "resume", title: "Continue search" }]), 0, draft.id);
+      return await requestedResults(db, input.tenantId, draft, now, true);
     }
     try {
       const extracted = extractHomesFollowUpDemandCriteria(body, now, { allowBareBudget: missing === "maximum rent" || missing === "maximum upfront cash", budgetMeaning: missing === "maximum upfront cash" ? "upfront" : undefined, unresolvedBudgetMinorUnits: draft.unresolvedBudgetMinorUnits });
@@ -168,8 +179,24 @@ export async function processHomesDemandConversation(
   }
 
   const missing = await homesSearchMissingFields(db, scope);
+  if (missing.length === 1 && missing[0] === "notification consent") return { ...await requestedResults(db, input.tenantId, draft, now), writes: 1 };
   if (missing.length > 0) return response("homes_search_progress", demandPrompt(missing[0]), 1, draft.id);
   return await stageAction(db, input, participant!, draft, draft.status==='paused'?"resume_search":"activate_search", now);
+}
+
+async function requestedResults(db: AppDatabase, tenantId: string, search: HomesSearchSubscription, now: string, declined = false): Promise<HomesSupplyConversationResult> {
+  const ids = await findHomesRequestedListings(db, { tenantId, criteria: search, now, limit: 3 });
+  const summaries: string[] = [];
+  for (const listingId of ids) {
+    const listing = await getHomesMobilePublishedListing(db, { tenantId, listingId });
+    if (!listing) continue;
+    const costs = homesCostBreakdown(listing, listing.fees.map(fee => ({ ...fee, sourceEventId: fee.id })));
+    summaries.push(`${listing.apartmentType ?? "Apartment"}, ${listing.areaLabel ?? "Area private"}\nRent: ${formatNaira(listing.rentMinorUnits!)} ${listing.rentPeriod === "monthly" ? "a month" : "a year"}\n${costs.complete ? `Total package: ${formatNaira(costs.knownUpfrontMinorUnits)}` : "Total package not confirmed"}\nAvailable: ${listing.availabilityDate}`);
+  }
+  const existing = search.status !== "draft";
+  const body = [summaries.length ? "These available apartments fit the details you supplied:" : "I could not find a suitable available apartment for those details.", ...summaries,
+    "Exact addresses, contacts and restricted media stay private.", existing ? "These are replies to your search. Your automatic alert preferences are unchanged." : declined ? "Your search stays private and is not active. Automatic WhatsApp alerts are off." : "Would you like to save this request and let Neo notify you with matching WhatsApp alerts?"].join("\n\n");
+  return response(declined ? "homes_search_saved_private" : "homes_search_results", homesReply(body, existing ? [] : declined ? [{ id: "resume", title: "Search again" }] : [{ id: "notify me", title: "Enable match alerts" }, { id: "no thanks", title: "No alerts" }]), 0, search.id);
 }
 
 async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: HomesSearchSubscription, body: string, sourceEventId: string, traceId: string, now: string): Promise<boolean> {

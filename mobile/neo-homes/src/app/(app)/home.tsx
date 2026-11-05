@@ -57,11 +57,10 @@ export default function Home() {
 
       <View className="h-14 flex-row items-center justify-between">
         <Wordmark size="md" />
-        <Avatar
-          imageUrl={user?.hasImage ? user.imageUrl : null}
-          name={user?.firstName}
-          size="sm"
-        />
+        <Pressable accessibilityRole="button" accessibilityLabel="Open profile" onPress={() => router.push("/profile")}
+          className="min-h-11 min-w-11 items-center justify-center rounded-full active:opacity-70">
+          <Avatar imageUrl={user?.hasImage ? user.imageUrl : null} name={user?.firstName} size="sm" />
+        </Pressable>
       </View>
 
       <Text variant="body" className="mt-2">

@@ -160,12 +160,12 @@ export default function Onboarding() {
         <Wordmark size="md" />
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Skip"
-          onPress={goSignIn}
+          accessibilityLabel="Browse apartments"
+          onPress={() => router.push("/browse")}
           className="h-11 justify-center rounded-full bg-glass px-4 active:opacity-70"
         >
           <Text variant="label" tone="ink" className="font-jakarta-semibold">
-            Skip
+            Browse
           </Text>
         </Pressable>
       </View>

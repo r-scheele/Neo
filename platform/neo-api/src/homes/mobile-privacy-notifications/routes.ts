@@ -47,6 +47,7 @@ export const HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER: HomesMobileFeatureHand
   if (!segments) return false;
   const db = ctx.db;
   try {
+    if (segments[0] === "help" && ctx.method === "GET") return await handleHelp(ctx, segments);
     const session = await ctx.requireSession();
     switch (segments[0]) {
       case "settings":

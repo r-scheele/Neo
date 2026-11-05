@@ -4,8 +4,8 @@ import { useCallback, useState } from "react";
 import { RefreshControl, ScrollView, View } from "react-native";
 
 import { IconTile } from "@/components/homes/handoff";
+import { AccountActions } from "@/components/homes/account-actions";
 import { Alert, Button, IconButton, Text } from "@/components/ui";
-import { Wordmark } from "@/components/brand/wordmark";
 import { searchAgentApi } from "@/features/homes/search-agent/api";
 
 // Feature 1: the Neo Homes home. Three choices, no prose menu.
@@ -94,10 +94,10 @@ export default function HomesHome() {
       </View>
 
       <View className="flex-row items-center justify-between">
-        <Wordmark size="md" />
         <Text variant="caption" tone="muted">
           {counts ? `${counts.searches} search${counts.searches === 1 ? "" : "es"} · ${counts.active} active` : "Apartments, without the noise."}
         </Text>
+        <AccountActions />
       </View>
 
       {error ? <Alert message={error} tone="danger" onDismiss={() => setError(undefined)} className="mt-4" /> : null}

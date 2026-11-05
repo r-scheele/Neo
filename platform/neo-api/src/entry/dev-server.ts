@@ -159,7 +159,14 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         await evaluateHomesListingMatches(costDb, { ...input, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false });
       } }),
       handleHomesMobileConnectionsRoute,
-      createHomesListingsRouteHandler({ storage: uploadStorage }),
+      createHomesListingsRouteHandler({ storage: uploadStorage, onPublished: async ({ db: listingDb, tenantId, listingId, routeId }) => {
+        if (!env.HOMES_MATCHING_ENABLED) return;
+        const route = whatsappRoutesById.get(routeId ?? HOMES_MOBILE_DEFAULT_ROUTE_ID);
+        if (!route?.enabled || route.domain !== "homes" || route.tenantId !== tenantId || route.environment !== env.APP_ENV) throw new Error("The configured Homes channel is required before publication can start matching.");
+        const sourceEventId = `mobile-listing-published:${listingId}`;
+        await evaluateHomesListingMatches(listingDb, { tenantId, listingId, routeId: route.routeId,
+          channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId }, sourceEventId, traceId: sourceEventId, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED });
+      } }),
       homesMobileMapsDetailsHandler,
       homesSearchHandler,
       HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER,

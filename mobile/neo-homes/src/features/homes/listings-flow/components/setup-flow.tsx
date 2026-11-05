@@ -152,6 +152,7 @@ function SetupScreen({
   const stepId = stepIndexToId(step);
 
   const [role, setRole] = useState<HomesListerRole>(draft.listerRole ?? "moving_out");
+  const [keepRelationship, setKeepRelationship] = useState(Boolean(draft.relationshipLabel));
   const [agencyName, setAgencyName] = useState(draft.agencyName ?? "");
   const [apartmentType, setApartmentType] = useState(draft.apartmentType ?? "");
   const [date, setDate] = useState(draft.availabilityDate ?? "");
@@ -209,6 +210,11 @@ function SetupScreen({
   /** Saves the current step and moves on (or stays when a field is missing). */
   const submit = async (target: "next" | "index") => {
     if (stepId === "role") {
+      if (keepRelationship && draft.relationshipLabel) {
+        if (target === "next") goToStep(step + 1);
+        else finishLater();
+        return;
+      }
       if (role === "agent" && !agencyName.trim()) {
         invalidate();
         return;
@@ -379,11 +385,12 @@ function SetupScreen({
           {stepId === "role" ? (
             <View className="gap-3">
               <View accessibilityRole="radiogroup" className="gap-3">
-                <ChoiceCard icon="home" title="I'm moving out" selected={role === "moving_out"} onPress={() => { setRole("moving_out"); setValidation(false); }} />
-                <ChoiceCard icon="home" title="I'm the landlord" selected={role === "landlord"} onPress={() => { setRole("landlord"); setValidation(false); }} />
-                <ChoiceCard icon="listings" title="I'm an agent" selected={role === "agent"} onPress={() => { setRole("agent"); setValidation(false); }} />
+                {draft.relationshipLabel ? <ChoiceCard icon="person" title={draft.relationshipLabel} selected={keepRelationship} onPress={() => setKeepRelationship(true)} /> : null}
+                <ChoiceCard icon="home" title="I'm moving out" selected={!keepRelationship && role === "moving_out"} onPress={() => { setKeepRelationship(false); setRole("moving_out"); setValidation(false); }} />
+                <ChoiceCard icon="home" title="I'm the landlord" selected={!keepRelationship && role === "landlord"} onPress={() => { setKeepRelationship(false); setRole("landlord"); setValidation(false); }} />
+                <ChoiceCard icon="listings" title="I'm an agent" selected={!keepRelationship && role === "agent"} onPress={() => { setKeepRelationship(false); setRole("agent"); setValidation(false); }} />
               </View>
-              {role === "agent" ? (
+              {!keepRelationship && role === "agent" ? (
                 <Field
                   label="Agency"
                   value={agencyName}

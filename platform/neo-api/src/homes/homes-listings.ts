@@ -468,10 +468,17 @@ export async function listHomesListingMedia(
   return rows.map(mapMedia);
 }
 
+export async function homesListingRelationshipConfirmed(db: AppDatabase, scope: HomesListingScope): Promise<boolean> {
+  return Boolean(await db.queryOne(`SELECT listing_id FROM homes_mobile_listing_profiles WHERE tenant_id=$1 AND listing_id=$2 AND owner_participant_id=$3
+    UNION ALL SELECT listing_id FROM homes_mover_declarations WHERE tenant_id=$1 AND listing_id=$2 AND participant_id=$3 AND status IN ('declared','verified') LIMIT 1`, [scope.tenantId, scope.listingId, scope.ownerParticipantId]));
+}
+
 export async function homesListingMissingFields(db: AppDatabase, scope: HomesListingScope): Promise<string[]> {
   const listing = await getHomesListingOwned(db, scope);
   const media = await listHomesListingMedia(db, scope);
   const missing: string[] = [];
+  const captured = await db.queryOne("SELECT id FROM homes_listing_events WHERE tenant_id=$1 AND listing_id=$2 AND event_type='listing_description_captured' LIMIT 1", [scope.tenantId, scope.listingId]);
+  if (captured && !await homesListingRelationshipConfirmed(db, scope)) missing.push("listing relationship");
   if (listing.latitude === undefined || listing.longitude === undefined) missing.push("canonical location");
   if (!listing.apartmentType) missing.push("apartment type");
   if (!listing.rentMinorUnits || !listing.rentPeriod) missing.push("rent and period");
@@ -665,6 +672,7 @@ export function homesListingReviewSummary(listing: HomesListing, fees: HomesList
     `Area: ${required(listing.areaLabel, "Area label")}`,
     "Canonical location: privately captured",
     `Private media ready: ${interiorCount} interior/walkthrough, ${exteriorCount} exterior/surroundings`,
+    "By publishing, you confirm you have permission to publish these details and media. Forwarding alone proves neither ownership nor authority to collect fees.",
   ].join("\n");
   if (summary.length > 30000) throw new Error("Homes listing review exceeds the supported itemised review size.");
   return summary;

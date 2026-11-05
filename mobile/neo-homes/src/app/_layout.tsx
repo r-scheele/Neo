@@ -99,6 +99,9 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
   return (
     <Stack screenOptions={{ headerShown: false }}>
       <Stack.Screen name="index" />
+      <Stack.Screen name="browse" />
+      <Stack.Screen name="settings" />
+      <Stack.Screen name="account/[topic]" />
       <Stack.Protected guard={!isSignedIn}>
         <Stack.Screen name="onboarding" />
         <Stack.Screen name="(auth)" />
@@ -114,7 +117,6 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
         <Stack.Screen name="profile" />
         <Stack.Screen name="visits" />
         <Stack.Screen name="account/personal-info" />
-        <Stack.Screen name="account/[topic]" />
         <Stack.Protected guard={false}>
         <Stack.Screen
           name="policies"

@@ -97,7 +97,7 @@ test('search landing has a visible return action and refreshes saved counts on B
     react: { useState(initial) { const index = cursor++; if (!(index in state)) state[index] = initial; return [state[index], next => { state[index] = typeof next === 'function' ? next(state[index]) : next; }]; }, useCallback: callback => callback, useEffect() {} },
     'react/jsx-runtime': { jsx: element, jsxs: element }, 'react-native': components, 'expo-status-bar': { StatusBar: 'StatusBar' },
     'expo-router': { useFocusEffect: callback => { focus = callback; }, useRouter: () => ({ canGoBack: () => canGoBack, back() { backCount++; }, replace: path => replaced.push(path), push() {} }) },
-    '@/components/homes/handoff': components, '@/components/ui': components, '@/components/brand/wordmark': components,
+    '@/components/homes/handoff': components, '@/components/ui': components, '@/components/homes/account-actions': components,
     '@/features/homes/search-agent/api': { searchAgentApi: { bootstrap: async () => ({ home: { searchesCount: count, activeCount: 0 } }) } },
   });
   const render = () => { cursor = 0; return nodes(route.default()); };

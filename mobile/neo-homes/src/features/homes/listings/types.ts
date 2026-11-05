@@ -56,6 +56,7 @@ export type HomesListingDraft = {
   status: HomesListingStatus;
   version: number;
   listerRole?: HomesListerRole;
+  relationshipLabel?: string;
   agencyName?: string;
   apartmentType?: string;
   rentMinorUnits?: number;

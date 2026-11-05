@@ -21,7 +21,6 @@ export default function More() {
             { icon: "ticket", label: "Access passes", route: "/homes/access-passes" },
             { icon: "clipboard", label: "Inspections", route: "/homes/inspection-trust" },
             { icon: "calendar", label: "Visits", route: "/visits" },
-            { icon: "person", label: "Profile", route: "/profile" },
           ]}
         />
       </View>

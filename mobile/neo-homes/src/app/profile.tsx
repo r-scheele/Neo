@@ -1,16 +1,14 @@
 import { useLocalAuth } from "@/lib/auth/local-session";
 import { StatusBar } from "expo-status-bar";
-import { useRouter, type Href } from "expo-router";
-import { useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { useRouter } from "expo-router";
+import { ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 
 import { IconTile, SettingsList, StatsCard } from "@/components/homes/handoff";
-import { Alert, Avatar, IconButton, Text } from "@/components/ui";
+import { Avatar, IconButton, Text } from "@/components/ui";
 import { displayName } from "@/lib/profile";
 
-type Row = "personal_info" | "notifications" | "help" | "privacy";
 
 /**
  * The signed-in participant. The account is the WhatsApp participant, so the
@@ -19,24 +17,8 @@ type Row = "personal_info" | "notifications" | "help" | "privacy";
 export default function Profile() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { signOut, user, overview } = useLocalAuth();
-  const [signingOut, setSigningOut] = useState(false);
-  const [signOutError, setSignOutError] = useState(false);
-
+  const { user, overview } = useLocalAuth();
   const name = displayName(user);
-  const open = (row: Row, href: Href) => router.push(href);
-
-  const leave = async () => {
-    setSigningOut(true);
-    setSignOutError(false);
-    try {
-      await signOut();
-    } catch {
-      setSignOutError(true);
-    } finally {
-      setSigningOut(false);
-    }
-  };
 
   return (
     <ScrollView
@@ -59,7 +41,7 @@ export default function Profile() {
           variant="outline"
           size="nav"
           accessibilityLabel="Settings"
-          onPress={() => open("personal_info", "/account/personal-info")}
+          onPress={() => router.push("/settings")}
         />
       </View>
 
@@ -97,17 +79,6 @@ export default function Profile() {
         items={[{ icon: "person", label: "Personal info", route: "/account/personal-info" }]}
       />
 
-      <Text variant="body" tone="muted" className="mt-6 mb-2">
-        Support
-      </Text>
-      <SettingsList
-        items={[
-          { icon: "bell", label: "Notifications", route: "/homes/privacy-notifications/settings" },
-          { icon: "help", label: "Help & support", route: "/homes/privacy-notifications/help" },
-          { icon: "lock", label: "Privacy", route: "/homes/privacy-notifications/privacy" },
-        ]}
-      />
-
       <View className="mt-6 flex-row gap-3 rounded-lg bg-surface-muted p-4">
         <IconTile icon="chat" />
         <View className="flex-1">
@@ -125,17 +96,6 @@ export default function Profile() {
         </View>
       </View>
 
-      {signOutError ? <Alert tone="danger" message="Couldn’t sign out. Check your connection and try again." className="mt-4" /> : null}
-      <Pressable
-        accessibilityRole="button"
-        disabled={signingOut}
-        onPress={() => void leave()}
-        className="mt-6 min-h-11 items-center justify-center active:opacity-70"
-      >
-        <Text variant="button" tone="danger">
-          {signingOut ? "Signing out…" : "Sign out"}
-        </Text>
-      </Pressable>
     </ScrollView>
   );
 }

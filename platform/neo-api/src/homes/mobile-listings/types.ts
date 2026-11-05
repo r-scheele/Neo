@@ -119,6 +119,7 @@ export type HomesMobileListingOwnerView = {
   status: "draft" | "review" | "published" | "expired" | "withdrawn" | "rejected";
   version: number;
   listerRole?: HomesListerRole;
+  relationshipLabel?: string;
   agencyName?: string;
   apartmentType?: string;
   rentMinorUnits?: number;

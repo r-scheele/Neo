@@ -1,15 +1,23 @@
 import { StatusBar } from "expo-status-bar";
-import { useRouter } from "expo-router";
+import { Redirect, useLocalSearchParams, useRouter } from "expo-router";
+import HomesHelpScreen from "@/app/homes/privacy-notifications/help";
+import HomesPrivacyScreen from "@/app/homes/privacy-notifications/privacy";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { IconTile } from "@/components/homes/handoff";
 import { Button, IconButton, Text } from "@/components/ui";
+import { useLocalAuth } from "@/lib/auth/local-session";
 
 // Profile rows whose features don't exist yet.
 export default function AccountTopic() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { topic } = useLocalSearchParams<{ topic?: string }>();
+  const { isSignedIn } = useLocalAuth();
+  if (topic === "help") return <HomesHelpScreen />;
+  if (topic === "privacy") return <HomesPrivacyScreen />;
+  if (!isSignedIn) return <Redirect href="/sign-in" />;
 
   const back = () => (router.canGoBack() ? router.back() : router.replace("/profile"));
 

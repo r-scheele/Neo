@@ -16,7 +16,6 @@ import {
   availabilitySentence,
   isRowComplete,
   listingTitle,
-  publishSummaryRows,
   rentAmount,
   rentPeriodLabel,
   REVIEW_ROWS,
@@ -36,7 +35,6 @@ import {
   Photo,
   ReviewCheckRow,
   ScreenFooter,
-  SummaryRows,
 } from "./bits";
 
 const COMPLETE_MESSAGE = "Everything is filled in. Check the listing once more before it goes live.";
@@ -308,7 +306,7 @@ export function ReviewView({ listingId }: { listingId?: string }) {
         ) : null}
         <View className="mt-4">
           {staged?.rentalCosts ? <RentalCostBreakdownView costs={staged.rentalCosts} review /> : <FlowAlert tone="danger" message="The itemised costs could not be loaded. Review the listing again before publishing." />}
-          <SummaryRows rows={publishSummaryRows(data)} />
+          <Text className="mt-4">{staged?.summary}</Text>
         </View>
         <Pressable
           accessibilityRole="checkbox"

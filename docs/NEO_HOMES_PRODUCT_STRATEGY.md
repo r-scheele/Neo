@@ -58,6 +58,14 @@ Web surfaces are reserved for protected operations or evidence that WhatsApp can
 
 Every consequential step is reviewable and resumable. Publishing a listing, activating a paid urgency benefit, sending a targeted alert, reporting abuse, and sharing contact details require the current actor, subject, state, and versioned action boundary.
 
+### Connected app discovery and forwarded listings
+
+The app can browse current published apartments independently of saved requests, using the same listing records and rental budget meanings. Browsing is available to guests and never enables WhatsApp alerts. Saving a request and consenting to alerts are explicit actions. Direct WhatsApp searches can return suitable apartments before alert consent; automatic listing alerts require a current active matching request and enabled preferences at delivery time.
+
+A forwarded listing starts privately. An unregistered sender's provisional renting-agent route is not a verified identity or account role. The sender chooses their actual relationship using the existing listing relationship records. Original descriptions and proposed fees remain in the private rental-cost draft across app handoff and retries. The existing account challenge, cost review and explicit publication confirmation still apply. Publication records the sender's declaration of permission to publish; it does not verify ownership or authority to collect fees.
+
+The avatar opens the existing profile. The gear opens Settings, with account information, notification preferences, request consent, privacy controls, help and sign out. Inspection and other role-specific entry points remain in their existing destinations.
+
 ### Dedicated Homes number
 
 Neo Homes must run on an entirely separate WhatsApp display number and Meta `phone_number_id` from Neo Commerce. The services may share one signed webhook endpoint and one application image, but the receiving WABA, phone-number ID, environment, tenant, vertical contracts, sender credential version, feature profile, template profile, Flow profile, metrics, and release-evidence profile form one exact route. A Commerce route can never fall through to Homes, and Homes can never borrow the Commerce sender, credential, Flow, template, session, goal, confirmation, queue identity, or certification.
