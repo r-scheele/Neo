@@ -1,0 +1,856 @@
+import { createServer, type IncomingMessage } from "node:http";
+
+import { openDatabase, runMigrations, type AppDatabase } from "../shared/db";
+import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../shared/closed-beta";
+import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
+import { runtimeCapabilityTruth } from "../shared/capability-runtime";
+import { documentationResponseForPath } from "../shared/documentation";
+import { queueSnapshot, runDurableWorkerOnce } from "../shared/durable-queue";
+import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
+import { randomUUID } from "node:crypto";
+import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
+import { createHomesSearchAgentHandler } from "../homes/mobile-search-agent/index";
+import { homesMobileMapsDetailsHandler } from "../homes/mobile-maps-details/handler";
+import { homesRefreshSearchTravelEvidence } from "../homes/mobile-maps-details/distance";
+import { homesMapsProviders } from "../homes/mobile-maps-details/providers/instance";
+import { evaluateHomesSearchMatches, evaluateHomesListingMatches, queueHomesRentalCostChangeNotifications } from "../homes/homes-matching";
+import { RentalCostError } from "../homes/homes-rental-costs";
+import { createRentalCostsHandler } from "../homes/homes-rental-costs-mobile";
+import { createHomesListingsRouteHandler } from "../homes/mobile-listings/index";
+import { handleHomesMobileConnectionsRoute } from "../homes/mobile-connections/index";
+import { handleHomesMobileAccessPassRoute } from "../homes/mobile-access-passes/index";
+import { createInspectionTrustStaffPort, inspectionTrustFeatureHandler } from "../homes/mobile-inspection-trust/index";
+import { createHomesStaffOperationsHandler } from "../homes/mobile-staff-operations/index";
+import { createHomesMobileRouter } from "../homes/homes-mobile-router";
+import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes/homes-mobile-auth";
+import { homesMobileDistanceRewardHandler } from "../homes/homes-mobile-distance-reward";
+import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-payments";
+import { apiUrl, applicationUrl, docsUrl, isFullyMocked, publicSiteUrl, readEnv, type RuntimeEnv } from "../shared/env";
+import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
+import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
+import { createObservability, type Observability } from "../shared/observability";
+import { type OperationalClosureInput } from "../shared/operational-closure";
+import { runtimeOperationalClosure } from "../shared/operational-closure-runtime";
+import { operationsConvergenceScannerSnapshot } from "../shared/operations/convergence-scanner";
+import { createPaymentProviderFromEnv, type PaymentProvider } from "../shared/payments";
+import { createPayoutProviderFromEnv, type PayoutProvider } from "../shared/payout-provider";
+import {
+  createCertifiedLogisticsProvider,
+  createCertifiedNinProvider,
+  createCertifiedPaymentProvider,
+  createCertifiedPayoutProvider,
+  createCertifiedUploadStorage,
+  createCertifiedWhatsAppProvider,
+  providerCertificationGate,
+  providerCertificationHealth,
+  providerCertificationTargetsFromEnv,
+  validProviderCertification,
+} from "../shared/provider-certification";
+import { createLogisticsProviderFromEnv, type LogisticsProvider } from "../shared/shipments";
+import type { SellerCatalogImportProvider } from "../commerce/seller-catalog-import";
+import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCallback, receivePayoutCallback, receiveWhatsAppCallback, WebhookReceiptError } from "../shared/provider-runtime";
+import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
+import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
+import { webResponseForRequest } from "./web";
+import { processBuyerCheckoutFlowRequest, BuyerCheckoutFlowError } from "../../../../whatsapp/neo-commerce/src/buyer-checkout-flow";
+import {
+  decryptWhatsAppFlowRequest,
+  encryptWhatsAppFlowResponse,
+  parseEncryptedWhatsAppFlowRequest,
+  verifyWhatsAppFlowEndpointSignature,
+  whatsappFlowClientErrorNotification,
+  WhatsAppFlowEndpointError,
+} from "../shared/whatsapp-flow-endpoint";
+import { createConversationPlannerFromEnv, mockConversationPlanner } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { createMetaWhatsAppProvider, createMetaWhatsAppProviderFromEnv, mockWhatsAppProvider } from "../shared/whatsapp-provider";
+import { type ConversationPlanner } from "../shared/commerce-conversation-contracts";
+import { type WhatsAppProvider } from "../shared/whatsapp-contracts";
+import { resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget, whatsappNumberRouteHealth, whatsappRouteDirectoryFromEnv } from "../shared/whatsapp-routing";
+import { channelRoutesById, type ChannelRouteDirectory } from "../shared/platform/channel-routing";
+import { REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
+import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
+
+const MAX_REQUEST_BODY_BYTES = 6_000_000;
+const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
+const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
+
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
+  const env = input.env ?? readEnv();
+  const whatsappChannelRoutes = whatsappRouteDirectoryFromEnv(env);
+  const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
+  const db = input.db;
+  const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
+  const rawUploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
+  const identityProvider = input.identityProvider ?? createIdentityProviderFromEnv(env);
+  const rawNinVerificationProvider = input.ninVerificationProvider ?? createNinVerificationProviderFromEnv(env);
+  const rawPayoutProvider = input.payoutProvider ?? createPayoutProviderFromEnv(env);
+  const rawLogisticsProvider = input.logisticsProvider ?? createLogisticsProviderFromEnv(env);
+  const rawWhatsAppProvider = input.whatsappProvider ?? whatsappProviderForEnv(env) ?? mockWhatsAppProvider;
+  const rawPaymentProvider = input.paymentProvider ?? createPaymentProviderFromEnv(env);
+  const certificationTargets = providerCertificationTargetsFromEnv(env, {
+    whatsapp: rawWhatsAppProvider.name,
+    payment: rawPaymentProvider.name,
+    logistics: rawLogisticsProvider.name,
+    identity: rawNinVerificationProvider.name,
+    payout: rawPayoutProvider.name,
+  });
+  const betaPolicy = closedBetaPolicy(env);
+  const commerceAccessPolicy = commerceWhatsAppAccessPolicy(env);
+  const homesBetaPolicy = homesClosedBetaPolicy(env);
+  const uploadStorage = createCertifiedUploadStorage(db, rawUploadStorage, providerCertificationGate(env, certificationTargets.object_storage), betaPolicy);
+  const payoutProvider = createCertifiedPayoutProvider(db, rawPayoutProvider, providerCertificationGate(env, certificationTargets.payout));
+  const logisticsProvider = createCertifiedLogisticsProvider(db, rawLogisticsProvider, providerCertificationGate(env, certificationTargets.logistics), betaPolicy);
+  const whatsappProvider = createCertifiedWhatsAppProvider(db, rawWhatsAppProvider, providerCertificationGate(env, certificationTargets.whatsapp), commerceAccessPolicy);
+  const homesSearchHandler = createHomesSearchAgentHandler({
+    refreshMatches: async ({ db: searchDb, session, search }) => {
+      const route = whatsappRoutesById.get(session.routeId);
+      if (!env.HOMES_MATCHING_ENABLED || !route?.enabled || route.domain !== "homes" || route.tenantId !== session.tenantId || route.environment !== env.APP_ENV) {
+        return { status: "unavailable", message: "Matching needs the configured Homes channel. Your search is saved." };
+      }
+      const travel = await homesRefreshSearchTravelEvidence(searchDb, { tenantId: session.tenantId, participantId: session.participantId, subscriptionId: search.id }, homesMapsProviders());
+      if (travel.unavailable || travel.nextListingId) return { status: "unavailable", message: "Some travel estimates are unavailable. Your search is saved." };
+      const eventId = randomUUID();
+      await evaluateHomesSearchMatches(searchDb, { tenantId: session.tenantId, subscriptionId: search.id, routeId: route.routeId, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false,
+        channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId }, sourceEventId: eventId, traceId: eventId });
+      return { status: "ready" };
+    },
+  });
+  const rawWhatsAppProvidersByRouteId = input.whatsappProvidersByRouteId
+    ?? createWhatsAppRouteProviders(env, whatsappChannelRoutes, rawWhatsAppProvider, Boolean(input.whatsappProvider));
+  const whatsappCertificationTargetsByRouteId = new Map([...whatsappRoutesById.values()].map((route) => {
+    const provider = rawWhatsAppProvidersByRouteId.get(route.routeId);
+    return [route.routeId, whatsappNumberRouteCertificationTarget(route, {
+      ...certificationTargets.whatsapp,
+      provider: provider?.name ?? certificationTargets.whatsapp.provider,
+    })];
+  }));
+  const whatsappProvidersByRouteId = new Map([...rawWhatsAppProvidersByRouteId.entries()].map(([routeId, provider]) => {
+    const route = whatsappRoutesById.get(routeId);
+    return [
+      routeId,
+      createCertifiedWhatsAppProvider(
+        db,
+        provider,
+        providerCertificationGate(env, whatsappCertificationTargetsByRouteId.get(routeId)!),
+        closedBetaPolicyForDomain(route?.domain, { commerce: commerceAccessPolicy, homes: homesBetaPolicy }),
+      ),
+    ];
+  }));
+  const homesRoute = whatsappRoutesById.get(HOMES_MOBILE_DEFAULT_ROUTE_ID);
+  const homesWhatsAppProvider = homesRoute?.enabled && homesRoute.domain === "homes"
+    && homesRoute.tenantId === HOMES_MOBILE_DEFAULT_TENANT_ID && homesRoute.environment === env.APP_ENV
+    ? whatsappProvidersByRouteId.get(homesRoute.routeId)
+    : !whatsappChannelRoutes && (env.APP_ENV === "local" || env.APP_ENV === "test") ? whatsappProvider : undefined;
+  const homesMobileRouter = createHomesMobileRouter({
+    db,
+    env,
+    whatsappProvider: homesWhatsAppProvider,
+    whatsappRoute: homesRoute,
+    featureHandlers: [
+      homesMobileDistanceRewardHandler({ sandboxPaymentProvider: (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_PAYMENT_PROVIDER === false && env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")
+        ? createHomesRewardSandboxPaymentProvider({ secretKey: env.PAYSTACK_SECRET_KEY }) : undefined }),
+      createRentalCostsHandler({ onPublishedChange: async (costDb, change) => {
+        const listing = await costDb.queryOne<{ source_route_id: string }>("SELECT source_route_id FROM homes_listings WHERE tenant_id=$1 AND id=$2", [change.tenantId, change.listingId]);
+        const route = listing && whatsappRoutesById.get(listing.source_route_id);
+        if (!env.HOMES_MATCHING_ENABLED || !route?.enabled || route.domain !== "homes" || route.tenantId !== change.tenantId || route.environment !== env.APP_ENV) throw new RentalCostError("Costs", "The Homes channel must be configured before published costs can change.", 503);
+        const sourceEventId = `rental-cost-change:${change.listingId}:v${change.listingVersion}`;
+        const input = { tenantId: change.tenantId, listingId: change.listingId, listingVersion: change.listingVersion, routeId: route.routeId, channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId }, sourceEventId, traceId: sourceEventId };
+        await queueHomesRentalCostChangeNotifications(costDb, input);
+        await evaluateHomesListingMatches(costDb, { ...input, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false });
+      } }),
+      handleHomesMobileConnectionsRoute,
+      createHomesListingsRouteHandler({ storage: uploadStorage }),
+      homesMobileMapsDetailsHandler,
+      homesSearchHandler,
+      HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER,
+      handleHomesMobileAccessPassRoute,
+      async (ctx) => await inspectionTrustFeatureHandler(ctx, uploadStorage),
+      createHomesStaffOperationsHandler({ inspectionTrust: createInspectionTrustStaffPort(db) }),
+    ],
+  });
+  const paymentProvider = createCertifiedPaymentProvider(db, rawPaymentProvider, {
+    payment: providerCertificationGate(env, certificationTargets.payment),
+    refund: providerCertificationGate(env, certificationTargets.refund),
+  }, betaPolicy);
+  const ninVerificationProvider = createCertifiedNinProvider(db, rawNinVerificationProvider, providerCertificationGate(env, certificationTargets.identity), betaPolicy);
+  const workerHandlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider,
+    paymentProvider,
+    logisticsProvider,
+    conversationPlanner: input.conversationPlanner ?? createConversationPlannerFromEnv(env) ?? mockConversationPlanner,
+    applicationRelease: env.APPLICATION_RELEASE,
+    whatsappDeliveryMode: env.WHATSAPP_DELIVERY_MODE ?? "direct",
+    paymentDeliveryMode: env.PAYMENT_DELIVERY_MODE ?? "direct",
+    logisticsDeliveryMode: env.LOGISTICS_DELIVERY_MODE ?? "direct",
+    appUrl: applicationUrl(env),
+    metaCatalogId: env.META_COMMERCE_CATALOG_ID,
+    addressFlowId: env.META_WHATSAPP_ADDRESS_FLOW_ID,
+    paymentFlowId: env.META_WHATSAPP_PAYMENT_FLOW_ID,
+    buyerCheckoutFlowId: env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID,
+    buyerCheckoutFlowEnabled: env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED,
+    sellerCatalogImportEnabled: env.SELLER_CATALOG_IMPORT_ENABLED,
+    verificationFlowId: env.META_WHATSAPP_VERIFICATION_FLOW_ID,
+    identityHashSecret: env.AUTH_SESSION_SECRET,
+    ninVerificationProvider,
+    uploadStorage,
+    payoutProvider,
+    payoutTransfersEnabled: env.PAYOUT_TRANSFERS_ENABLED,
+    paymentRefundsEnabled: env.PAYMENT_REFUNDS_ENABLED,
+    payoutEncryptionSecret: env.AUTH_SESSION_SECRET,
+    automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? env.APP_ENV !== "production",
+    assistantDialoguePolicyEnabled: env.ASSISTANT_DIALOGUE_POLICY_ENABLED ?? true,
+    assistantGroundedResponseEnabled: env.ASSISTANT_GROUNDED_RESPONSE_ENABLED ?? false,
+    retentionSellerAttentionEnabled: env.RETENTION_SELLER_ATTENTION_ENABLED ?? false,
+    retentionPostPurchaseEnabled: env.RETENTION_POST_PURCHASE_ENABLED ?? false,
+    retentionReorderEnabled: env.RETENTION_REORDER_ENABLED ?? false,
+    retentionSavedIntentsEnabled: env.RETENTION_SAVED_INTENTS_ENABLED ?? false,
+    retentionAlertsEnabled: env.RETENTION_ALERTS_ENABLED ?? false,
+    retentionPersonalizationEnabled: env.RETENTION_PERSONALIZATION_ENABLED ?? false,
+    supplyOrchestrator: env.COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED ? input.supplyOrchestrator : undefined,
+    supplyComparisonEnabled: Boolean(
+      env.COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED
+      && env.COMMERCE_EXTERNAL_SUPPLY_COMPARISON_ENABLED
+      && input.supplyComparisonEnabled,
+    ),
+    closedBeta: commerceAccessPolicy,
+    homesEnabled: env.HOMES_ENABLED ?? false,
+    homesSupplyEnabled: env.HOMES_SUPPLY_ENABLED ?? false,
+    homesDemandEnabled: env.HOMES_DEMAND_ENABLED ?? false,
+    homesMatchingEnabled: env.HOMES_MATCHING_ENABLED ?? false,
+    homesUrgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false,
+    homesClosedBeta: homesBetaPolicy,
+    whatsappProvidersByRouteId,
+    homesMobileAuth: { env, route: homesRoute },
+  });
+  let workerRunning = false;
+  let shuttingDown = false;
+  let lastHomesMediaCleanup = 0;
+  const runWorker = async () => {
+    if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
+    workerRunning = true;
+    input.onWorkerStateChange?.(true);
+    try {
+      if (Date.now() - lastHomesMediaCleanup >= 30_000) {
+        lastHomesMediaCleanup = Date.now();
+        await drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined);
+      }
+      for (let index = 0; index < 50 && !shuttingDown; index += 1) {
+        if (input.workerEnabled?.() === false) break;
+        const result = await runDurableWorkerOnce(db, workerHandlers);
+        if (!result.inbox && !result.outbox) break;
+      }
+    } finally {
+      workerRunning = false;
+      input.onWorkerStateChange?.(false);
+    }
+  };
+  const workerInterval = env.PROCESS_ROLE === "web" ? undefined : setInterval(() => void runWorker(), 250);
+  if (env.PROCESS_ROLE !== "worker") workerInterval?.unref();
+
+  const server = createServer(async (request, response) => {
+    const startedAt = Date.now();
+    const url = new URL(request.url ?? "/", applicationUrl(env));
+    const hostname = requestHostname(request);
+    const requestId = requestCorrelationId(headerValue(request.headers[REQUEST_ID_HEADER]));
+    const send = (status: number, contentType: string, body: string | Buffer, headers: Record<string, string> = {}) => {
+      observability.recordHttpRequest({
+        durationMs: Date.now() - startedAt,
+        method: request.method ?? "UNKNOWN",
+        path: url.pathname,
+        requestId,
+        status,
+      });
+      const nonIndexableOrigin = matchesDistinctOrigin(hostname, applicationUrl(env), publicSiteUrl(env))
+        || matchesDistinctOrigin(hostname, apiUrl(env), publicSiteUrl(env));
+      response.writeHead(status, { "content-type": contentType, "x-request-id": requestId, ...(nonIndexableOrigin ? { "X-Robots-Tag": "noindex, nofollow" } : {}), ...headers });
+      response.end(body);
+    };
+
+    try {
+      const rateLimit = await checkRateLimit(db, request, url);
+      if (rateLimit) {
+        observability.log({
+          event: "rate_limit.blocked",
+          level: "warn",
+          method: request.method ?? "UNKNOWN",
+          path: url.pathname,
+          requestId,
+          remoteAddress: request.socket.remoteAddress,
+          rule: rateLimit.rule,
+          status: 429,
+        });
+        send(429, "application/json", JSON.stringify({ ok: false, error: "Too many requests." }), { "Retry-After": String(rateLimit.retryAfterSeconds) });
+        return;
+      }
+
+      const publicUrl = publicSiteUrl(env);
+
+      if (url.pathname.startsWith("/api/homes") || url.pathname === "/api/auth/session" || url.pathname === "/api/auth/sign-out") {
+        const handled = await homesMobileRouter.handle({ req: request, res: response, url, method: request.method ?? "GET", pathname: url.pathname, db, env });
+        if (handled) return;
+        send(404, "application/json", JSON.stringify({ ok: false, error: "homes_route_unavailable" }));
+        return;
+      }
+
+      if (
+        request.method === "GET"
+        && !url.pathname.startsWith("/assets/")
+        && matchesDistinctOrigin(hostname, docsUrl(env), publicUrl)
+      ) {
+        const docsResponse = documentationResponseForPath(env, url.pathname);
+        send(docsResponse.status, docsResponse.contentType, docsResponse.body);
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/") {
+        if (matchesDistinctOrigin(hostname, apiUrl(env), publicUrl)) {
+          send(
+            200,
+            "application/json",
+            JSON.stringify({
+              name: "Neo API",
+              status: "ok",
+              health: new URL("/health", apiUrl(env)).toString(),
+              ready: new URL("/ready", apiUrl(env)).toString(),
+              docs: docsUrl(env),
+            }),
+          );
+          return;
+        }
+
+        if (matchesDistinctOrigin(hostname, applicationUrl(env), publicUrl)) {
+          send(302, "text/plain; charset=utf-8", "Open Neo at its public site.\n", { Location: publicUrl });
+          return;
+        }
+      }
+
+      if (request.method === "GET" && url.pathname === "/health") {
+        const capabilityTruth = await runtimeCapabilityTruth(db, {
+          env,
+          providerTargets: certificationTargets,
+          closedBetaEnabled: betaPolicy.enabled && !env.COMMERCE_OPEN_BETA_ENABLED,
+          scenarioEvidence: input.capabilityScenarioEvidence,
+        });
+        send(200, "application/json", JSON.stringify({
+          ok: true,
+          appEnv: env.APP_ENV,
+          applicationRelease: env.APPLICATION_RELEASE ?? "unversioned",
+          applicationImageDigest: env.APPLICATION_IMAGE_DIGEST ?? "unversioned",
+          providerEnvironment: env.PROVIDER_CERTIFICATION_ENVIRONMENT ?? env.APP_ENV,
+          mockProvidersEnabled: isFullyMocked(env),
+          closedBeta: {
+            enabled: betaPolicy.enabled,
+            testerCount: await closedBetaTesterCount(db, betaPolicy),
+            linkEnrollment: Boolean(betaPolicy.inviteToken && betaPolicy.whatsappPhoneNumber),
+            sandboxLogistics: betaPolicy.sandboxLogisticsEnabled,
+            sandboxPayouts: betaPolicy.sandboxPayoutsEnabled,
+          },
+          publicTesting: {
+            commerce: Boolean(env.COMMERCE_OPEN_BETA_ENABLED),
+            homes: Boolean(env.HOMES_OPEN_BETA_ENABLED),
+          },
+          capabilityTruth: capabilityHealthSnapshot(capabilityTruth),
+        }));
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/ready") {
+        await db.queryOne("SELECT 1 AS ok");
+        send(200, "application/json", JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/health/providers") {
+        const operationalClosure = await runtimeOperationalClosure(db, {
+          env,
+          targets: certificationTargets,
+          evidence: input.operationalClosureEvidence,
+        });
+        const whatsappRouteCertification = new Map<string, { required: boolean; certified: boolean; expiresAt?: string }>();
+        for (const [routeId, target] of whatsappCertificationTargetsByRouteId) {
+          const gate = providerCertificationGate(env, target);
+          const certification = gate.required ? await validProviderCertification(db, target) : undefined;
+          whatsappRouteCertification.set(routeId, {
+            required: gate.required,
+            certified: !gate.required || Boolean(certification),
+            ...(certification?.expiresAt ? { expiresAt: certification.expiresAt } : {}),
+          });
+        }
+        send(
+          200,
+          "application/json",
+          JSON.stringify({
+            ok: true,
+            configured: providerConfiguration(env),
+            whatsappRoutes: whatsappNumberRouteHealth(whatsappChannelRoutes, whatsappProvidersByRouteId, whatsappRouteCertification),
+            certification: await providerCertificationHealth(db, env, certificationTargets),
+            operationalClosure,
+            operationsConvergence: await operationsConvergenceScannerSnapshot(db),
+            observed: observability.providerHealth(),
+          }),
+        );
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/health/queues") {
+        send(200, "application/json", JSON.stringify({ ok: true, ...await queueSnapshot(db) }));
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/webhooks/whatsapp") {
+        const mode = url.searchParams.get("hub.mode");
+        const token = url.searchParams.get("hub.verify_token");
+        const challenge = url.searchParams.get("hub.challenge");
+
+        if (mode === "subscribe" && token && token === env.META_WHATSAPP_WEBHOOK_VERIFY_TOKEN && challenge) {
+          observability.recordProviderEvent({ ok: true, operation: "webhook.verify", provider: "whatsapp", status: 200 });
+          send(200, "text/plain; charset=utf-8", challenge);
+        } else {
+          observability.recordProviderEvent({ ok: false, operation: "webhook.verify", provider: "whatsapp", status: 403, error: "Invalid WhatsApp webhook verification token." });
+          send(403, "application/json", JSON.stringify({ ok: false, error: "Invalid WhatsApp webhook verification token." }));
+        }
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/webhooks/whatsapp") {
+        const rawBody = await readBody(request);
+        const signature = headerValue(request.headers["x-hub-signature-256"]) ?? headerValue(request.headers["x-neo-whatsapp-signature"]);
+
+        try {
+          const result = await receiveWhatsAppCallback(db, {
+            provider: whatsappProvider,
+            rawBody,
+            signature,
+            traceId: requestId,
+            channelRoutes: whatsappChannelRoutes,
+            environment: env.APP_ENV,
+            closedBeta: betaPolicy,
+            prepareSensitiveEvent: async (event) => {
+              const isIdentityFlow = event.flowResponse && /^(?:seller_identity|verification)$/.test(event.flowResponse.flow_key ?? event.flowResponse.flow_type ?? "");
+              if (!isIdentityFlow) return event;
+              if (betaPolicy.enabled && !await isClosedBetaPhoneAuthorized(db, betaPolicy, event.fromPhoneNumber)) return event;
+              return await stageMerchantNinFlowSubmission(db, event, { encryptionSecret: requiredSecret(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"), provider: ninVerificationProvider });
+            },
+          });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200 });
+          send(200, "application/json", JSON.stringify(result.event.eventType === "whatsapp_status"
+            ? { ok: true, ignored: true }
+            : { ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
+        } catch (error) {
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status, error });
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed WhatsApp event." }));
+        }
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/webhooks/whatsapp/flows") {
+        if (!env.META_WHATSAPP_FLOW_PRIVATE_KEY
+          || !env.META_APP_SECRET
+          || !env.AUTH_SESSION_SECRET) {
+          send(404, "application/json", JSON.stringify({ ok: false, error: "Not found." }));
+          return;
+        }
+        const rawBody = await readBody(request);
+        const signature = headerValue(request.headers["x-hub-signature-256"]);
+        if (!verifyWhatsAppFlowEndpointSignature(rawBody, signature, env.META_APP_SECRET)) {
+          send(432, "text/plain; charset=utf-8", "");
+          return;
+        }
+        let decrypted: ReturnType<typeof decryptWhatsAppFlowRequest> | undefined;
+        try {
+          decrypted = decryptWhatsAppFlowRequest(
+            parseEncryptedWhatsAppFlowRequest(rawBody),
+            env.META_WHATSAPP_FLOW_PRIVATE_KEY,
+            env.META_WHATSAPP_FLOW_PRIVATE_KEY_PASSPHRASE,
+          );
+          const clientError = whatsappFlowClientErrorNotification(decrypted.request);
+          if (clientError) {
+            observability.recordProviderEvent({
+              ok: false,
+              operation: "flow.client_error",
+              provider: "meta",
+              status: 200,
+              error: `${clientError.code}${clientError.message ? `: ${clientError.message}` : ""}`,
+            });
+          }
+          const flowResponse = await processBuyerCheckoutFlowRequest(db, {
+            request: decrypted.request,
+            tokenSecret: env.AUTH_SESSION_SECRET,
+            logisticsProvider,
+            imageAllowedHosts: env.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS,
+          });
+          observability.recordProviderEvent({ ok: true, operation: "flow.endpoint", provider: "meta", status: 200 });
+          send(200, "text/plain; charset=utf-8", encryptWhatsAppFlowResponse(flowResponse, decrypted.aesKey, decrypted.initialVector));
+        } catch (error) {
+          if (error instanceof WhatsAppFlowEndpointError) {
+            observability.recordProviderEvent({ ok: false, operation: "flow.endpoint", provider: "meta", status: error.status, error });
+            send(error.status, "text/plain; charset=utf-8", "");
+            return;
+          }
+          if (decrypted && error instanceof BuyerCheckoutFlowError) {
+            const status = ["expired", "not_found", "not_open", "tampered"].includes(error.code) ? 427 : 400;
+            observability.recordProviderEvent({ ok: false, operation: "flow.endpoint", provider: "meta", status, error });
+            send(status, "text/plain; charset=utf-8", encryptWhatsAppFlowResponse({ error_message: error.message }, decrypted.aesKey, decrypted.initialVector));
+            return;
+          }
+          throw error;
+        }
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/webhooks/payout") {
+        const rawBody = await readBody(request);
+        const signature = headerValue(request.headers["x-paystack-signature"])
+          ?? headerValue(request.headers["x-neo-payout-signature"]);
+        try {
+          const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature, traceId: requestId });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "payout", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
+        } catch (error) {
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "payout", status, error });
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed payout event." }));
+        }
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/webhooks/paystack") {
+        const rawBody = await readBody(request);
+        const signature = headerValue(request.headers["x-paystack-signature"]);
+
+        try {
+          const eventType = paystackEventType(rawBody);
+          if (eventType.startsWith("transfer.")) {
+            const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature, traceId: requestId });
+            observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack-payout", status: 200 });
+            send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+            queueMicrotask(() => void runWorker());
+            return;
+          }
+          const provider = paymentProvider;
+
+          if (provider.name !== "paystack") {
+            throw new Error("Paystack webhook requires the Paystack payment provider.");
+          }
+
+          const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature }, rawBody, traceId: requestId });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
+        } catch (error) {
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "paystack", status, error });
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Paystack event." }));
+        }
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/webhooks/flutterwave") {
+        const rawBody = await readBody(request);
+        const signature = headerValue(request.headers["flutterwave-signature"]);
+        const legacySignature = headerValue(request.headers["verif-hash"]);
+
+        try {
+          const provider = paymentProvider;
+          if (provider.name !== "flutterwave") throw new Error("Flutterwave webhook requires the Flutterwave payment provider.");
+          const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature, legacySignature }, rawBody, traceId: requestId });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "flutterwave", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
+        } catch (error) {
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "flutterwave", status, error });
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Flutterwave event." }));
+        }
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/webhooks/kwik") {
+        const rawBody = await readBody(request);
+        const signature = headerValue(request.headers["x-kwik-signature"]) ?? headerValue(request.headers["x-kwik-webhook-signature"]);
+        try {
+          const provider = logisticsProvider;
+          if (provider.name !== "kwik") throw new WebhookReceiptError(400, "Kwik webhook requires the Kwik logistics provider.");
+          const result = await receiveLogisticsCallback(db, { provider, rawBody, signature, traceId: requestId });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "kwik", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
+        } catch (error) {
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "kwik", status, error });
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Kwik event." }));
+        }
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/webhooks/sendbox") {
+        const rawBody = await readBody(request);
+        const signature = url.searchParams.get("token") ?? headerValue(request.headers["x-sendbox-signature"]);
+        try {
+          const provider = logisticsProvider;
+          if (provider.name !== "sendbox") throw new WebhookReceiptError(400, "Sendbox webhook requires the Sendbox logistics provider.");
+          const result = await receiveLogisticsCallback(db, { provider, rawBody, signature, traceId: requestId });
+          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "sendbox", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          queueMicrotask(() => void runWorker());
+        } catch (error) {
+          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "sendbox", status, error });
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Sendbox event." }));
+        }
+        return;
+      }
+
+      const contentType = headerValue(request.headers["content-type"]);
+      const webBody = request.method === "POST" ? await readWebBody(request, contentType) : undefined;
+      const webResponse = await webResponseForRequest(db, env, request.method, request.url, webBody, {
+        hostname,
+        cookie: headerValue(request.headers.cookie),
+        contentType,
+        uploadStorage,
+        identityProvider,
+        payoutProvider,
+        paymentProvider,
+        logisticsProvider,
+        whatsappProvider,
+        sellerCatalogImportProvider: input.sellerCatalogImportProvider,
+      });
+
+      if (webResponse) {
+        send(webResponse.status, webResponse.contentType, webResponse.body, webResponse.headers);
+        return;
+      }
+
+      send(200, "text/plain; charset=utf-8", "Neo is running. Check /health or /stores/{store-slug}.\n");
+    } catch (error) {
+      const status = error instanceof RequestBodyTooLargeError ? 413 : 500;
+      observability.log({ event: "http.error", error: error instanceof Error ? error.message : String(error), level: "error", path: url.pathname, requestId, status });
+      send(status, "application/json", JSON.stringify({ ok: false, error: status === 413 ? "Request body too large." : "Request failed." }));
+    }
+  });
+
+  const originalClose = server.close.bind(server);
+  server.close = ((callback?: (error?: Error) => void) => {
+    shuttingDown = true;
+    if (workerInterval) clearInterval(workerInterval);
+    const closeWhenIdle = () => {
+      if (workerRunning) { setTimeout(closeWhenIdle, 5); return; }
+      originalClose(callback);
+    };
+    closeWhenIdle();
+    return server;
+  }) as typeof server.close;
+
+  return server;
+}
+
+function requestHostname(request: IncomingMessage): string {
+  const forwardedHost = headerValue(request.headers["x-forwarded-host"]);
+  const host = forwardedHost?.split(",", 1)[0]?.trim() || headerValue(request.headers.host) || "";
+
+  try {
+    return new URL(`http://${host}`).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function matchesDistinctOrigin(requestHost: string, targetUrl: string, publicUrl: string): boolean {
+  const targetHost = new URL(targetUrl).hostname.toLowerCase();
+  const publicHost = new URL(publicUrl).hostname.toLowerCase();
+  return targetHost !== publicHost && requestHost === targetHost;
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const env = readEnv();
+  const port = Number.parseInt(process.env.PORT ?? "3000", 10);
+  const host = process.env.HOST?.trim() || "0.0.0.0";
+  const db = openDatabase(env.DATABASE_URL);
+  try { await runMigrations(db); }
+  catch (error) { await db.close(); throw error; }
+  const server = createAppServer({ db, env });
+  server.once("close", () => { void db.close(); });
+
+  if (env.PROCESS_ROLE === "worker") {
+    console.log("Neo durable worker running without an HTTP listener.");
+  } else {
+    server.listen(port, host, () => {
+      console.log(`Neo running at http://${host}:${port}`);
+    });
+  }
+
+  const shutdown = (signal: string) => {
+    console.log(`${signal} received; closing Neo.`);
+    if (env.PROCESS_ROLE === "worker") {
+      server.emit("close");
+      process.exitCode = 0;
+      return;
+    }
+    server.close((error) => {
+      if (error) {
+        console.error(error);
+        process.exitCode = 1;
+      }
+    });
+  };
+
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
+}
+
+async function readBody(request: IncomingMessage): Promise<string> {
+  return (await readBodyBuffer(request)).toString("utf8");
+}
+
+function readWebBody(request: IncomingMessage, contentType: string | undefined): Promise<string | Buffer> {
+  return contentType?.toLowerCase().startsWith("multipart/form-data") ? readBodyBuffer(request) : readBody(request);
+}
+
+function readBodyBuffer(request: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let tooLarge = false;
+
+    request.on("data", (chunk) => {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      // ponytail: server-mediated uploads stay small; switch to direct-to-object uploads when larger media matters.
+      bytes += buffer.byteLength;
+      if (bytes > MAX_REQUEST_BODY_BYTES) {
+        tooLarge = true;
+        return;
+      }
+      chunks.push(buffer);
+    });
+    request.on("end", () => {
+      if (tooLarge) {
+        reject(new RequestBodyTooLargeError());
+        return;
+      }
+
+      resolve(Buffer.concat(chunks));
+    });
+    request.on("error", reject);
+  });
+}
+
+class RequestBodyTooLargeError extends Error {
+  constructor() {
+    super(`Request body exceeds ${MAX_REQUEST_BODY_BYTES} bytes.`);
+  }
+}
+
+async function checkRateLimit(
+  db: AppDatabase,
+  request: IncomingMessage,
+  url: URL,
+): Promise<{ retryAfterSeconds: number; rule: string } | undefined> {
+  const rule = rateLimitRule(request.method, url.pathname);
+
+  if (!rule) {
+    return undefined;
+  }
+
+  const remoteAddress = request.socket.remoteAddress ?? "unknown";
+  const key = `${rule.name}:${remoteAddress}:${request.method ?? "UNKNOWN"}:${url.pathname}`;
+  const decision = await consumeRateLimit(db, key, rule);
+  return decision.allowed ? undefined : { retryAfterSeconds: decision.retryAfterSeconds, rule: rule.name };
+}
+
+function rateLimitRule(method: string | undefined, pathname: string): RateLimitRule | undefined {
+  if (method === "POST" && (pathname === "/api/homes/auth/challenge" || pathname === "/api/homes/auth/verify")) return AUTH_RATE_LIMIT;
+  if ((method === "POST" && (pathname === "/seller/claim" || pathname === "/admin/claim")) || (method === "GET" && (pathname === "/seller/verify" || pathname === "/admin/verify"))) {
+    return AUTH_RATE_LIMIT;
+  }
+
+  // Signed POST callbacks must reach durable receipt and return their signature/payload result;
+  // the GET verification surface remains rate-limited against unauthenticated probing.
+  if (method === "GET" && pathname === "/webhooks/whatsapp") {
+    return WEBHOOK_RATE_LIMIT;
+  }
+
+  if (method === "POST" && pathname === "/webhooks/whatsapp/flows") return WEBHOOK_RATE_LIMIT;
+
+  if (method === "POST" && pathname === "/webhooks/paystack") {
+    return WEBHOOK_RATE_LIMIT;
+  }
+
+  if (method === "POST" && pathname === "/webhooks/payout") return WEBHOOK_RATE_LIMIT;
+
+  if (method === "POST" && pathname === "/webhooks/flutterwave") return WEBHOOK_RATE_LIMIT;
+
+  if (method === "POST" && pathname === "/webhooks/kwik") return WEBHOOK_RATE_LIMIT;
+  if (method === "POST" && pathname === "/webhooks/sendbox") return WEBHOOK_RATE_LIMIT;
+
+  return undefined;
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function paystackEventType(rawBody: string): string {
+  const parsed = JSON.parse(rawBody) as { event?: unknown };
+  if (typeof parsed.event !== "string" || !parsed.event.trim()) throw new Error("Paystack webhook event type is required.");
+  return parsed.event.trim();
+}
+
+function whatsappProviderForEnv(env: RuntimeEnv) {
+  return env.MOCK_WHATSAPP_PROVIDER ? undefined : createMetaWhatsAppProviderFromEnv(env);
+}
+
+export function createWhatsAppRouteProviders(
+  env: RuntimeEnv,
+  routes: ChannelRouteDirectory | undefined,
+  defaultProvider: WhatsAppProvider,
+  providerWasInjected: boolean,
+): ReadonlyMap<string, WhatsAppProvider> {
+  const providers = new Map<string, WhatsAppProvider>();
+  if (!routes) return providers;
+  if (env.MOCK_WHATSAPP_PROVIDER || providerWasInjected) {
+    for (const route of routes.values()) providers.set(route.routeId, defaultProvider);
+    return providers;
+  }
+
+  for (const route of routes.values()) {
+    if (!route.enabled) continue;
+    const usesLegacyCommerceCredential = route.domain === "commerce"
+      && route.accountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
+      && route.addressId === env.META_WHATSAPP_PHONE_NUMBER_ID;
+    if (usesLegacyCommerceCredential) {
+      providers.set(route.routeId, defaultProvider);
+      continue;
+    }
+    const accessToken = resolveWhatsAppRouteAccessToken(route, {
+      legacyBusinessAccountId: env.META_WHATSAPP_BUSINESS_ACCOUNT_ID,
+      legacyPhoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID,
+      legacyAccessToken: env.META_WHATSAPP_ACCESS_TOKEN,
+      routeAccessTokens: env.WHATSAPP_ROUTE_ACCESS_TOKENS,
+    });
+    providers.set(route.routeId, createMetaWhatsAppProvider({
+      appSecret: requiredSecret(env.META_APP_SECRET, "META_APP_SECRET"),
+      accessToken,
+      phoneNumberId: route.addressId,
+      graphApiVersion: env.META_GRAPH_API_VERSION,
+    }));
+  }
+  return providers;
+}
+
+function providerConfiguration(env: RuntimeEnv) {
+  return {
+    ai: env.MOCK_AI_PROVIDER ? "mock" : (env.AI_DRAFT_PROVIDER ?? "openai"),
+    identity: env.MOCK_IDENTITY_PROVIDER ? "mock" : (env.IDENTITY_PROVIDER ?? "paystack"),
+    logistics: env.MOCK_LOGISTICS_PROVIDER ? "mock" : (env.LOGISTICS_PROVIDER ?? "kwik"),
+    payment: env.MOCK_PAYMENT_PROVIDER ? "mock" : (env.PAYMENT_PROVIDER ?? "paystack"),
+    whatsapp: env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta",
+  };
+}
+
+function requiredSecret(value: string | undefined, label: string): string {
+  if (!value?.trim()) throw new Error(`${label} is required.`);
+  return value.trim();
+}

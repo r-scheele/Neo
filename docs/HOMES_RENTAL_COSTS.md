@@ -1,9 +1,9 @@
 # Homes rental costs
 
-Mobile entry and itemised disclosure live in `apps/homes-mobile/src/features/homes/rental-costs`.
+Mobile entry and itemised disclosure live in `mobile/neo-homes/src/features/homes/rental-costs`.
 The authoritative calculator and authenticated routes live in
-`services/neo-api/src/homes/homes-rental-costs.ts` and `homes-rental-costs-mobile.ts`.
-Migration `services/neo-api/db/migrations/110_homes_rental_costs.sql` owns the initial
+`platform/neo-api/src/homes/homes-rental-costs.ts` and `homes-rental-costs-mobile.ts`.
+Migration `platform/neo-api/db/migrations/110_homes_rental_costs.sql` owns the initial
 versioned fee catalogue, private drafts and immutable cost reviews.
 
 Fee names, aliases, fixed/percentage permissions, calculation bases, payment stages,
@@ -74,8 +74,8 @@ here. Combined acceptance and native checks must run after that lane integrates.
 
 ## Verification
 
-Backend tests are `services/neo-api/test/homes-rental-costs*.test.ts`; mobile tests are
-`apps/homes-mobile/tests/homes-rental-costs.test.mjs` and `homes-search-create-budget.test.mjs`.
+Backend tests are `platform/neo-api/test/homes-rental-costs*.test.ts`; mobile tests are
+`mobile/neo-homes/tests/homes-rental-costs.test.mjs` and `homes-search-create-budget.test.mjs`.
 Run them from their owning package with the inspected package scripts and an isolated
 test database. Passing these tests does not establish native role journeys, small-screen
 layout, large accessibility text, app restart or delivered-build acceptance.

@@ -6,6 +6,6 @@ build/
 .env
 .env.local
 .DS_Store
-services/neo-api/.lane-dev-uploads/
-services/neo-api/output/
-services/neo-api/tmp/
+platform/neo-api/.lane-dev-uploads/
+platform/neo-api/output/
+platform/neo-api/tmp/

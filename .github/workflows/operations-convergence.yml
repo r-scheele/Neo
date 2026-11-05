@@ -2,7 +2,7 @@ name: Operations Convergence Scan
 
 defaults:
   run:
-    working-directory: services/neo-api
+    working-directory: platform/neo-api
 
 on:
   schedule:
@@ -50,7 +50,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: services/neo-api/package-lock.json
+          cache-dependency-path: platform/neo-api/package-lock.json
 
       - name: Install exact dependencies
         run: npm ci

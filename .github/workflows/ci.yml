@@ -2,7 +2,7 @@ name: CI
 
 defaults:
   run:
-    working-directory: services/neo-api
+    working-directory: platform/neo-api
 
 on:
   pull_request:
@@ -42,7 +42,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: services/neo-api/package-lock.json
+          cache-dependency-path: platform/neo-api/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -95,7 +95,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: services/neo-api/package-lock.json
+          cache-dependency-path: platform/neo-api/package-lock.json
       - name: Install media tools
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install dependencies
@@ -140,7 +140,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: services/neo-api/package-lock.json
+          cache-dependency-path: platform/neo-api/package-lock.json
       - name: Install media tools
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install dependencies

@@ -2,7 +2,7 @@ name: Production Automatic Deployment
 
 defaults:
   run:
-    working-directory: services/neo-api
+    working-directory: platform/neo-api
 
 run-name: Production deployment / ${{ github.event.workflow_run.head_sha }}
 
@@ -95,7 +95,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: services/neo-api/package-lock.json
+          cache-dependency-path: platform/neo-api/package-lock.json
 
       - name: Install exact candidate dependencies
         if: steps.control.outputs.enabled == 'true'
@@ -110,7 +110,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: neo-closed-beta-lab-promotion-v1
-          path: services/neo-api/artifacts/closed-beta-lab-promotion/evidence.json
+          path: platform/neo-api/artifacts/closed-beta-lab-promotion/evidence.json
           if-no-files-found: error
           retention-days: 14
           overwrite: false

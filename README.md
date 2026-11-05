@@ -1,86 +1,63 @@
-# Neo Homes
+# Neo
 
-One workspace for the Neo Homes products:
+One mobile app, two WhatsApp channels and one backend share the canonical identity and PostgreSQL records.
 
-| Workspace | Path | What it is |
-| --- | --- | --- |
-| `@neo/homes-mobile` | `apps/homes-mobile` | The Neo iOS/Android app (Expo Router, React Native). Apartment discovery, search, listings, introductions, privacy, urgency passes, inspections and staff tools. |
-| `@neo/api` | `services/neo-api` | The Neo backend: the HTTP API the app talks to, the WhatsApp Homes conversation, the Commerce conversation and checkout, and the durable worker. |
-| &mdash; | `services/neo-api/src/homes` | Homes business code: the Homes WhatsApp conversation and replies, the Homes domain (listings, searches, matching, access, costs, media, privacy, inspections), and the mobile Homes API (`mobile-*`). |
-| &mdash; | `services/neo-api/src/commerce` | Commerce business code: catalog, orders, checkout flows, buyers, sellers, payouts, support and the Commerce conversation. |
-| &mdash; | `services/neo-api/src/shared` | Shared infrastructure both products use: database and migrations, durable in/outbox queue, audit, observability, providers, uploads, HTTP transport (`web.ts`), environment, the generic conversation runtime and `platform/*`. |
-| &mdash; | `services/neo-api/src/entry` | Composition roots only: `dev-server.ts` (server + wiring), `openapi.ts`, `web.ts` routes. |
+| Directory | Belongs here | Kept elsewhere | Application and main check |
+| --- | --- | --- | --- |
+| `mobile/` | Neo Homes routes, components, features, assets and tests | Backend runtime and domain services | `@neo/homes-mobile`: `cd mobile/neo-homes && npx tsc --noEmit` |
+| `whatsapp/` | Homes and Commerce conversation adapters, replies, Flow bindings and channel tests | Canonical domain rules, storage, identity and the worker | Source compiled and run by `@neo/api`: `npm run test:api` |
+| `platform/` | One HTTP API/worker, domain services, providers, database and migrations | Mobile UI and channel-specific conversation rendering | `@neo/api`: `npm run typecheck` |
+| `docs/` | Architecture, product decisions, operations and release instructions | Application implementations | No documentation framework: `npm --workspace @neo/api run docs:check` |
+| `landing/` | Existing parent, Homes and Commerce static pages and their landing images | An independent server or new application | Served by `@neo/api`; checked by its HTTP and browser tests |
 
-There is no `packages/*` workspace yet: no runtime module is imported by both the app and the API. See `docs/SEPARATION.md` for why and where a shared contract would go.
-
-Migrations, tests, scripts and assets live next to the service that owns them (`services/neo-api/db`,
-`services/neo-api/test`, `services/neo-api/scripts`, `services/neo-api/assets`). The mobile app owns
-its own `assets/` and `tests/`.
-
-The mobile app and the backend share one canonical Homes identity and one PostgreSQL database.
-There is no second account system, no second database and no copied Homes domain: the app's session
-is the WhatsApp participant, and the API resolves ownership from that session on the server.
-
-## Prerequisites
-
-- Node 24 (`node --version`).
-- PostgreSQL 17 for the backend. The local container used during development listens on
-  `127.0.0.1:5549` with user `neo`, password `neo`, database `neo_homes_mobile_dev` (canonical
-  local records) and `neo_test` (disposable test schemas).
-- Xcode 27 with the iPhone 18 Pro simulator for native checks.
-
-## Start the backend
-
-```bash
-cd services/neo-api
-APP_ENV=local PROCESS_ROLE=web PORT=9090 HOST=127.0.0.1 \
-DATABASE_URL=postgresql://neo:neo@127.0.0.1:5549/neo_homes_mobile_dev \
-MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
-MOCK_IDENTITY_PROVIDER=true MOCK_LOGISTICS_PROVIDER=true \
-HOMES_ENABLED=true HOMES_SUPPLY_ENABLED=true HOMES_DEMAND_ENABLED=true HOMES_MATCHING_ENABLED=true \
-HOMES_URGENCY_ACCESS_ENABLED=true HOMES_CLOSED_BETA_ENABLED=true HOMES_OPEN_BETA_ENABLED=true \
-HOMES_ACCESS_SANDBOX_SECRET=local-sandbox-secret \
-WHATSAPP_NUMBER_ROUTES='[...]' \
-npm run dev
+```text
+mobile/neo-homes/       existing Expo application
+mobile/neo-commerce/    README only, no implemented application or workspace
+whatsapp/neo-homes/     Homes channel source and tests
+whatsapp/neo-commerce/  Commerce channel source and tests
+platform/neo-api/      backend composition, canonical domains and shared runtime
+docs/                  durable repository documentation
+landing/               existing static landing surfaces
 ```
 
-`WHATSAPP_NUMBER_ROUTES` is the JSON route directory; the exact local value used for verification is in
-`docs/RUNBOOK.md`. Migrations run automatically on start.
+The WhatsApp directories belong to the backend's TypeScript project. They start no separate servers or workers. Their source uses canonical platform domain services; mobile communicates through authenticated HTTP. See [separation decisions](docs/SEPARATION.md).
 
-## Start the app
+## Run locally
+
+Use Node 24 and PostgreSQL 17. Run `npm ci` at the repository root. The exact local backend environment, mock providers and WhatsApp route directory are in [the runbook](docs/RUNBOOK.md).
 
 ```bash
-cd apps/homes-mobile
+npm run dev:api
+
+cd mobile/neo-homes
 EXPO_PUBLIC_HOMES_API_URL=http://127.0.0.1:9090 \
 EXPO_PUBLIC_LOCAL_API_URL=http://127.0.0.1:9090 \
 npx expo start --port 8090 --host lan
 ```
 
-Then open `exp://127.0.0.1:8090` in Expo Go on the simulator, or press `i` in the Expo terminal.
-Sign in with a canonical WhatsApp number that exists in the database (for the local seed data:
-`0800 000 0071`). In `APP_ENV=local` the mock WhatsApp provider returns the verification code to the
-sign-in screen, so the code is filled in automatically.
+The app keeps its existing identity and WhatsApp-number sign-in. Local mock verification can show the code preview; it does not certify real WhatsApp delivery. Private coordinates and contacts remain protected by the backend.
 
-## Checks
+## Verify
 
 ```bash
-# backend
-cd services/neo-api
 npm run typecheck
-NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test npm test
+npm --workspace @neo/api run docs:check
+NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test npm run test:api
 
-# mobile
-cd apps/homes-mobile
+cd mobile/neo-homes
 npx tsc --noEmit
 npx expo lint
 node --test --test-concurrency=1 tests/homes-*.test.mjs
 ```
 
-The backend test runner creates a fresh PostgreSQL schema per database handle and drops nothing in
-the canonical `neo_homes_mobile_dev` database.
+Backend tests use disposable schemas in a test database. Do not use the canonical development or production database for tests. The full CI suite remains serial with its existing 60-minute backend timeout.
 
-## What is deliberately not in this workspace
+## Build the backend image
 
-- No Clerk, Sanity or PostHog dependency: the app uses the canonical WhatsApp-backed Homes identity.
-- No generated `ios/` or `android/` directories: native config lives in `apps/homes-mobile/app.json`.
-- No stored credentials: `.env` files are gitignored; the mobile app only ever talks to the backend.
+Run from the repository root:
+
+```bash
+docker build -f platform/neo-api/Dockerfile -t neo-api .
+```
+
+The root context includes the channel source, landing pages and documentation. The image keeps one backend runtime and the existing `/app/data` and `/app/artifacts` mount locations. Follow [deployment instructions](docs/DEPLOY_COOLIFY.md) and the protected release workflow before deployment. Moving paths does not establish provider, MinIO or release certification.

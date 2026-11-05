@@ -1,0 +1,1006 @@
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { ProviderResponseError } from "./durable-queue";
+import type { RuntimeEnv } from "./env";
+import { isBuyerCheckoutFlowKey } from "./whatsapp-flow-contracts";
+import type { MessageType, WhatsAppProvider, WhatsAppInboundWebhookEvent, MetaWhatsAppProviderConfig, WhatsAppOutboundMessage, WhatsAppInteractiveMessage } from "./whatsapp-contracts";
+import type { OpenAiConversationPlannerConfig, ConversationPlannerInput, ConversationPlan, ConversationPlanner, ConversationPlannerCapture } from "./commerce-conversation-contracts";
+
+export function isMetaWhatsAppNonMessageWebhook(rawBody: string): boolean {
+  try {
+    const payload = recordValue(JSON.parse(rawBody) as unknown);
+    return stringValue(payload?.object) === "whatsapp_business_account" && !firstMetaMessage(payload);
+  } catch {
+    return false;
+  }
+}
+
+const MOCK_WEBHOOK_SECRET = "mock-whatsapp-webhook-secret";
+
+const DEFAULT_META_GRAPH_API_VERSION = "v25.0";
+
+const DEFAULT_META_GRAPH_API_BASE_URL = "https://graph.facebook.com";
+
+const DEFAULT_META_REQUEST_TIMEOUT_MS = 10_000;
+
+const DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1";
+
+const DEFAULT_OPENAI_CONVERSATION_MODEL = "gpt-5.6-luna";
+
+const DEFAULT_OPENAI_REQUEST_TIMEOUT_MS = 10_000;
+
+const MESSAGE_TYPES: MessageType[] = ["text", "image", "video", "audio", "document", "location", "interactive", "template", "flow", "order"];
+
+export const mockWhatsAppProvider: WhatsAppProvider = {
+  name: "mock",
+  verifyWebhookSignature(rawBody, signature) {
+    return verifyHmacSha256Signature(MOCK_WEBHOOK_SECRET, rawBody, signature);
+  },
+  parseInboundWebhook(rawBody) {
+    const event = JSON.parse(rawBody) as Partial<WhatsAppInboundWebhookEvent>;
+
+    if (!event.eventId || !event.providerMessageId || !event.fromPhoneNumber || !event.messageType) {
+      throw new Error("Mock WhatsApp webhook requires eventId, providerMessageId, fromPhoneNumber, and messageType.");
+    }
+
+    assertMessageType(event.messageType);
+
+    return {
+      eventId: event.eventId,
+      providerMessageId: event.providerMessageId,
+      fromPhoneNumber: required(event.fromPhoneNumber, "Sender phone number"),
+      messageType: event.messageType,
+      body: optional(event.body),
+      mediaUrl: optional(event.mediaUrl),
+      forwarded: event.forwarded,
+      referredProduct: event.referredProduct,
+      catalogOrder: event.catalogOrder,
+      flowResponse: event.flowResponse,
+      location: event.location,
+      media: event.media,
+      identityVerificationRequestId: event.identityVerificationRequestId,
+      identityVerification: event.identityVerification,
+      occurredAt: event.occurredAt,
+      providerSequence: event.providerSequence,
+      channelAddress: whatsappChannelAddress(event.channelAddress),
+      rawPayload: event.rawPayload ?? event,
+    };
+  },
+  sendMessage(message) {
+    assertMessageType(message.messageType);
+    required(message.toPhoneNumber, "Recipient phone number");
+    requireMessageContent(message.body, message.mediaUrl, message.interactive, message.location);
+
+    return {
+      providerMessageId: `mock_whatsapp_${randomUUID()}`,
+      rawPayload: {
+        provider: "mock",
+        toPhoneNumber: message.toPhoneNumber,
+        messageType: message.messageType,
+        body: outboundMessageBody(message),
+        mediaUrl: message.mediaUrl,
+        fileName: message.fileName,
+        location: message.location,
+        interactive: message.interactive,
+      },
+    };
+  },
+  uploadMedia(file) {
+    return {
+      mediaId: `mock_media_${randomUUID()}`,
+      rawPayload: { provider: "mock", contentType: file.contentType, fileName: file.fileName, byteSize: file.data.byteLength },
+    };
+  },
+};
+
+export function createMetaWhatsAppProviderFromEnv(env: RuntimeEnv): WhatsAppProvider {
+  return createMetaWhatsAppProvider({
+    appSecret: required(env.META_APP_SECRET, "META_APP_SECRET"),
+    accessToken: required(env.META_WHATSAPP_ACCESS_TOKEN, "META_WHATSAPP_ACCESS_TOKEN"),
+    phoneNumberId: required(env.META_WHATSAPP_PHONE_NUMBER_ID, "META_WHATSAPP_PHONE_NUMBER_ID"),
+    graphApiVersion: env.META_GRAPH_API_VERSION,
+  });
+}
+
+export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): WhatsAppProvider {
+  const appSecret = required(config.appSecret, "Meta app secret");
+  const accessToken = required(config.accessToken, "Meta WhatsApp access token");
+  const phoneNumberId = required(config.phoneNumberId, "Meta WhatsApp phone number ID");
+  const graphApiVersion = optional(config.graphApiVersion) ?? DEFAULT_META_GRAPH_API_VERSION;
+  const graphApiBaseUrl = (optional(config.graphApiBaseUrl) ?? DEFAULT_META_GRAPH_API_BASE_URL).replace(/\/$/, "");
+  const requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_META_REQUEST_TIMEOUT_MS;
+
+  return {
+    name: "meta",
+    verifyWebhookSignature(rawBody, signature) {
+      return verifyHmacSha256Signature(appSecret, rawBody, signature);
+    },
+    parseInboundWebhook(rawBody) {
+      return parseMetaInboundWebhook(rawBody);
+    },
+    async sendMessage(message) {
+      const outboundPhoneNumberId = message.channelAddress?.phoneNumberId ?? phoneNumberId;
+      const response = await fetchWithTimeout(
+        `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(outboundPhoneNumberId)}/messages`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${accessToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(metaOutboundPayload(message)),
+        },
+        message.commandContext?.timeoutMs ?? requestTimeoutMs,
+      );
+      const payload = await responseJsonOrText(response);
+
+      if (!response.ok) {
+        throw new ProviderResponseError(
+          `Meta WhatsApp send failed with HTTP ${response.status}: ${metaErrorMessage(payload)}`,
+          payload,
+          response.status,
+        );
+      }
+
+      return {
+        providerMessageId: required(metaMessageId(payload), "Meta WhatsApp message id"),
+        rawPayload: payload,
+      };
+    },
+    async downloadMedia(media, options) {
+      const maximumBytes = options?.maxBytes ?? 5_000_000;
+      if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) throw new Error("WhatsApp media download limit must be a positive integer.");
+      const metadataResponse = await fetchWithTimeout(
+        `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(media.id)}`,
+        { headers: { authorization: `Bearer ${accessToken}` } },
+        requestTimeoutMs,
+      );
+      const metadata = await responseJsonOrText(metadataResponse);
+      if (!metadataResponse.ok) throw new Error(`Meta media metadata failed with HTTP ${metadataResponse.status}: ${metaErrorMessage(metadata)}`);
+      const record = recordValue(metadata);
+      const mediaUrl = assertMetaMediaUrl(required(stringValue(record?.url), "Meta media download URL"));
+      const contentType = required(stringValue(record?.mime_type) ?? media.mimeType, "Meta media content type");
+      const declaredSize = numberValue(record?.file_size);
+      if (declaredSize !== undefined && declaredSize > maximumBytes) throw new Error("WhatsApp media exceeds its private-upload limit.");
+      const mediaResponse = await fetchWithTimeout(mediaUrl, { headers: { authorization: `Bearer ${accessToken}` }, redirect: "error" }, requestTimeoutMs);
+      if (!mediaResponse.ok) throw new Error(`Meta media download failed with HTTP ${mediaResponse.status}.`);
+      const data = await readBoundedResponseBody(mediaResponse, maximumBytes);
+      const expectedHash = stringValue(record?.sha256) ?? media.sha256;
+      if (expectedHash && !matchesSha256Digest(data, expectedHash)) throw new Error("WhatsApp media hash did not match Meta metadata.");
+      return { data, contentType, fileName: media.fileName ?? `whatsapp-${media.id}${extensionForMediaType(contentType)}`, ...(expectedHash ? { sha256: expectedHash } : {}) };
+    },
+    async uploadMedia(file) {
+      const form = new FormData();
+      form.set("messaging_product", "whatsapp");
+      form.set("type", required(file.contentType, "WhatsApp media content type"));
+      const data = new Uint8Array(file.data.byteLength);
+      data.set(file.data);
+      form.set("file", new Blob([data], { type: file.contentType }), required(file.fileName, "WhatsApp media file name"));
+      const response = await fetchWithTimeout(
+        `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(phoneNumberId)}/media`,
+        { method: "POST", headers: { authorization: `Bearer ${accessToken}` }, body: form },
+        requestTimeoutMs,
+      );
+      const payload = await responseJsonOrText(response);
+      if (!response.ok) throw new ProviderResponseError(`Meta WhatsApp media upload failed with HTTP ${response.status}: ${metaErrorMessage(payload)}`, payload, response.status);
+      return { mediaId: required(stringValue(recordValue(payload)?.id), "Meta WhatsApp media id"), rawPayload: payload };
+    },
+  };
+}
+
+export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
+  const apiKey = required(config.apiKey, "OpenAI API key");
+  const model = optional(config.model) ?? DEFAULT_OPENAI_CONVERSATION_MODEL;
+  const baseUrl = (optional(config.baseUrl) ?? DEFAULT_OPENAI_API_BASE_URL).replace(/\/$/, "");
+  const requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_OPENAI_REQUEST_TIMEOUT_MS;
+  const maximumAttempts = config.maximumAttempts ?? 3;
+  if (!Number.isSafeInteger(maximumAttempts) || maximumAttempts < 1 || maximumAttempts > 3) {
+    throw new Error("OpenAI conversation planner maximum attempts must be an integer from 1 to 3.");
+  }
+
+  const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
+    for (let attempt = 0; attempt < maximumAttempts; attempt += 1) {
+      const response = await fetchWithTimeout(
+        `${baseUrl}/responses`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${apiKey}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(bindings.payload(model, input)),
+        },
+        requestTimeoutMs,
+      );
+      const payload = await responseJsonOrText(response);
+
+      if (response.ok) {
+        const proposedOutput = parseJsonObject(openAiOutputText(payload), "OpenAI conversation planner output");
+        const providerResponseId = stringValue(recordValue(payload)?.id);
+        const providerUsage = openAiPlannerUsage(payload);
+        return {
+          proposedOutput,
+          effectiveOutput: {
+            ...bindings.interpret(proposedOutput, input),
+            providerResponseId,
+            providerUsage,
+          },
+          providerResponseId,
+          providerUsage,
+        };
+      }
+
+      if (attempt < maximumAttempts - 1 && isRetryableOpenAiResponse(response.status, payload)) {
+        await waitFor(openAiRetryDelayMs(response, payload, attempt));
+        continue;
+      }
+      throw new Error(`OpenAI conversation planner failed with HTTP ${response.status}: ${openAiErrorMessage(payload)}`);
+    }
+
+    throw new Error("OpenAI conversation planner exhausted its retry policy.");
+  };
+
+  return {
+    name: "openai",
+    model,
+    promptVersion: bindings.promptVersion,
+    schemaVersion: bindings.schemaVersion,
+    providerRequestsPerPlan: maximumAttempts,
+    capturePlan,
+    async plan(input) {
+      return (await capturePlan(input)).effectiveOutput;
+    },
+  };
+}
+
+export function createMockWhatsAppSignature(rawBody: string): string {
+  return createHmacSignature(MOCK_WEBHOOK_SECRET, rawBody);
+}
+
+export function verifyAndParseWhatsAppWebhook(provider: WhatsAppProvider, rawBody: string, signature: string | undefined): WhatsAppInboundWebhookEvent {
+  if (!provider.verifyWebhookSignature(rawBody, signature)) throw new Error("Invalid WhatsApp webhook signature.");
+  return redactSensitiveIdentityEvent(provider.parseInboundWebhook(rawBody));
+}
+
+export function isSensitiveIdentityMessage(body: string | undefined): boolean {
+  return /\b(?:nin|bvn|account\s*(?:number|no\.?|#)|otp|one[- ]time\s+(?:password|code)|provider\s+token|verification\s+token)\b/i.test(body ?? "");
+}
+
+export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): WhatsAppInboundWebhookEvent {
+  const redact = (value: string) => value
+    .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:is|:|=)?\s*)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
+    .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
+    .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]");
+
+  const buyerCheckoutFlowResponse = isBuyerCheckoutFlowKey(event.flowResponse?.flow_type)
+    || isBuyerCheckoutFlowKey(event.flowResponse?.flow_key);
+  const redactedFlowResponse = event.flowResponse
+    ? buyerCheckoutFlowResponse
+      ? Object.fromEntries(Object.entries(event.flowResponse).map(([key, value]) => [
+        key,
+        isSensitiveStructuredKey(key) ? "[REDACTED SECRET]" : value,
+      ])) as Record<string, string>
+      : redactSensitivePayload(event.flowResponse, redact) as Record<string, string>
+    : undefined;
+  if (redactedFlowResponse && event.flowResponse?.flow_token) {
+    redactedFlowResponse.flow_token = event.flowResponse.flow_token;
+  }
+
+  return {
+    ...event,
+    body: isSensitiveIdentityMessage(event.body) && event.body ? redact(event.body) : event.body,
+    flowResponse: redactedFlowResponse,
+    rawPayload: redactSensitivePayload(event.rawPayload, redact),
+  };
+}
+
+function redactSensitivePayload(value: unknown, redact: (value: string) => string, key?: string): unknown {
+  if (isSensitiveStructuredKey(key)) return "[REDACTED SECRET]";
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactSensitivePayload(item, redact, key));
+  if (!value || typeof value !== "object") return value;
+
+  return Object.fromEntries(Object.entries(value).map(([childKey, item]) => [childKey, redactSensitivePayload(item, redact, childKey)]));
+}
+
+export function isSensitiveStructuredKey(key: string | undefined): boolean {
+  const normalized = (key ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  return /^(?:nin|bvn|accountnumber|accountno|otp|onetimepassword|onetimecode|flowtoken|providertoken|verificationtoken|accesstoken|refreshtoken|authorization|secret|secretkey)$/.test(normalized);
+}
+
+function openAiOutputText(payload: unknown): string {
+  const root = recordValue(payload);
+  const outputText = stringValue(root?.output_text);
+
+  if (outputText) {
+    return outputText;
+  }
+
+  for (const output of arrayValue(root?.output)) {
+    const outputRecord = recordValue(output);
+
+    for (const content of arrayValue(outputRecord?.content)) {
+      const contentRecord = recordValue(content);
+      const text = stringValue(contentRecord?.text);
+
+      if (text) {
+        return text;
+      }
+    }
+  }
+
+  throw new Error("OpenAI conversation planner response did not include output text.");
+}
+
+function openAiPlannerUsage(payload: unknown): ConversationPlan["providerUsage"] {
+  const usage = recordValue(recordValue(payload)?.usage);
+  if (!usage) return undefined;
+  const inputTokens = positiveInteger(numberValue(usage.input_tokens));
+  const cachedInputTokens = positiveInteger(numberValue(recordValue(usage.input_tokens_details)?.cached_tokens));
+  const outputTokens = positiveInteger(numberValue(usage.output_tokens));
+  const totalTokens = positiveInteger(numberValue(usage.total_tokens));
+  if (inputTokens === undefined && cachedInputTokens === undefined && outputTokens === undefined && totalTokens === undefined) return undefined;
+  return { inputTokens, cachedInputTokens, outputTokens, totalTokens };
+}
+
+function openAiErrorMessage(payload: unknown): string {
+  const error = recordValue(recordValue(payload)?.error);
+  return stringValue(error?.message) ?? (typeof payload === "string" ? payload : JSON.stringify(payload)).slice(0, 500);
+}
+
+function parseJsonObject(text: string, label: string): Record<string, unknown> {
+  const parsed = JSON.parse(text) as unknown;
+  const record = recordValue(parsed);
+
+  if (!record) {
+    throw new Error(`${label} must be a JSON object.`);
+  }
+
+  return record;
+}
+
+function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
+  const payload = JSON.parse(rawBody) as unknown;
+  const context = firstMetaMessageContext(payload);
+  const message = context?.message;
+
+  if (!message) {
+    throw new Error("Meta WhatsApp webhook does not contain a message event.");
+  }
+
+  const messageType = stringValue(message.type) ?? "text";
+  assertMessageType(messageType);
+
+  const providerMessageId = required(stringValue(message.id), "Meta WhatsApp message id");
+
+  return {
+    eventId: providerMessageId,
+    providerMessageId,
+    fromPhoneNumber: metaInboundPhoneNumber(required(stringValue(message.from), "Meta WhatsApp sender phone number")),
+    messageType,
+    body: optional(metaMessageBody(message)),
+    mediaUrl: optional(metaMediaReference(message, messageType)),
+    forwarded: metaForwarded(message),
+    referredProduct: metaReferredProduct(message),
+    catalogOrder: metaCatalogOrder(message),
+    flowResponse: metaFlowResponse(message),
+    location: metaLocation(message),
+    media: metaInboundMedia(message, messageType),
+    rawPayload: payload,
+    occurredAt: metaOccurredAt(message),
+    providerSequence: stringValue(message.timestamp),
+    channelAddress: context?.channelAddress,
+  };
+}
+
+export function metaWhatsAppChannelAddress(rawBody: string): WhatsAppInboundWebhookEvent["channelAddress"] {
+  const payload = JSON.parse(rawBody) as unknown;
+  return firstMetaChannelAddress(payload);
+}
+
+function metaOccurredAt(message: Record<string, unknown>): string | undefined {
+  const timestamp = stringValue(message.timestamp);
+  if (!timestamp || !/^\d+$/.test(timestamp)) return undefined;
+  return new Date(Number(timestamp) * 1000).toISOString();
+}
+
+function metaForwarded(message: Record<string, unknown>): boolean {
+  const context = recordValue(message.context);
+  return context?.forwarded === true || context?.frequently_forwarded === true;
+}
+
+function firstMetaMessage(payload: unknown): Record<string, unknown> | undefined {
+  return firstMetaMessageContext(payload)?.message;
+}
+
+function firstMetaMessageContext(payload: unknown): { message: Record<string, unknown>; channelAddress?: NonNullable<WhatsAppInboundWebhookEvent["channelAddress"]> } | undefined {
+  const root = recordValue(payload);
+
+  for (const entry of arrayValue(root?.entry)) {
+    const entryRecord = recordValue(entry);
+
+    for (const change of arrayValue(entryRecord?.changes)) {
+      const changeRecord = recordValue(change);
+      const valueRecord = recordValue(changeRecord?.value);
+      const [message] = arrayValue(valueRecord?.messages);
+      const messageRecord = recordValue(message);
+
+      if (messageRecord) {
+        return { message: messageRecord, channelAddress: metaChannelAddress(entryRecord, valueRecord) };
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function firstMetaChannelAddress(payload: unknown): WhatsAppInboundWebhookEvent["channelAddress"] {
+  const root = recordValue(payload);
+  for (const entry of arrayValue(root?.entry)) {
+    const entryRecord = recordValue(entry);
+    for (const change of arrayValue(entryRecord?.changes)) {
+      const valueRecord = recordValue(recordValue(change)?.value);
+      const address = metaChannelAddress(entryRecord, valueRecord);
+      if (address) return address;
+    }
+  }
+  return undefined;
+}
+
+function metaChannelAddress(
+  entry: Record<string, unknown> | undefined,
+  value: Record<string, unknown> | undefined,
+): WhatsAppInboundWebhookEvent["channelAddress"] {
+  const businessAccountId = stringValue(entry?.id)?.trim();
+  const phoneNumberId = stringValue(recordValue(value?.metadata)?.phone_number_id)?.trim();
+  return businessAccountId && phoneNumberId ? { businessAccountId, phoneNumberId } : undefined;
+}
+
+function whatsappChannelAddress(value: unknown): WhatsAppInboundWebhookEvent["channelAddress"] {
+  const record = recordValue(value);
+  const businessAccountId = stringValue(record?.businessAccountId)?.trim();
+  const phoneNumberId = stringValue(record?.phoneNumberId)?.trim();
+  return businessAccountId && phoneNumberId ? { businessAccountId, phoneNumberId } : undefined;
+}
+
+function metaMessageBody(message: Record<string, unknown>): string | undefined {
+  const messageType = stringValue(message.type);
+
+  if (messageType === "text") {
+    return stringValue(recordValue(message.text)?.body);
+  }
+
+  if (messageType === "image" || messageType === "video") {
+    return stringValue(recordValue(message[messageType])?.caption);
+  }
+
+  if (messageType === "document") {
+    return stringValue(recordValue(message.document)?.caption) ?? stringValue(recordValue(message.document)?.filename) ?? "document shared";
+  }
+
+  if (messageType === "location") {
+    const location = recordValue(message.location);
+    return stringValue(location?.name) ?? stringValue(location?.address) ?? "location shared";
+  }
+
+  if (messageType === "interactive") {
+    const interactive = recordValue(message.interactive);
+    const buttonReply = recordValue(interactive?.button_reply);
+    const listReply = recordValue(interactive?.list_reply);
+
+    const flow = recordValue(interactive?.nfm_reply);
+    return stringValue(buttonReply?.id) ?? stringValue(listReply?.id) ?? stringValue(buttonReply?.title) ?? stringValue(listReply?.title) ?? (flow ? "flow completed" : undefined);
+  }
+
+  if (messageType === "order") {
+    return "catalog order";
+  }
+
+  return undefined;
+}
+
+function metaReferredProduct(message: Record<string, unknown>): WhatsAppInboundWebhookEvent["referredProduct"] {
+  const referredProduct = recordValue(recordValue(message.context)?.referred_product);
+  const catalogId = stringValue(referredProduct?.catalog_id);
+  const retailerId = stringValue(referredProduct?.product_retailer_id);
+  return catalogId && retailerId ? { catalogId, retailerId } : undefined;
+}
+
+function metaCatalogOrder(message: Record<string, unknown>): WhatsAppInboundWebhookEvent["catalogOrder"] {
+  if (stringValue(message.type) !== "order") return undefined;
+  const order = recordValue(message.order);
+  const catalogId = stringValue(order?.catalog_id)?.trim() ?? "";
+  const items = arrayValue(order?.product_items).flatMap((value) => {
+    const item = recordValue(value);
+    const retailerId = stringValue(item?.product_retailer_id);
+    const quantity = metaCommerceNumberValue(item?.quantity);
+    if (!retailerId || !quantity || quantity < 1) return [];
+    return [{ retailerId, quantity: Math.floor(quantity), itemPrice: metaCommerceNumberValue(item?.item_price), currency: stringValue(item?.currency) }];
+  });
+  return { catalogId, items };
+}
+
+function metaFlowResponse(message: Record<string, unknown>): Record<string, string> | undefined {
+  if (stringValue(message.type) !== "interactive") return undefined;
+  const responseJson = stringValue(recordValue(recordValue(message.interactive)?.nfm_reply)?.response_json);
+  if (!responseJson) return undefined;
+  try {
+    const parsed = JSON.parse(responseJson) as unknown;
+    const record = recordValue(parsed);
+    return record ? Object.fromEntries(Object.entries(record).filter((entry): entry is [string, string] => typeof entry[1] === "string")) : undefined;
+  } catch { return undefined; }
+}
+
+function metaLocation(message: Record<string, unknown>): WhatsAppInboundWebhookEvent["location"] {
+  if (stringValue(message.type) !== "location") return undefined;
+  const location = recordValue(message.location);
+  const latitude = numberValue(location?.latitude);
+  const longitude = numberValue(location?.longitude);
+  if (latitude === undefined || longitude === undefined || latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) return undefined;
+  return { latitude, longitude, ...(stringValue(location?.name) ? { name: stringValue(location?.name) } : {}), ...(stringValue(location?.address) ? { address: stringValue(location?.address) } : {}) };
+}
+
+function metaInboundMedia(message: Record<string, unknown>, messageType: MessageType): WhatsAppInboundWebhookEvent["media"] {
+  if (messageType !== "image" && messageType !== "video" && messageType !== "audio" && messageType !== "document") return undefined;
+  const media = recordValue(message[messageType]);
+  const id = stringValue(media?.id);
+  if (!id) return undefined;
+  return {
+    id,
+    kind: messageType,
+    ...(stringValue(media?.mime_type) ? { mimeType: stringValue(media?.mime_type) } : {}),
+    ...(stringValue(media?.filename) ? { fileName: stringValue(media?.filename) } : {}),
+    ...(stringValue(media?.sha256) ? { sha256: stringValue(media?.sha256) } : {}),
+  };
+}
+
+function metaMediaReference(message: Record<string, unknown>, messageType: MessageType): string | undefined {
+  if (messageType !== "image" && messageType !== "video" && messageType !== "audio" && messageType !== "document") {
+    return undefined;
+  }
+
+  const media = recordValue(message[messageType]);
+  const mediaId = stringValue(media?.id);
+  return mediaId ? `meta:${messageType}:${mediaId}` : undefined;
+}
+
+function metaInboundPhoneNumber(phoneNumber: string): string {
+  const trimmed = required(phoneNumber, "Meta WhatsApp sender phone number");
+
+  if (trimmed.startsWith("+")) {
+    return trimmed;
+  }
+
+  const digits = trimmed.replace(/\D/g, "");
+  return digits ? `+${digits}` : trimmed;
+}
+
+function metaRecipientPhoneNumber(phoneNumber: string): string {
+  const digits = required(phoneNumber, "Meta WhatsApp recipient phone number").replace(/\D/g, "");
+
+  if (!digits) {
+    throw new Error("Meta WhatsApp recipient phone number must include country code digits.");
+  }
+
+  return digits;
+}
+
+function metaOutboundPayload(message: WhatsAppOutboundMessage): Record<string, unknown> {
+  assertMessageType(message.messageType);
+  if (message.messageType !== "template") requireMessageContent(message.body, message.mediaUrl, message.interactive, message.location);
+
+  const base = {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: metaRecipientPhoneNumber(message.toPhoneNumber),
+  };
+
+  const mediaButtons = (message.messageType === "image" || message.messageType === "video") && message.interactive?.type === "button";
+  if ((message.messageType === "interactive" || mediaButtons) && message.interactive) {
+    const interactive = metaInteractivePayload(message.interactive);
+    if (mediaButtons) {
+      if (message.interactive.type !== "button" || message.body !== message.interactive.body || message.interactive.body.length > 1024
+        || message.interactive.headerText
+        || message.interactive.buttons.some(button => !button.title.trim() || button.title.length > 20 || !button.id.trim() || button.id.length > 256)) {
+        throw new Error("WhatsApp media buttons require one matching description and valid reply buttons.");
+      }
+      const mediaUrl = required(message.mediaUrl, "WhatsApp media header URL");
+      const prefix = `meta:${message.messageType}:`;
+      interactive.header = { type: message.messageType, [message.messageType]: mediaUrl.startsWith(prefix) ? { id: mediaUrl.slice(prefix.length) } : { link: mediaUrl } };
+    }
+    return { ...base, type: "interactive", interactive };
+  }
+
+  if (message.messageType === "text") {
+    return {
+      ...base,
+      type: "text",
+      text: {
+        preview_url: false,
+        body: required(message.body, "WhatsApp text body"),
+      },
+    };
+  }
+
+  if (message.messageType === "template" && message.template) {
+    return {
+      ...base,
+      type: "template",
+      template: {
+        name: required(message.template.name, "WhatsApp template name"),
+        language: { code: required(message.template.languageCode, "WhatsApp template language") },
+        ...(message.template.components?.length ? { components: message.template.components } : {}),
+      },
+    };
+  }
+
+  if (message.messageType === "image") {
+    const mediaUrl = required(message.mediaUrl, "WhatsApp image URL");
+    const media = mediaUrl.startsWith("meta:image:") ? { id: mediaUrl.slice("meta:image:".length) } : { link: mediaUrl };
+    return {
+      ...base,
+      type: "image",
+      image: {
+        ...media,
+        ...(optional(message.body) ? { caption: optional(message.body) } : {}),
+      },
+    };
+  }
+
+  if (message.messageType === "video") {
+    const mediaUrl = required(message.mediaUrl, "WhatsApp video URL");
+    const media = mediaUrl.startsWith("meta:video:") ? { id: mediaUrl.slice("meta:video:".length) } : { link: mediaUrl };
+    return {
+      ...base,
+      type: "video",
+      video: {
+        ...media,
+        ...(optional(message.body) ? { caption: optional(message.body) } : {}),
+      },
+    };
+  }
+
+
+  if (message.messageType === "document") {
+    const mediaUrl = required(message.mediaUrl, "WhatsApp document URL");
+    const media = mediaUrl.startsWith("meta:document:") ? { id: mediaUrl.slice("meta:document:".length) } : { link: mediaUrl };
+    return {
+      ...base,
+      type: "document",
+      document: { ...media, ...(optional(message.body) ? { caption: optional(message.body) } : {}), ...(optional(message.fileName) ? { filename: optional(message.fileName) } : {}) },
+    };
+  }
+
+  if (message.messageType === "location" && message.location) {
+    return {
+      ...base,
+      type: "location",
+      location: {
+        latitude: validLatitude(message.location.latitude),
+        longitude: validLongitude(message.location.longitude),
+        ...(optional(message.location.name) ? { name: optional(message.location.name) } : {}),
+        ...(optional(message.location.address) ? { address: optional(message.location.address) } : {}),
+      },
+    };
+  }
+
+  throw new Error(`Meta WhatsApp provider does not support outbound ${message.messageType} messages yet.`);
+}
+
+function metaInteractivePayload(interactive: WhatsAppInteractiveMessage): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    type: interactive.type,
+  };
+
+  if (interactive.body) payload.body = { text: interactive.body };
+
+  if ("headerText" in interactive && interactive.headerText) {
+    payload.header = { type: "text", text: interactive.headerText };
+  }
+
+  if (interactive.footerText) {
+    payload.footer = { text: shortText(interactive.footerText, 60) };
+  }
+
+  if (interactive.type === "button") {
+    payload.action = {
+      buttons: interactive.buttons.map((button) => ({
+        type: "reply",
+        reply: { id: required(button.id, "WhatsApp button id"), title: required(button.title, "WhatsApp button title") },
+      })),
+    };
+    return payload;
+  }
+
+  if (interactive.type === "list") {
+    payload.action = {
+      button: required(interactive.buttonText, "WhatsApp list button text"),
+      sections: interactive.sections.map((section) => ({
+        ...(section.title ? { title: section.title } : {}),
+        rows: section.rows.map((row) => ({
+          id: required(row.id, "WhatsApp list row id"),
+          title: required(row.title, "WhatsApp list row title"),
+          ...(row.description ? { description: row.description } : {}),
+        })),
+      })),
+    };
+    return payload;
+  }
+
+  if (interactive.type === "product") {
+    payload.action = { catalog_id: required(interactive.catalogId, "Meta catalog id"), product_retailer_id: required(interactive.productRetailerId, "Meta product retailer id") };
+    return payload;
+  }
+
+  if (interactive.type === "product_list") {
+    payload.action = {
+      catalog_id: required(interactive.catalogId, "Meta catalog id"),
+      sections: interactive.sections.map((section) => ({
+        title: required(section.title, "Meta product section title"),
+        product_items: section.productRetailerIds.map((id) => ({ product_retailer_id: required(id, "Meta product retailer id") })),
+      })),
+    };
+    return payload;
+  }
+
+  if (interactive.type === "flow") {
+    payload.action = {
+      name: "flow",
+      parameters: {
+        flow_message_version: "3",
+        flow_token: required(interactive.flowToken, "WhatsApp Flow token"),
+        flow_id: required(interactive.flowId, "WhatsApp Flow id"),
+        flow_cta: required(interactive.buttonText, "WhatsApp Flow button text"),
+        flow_action: interactive.flowAction ?? "navigate",
+        ...(interactive.flowMode ? { mode: interactive.flowMode } : {}),
+        ...(interactive.flowAction === "data_exchange" ? {} : { flow_action_payload: { screen: required(interactive.screen, "WhatsApp Flow screen") } }),
+      },
+    };
+    return payload;
+  }
+
+  payload.action = {
+    name: "cta_url",
+    parameters: {
+      display_text: required(interactive.buttonText, "WhatsApp CTA button text"),
+      url: required(interactive.url, "WhatsApp CTA URL"),
+    },
+  };
+  return payload;
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function assertMetaMediaUrl(value: string): string {
+  const url = new URL(value);
+  const hostname = url.hostname.toLowerCase();
+  const trusted = ["fbsbx.com", "facebook.com", "fbcdn.net"].some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`));
+  if (url.protocol !== "https:" || !trusted || url.username || url.password) throw new Error("Meta media download URL is not an approved HTTPS host.");
+  return url.toString();
+}
+
+function matchesSha256Digest(data: Buffer, expected: string): boolean {
+  const normalized = expected.trim();
+  let expectedBytes: Buffer;
+  if (/^[0-9a-f]{64}$/i.test(normalized)) {
+    expectedBytes = Buffer.from(normalized, "hex");
+  } else {
+    const base64 = normalized.replaceAll("-", "+").replaceAll("_", "/");
+    const padded = `${base64}${"=".repeat((4 - (base64.length % 4)) % 4)}`;
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(padded)) return false;
+    expectedBytes = Buffer.from(padded, "base64");
+  }
+  const actual = createHash("sha256").update(data).digest();
+  return expectedBytes.byteLength === actual.byteLength && timingSafeEqual(expectedBytes, actual);
+}
+
+async function readBoundedResponseBody(response: Response, maximumBytes: number): Promise<Buffer> {
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) throw new Error("WhatsApp media exceeds Neo's 5 MB private-upload limit.");
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maximumBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error("WhatsApp media exceeds Neo's 5 MB private-upload limit.");
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function isRetryableOpenAiResponse(status: number, payload: unknown): boolean {
+  if (status === 429 && /(?:exceeded your current quota|billing|insufficient_quota)/i.test(openAiErrorMessage(payload))) return false;
+  return status === 408 || status === 409 || status === 429 || status >= 500;
+}
+
+function openAiRetryDelayMs(response: Response, payload: unknown, attempt: number): number {
+  const retryAfter = Number(response.headers.get("retry-after"));
+  if (Number.isFinite(retryAfter) && retryAfter >= 0) return Math.min(10_000, retryAfter * 1_000);
+  const match = openAiErrorMessage(payload).match(/try again in\s+(\d+)ms/i);
+  if (match) return Math.min(10_000, Number(match[1]));
+  return Math.min(10_000, 500 * (2 ** attempt));
+}
+
+function waitFor(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, milliseconds)));
+}
+
+async function responseJsonOrText(response: Response): Promise<unknown> {
+  const text = await response.text();
+
+  if (!text) {
+    return {};
+  }
+
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return text;
+  }
+}
+
+function metaMessageId(payload: unknown): string | undefined {
+  const root = recordValue(payload);
+  const [message] = arrayValue(root?.messages);
+  return stringValue(recordValue(message)?.id);
+}
+
+function metaErrorMessage(payload: unknown): string {
+  const error = recordValue(recordValue(payload)?.error);
+  const message = stringValue(error?.message) ?? (typeof payload === "string" ? payload : JSON.stringify(payload)).slice(0, 500);
+  const details = stringValue(recordValue(error?.error_data)?.details)?.trim();
+  return details && !message.includes(details) ? `${message} Details: ${details}` : message;
+}
+
+export function recordValue(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
+}
+
+export function arrayValue(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+export function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+export function numberValue(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function metaCommerceNumberValue(value: unknown): number | undefined {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value !== "string" || !/^\d+(?:\.\d+)?$/.test(value.trim())) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function validLatitude(value: number): number {
+  if (!Number.isFinite(value) || value < -90 || value > 90) throw new Error("WhatsApp location latitude is invalid.");
+  return value;
+}
+
+function validLongitude(value: number): number {
+  if (!Number.isFinite(value) || value < -180 || value > 180) throw new Error("WhatsApp location longitude is invalid.");
+  return value;
+}
+
+function extensionForMediaType(contentType: string): string {
+  const extensions: Record<string, string> = {
+    "application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "audio/mpeg": ".mp3", "audio/ogg": ".ogg",
+  };
+  return extensions[contentType.toLowerCase()] ?? ".bin";
+}
+
+export function positiveInteger(value: number | undefined): number | undefined {
+  if (value === undefined || value <= 0) return undefined;
+  return Math.trunc(value);
+}
+
+function verifyHmacSha256Signature(secret: string, rawBody: string, signature: string | undefined): boolean {
+  const expected = createHmacSignature(secret, rawBody);
+  const normalized = signature?.startsWith("sha256=") ? signature : signature ? `sha256=${signature}` : "";
+  const expectedBytes = Buffer.from(expected);
+  const actualBytes = Buffer.from(normalized);
+
+  return expectedBytes.length === actualBytes.length && timingSafeEqual(expectedBytes, actualBytes);
+}
+
+function createHmacSignature(secret: string, rawBody: string): string {
+  return `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+}
+
+export function assertMessageType(value: string): asserts value is MessageType {
+  if (!MESSAGE_TYPES.includes(value as MessageType)) {
+    throw new Error(`Unsupported WhatsApp message type: ${value}`);
+  }
+}
+
+export function requireMessageContent(body: string | undefined, mediaUrl: string | undefined, interactive?: WhatsAppInteractiveMessage, location?: WhatsAppOutboundMessage["location"]): void {
+  if (interactive) {
+    validateInteractiveMessage(interactive);
+  }
+
+  if (!optional(body) && !optional(mediaUrl) && !interactive && !location) {
+    throw new Error("WhatsApp message body, media URL, or location is required.");
+  }
+}
+
+function validateInteractiveMessage(interactive: WhatsAppInteractiveMessage): void {
+  if (interactive.type !== "product") required(interactive.body, "WhatsApp interactive body");
+
+  if (interactive.type === "button") {
+    if (interactive.buttons.length < 1 || interactive.buttons.length > 3) {
+      throw new Error("WhatsApp reply button messages require 1 to 3 buttons.");
+    }
+    return;
+  }
+
+  if (interactive.type === "list") {
+    const rowCount = interactive.sections.reduce((count, section) => count + section.rows.length, 0);
+
+    if (interactive.sections.length < 1 || interactive.sections.length > 10 || rowCount < 1 || rowCount > 10) {
+      throw new Error("WhatsApp list messages require 1 to 10 sections and 1 to 10 total rows.");
+    }
+    return;
+  }
+
+  if (interactive.type === "product") {
+    required(interactive.catalogId, "Meta catalog id");
+    required(interactive.productRetailerId, "Meta product retailer id");
+    return;
+  }
+
+  if (interactive.type === "product_list") {
+    const itemCount = interactive.sections.reduce((count, section) => count + section.productRetailerIds.length, 0);
+    if (interactive.sections.length < 1 || interactive.sections.length > 10 || itemCount < 1 || itemCount > 30) throw new Error("Meta product lists require 1 to 30 products.");
+    required(interactive.catalogId, "Meta catalog id");
+    return;
+  }
+
+  if (interactive.type === "flow") {
+    required(interactive.flowId, "WhatsApp Flow id");
+    required(interactive.flowToken, "WhatsApp Flow token");
+    required(interactive.screen, "WhatsApp Flow screen");
+    return;
+  }
+
+  required(interactive.url, "WhatsApp CTA URL");
+}
+
+export function outboundMessageBody(message: Pick<WhatsAppOutboundMessage, "body" | "interactive">): string | undefined {
+  return optional(message.body) ?? (message.interactive ? optional(message.interactive.body) : undefined);
+}
+
+export function required(value: string | undefined, label: string): string {
+  const trimmed = optional(value);
+
+  if (!trimmed) {
+    throw new Error(`${label} is required.`);
+  }
+
+  return trimmed;
+}
+
+export function optional(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export function shortText(value: string, maxLength: number): string {
+  return value.length <= maxLength ? value : `${value.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
+}

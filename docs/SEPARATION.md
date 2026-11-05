@@ -1,3 +1,19 @@
+# Current product-directory layout
+
+The current layout moves `apps/homes-mobile` to `mobile/neo-homes` and `services/neo-api` to `platform/neo-api`, preserving the package names `@neo/homes-mobile` and `@neo/api`. Backend documentation lives in root `docs`; the existing static landing pages and their images live in root `landing` and retain their public HTTP routes.
+
+`whatsapp/neo-homes` owns conversations, replies, media presentation and notification rendering/delivery. `whatsapp/neo-commerce` owns Commerce conversation interpretation, buyer/seller replies and WhatsApp Flow bindings. Both are source directories in the one backend TypeScript application, not separate runtimes or npm packages. The root ESM scope preserves their module behavior. The mobile package keeps its original module scope and CommonJS Metro configuration.
+
+Canonical listings, searches, matching, costs, privacy, media permission/access, inspections, finance and order rules remain in platform. Matching prepares and validates notifications and records delivery results; channel callbacks render and send them. Canonical media functions validate private access and supplier permissions; channel modules translate requests and build WhatsApp messages. Shared transport contracts and provider/network adapters remain in platform. No service or domain implementation is duplicated.
+
+The mobile application uses authenticated HTTP, never backend runtime imports. Homes and Commerce channel state remain separate. Runtime imports are checked independently of erased type imports. Migrations retain every filename and byte; this layout adds no migration and changes no application-history record.
+
+Commerce mobile is not implemented and has only a truthful README. There is no new documentation framework, landing server, shared package or build system.
+
+## Earlier workspace move, preserved historical record
+
+The following describes the earlier layout at its original paths, not current setup commands.
+
 # Separation record
 
 Candidate r2 moved the two previous checkouts into one workspace without changing behaviour:
