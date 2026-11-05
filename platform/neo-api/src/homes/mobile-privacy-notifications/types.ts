@@ -41,7 +41,7 @@ export type HomesMobilePrivacyRouteContext = {
 
 export type HomesMobileFeatureHandler = (ctx: HomesMobilePrivacyRouteContext) => Promise<boolean>;
 
-export type HomesNotificationKind = "match_alert" | "interest_request" | "connection_update";
+export type HomesNotificationKind = "match_alert" | "interest_request" | "connection_update" | "inspection_opportunity";
 
 export const HOMES_PRIVACY_REQUEST_TYPES = ["search_deletion", "homes_information_deletion"] as const;
 export type HomesPrivacyRequestType = (typeof HOMES_PRIVACY_REQUEST_TYPES)[number];

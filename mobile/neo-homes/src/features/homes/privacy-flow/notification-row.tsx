@@ -8,6 +8,7 @@ import { formatRelativeTime } from "@/features/homes/search-flow/format";
 import { PrivacyRow } from "./ui";
 
 const KIND: Record<HomesNotificationKind, { label: string; icon: "home" | "arrowUpRight" | "people" }> = {
+  inspection_opportunity: { label: "Inspection opportunities", icon: "home" },
   match_alert: { label: "Matches", icon: "home" },
   interest_request: { label: "Interests", icon: "arrowUpRight" },
   connection_update: { label: "Introductions", icon: "people" },

@@ -1,3 +1,5 @@
+import { requireInspectionOpportunity } from "../mobile-inspection-trust/offers";
+import { publicHomesAreaLabel } from "../homes-listings";
 import type { AppDatabase } from "../../shared/db";
 
 export type HomesNotificationTargetSummary = {
@@ -19,6 +21,10 @@ export async function authorizeHomesNotificationTarget(
   db: AppDatabase,
   input: { tenantId: string; participantId: string; targetType: string; targetId: string },
 ): Promise<HomesNotificationTargetSummary> {
+  if (input.targetType === "inspection_request") {
+    const { row } = await requireInspectionOpportunity(db, { tenantId: input.tenantId, participantId: input.participantId, roles: ["homes_user"] }, input.targetId, true);
+    return { targetType: input.targetType, targetId: row.id, screen: "inspection_opportunity", headline: publicHomesAreaLabel(row.area_label) ?? "Inspection opportunity", detail: "Apartment inspection with agreed findings and report. Exact location and private access notes are not broadcast." };
+  }
   if (input.targetType === "match") {
     const match = await db.queryOne<{
       id: string; status: string; listing_id: string; apartment_type: string | null; area_label: string | null;

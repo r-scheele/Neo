@@ -1,3 +1,4 @@
+import { InspectionRequestComposer } from "@/features/homes/inspection-trust/marketplace";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useState } from "react";
@@ -27,7 +28,7 @@ type QuoteState = "none" | "quote" | "requested" | "changed";
  * Ask for an inspection: choose what the agent checks, read the quote and
  * confirm the time. Nothing is booked or charged from this screen.
  */
-export default function RequestInspectionScreen() {
+function ExistingRequestInspectionScreen() {
   const params = useLocalSearchParams<{
     listingId?: string;
     listingLabel?: string;
@@ -270,4 +271,9 @@ export default function RequestInspectionScreen() {
       </ScreenFooter>
     </View>
   );
+}
+
+export default function RequestInspectionScreen() {
+  const params = useLocalSearchParams<{ listingId?: string; requestId?: string }>();
+  return params.requestId ? <ExistingRequestInspectionScreen /> : <InspectionRequestComposer listingId={params.listingId} />;
 }

@@ -1,3 +1,4 @@
+import { InspectionLinks } from "@/features/homes/inspection-trust/marketplace";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useMemo } from "react";
@@ -69,6 +70,8 @@ export default function InspectionTrustScreen() {
           <Button title="My inspections" onPress={() => router.push("/homes/inspection-trust/requests")} />
           <Text variant="caption" tone="muted" className="mt-2">Find your requests, assigned visits, quotes and reports.</Text>
         </View>
+
+        <InspectionLinks />
 
         {banner ? (
           <View className="mt-3 px-5">
@@ -146,7 +149,7 @@ export default function InspectionTrustScreen() {
             </View>
 
             <View className="mt-6 px-5">
-              <FlowButton title="See inspection agents" variant="secondary" onPress={openAgents} />
+              <FlowButton title="Request an inspection and receive offers" variant="secondary" onPress={openAgents} />
             </View>
           </>
         )}

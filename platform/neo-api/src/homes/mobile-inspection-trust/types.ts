@@ -33,6 +33,9 @@ export type ResolvedInspectionActor = {
 export type InspectionAgentStatus = "active" | "paused" | "retired";
 export type InspectionService = "listing_inspection" | "move_in_check" | "condition_report" | "fraud_screening";
 
+/** The checks already offered by the apartment inspection screen. Free private notes are never broadcast. */
+export const INSPECTION_CHECKS = ["Room-by-room condition", "Water pressure", "Damp", "Safety", "What the photos don't show"] as const;
+
 export type InspectionAgent = {
   id: string;
   tenantId: string;
@@ -127,6 +130,10 @@ export type InspectionRequest = {
   note?: string;
   quote?: InspectionQuote;
   chosenSlotId?: string;
+  selectedOfferId?: string;
+  preferredStart?: string;
+  preferredEnd?: string;
+  budgetMinorUnits?: number;
   version: number;
   createdAt: string;
   updatedAt: string;
