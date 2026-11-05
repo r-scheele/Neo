@@ -3,7 +3,6 @@ import { StatusBar } from "expo-status-bar";
 import { useCallback, useRef, useState } from "react";
 import { Keyboard, RefreshControl, ScrollView, View, useWindowDimensions } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { AccountActions } from "@/components/homes/account-actions";
 import { Alert, Button, IconButton, Skeleton, Text, TextField } from "@/components/ui";
 import { useLocalAuth } from "@/lib/auth/local-session";
 import { apiJson } from "@/lib/local-api";
@@ -47,9 +46,8 @@ export default function BrowseScreen() {
   return <View className="flex-1 bg-surface" style={{ paddingTop: insets.top + 8 }}><ScrollView className="flex-1" contentContainerClassName="gap-5 px-5 pb-28"
     keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" refreshControl={<RefreshControl refreshing={loading && !!results} onRefresh={load} />}>
     <StatusBar style="dark" />
-    <View className="flex-row items-center justify-between gap-3">
+    <View className="items-start">
       <IconButton icon="chevronLeft" variant="outline" size="nav" accessibilityLabel="Back" onPress={() => router.canGoBack() ? router.back() : router.replace(isSignedIn ? "/home" : "/onboarding")} />
-      <AccountActions />
     </View>
     <Text variant="heading" accessibilityRole="header">Find an apartment</Text>
     <Text tone="muted">Browse available apartments. WhatsApp alerts start only after you save a request and agree to alerts.</Text>

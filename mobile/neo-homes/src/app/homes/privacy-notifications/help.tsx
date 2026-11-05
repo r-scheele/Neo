@@ -7,6 +7,7 @@ import { IconTile } from "@/components/homes/handoff";
 import { Button, Skeleton, Text, type IconName } from "@/components/ui";
 import { useHomesHelp } from "@/features/homes/privacy-notifications/hooks";
 import type { HomesHelpTopic } from "@/features/homes/privacy-notifications/types";
+import { useLocalAuth } from "@/lib/auth/local-session";
 import {
   EmptyPanel,
   Field,
@@ -41,6 +42,7 @@ function matches(topic: HomesHelpTopic, query: string): boolean {
 /** Help and guidance: searchable topics and the article a topic opens. */
 export default function HomesHelpScreen() {
   const router = useRouter();
+  const { isSignedIn } = useLocalAuth();
   const help = useHomesHelp();
   const [query, setQuery] = useState("");
   const [openTopic, setOpenTopic] = useState<HomesHelpTopic | null>(null);
@@ -53,7 +55,7 @@ export default function HomesHelpScreen() {
       return;
     }
     if (router.canGoBack()) router.back();
-    else router.replace("/homes/privacy-notifications");
+    else router.replace(isSignedIn ? "/homes/privacy-notifications" : "/settings");
   };
 
   return (
@@ -83,11 +85,11 @@ export default function HomesHelpScreen() {
                 </View>
               ))}
             </View>
-            <Button
+            {isSignedIn ? <Button
               title="My matches"
               variant="secondary"
               onPress={() => router.push("/homes/search-agent/matches" as never)}
-            />
+            /> : null}
           </View>
         ) : (
           <>
@@ -116,7 +118,7 @@ export default function HomesHelpScreen() {
                 <EmptyPanel
                   icon="help"
                   title="Guidance will show up here."
-                  action={{ title: "Back to profile", onPress: () => router.replace("/profile" as never) }}
+                  action={{ title: isSignedIn ? "Back to profile" : "Back to settings", onPress: () => router.replace(isSignedIn ? "/profile" : "/settings") }}
                 />
               </View>
             ) : filtered.length === 0 ? (

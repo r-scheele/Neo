@@ -145,16 +145,34 @@ async function route(
 
   if (segments.length === 2 && segments[1] === "publish" && method === "POST") {
     const body = await ctx.readJsonBody<{ confirmationToken?: string; confirmationEventId?: string }>();
-    const draft = await ctx.db.transaction(async db => {
-      const published = await publishHomesMobileListing(db, session, {
-      listingId,
-      confirmationToken: requireText(body.confirmationToken, "confirmationToken"),
-      ...(body.confirmationEventId ? { confirmationEventId: body.confirmationEventId } : {}),
+    let matchingFailed = false;
+    let matchingWarning: string | undefined;
+    let draft: HomesMobileListingOwnerView;
+    try {
+      draft = await ctx.db.transaction(async db => {
+        const previous = await db.queryOne<{ status: string }>("SELECT l.status FROM homes_listings l JOIN homes_participants p ON p.id=l.owner_participant_id AND p.tenant_id=l.tenant_id WHERE l.tenant_id=$1 AND l.id=$2 AND p.canonical_phone=$3 FOR UPDATE OF l", [session.tenantId, listingId, session.canonicalPhone]);
+        const published = await publishHomesMobileListing(db, session, {
+          listingId,
+          confirmationToken: requireText(body.confirmationToken, "confirmationToken"),
+          ...(body.confirmationEventId ? { confirmationEventId: body.confirmationEventId } : {}),
+        });
+        try {
+          await dependencies.onPublished?.({ db, tenantId: session.tenantId, listingId });
+        } catch (error) {
+          matchingFailed = previous?.status === "published";
+          throw error;
+        }
+        return published;
       });
-      await dependencies.onPublished?.({ db, tenantId: session.tenantId, listingId, routeId: session.routeId });
-      return published;
-    });
-    ctx.sendJson(200, { draft, card: homesListingDraftReviewCard(draft) });
+    } catch (error) {
+      if (!matchingFailed) throw error;
+      const current = await getHomesMobileListingDraft(ctx.db, session, { listingId });
+      if (!current) throw error;
+      draft = current;
+      if (current.status === "published") matchingWarning = "Your apartment is published. Matching could not refresh right now. Retry matching when you are ready.";
+      console.error("homes.listing.matching_refresh_failed", listingId);
+    }
+    ctx.sendJson(200, { draft, card: homesListingDraftReviewCard(draft), ...(matchingWarning ? { matchingWarning } : {}) });
     return;
   }
 

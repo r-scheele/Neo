@@ -60,3 +60,9 @@ export class LocalApiError extends Error {
     this.name = "LocalApiError";
   }
 }
+
+/** Private avatar requests use the same session as the rest of Homes. */
+export function apiImageSource(path: string) {
+  if (!path.startsWith("/api/homes/")) return { uri: path };
+  return { uri: apiUrl(path), ...(Platform.OS !== "web" && nativeToken ? { headers: { Authorization: `Bearer ${nativeToken}` } } : {}) };
+}

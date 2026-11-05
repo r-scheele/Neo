@@ -3,6 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { Platform } from "react-native";
 
 import { apiJson, restoreNativeToken, storeNativeToken } from "@/lib/local-api";
+import type { ProfilePhoto } from "@/lib/profile-photo";
 import type { LocalUser } from "@/lib/auth/user";
 import type { HomesAuthChallenge, HomesMobileSession, HomesParticipantOverview, HomesSessionResponse } from "@/lib/homes/types";
 
@@ -19,6 +20,7 @@ type AuthContextValue = {
   /** Kept for callers that expect the older shape; Homes identity is WhatsApp-only. */
   signIn: (phoneOrEmail: string, code: string) => Promise<void>;
   signUp: (name: string, phoneOrEmail: string, code: string) => Promise<void>;
+  saveProfilePhoto: (photo: ProfilePhoto) => Promise<void>;
   updateProfile: (firstName: string, lastName: string, location: string) => Promise<void>;
 };
 
@@ -35,6 +37,8 @@ export function LocalAuthProvider({ children }: { children: ReactNode }) {
   const [overview, setOverview] = useState<HomesParticipantOverview | null>(null);
   const [isLoaded, setLoaded] = useState(false);
   const generation = useRef(0);
+  const account = useRef<Pick<LocalUser, "id" | "tenantId"> | null>(null);
+  const profileRevision = useRef({ details: 0, photo: 0 });
   const tokenWrites = useRef(Promise.resolve());
   const persistToken = useCallback((token: string | null, expected: number) => {
     const next = tokenWrites.current.catch(() => {}).then(async () => {
@@ -44,8 +48,21 @@ export function LocalAuthProvider({ children }: { children: ReactNode }) {
     return next;
   }, []);
 
-  const applySession = useCallback((payload: HomesSessionResponse) => {
-    setUser(payload.user ?? null);
+  const applySession = useCallback((payload: HomesSessionResponse, observed = profileRevision.current) => {
+    const next = payload.user ?? null;
+    if (account.current?.id !== next?.id || account.current?.tenantId !== next?.tenantId) {
+      generation.current += 1;
+      account.current = next ? { id: next.id, tenantId: next.tenantId } : null;
+    }
+    setUser(current => {
+      if (!current || !next || current.id !== next.id || current.tenantId !== next.tenantId) return next;
+      // A response started before a successful edit cannot replace its newer fields.
+      return {
+        ...next,
+        ...(observed.details !== profileRevision.current.details ? { firstName: current.firstName, lastName: current.lastName, fullName: current.fullName, location: current.location } : {}),
+        ...(observed.photo !== profileRevision.current.photo ? { hasImage: current.hasImage, imageUrl: current.imageUrl } : {}),
+      };
+    });
     setSession(payload.session ?? null);
     setOverview(payload.overview ?? null);
   }, []);
@@ -86,8 +103,9 @@ export function LocalAuthProvider({ children }: { children: ReactNode }) {
 
   const refreshSession = useCallback(async () => {
     const expected = generation.current;
+    const observed = { ...profileRevision.current };
     const result = await apiJson<HomesSessionResponse>("/api/homes/auth/session");
-    if (generation.current === expected) applySession(result);
+    if (generation.current === expected) applySession(result, observed);
   }, [applySession]);
 
   const signOut = useCallback(async () => {
@@ -107,12 +125,25 @@ export function LocalAuthProvider({ children }: { children: ReactNode }) {
 
   const updateProfile = useCallback(async (firstName: string, lastName: string, location: string) => {
     const expected = generation.current;
+    const observed = { ...profileRevision.current };
     const result = await apiJson<HomesSessionResponse>("/api/homes/me/profile", {
       method: "PATCH",
       body: JSON.stringify({ firstName, lastName, location }),
     });
-    if (generation.current === expected) applySession(result);
+    if (generation.current === expected) {
+      profileRevision.current.details += 1;
+      applySession(result, { ...observed, details: profileRevision.current.details });
+    }
   }, [applySession]);
+
+  const saveProfilePhoto = useCallback(async (photo: ProfilePhoto) => {
+    const expected = generation.current;
+    const result = await apiJson<{ imageUrl: string }>("/api/homes/me/profile/photo", { method: "POST", body: JSON.stringify(photo) });
+    if (generation.current === expected) {
+      profileRevision.current.photo += 1;
+      setUser(current => current ? { ...current, hasImage: true, imageUrl: result.imageUrl } : null);
+    }
+  }, []);
 
   const value = useMemo<AuthContextValue>(() => ({
     isLoaded,
@@ -127,7 +158,8 @@ export function LocalAuthProvider({ children }: { children: ReactNode }) {
     signIn,
     signUp,
     updateProfile,
-  }), [isLoaded, user, session, overview, requestWhatsAppChallenge, verifyWhatsAppChallenge, refreshSession, signOut, signIn, signUp, updateProfile]);
+    saveProfilePhoto,
+  }), [isLoaded, user, session, overview, requestWhatsAppChallenge, verifyWhatsAppChallenge, refreshSession, signOut, signIn, signUp, updateProfile, saveProfilePhoto]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

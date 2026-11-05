@@ -143,12 +143,12 @@ export async function stageReview(
 export async function publishListing(
   listingId: string,
   input: { confirmationToken: string; confirmationEventId?: string },
-): Promise<HomesListingDraft> {
-  const result = await listingsJson<{ draft: HomesListingDraft }>(listingsPaths.publish(listingId), {
+): Promise<{ draft: HomesListingDraft; matchingWarning?: string }> {
+  const result = await listingsJson<{ draft: HomesListingDraft; matchingWarning?: string }>(listingsPaths.publish(listingId), {
     method: "POST",
     body: JSON.stringify(input),
   });
-  return result.draft;
+  return result;
 }
 
 /** Keeps the listing private and drops the pending publication. */

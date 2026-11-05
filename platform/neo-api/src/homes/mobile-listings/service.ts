@@ -656,6 +656,8 @@ export async function publishHomesMobileListing(
 ): Promise<HomesMobileListingOwnerView> {
   const owner = await resolveHomesMobileListingOwner(db, session);
   const listing = await findOwnedListing(db, { tenantId: owner.tenantId, ownerParticipantId: owner.participantId, listingId: input.listingId });
+  // A lost response must still show the owner's committed publication on retry.
+  if (listing.status === "published") return await buildOwnerView(db, session, owner.participantId, listing);
   const scope = homesMobileListingScope(session, listing, owner.participantId);
   const token = input.confirmationToken?.trim();
   if (!token) throw new HomesListingsError("invalid_request", "A reviewed publication confirmation is required.", 400);
