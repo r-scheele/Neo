@@ -1,0 +1,356 @@
+import { type DisputeType } from "./domain";
+import { type CatalogueSearchResult } from "../commerce/catalog";
+import { type MerchantRecord, type StoreRecord } from "../commerce/commerce";
+import { type SellerFollowUpTemplate } from "../commerce/customers";
+import { type ConversationReadPlanResult } from "./conversation-plan";
+import { type SemanticTurnDelta } from "./conversation-policy";
+import { type SellerOrderActionIntent } from "../commerce/seller-orders";
+import { type CommerceSessionState, type ConversationEntities, type ConversationIntentDecision, type ConversationStateChange, type ConversationToolName } from "./conversation-state";
+import type { MessageType, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
+
+export type ChatRoleContext = "buyer" | "seller" | "unknown";
+
+export type ChatIntent =
+  | "seller_registration"
+  | "product_creation"
+  | "seller_payouts"
+  | "seller_orders"
+  | "seller_customers"
+  | "buyer_discovery"
+  | "order_tracking"
+  | "privacy_request"
+  | "unknown";
+
+export type MessageDirection = "inbound" | "outbound";
+
+export type ChatSessionRow = {
+  id: string;
+  channel: "whatsapp";
+  user_id: string | null;
+  phone_number: string;
+  role_context: ChatRoleContext;
+  current_intent: string | null;
+  state: string;
+  metadata_json: string | null;
+  started_at: string;
+  last_message_at: string;
+  conversation_identity: string | null;
+  platform_conversation_id: string | null;
+  state_version: number;
+  state_schema_version: number;
+  automation_status: "active" | "paused";
+  latest_processed_event_id: string | null;
+  latest_processed_occurred_at: string | null;
+  latest_processed_sequence: string | null;
+  latest_processed_receipt_order: number | null;
+};
+
+export type MessageEventRow = {
+  id: string;
+  chat_session_id: string;
+  provider: string;
+  direction: MessageDirection;
+  provider_message_id: string;
+  message_type: MessageType;
+  body: string | null;
+  media_url: string | null;
+  parsed_intent: string | null;
+  ai_response_id: string | null;
+  raw_payload: string | null;
+  created_at: string;
+};
+
+export type WebhookEventRow = {
+  message_event_id: string;
+};
+
+export type SellerRegistrationMetadata = {
+  step: "business_name" | "category" | "pickup_area" | "payout_intent" | "shop_name" | "shop_name_confirm" | "completed";
+  businessName?: string;
+  category?: string;
+  pickupArea?: string;
+  payoutIntent?: string;
+  merchantId?: string;
+  storeId?: string;
+  proposedShopName?: string;
+  shopNameConfirmationId?: string;
+};
+
+export type ProductCreationMetadata = {
+  step: "details" | "confirm" | "completed";
+  checkpointId?: string;
+  publishConfirmationFor?: string;
+  title?: string;
+  category?: string;
+  description?: string;
+  price?: number;
+  stock?: number;
+  imageUrl?: string;
+  pendingImageUrl?: string;
+  productId?: string;
+  variantId?: string;
+};
+
+export type BuyerDiscoveryMetadata = {
+  step: "results" | "selected" | "address" | "payment" | "confirm" | "ordered" | "paid";
+  query?: string;
+  recommendations?: BuyerRecommendation[];
+  externalRecommendations?: ExternalBuyerRecommendation[];
+  supplyDemandLedgerId?: string;
+  selectedProductId?: string;
+  selectedVariantId?: string;
+  orderId?: string;
+  orderNumber?: string;
+  paymentId?: string;
+  paymentReference?: string;
+  paymentExpiresAt?: string;
+  paymentMethod?: "bank_transfer";
+  pendingCatalogOrder?: {
+    cartId: string;
+    cartVersion: number;
+    catalogId: string;
+    retailerId: string;
+    variantId: string;
+    quantity: number;
+    items?: Array<{ retailerId: string; variantId: string; quantity: number }>;
+  };
+  pendingActionId?: string;
+  checkoutDraftActionId?: string;
+  pendingGroupDealCode?: string;
+  pendingLocation?: { latitude: number; longitude: number; name?: string; address?: string };
+  mixedCartRecovery?: {
+    groups: Array<{
+      storeId: string;
+      merchantId: string;
+      items: Array<{ variantId: string; quantity: number }>;
+    }>;
+  };
+};
+
+type OrderTrackingMetadata = {
+  orderNumber: string;
+};
+
+export type BuyerReturnMetadata = {
+  step: "claim" | "evidence" | "submitted";
+  orderId: string;
+  orderNumber: string;
+  type: DisputeType;
+  buyerClaim?: string;
+  returnCaseId?: string;
+};
+
+export type SellerOrdersMetadata = {
+  step: "list" | "selected" | "completed";
+  orderIds?: string[];
+  selectedOrderId?: string;
+  selectedOrderNumber?: string;
+  lastAction?: SellerOrderActionIntent;
+  acceptanceConfirmation?: {
+    token: string;
+    orderId: string;
+    orderNumber: string;
+    expectedStatus: "paid";
+    pickupAddressId: string;
+  };
+  dispatchConfirmation?: {
+    token: string;
+    orderId: string;
+    orderNumber: string;
+    expectedStatus: "ready_for_dispatch";
+    quoteId: string;
+    quoteUpdatedAt: string;
+  };
+};
+
+export type SellerCustomersMetadata = {
+  step: "list" | "selected" | "preview" | "sent" | "completed";
+  buyerIds?: string[];
+  selectedBuyerId?: string;
+  lastTemplate?: SellerFollowUpTemplate;
+  confirmation?: {
+    token: string;
+    buyerId: string;
+    template: SellerFollowUpTemplate;
+    messageDigest: string;
+  };
+};
+
+type BuyerRetentionMetadata = {
+  latestOrderId?: string;
+  latestOrderNumber?: string;
+  reorderCandidateToken?: string;
+};
+
+type ConversationPresentationMetadata = {
+  greetingSequence?: number;
+};
+
+export type ChatMetadata = {
+  sellerRegistration?: SellerRegistrationMetadata;
+  productCreation?: ProductCreationMetadata;
+  sellerOrders?: SellerOrdersMetadata;
+  sellerCustomers?: SellerCustomersMetadata;
+  buyerDiscovery?: BuyerDiscoveryMetadata;
+  orderTracking?: OrderTrackingMetadata;
+  buyerReturn?: BuyerReturnMetadata;
+  buyerRetention?: BuyerRetentionMetadata;
+  presentation?: ConversationPresentationMetadata;
+  commerceState?: CommerceSessionState;
+};
+
+export type CatalogueDraft = {
+  title: string;
+  category: string;
+  description: string;
+  price: number;
+  stock: number;
+  imageUrl?: string;
+};
+
+export type BuyerRecommendation = {
+  label: "Best value" | "In stock" | "Popular";
+  productId: string;
+  variantId: string;
+  storeId: string;
+  merchantId: string;
+  title: string;
+  variantName: string;
+  variantAttributes: Record<string, string>;
+  price: number;
+  availableForSale: number;
+  storeName: string;
+  merchantName: string;
+  merchantVerificationStatus: CatalogueSearchResult["merchantVerificationStatus"];
+  imageUrl?: string;
+  whySuggested?: string;
+  forgettableSavedIntentIds?: string[];
+};
+
+export type ExternalBuyerRecommendation = {
+  supplyOfferId: string;
+  providerLabel: string;
+  title: string;
+  attributes: Record<string, string>;
+  price: number;
+  availability: "listed" | "in_stock";
+  deliveryDays?: { minimum: number; maximum: number };
+  fetchedAt: string;
+};
+
+export type ChatSessionRecord = {
+  id: string;
+  channel: "whatsapp";
+  userId?: string;
+  phoneNumber: string;
+  roleContext: ChatRoleContext;
+  currentIntent?: string;
+  state: string;
+  metadata?: unknown;
+  startedAt: string;
+  lastMessageAt: string;
+  conversationIdentity: string;
+  platformConversationId: string;
+  stateVersion: number;
+  stateSchemaVersion: number;
+  automationStatus: "active" | "paused";
+  latestProcessedEventId?: string;
+  latestProcessedOccurredAt?: string;
+  latestProcessedSequence?: string;
+  latestProcessedReceiptOrder?: number;
+};
+
+export type MessageEventRecord = {
+  id: string;
+  chatSessionId: string;
+  provider: string;
+  direction: MessageDirection;
+  providerMessageId: string;
+  messageType: MessageType;
+  body?: string;
+  mediaUrl?: string;
+  parsedIntent?: string;
+  aiResponseId?: string;
+  rawPayload?: unknown;
+  createdAt: string;
+};
+
+export type WhatsAppOutboundMessageContent = string | WhatsAppOutboundMessagePayload;
+
+export type ConversationReplyMode = "text" | "button" | "list" | "cta_url";
+
+export type ConversationAction = "none" | "payment_mark_paid" | "share_group_deal";
+
+export type ConversationPlan = {
+  intent: ChatIntent;
+  roleContext: ChatRoleContext;
+  confidence: number;
+  replyMode: ConversationReplyMode;
+  action: ConversationAction;
+  selectionIndex: number;
+  needsClarification: boolean;
+  clarificationQuestion: string;
+  language: string;
+  reason: string;
+  intents?: ConversationIntentDecision[];
+  extractedEntities?: ConversationEntities;
+  proposedStateChanges?: ConversationStateChange[];
+  requiredTools?: ConversationToolName[];
+  missingInformation?: string[];
+  requiresConfirmation?: boolean;
+  confirmationProvided?: boolean;
+  responsePlan?: string;
+  semanticDelta?: SemanticTurnDelta;
+  providerResponseId?: string;
+  providerUsage?: {
+    inputTokens?: number;
+    cachedInputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+  };
+};
+
+export type ConversationPlannerInput = {
+  body?: string;
+  messageType: MessageType;
+  mediaUrl?: string;
+  session?: Pick<ChatSessionRecord, "roleContext" | "currentIntent" | "state" | "metadata">;
+};
+
+export type ConversationPlannerCapture = {
+  proposedOutput: Record<string, unknown>;
+  effectiveOutput: ConversationPlan;
+  providerResponseId?: string;
+  providerUsage?: ConversationPlan["providerUsage"];
+};
+
+export type ConversationPlanner = {
+  name: string;
+  model?: string;
+  promptVersion?: string;
+  schemaVersion?: string;
+  providerRequestsPerPlan?: number;
+  plan(input: ConversationPlannerInput): MaybePromise<ConversationPlan>;
+  capturePlan?(input: ConversationPlannerInput): MaybePromise<ConversationPlannerCapture>;
+};
+
+export type OpenAiConversationPlannerConfig = {
+  apiKey: string;
+  model?: string;
+  baseUrl?: string;
+  requestTimeoutMs?: number;
+  maximumAttempts?: number;
+};
+
+export type CatalogueAiProvider = {
+  name: string;
+  generateProductDraft(input: {
+    body?: string;
+    mediaUrl?: string;
+    messageType: MessageType;
+    merchant: MerchantRecord;
+    store: StoreRecord;
+  }): CatalogueDraft;
+};
+
+export type ConversationToolExecutionSnapshot = ConversationReadPlanResult["results"][number];

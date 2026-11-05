@@ -2,7 +2,7 @@ name: WhatsApp Staging Qualification
 
 defaults:
   run:
-    working-directory: services/neo-api
+    working-directory: platform/neo-api
 
 run-name: WhatsApp staging qualification / ${{ github.sha }}
 
@@ -108,7 +108,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: services/neo-api/package-lock.json
+          cache-dependency-path: platform/neo-api/package-lock.json
 
       - name: Install exact candidate dependencies
         run: npm ci
@@ -141,7 +141,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: neo-whatsapp-staging-e2e-v2
-          path: services/neo-api/artifacts/whatsapp-staging-e2e/evidence.json
+          path: platform/neo-api/artifacts/whatsapp-staging-e2e/evidence.json
           if-no-files-found: error
           retention-days: 2
           overwrite: false

@@ -2,17 +2,16 @@
 
 One workspace, two products that share one identity and one database.
 
-| Package | Path | Owner of |
+| Owner | Path | Responsibility |
 | --- | --- | --- |
-| `@neo/homes-mobile` | `apps/homes-mobile` | The Neo app: Expo Router screens, feature clients/hooks/components, app assets, app tests. |
-| `@neo/api` | `services/neo-api` | The backend HTTP API, WhatsApp Homes, Commerce, the durable worker, migrations, backend tests. |
+| `@neo/homes-mobile` | `mobile/neo-homes` | Existing Expo mobile application, assets and mobile tests. |
+| Homes WhatsApp source | `whatsapp/neo-homes` | Homes conversations, replies, media presentation and notification delivery. |
+| Commerce WhatsApp source | `whatsapp/neo-commerce` | Commerce conversations, buyer/seller replies and checkout Flow bindings. |
+| `@neo/api` | `platform/neo-api` | One HTTP API and worker, canonical domains, identity, database, migrations, providers and shared infrastructure. |
+| Repository documentation | `docs` | Durable architecture, product and operations guidance. |
+| Existing static landing | `landing` | Existing pages and landing images served by the backend. |
 
-Backend source boundaries (ownership convention, see `docs/SEPARATION.md`):
-
-- `src/homes` — Homes business service: WhatsApp Homes conversation, Homes domain (searches, listings, matching, access, costs, media, privacy, inspections) and the mobile Homes API (`mobile-*`, `homes-mobile-*`).
-- `src/commerce` — Commerce business service: commerce/buyer/seller conversation, catalog, orders, payouts, disputes, support, admin.
-- `src/shared` — infrastructure used by both: `db`, migrations, `durable-queue`, audit, observability, providers, uploads, HTTP transport, env, generic conversation runtime, `platform/*`.
-- `src/entry` — composition roots only (`dev-server.ts`, `web.ts`, `openapi.ts`).
+WhatsApp is source in the backend TypeScript project, not separate runnable packages. Channel code uses platform domain services; canonical domain rules do not import channel rendering or state. Mobile uses authenticated HTTP. `mobile/neo-commerce` is a README-only placeholder excluded from workspaces and builds. Shared infrastructure and compositions remain under `platform/neo-api/src/shared` and `src/entry`. See `docs/SEPARATION.md`.
 
 ## Current local setup
 
@@ -30,13 +29,13 @@ without it the app truthfully reports that checkout is not open and no money mov
 
 ```bash
 # backend (port 9090; see docs/RUNBOOK.md for the exact env)
-cd services/neo-api
+cd platform/neo-api
 npm run dev
 npm run typecheck
 NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test npm test
 
 # app (Metro 8090)
-cd apps/homes-mobile
+cd mobile/neo-homes
 EXPO_PUBLIC_HOMES_API_URL=http://127.0.0.1:9090 EXPO_PUBLIC_LOCAL_API_URL=http://127.0.0.1:9090 \
 npx expo start --port 8090 --host lan
 ./node_modules/.bin/tsc --noEmit

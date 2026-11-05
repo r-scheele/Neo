@@ -2,12 +2,12 @@
 
 ## Backend (port 9090)
 
-Run from `services/neo-api`. The database is PostgreSQL on `127.0.0.1:5549`
+Run from `platform/neo-api`. The database is PostgreSQL on `127.0.0.1:5549`
 (user `neo`, password `neo`). `neo_homes_mobile_dev` holds the canonical local records;
 `neo_test` holds disposable per-run test schemas.
 
 ```bash
-cd services/neo-api
+cd platform/neo-api
 APP_ENV=local PROCESS_ROLE=web PORT=9090 HOST=127.0.0.1 \
 DATABASE_URL=postgresql://neo:neo@127.0.0.1:5549/neo_homes_mobile_dev \
 MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
@@ -27,7 +27,7 @@ npm run dev
 ## Mobile app (Metro on 8090)
 
 ```bash
-cd apps/homes-mobile
+cd mobile/neo-homes
 EXPO_PUBLIC_HOMES_API_URL=http://127.0.0.1:9090 \
 EXPO_PUBLIC_LOCAL_API_URL=http://127.0.0.1:9090 \
 npx expo start --port 8090 --host lan
@@ -59,7 +59,7 @@ Then refresh the checkout screen in the app and tap Activate.
 
 ## Database facts
 
-- Migrations run automatically at server start and live in `services/neo-api/db/migrations`.
+- Migrations run automatically at server start and live in `platform/neo-api/db/migrations`.
 - `100_homes_alert_priority.sql` adds `outbox_commands.priority` (default 100) so a paid
   priority-10 alert can be claimed before standard work.
 - Test runs create a fresh `neo_test_<uuid>` schema per database handle and never write to

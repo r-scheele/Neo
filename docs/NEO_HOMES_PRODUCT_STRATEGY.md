@@ -1,0 +1,161 @@
+# Neo Homes product strategy
+
+> **Document role:** authoritative product boundary for the Neo Homes MVP. It supplements the shared platform architecture and does not claim that Homes is deployed, enabled, or publicly available.
+
+## Product in one sentence
+
+Neo Homes is a WhatsApp-first apartment discovery and distribution network that connects apartment seekers with people moving out and agents listing real available homes.
+
+The existing MVP captures a real apartment, finds relevant demand and introduces the two people. The Neo app contract also includes an unpaid inspection journey: request, authorised agent assignment, quote and time confirmation, private evidence, report, and staff dispute follow-up. This extends the earlier inspection non-goal. Real dispatch, payment collection and public release still require their separate operational and release gates.
+
+## The four MVP jobs
+
+### 1. Capture supply
+
+A mover or agent can start with `List an apartment` or describe the listing in their own words. Both use the same simple supply path; Neo does not require role selection or registration before collecting, conversationally and resumably:
+
+- a shared or pinned WhatsApp location from the apartment;
+- apartment type, rent amount/period, explicit rent periods due upfront, fees, and availability;
+- interior photos or walkthrough video;
+- exterior and nearby-surroundings media;
+- any missing information needed for a useful listing.
+
+Coordinates are the canonical location. A human-readable label is secondary. Exact coordinates stay private and separate from public listing copy and general conversation analytics.
+
+The supply path is free. It requires no user dashboard, mandatory plan, or agent-style listing fee. Neo may save an incomplete draft and ask for the next most useful missing fact instead of forcing one long form.
+
+### 2. Capture demand
+
+A person can tap `Find an apartment` or describe what they need naturally, including apartment type, area, budget meaning, and move timing. Rent amount/period and total upfront cash are separate limits; a total-only budget is sufficient, and an amount with unclear meaning is saved and clarified without asking for it again. Nigerian budget language such as “nothing pass ₦4m” is accepted without treating a bedroom count as the price.
+
+Neo extracts facts already supplied, asks for only the next important missing fact, and then asks separately whether it may send relevant match alerts. Fee treatment, distance, travel mode, and alert speed remain optional refinements; they do not lengthen the first search. Neo converts the conversation into a structured, consented Homes search subscription. A user does not have to browse a large undifferentiated listing feed.
+
+### 3. Match selectively
+
+Each new or materially changed listing is evaluated only against active subscriptions. Matching considers:
+
+- budget and fees;
+- apartment type;
+- canonical location and distance;
+- availability;
+- travel evidence only when a future supported provider adapter supplies it.
+
+Neo does not broadcast every listing to every user. A travel estimate must identify its evidence type and freshness; it is never inferred from straight-line distance or presented as a guarantee.
+
+### 4. Connect
+
+An interested searcher reviews the matched listing and explicitly asks to connect. Neo then obtains the required consent and introduces the person moving in to the person moving out.
+
+Introduction remains the WhatsApp discovery handoff. The Neo app and its Homes API additionally record unpaid inspection bookings, evidence, reports and disputes. A booking records an agreed time and scope; it does not dispatch a real inspector, collect a payment or certify a property. Native verification and protected delivery are required before a release claim.
+
+## WhatsApp-first interaction contract
+
+Normal users should not need another application. The primary surfaces are WhatsApp text, images, video, voice notes, shared locations, buttons, lists, and narrowly scoped WhatsApp Flows where structured review is materially clearer than chat.
+
+A greeting or `Help` shows exactly `Find an apartment`, `List an apartment`, and `Help`. A clear free-text request bypasses that menu. `List an apartment` covers both someone moving out and an agent representing the listing; Neo asks which situation only if a later answer genuinely depends on it.
+
+Web surfaces are reserved for protected operations or evidence that WhatsApp cannot safely handle. A web dashboard is not part of normal listing or search onboarding.
+
+Every consequential step is reviewable and resumable. Publishing a listing, activating a paid urgency benefit, sending a targeted alert, reporting abuse, and sharing contact details require the current actor, subject, state, and versioned action boundary.
+
+### Dedicated Homes number
+
+Neo Homes must run on an entirely separate WhatsApp display number and Meta `phone_number_id` from Neo Commerce. The services may share one signed webhook endpoint and one application image, but the receiving WABA, phone-number ID, environment, tenant, vertical contracts, sender credential version, feature profile, template profile, Flow profile, metrics, and release-evidence profile form one exact route. A Commerce route can never fall through to Homes, and Homes can never borrow the Commerce sender, credential, Flow, template, session, goal, confirmation, queue identity, or certification.
+
+The same person may contact both numbers. Neo may resolve one global user identity, but creates route-scoped conversation identities and keeps every vertical workflow and business record isolated. Unknown, conflicting, disabled, or incompletely credentialled routes fail before durable receipt or provider send. Repository defaults keep Homes disabled. Production may explicitly enable the exact dedicated Homes route in either allowlist or open-conversation mode; neither mode authorizes any Commerce fallback or separately gated provider effect.
+
+## Location and media principles
+
+- Ask the person to share location while physically at the apartment, but record how the location was supplied rather than claiming physical presence was proven.
+- Store coordinates separately from typed descriptions, public neighbourhood labels, and provider-derived travel evidence.
+- Use exact coordinates for matching, duplicate signals, and later fraud controls; disclose only the minimum location detail needed before an introduction.
+- Keep original media private while a listing is a draft or under review. Public or matched surfaces use only approved listing media.
+- Treat exterior and surrounding-area media as first-class listing evidence, not optional decoration after interior photos.
+
+## Monetisation contract
+
+Browsing and the basic matching path are not paywalled. Supply remains free. Neo monetises urgency and intensity of search, not access to the existence of apartments and not an agent-style fee.
+
+Possible paid benefits include:
+
+- instant rather than standard alerts;
+- priority matching or earlier access;
+- an active-search pass;
+- more than one active search subscription.
+
+The initial commercial unit is a time-bounded access grant, with 24-hour, 7-day, and 30-day passes as product examples rather than fixed launch commitments.
+
+Architecture must keep these concepts separate:
+
+| Concept | Responsibility |
+| --- | --- |
+| Search subscription | The user’s Homes criteria and notification consent. It exists independently of payment. |
+| Access product | A versioned commercial offer describing duration and benefits. |
+| Access grant | The exact user, benefit set, start, expiry, source, and status. |
+| Payment evidence | Provider-owned settlement evidence that may activate a grant later. |
+| Matching policy | Homes-owned relevance rules; it must not become a billing switch. |
+
+No mandatory recurring subscription, fixed price, billing provider, renewal rule, or entitlement table should be introduced until the free supply, demand, match, and introduction loop is working and measured. When monetisation is implemented, a payment grants bounded benefits; it does not rewrite the underlying search criteria or make an irrelevant listing relevant.
+
+## Trust without premature complexity
+
+The first implementation needs explicit review state, source evidence, expiry, reporting, and auditability. It does not need a universal trust score.
+
+Future mechanisms may include verified listings, location/media validation, duplicate and fraud detection, identity checks, reputation, and abuse reporting. Add them as Homes-owned evidence and policy contracts so one mechanism can be replaced without changing listing, search, or introduction identity.
+
+## Success measures
+
+The primary product metric is time from listing creation to the first qualified interested person.
+
+Supporting measures are listing completion time, percentage of listings with canonical location and useful exterior media, qualified-match rate, alert-to-interest rate, introduction rate, duplicate/abuse rate, and opt-out rate. Total listings and total notification sends are diagnostic counts, not success metrics.
+
+## Explicit non-goals
+
+The MVP does not provide:
+
+- a general property portal or large browse feed;
+- agent, landlord, or property-management software;
+- escrow, rent collection, or tenancy contracts;
+- mandatory monthly subscriptions or pay-to-browse access;
+- broad listing broadcasts or engagement-driven notification volume.
+
+Inspection requests, approved agent capacity, quotes, unpaid booking confirmation, evidence, reports and staff dispute follow-up are included in the Neo app contract. An escalation keeps a dispute open and records a shared follow-up message after staff review. Internal final-decision notes remain staff-only. Real inspection payment collection, refunds, payouts and dispatch are not provided by this journey.
+
+## Bounded delivery sequence
+
+1. **MV-03 — Free supply capture:** Homes-owned listing drafts, canonical coordinates, private media references, missing-field recovery, exact review, and confirmed publication.
+2. **MV-04 — Demand capture:** consented structured search subscriptions, reference locations, notification preferences, pause, expiry, and deletion.
+3. **MV-05 — Selective match and connect:** explainable relevance, distance/travel evidence, deduplicated targeted alerts, interest, mutual-consent introduction, and terminal handoff.
+4. **MV-06 — Urgency access grants:** versioned time-bounded benefits that remain separate from search subscriptions and matching relevance.
+5. **MV-07 — Deployment qualification:** dedicated Homes route/profile, provider credentials where needed, exact-target evidence, rollback, monitoring, and bounded beta activation.
+
+Facade extraction and a reusable future-vertical template follow only after this loop is stable. They are architecture work, not MVP product features.
+
+## Current implementation boundary
+
+MV-03 through MV-07 are locally implemented behind default-off flags.
+
+- MV-03 owns resumable free listing drafts, canonical private location provenance, clear fees, classified private interior/walkthrough/exterior/surroundings media, exact publication review, expiry/withdrawal/rejection, append-only history, and abuse intake. Photos remain capped at 5 MB; validated Homes walkthrough videos may be up to 20 MB.
+- The cost/intake slice uses integer minor units and separate rent/upfront limits. Multiple supplier fees retain cadence, due time, refundability, source event and explicit recurring periods due upfront. “No more fees” or an empty “No fees” confirms exhaustive charges. Reviews and match cards share the cost calculation. Refundable deposits count toward cash; unknown timing, recurrence or prepayment quantities keep the total incomplete and exclude an upfront-capped match. Monthly/annual rent comparisons normalize periods; explicit legacy annual rent-plus-fee limits remain supported. WhatsApp cost details are bounded to keep review and match cards within the channel limit; oversized detail is rejected before saving and publication/card bodies are checked. Fixed fee amounts are supported; percentage/basis resolution and independent verification remain unfinished NH-MAT-03 work.
+- MV-04 owns the three-choice Homes entry, resumable natural-language search subscriptions, Pidgin-aware rent extraction, private reference location, the four initial search facts, optional fee/distance/travel/alert-speed refinements, explicit notification consent, review, pause/resume/expiry/deletion, and derived-state privacy deletion.
+- MV-05 evaluates only current published listings against current active consented searches; records great-circle distance and can consume fresh provider travel evidence without conflating the two; queues deduplicated Homes alerts; after exact seeker interest, streams only approved listing media through private storage to the exact Homes WhatsApp route; rechecks before every delivery; requires exact seeker interest and lister consent; and stops at one idempotent mutual-consent introduction. Counts, rates, and completion/connection timing are Homes-owned and redact sensitive values.
+- MV-06 owns versioned provider-neutral access products, evidence, and deterministic grants for bounded example durations and benefits. It is default off, requires exact activation review, has no billing mutation, and is never read by relevance matching.
+- MV-07 owns independent Homes flags, mutually exclusive Homes allowlist/open access modes, exact route/environment validation, release/commit/image/WABA/phone qualification fingerprints, false-until-evidenced certification, lifecycle/queue monitoring, and a rollback that disables Homes without redirecting anything to Commerce.
+
+Migrations `077` through `080` and `084`, `086` through `090` contain only Homes-owned business records and no Commerce foreign keys. Core supplies generic confirmations, queues, uploads, routing, and lifecycle contracts; the Homes domain lives in `platform/neo-api/src/homes`, with the app in `mobile/neo-homes`. WhatsApp listing, search, alert, interest, consent and introduction actions create no order, payment, inspection, escrow, tenancy or property-management record. The app's separate inspection actions use the same canonical identity and the Homes inspection records introduced by `096`; staff follow-up uses `099` and `104` without creating a Commerce payment.
+
+On 9 August 2026, Meta returned a distinct Homes `phone_number_id` after SMS verification. Meta account verification approved a separate long-lived Homes token with only `whatsapp_business_management` and `whatsapp_business_messaging`; it is stored only in production's protected `WHATSAPP_ROUTE_ACCESS_TOKENS` map as `homes-meta-primary` at credential version `homes-meta-2026-08-a`. Preview has no production credential. On 11 August 2026, a protected read confirmed the Homes number as `Neo Homes`, `VERIFIED`, and `CONNECTED`. After explicit owner authorization, production enabled `homes-primary` plus the Homes feature, supply, demand, matching, and Homes beta flags; urgency access remains disabled. The later open-beta configuration removed the Homes allowlist and invite-token requirement so any valid WhatsApp sender can test the isolated Homes conversation. Commerce stayed independently enabled on its existing route. Public health reports both routes enabled and provider-bound. No order, payment, shipment, reservation, courier action, or urgency purchase was created by that activation. Open testing is not provider certification or a certified public transactional launch. Rollback disables the Homes route and feature flags without redirecting to Commerce. Official-client qualification is shared release evidence and may use an owner-approved existing Android without reset; it is not a Homes-specific prerequisite for sending or receiving.
+
+## Route-time collection decision
+
+Provider-collected route time is **not required for the current controlled MVP**. The current relevance path uses the consented area and great-circle distance; a requested travel preference is retained as a preference, but Neo does not manufacture a duration from distance or promise a travel time. There is no maps/geocoding/route-time client, API key, or collector in this release.
+
+This is intentionally deferred rather than half-implemented. If real route-time ranking becomes a product requirement, add one provider-neutral, privacy-bounded adapter with a short timeout, freshness and subject checks, no exact-coordinate logging, deletion coverage, and safe fallback to the current area/distance result. Do not add a maps dependency before that decision.
+
+## Native M1 search and coordination candidate
+
+The 7 October clarification keeps every participant task inside WhatsApp. `my options` opens a native list; a selected home offers costs, approved native photos, save/remove, private notes/questions and own-visit requests. `compare saved`, `support status` and `my visits` retrieve durable state without a link. Staff task records exist, but staff claim/reply/resolve actions through WhatsApp are pending.
+
+Own visits retain preferred slots, proposed revisions, supplier access evidence, charges/unknowns and authorized meeting arrangements. Only exact current renter acceptance confirms a slot. Rescheduling/cancellation invalidate prior confirmations/reminders; post-visit notes do not terminate the search. Search edits pause/version before renewed review, and explicit completion stops discovery. Extra must-haves stay unconfirmed and block automatic matching while staff source options; preferences remain optional. This does not implement structured amenity scoring or claim verified ownership.
+
+Native JPEG/PNG photos require explicit supplier permission and a current approved match. WebP photos convert to JPEG when the bounded media runtime is available; approved native walkthroughs are validated and delivered one sanitized MP4 chapter per request, across every approved clip, while originals remain privately stored. Short-lived backend media fetches and send-time checks enforce the current recipient, match, permission and preferences; delayed queued links refresh only after those checks. Derived files are removed through a retried cleanup journal when source media is removed, and deleted searches lose their media cursor. Failed media remains explicit with a staff task. No participant web session, open-link action, new real supplier send, paid inspection, payment or payout is introduced. Manual tasks and reminders require permitted WhatsApp staff actions that are still pending. Live client, provider, coverage, capacity and legal readiness remain launch gates.

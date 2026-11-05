@@ -3,8 +3,8 @@
   "private": true,
   "version": "1.0.0",
   "workspaces": [
-    "apps/*",
-    "services/*"
+    "mobile/neo-homes",
+    "platform/neo-api"
   ],
   "scripts": {
     "dev:api": "npm --workspace @neo/api run dev",
@@ -15,5 +15,6 @@
   },
   "engines": {
     "node": ">=24"
-  }
+  },
+  "type": "module"
 }
