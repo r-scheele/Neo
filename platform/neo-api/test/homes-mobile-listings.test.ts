@@ -789,6 +789,15 @@ test("mobile publication rolls back fresh matching failure and truthfully return
     assert.equal((await call(sessionFor("+2348000000222"))).status, 404);
     assert.equal(calls, 3);
     const transaction = db.transaction.bind(db);
+    db.transaction = async action => {
+      try { return await transaction(action); }
+      catch { throw new Error("injected rollback database failure"); }
+    };
+    const databaseFailure = await call();
+    assert.equal(databaseFailure.status, 500, "a different transaction error must not enter matching recovery");
+    assert.equal(databaseFailure.body.matchingWarning, undefined);
+    assert.equal(databaseFailure.body.draft, undefined);
+    db.transaction = transaction;
     let withdrawAfterRollback = true;
     db.transaction = async action => {
       try { return await transaction(action); }

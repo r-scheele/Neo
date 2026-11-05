@@ -145,7 +145,7 @@ async function route(
 
   if (segments.length === 2 && segments[1] === "publish" && method === "POST") {
     const body = await ctx.readJsonBody<{ confirmationToken?: string; confirmationEventId?: string }>();
-    let matchingFailed = false;
+    let matchingFailure: { cause: unknown } | undefined;
     let matchingWarning: string | undefined;
     let draft: HomesMobileListingOwnerView;
     try {
@@ -159,13 +159,13 @@ async function route(
         try {
           await dependencies.onPublished?.({ db, tenantId: session.tenantId, listingId });
         } catch (error) {
-          matchingFailed = previous?.status === "published";
+          if (previous?.status === "published") matchingFailure = { cause: error };
           throw error;
         }
         return published;
       });
     } catch (error) {
-      if (!matchingFailed) throw error;
+      if (!matchingFailure || error !== matchingFailure.cause) throw error;
       const current = await getHomesMobileListingDraft(ctx.db, session, { listingId });
       if (!current) throw error;
       draft = current;
