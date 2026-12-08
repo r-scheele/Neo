@@ -25,6 +25,7 @@ const KIND_ICON: Record<string, "home" | "arrowUpRight" | "people" | "bell"> = {
 };
 
 function targetRoute(target: HomesNotificationTarget): { label: string; route: string } | null {
+  if (target.targetType === "inspection_request") return { label: "Open inspection opportunity", route: `/homes/inspection-trust/offer?requestId=${encodeURIComponent(target.targetId)}` };
   if (target.targetType === "match") return { label: "Apartment details", route: `/homes/maps-details/apartment/${target.targetId}` };
   if (target.targetType === "interest" || target.targetType === "introduction") return { label: "Open your connections", route: "/homes/connections" };
   if (target.targetType === "search") return { label: "My searches", route: "/homes/search-agent/searches" };
@@ -89,7 +90,7 @@ export default function HomesNotificationTargetScreen() {
             <PageHeading title={target.headline} />
             {target.detail ? <Text variant="body">{target.detail}</Text> : null}
             <Text className="mt-2">
-              Only apartments that meet your confirmed search. Exact addresses and contacts stay private.
+              {target.targetType === "inspection_request" ? "An open request in your covered areas. Exact addresses, renter contacts and private access notes stay private before assignment." : "Only apartments that meet your confirmed search. Exact addresses and contacts stay private."}
             </Text>
             <Text variant="body" tone="muted">
               You are signed in as the person this alert belongs to. The details stay between the two of you until you

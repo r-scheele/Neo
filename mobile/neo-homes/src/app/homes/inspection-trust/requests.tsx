@@ -20,8 +20,8 @@ export default function InspectionRequestsScreen() {
     else router.replace("/homes/inspection-trust" as never);
   };
 
-  const open = (requestId: string) => {
-    router.push({ pathname: "/homes/inspection-trust/status", params: { requestId } });
+  const open = (requestId: string, pending = false) => {
+    router.push({ pathname: pending ? "/homes/inspection-trust/offers" : "/homes/inspection-trust/status", params: { requestId } });
   };
 
   return (
@@ -87,7 +87,7 @@ export default function InspectionRequestsScreen() {
                         meta={`${dateLabel(request.createdAt)} · ${request.agentId ? "Inspection agent" : "Finding an agent"}`}
                         statusLabel={pill.label}
                         statusTone={pill.tone}
-                        onPress={() => open(request.id)}
+                        onPress={() => open(request.id, request.status === "pending_assignment")}
                       />
                     </View>
                   </View>

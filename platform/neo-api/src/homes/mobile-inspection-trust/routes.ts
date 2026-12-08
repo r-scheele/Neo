@@ -1,3 +1,5 @@
+import { queueInspectionOpportunityAlerts } from "./alerts";
+import { INSPECTION_MARKETPLACE_ROUTES } from "./marketplace-routes";
 import type { AppDatabase } from "../../shared/db";
 import type { UploadStorage } from "../../shared/uploads";
 import { InspectionTrustError, resolveInspectionActor, requireStaff, inspectionNotFound } from "./authorization";
@@ -27,7 +29,7 @@ export type InspectionTrustRoute = {
   handler: (request: Request, context: InspectionTrustRouteContext) => Promise<Response>;
 };
 
-type RouteDefinition = {
+export type InspectionRouteDefinition = {
   method: "GET" | "POST";
   path: string;
   description: string;
@@ -42,7 +44,8 @@ type RouteDefinition = {
   }) => Promise<unknown>;
 };
 
-const ROUTES: RouteDefinition[] = [
+const ROUTES: InspectionRouteDefinition[] = [
+  ...INSPECTION_MARKETPLACE_ROUTES,
   {
     method: "POST",
     path: "/api/homes/inspection-trust/requests/:requestId/evidence/photo",
@@ -101,10 +104,15 @@ const ROUTES: RouteDefinition[] = [
         listingId: String(body.listingId ?? ""),
         ...(body.agentId ? { agentId: String(body.agentId) } : {}),
         scope: String(body.scope ?? ""),
+        ...(body.expectedListingVersion !== undefined ? { expectedListingVersion: body.expectedListingVersion as number } : {}),
+        ...(body.preferredStart ? { preferredStart: String(body.preferredStart) } : {}),
+        ...(body.preferredEnd ? { preferredEnd: String(body.preferredEnd) } : {}),
+        ...(body.budgetMinorUnits !== undefined ? { budgetMinorUnits: body.budgetMinorUnits as number } : {}),
         ...(body.note ? { note: String(body.note) } : {}),
         sourceEventId: String(body.sourceEventId ?? traceId),
         traceId,
       });
+      if (request.status === "pending_assignment") await queueInspectionOpportunityAlerts(db, actor.tenantId, request.id, request.version);
       return { request };
     },
   },
@@ -384,7 +392,7 @@ export async function handleInspectionTrustRequest(
 }
 
 async function runRoute(
-  route: RouteDefinition,
+  route: InspectionRouteDefinition,
   input: { request: Request; context: InspectionTrustRouteContext; params: Record<string, string>; db?: AppDatabase },
 ): Promise<Response> {
   const db = input.db;

@@ -205,6 +205,11 @@ export default function InspectionStatusScreen() {
               </View>
             </View>
 
+            {request ? <View className="mt-6 gap-3 px-5">
+              {request.status === "pending_assignment" && isRequester ? <FlowButton title="Compare offers received" onPress={() => router.push({ pathname: "/homes/inspection-trust/offers", params: { requestId: request.id } } as never)} /> : null}
+              {booking ? <FlowButton title="Inspection payments and recipient status" variant="secondary" onPress={() => router.push({ pathname: "/homes/inspection-trust/payments", params: { requestId: request.id } } as never)} /> : null}
+            </View> : null}
+
             {request?.status === "awaiting_confirmation" && request.quote && isRequester ? (
               <View className="mt-6 px-5">
                 <FlowButton title="Review quote and choose a time" onPress={() => router.push({ pathname: "/homes/inspection-trust/confirm", params: { requestId: request.id } })} />

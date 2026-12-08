@@ -171,7 +171,7 @@ test("Homes device notifications deduplicate, follow the opt out, and need match
     });
     assert.equal(optedOut.suppressed, true);
     const preferences = await readHomesNotificationPreferences(db, { tenantId: TENANT, participantId: participant });
-    assert.deepEqual(preferences.map((item) => item.enabled).sort(), [false, true, true]);
+    assert.deepEqual(preferences.map((item) => item.enabled).sort(), [false, false, true, true]);
 
     const notification = (await listHomesDeviceNotifications(db, { tenantId: TENANT, participantId: participant }))[0];
     assert.ok(notification);
@@ -443,7 +443,7 @@ test("Homes mobile privacy routes need a session and never return another partic
     const settings = await runHandler(db, sessionFor(participant, "session-settings"), "GET", "/api/homes/privacy-notifications/settings");
     assert.equal(settings.status, 200);
     const bundle = settings.payload as { preferences: Array<{ kind: string }>; allowedPreferences: string[]; searches: Array<{ searchId: string }> };
-    assert.equal(bundle.preferences.length, 3);
+    assert.equal(bundle.preferences.length, 4);
     assert.deepEqual(bundle.allowedPreferences, ["instant", "standard"]);
     assert.equal(bundle.searches[0]?.searchId, search.id);
 
@@ -634,7 +634,7 @@ test("privacy HTTP routes require canonical challenge verification and reject re
     const token = verified.body.token as string;
     const settings = await request("privacy-notifications/settings", undefined, token);
     assert.equal(settings.status, 200);
-    assert.equal(settings.body.preferences.length, 3);
+    assert.equal(settings.body.preferences.length, 4);
     assert.equal((await request("auth/session", undefined, token)).body.session.participantId, verified.body.session.participantId);
     assert.equal((await request("auth/verify", { challengeId: challenge.body.challengeId, code: challenge.body.verificationCodePreview })).status, 409);
     // There is no HTTP shortcut that generates or delivers notifications.
