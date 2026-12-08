@@ -388,10 +388,11 @@ test("MV-L5 review is exact, a stale confirmation is refused, and publishing hap
     assert.ok(published.publishedAt);
     assert.ok(published.media.every((media) => media.status === "approved"));
 
-    await assert.rejects(
-      () => publishHomesMobileListing(db, session, { listingId: draft.id, confirmationToken: fresh.confirmationToken }),
-      (error: unknown) => error instanceof HomesListingsError && error.code === "stale_review",
-    );
+    const replayed = await publishHomesMobileListing(db, session, { listingId: draft.id, confirmationToken: fresh.confirmationToken });
+    assert.equal(replayed.id, published.id);
+    assert.equal(replayed.status, "published");
+    assert.equal(replayed.version, published.version);
+    assert.equal((await db.query("SELECT id FROM homes_listing_events WHERE listing_id=$1 AND event_type='listing_published'", [draft.id])).length, 1);
 
     // A published listing cannot be changed behind the owner's back.
     await assert.rejects(
@@ -744,5 +745,75 @@ test("long itemised rental reviews remain complete in the app and cannot become 
     assert.match(whatsapp.message.body!, /review every charge/);
     assert.ok(whatsapp.message.body!.length <= 1024);
     assert.equal(whatsapp.message.interactive, undefined);
+  } finally { await db.close(); }
+});
+
+test("mobile publication rolls back fresh matching failure and truthfully returns a committed publication on retry", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const { storage } = memoryStorage();
+  const session = sessionFor("+2348000000221");
+  const { createHomesListingsRouteHandler } = await import("../src/homes/mobile-listings/routes");
+  try {
+    const draft = await completeDraft(db, storage, session);
+    const review = await stageHomesMobileListingReview(db, session, { listingId: draft.id, expectedVersion: draft.version });
+    let fail = true, calls = 0;
+    const handler = createHomesListingsRouteHandler({ storage, onPublished: async ({ db: tx, listingId, tenantId }) => {
+      calls++;
+      const listing = await tx.queryOne<{ status: string }>("SELECT status FROM homes_listings WHERE tenant_id=$1 AND id=$2", [tenantId, listingId]);
+      assert.equal(listing?.status, "published");
+      if (fail) {
+        await tx.execute("UPDATE homes_listings SET area_label='rollback marker' WHERE tenant_id=$1 AND id=$2", [tenantId, listingId]);
+        throw new Error("injected matching failure");
+      }
+    } });
+    const call = async (as = session) => {
+      let status = 0, body: any;
+      const path = `/api/homes/listings/${draft.id}/publish`;
+      await handler({ req: { headers: {} }, res: {}, url: new URL(`http://localhost${path}`), method: "POST", pathname: path, db, env: {}, requireSession: async () => as, readJsonBody: async () => ({ confirmationToken: review.confirmationToken }), sendJson: (code: number, payload: unknown) => { status=code;body=payload; } } as any);
+      return {status,body};
+    };
+    assert.equal((await call()).status, 500);
+    assert.equal((await mustDraft(db, session, draft.id)).status, "review");
+    fail = false;
+    assert.equal((await call()).body.draft.status, "published");
+    fail = true;
+    const replay = await call();
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.draft.status, "published");
+    assert.match(replay.body.matchingWarning, /published/);
+    const current = await db.queryOne<{ status: string; area_label: string }>("SELECT status,area_label FROM homes_listings WHERE id=$1", [draft.id]);
+    assert.equal(current?.status, "published");
+    assert.equal(current?.area_label, "Gwarinpa, Abuja");
+    assert.equal((await db.query("SELECT id FROM homes_listing_events WHERE listing_id=$1 AND event_type='listing_published'", [draft.id])).length, 1);
+    assert.equal((await call(sessionFor("+2348000000222"))).status, 404);
+    assert.equal(calls, 3);
+    const transaction = db.transaction.bind(db);
+    db.transaction = async action => {
+      try { return await transaction(action); }
+      catch { throw new Error("injected rollback database failure"); }
+    };
+    const databaseFailure = await call();
+    assert.equal(databaseFailure.status, 500, "a different transaction error must not enter matching recovery");
+    assert.equal(databaseFailure.body.matchingWarning, undefined);
+    assert.equal(databaseFailure.body.draft, undefined);
+    db.transaction = transaction;
+    let withdrawAfterRollback = true;
+    db.transaction = async action => {
+      try { return await transaction(action); }
+      catch (error) {
+        if (withdrawAfterRollback) {
+          withdrawAfterRollback = false;
+          await withdrawHomesMobileListing(db, session, { listingId: draft.id, sourceEventId: "concurrent-withdrawal-after-match-rollback" });
+        }
+        throw error;
+      }
+    };
+    const withdrawn = await call();
+    assert.equal(withdrawn.status, 200);
+    assert.equal(withdrawn.body.draft.status, "withdrawn", "rollback recovery must re-read the current owned state");
+    assert.equal(withdrawn.body.matchingWarning, undefined);
+    db.transaction = transaction;
+    assert.equal((await call()).status, 409, "unrelated publication-state failures cannot enter matching fallback");
   } finally { await db.close(); }
 });

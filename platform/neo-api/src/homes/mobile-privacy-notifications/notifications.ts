@@ -15,6 +15,7 @@ export const HOMES_DEVICE_NOTIFICATION_MAX_ATTEMPTS = 3;
  * screen never shows another person's private details.
  */
 export const HOMES_DEVICE_NOTIFICATION_COPY: Record<HomesNotificationKind, { title: string; body: string }> = {
+  inspection_opportunity: { title: "New inspection opportunity", body: "An open inspection request matches your covered areas and service." },
   match_alert: { title: "New apartment match", body: "An apartment matches a search you are following." },
   interest_request: { title: "New interest request", body: "Someone is interested in a listing you manage." },
   connection_update: { title: "Introduction update", body: "A connection you share has a new update." },
@@ -62,7 +63,7 @@ export async function readHomesNotificationPreferences(
   const stored = new Map(rows.map((row) => [row.kind, row.enabled]));
   return (await readHomesAllowedValues(db, { table: "homes_mobile_notification_preferences", column: "kind" })).map((value) => ({
     kind: value as HomesNotificationKind,
-    enabled: stored.get(value as HomesNotificationKind) ?? true,
+    enabled: stored.get(value as HomesNotificationKind) ?? value !== "inspection_opportunity",
   }));
 }
 
@@ -79,6 +80,7 @@ export async function updateHomesNotificationPreference(
      ON CONFLICT (tenant_id, participant_id, kind) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = EXCLUDED.updated_at`,
     [input.tenantId, input.participantId, kind, input.enabled, now],
   );
+  if (kind === "inspection_opportunity") await db.execute("UPDATE homes_inspection_provider_preferences SET alerts=$1,version=version+1,updated_at=$2 WHERE tenant_id=$3 AND participant_id=$4 AND alerts<>$1", [input.enabled,now,input.tenantId,input.participantId]);
   return { kind, enabled: input.enabled };
   });
 }

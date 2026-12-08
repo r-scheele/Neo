@@ -12,8 +12,8 @@ export type LocalUser = {
   lastName: string;
   fullName: string;
   location: string;
-  hasImage: false;
-  imageUrl: null;
+  hasImage: boolean;
+  imageUrl: string | null;
   isStaff?: boolean;
   staffRole?: "super_admin" | "ops_admin" | "support_admin" | null;
 };

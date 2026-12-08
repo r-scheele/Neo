@@ -212,7 +212,7 @@ export function useHomesDevices() {
 }
 
 export function useHomesHelp() {
-  return useHomesResource<{ topics: HomesHelpTopic[] }>("homes:help", fetchHelp);
+  return useHomesResource<{ topics: HomesHelpTopic[] }>("homes:help", fetchHelp, true);
 }
 
 function message(error: unknown): string {

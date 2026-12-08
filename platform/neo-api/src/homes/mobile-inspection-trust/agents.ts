@@ -146,7 +146,7 @@ export async function registerInspectionAgent(
       `UPDATE homes_inspection_requests SET quote_fee_minor_units = $1, currency = 'NGN', quote_scope = $2,
         quote_cancellation_window_hours = $3, quote_cancellation_fee_minor_units = $4,
         quote_version = quote_version + 1, quote_expires_at = $5, version = version + 1, updated_at = $6
-       WHERE tenant_id = $7 AND agent_id = $8 AND status = 'awaiting_confirmation'`,
+       WHERE tenant_id = $7 AND agent_id = $8 AND status = 'awaiting_confirmation' AND selected_offer_id IS NULL`,
       [fee, scopeSummary, window, cancellationFee, new Date(Date.parse(now) + 24 * 3_600_000).toISOString(), now, actor.tenantId, existing.id],
     );
     return mapAgent((await db.queryOne<AgentRow>("SELECT * FROM homes_inspection_agents WHERE id = $1", [existing.id]))!);
@@ -189,7 +189,7 @@ export async function publishInspectionAgentSlots(
     if (Date.parse(startsAt) < Date.parse(agent.approvedAt) || Date.parse(endsAt) > Date.parse(agent.approvalExpiresAt)) {
       throw inspectionBadRequest("Visit times must fall within the inspector's approval dates.");
     }
-    const existing = await db.queryOne<SlotRow>("SELECT * FROM homes_inspection_agent_slots WHERE tenant_id = $1 AND agent_id = $2 AND starts_at = $3", [actor.tenantId, agent.id, startsAt]);
+    const existing = await db.queryOne<SlotRow>("SELECT * FROM homes_inspection_agent_slots WHERE tenant_id = $1 AND agent_id = $2 AND starts_at = $3 AND status IN ('open','held','booked')", [actor.tenantId, agent.id, startsAt]);
     if (existing) {
       if (existing.ends_at !== endsAt) throw inspectionConflict("That slot already has a different end time.");
       created.push(mapSlot(existing));
@@ -329,4 +329,9 @@ export async function listInspectionAgentSlots(
 /** A stable digest of an agent's public card, used to detect drift. */
 export function agentCardDigest(card: InspectionAgentCard): string {
   return sha256(JSON.stringify({ ...card, openSlotCount: undefined, rating: undefined }));
+}
+
+/** Approved applicants quote each job; the required legacy profile amount is not an offer. */
+export async function inspectionAgentQuotesPerRequest(db: AppDatabase, tenantId: string, agentId: string): Promise<boolean> {
+  return !!await db.queryOne("SELECT a.id FROM homes_inspection_agents a JOIN homes_inspection_applications p ON p.tenant_id=a.tenant_id AND p.participant_id=a.participant_id WHERE a.tenant_id=$1 AND a.id=$2 AND p.status='approved'", [tenantId,agentId]);
 }

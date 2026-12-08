@@ -11,7 +11,7 @@ import { withdrawHomesInterest, confirmHomesInterest, confirmHomesListerConsent,
 import { deliverHomesDomainNotification, deliverHomesMatchAlert } from "../../../whatsapp/neo-homes/src/homes-notifications";
 import {
   addHomesListingMedia, createOrResumeHomesListingDraft, publishHomesListing, setHomesListingLocation,
-  stageHomesListingPublication, updateHomesListingDetails, replaceHomesListingFee, type HomesListing, type HomesListingFee,
+  stageHomesListingPublication, updateHomesListingDetails, replaceHomesListingFee, withdrawHomesListing, type HomesListing, type HomesListingFee,
 } from "../src/homes/homes-listings";
 import {
   confirmHomesSearchAction, createOrResumeHomesSearchDraft, stageHomesSearchAction, updateHomesSearch,
@@ -21,9 +21,159 @@ import { type WhatsAppOutboundMessage, type WhatsAppProvider } from "../src/shar
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { confirmHomesAccessGrant, createHomesAccessProduct, stageHomesAccessGrant } from "../src/homes/homes-access";
 import { processHomesConversation } from "../../../whatsapp/neo-homes/src/homes-conversation";
+import { findHomesRequestedListings } from "../src/homes/homes-matching";
+import { updateHomesNotificationPreference } from "../src/homes/mobile-privacy-notifications/notifications";
+import { setHomesSearchAlertConsent } from "../src/homes/mobile-privacy-notifications/alert-consents";
 
 const jpeg = readFileSync(new URL("../assets/lab/sample-room.jpg", import.meta.url));
 const storage: UploadStorage = { async get() { return jpeg; }, async put() {}, async remove() {} };
+
+test("Browsing sorts all available rentals and finds older matches beyond the first batch", async context => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const cheap = await seedListing(db, "+2348100000101", "Gwarinpa", 9.0765, 7.3986, { rentMinorUnits: 100_000_000 });
+    await db.execute("UPDATE homes_listings SET published_at='2026-08-02T10:00:00.000Z' WHERE id=$1", [cheap.id]);
+    let monthlyId = "";
+    for (let index = 0; index < 100; index++) {
+      const listing = await seedListing(db, `+23481${String(index).padStart(8, "0")}`, "Wuse", 9.0765, 7.3986, index === 0 ? { rentMinorUnits: 10_000_000, rentPeriod: "monthly" } : {});
+      if (index === 0) monthlyId = listing.id;
+    }
+    const query = context.mock.method(db, "query", db.query.bind(db));
+    const now = "2026-08-03T13:00:00.000Z";
+    assert.deepEqual(await findHomesRequestedListings(db, { tenantId: "neo-homes", criteria: { areaLabel: "Gwarinpa" }, now }), [cheap.id]);
+    const sorted = await findHomesRequestedListings(db, { tenantId: "neo-homes", criteria: {}, sort: "rent_asc", now });
+    assert.equal(sorted.length, 30);
+    assert.deepEqual(sorted.slice(0, 2), [cheap.id, monthlyId]);
+    assert.ok(query.mock.calls.filter(call => String(call.arguments[0]).includes("FROM homes_listing_fees")).length <= 3);
+  } finally { await db.close(); }
+});
+
+test("Requested WhatsApp search replies work without alerts and retain existing criteria when paused", async context => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    await seedListing(db, "+2348000000051", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const phone = "+2348000000052";
+    const search = await seedSearch(db, phone, "Gwarinpa, Abuja", 4_000_000_00, false);
+    let sequence = 0;
+    const turn = (body: string) => processHomesConversation(db, { tenantId: "neo-homes", conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary", sourceEventId: `direct:${++sequence}`, traceId: "direct",
+      event: { eventId: `direct:${sequence}`, providerMessageId: `direct:${sequence}`, fromPhoneNumber: phone, messageType: "text", body, rawPayload: {} }, provider: mockWhatsAppProvider });
+    const reply = await turn("Find an apartment");
+    assert.equal(reply.outcome, "homes_search_results");
+    assert.match(reply.message.body!, /Two-bedroom flat.*Gwarinpa/s);
+    assert.match(reply.message.body!, /₦3,500,000 a year/);
+    assert.doesNotMatch(reply.message.body!, /9\.0765|7\.3986|2348000000051/);
+    const declined = await turn("no thanks");
+    assert.match(declined.message.body!, /automatic WhatsApp alerts are off/i);
+    await db.execute("UPDATE homes_search_subscriptions SET status='paused' WHERE id=$1", [search.id]);
+    const paused = await turn("Find an apartment");
+    assert.equal(paused.outcome, "homes_search_results");
+    assert.match(paused.message.body!, /preferences are unchanged/);
+    const stored = await db.queryOne("SELECT status,apartment_type,notification_consent FROM homes_search_subscriptions WHERE id=$1", [search.id]);
+    assert.equal(stored?.status, "paused");
+    assert.equal(stored?.apartment_type, "Two-bedroom flat");
+    assert.equal(stored?.notification_consent, false);
+    assert.equal((await db.queryOne("SELECT count(*) AS count FROM homes_search_subscriptions"))?.count, 1);
+    assert.equal((await db.queryOne("SELECT count(*) AS count FROM homes_match_alerts"))?.count, 0);
+  } finally { await db.close(); }
+});
+
+test("Browsing has no alert side effects; automatic alerts deduplicate recipients and recheck saved preferences", async context => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000061", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const first = await seedSearch(db, "+2348000000062", "Gwarinpa, Abuja", 4_000_000_00, true);
+    const second = await seedSearch(db, "+2348000000062", "Gwarinpa, Abuja", 4_000_000_00, false, "legacy", "Two-bedroom flat", ":second");
+    await db.execute("UPDATE homes_search_subscriptions SET status='active',notification_consent=TRUE,notification_consent_at=$1,notification_consent_event_id='second-consent' WHERE id=$2", ["2026-08-03T11:01:00.000Z", second.id]);
+    const optedOut = await seedSearch(db, "+2348000000063", "Gwarinpa, Abuja", 4_000_000_00, true);
+    const paused = await seedSearch(db, "+2348000000064", "Gwarinpa, Abuja", 4_000_000_00, true);
+    await db.execute("UPDATE homes_search_subscriptions SET status='paused' WHERE id=$1", [paused.id]);
+    await seedSearch(db, "+2348000000065", "Wuse 2, Abuja", 1_000_000_00, true);
+    const before = await db.queryOne("SELECT count(*) AS searches FROM homes_search_subscriptions");
+    assert.deepEqual(await findHomesRequestedListings(db, { tenantId: "neo-homes", criteria: {} }), [listing.id]);
+    assert.deepEqual(await db.queryOne("SELECT count(*) AS searches FROM homes_search_subscriptions"), before);
+    assert.equal((await db.queryOne("SELECT count(*) AS count FROM homes_match_alerts"))?.count, 0);
+    assert.deepEqual(await findHomesRequestedListings(db, { tenantId: "another-tenant", criteria: {} }), []);
+    assert.deepEqual(await findHomesRequestedListings(db, { tenantId: "neo-homes", criteria: { maxUpfrontMinorUnits: 100_000_000 } }), []);
+    const input = { tenantId: "neo-homes", listingId: listing.id, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, sourceEventId: "publish", traceId: "publish" };
+    assert.equal((await evaluateHomesListingMatches(db, input)).queuedAlerts, 2);
+    assert.equal((await evaluateHomesListingMatches(db, input)).queuedAlerts, 0);
+    await updateHomesNotificationPreference(db, { tenantId: "neo-homes", participantId: optedOut.participantId, kind: "match_alert", enabled: false });
+    const sent: WhatsAppOutboundMessage[] = [];
+    const provider = { ...mockWhatsAppProvider, sendMessage(message: WhatsAppOutboundMessage) { sent.push(message); return { providerMessageId: "test-alert", rawPayload: {} }; } };
+    const alerts = await db.query<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts ORDER BY id");
+    for (const alert of alerts) {
+      const command = await getOutboxCommand<HomesMatchAlertCommandPayload>(db, alert.outbox_command_id);
+      await deliverHomesMatchAlert(db, command, provider);
+      await deliverHomesMatchAlert(db, command, provider);
+    }
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].toPhoneNumber, "+2348000000062");
+    assert.equal((await db.queryOne("SELECT count(*) AS count FROM homes_match_alerts WHERE recipient_participant_id=$1 AND status='delivered'", [first.participantId]))?.count, 1);
+    assert.equal((await db.queryOne("SELECT count(*) AS count FROM homes_match_alerts WHERE recipient_participant_id=$1 AND status='suppressed'", [optedOut.participantId]))?.count, 1);
+    await db.execute("UPDATE homes_listings SET status='withdrawn' WHERE id=$1", [listing.id]);
+    assert.deepEqual(await findHomesRequestedListings(db, { tenantId: "neo-homes", criteria: {} }), []);
+  } finally { await db.close(); }
+});
+
+for (const change of ["opt-out", "withdrawal"] as const) test(`Alert delivery waits for concurrent ${change} without deadlock or a stale send`, { timeout: 20000 }, async context => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const schema = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!.schema;
+  const worker = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  const observer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  let locked!: () => void; let release!: () => void; let started!: (pid: number) => void;
+  const mutationLocked = new Promise<void>(resolve => { locked = resolve; });
+  const mutationReleased = new Promise<void>(resolve => { release = resolve; });
+  const deliveryStarted = new Promise<number>(resolve => { started = resolve; });
+  let mutating: Promise<unknown> | undefined;
+  let delivering: Promise<PromiseSettledResult<unknown>> | undefined;
+  let sends = 0;
+  try {
+    const listing = await seedListing(db, "+2348000000361", "Gwarinpa", 9.0765, 7.3986);
+    const search = await seedSearch(db, "+2348000000362", "Gwarinpa", 500000000, true);
+    await evaluateHomesListingMatches(db, { tenantId: "neo-homes", listingId: listing.id, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, sourceEventId: "concurrent-match", traceId: "concurrent-match" });
+    const alert = (await db.queryOne<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts"))!;
+    const command = await getOutboxCommand<HomesMatchAlertCommandPayload>(db, alert.outbox_command_id);
+    mutating = db.transaction(async tx => {
+      if (change === "opt-out") await tx.queryOne("SELECT id FROM homes_search_subscriptions WHERE id=$1 FOR UPDATE", [search.id]);
+      else await tx.queryOne("SELECT id FROM homes_listings WHERE id=$1 FOR UPDATE", [listing.id]);
+      locked(); await mutationReleased;
+      if (change === "opt-out") return setHomesSearchAlertConsent(tx, { tenantId: "neo-homes", participantId: search.participantId, searchId: search.id, consent: false, sourceEventId: "concurrent-opt-out" });
+      return withdrawHomesListing(tx, { tenantId: "neo-homes", listingId: listing.id, ownerParticipantId: listing.ownerParticipantId, actorId: listing.ownerParticipantId, conversationIdentity: listing.conversationIdentity, sourceEventId: "concurrent-withdrawal", traceId: "concurrent-withdrawal" });
+    });
+    await mutationLocked;
+    delivering = worker.transaction(async tx => {
+      started((await tx.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid);
+      return deliverHomesMatchAlert(tx, command, { ...mockWhatsAppProvider, sendMessage() { sends++; return { providerMessageId: "concurrent-alert", rawPayload: {} }; } });
+    }).then(value => ({ status: "fulfilled" as const, value }), reason => ({ status: "rejected" as const, reason }));
+    const pid = await deliveryStarted;
+    const deadline = performance.now() + 5000;
+    let blocked = false;
+    while (performance.now() < deadline) {
+      blocked = (await observer.queryOne<{ blocked: boolean }>("SELECT wait_event_type='Lock' AS blocked FROM pg_stat_activity WHERE pid=$1", [pid]))?.blocked ?? false;
+      if (blocked) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(blocked, true, "Delivery must wait for the actual owning-row mutation lock");
+    release();
+    await mutating;
+    assert.equal((await delivering).status, "fulfilled");
+    assert.equal(sends, 0);
+    assert.equal((await db.queryOne("SELECT status FROM homes_match_alerts"))?.status, "suppressed");
+    if (change === "opt-out") assert.equal((await db.queryOne("SELECT notification_consent FROM homes_search_subscriptions WHERE id=$1", [search.id]))?.notification_consent, false);
+    else assert.equal((await db.queryOne("SELECT status FROM homes_listings WHERE id=$1", [listing.id]))?.status, "withdrawn");
+  } finally {
+    release();
+    await Promise.allSettled([mutating, delivering].filter(Boolean));
+    await worker.close(); await observer.close(); await db.close();
+  }
+});
 
 test("MV-05 matching queues only relevant consented alerts and rechecks eligibility before exact-route delivery", async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
@@ -289,8 +439,8 @@ async function seedListing(db: AppDatabase, phone: string, area: string, latitud
   return await publishHomesListing(db, { ...scope, token: review.token, confirmationEventId: `publish:${phone}`, traceId: `trace:publish:${phone}`, now: "2026-08-03T10:06:00.000Z" });
 }
 
-async function seedSearch(db: AppDatabase, phone: string, area: string, maximum: number, consent: boolean, budget: "legacy" | "upfront" | "monthly" | "rent_only" = "legacy", apartmentType = "Two-bedroom flat") {
-  const created = await createOrResumeHomesSearchDraft(db, { tenantId: "neo-homes", actorId: phone, phoneNumber: phone, conversationIdentity: `homes-primary:${phone}`, sourceRouteId: "homes-primary", sourceEventId: `search:${phone}`, traceId: `trace:search:${phone}`, now: "2026-08-03T11:00:00.000Z" });
+async function seedSearch(db: AppDatabase, phone: string, area: string, maximum: number, consent: boolean, budget: "legacy" | "upfront" | "monthly" | "rent_only" = "legacy", apartmentType = "Two-bedroom flat", eventSuffix = "") {
+  const created = await createOrResumeHomesSearchDraft(db, { tenantId: "neo-homes", actorId: phone, phoneNumber: phone, conversationIdentity: `homes-primary:${phone}`, sourceRouteId: "homes-primary", sourceEventId: `search:${phone}${eventSuffix}`, traceId: `trace:search:${phone}`, now: "2026-08-03T11:00:00.000Z" });
   const scope = { tenantId: "neo-homes", actorId: phone, participantId: created.participant.id, subscriptionId: created.subscription.id, conversationIdentity: `homes-primary:${phone}` };
   const search = await updateHomesSearch(db, { ...scope, expectedVersion: 1, apartmentType, areaLabel: area, ...(budget === "upfront" ? { maxUpfrontMinorUnits: maximum } : { maxRentMinorUnits: maximum, maxRentPeriod: budget === "monthly" ? "monthly" as const : "annual" as const, ...(budget === "legacy" ? { feeTreatment: "rent_plus_disclosed_fees" as const } : budget === "rent_only" ? { feeTreatment: "rent_only" as const } : {}) }), moveInStart: "2026-09-01", moveInEnd: "2026-09-30", mobilityPreferenceConfirmed: true, notificationPreference: "standard", notificationConsent: consent, expiresAt: "2026-10-01T00:00:00.000Z", sourceEventId: `search-details:${phone}`, traceId: `trace:search-details:${phone}`, now: "2026-08-03T11:01:00.000Z" });
   if (!consent) return { ...search, participantId: created.participant.id };

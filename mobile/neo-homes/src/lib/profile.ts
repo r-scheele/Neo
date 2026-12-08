@@ -17,3 +17,11 @@ export function maskedPhone(user: LocalUser | null | undefined) {
   if (!digits) return "";
   return `\u2022\u2022\u2022\u2022 ${digits.slice(-4)}`;
 }
+
+/** Arrival greeting follows the device clock, never a server timezone. */
+export function arrivalGreeting(user: Pick<LocalUser, "firstName" | "fullName"> | null | undefined, now = new Date()) {
+  const hour = now.getHours();
+  const greeting = hour >= 5 && hour < 12 ? "Good morning" : hour >= 12 && hour < 17 ? "Good afternoon" : "Good evening";
+  const name = user?.firstName?.trim() || user?.fullName?.trim() || "";
+  return name && !name.includes("@") && !/^[+\d\s().-]+$/.test(name) ? `${greeting}, ${name}.` : `${greeting}.`;
+}

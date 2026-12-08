@@ -300,8 +300,8 @@ test('publication uses the staged itemised snapshot and blocks a missing snapsho
       'expo-status-bar': primitives, 'expo-router': { useRouter: () => ({}) }, react: hooks.react, 'react-native': primitives,
       '@/components/homes/handoff': primitives, '@/components/load-error': primitives, '@/components/ui': primitives,
       '@/lib/local-api': { LocalApiError: class extends Error {} },
-      '@/features/homes/listings/api': { stageReview: async () => ({ review: { confirmationToken: 'exact-token', rentalCosts: snapshot } }), publishListing: async () => { published += 1; } },
-      '@/features/homes/listings/use-homes-listings': { useListingDraft: () => ({ data, refresh: async () => {} }) },
+      '@/features/homes/listings/api': { stageReview: async () => ({ review: { confirmationToken: 'exact-token', rentalCosts: snapshot } }), publishListing: async () => { published += 1; return { draft: { ...data, status: 'published' } }; } },
+      '@/features/homes/listings/use-homes-listings': { useListingDraft: () => ({ data, refresh: async () => {}, apply: value => Object.assign(data, value) }) },
       '../format': { REVIEW_ROWS: [], publishSummaryRows: () => [], listingTitle: () => 'Apartment', rentAmount: () => '₦3m', rentPeriodLabel: () => 'Annual', statusIcon: () => 'home', statusLabel: () => 'Draft', statusTone: () => 'neutral', availabilitySentence: () => '', stepNumber: () => 1 },
       './bits': { ...primitives, FlowSheet: 'FlowSheet', FlowButton: 'FlowButton', FlowAlert: 'FlowAlert', ScreenFooter: 'ScreenFooter', NavBack: 'NavBack', Photo: 'Photo', ReviewCheckRow: 'ReviewCheckRow', SummaryRows: 'SummaryRows' },
     });

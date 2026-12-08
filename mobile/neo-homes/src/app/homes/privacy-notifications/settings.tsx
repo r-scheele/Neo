@@ -181,7 +181,7 @@ export default function HomesNotificationSettingsScreen() {
             ) : (
               <RowGroup>
                 {[...(settings.data?.preferences ?? [])].sort((a, b) => {
-                    const order = ["match_alert", "interest_request", "connection_update"];
+                    const order = ["match_alert", "interest_request", "connection_update", "inspection_opportunity"];
                     return order.indexOf(a.kind) - order.indexOf(b.kind);
                   }).map((preference, index) => (
                   <View key={preference.kind} className={`px-4 ${index > 0 ? "border-t border-border" : ""}`}>
@@ -193,14 +193,6 @@ export default function HomesNotificationSettingsScreen() {
                     />
                   </View>
                 ))}
-                <View className="border-t border-border px-4">
-                  <ToggleRow
-                    title="Inspection updates"
-                    value={false}
-                    disabled
-                    onValueChange={() => undefined}
-                  />
-                </View>
               </RowGroup>
             )}
           </View>

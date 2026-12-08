@@ -9,6 +9,7 @@ import {
   HOMES_MAX_PHOTO_BYTES,
   HOMES_MAX_VIDEO_BYTES,
   cancelHomesListingPublication,
+  homesListingRelationshipConfirmed,
   createOrResumeHomesListingDraft,
   findOpenHomesListing,
   getHomesListingOwned,
@@ -617,7 +618,7 @@ export async function stageHomesMobileListingReview(
   const now = input.now ?? new Date().toISOString();
   const expiresAt = input.expiresAt ?? new Date(Date.parse(now) + HOMES_MOBILE_DEFAULT_CONFIRMATION_MINUTES * 60_000).toISOString();
   const profile = await readListerProfile(db, owner.tenantId, listing.id);
-  if (!profile) {
+  if (!profile && !await homesListingRelationshipConfirmed(db, scope)) {
     throw new HomesListingsError(
       "incomplete_listing",
       "Choose whether you are moving out, the landlord or an agent before you publish.",
@@ -655,6 +656,8 @@ export async function publishHomesMobileListing(
 ): Promise<HomesMobileListingOwnerView> {
   const owner = await resolveHomesMobileListingOwner(db, session);
   const listing = await findOwnedListing(db, { tenantId: owner.tenantId, ownerParticipantId: owner.participantId, listingId: input.listingId });
+  // A lost response must still show the owner's committed publication on retry.
+  if (listing.status === "published") return await buildOwnerView(db, session, owner.participantId, listing);
   const scope = homesMobileListingScope(session, listing, owner.participantId);
   const token = input.confirmationToken?.trim();
   if (!token) throw new HomesListingsError("invalid_request", "A reviewed publication confirmation is required.", 400);
@@ -757,8 +760,8 @@ export async function getHomesMobilePublishedListing(
   input: { tenantId: string; listingId: string },
 ): Promise<HomesMobileListingPublicView | undefined> {
   const row = await db.queryOne<ListingRow>(
-    `SELECT ${LISTING_COLUMNS} FROM homes_listings WHERE id = $1 AND tenant_id = $2 AND status = 'published'`,
-    [input.listingId, input.tenantId],
+    `SELECT ${LISTING_COLUMNS} FROM homes_listings WHERE id = $1 AND tenant_id = $2 AND status = 'published' AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at > $3)`,
+    [input.listingId, input.tenantId, new Date().toISOString()],
   );
   if (!row) return undefined;
   const scope: HomesListingScope = {
@@ -844,7 +847,11 @@ async function buildOwnerView(
   const media = (await listHomesListingMedia(db, scope)).map(mapMediaView);
   const missingFields = await homesListingMissingFields(db, scope);
   const profile = await readListerProfile(db, listing.tenantId, listing.id);
-  if (!profile) missingFields.unshift("lister role");
+  const relationshipConfirmed = Boolean(profile) || await homesListingRelationshipConfirmed(db, scope);
+  const relationship = await db.queryOne<{ label: string }>(`SELECT r.label FROM homes_mover_declarations d JOIN homes_listing_relationships r ON r.code=d.relationship_code
+    WHERE d.tenant_id=$1 AND d.listing_id=$2 AND d.participant_id=$3 AND d.status IN ('declared','verified')
+      AND NOT EXISTS (SELECT 1 FROM homes_mobile_listing_profiles p WHERE p.tenant_id=d.tenant_id AND p.listing_id=d.listing_id AND p.updated_at>d.updated_at)`, [listing.tenantId, listing.id, ownerParticipantId]);
+  if (!relationshipConfirmed) missingFields.unshift("lister role");
 
   const steps = buildListingSteps({ listing, fees, media, missingFields, profile });
   const nextStep = steps.find((step) => !step.complete) ?? steps[steps.length - 1]!;
@@ -853,6 +860,7 @@ async function buildOwnerView(
     status: listing.status,
     version: listing.version,
     listerRole: profile?.listerRole,
+    relationshipLabel: relationship?.label,
     agencyName: profile?.agencyName,
     apartmentType: listing.apartmentType,
     rentMinorUnits: listing.rentMinorUnits,
@@ -897,7 +905,7 @@ function buildListingSteps(input: {
       id: "role",
       title: "Who is listing",
       prompt: "Say whether you are moving out or listing as an agent.",
-      complete: Boolean(input.profile?.listerRole),
+      complete: !missing.has("lister role") && !missing.has("listing relationship"),
     },
     {
       id: "apartment",

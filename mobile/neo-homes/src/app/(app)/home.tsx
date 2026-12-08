@@ -1,9 +1,11 @@
 import { useLocalAuth } from "@/lib/auth/local-session";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useCallback, useState } from "react";
-import { Pressable, RefreshControl, ScrollView, View } from "react-native";
+import { AppState, Pressable, RefreshControl, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import { arrivalGreeting } from "@/lib/profile";
 
 import { Wordmark } from "@/components/brand/wordmark";
 import {
@@ -26,6 +28,14 @@ export default function Home() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { user, overview, isLoaded, refreshSession } = useLocalAuth();
+  const [now, setNow] = useState(() => new Date());
+  useFocusEffect(useCallback(() => {
+    setNow(new Date());
+    const subscription = AppState.addEventListener("change", state => {
+      if (state === "active") setNow(new Date());
+    });
+    return () => subscription.remove();
+  }, []));
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
 
@@ -57,15 +67,14 @@ export default function Home() {
 
       <View className="h-14 flex-row items-center justify-between">
         <Wordmark size="md" />
-        <Avatar
-          imageUrl={user?.hasImage ? user.imageUrl : null}
-          name={user?.firstName}
-          size="sm"
-        />
+        <Pressable accessibilityRole="button" accessibilityLabel="Open profile" onPress={() => router.push("/profile")}
+          className="min-h-11 min-w-11 items-center justify-center rounded-full active:opacity-70">
+          <Avatar imageUrl={user?.hasImage ? user.imageUrl : null} name={user?.firstName} size="sm" />
+        </Pressable>
       </View>
 
       <Text variant="body" className="mt-2">
-        {user?.firstName ? `Hey, ${user.firstName}` : "Hey there"}
+        {arrivalGreeting(user, now)}
       </Text>
       <Text tone="muted" className="mt-3">
         The same account you use on WhatsApp, with the searches, listings and matches you already have.

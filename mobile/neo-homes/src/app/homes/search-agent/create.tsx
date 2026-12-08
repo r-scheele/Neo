@@ -44,12 +44,12 @@ function parseAmount(text: string): number | null | "invalid" {
  */
 export default function CreateSearchScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ searchId?: string | string[] }>();
+  const params = useLocalSearchParams<{ searchId?: string | string[]; description?: string }>();
   const searchId = typeof params.searchId === "string" ? params.searchId : Array.isArray(params.searchId) ? params.searchId[0] : undefined;
   const agent = useSearchAgent({ onNavigate: (route) => router.push(route as never) });
 
   const [step, setStep] = useState<Step>(searchId ? "review" : "describe");
-  const [description, setDescription] = useState("");
+  const [description, setDescription] = useState(typeof params.description === "string" ? params.description.slice(0, 600) : "");
   const [capturing, setCapturing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadFailure, setLoadFailure] = useState<string>();

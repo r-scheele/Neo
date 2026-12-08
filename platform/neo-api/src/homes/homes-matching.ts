@@ -3,6 +3,7 @@ import type { HomesRenterScope, HomesPropertyDetail } from './homes-renter-journ
 import { createHash, randomUUID } from "node:crypto";
 
 import { publicHomesAreaLabel } from "./homes-listings";
+import type { HomesSearchSubscription } from "./homes-searches";
 import { homesAccessAlertDeliveryPlan } from "./mobile-access-passes/access-pass-entitlements";
 import { applicationUrl, readEnv } from "../shared/env";
 import { homesNativeMediaAllowed } from "./homes-native-media";
@@ -215,15 +216,36 @@ export async function queueHomesMatchMediaNotifications(db: AppDatabase, input: 
 }
 
 export async function dispatchHomesMatchAlert(db: AppDatabase, command: OutboxCommand<HomesMatchAlertCommandPayload>, send: (match: HomesMatch, listing: MatchAlertListing, fees: HomesCostFee[]) => ReturnType<WhatsAppProvider["sendMessage"]>, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
-const alert = await db.queryOne<{ status: string; eligibility_digest: string }>("SELECT status, eligibility_digest FROM homes_match_alerts WHERE id = $1 AND tenant_id = $2", [command.payload.alertId, command.tenantId]);
+const recipient = await db.queryOne<{ recipient_participant_id: string }>("SELECT recipient_participant_id FROM homes_match_alerts WHERE id=$1 AND tenant_id=$2", [command.payload.alertId, command.tenantId]);
+if (!recipient) throw new Error("Homes match alert is not available in this tenant.");
+return db.withAdvisoryLock(`homes-mobile-preference:${command.tenantId}:${recipient.recipient_participant_id}:match_alert`, () => db.transaction(async db => {
+let now = new Date().toISOString();
+const current = await currentMatchEligibility(db, command.payload.matchId, now);
+// Mutations lock their owning row before suppressing alerts; delivery must follow that order too.
+const listingState = current && await db.queryOne<ListingRow>("SELECT * FROM homes_listings WHERE id=$1 AND tenant_id=$2 FOR UPDATE", [current.listingId, command.tenantId]);
+const searchState = current && await db.queryOne<SearchRow>("SELECT * FROM homes_search_subscriptions WHERE id=$1 AND tenant_id=$2 FOR UPDATE", [current.subscriptionId, command.tenantId]);
+const alert = await db.queryOne<{ status: string; eligibility_digest: string; match_id: string; recipient_participant_id: string; route_id: string; outbox_command_id: string }>("SELECT status, eligibility_digest, match_id, recipient_participant_id, route_id, outbox_command_id FROM homes_match_alerts WHERE id = $1 AND tenant_id = $2 FOR UPDATE", [command.payload.alertId, command.tenantId]);
 if (!alert) throw new Error("Homes match alert is not available in this tenant.");
 if (alert.status === "suppressed") return { providerReference: `homes-alert:${command.payload.alertId}:suppressed` };
+if (alert.status === "delivered") return { providerReference: `homes-alert:${command.payload.alertId}:delivered` };
 const staffOwned = await db.queryOne("SELECT t.id FROM homes_operations_tasks t JOIN homes_match_alerts a ON a.recipient_participant_id=t.participant_id AND a.tenant_id=t.tenant_id WHERE a.id=$1 AND t.kind='support' AND t.status='claimed'", [command.payload.alertId]);
 if (staffOwned) { await db.execute("UPDATE homes_match_alerts SET status='suppressed',error_code='staff_owned',updated_at=$1 WHERE id=$2", [new Date().toISOString(),command.payload.alertId]); return { providerReference: `homes-alert:${command.payload.alertId}:staff-owned` }; }
-if (alert.status === "delivered") return { providerReference: `homes-alert:${command.payload.alertId}:delivered` };
-const now = new Date().toISOString();
-const current = await currentMatchEligibility(db, command.payload.matchId, now);
-if (!current || current.eligibilityDigest !== alert.eligibility_digest) {
+const duplicate = current && await db.queryOne(`SELECT a.id FROM homes_match_alerts a JOIN homes_matches m ON m.id=a.match_id AND m.tenant_id=a.tenant_id
+  LEFT JOIN outbox_commands o ON o.id=a.outbox_command_id
+  WHERE a.tenant_id=$1 AND a.recipient_participant_id=$2 AND m.listing_id=$3 AND m.listing_version=$4 AND a.id<>$5
+    AND (a.status IN ('delivered','reconciling') OR (a.status='pending' AND o.status='reconciling')) LIMIT 1`, [command.tenantId, alert.recipient_participant_id, current.listingId, current.listingVersion, command.payload.alertId]);
+const recipientPhone = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id=$1 AND tenant_id=$2", [alert.recipient_participant_id, command.tenantId]);
+const preference = await db.queryOne<{ enabled: boolean }>("SELECT enabled FROM homes_mobile_notification_preferences WHERE tenant_id=$1 AND participant_id=$2 AND kind='match_alert'", [command.tenantId, alert.recipient_participant_id]);
+now = new Date().toISOString();
+const eligible = listingState && searchState && await matchDecision(db, listingState, await matchCostFees(db, command.tenantId!, listingState.id), searchState, now);
+if (!current || current.tenantId !== command.tenantId || current.eligibilityDigest !== alert.eligibility_digest
+  || alert.match_id !== current.id || alert.outbox_command_id !== command.id || duplicate || alert.recipient_participant_id !== current.seekerParticipantId
+  || recipientPhone?.canonical_phone !== command.payload.toPhoneNumber || preference?.enabled === false
+  || alert.route_id !== command.payload.routeId || command.payload.channelAddress.routeId !== alert.route_id
+  || !searchState || searchState.participant_id !== current.seekerParticipantId || !searchState.notification_consent || searchState.status !== 'active'
+  || (searchState.expires_at && searchState.expires_at <= now) || searchState.version !== current.subscriptionVersion
+  || !listingState || listingState.status !== 'published' || !listingState.published_at || (listingState.expires_at && listingState.expires_at <= now)
+  || listingState.owner_participant_id !== current.listerParticipantId || listingState.version !== current.listingVersion || !eligible?.eligible) {
     await db.execute("UPDATE homes_match_alerts SET status = 'suppressed', error_code = 'ineligible_before_delivery', updated_at = $1 WHERE id = $2", [now, command.payload.alertId]);
     return { providerReference: `homes-alert:${command.payload.alertId}:suppressed` };
   }
@@ -241,6 +263,7 @@ const deliveredAt = new Date().toISOString();
 await db.execute("UPDATE homes_match_alerts SET status = 'delivered', provider_reference_hash = $1, delivered_at = $2, updated_at = $3 WHERE id = $4 AND status = 'pending'", [sha256(delivery.providerMessageId), deliveredAt, deliveredAt, command.payload.alertId]);
 await connectionEvent(db, { tenantId: command.tenantId ?? current.tenantId, subjectType: "alert", subjectId: command.payload.alertId, actorId: "homes-worker", eventType: "match_alert_delivered", sourceEventId: command.id, traceId: command.traceId, metadata: { delivered: true }, now: deliveredAt });
 return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
+}));
 }
 
 export async function queueHomesListerConsentNotification(db: AppDatabase, input: {
@@ -447,7 +470,46 @@ export async function homesMetrics(db: AppDatabase, tenantId: string): Promise<R
   };
 }
 
-async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCostFee[], search: SearchRow, now: string): Promise<{ eligible: boolean; reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string }> {
+/** Read-only discovery uses the same criteria and cost rules without creating matches or alerts. */
+export async function findHomesRequestedListings(db: AppDatabase, input: { tenantId: string; criteria: Partial<HomesSearchSubscription>; now?: string; limit?: number; sort?: "newest" | "rent_asc" }): Promise<string[]> {
+  const now = input.now ?? new Date().toISOString();
+  const c = input.criteria;
+  const search: SearchRow = {
+    id: c.id ?? "", tenant_id: input.tenantId, participant_id: c.participantId ?? "", conversation_identity: "", source_route_id: "", status: "draft",
+    apartment_type: c.apartmentType ?? null, area_label: c.areaLabel ?? null, reference_latitude: c.referenceLatitude ?? null, reference_longitude: c.referenceLongitude ?? null,
+    hard_requirements: c.hardRequirements ?? null, preferences: c.preferences ?? null, max_rent_minor_units: c.maxRentMinorUnits ?? null, max_rent_period: c.maxRentPeriod ?? null,
+    max_upfront_minor_units: c.maxUpfrontMinorUnits ?? null, fee_treatment: c.feeTreatment ?? "rent_only", allow_incomplete_costs: c.allowIncompleteCosts ?? true,
+    move_in_start: c.moveInStart ?? null, move_in_end: c.moveInEnd ?? null, max_distance_km: c.maxDistanceKm ?? null, desired_travel_minutes: c.desiredTravelMinutes ?? null,
+    travel_mode: c.travelMode ?? null, notification_preference: null, notification_consent: false, version: c.version ?? 1, expires_at: null, created_at: now, updated_at: c.updatedAt ?? now,
+  };
+  const annualRent = "(rent_minor_units * CASE WHEN rent_period='monthly' THEN 12 ELSE 1 END)";
+  const sort = input.sort === "rent_asc" ? { value: annualRent, direction: "ASC", comparison: ">", type: "bigint" } : { value: "published_at", direction: "DESC", comparison: "<", type: "text" };
+  const { rentMaximum } = rentalBudgetLimits({ maxRentMinorUnits: c.maxRentMinorUnits, maxUpfrontMinorUnits: c.maxUpfrontMinorUnits, feeTreatment: c.feeTreatment });
+  const annualMaximum = rentMaximum === undefined ? undefined : rentMaximum * (c.maxRentPeriod === "monthly" ? 12 : 1);
+  if (annualMaximum !== undefined && (!c.maxRentPeriod || !Number.isSafeInteger(annualMaximum))) return [];
+  let cursor: { value: string | number; id: string } | undefined;
+  const ids: string[] = [];
+  while (true) {
+    const rows = await db.query<ListingRow & { browse_sort: string | number }>(`SELECT *,${sort.value} AS browse_sort FROM homes_listings
+      WHERE tenant_id=$1 AND status='published' AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at>$2)
+      AND rent_minor_units>0 AND rent_period IN ('monthly','annual') AND availability_date IS NOT NULL
+      AND ($3::${sort.type} IS NULL OR ${sort.value}${sort.comparison}$3::${sort.type} OR (${sort.value}=$3::${sort.type} AND id>$4))
+      AND ($5::text IS NULL OR availability_date<=$5) AND ($6::bigint IS NULL OR ${annualRent}<=$6)
+      ORDER BY ${sort.value} ${sort.direction},id LIMIT 100`, [input.tenantId, now, cursor?.value ?? null, cursor?.id ?? null, c.moveInEnd ?? c.moveInStart ?? null, annualMaximum ?? null]);
+    if (!rows.length) break;
+    const fees = await matchCostFeesBatch(db, input.tenantId, rows.map(row => row.id));
+    for (const listing of rows) {
+      if ((await matchDecision(db, listing, fees.get(listing.id) ?? [], search, now, true)).eligible) ids.push(listing.id);
+      if (ids.length >= (input.limit ?? 30)) return ids;
+    }
+    if (rows.length < 100) break;
+    const last = rows[rows.length - 1]!;
+    cursor = { value: last.browse_sort, id: last.id };
+  }
+  return ids;
+}
+
+async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCostFee[], search: SearchRow, now: string, browsing = false): Promise<{ eligible: boolean; reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string }> {
   const annualRent = Number(listing.rent_minor_units ?? 0) * (listing.rent_period === "monthly" ? 12 : 1);
   const { packageMaximum, rentMaximum } = rentalBudgetLimits({ maxRentMinorUnits: search.max_rent_minor_units === null ? undefined : Number(search.max_rent_minor_units), maxUpfrontMinorUnits: search.max_upfront_minor_units === null ? undefined : Number(search.max_upfront_minor_units), feeTreatment: search.fee_treatment ?? undefined });
   const annualMaximum = rentMaximum === undefined ? undefined : rentMaximum * (search.max_rent_period === "monthly" ? 12 : 1);
@@ -455,19 +517,19 @@ async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCo
   const annualTotal = annualRent;
   const reject = { eligible: false, reasons: [], annualTotal };
   if(search.hard_requirements) return reject; // Unconfirmed extra must-haves need staff sourcing, never silent weakening.
-  if (!costs.complete && !search.allow_incomplete_costs) return reject;
+  if (!costs.complete && (!search.allow_incomplete_costs || (browsing && packageMaximum !== undefined))) return reject;
   if (packageMaximum !== undefined && costs.knownUpfrontMinorUnits > packageMaximum) return reject;
-  if (!listing.rent_period || !Number.isSafeInteger(annualTotal) || annualTotal <= 0 || !sameApartmentType(listing.apartment_type, search.apartment_type)) return reject;
+  if (!listing.rent_period || !Number.isSafeInteger(annualTotal) || annualTotal <= 0 || ((!browsing || search.apartment_type) && !sameApartmentType(listing.apartment_type, search.apartment_type))) return reject;
   if (annualMaximum !== undefined && (!search.max_rent_period || !Number.isSafeInteger(annualMaximum) || annualRent > annualMaximum)) return reject;
 
-  if (annualMaximum === undefined && packageMaximum === undefined) return reject;
+  if (!browsing && annualMaximum === undefined && packageMaximum === undefined) return reject;
   const availableBy = search.move_in_end ?? search.move_in_start;
-  if (!listing.availability_date || !availableBy || listing.availability_date > availableBy) return { eligible: false, reasons: [], annualTotal };
+  if (!listing.availability_date || (!browsing && !availableBy) || (availableBy && listing.availability_date > availableBy)) return { eligible: false, reasons: [], annualTotal };
   let distanceKm: number | undefined;
   if (search.reference_latitude !== null && search.reference_longitude !== null && listing.latitude !== null && listing.longitude !== null) {
     distanceKm = haversine(Number(listing.latitude), Number(listing.longitude), Number(search.reference_latitude), Number(search.reference_longitude));
     if (search.max_distance_km !== null && distanceKm > Number(search.max_distance_km)) return { eligible: false, reasons: [], annualTotal, distanceKm };
-  } else if (!sameArea(listing.area_label, search.area_label)) return { eligible: false, reasons: [], annualTotal };
+  } else if ((!browsing || search.area_label) && !sameArea(publicHomesAreaLabel(listing.area_label) ?? null, search.area_label)) return { eligible: false, reasons: [], annualTotal };
   let travelEvidenceId: string | undefined;
   if (search.desired_travel_minutes !== null) {
     const evidence = await db.queryOne<{ id: string; duration_minutes: number }>(`SELECT id, duration_minutes FROM homes_travel_evidence WHERE tenant_id = $1 AND listing_id = $2 AND subscription_id = $3 AND travel_mode = $4 AND fresh_until > $5 AND observed_at >= $6 AND observed_at >= $7 ORDER BY observed_at DESC, id DESC LIMIT 1`, [search.tenant_id, listing.id, search.id, search.travel_mode, now, search.updated_at, listing.updated_at]);
@@ -500,6 +562,12 @@ function homesUrgencyAccessRolloutEnabled(explicit?: boolean): boolean {
 }
 
 async function queueMatchAlert(db: AppDatabase, match: HomesMatch, search: SearchRow, input: { tenantId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string; urgencyAccessEnabled?: boolean }, now: string): Promise<boolean> {
+  return db.withAdvisoryLock(`homes-alert:${input.tenantId}:${search.participant_id}:${match.listingId}:${match.listingVersion}`, async () => {
+  const preference = await db.queryOne<{ enabled: boolean }>("SELECT enabled FROM homes_mobile_notification_preferences WHERE tenant_id=$1 AND participant_id=$2 AND kind='match_alert'", [input.tenantId, search.participant_id]);
+  if (preference?.enabled === false) return false;
+  const prior = await db.queryOne(`SELECT a.id FROM homes_match_alerts a JOIN homes_matches m ON m.id=a.match_id AND m.tenant_id=a.tenant_id
+    WHERE a.tenant_id=$1 AND a.recipient_participant_id=$2 AND m.listing_id=$3 AND m.listing_version=$4 AND a.status IN ('pending','reconciling','delivered')`, [input.tenantId, search.participant_id, match.listingId, match.listingVersion]);
+  if (prior) return false;
   const phone = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [search.participant_id, input.tenantId]);
   if (!phone) return false;
   const idempotencyKey = `homes-match-alert:${match.id}:${match.eligibilityDigest}`;
@@ -523,6 +591,7 @@ async function queueMatchAlert(db: AppDatabase, match: HomesMatch, search: Searc
   await db.execute("UPDATE homes_match_alerts SET outbox_command_id = $1, updated_at = $2 WHERE id = $3 AND outbox_command_id IS NULL", [queued.command.id, now, alert.id]);
   await connectionEvent(db, { tenantId: input.tenantId, subjectType: "alert", subjectId: alert.id, actorId: "homes-matcher", eventType: "match_alert_queued", sourceEventId: input.sourceEventId, traceId: input.traceId, metadata: { relevant: true }, now });
   return true;
+  });
 }
 
 export async function currentMatchEligibility(db: AppDatabase, matchId: string, now: string, allowInterested = false): Promise<HomesMatch | undefined> {
@@ -538,10 +607,19 @@ export function costListing(listing: Pick<ListingRow, "rent_minor_units" | "rent
     ...(listing.rental_costs_json ? { rentalCosts: JSON.parse(listing.rental_costs_json) } : {}), rentPeriodsDueUpfront: listing.rent_periods_due_upfront ?? undefined, feesConfirmed: listing.fees_confirmed };
 }
 async function matchCostFees(db: AppDatabase, tenantId: string, listingId: string): Promise<HomesCostFee[]> {
-  const rows = await db.query<{ label: string; amount_minor_units: string | number; cadence: HomesCostFee["cadence"]; due_timing: HomesCostFee["dueTiming"]; refundable: boolean | null; upfront_periods: number | null; source_event_id: string }>(
-    "SELECT label, amount_minor_units, cadence, due_timing, refundable, upfront_periods, source_event_id FROM homes_listing_fees WHERE tenant_id = $1 AND listing_id = $2 ORDER BY label, id", [tenantId, listingId]);
-  return rows.map((fee) => ({ label: fee.label, amountMinorUnits: Number(fee.amount_minor_units), cadence: fee.cadence, dueTiming: fee.due_timing,
-    ...(fee.refundable !== null ? { refundable: fee.refundable } : {}), ...(fee.upfront_periods !== null ? { periodsDueUpfront: fee.upfront_periods } : {}), sourceEventId: fee.source_event_id }));
+  return (await matchCostFeesBatch(db, tenantId, [listingId])).get(listingId) ?? [];
+}
+async function matchCostFeesBatch(db: AppDatabase, tenantId: string, listingIds: string[]): Promise<Map<string, HomesCostFee[]>> {
+  const rows = await db.query<{ listing_id: string; label: string; amount_minor_units: string | number; cadence: HomesCostFee["cadence"]; due_timing: HomesCostFee["dueTiming"]; refundable: boolean | null; upfront_periods: number | null; source_event_id: string }>(
+    "SELECT listing_id, label, amount_minor_units, cadence, due_timing, refundable, upfront_periods, source_event_id FROM homes_listing_fees WHERE tenant_id = $1 AND listing_id = ANY($2) ORDER BY listing_id, label, id", [tenantId, listingIds]);
+  const result = new Map<string, HomesCostFee[]>();
+  for (const fee of rows) {
+    const fees = result.get(fee.listing_id) ?? [];
+    fees.push({ label: fee.label, amountMinorUnits: Number(fee.amount_minor_units), cadence: fee.cadence, dueTiming: fee.due_timing,
+      ...(fee.refundable !== null ? { refundable: fee.refundable } : {}), ...(fee.upfront_periods !== null ? { periodsDueUpfront: fee.upfront_periods } : {}), sourceEventId: fee.source_event_id });
+    result.set(fee.listing_id, fees);
+  }
+  return result;
 }
 export async function dispatchHomesListerConsentNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "lister_consent" }>>, send: (match: HomesMatch) => ReturnType<WhatsAppProvider["sendMessage"]>): Promise<{ providerReference: string; response?: unknown }> {
 const match = await currentMatchEligibility(db, command.payload.matchId, command.createdAt, true);
@@ -588,7 +666,9 @@ function mapMatch(row: MatchRow): HomesMatch { return { id: row.id, tenantId: ro
 function sameApartmentType(left: string | null, right: string | null): boolean {
   const numbers: Record<string, string> = { one: "1", two: "2", three: "3", four: "4" };
   const normalize = (value: string | null) => (value ?? "").toLowerCase()
+    .replace(/(\d)\s*[- ]?bed(?:room)?/g, "$1 bedroom")
     .replace(/bed(?:room)?/g, "bedroom").replace(/[^a-z0-9]+/g, " ")
+    .replace(/\bself contain\b/g, "self contained")
     .replace(/\b(one|two|three|four)\b/g, word => numbers[word]).replace(/\bapartment\b/g, "flat").trim();
   const a = normalize(left); const b = normalize(right);
   return Boolean(a && b && (` ${a} `.includes(` ${b} `) || ` ${b} `.includes(` ${a} `)));

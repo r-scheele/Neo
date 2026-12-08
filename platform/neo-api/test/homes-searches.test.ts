@@ -188,8 +188,12 @@ test("MV-04 declining match alerts keeps the captured search private and inactiv
     assert.match((await turn("Studio")).message.body ?? "", /which area/i);
     assert.match((await turn("Wuse")).message.body ?? "", /what is your budget/i);
     assert.match((await turn("#4m total upfront")).message.body ?? "", /when do you need it/i);
-    assert.match((await turn("Immediately", "interactive")).message.body ?? "", /should Neo notify/i);
-    const declined = await turn("No thanks", "interactive");
+    const results = await turn("Immediately", "interactive");
+    assert.equal(results.outcome, "homes_search_results");
+    assert.equal(results.message.interactive?.type, "button");
+    const declineButton = results.message.interactive.buttons.find(button => button.title === "No alerts");
+    assert.ok(declineButton);
+    const declined = await turn(declineButton.id, "interactive");
     assert.equal(declined.outcome, "homes_search_saved_private");
     assert.match(declined.message.body ?? "", /not active/i);
     assert.deepEqual(await db.queryOne("SELECT status, notification_consent FROM homes_search_subscriptions"), { status: "draft", notification_consent: false });

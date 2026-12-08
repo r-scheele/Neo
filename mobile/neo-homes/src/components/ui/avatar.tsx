@@ -2,6 +2,8 @@ import { Image as RNImage } from "expo-image";
 import { styled } from "nativewind";
 import { View, type StyleProp, type ViewStyle } from "react-native";
 
+import { apiImageSource } from "@/lib/local-api";
+
 import { cn } from "@/lib/cn";
 
 import { Text } from "./text";
@@ -38,7 +40,7 @@ export function Avatar({
       style={style}
     >
       {imageUrl ? (
-        <Image source={{ uri: imageUrl }} contentFit="cover" transition={150} className="size-full" />
+        <Image source={apiImageSource(imageUrl)} cachePolicy="none" contentFit="cover" transition={150} className="size-full" />
       ) : (
         <Text variant={s.text}>{name?.trim().charAt(0).toUpperCase() || "?"}</Text>
       )}

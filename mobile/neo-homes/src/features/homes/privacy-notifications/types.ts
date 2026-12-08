@@ -1,7 +1,7 @@
 // The shapes the Homes privacy and notification backend returns. They mirror
 // the backend module so a change on either side shows up as a type error.
 
-export type HomesNotificationKind = "match_alert" | "interest_request" | "connection_update";
+export type HomesNotificationKind = "match_alert" | "interest_request" | "connection_update" | "inspection_opportunity";
 
 export type HomesAlertPreference = {
   kind: HomesNotificationKind;
@@ -123,6 +123,7 @@ export type HomesHelpTopic = {
 };
 
 export const HOMES_NOTIFICATION_KIND_LABELS: Record<HomesNotificationKind, string> = {
+  inspection_opportunity: "Inspection opportunities",
   match_alert: "Matches",
   interest_request: "Interests",
   connection_update: "Introductions",

@@ -42,7 +42,7 @@ export async function proxyHomesRequest(request: Request, path: string): Promise
   if (hasBody) {
     try {
       const pathname = new URL(request.url).pathname;
-      const limit = /^\/api\/homes\/listings\/draft\/[^/]+\/media$/.test(pathname) ? 28 * 1024 * 1024
+      const limit = pathname === "/api/homes/me/profile/photo" ? 7 * 1024 * 1024 : /^\/api\/homes\/listings\/draft\/[^/]+\/media$/.test(pathname) ? 28 * 1024 * 1024
         : /^\/api\/homes\/inspection-trust\/requests\/[^/]+\/evidence\/photo$/.test(pathname) ? 8 * 1024 * 1024 : 64 * 1024;
       if (Number(request.headers.get("content-length") ?? 0) > limit) throw new HttpError(413, "body_too_large");
       const chunks: Uint8Array[] = [];

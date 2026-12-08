@@ -1,6 +1,10 @@
 import type { IncomingMessage } from "node:http";
 
 import type { UploadStorage } from "../../shared/uploads";
+import { HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes-mobile-auth";
+import { publicHomesAreaLabel } from "../homes-listings";
+import { extractHomesFollowUpDemandCriteria } from "../homes-language";
+import { findHomesRequestedListings } from "../homes-matching";
 import { homesListingDraftReviewCard, homesListingMissingFieldsCard } from "./cards";
 import {
   addHomesMobileListingMedia,
@@ -8,6 +12,7 @@ import {
   cancelHomesMobileListingReview,
   confirmHomesMobileListingNoFees,
   getHomesMobileListingDraft,
+  getHomesMobilePublishedListing,
   listHomesMobileListings,
   publishHomesMobileListing,
   removeHomesMobileListingFee,
@@ -34,6 +39,7 @@ export const HOMES_LISTINGS_ROUTE_PREFIX = "/api/homes/listings";
 export type HomesListingsRouteDependencies = {
   /** Private media storage. Draft media must never be served from a public bucket. */
   storage: UploadStorage;
+  onPublished?: (input: { db: HomesMobileListingsRouteContext["db"]; tenantId: string; listingId: string; routeId?: string | null }) => Promise<void>;
 };
 
 export function createHomesListingsRouteHandler(
@@ -43,6 +49,31 @@ export function createHomesListingsRouteHandler(
     const pathname = ctx.url.pathname.replace(/\/+$/, "") || "/";
     if (pathname !== HOMES_LISTINGS_ROUTE_PREFIX && !pathname.startsWith(`${HOMES_LISTINGS_ROUTE_PREFIX}/`)) return false;
     try {
+      if (ctx.method.toUpperCase() === "GET" && pathname === `${HOMES_LISTINGS_ROUTE_PREFIX}/browse`) {
+        const session = await ctx.requireSession().catch(() => undefined);
+        const tenantId = session?.tenantId ?? HOMES_MOBILE_DEFAULT_TENANT_ID;
+        const text = ctx.url.searchParams.get("text") ?? "";
+        if (text.length > 600) throw new HomesListingsError("invalid_request", "Keep your search under 600 characters.", 400);
+        const extraction = extractHomesFollowUpDemandCriteria(text, new Date().toISOString());
+        if (text.trim() && Object.keys(extraction.criteria).length === 0) {
+          const area = publicHomesAreaLabel(text.trim());
+          if (!area) throw new HomesListingsError("invalid_request", "Search by neighbourhood, not an exact private address.", 400);
+          extraction.criteria.areaLabel = area;
+        }
+        if (extraction.ambiguousRentBudget) {
+          ctx.sendJson(200, { listings: [], clarification: `Is ${extraction.ambiguousRentBudget.display} your rent limit or your Total package limit? Include the rent period if it is rent only.` });
+          return true;
+        }
+        const sort = ctx.url.searchParams.get("sort") === "rent_asc" ? "rent_asc" : "newest";
+        const ids = await findHomesRequestedListings(ctx.db, { tenantId, criteria: extraction.criteria, sort });
+        const listings = [];
+        for (const listingId of ids) {
+          const listing = await getHomesMobilePublishedListing(ctx.db, { tenantId, listingId });
+          if (listing) listings.push({ ...listing, media: [] });
+        }
+        ctx.sendJson(200, { listings });
+        return true;
+      }
       const session = await requireListingsSession(ctx);
       const segments = pathname.slice(HOMES_LISTINGS_ROUTE_PREFIX.length).split("/").filter(Boolean);
       await route(ctx, dependencies, session, segments);
@@ -114,12 +145,34 @@ async function route(
 
   if (segments.length === 2 && segments[1] === "publish" && method === "POST") {
     const body = await ctx.readJsonBody<{ confirmationToken?: string; confirmationEventId?: string }>();
-    const draft = await publishHomesMobileListing(ctx.db, session, {
-      listingId,
-      confirmationToken: requireText(body.confirmationToken, "confirmationToken"),
-      ...(body.confirmationEventId ? { confirmationEventId: body.confirmationEventId } : {}),
-    });
-    ctx.sendJson(200, { draft, card: homesListingDraftReviewCard(draft) });
+    let matchingFailure: { cause: unknown } | undefined;
+    let matchingWarning: string | undefined;
+    let draft: HomesMobileListingOwnerView;
+    try {
+      draft = await ctx.db.transaction(async db => {
+        const previous = await db.queryOne<{ status: string }>("SELECT l.status FROM homes_listings l JOIN homes_participants p ON p.id=l.owner_participant_id AND p.tenant_id=l.tenant_id WHERE l.tenant_id=$1 AND l.id=$2 AND p.canonical_phone=$3 FOR UPDATE OF l", [session.tenantId, listingId, session.canonicalPhone]);
+        const published = await publishHomesMobileListing(db, session, {
+          listingId,
+          confirmationToken: requireText(body.confirmationToken, "confirmationToken"),
+          ...(body.confirmationEventId ? { confirmationEventId: body.confirmationEventId } : {}),
+        });
+        try {
+          await dependencies.onPublished?.({ db, tenantId: session.tenantId, listingId });
+        } catch (error) {
+          if (previous?.status === "published") matchingFailure = { cause: error };
+          throw error;
+        }
+        return published;
+      });
+    } catch (error) {
+      if (!matchingFailure || error !== matchingFailure.cause) throw error;
+      const current = await getHomesMobileListingDraft(ctx.db, session, { listingId });
+      if (!current) throw error;
+      draft = current;
+      if (current.status === "published") matchingWarning = "Your apartment is published. Matching could not refresh right now. Retry matching when you are ready.";
+      console.error("homes.listing.matching_refresh_failed", listingId);
+    }
+    ctx.sendJson(200, { draft, card: homesListingDraftReviewCard(draft), ...(matchingWarning ? { matchingWarning } : {}) });
     return;
   }
 

@@ -1,16 +1,17 @@
 import { useLocalAuth } from "@/lib/auth/local-session";
 import { StatusBar } from "expo-status-bar";
-import { useRouter, type Href } from "expo-router";
+import { useRouter } from "expo-router";
 import { useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 
 import { IconTile, SettingsList, StatsCard } from "@/components/homes/handoff";
-import { Alert, Avatar, IconButton, Text } from "@/components/ui";
+import { Alert, Avatar, Button, IconButton, Text } from "@/components/ui";
+import { pickProfilePhoto, type ProfilePhoto } from "@/lib/profile-photo";
+import { LocalApiError } from "@/lib/local-api";
 import { displayName } from "@/lib/profile";
 
-type Row = "personal_info" | "notifications" | "help" | "privacy";
 
 /**
  * The signed-in participant. The account is the WhatsApp participant, so the
@@ -19,24 +20,8 @@ type Row = "personal_info" | "notifications" | "help" | "privacy";
 export default function Profile() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { signOut, user, overview } = useLocalAuth();
-  const [signingOut, setSigningOut] = useState(false);
-  const [signOutError, setSignOutError] = useState(false);
-
+  const { user, overview } = useLocalAuth();
   const name = displayName(user);
-  const open = (row: Row, href: Href) => router.push(href);
-
-  const leave = async () => {
-    setSigningOut(true);
-    setSignOutError(false);
-    try {
-      await signOut();
-    } catch {
-      setSignOutError(true);
-    } finally {
-      setSigningOut(false);
-    }
-  };
 
   return (
     <ScrollView
@@ -59,16 +44,12 @@ export default function Profile() {
           variant="outline"
           size="nav"
           accessibilityLabel="Settings"
-          onPress={() => open("personal_info", "/account/personal-info")}
+          onPress={() => router.push("/settings")}
         />
       </View>
 
       <View className="mt-4 items-center">
-        <Avatar
-          imageUrl={user?.hasImage ? user.imageUrl : null}
-          name={name}
-          size="lg"
-        />
+        {user ? <ProfilePhotoEditor key={user.id} imageUrl={user.imageUrl} name={name} /> : <Avatar name={name} size="lg" />}
         <Text variant="heading" className="mt-4 text-center">
           {name || "Your profile"}
         </Text>
@@ -97,17 +78,6 @@ export default function Profile() {
         items={[{ icon: "person", label: "Personal info", route: "/account/personal-info" }]}
       />
 
-      <Text variant="body" tone="muted" className="mt-6 mb-2">
-        Support
-      </Text>
-      <SettingsList
-        items={[
-          { icon: "bell", label: "Notifications", route: "/homes/privacy-notifications/settings" },
-          { icon: "help", label: "Help & support", route: "/homes/privacy-notifications/help" },
-          { icon: "lock", label: "Privacy", route: "/homes/privacy-notifications/privacy" },
-        ]}
-      />
-
       <View className="mt-6 flex-row gap-3 rounded-lg bg-surface-muted p-4">
         <IconTile icon="chat" />
         <View className="flex-1">
@@ -125,17 +95,52 @@ export default function Profile() {
         </View>
       </View>
 
-      {signOutError ? <Alert tone="danger" message="Couldn’t sign out. Check your connection and try again." className="mt-4" /> : null}
-      <Pressable
-        accessibilityRole="button"
-        disabled={signingOut}
-        onPress={() => void leave()}
-        className="mt-6 min-h-11 items-center justify-center active:opacity-70"
-      >
-        <Text variant="button" tone="danger">
-          {signingOut ? "Signing out…" : "Sign out"}
-        </Text>
-      </Pressable>
     </ScrollView>
   );
+}
+
+function ProfilePhotoEditor({ imageUrl, name }: { imageUrl: string | null; name: string }) {
+  const { saveProfilePhoto } = useLocalAuth();
+  const [photo, setPhoto] = useState<ProfilePhoto | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [error, setError] = useState<string>();
+  const [saved, setSaved] = useState(false);
+  const choose = async () => {
+    setPicking(true);
+    setError(undefined);
+    setSaved(false);
+    try {
+      const chosen = await pickProfilePhoto();
+      if (chosen) setPhoto(chosen);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not open your photos. Try again.");
+    } finally { setPicking(false); }
+  };
+  const save = async () => {
+    if (!photo || busy) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await saveProfilePhoto(photo);
+      setPhoto(null);
+      setSaved(true);
+    } catch (failure) {
+      setError(failure instanceof LocalApiError && failure.status === 400
+        ? "That photo could not be read. Choose a JPG, PNG or WebP photo up to 5 MB."
+        : "Could not confirm your photo was saved. Check your connection and try again.");
+    } finally { setBusy(false); }
+  };
+  return <View className="w-full items-center gap-3">
+    <Avatar imageUrl={photo ? `data:${photo.contentType};base64,${photo.dataBase64}` : imageUrl} name={name} size="lg" />
+    <Button title={imageUrl ? "Change photo" : "Add photo"} size="sm" variant="secondary" disabled={busy || picking} onPress={() => void choose()} />
+    {photo ? <>
+      <Text variant="caption" tone="muted">Preview. Save to update your profile photo.</Text>
+      <Button title={error ? "Retry save" : "Save photo"} size="sm" loading={busy} onPress={() => void save()} />
+      <Button title="Cancel" size="sm" variant="secondary" disabled={busy} onPress={() => { setPhoto(null); setError(undefined); }} />
+    </> : null}
+    {busy ? <View accessibilityRole="progressbar" accessibilityLabel="Uploading and saving photo"><Text accessibilityLiveRegion="polite">Uploading and saving photo…</Text></View> : null}
+    {saved ? <Text accessibilityLiveRegion="polite">Photo saved.</Text> : null}
+    {error ? <Alert tone="danger" message={error} /> : null}
+  </View>;
 }

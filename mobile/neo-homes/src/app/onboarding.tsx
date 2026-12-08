@@ -16,7 +16,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Wordmark } from "@/components/brand/wordmark";
 import { PageDots } from "@/components/onboarding/page-dots";
 import { slides } from "@/components/onboarding/slides";
-import { Button, Icon, Text } from "@/components/ui";
+import { Button, Icon, IconButton, Text } from "@/components/ui";
 import { cn } from "@/lib/cn";
 
 // Third-party views need their className mapped to style.
@@ -158,16 +158,19 @@ export default function Onboarding() {
         pointerEvents="box-none"
       >
         <Wordmark size="md" />
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Skip"
-          onPress={goSignIn}
-          className="h-11 justify-center rounded-full bg-glass px-4 active:opacity-70"
-        >
-          <Text variant="label" tone="ink" className="font-jakarta-semibold">
-            Skip
-          </Text>
-        </Pressable>
+        <View className="flex-row items-center gap-3">
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Browse apartments"
+            onPress={() => router.push("/browse")}
+            className="h-11 justify-center rounded-full bg-glass px-4 active:opacity-70"
+          >
+            <Text variant="label" tone="ink" className="font-jakarta-semibold">
+              Browse
+            </Text>
+          </Pressable>
+          <IconButton icon="settings" variant="outline" size="nav" accessibilityLabel="Settings" onPress={() => router.push("/settings")} />
+        </View>
       </View>
     </View>
   );

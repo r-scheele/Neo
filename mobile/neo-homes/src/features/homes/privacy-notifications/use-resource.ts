@@ -19,7 +19,7 @@ export type HomesResource<T> = {
  * request never shows the previous answer. A failed refresh keeps the data on
  * screen and reports the error separately.
  */
-export function useHomesResource<T>(key: string, loader: () => Promise<T>): HomesResource<T> {
+export function useHomesResource<T>(key: string, loader: () => Promise<T>, publicResource = false): HomesResource<T> {
   const { session } = useLocalAuth();
   const requestKey = `${session?.sessionId ?? "signed-out"}:${key}`;
   const latestKey = useRef(requestKey);
@@ -38,7 +38,7 @@ export function useHomesResource<T>(key: string, loader: () => Promise<T>): Home
 
   useEffect(() => {
     let active = true;
-    if (!session) return;
+    if (!session && !publicResource) return;
     loaderRef
       .current()
       .then((data) => {
@@ -50,10 +50,10 @@ export function useHomesResource<T>(key: string, loader: () => Promise<T>): Home
     return () => {
       active = false;
     };
-  }, [requestKey, session]);
+  }, [requestKey, session, publicResource]);
 
   const refresh = useCallback(async () => {
-    if (!session) return;
+    if (!session && !publicResource) return;
     setRefreshState({ key: requestKey, refreshing: true, error: null });
     try {
       const data = await loaderRef.current();
@@ -63,7 +63,7 @@ export function useHomesResource<T>(key: string, loader: () => Promise<T>): Home
     } finally {
       if (latestKey.current === requestKey) setRefreshState(current => ({ ...current, refreshing: false }));
     }
-  }, [requestKey, session]);
+  }, [requestKey, session, publicResource]);
 
   const setData = useCallback((updater: T | ((current: T | null) => T | null)) => {
     setState((current) => ({
@@ -75,9 +75,9 @@ export function useHomesResource<T>(key: string, loader: () => Promise<T>): Home
 
   const loaded = state.key === requestKey;
   return {
-    data: session && loaded ? state.data : null,
-    error: session && loaded ? state.error : null,
-    loading: Boolean(session) && !loaded,
+    data: (session || publicResource) && loaded ? state.data : null,
+    error: (session || publicResource) && loaded ? state.error : null,
+    loading: Boolean(session || publicResource) && !loaded,
     refreshing: refreshState.key === requestKey && refreshState.refreshing,
     refreshError: refreshState.key === requestKey ? refreshState.error : null,
     refresh,

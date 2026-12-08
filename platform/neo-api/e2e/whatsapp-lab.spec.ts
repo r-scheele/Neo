@@ -309,8 +309,11 @@ test("Homes reviews costs through the app API, publishes through chat, and requi
     ["₦3.5m rent a year", /When do you need it/i],
   ] as const) await seekerSend(answer, expectedReply);
   await seeker.getByRole("button", { name: "Just looking", exact: true }).click();
-  await expect(seeker).toContainText(/Should Neo notify you/i, { timeout: 8_000 });
-  await seeker.getByRole("button", { name: "Notify me", exact: true }).click();
+  await expect(seeker).toContainText(/These available apartments fit the details you supplied/i, { timeout: 8_000 });
+  await expect(seeker).toContainText(/Rent: ₦3,200,000 a year/i);
+  await expect(seeker).toContainText(/save this request.*matching WhatsApp alerts/i);
+  await expect(seeker.getByRole("button", { name: "I'm interested", exact: true })).toHaveCount(0);
+  await seeker.getByRole("button", { name: "Enable match alerts", exact: true }).click();
   await expect(seeker).toContainText(/Confirm this action/i, { timeout: 8_000 });
   await expect(seeker.getByRole("button", { name: "Confirm" })).toBeVisible();
   await seeker.getByRole("button", { name: "Confirm" }).click();
