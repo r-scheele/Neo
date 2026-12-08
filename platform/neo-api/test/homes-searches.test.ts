@@ -183,12 +183,18 @@ test("MV-04 declining match alerts keeps the captured search private and inactiv
     return await processHomesConversation(db, { tenantId: "neo-homes", conversationIdentity: "homes-primary:+2348000000064", routeId: "homes-primary", sourceEventId: event.eventId, traceId: `trace-no-alert-${sequence}`, event, provider: mockWhatsAppProvider, now: "2026-08-11T12:00:00.000Z" });
   };
   try {
-    await turn("I need a studio in Wuse, my entire budget is ₦2m");
-    await turn("Immediately", "interactive");
+    assert.match((await turn("Hey")).message.body ?? "", /what would you like to do/i);
+    assert.match((await turn("Find an apartment", "interactive")).message.body ?? "", /what type of apartment/i);
+    assert.match((await turn("Studio")).message.body ?? "", /which area/i);
+    assert.match((await turn("Wuse")).message.body ?? "", /what is your budget/i);
+    assert.match((await turn("#4m total upfront")).message.body ?? "", /when do you need it/i);
+    assert.match((await turn("Immediately", "interactive")).message.body ?? "", /should Neo notify/i);
     const declined = await turn("No thanks", "interactive");
     assert.equal(declined.outcome, "homes_search_saved_private");
     assert.match(declined.message.body ?? "", /not active/i);
     assert.deepEqual(await db.queryOne("SELECT status, notification_consent FROM homes_search_subscriptions"), { status: "draft", notification_consent: false });
+    const draft = await db.queryOne<{ max_upfront_minor_units: string }>("SELECT max_upfront_minor_units FROM homes_search_subscriptions");
+    assert.equal(Number(draft?.max_upfront_minor_units), 400_000_000);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM platform_pending_confirmations"))?.count, 0);
   } finally { await db.close(); }
 });
@@ -203,18 +209,19 @@ test("Homes budgets preserve meaning, reuse unresolved cash, and allow a total-o
       event: { eventId: id, providerMessageId: id, fromPhoneNumber: "+2348000000066", messageType: "text", body, rawPayload: {} }, provider: mockWhatsAppProvider, now: "2026-08-03T12:00:00.000Z" });
   };
   try {
-    const first = await turn("I need a two-bedroom flat in Gwarinpa, budget ₦3m, this month");
+    await turn("I need a two-bedroom flat in Gwarinpa, this month");
+    const first = await turn("#4m");
     assert.equal(first.outcome, "homes_search_clarification_needed");
     assert.deepEqual(await db.queryOne("SELECT area_label, max_rent_minor_units, max_rent_period, max_upfront_minor_units, unresolved_budget_minor_units FROM homes_search_subscriptions"),
-      { area_label: "Gwarinpa", max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: null, unresolved_budget_minor_units: 300_000_000 });
+      { area_label: "Gwarinpa", max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: null, unresolved_budget_minor_units: 400_000_000 });
     await turn("Help");
     const consent = await turn("Total upfront");
     assert.match(consent.message.body ?? "", /notify you/i);
     assert.deepEqual(await db.queryOne("SELECT max_rent_minor_units, max_rent_period, max_upfront_minor_units, unresolved_budget_minor_units FROM homes_search_subscriptions"),
-      { max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: 300_000_000, unresolved_budget_minor_units: null });
+      { max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: 400_000_000, unresolved_budget_minor_units: null });
     const reviewed = await turn("Notify me");
     assert.equal(reviewed.outcome, "homes_search_review_ready");
-    assert.match(reviewed.message.body ?? "", /Maximum Total package: ₦3,000,000/);
+    assert.match(reviewed.message.body ?? "", /Maximum Total package: ₦4,000,000/);
     assert.doesNotMatch(reviewed.message.body ?? "", /Maximum rent/);
     const token = reviewed.message.interactive?.type === "button" ? reviewed.message.interactive.buttons[0]!.id : "";
     const correction = await turn("My entire budget is ₦2.8m");
