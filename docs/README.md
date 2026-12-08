@@ -29,6 +29,8 @@ When source and a product contract disagree, do not quietly choose one. Verify t
 
 Runbooks describe procedures, not architecture:
 
+- [Engineering execution workflow](ENGINEERING_WORKFLOW.md): DoR/DoD, proportional paths, risk-scaled review, branch/commit/PR naming, multi-agent worktree isolation, handoff format, and dependency pinning
+- [Design spec template](specs/TEMPLATE-design-spec.md) and [engineering plan template](specs/TEMPLATE-engineering-plan.md)
 - [Local development and deployment](DEPLOY_COOLIFY.md)
 - [Closed-beta Lab release gate](CLOSED_BETA_LAB_RELEASE.md)
 - [Sanitized environment setup](ENVIRONMENT_SETUP.md)

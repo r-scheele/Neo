@@ -7,7 +7,7 @@ This file contains the durable rules and current state needed to continue work s
 
 ## Read first
 
-1. `README.md`
+1. `README.md`, root `AGENTS.md`, and `docs/ENGINEERING_WORKFLOW.md`
 2. `docs/handbook/README.md` and the chapter relevant to the change
 3. `docs/NEO_USER_JOURNEY.md` when changing buyer, seller, creator, or operations interaction behavior
 4. `docs/NEO_SPEC.md` when changing product scope or business rules
@@ -22,13 +22,13 @@ Use the repository and tests as executable truth, the handbook as the current me
 
 ## Branch and worktree rule
 
-Every new feature, bug fix, or product addition must start on a new dedicated branch and a new linked Git worktree before implementation begins. Do not reuse the currently open worktree, switch its checked-out branch, or mix another task's staged or unstaged changes into the new slice. Keep each worktree scoped to one deliverable through verification, commit, push, and deployment.
+Every new feature, bug fix, or product addition must start on a new dedicated branch and a new linked Git worktree branched from current `origin/main` before implementation begins. Follow the branch naming convention (`<initials>/<doctype>-<NNNN>-<slug>`, never containing `t3code`) and multi-agent DB/port isolation rules in `docs/ENGINEERING_WORKFLOW.md`. Do not reuse another task's dirty worktree, switch its checked-out branch, or mix another task's staged or unstaged changes into the new slice.
 
-Before handing work back, commit and push every task-owned source, test, documentation, and configuration change, and verify the task worktree is clean with `git status --short`. Do not leave task-owned files staged, unstaged, or untracked. Never satisfy this rule by committing unrelated user work; keep approved local or generated artifacts in `.gitignore` and report any user-owned change that prevents a clean handoff.
+Never create or amend a Git commit, push a branch, open/ready/merge a PR, or deploy without separate explicit human authorization in the calling session. Keep verified task-owned changes uncommitted in the task worktree at handoff until the human explicitly grants a commit. When a commit is explicitly authorized, inspect `git status --short` and the full diff, stage only explicit reviewed task-owned paths (never `git add .`, `git add -A`, or `git commit -a`), never include unrelated user work, keep approved local or generated artifacts in `.gitignore`, and report any user-owned change separately.
 
 ## Bare continuation protocol
 
-AQ6 and Conversational Execution Platform Core extraction PX-00 through PX-14 are complete and have no next slice. SPR-00 and the currently scoped repository-side SPR-01 through SPR-09 slices are complete; SPR-10 has three parity-tested strangler slices and remains intentionally incremental rather than a facade rewrite. A bare `continue` returns first to the external operational-closure and promotion-activation gaps recorded under SPR-04/05, then to the next bounded SPR-10 route extraction if protected external evidence is still unavailable; do not manufacture evidence in code. The removed SQLite isolated-test adapter must not be restored to satisfy stale verification wording. Deployment after an implementation follows the delivery discipline below; do not run separate live-provider canaries or mutations without explicit authorization.
+AQ6 and Conversational Execution Platform Core extraction PX-00 through PX-14 are complete and have no next slice. SPR-00 and the currently scoped repository-side SPR-01 through SPR-09 slices are complete; SPR-10 has three parity-tested strangler slices and remains intentionally incremental rather than a facade rewrite. A bare `continue` returns first to the external operational-closure and promotion-activation gaps recorded under SPR-04/05, then to the next bounded SPR-10 route extraction if protected external evidence is still unavailable; do not manufacture evidence in code. The removed SQLite isolated-test adapter must not be restored to satisfy stale verification wording. Commits, pushes, PRs, deployments, and live-provider canaries or mutations all require explicit human authorization per `docs/ENGINEERING_WORKFLOW.md` and the delivery discipline below.
 
 ## Current state
 
@@ -197,12 +197,15 @@ npm run db:migrate
 npm run db:migrate:postgres
 npm run db:copy:postgres -- --sqlite file:... --postgres postgresql://...
 npm run typecheck
+npm run docs:check
 npm test
 npm audit --omit=dev
 npm run queue:ops -- inspect
 npm run providers:certify -- plan
 npm run ai:smoke:conversation
 ```
+
+By default, `npm test` ensures the local Docker container `neo-postgres-test` is running on `127.0.0.1:5432` and uses `postgresql://neo:neo@127.0.0.1:5432/neo_test`. Set `NEO_TEST_POSTGRES_URL` explicitly when targeting a custom local PostgreSQL port (such as `127.0.0.1:5549`) or isolating concurrent worktrees onto dedicated per-issue test databases (see `docs/RUNBOOK.md` and `docs/ENGINEERING_WORKFLOW.md`).
 
 There is no lint command. Do not claim lint passed.
 
@@ -213,11 +216,11 @@ Live checks such as `npm run ai:smoke:openai`, `npm run ai:smoke:conversation`, 
 - Inspect the real code path and existing tests before editing.
 - Preserve unrelated local changes.
 - Add or update tests for every changed behavior.
-- Run focused tests during implementation, then the full quality gate before completion.
-- Never add assistant-origin branding such as `Codex`, `AI`, `assistant`, `agent`, `bot`, or similar authorship markers to branch names, commit messages, tags, pull-request titles or bodies, release notes, or any other Git metadata. Use neutral product and engineering language.
-- An implementation task is incomplete until its verified changes are committed with neutral Git metadata, pushed, merged to `main`, and the exact merged commit is deployed immediately. Do not stop at a local branch or pull request and do not wait for a separate merge/deploy prompt. The required exact-main CI, protected promotion, and provider-safety gates remain mandatory and must never be bypassed; if a gate is unavailable or fails, keep the task open and report the exact blocker. An explicit user instruction not to merge or deploy overrides this default.
-- Use the CI-gated production deployment workflow after merge. Keep Coolify's raw push auto-deploy disabled because it can run before the exact-main CI and protected promotion gates. The persistent Coolify credential must remain a protected environment secret scoped only to `deploy`; the workflow verifies completion from Neo's public exact-release and safety endpoints. Never grant it `read`, `read:sensitive`, `write`, or `root`.
-- After deployment, verify the live commit, `APPLICATION_RELEASE`, `APPLICATION_COMMIT`, image digest, readiness, and affected public/runtime route. A healthy container alone is not deployment proof.
+- Run focused tests during implementation, then the proportional quality gate (see `docs/ENGINEERING_WORKFLOW.md`) before handoff.
+- Never add assistant-origin branding, "Generated with" lines, AI `Co-Authored-By:` trailers, or similar authorship markers to branch names, commit messages, tags, pull-request titles or bodies, issues, release notes, or any other Git metadata. Use neutral product and engineering language.
+- Never commit, push, open/ready/merge a PR, or deploy without separate explicit human authorization in the calling session. Keep verified task changes uncommitted in the task worktree at handoff until the human grants a commit. When a PR is opened, keep it in Draft with the Implementation Report headings defined in `docs/ENGINEERING_WORKFLOW.md`.
+- When deployment is explicitly authorized after merge, use the CI-gated production deployment workflow. Keep Coolify's raw push auto-deploy disabled because it can run before the exact-main CI and protected promotion gates. The persistent Coolify credential must remain a protected environment secret scoped only to `deploy`; the workflow verifies completion from Neo's public exact-release and safety endpoints. Never grant it `read`, `read:sensitive`, `write`, or `root`. The required exact-main CI, protected promotion, and provider-safety gates remain mandatory and must never be bypassed.
+- After an authorized deployment, verify the live commit, `APPLICATION_RELEASE`, `APPLICATION_COMMIT`, image digest, readiness, and affected public/runtime route. A healthy container alone is not deployment proof.
 - Update `docs/ARCHITECTURE.md` and this file when a decision changes.
 - Leave the development server running for inspection unless explicitly asked to stop it.
 
