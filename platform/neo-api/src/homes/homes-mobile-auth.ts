@@ -55,6 +55,7 @@ export type HomesMobileSession = {
   canonicalPhone: string;
   conversationIdentity: string;
   displayName: string | null;
+  photoVersion?: string | null;
   location?: string;
   userId?: string | null;
   staffRole?: HomesStaffRole | null;
@@ -648,6 +649,7 @@ async function mapHomesMobileSession(db: AppDatabase, row: SessionRow): Promise<
     "SELECT id, name, email, roles_json, default_location FROM users WHERE phone_number = $1",
     [row.canonical_phone],
   );
+  const photo = await db.queryOne<{ version: string }>("SELECT version FROM homes_profile_photos WHERE tenant_id=$1 AND participant_id=$2", [row.tenant_id, row.participant_id]);
   const staffRole = platformUser ? staffRoleForUser(platformUser.roles_json) : undefined;
   return {
     sessionId: row.id,
@@ -657,6 +659,7 @@ async function mapHomesMobileSession(db: AppDatabase, row: SessionRow): Promise<
     canonicalPhone: row.canonical_phone,
     conversationIdentity: `whatsapp:${row.canonical_phone}`,
     displayName: platformUser?.name ?? null,
+    photoVersion: photo?.version ?? null,
     location: platformUser?.default_location ?? "",
     userId: platformUser?.id ?? null,
     staffRole: staffRole ?? null,

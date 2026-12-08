@@ -1,1 +1,1 @@
-export { default } from "../homes/search-agent";
+export { default } from "@/features/homes/search-flow/browse-screen";

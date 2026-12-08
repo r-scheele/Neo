@@ -29,6 +29,8 @@ import {
 } from "../../../platform/neo-api/src/homes/homes-listings";
 import { isHomesDemandIntent, isHomesSupplyIntent } from "../../../platform/neo-api/src/homes/homes-language";
 import { homesReply } from "./homes-replies";
+import { captureHomesListingDescription } from "../../../platform/neo-api/src/homes/homes-listing-intake";
+import { isRentalListingDescription, listingRelationshipReply } from "./homes-listing-intake";
 
 export const HOMES_SUPPLY_CONVERSATION_VERSION = "neo-homes-supply-conversation-v1" as const;
 
@@ -53,9 +55,20 @@ export async function processHomesConversation(
   const renter = await processHomesRenterConversation(db, input);
   if (renter) return renter;
   const features = input.features ?? { supply: true, demand: true, matching: true };
+  const body = input.event.body?.trim() ?? "";
+  if (features.supply && (body.startsWith("homes:listing-relationship:") || (!isHomesDemandIntent(body) && isRentalListingDescription(body)))) return await processHomesSupplyConversation(db, input);
   if (features.matching) {
     const connection = await processHomesConnectionConversation(db, input);
     if (connection) return connection;
+  }
+  if (features.supply && !isHomesDemandIntent(body) && !/^(?:homes:search|pause|delete|complete|resume my search)/i.test(body)) {
+    const latest = await db.queryOne<{ kind: string }>(`SELECT kind FROM (
+      SELECT 'listing' AS kind,l.updated_at FROM homes_listings l JOIN homes_participants p ON p.id=l.owner_participant_id AND p.tenant_id=l.tenant_id
+        WHERE l.tenant_id=$1 AND l.conversation_identity=$2 AND p.canonical_phone=$3 AND l.status IN ('draft','review')
+      UNION ALL SELECT 'search' AS kind,s.updated_at FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id AND p.tenant_id=s.tenant_id
+        WHERE s.tenant_id=$1 AND s.conversation_identity=$2 AND p.canonical_phone=$3 AND s.status='draft'
+    ) drafts ORDER BY updated_at DESC,kind LIMIT 1`, [input.tenantId, input.conversationIdentity, normalizeNigerianWhatsAppPhone(input.event.fromPhoneNumber)]);
+    if (latest?.kind === "listing") return await processHomesSupplyConversation(db, input);
   }
   if (features.demand) {
     const demand = await processHomesDemandConversation(db, input);
@@ -92,7 +105,7 @@ export async function processHomesSupplyConversation(
     : undefined;
   let participant = existingParticipant;
 
-  if (!listing && isHomesSupplyIntent(body)) {
+  if (!listing && (isHomesSupplyIntent(body) || isRentalListingDescription(body))) {
     const created = await createOrResumeHomesListingDraft(db, {
       tenantId: input.tenantId,
       actorId: input.event.fromPhoneNumber,
@@ -105,6 +118,13 @@ export async function processHomesSupplyConversation(
     });
     participant = created.participant;
     listing = created.listing;
+    if (isRentalListingDescription(body)) {
+      const scope = homesScope(input, participant, listing);
+      listing = await captureHomesListingDescription(db, { ...scope, description: body, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
+      if (input.event.media && input.uploadStorage && input.provider.downloadMedia && (input.event.messageType === "image" || input.event.messageType === "video")) listing = await saveInboundListingMedia(db, input, scope, listing, now);
+      const relationship = await listingRelationshipReply(db, scope, { body: "", sourceEventId: input.sourceEventId, unregistered: !existingParticipant });
+      return result("homes_listing_relationship_needed", relationship ?? nextPrompt(listing, await missingFields(db, scope)), listing.id, 1);
+    }
     return result("homes_listing_started", nextPrompt(listing, []), listing.id, 1);
   }
 
@@ -123,6 +143,28 @@ export async function processHomesSupplyConversation(
   }
 
   const scope = homesScope(input, participant, listing);
+  const captured = await db.queryOne("SELECT id FROM homes_listing_events WHERE tenant_id=$1 AND listing_id=$2 AND event_type='listing_description_captured' LIMIT 1", [input.tenantId, listing.id]);
+  if (captured && (input.event.messageType === "image" || input.event.messageType === "video")) {
+    const relationship = await listingRelationshipReply(db, scope, { body: "", sourceEventId: input.sourceEventId });
+    if (relationship) {
+      if (input.uploadStorage && input.provider.downloadMedia && input.event.media) {
+        listing = await saveInboundListingMedia(db, input, scope, listing, now);
+        return result("homes_listing_media_saved_private", relationship, listing.id, 1);
+      }
+      return result("homes_listing_media_unavailable", text("Private media capture is unavailable right now. Please try the attachment again later. Your saved details remain private."), listing.id, 0);
+    }
+  }
+  if (isRentalListingDescription(body)) {
+    listing = await captureHomesListingDescription(db, { ...scope, description: body, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
+    if (input.event.media && input.uploadStorage && input.provider.downloadMedia && (input.event.messageType === "image" || input.event.messageType === "video")) listing = await saveInboundListingMedia(db, input, scope, listing, now);
+    const relationship = await listingRelationshipReply(db, scope, { body: "", sourceEventId: input.sourceEventId });
+    return result("homes_listing_details_saved", relationship ?? nextPrompt(listing, await missingFields(db, scope)), listing.id, 1);
+  }
+  if (captured) {
+    const relationship = await listingRelationshipReply(db, scope, { body, sourceEventId: input.sourceEventId });
+    if (relationship) return result("homes_listing_relationship_needed", relationship, listing.id, 0);
+    if (body.startsWith("homes:listing-relationship:")) return result("homes_listing_relationship_saved", nextPrompt(listing, await missingFields(db, scope)), listing.id, 1);
+  }
   if (isWithdrawIntent(body)) {
     const withdrawn = await withdrawHomesListing(db, { ...scope, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
     return result("homes_listing_withdrawn", text("Your Neo Homes listing has been withdrawn. It is no longer available for matching."), withdrawn.id, 1);
@@ -187,24 +229,7 @@ export async function processHomesSupplyConversation(
       if (!input.uploadStorage || !input.provider.downloadMedia) {
         return result("homes_listing_media_unavailable", text("Private media capture is unavailable right now. Nothing was saved. Please try again later."), listing.id, 0);
       }
-      const media = await listHomesListingMedia(db, scope);
-      const classification = mediaClassification(input.event, media.map((item) => item.classification));
-      const downloaded = await input.provider.downloadMedia(input.event.media, input.event.messageType === "video" ? { maxBytes: HOMES_MAX_VIDEO_BYTES } : undefined);
-      const added = await addHomesListingMedia(db, input.uploadStorage, {
-        ...scope,
-        expectedVersion: listing.version,
-        classification,
-        provider: input.provider.name,
-        providerMediaId: input.event.media.id,
-        providerMessageId: input.event.providerMessageId,
-        sourceEventId: input.sourceEventId,
-        traceId: input.traceId,
-        file: downloaded,
-        now,
-      });
-      const room = input.event.body?.match(/\b(kitchen|bathroom|bedroom|living room)\b/i)?.[1]?.toLowerCase();
-      if (room && !added.duplicate) await db.execute('UPDATE homes_listing_media SET room_label=$1 WHERE id=$2 AND tenant_id=$3', [room, added.media.id, input.tenantId]);
-      listing = added.listing;
+      listing = await saveInboundListingMedia(db, input, scope, listing, now);
     } else if (!corrected && body && !isResumeIntent(body) && !(await applyCurrentAnswer(db, scope, listing, body, input.sourceEventId, input.traceId, now))) {
       const field = await currentMissingField(db, scope);
       return result("homes_listing_answer_invalid", homesReply(invalidAnswerPrompt(field), field === "associated fees" ? [{ id: "No fees", title: "No fees" }, { id: "No more fees", title: "No more fees" }] : []), listing.id, 0);
@@ -343,15 +368,38 @@ async function applyCorrection(
   return undefined;
 }
 
+async function saveInboundListingMedia(db: AppDatabase, input: Parameters<typeof processHomesSupplyConversation>[1], scope: HomesListingScope, listing: HomesListing, now: string): Promise<HomesListing> {
+  if (!input.uploadStorage || !input.provider.downloadMedia || !input.event.media) throw new Error("Private media capture is unavailable.");
+  const media = await listHomesListingMedia(db, scope);
+  const classification = mediaClassification(input.event, media.map((item) => item.classification));
+  const downloaded = await input.provider.downloadMedia(input.event.media, input.event.messageType === "video" ? { maxBytes: HOMES_MAX_VIDEO_BYTES } : undefined);
+  const added = await addHomesListingMedia(db, input.uploadStorage, {
+    ...scope,
+    expectedVersion: listing.version,
+    classification,
+    provider: input.provider.name,
+    providerMediaId: input.event.media.id,
+    providerMessageId: input.event.providerMessageId,
+    sourceEventId: input.sourceEventId,
+    traceId: input.traceId,
+    file: downloaded,
+    now,
+  });
+  const room = input.event.body?.match(/\b(kitchen|bathroom|bedroom|living room)\b/i)?.[1]?.toLowerCase();
+  if (room && !added.duplicate) await db.execute('UPDATE homes_listing_media SET room_label=$1 WHERE id=$2 AND tenant_id=$3', [room, added.media.id, input.tenantId]);
+  return added.listing;
+}
+
 async function missingFields(db: AppDatabase, scope: HomesListingScope): Promise<string[]> {
   const listing = await getHomesListingOwned(db, scope);
   const media = await listHomesListingMedia(db, scope);
   const missing: string[] = [];
+  const capturedCosts = await db.queryOne("SELECT listing_id FROM homes_rental_cost_drafts WHERE tenant_id=$1 AND listing_id=$2 AND owner_participant_id=$3", [scope.tenantId, scope.listingId, scope.ownerParticipantId]);
   if (listing.latitude === undefined || listing.longitude === undefined) missing.push("canonical location");
   if (!listing.apartmentType) missing.push("apartment type");
   if (!listing.rentMinorUnits || !listing.rentPeriod) missing.push("rent and period");
-  if (listing.rentPeriodsDueUpfront === undefined) missing.push("rent periods due upfront");
-  if (!listing.feesConfirmed) missing.push("associated fees");
+  if (!capturedCosts && listing.rentPeriodsDueUpfront === undefined) missing.push("rent periods due upfront");
+  if (!capturedCosts && !listing.feesConfirmed) missing.push("associated fees");
   if (!listing.availabilityDate) missing.push("availability date");
   if (!listing.areaLabel) missing.push("safe area label");
   if (!media.some((item) => item.classification === "interior" || item.classification === "walkthrough")) missing.push("interior photo or walkthrough");

@@ -144,6 +144,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const homesMobileRouter = createHomesMobileRouter({
     db,
     env,
+    uploadStorage,
     whatsappProvider: homesWhatsAppProvider,
     whatsappRoute: homesRoute,
     featureHandlers: [
@@ -159,7 +160,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         await evaluateHomesListingMatches(costDb, { ...input, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false });
       } }),
       handleHomesMobileConnectionsRoute,
-      createHomesListingsRouteHandler({ storage: uploadStorage }),
+      createHomesListingsRouteHandler({ storage: uploadStorage, onPublished: async ({ db: listingDb, tenantId, listingId }) => {
+        if (!env.HOMES_MATCHING_ENABLED) return;
+        const listing = await listingDb.queryOne<{ source_route_id: string; version: number }>("SELECT source_route_id,version FROM homes_listings WHERE tenant_id=$1 AND id=$2 AND status='published'", [tenantId, listingId]);
+        const route = listing && whatsappRoutesById.get(listing.source_route_id);
+        if (!listing || !route?.enabled || route.channel !== "whatsapp" || route.domain !== "homes" || route.tenantId !== tenantId || route.environment !== env.APP_ENV) throw new Error("The configured Homes channel is required before publication can start matching.");
+        const sourceEventId = `mobile-listing-published:${listingId}:v${listing.version}`;
+        await evaluateHomesListingMatches(listingDb, { tenantId, listingId, routeId: route.routeId,
+          channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId }, sourceEventId, traceId: sourceEventId, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED });
+      } }),
       homesMobileMapsDetailsHandler,
       homesSearchHandler,
       HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER,

@@ -198,6 +198,7 @@ export const REVIEW_ROWS: ReviewRow[] = [
     step: "role",
     missingFields: ["lister role"],
     value: (draft) => {
+      if (draft.relationshipLabel) return draft.relationshipLabel;
       if (draft.listerRole === "moving_out") return "I'm moving out";
       if (draft.listerRole === "landlord") return "I'm the landlord";
       if (draft.listerRole === "agent") return draft.agencyName ? `Agent · ${draft.agencyName}` : "I'm an agent";

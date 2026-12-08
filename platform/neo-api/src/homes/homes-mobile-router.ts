@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { AppDatabase } from "../shared/db";
+import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
+import { HomesProfilePhotoError, prepareProfilePhoto, profilePhotoPath, readProfilePhoto, saveProfilePhoto } from "./homes-profile-photo";
 import { applicationUrl, apiUrl, type RuntimeEnv } from "../shared/env";
 import type { WhatsAppProvider } from "../shared/whatsapp-contracts";
 import type { ChannelRoute } from "../shared/platform/channel-routing";
@@ -46,6 +48,7 @@ export type HomesMobileFeatureHandler = (ctx: HomesMobileRouteContext) => Promis
 export type HomesMobileRouterInput = {
   db: AppDatabase;
   env: RuntimeEnv;
+  uploadStorage?: UploadStorage;
   whatsappProvider?: WhatsAppProvider;
   whatsappRoute?: ChannelRoute;
   featureHandlers?: HomesMobileFeatureHandler[];
@@ -96,7 +99,7 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
     const signedCallback = pathname === "/api/homes/access-passes/webhook" || pathname === "/api/homes/mover-rewards/provider/paystack";
     const readRawBody = async (): Promise<string> => {
       if (!pathname.startsWith("/api/homes/auth/") && !signedCallback) await requireSession();
-      const bodyLimit = /^\/api\/homes\/listings\/draft\/[^/]+\/media$/.test(pathname) ? 28 * 1024 * 1024
+      const bodyLimit = pathname === "/api/homes/me/profile/photo" ? 7 * 1024 * 1024 : /^\/api\/homes\/listings\/draft\/[^/]+\/media$/.test(pathname) ? 28 * 1024 * 1024
         : /^\/api\/homes\/inspection-trust\/requests\/[^/]+\/evidence\/photo$/.test(pathname) ? 8 * 1024 * 1024 : 64 * 1024;
       const chunks: Buffer[] = [];
       let size = 0;
@@ -165,6 +168,10 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
         await handleMe(ctx);
         return true;
       }
+      if ((method === "GET" || method === "POST") && pathname === "/api/homes/me/profile/photo") {
+        await handleProfilePhoto(ctx, input.uploadStorage ?? createUploadStorageFromEnv(env));
+        return true;
+      }
       if (method === "PATCH" && pathname === "/api/homes/me/profile") {
         await handleProfileUpdate(ctx);
         return true;
@@ -175,6 +182,10 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
       }
       return false;
     } catch (error) {
+      if (error instanceof HomesProfilePhotoError) {
+        sendJson(400, { ok: false, error: "invalid_profile_photo", message: error.message });
+        return true;
+      }
       if (error instanceof HomesMobileRequestError) {
         sendJson(error.status, { ok: false, error: error.code, message: error.message });
         return true;
@@ -331,6 +342,21 @@ async function handleMe(ctx: HomesMobileRouteContext): Promise<void> {
   ctx.sendJson(200, { ok: true, user: mobileUserFromSession(session), session, overview });
 }
 
+async function handleProfilePhoto(ctx: HomesMobileRouteContext, storage: UploadStorage): Promise<void> {
+  const session = await ctx.requireSession();
+  if (ctx.method === "GET") {
+    const photo = await readProfilePhoto(ctx.db, storage, session, ctx.url.searchParams.get("version"));
+    if (!photo) { ctx.sendJson(404, { ok: false, error: "photo_not_found" }); return; }
+    ctx.res.writeHead(200, { "content-type": "image/jpeg", "content-length": photo.length, "cache-control": "private, no-store", "x-content-type-options": "nosniff" });
+    ctx.res.end(photo);
+    return;
+  }
+  const body = await ctx.readJsonBody<{ contentType?: unknown; dataBase64?: unknown }>();
+  const photo = await prepareProfilePhoto(body);
+  const version = await saveProfilePhoto(ctx.db, storage, session, photo);
+  ctx.sendJson(200, { ok: true, imageUrl: profilePhotoPath(version) });
+}
+
 async function handleProfileUpdate(ctx: HomesMobileRouteContext): Promise<void> {
   const session = await ctx.requireSession();
   const body = await ctx.readJsonBody<{ firstName?: string; lastName?: string; location?: string }>();
@@ -374,8 +400,8 @@ function mobileUserFromSession(session: HomesMobileSession) {
     lastName: session.displayName?.split(" ").slice(1).join(" ") ?? "",
     fullName: session.displayName ?? "",
     location: session.location ?? "",
-    hasImage: false as const,
-    imageUrl: null,
+    hasImage: Boolean(session.photoVersion),
+    imageUrl: session.photoVersion ? profilePhotoPath(session.photoVersion) : null,
     isStaff: session.isStaff,
     staffRole: session.staffRole ?? null,
   };

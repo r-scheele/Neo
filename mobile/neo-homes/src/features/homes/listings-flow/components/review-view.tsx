@@ -16,7 +16,6 @@ import {
   availabilitySentence,
   isRowComplete,
   listingTitle,
-  publishSummaryRows,
   rentAmount,
   rentPeriodLabel,
   REVIEW_ROWS,
@@ -36,7 +35,6 @@ import {
   Photo,
   ReviewCheckRow,
   ScreenFooter,
-  SummaryRows,
 } from "./bits";
 
 const COMPLETE_MESSAGE = "Everything is filled in. Check the listing once more before it goes live.";
@@ -48,11 +46,12 @@ const COMPLETE_MESSAGE = "Everything is filled in. Check the listing once more b
  */
 export function ReviewView({ listingId }: { listingId?: string }) {
   const router = useRouter();
-  const { data, loading, error, refresh, refreshError } = useListingDraft(listingId);
+  const { data, loading, error, refresh, refreshError, apply } = useListingDraft(listingId);
   const [staged, setStaged] = useState<HomesListingReview | undefined>(undefined);
   const [sheet, setSheet] = useState<"none" | "confirm" | "success">("none");
   const [checked, setChecked] = useState(false);
   const [staging, setStaging] = useState(false);
+  const [publicationWarning, setPublicationWarning] = useState<string>();
   const [publishing, setPublishing] = useState(false);
   const [privateBusy, setPrivateBusy] = useState(false);
   const [stale, setStale] = useState(false);
@@ -99,8 +98,15 @@ export function ReviewView({ listingId }: { listingId?: string }) {
     setPublishing(true);
     setFailure(undefined);
     try {
-      await publishListing(data.id, { confirmationToken: staged.confirmationToken });
-      setSheet("success");
+      const result = await publishListing(data.id, { confirmationToken: staged.confirmationToken });
+      apply(result.draft);
+      setPublicationWarning(result.matchingWarning);
+      if (result.draft.status === "published") setSheet("success");
+      else {
+        setSheet("none");
+        setStaged(undefined);
+        setNotice("This listing is no longer published. Open its current details to continue.");
+      }
     } catch (cause) {
       if (cause instanceof LocalApiError && cause.code === "stale_review") {
         setSheet("none");
@@ -247,7 +253,7 @@ export function ReviewView({ listingId }: { listingId?: string }) {
 
         {data.status === "published" ? (
           <View className="mt-5 px-5">
-            <FlowAlert tone="success" message="Live for matching" />
+            <FlowAlert tone={publicationWarning ? "warn" : "success"} message={publicationWarning ?? "Live for matching"} />
           </View>
         ) : terminal || stale ? null : hasMissing ? (
           <View className="mt-5 px-5">
@@ -308,7 +314,7 @@ export function ReviewView({ listingId }: { listingId?: string }) {
         ) : null}
         <View className="mt-4">
           {staged?.rentalCosts ? <RentalCostBreakdownView costs={staged.rentalCosts} review /> : <FlowAlert tone="danger" message="The itemised costs could not be loaded. Review the listing again before publishing." />}
-          <SummaryRows rows={publishSummaryRows(data)} />
+          <Text className="mt-4">{staged?.summary}</Text>
         </View>
         <Pressable
           accessibilityRole="checkbox"
@@ -339,10 +345,13 @@ export function ReviewView({ listingId }: { listingId?: string }) {
             <Pill label="Published" tone="success" icon="checkCircle" />
           </View>
           <Text variant="title" accessibilityRole="header" className="mt-3">
-            Live for matching
+            {publicationWarning ? "Published" : "Live for matching"}
           </Text>
         </View>
-        <View className="mb-2 mt-6">
+        {publicationWarning ? <FlowAlert tone="warn" message={publicationWarning} /> : null}
+        {failure ? <FlowAlert tone="danger" message={failure} onDismiss={() => setFailure(undefined)} /> : null}
+        <View className="mb-2 mt-6 gap-3">
+          {publicationWarning ? <FlowButton title="Retry matching" variant="secondary" loading={publishing} onPress={() => void confirmPublish()} /> : null}
           <FlowButton title="View listing" onPress={openPublished} />
         </View>
       </FlowSheet>
