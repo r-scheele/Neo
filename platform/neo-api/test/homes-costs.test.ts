@@ -25,6 +25,9 @@ test("Homes intake separates stated caps without inventing rent from move timing
   assert.equal(extractHomesFollowUpDemandCriteria("I need a flat in Asokoro Extension, Abuja, annual rent under ₦3,000,000, immediately", now).criteria.areaLabel, "Asokoro Extension, Abuja");
   const entire = extractHomesFollowUpDemandCriteria("My entire budget is ₦3m", now).criteria;
   assert.deepEqual(entire, { maxUpfrontMinorUnits: 300_000_000 });
+  assert.deepEqual(extractHomesFollowUpDemandCriteria("I need a studio in Wuse, my entire budget is #2m", now).criteria,
+    { apartmentType: "studio", areaLabel: "Wuse", maxUpfrontMinorUnits: 200_000_000 });
+  assert.deepEqual(extractHomesFollowUpDemandCriteria("listing #123", now, { allowBareBudget: true }).criteria, {});
 });
 
 test("Homes Total package counts every rent period and refundable deposits while exposing unknowns", () => {

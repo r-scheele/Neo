@@ -55,8 +55,11 @@ function extractHomesDemandCriteria(
 
   const clauses = body.replace(/(?<=\d),(?=\d)/g, "").split(/[,;]|\b(?:and|with)\b|\.(?:\s+|$)/i);
   const budgets = clauses.flatMap((clause) => {
-    const budget = parseNairaBudget(clause, options.allowBareBudget === true);
-    const moneyMentions = clause.match(/(?:₦|NGN\s*)\d+(?:\.\d+)?\s*[km]?|\b\d+(?:\.\d+)?\s*[km]\b/gi) ?? [];
+    const budgetClause = options.allowBareBudget || /\b(?:budget|rent|upfront|total package)\b/i.test(clause)
+      ? clause.replace(/(^\s*|\b(?:budget|rent|upfront|total package)(?:\s+(?:is|na|of))?\s*[:=-]?\s*)#(?=\d+(?:\.\d+)?\s*[km]?(?![\w.]))/gi, "$1₦")
+      : clause;
+    const budget = parseNairaBudget(budgetClause, options.allowBareBudget === true);
+    const moneyMentions = budgetClause.match(/(?:₦|NGN\s*)\d+(?:\.\d+)?\s*[km]?|\b\d+(?:\.\d+)?\s*[km]\b/gi) ?? [];
     return budget ? [{ clause, budget, ambiguous: moneyMentions.length > 1 }] : [];
   });
   if (budgets.length === 0 && options.unresolvedBudgetMinorUnits && (/\b(?:rent|entire|total|all[ -]?in|upfront)\b/i.test(body) || parseRentPeriod(body))) {
