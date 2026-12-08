@@ -1,0 +1,94 @@
+name: Neo task
+description: Propose a feature, bug fix, reliability slice, or documentation/process change in Neo.
+title: "[area]: short description"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Follow `docs/ENGINEERING_WORKFLOW.md` when scoping and executing this issue.
+        Separate agent-executable scope from external gates (credentials, provider approvals, deployments).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Surface / area
+      options:
+        - platform/neo-api
+        - whatsapp/neo-commerce
+        - whatsapp/neo-homes
+        - mobile/neo-homes
+        - docs / operations
+        - cross-surface
+      default: 0
+    validations:
+      required: true
+  - type: dropdown
+    id: workflow_path
+    attributes:
+      label: Workflow path
+      description: Choose the lightest proportional path from docs/ENGINEERING_WORKFLOW.md.
+      options:
+        - single-branch (docs, mechanical, or small self-contained change)
+        - spec-implement (mid-sized, <=2 phases, no migration/auth/wire break)
+        - design-eng-implement (migrations, auth/money/privacy/provider, or >2 phases)
+        - research (investigation before design)
+      default: 0
+    validations:
+      required: true
+  - type: dropdown
+    id: risk_tier
+    attributes:
+      label: Risk tier
+      description: Classify by blast radius, not line count. When unclear, choose the higher tier.
+      options:
+        - Light (docs, templates, mechanical edits)
+        - Standard (feature code and tests in established patterns)
+        - High (auth, migrations, money, privacy, concurrency, webhooks, public contracts)
+      default: 1
+    validations:
+      required: true
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Priority
+      options:
+        - P0 (urgent / blocker)
+        - P1 (high)
+        - P2 (normal)
+        - P3 (low)
+      default: 2
+    validations:
+      required: true
+  - type: textarea
+    id: context_and_problem
+    attributes:
+      label: Problem statement and desired outcome
+      description: Explain current verified behavior, what is broken or missing, why now, and the desired outcome. Cite existing files or migrations where known.
+    validations:
+      required: true
+  - type: textarea
+    id: scope_and_non_goals
+    attributes:
+      label: Scope and non-goals
+      description: List in-scope deliverables, explicit non-goals, and any external gates (credentials, provider setup, maintainer decisions).
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance criteria and verification
+      description: List observable acceptance criteria and expected Neo verification commands (e.g., npm run typecheck, npm run docs:check, NEO_TEST_POSTGRES_URL=... npm test, mobile checks).
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety_boundaries
+    attributes:
+      label: Safety and contract boundaries touched
+      options:
+        - label: Touches PostgreSQL migrations (`platform/neo-api/db/migrations/`)
+          required: false
+        - label: Touches identity, auth, consent, privacy/erasure, or secrets
+          required: false
+        - label: Touches money, ledger, payments, refunds, payouts, or external provider callbacks
+          required: false
+        - label: Touches public claims (`docs/NEO_OUTCOME_MESSAGING.md`), OpenAPI, or capability status
+          required: false

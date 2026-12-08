@@ -2,14 +2,28 @@
 
 ## Backend (port 9090)
 
-Run from `platform/neo-api`. The database is PostgreSQL on `127.0.0.1:5549`
-(user `neo`, password `neo`). `neo_homes_mobile_dev` holds the canonical local records;
-`neo_test` holds disposable per-run test schemas.
+Run from `platform/neo-api`. Neo uses PostgreSQL 17 locally (user `neo`, password `neo`):
+
+- **Default Docker container (`127.0.0.1:5432`):** `npm run db:start` starts `neo-postgres-test`
+  on `127.0.0.1:5432` with `neo_test` (disposable per-run test schemas) and `neo`. Running
+  `npm test` with `NEO_TEST_POSTGRES_URL` and `POSTGRES_DATABASE_URL` unset uses
+  `postgresql://neo:neo@127.0.0.1:5432/neo_test` (setting either variable overrides that default).
+  Because `npm run db:start` does not create `neo_homes_mobile_dev`, create your local dev database
+  once before running `npm run dev` (or create one per concurrent worktree, e.g., `neo_dev_0090`,
+  and point `DATABASE_URL` at it):
+  ```bash
+  docker exec neo-postgres-test createdb -U neo neo_homes_mobile_dev
+  ```
+- **Custom local PostgreSQL port (for example `127.0.0.1:5549`):** When running a separate host
+  PostgreSQL instance holding `neo_homes_mobile_dev` and `neo_test`, override `DATABASE_URL` (for
+  the dev server) and `NEO_TEST_POSTGRES_URL` (for tests) explicitly (e.g.,
+  `POSTGRES_PORT=5549` below).
 
 ```bash
 cd platform/neo-api
+POSTGRES_PORT=${POSTGRES_PORT:-5432} # set to 5549 if using a local Postgres instance on 5549
 APP_ENV=local PROCESS_ROLE=web PORT=9090 HOST=127.0.0.1 \
-DATABASE_URL=postgresql://neo:neo@127.0.0.1:5549/neo_homes_mobile_dev \
+DATABASE_URL="postgresql://neo:neo@127.0.0.1:${POSTGRES_PORT}/neo_homes_mobile_dev" \
 MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
 MOCK_IDENTITY_PROVIDER=true MOCK_LOGISTICS_PROVIDER=true \
 HOMES_ENABLED=true HOMES_SUPPLY_ENABLED=true HOMES_DEMAND_ENABLED=true \
@@ -62,5 +76,10 @@ Then refresh the checkout screen in the app and tap Activate.
 - Migrations run automatically at server start and live in `platform/neo-api/db/migrations`.
 - `100_homes_alert_priority.sql` adds `outbox_commands.priority` (default 100) so a paid
   priority-10 alert can be claimed before standard work.
+- `npm run db:start` and `npm test` default to Docker container `neo-postgres-test` on
+  `127.0.0.1:5432/neo_test`. Override `NEO_TEST_POSTGRES_URL` when targeting a custom local port
+  (such as `127.0.0.1:5549/neo_test`) or a dedicated per-worktree database (`neo_test_<issue>`).
 - Test runs create a fresh `neo_test_<uuid>` schema per database handle and never write to
   `neo_homes_mobile_dev`.
+- For concurrent worktrees (unique `NEO_TEST_POSTGRES_URL`, HTTP `PORT`, and Expo Metro `--port`),
+  follow [the engineering workflow](ENGINEERING_WORKFLOW.md).

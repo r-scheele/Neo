@@ -32,6 +32,12 @@ without it the app truthfully reports that checkout is not open and no money mov
 cd platform/neo-api
 npm run dev
 npm run typecheck
+npm run docs:check
+
+# Default test run starts Docker neo-postgres-test on 127.0.0.1:5432/neo_test
+npm test
+
+# Override when using a custom local Postgres port (e.g. 5549) or per-worktree isolated DB
 NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test npm test
 
 # app (Metro 8090)
@@ -47,6 +53,9 @@ Workspace shortcuts: `npm run dev:api`, `npm run dev:mobile`, `npm run typecheck
 
 ## Rules that still hold
 
+- Follow [`docs/ENGINEERING_WORKFLOW.md`](docs/ENGINEERING_WORKFLOW.md) for Definition of Ready/Done,
+  proportional paths, risk-scaled independent review, branch/commit/PR naming, multi-agent worktree
+  DB/port isolation, dependency pinning, and handoff reporting.
 - Server resolves identity and ownership; a client-supplied participant id never establishes it.
 - Prices, fees and availability come from records; the app never invents an offer, a price or a
   benefit. Pass benefits are described by the backend and enforced by the owning Homes services
@@ -57,10 +66,12 @@ Workspace shortcuts: `npm run dev:api`, `npm run dev:mobile`, `npm run typecheck
 - Notifications and payments are idempotent; provider callbacks are signature-verified before any write.
 - No secret in the app bundle. Keep values out of `EXPO_PUBLIC_*`, `.env` files are gitignored.
 - Migrations are additive and numbered; the canonical identity/data model is not duplicated.
-- Do not commit, push, deploy, charge money, send real WhatsApp messages or dispatch a real inspector
-  as part of local development.
-- Report with **Done / Verified / You need to / Test it yourself / Notes**; never mark a check ✅
-  without having run it.
+- Never commit, push, open/ready/merge a PR, deploy, charge money, send real WhatsApp messages, or
+  dispatch a real inspector without separate explicit human authorization in the calling session.
+  Never include assistant attribution lines or AI co-author trailers in commits, PRs, or issues.
+- Report with **Done / Verified / You need to / Test it yourself / Notes** (plus **Not Verified**,
+  **Independent Review**, **Model Routing**, and **Git State** per `docs/ENGINEERING_WORKFLOW.md`);
+  never mark a check ✅ without having run it.
 
 ## Where the evidence lives
 
