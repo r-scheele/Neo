@@ -180,7 +180,8 @@ test("Homes device notifications deduplicate, follow the opt out, and need match
   } finally { await db.close(); }
 });
 
-test("Homes push payloads carry no private data and a failed delivery is retried", async () => {
+test("Homes push payloads carry no private data and a failed delivery is retried", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
   const db = openTestDatabase();
   await runMigrations(db);
   try {
@@ -672,7 +673,8 @@ test("queued alerts recheck consent, pause, expiry and kind opt-out before devic
   } finally { await db.close(); }
 });
 
-test("concurrent delivery and partial retry send once per successful device", async () => {
+test("concurrent delivery and partial retry send once per successful device", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
   const db=openTestDatabase(); await runMigrations(db);
   try {
     const participant=await seedParticipant(db,"+2348000000965");
@@ -708,7 +710,8 @@ test("notification options and validation follow the owning database constraint"
   } finally {await db.close();}
 });
 
-test("canonical match, interest and mutual-consent events populate only their participant inboxes", async()=>{
+test("canonical match, interest and mutual-consent events populate only their participant inboxes", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
   const db=openTestDatabase();await runMigrations(db);
   try {
     const { evaluateHomesListingMatches, stageHomesInterest, confirmHomesInterest, stageHomesListerConsent, confirmHomesListerConsent } = await import("../src/homes/homes-matching");
