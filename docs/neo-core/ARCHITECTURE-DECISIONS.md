@@ -237,3 +237,24 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
   enforce returned scope/capabilities. Issuance currently uses the workspace-admin
   permission until application-specific permission names arrive. Raw tokens are never
   logged, stored or reused as database identifiers.
+
+
+## ADR-NC-016 — Immutable workspace audit events and explicit data classification
+
+- **Status:** Accepted
+- **Context:** New Neo Core workspace/membership/public-token actions need a
+  tenant-scoped immutable audit trail with correlation and tamper evidence, plus
+  explicit privacy classification and retention/deletion boundaries for new tables
+  (#138). Legacy audit_logs are mutable and unclassified.
+- **Decision:** Each consequential Neo Core action appends a digest-chained event to
+  `neo_workspace_audit_events` inside the same transaction as its state change; Postgres
+  triggers reject UPDATE/DELETE. Metadata is bounded and redacts sensitive keys
+  (tokens/secrets/phones/emails); reads require `workspace.view_audit` through the #136
+  tenant context and are workspace-scoped; chain verification detects tampering. A
+  versioned code registry classifies every new `neo_*` table with category, sensitive
+  fields, retention, deletion method and legal-hold support, enforced by a migration
+  coverage ratchet test.
+- **Consequences:** PII must stay out of audit metadata because historical events are
+  immutable; privacy erasure/pseudonymization for new tables is declared in the registry
+  and completed with #105. Legacy `audit_logs` remain during transition; future
+  application/payment/document producers must use the same helper/service.

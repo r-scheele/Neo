@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import { seedNeoWorkspaceMembership } from "./membership";
+import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
 export const NEO_WORKSPACE_ENVIRONMENTS = ["local", "test", "staging", "production"] as const;
 export type NeoWorkspaceEnvironment = (typeof NEO_WORKSPACE_ENVIRONMENTS)[number];
@@ -146,6 +147,11 @@ export async function createNeoWorkspace(db: AppDatabase, input: CreateNeoWorksp
         before: null,
         after: record,
       });
+      await recordNeoWorkspaceAuditEvent(transaction, {
+        workspaceId: id, actor: { type: "user", userId: actorUserId }, action: NEO_WORKSPACE_ACTIONS.created,
+        subjectType: NEO_WORKSPACE_ENTITY_TYPE, subjectId: id, correlationId: `workspace:${id}:created`,
+        metadata: { after: record }, now,
+      });
       return record;
     });
   } catch (error) {
@@ -204,6 +210,11 @@ export async function archiveNeoWorkspace(db: AppDatabase, input: NeoWorkspaceAc
       entityId: workspaceId,
       before,
       after: updated,
+    });
+    await recordNeoWorkspaceAuditEvent(transaction, {
+      workspaceId, actor: { type: "user", userId: actorUserId }, action: NEO_WORKSPACE_ACTIONS.archived,
+      subjectType: NEO_WORKSPACE_ENTITY_TYPE, subjectId: workspaceId, correlationId: `workspace:${workspaceId}:archived`,
+      metadata: { before, after: updated }, now,
     });
     return updated;
   });
