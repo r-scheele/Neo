@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-15T16:59:12.982Z",
+  "generatedAt": "2026-12-15T17:40:06.297Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -1928,7 +1928,7 @@
         "F5-S5/F6/F7 low: concurrent double-enqueue inherited queue gap, Map/Set/Date JSON-only overclaim, provenance linkage note"
       ],
       "externalBlockers": [],
-      "nextAction": "PR #181 CI and merge to programme/neo-core; close issue with review evidence."
+      "nextAction": "PR #181 CI and merge to programme/neo-core; issue closed after integration."
     },
     {
       "programmeId": "NC-137",
@@ -1939,7 +1939,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -1954,18 +1954,30 @@
       "branch": "ab/feat-0137-public-access",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0137-public-access",
       "baseCommit": "c85de3cdeef5d1d7ac8e5c4ee827bfa646d03c41",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "6b627c14feb09bb3e41493b4e82786b945a8ce36",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/182",
       "acceptanceCriteria": [
         "Expired, revoked, tampered and cross-programme tokens fail closed without revealing record existence.",
         "A valid token permits only its bound operation and only the minimum projection.",
         "Tests cover token replay, scope widening attempts, enumeration and rate limiting.",
         "Token issuance/revocation is audited and documented for operators."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-137/round-1/candidate.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-137/round-1/review.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-137/round-1/specialist.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-137/round-1/full_test.json"
+      ],
+      "reviewFindings": [
+        "F1 low: rate-limit bucket keys not rule-namespaced",
+        "F2 low: resolve lacks strict unknown-key validation",
+        "F3 low: expired status unused; expiry enforced via expires_at",
+        "F4 low: internal user ids returned on unauthenticated resolution",
+        "F5 low: retryAfterSeconds discarded on rate_limited",
+        "F6 low: resolve does not re-check archived workspace"
+      ],
       "externalBlockers": [],
-      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
+      "nextAction": "PR #182 CI (stacked on #181) and merge to programme/neo-core; close issue with evidence."
     },
     {
       "programmeId": "NC-138",
@@ -1976,7 +1988,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P1",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "security",
@@ -1990,9 +2002,9 @@
         134,
         135
       ],
-      "branch": null,
-      "worktree": null,
-      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "branch": "ab/feat-0138-workspace-audit",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0138-workspace-audit",
+      "baseCommit": "6b627c14feb09bb3e41493b4e82786b945a8ce36",
       "implementationCommit": null,
       "pullRequest": null,
       "acceptanceCriteria": [
@@ -2004,7 +2016,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
     },
     {
       "programmeId": "NC-139",

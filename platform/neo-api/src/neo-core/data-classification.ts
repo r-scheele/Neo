@@ -1,0 +1,89 @@
+export const NEO_CORE_DATA_CLASSIFICATION_VERSION = "neo-core-data-classification-v1" as const;
+
+export type NeoCoreDataRetention = {
+  kind: "while_active" | "fixed_days" | "legal_hold";
+  days?: number;
+  note: string;
+};
+
+export type NeoCoreDataDeletion = {
+  method: "cascade_on_workspace_delete" | "revoke_and_expire" | "immutable_audit_minimize";
+  note: string;
+};
+
+export type NeoCoreTableClassification = {
+  table: string;
+  category: "workspace_metadata" | "membership" | "invitation" | "public_access" | "audit";
+  privacySensitiveFields: string[];
+  retention: NeoCoreDataRetention;
+  deletion: NeoCoreDataDeletion;
+  legalHold: "supported" | "not_applicable";
+};
+
+export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
+  {
+    table: "neo_workspaces",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["address", "city", "region"],
+    retention: { kind: "while_active", note: "Retained while the workspace is active or archived for operational recovery; erasure follows #105/#138." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Workspace deletion cascades to new Neo Core child tables except immutable audit events, which restrict workspace deletion until an explicit erasure policy (#105) is applied; Commerce/Homes legacy tables are outside this graph." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_workspace_roles",
+    category: "workspace_metadata",
+    privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "Role templates remain while workspace exists." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with workspace deletion." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_workspace_members",
+    category: "membership",
+    privacySensitiveFields: ["user_id", "invited_by_user_id"],
+    retention: { kind: "while_active", note: "Membership history is retained while workspace exists; revoked rows are retained for audit until erasure." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with workspace deletion; participant erasure must pseudonymize or remove membership per #105." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_workspace_member_scopes",
+    category: "membership",
+    privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "Scopes follow member lifecycle." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with member/workspace deletion." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_workspace_invitations",
+    category: "invitation",
+    privacySensitiveFields: ["invited_phone_number", "accepted_by_user_id"],
+    retention: { kind: "fixed_days", days: 90, note: "Pending invitations expire; accepted/revoked invitation evidence is retained for up to 90 days unless a legal hold applies." },
+    deletion: { method: "revoke_and_expire", note: "Tokens are hashed only; phone/status rows expire and are removed by retention/erasure workflows." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_public_access_tokens",
+    category: "public_access",
+    privacySensitiveFields: ["created_by_user_id", "revoked_by_user_id"],
+    retention: { kind: "fixed_days", days: 90, note: "Revoked/expired tokens are retained for 90 days of audit evidence; active tokens expire within 90 days." },
+    deletion: { method: "revoke_and_expire", note: "Raw tokens are never stored; token hashes are revoked/expired and removed by retention/erasure workflows." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_workspace_audit_events",
+    category: "audit",
+    privacySensitiveFields: ["actor_user_id"],
+    retention: { kind: "legal_hold", note: "Audit events are immutable and sequence-ordered while retained; metadata redacts tokens/secrets/phones/emails/address/city/region and retention follows legal hold policy." },
+    deletion: { method: "immutable_audit_minimize", note: "PII is excluded from metadata; pseudonymous actor references follow #105 erasure policy without mutating historical events." },
+    legalHold: "supported",
+  },
+];
+
+export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {
+  const registered = new Set(NEO_CORE_DATA_CLASSIFICATION.map((entry) => entry.table));
+  const missing = tables.filter((table) => !registered.has(table));
+  const extra = [...registered].filter((table) => !tables.includes(table));
+  if (missing.length > 0 || extra.length > 0) {
+    throw new Error(`Neo Core data classification mismatch. Missing: ${missing.join(", ") || "none"}. Extra: ${extra.join(", ") || "none"}.`);
+  }
+}

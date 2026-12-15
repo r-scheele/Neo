@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
-import { insertAuditLogAsync } from "../shared/audit";
+import { insertNeoCoreAuditLog } from "./workspace-audit";
 import type { AppDatabase } from "../shared/db";
 import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
 import {
@@ -78,7 +78,7 @@ export async function issueNeoPublicAccessToken(db: AppDatabase, input: {
       [id, context.workspaceId, tokenHash, scopeType, scopeRef, JSON.stringify(capabilities), label ?? null, expiresAt, maxUses ?? null, context.actorUserId, now],
     );
     const record = mapTokenRow((await loadTokenRow(transaction, context.workspaceId, id))!);
-    await insertAuditLogAsync(transaction, {
+    await insertNeoCoreAuditLog(transaction, context.workspaceId, {
       actor: { actorType: "user", actorId: context.actorUserId },
       action: NEO_PUBLIC_ACCESS_ACTIONS.issued,
       entityType: NEO_PUBLIC_ACCESS_ENTITY_TYPE,
@@ -119,7 +119,7 @@ export async function revokeNeoPublicAccessToken(db: AppDatabase, input: { actor
       [context.actorUserId, now, context.workspaceId, tokenId],
     );
     const updated = mapTokenRow((await loadTokenRow(transaction, context.workspaceId, tokenId))!);
-    await insertAuditLogAsync(transaction, {
+    await insertNeoCoreAuditLog(transaction, context.workspaceId, {
       actor: { actorType: "user", actorId: context.actorUserId },
       action: NEO_PUBLIC_ACCESS_ACTIONS.revoked,
       entityType: NEO_PUBLIC_ACCESS_ENTITY_TYPE,

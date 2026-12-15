@@ -7,11 +7,11 @@ programme IDs to real issue URLs, dependencies, status and evidence.
 ## Current checkpoint
 
 - **Programme master:** [#128](https://github.com/r-scheele/Neo/issues/128)
-- **Active issue:** [#137](https://github.com/r-scheele/Neo/issues/137)
-- **Branch:** `ab/feat-0137-public-access`
-- **Worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0137-public-access`
-- **Base commit:** `c85de3cdeef5d1d7ac8e5c4ee827bfa646d03c41` (issue #136 tenant-isolation commit; PR
-  [#181](https://github.com/r-scheele/Neo/pull/181) pending integration into `programme/neo-core`)
+- **Active issue:** [#138](https://github.com/r-scheele/Neo/issues/138)
+- **Branch:** `ab/feat-0138-workspace-audit`
+- **Worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0138-workspace-audit`
+- **Base commit:** `6b627c14feb09bb3e41493b4e82786b945a8ce36` (issue #137 public-tokens commit; PR
+  [#182](https://github.com/r-scheele/Neo/pull/182) pending integration into `programme/neo-core`)
 - **Programme integration branch:** `programme/neo-core` (remote). Target issue PRs at
   it. Do **not** push programme work to `main`: a `main` push triggers the protected
   production auto-deploy workflow. Final integration to `main` remains a reviewable
@@ -29,7 +29,7 @@ programme IDs to real issue URLs, dependencies, status and evidence.
    issue and the programme integration branch/PR state. Do not recreate existing
    issues; the manifest is idempotent by issue number/title.
 3. Check the worktree and branch:
-   `git -C /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0137-public-access status --short --branch`.
+   `git -C /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0138-workspace-audit status --short --branch`.
 4. If raw evidence is missing, the copied baseline directory is
    `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/` (with
    `baseline/full-test.log`, `env.log`, `typecheck.log`, `docs.log`, `audit.log`,
@@ -47,8 +47,8 @@ Use Node 24 and an isolated PostgreSQL 17 database:
 ```sh
 export PATH=/Users/Abdul/.local/share/mise/installs/node/24.16.0/bin:$PATH
 export npm_config_cache=/tmp/neo-npm-cache
-cd /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0137-public-access/platform/neo-api
-export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0137
+cd /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0138-workspace-audit/platform/neo-api
+export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0138
 
 # One-time database container if absent:
 # docker run -d --name neo-postgres-core-test --restart unless-stopped \
@@ -95,12 +95,14 @@ deterministic execution; workspace ID is the tenant key for new Neo Core data
 
 ## Next dependency-ready work
 
-Active: [#137](https://github.com/r-scheele/Neo/issues/137) secure public access tokens
-(migration 119, `src/neo-core/public-access.ts`, focused tests, ADR-NC-015, spec/plan).
+Active: [#138](https://github.com/r-scheele/Neo/issues/138) immutable workspace audit,
+redaction and privacy/retention classification (migration 120,
+`src/neo-core/workspace-audit.ts`, `src/neo-core/data-classification.ts`, tests,
+ADR-NC-016, spec/plan).
 
-After #137: [#138](https://github.com/r-scheele/Neo/issues/138) workspace audit/retention
-and [#139](https://github.com/r-scheele/Neo/issues/139) application definition
-schema/compiler. The full order is in [EXECUTION-ORDER.md](EXECUTION-ORDER.md).
+After #138: [#139](https://github.com/r-scheele/Neo/issues/139) application definition
+schema/compiler and [#140](https://github.com/r-scheele/Neo/issues/140) definition
+lifecycle. The full order is in [EXECUTION-ORDER.md](EXECUTION-ORDER.md).
 
 ## Evidence and reporting rules
 

@@ -131,10 +131,17 @@ real payment, production deployment or production database was used.
   scopes/capabilities, expiry, optional max uses/redeem, idempotent revocation, generic
   fail-closed resolution, optional shared-bucket rate limiting and redacted issuance/
   revocation audit evidence. Future registration/status/document pages (#147/#148)
-  consume this service; extended audit/retention (#138) remains deferred.
-- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0137-public-access`
-  on branch `ab/feat-0137-public-access`; isolated test database
-  `neo_test_0137` on port `5549`.
+  consume this service.
+- Issue [#138](https://github.com/r-scheele/Neo/issues/138) adds immutable workspace
+  audit events in migration `120_neo_workspace_audit.sql` and
+  `platform/neo-api/src/neo-core/workspace-audit.ts` (digest chain, Postgres immutability
+  trigger, bounded/redacted metadata, advisory-serialized append, permission-checked
+  own-tenant reads and chain verification), legacy+immutable audit appends from
+  workspace/membership/public-token actions, and `src/neo-core/data-classification.ts`
+  with a migration coverage ratchet for every new `neo_*` table.
+- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0138-workspace-audit`
+  on branch `ab/feat-0138-workspace-audit`; isolated test database
+  `neo_test_0138` on port `5549`.
 
 ## Known boundaries and external gates
 

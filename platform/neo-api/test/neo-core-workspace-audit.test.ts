@@ -1,0 +1,288 @@
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import test from "node:test";
+
+import { createUser } from "../src/commerce/commerce";
+import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { createNeoWorkspace } from "../src/neo-core/workspaces";
+import {
+  assertNeoCoreDataClassificationCovers,
+  NEO_CORE_DATA_CLASSIFICATION,
+} from "../src/neo-core/data-classification";
+import {
+  acceptNeoWorkspaceInvitation,
+  createNeoWorkspaceInvitation,
+  createNeoWorkspaceRole,
+  NEO_MEMBERSHIP_ACTIONS,
+} from "../src/neo-core/membership";
+import {
+  issueNeoPublicAccessToken,
+  NEO_PUBLIC_ACCESS_ACTIONS,
+  revokeNeoPublicAccessToken,
+} from "../src/neo-core/public-access";
+import {
+  listNeoWorkspaceAuditEvents,
+  NeoWorkspaceAuditError,
+  recordNeoWorkspaceAuditEvent,
+  verifyNeoWorkspaceAuditChain,
+} from "../src/neo-core/workspace-audit";
+
+const NOW = "2026-12-15T10:00:00.000Z";
+
+async function ownerAndWorkspace(db: AppDatabase, phoneNumber: string, name: string, extras: { address?: string; city?: string; region?: string } = {}) {
+  const user = await createUser(db, { phoneNumber, name, roles: ["merchant_owner"] });
+  const workspace = await createNeoWorkspace(db, { actorUserId: user.id, name, environment: "test", now: NOW, ...extras });
+  return { user, workspace };
+}
+
+function expectsCode(code: string) {
+  return (error: unknown) => error instanceof NeoWorkspaceAuditError && error.code === code;
+}
+
+test("workspace audit events are immutable, digest-chained, correlated and redacted", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const { user: owner, workspace } = await ownerAndWorkspace(db, "+2348013800001", "Audit Owner", {
+      address: "14 Independence Avenue, Victoria Island",
+      city: "Lagos",
+      region: "Lagos State",
+    });
+    const baseline = await listNeoWorkspaceAuditEvents(db, { actorUserId: owner.id, workspaceId: workspace.id });
+    assert.equal(baseline.length, 1);
+    assert.equal(baseline[0]?.action, "neo.workspace.created");
+    assert.equal(baseline[0]?.subjectId, workspace.id);
+    assert.equal(baseline[0]?.sequenceNumber, 1);
+    const baselineText = JSON.stringify(baseline[0]);
+    assert.equal(baselineText.includes("14 Independence Avenue"), false);
+    assert.equal(baselineText.includes("Victoria Island"), false);
+    assert.equal(baselineText.includes("Lagos State"), false);
+    assert.equal(baselineText.includes("[REDACTED]"), true);
+    const first = await recordNeoWorkspaceAuditEvent(db, {
+      workspaceId: workspace.id,
+      actor: { type: "user", userId: owner.id },
+      action: "workspace.test.created",
+      subjectType: "workspace",
+      subjectId: workspace.id,
+      correlationId: "corr-1",
+      metadata: { name: "Audit Owner", token: "raw-secret-token", phoneNumber: "+2348013800001", nested: { email: "owner@example.test" } },
+      now: "2026-12-15T10:00:00.000Z",
+    });
+    assert.equal(first.workspaceId, workspace.id);
+    assert.equal(first.actorType, "user");
+    assert.equal(first.actorUserId, owner.id);
+    assert.equal(first.action, "workspace.test.created");
+    assert.equal(first.subjectType, "workspace");
+    assert.equal(first.subjectId, workspace.id);
+    assert.equal(first.correlationId, "corr-1");
+    assert.equal(first.previousDigest, baseline[0]?.digestSha256);
+    assert.equal(first.digestSha256.length, 64);
+    assert.equal(first.metadata.token, "[REDACTED]");
+    assert.equal(first.metadata.phoneNumber, "[REDACTED]");
+    assert.deepEqual(first.metadata.nested, { email: "[REDACTED]" });
+    assert.equal(JSON.stringify(first.metadata).includes("raw-secret-token"), false);
+    assert.equal(JSON.stringify(first.metadata).includes("+2348013800001"), false);
+
+    const second = await recordNeoWorkspaceAuditEvent(db, {
+      workspaceId: workspace.id,
+      actor: { type: "user", userId: owner.id },
+      action: "workspace.test.updated",
+      subjectType: "workspace",
+      subjectId: workspace.id,
+      correlationId: "corr-2",
+      metadata: { status: "active" },
+      now: "2026-12-15T10:01:00.000Z",
+    });
+    assert.equal(second.previousDigest, first.digestSha256);
+    assert.notEqual(second.digestSha256, first.digestSha256);
+
+    const listed = await listNeoWorkspaceAuditEvents(db, { actorUserId: owner.id, workspaceId: workspace.id });
+    assert.deepEqual(listed.map((event) => event.id), [second.id, first.id, baseline[0]!.id]);
+    const verified = await verifyNeoWorkspaceAuditChain(db, { actorUserId: owner.id, workspaceId: workspace.id });
+    assert.deepEqual(verified, { valid: true, count: 3, lastDigest: second.digestSha256 });
+
+    const outOfOrderTimestamp = await recordNeoWorkspaceAuditEvent(db, {
+      workspaceId: workspace.id,
+      actor: { type: "user", userId: owner.id },
+      action: "workspace.test.out_of_order",
+      subjectType: "workspace",
+      subjectId: workspace.id,
+      correlationId: "corr-3",
+      metadata: { status: "active" },
+      now: "2026-12-15T09:00:00.000Z",
+    });
+    assert.equal(outOfOrderTimestamp.sequenceNumber, 4);
+    assert.equal(outOfOrderTimestamp.previousDigest, second.digestSha256);
+    const listedSequenceOrder = await listNeoWorkspaceAuditEvents(db, { actorUserId: owner.id, workspaceId: workspace.id });
+    assert.deepEqual(listedSequenceOrder.map((event) => event.id), [outOfOrderTimestamp.id, second.id, first.id, baseline[0]!.id]);
+    const verifiedOutOfOrder = await verifyNeoWorkspaceAuditChain(db, { actorUserId: owner.id, workspaceId: workspace.id });
+    assert.deepEqual(verifiedOutOfOrder, { valid: true, count: 4, lastDigest: outOfOrderTimestamp.digestSha256 });
+
+    await assert.rejects(
+      () => db.execute("UPDATE neo_workspace_audit_events SET action = 'tampered' WHERE id = $1", [first.id]),
+      /immutable/,
+    );
+    await assert.rejects(
+      () => db.execute("DELETE FROM neo_workspace_audit_events WHERE id = $1", [first.id]),
+      /immutable/,
+    );
+    await assert.rejects(
+      () => db.execute("TRUNCATE neo_workspace_audit_events"),
+      /immutable/,
+    );
+    await db.execute(
+      `INSERT INTO neo_workspace_audit_events (
+        id, workspace_id, sequence_number, actor_type, actor_user_id, action, subject_type, subject_id, correlation_id,
+        metadata_json, previous_digest, digest_sha256, created_at
+      ) VALUES ('forged-event', $1, 5, 'system', NULL, 'forged', 'workspace', $1, 'corr-forged', '{}', $2, $3, $4)`,
+      [workspace.id, outOfOrderTimestamp.digestSha256, "0".repeat(64), "2026-12-15T08:00:00.000Z"],
+    );
+    const broken = await verifyNeoWorkspaceAuditChain(db, { actorUserId: owner.id, workspaceId: workspace.id });
+    assert.equal(broken.valid, false);
+    assert.equal(broken.count, 5);
+    assert.equal(broken.brokenAt, "forged-event");
+
+    await assert.rejects(
+      () => recordNeoWorkspaceAuditEvent(db, { workspaceId: workspace.id, actor: { type: "system" }, action: "test", subjectType: "workspace", subjectId: workspace.id, metadata: { tooLong: "x".repeat(501) } }),
+      expectsCode("invalid_payload"),
+    );
+    let deep: Record<string, unknown> = { leaf: "value" };
+    for (let index = 0; index < 8; index += 1) deep = { nested: deep };
+    await assert.rejects(
+      () => recordNeoWorkspaceAuditEvent(db, { workspaceId: workspace.id, actor: { type: "system" }, action: "test", subjectType: "workspace", subjectId: workspace.id, metadata: deep }),
+      expectsCode("invalid_payload"),
+    );
+  } finally {
+    await db.close();
+  }
+});
+
+test("workspace audit reads are workspace-scoped and permission-checked", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const alpha = await ownerAndWorkspace(db, "+2348013800002", "Alpha");
+    const beta = await ownerAndWorkspace(db, "+2348013800003", "Beta");
+    await recordNeoWorkspaceAuditEvent(db, {
+      workspaceId: alpha.workspace.id, actor: { type: "user", userId: alpha.user.id },
+      action: "alpha.action", subjectType: "workspace", subjectId: alpha.workspace.id, now: "2026-12-15T10:01:00.000Z",
+    });
+    await recordNeoWorkspaceAuditEvent(db, {
+      workspaceId: beta.workspace.id, actor: { type: "user", userId: beta.user.id },
+      action: "beta.action", subjectType: "workspace", subjectId: beta.workspace.id, now: "2026-12-15T10:01:00.000Z",
+    });
+    assert.deepEqual((await listNeoWorkspaceAuditEvents(db, { actorUserId: alpha.user.id, workspaceId: alpha.workspace.id })).map((event) => event.action), ["alpha.action", "neo.workspace.created"]);
+    assert.deepEqual((await listNeoWorkspaceAuditEvents(db, { actorUserId: beta.user.id, workspaceId: beta.workspace.id })).map((event) => event.action), ["beta.action", "neo.workspace.created"]);
+    await assert.rejects(
+      () => listNeoWorkspaceAuditEvents(db, { actorUserId: alpha.user.id, workspaceId: beta.workspace.id }),
+      expectsCode("forbidden"),
+    );
+    await assert.rejects(
+      () => verifyNeoWorkspaceAuditChain(db, { actorUserId: beta.user.id, workspaceId: alpha.workspace.id }),
+      expectsCode("forbidden"),
+    );
+    await assert.rejects(
+      () => listNeoWorkspaceAuditEvents(db, { actorUserId: alpha.user.id, workspaceId: alpha.workspace.id, limit: 101 }),
+      expectsCode("invalid_input"),
+    );
+  } finally {
+    await db.close();
+  }
+});
+
+test("classification registry covers every Neo Core table and declares privacy/retention rules", async () => {
+  const migrationsDir = resolve(import.meta.dirname, "../db/migrations");
+  const tables = new Set<string>();
+  for (const file of readdirSync(migrationsDir).filter((name) => name.endsWith(".sql"))) {
+    const sql = readFileSync(join(migrationsDir, file), "utf8");
+    for (const match of sql.matchAll(/CREATE TABLE\s+(neo_[a-z0-9_]+)/gi)) tables.add(match[1]!.toLowerCase());
+  }
+  assert.ok(tables.size >= 7);
+  assert.doesNotThrow(() => assertNeoCoreDataClassificationCovers([...tables].sort()));
+  for (const entry of NEO_CORE_DATA_CLASSIFICATION) {
+    assert.ok(entry.category.length > 0);
+    assert.ok(entry.retention.note.length > 0);
+    assert.ok(entry.deletion.note.length > 0);
+    assert.ok(entry.legalHold === "supported" || entry.legalHold === "not_applicable");
+    assert.ok(Array.isArray(entry.privacySensitiveFields));
+  }
+  assert.throws(() => assertNeoCoreDataClassificationCovers([...tables, "neo_unclassified_table"]));
+});
+
+test("integrated workspace, membership and public-token mutations append immutable correlated events", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const { user: owner, workspace } = await ownerAndWorkspace(db, "+2348013800010", "Integrated Owner");
+    const invited = await createUser(db, { phoneNumber: "+2348013800011", name: "Integrated Invitee", roles: ["buyer"] });
+    const role = await createNeoWorkspaceRole(db, {
+      actorUserId: owner.id, workspaceId: workspace.id, key: "audit_helper", name: "Audit helper",
+      permissions: ["workspace.read", "programme.read"], now: NOW,
+    });
+    assert.equal(role.key, "audit_helper");
+    const { token: inviteToken } = await createNeoWorkspaceInvitation(db, {
+      actorUserId: owner.id, workspaceId: workspace.id, invitedPhoneNumber: "+2348013800011",
+      roleKey: "reviewer", expiresAt: "2026-12-16T10:00:00.000Z", now: NOW,
+    });
+    await acceptNeoWorkspaceInvitation(db, { actorUserId: invited.id, token: inviteToken, now: "2026-12-15T10:02:00.000Z" });
+    const { record: publicToken, token: rawPublicToken } = await issueNeoPublicAccessToken(db, {
+      actorUserId: owner.id, workspaceId: workspace.id, scopeType: "programme", scopeRef: "programme-audit",
+      capabilities: ["record.read"], label: "Audit link", expiresAt: "2026-12-16T10:00:00.000Z", now: NOW,
+    });
+    await revokeNeoPublicAccessToken(db, { actorUserId: owner.id, workspaceId: workspace.id, tokenId: publicToken.id, now: "2026-12-15T10:03:00.000Z" });
+
+    const events = await listNeoWorkspaceAuditEvents(db, { actorUserId: owner.id, workspaceId: workspace.id, limit: 100 });
+    const actions = new Set(events.map((event) => event.action));
+    for (const expected of [
+      "neo.workspace.created",
+      NEO_MEMBERSHIP_ACTIONS.roleCreated,
+      NEO_MEMBERSHIP_ACTIONS.invitationCreated,
+      NEO_MEMBERSHIP_ACTIONS.invitationAccepted,
+      NEO_MEMBERSHIP_ACTIONS.memberAdded,
+      NEO_PUBLIC_ACCESS_ACTIONS.issued,
+      NEO_PUBLIC_ACCESS_ACTIONS.revoked,
+    ]) assert.ok(actions.has(expected), `missing ${expected}`);
+    const verified = await verifyNeoWorkspaceAuditChain(db, { actorUserId: owner.id, workspaceId: workspace.id });
+    assert.equal(verified.valid, true);
+    assert.equal(verified.count, events.length);
+    const serialized = JSON.stringify(events);
+    assert.equal(serialized.includes(rawPublicToken), false);
+    assert.equal(serialized.includes(inviteToken), false);
+    assert.equal(serialized.includes("+2348013800011"), false);
+  } finally {
+    await db.close();
+  }
+});
+
+test("immutable audit insertion failure rolls back workspace creation atomically", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const user = await createUser(db, { phoneNumber: "+2348013800020", name: "Rollback Owner", roles: ["merchant_owner"] });
+    let failingDb: AppDatabase;
+    failingDb = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property === "execute") {
+          return async (sql: string, params?: unknown[]) => {
+            if (sql.includes("INSERT INTO neo_workspace_audit_events")) throw new Error("injected immutable audit failure");
+            return await target.execute(sql, params);
+          };
+        }
+        if (property === "transaction") {
+          return <T>(action: (transaction: AppDatabase) => Promise<T> | T) => target.transaction(() => action(failingDb));
+        }
+        const value = Reflect.get(target, property, receiver) as unknown;
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await assert.rejects(
+      () => createNeoWorkspace(failingDb, { actorUserId: user.id, name: "Rollback Workspace", environment: "test" }),
+      /injected immutable audit failure/,
+    );
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM neo_workspaces"))?.count, 0);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_type = 'neo_workspace'"))?.count, 0);
+  } finally {
+    await db.close();
+  }
+});

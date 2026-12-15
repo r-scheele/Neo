@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
-import { insertAuditLogAsync } from "../shared/audit";
+import { insertNeoCoreAuditLog } from "./workspace-audit";
 import type { AppDatabase } from "../shared/db";
 
 export const NEO_WORKSPACE_PERMISSIONS = [
@@ -311,7 +311,7 @@ export async function createNeoWorkspaceRole(db: AppDatabase, input: {
         [id, actor.workspaceId, key, name, JSON.stringify(permissions), actor.actorUserId, now],
       );
       const record = mapRoleRow(await loadRoleRow(transaction, actor.workspaceId, id));
-      await insertAuditLogAsync(transaction, {
+      await insertNeoCoreAuditLog(transaction, actor.workspaceId, {
         actor: { actorType: "user", actorId: actor.actorUserId },
         action: NEO_MEMBERSHIP_ACTIONS.roleCreated,
         entityType: NEO_WORKSPACE_ROLE_ENTITY_TYPE,
@@ -350,7 +350,7 @@ export async function updateNeoWorkspaceRole(db: AppDatabase, input: {
       [name, JSON.stringify(permissions), now, actor.workspaceId, roleId],
     );
     const updated = mapRoleRow(await loadRoleRow(transaction, actor.workspaceId, roleId));
-    await insertAuditLogAsync(transaction, {
+    await insertNeoCoreAuditLog(transaction, actor.workspaceId, {
       actor: { actorType: "user", actorId: actor.actorUserId },
       action: NEO_MEMBERSHIP_ACTIONS.roleUpdated,
       entityType: NEO_WORKSPACE_ROLE_ENTITY_TYPE,
@@ -399,7 +399,7 @@ export async function createNeoWorkspaceInvitation(db: AppDatabase, input: {
       [id, actor.workspaceId, invitedPhoneNumber, actor.actorUserId, role.id, JSON.stringify(scopes), tokenHash, expiresAt, now],
     );
     const record = mapInvitationRow(await loadInvitationRow(transaction, actor.workspaceId, id));
-    await insertAuditLogAsync(transaction, {
+    await insertNeoCoreAuditLog(transaction, actor.workspaceId, {
       actor: { actorType: "user", actorId: actor.actorUserId },
       action: NEO_MEMBERSHIP_ACTIONS.invitationCreated,
       entityType: NEO_WORKSPACE_INVITATION_ENTITY_TYPE,
@@ -454,7 +454,7 @@ export async function acceptNeoWorkspaceInvitation(db: AppDatabase, input: {
     );
     const member = await loadMemberRecord(transaction, invitation.workspace_id, memberId);
     const acceptedInvitation = mapInvitationRow(await loadInvitationRow(transaction, invitation.workspace_id, invitation.id));
-    await insertAuditLogAsync(transaction, {
+    await insertNeoCoreAuditLog(transaction, invitation.workspace_id, {
       actor: { actorType: "user", actorId: actorUserId },
       action: NEO_MEMBERSHIP_ACTIONS.invitationAccepted,
       entityType: NEO_WORKSPACE_INVITATION_ENTITY_TYPE,
@@ -462,7 +462,7 @@ export async function acceptNeoWorkspaceInvitation(db: AppDatabase, input: {
       before: invitationAuditSnapshot(mapInvitationRow(invitation)),
       after: invitationAuditSnapshot(acceptedInvitation),
     });
-    await insertAuditLogAsync(transaction, {
+    await insertNeoCoreAuditLog(transaction, invitation.workspace_id, {
       actor: { actorType: "user", actorId: actorUserId },
       action: NEO_MEMBERSHIP_ACTIONS.memberAdded,
       entityType: NEO_WORKSPACE_MEMBER_ENTITY_TYPE,
@@ -497,7 +497,7 @@ export async function revokeNeoWorkspaceInvitation(db: AppDatabase, input: {
       [now, actor.workspaceId, invitationId],
     );
     const updated = mapInvitationRow(await loadInvitationRow(transaction, actor.workspaceId, invitationId));
-    await insertAuditLogAsync(transaction, {
+    await insertNeoCoreAuditLog(transaction, actor.workspaceId, {
       actor: { actorType: "user", actorId: actor.actorUserId },
       action: NEO_MEMBERSHIP_ACTIONS.invitationRevoked,
       entityType: NEO_WORKSPACE_INVITATION_ENTITY_TYPE,
@@ -586,7 +586,7 @@ export async function changeNeoWorkspaceMemberRole(db: AppDatabase, input: {
     );
     if (!updatedRow) throw new NeoMembershipError("not_found", "Member not found.");
     const updated = await mapMemberJoinRow(transaction, updatedRow);
-    await insertAuditLogAsync(transaction, {
+    await insertNeoCoreAuditLog(transaction, actor.workspaceId, {
       actor: { actorType: "user", actorId: actor.actorUserId },
       action: NEO_MEMBERSHIP_ACTIONS.memberRoleChanged,
       entityType: NEO_WORKSPACE_MEMBER_ENTITY_TYPE,
@@ -652,7 +652,7 @@ async function setMemberStatus(db: AppDatabase, input: { actorUserId: string; wo
       : status === "active"
         ? NEO_MEMBERSHIP_ACTIONS.memberReactivated
         : NEO_MEMBERSHIP_ACTIONS.memberRevoked;
-    await insertAuditLogAsync(transaction, {
+    await insertNeoCoreAuditLog(transaction, actor.workspaceId, {
       actor: { actorType: "user", actorId: actor.actorUserId },
       action,
       entityType: NEO_WORKSPACE_MEMBER_ENTITY_TYPE,
