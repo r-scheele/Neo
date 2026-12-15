@@ -220,3 +220,20 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
   client tenant IDs. Archived workspaces reject new tenant operations. Guard modules
   can be reused by #137/#139+ without schema changes; legacy tables remain outside this
   boundary until an explicit migration proves compatibility.
+
+
+## ADR-NC-015 — Public access tokens are hashed, scoped capabilities with fail-closed verification
+
+- **Status:** Accepted
+- **Context:** Registration links, applicant portals and status pages need limited
+  unauthenticated access without exposing raw record IDs or cross-workspace data (#137).
+- **Decision:** Workspace-authorized actors issue high-entropy 256-bit tokens bound to a
+  workspace, scope type/reference and bounded capability subset. Only SHA-256 hashes are
+  stored; raw tokens are returned once. Resolution verifies active status, expiry,
+  optional use limit, workspace/scope/capability match and optional rate limit, and
+  fails closed with one generic message for invalid, expired, revoked, tampered,
+  mismatched or exhausted tokens. Audit snapshots exclude raw tokens and hashes.
+- **Consequences:** Future public pages (#147) must resolve through this service and
+  enforce returned scope/capabilities. Issuance currently uses the workspace-admin
+  permission until application-specific permission names arrive. Raw tokens are never
+  logged, stored or reused as database identifiers.
