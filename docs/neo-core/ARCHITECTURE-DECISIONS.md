@@ -201,3 +201,22 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
   inspecting UI state. Branch/application scope references are validated strings until
   the application engine owns concrete branch/application records. Membership changes
   take effect on the next authorization without cache invalidation.
+
+
+## ADR-NC-014 — One server-resolved tenant context and boundary guards for new Neo Core work
+
+- **Status:** Accepted
+- **Context:** Canonical workspaces (#134), membership/scopes (#135) and public tokens
+  (#137) plus future application workflows need one consistent tenant boundary for
+  requests, jobs, uploads, notifications, payment metadata and exports. A tenant
+  column or service convention alone cannot stop spoofed payload/queue/storage values.
+- **Decision:** New Neo Core operations resolve an immutable tenant context from an
+  authenticated actor, workspace, required permission/scope and active workspace
+  status. Reusable guards validate recursive payloads, storage keys, outbox commands,
+  notification targets and payment metadata against that context and stamp server-owned
+  tenant/workspace values; workspace export requires the audit permission and returns
+  only own-tenant rows. Legacy Commerce/Homes paths retain their existing authorities.
+- **Consequences:** New services/jobs must accept the resolved context rather than raw
+  client tenant IDs. Archived workspaces reject new tenant operations. Guard modules
+  can be reused by #137/#139+ without schema changes; legacy tables remain outside this
+  boundary until an explicit migration proves compatibility.

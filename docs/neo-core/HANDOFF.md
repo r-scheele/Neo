@@ -7,21 +7,19 @@ programme IDs to real issue URLs, dependencies, status and evidence.
 ## Current checkpoint
 
 - **Programme master:** [#128](https://github.com/r-scheele/Neo/issues/128)
-- **Active issue:** [#135](https://github.com/r-scheele/Neo/issues/135)
-- **Branch:** `ab/feat-0135-membership-rbac`
-- **Worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0135-membership-rbac`
-- **Base commit:** `536608798a36ad833cc465d907e2c0b77f2b2d0b` (issue #134 workspace
-  foundation commit; PR [#179](https://github.com/r-scheele/Neo/pull/179) pending
-  integration into `programme/neo-core`)
+- **Active issue:** [#136](https://github.com/r-scheele/Neo/issues/136)
+- **Branch:** `ab/feat-0136-tenant-isolation`
+- **Worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0136-tenant-isolation`
+- **Base commit:** `a9b6d919d45e2d33a1d4f5dc870ea2c31f2b882d` (issue #135 membership/RBAC commit; PR
+  [#180](https://github.com/r-scheele/Neo/pull/180) pending integration into `programme/neo-core`)
 - **Programme integration branch:** `programme/neo-core` (remote). Target issue PRs at
   it. Do **not** push programme work to `main`: a `main` push triggers the protected
   production auto-deploy workflow. Final integration to `main` remains a reviewable
   PR only.
-- **Status:** Milestone 0 and workspace foundation #134 are implemented with reviews
-  passed; #134 is awaiting PR #179 integration. Issue #135 membership/RBAC is active
-  and its implementation/tests/docs are prepared for final checks and review. Tenant
-  enforcement (#136), public tokens (#137) and extended workspace audit/retention
-  (#138) are next.
+- **Status:** Milestone 0, workspace foundation #134 and membership/RBAC #135 are
+  implemented and reviewed; #135 is awaiting PR integration. Issue #136 tenant isolation
+  is active with implementation/tests/docs prepared for final checks and review.
+  Public tokens (#137) and extended workspace audit/retention (#138) are next.
 
 ## Resume steps
 
@@ -31,7 +29,7 @@ programme IDs to real issue URLs, dependencies, status and evidence.
    issue and the programme integration branch/PR state. Do not recreate existing
    issues; the manifest is idempotent by issue number/title.
 3. Check the worktree and branch:
-   `git -C /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0135-membership-rbac status --short --branch`.
+   `git -C /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0136-tenant-isolation status --short --branch`.
 4. If raw evidence is missing, the copied baseline directory is
    `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/` (with
    `baseline/full-test.log`, `env.log`, `typecheck.log`, `docs.log`, `audit.log`,
@@ -49,14 +47,14 @@ Use Node 24 and an isolated PostgreSQL 17 database:
 ```sh
 export PATH=/Users/Abdul/.local/share/mise/installs/node/24.16.0/bin:$PATH
 export npm_config_cache=/tmp/neo-npm-cache
-cd /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0135-membership-rbac/platform/neo-api
-export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0135
+cd /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0136-tenant-isolation/platform/neo-api
+export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0136
 
 # One-time database container if absent:
 # docker run -d --name neo-postgres-core-test --restart unless-stopped \
 #   -e POSTGRES_USER=neo -e POSTGRES_PASSWORD=neo -e POSTGRES_DB=neo_test \
 #   -p 127.0.0.1:5549:5432 postgres:17-alpine
-# PGPASSWORD=neo createdb -h 127.0.0.1 -p 5549 -U neo neo_test_0135
+# PGPASSWORD=neo createdb -h 127.0.0.1 -p 5549 -U neo neo_test_0136
 
 npm run typecheck
 npm run docs:check
@@ -93,16 +91,15 @@ component registry; isolated integration branch; capacity/application/payment fa
 distinct; Platform Core and provider boundaries preserved; affordability through
 deterministic execution; workspace ID is the tenant key for new Neo Core data
 (ADR-NC-012); membership/scoped permissions use one deny-by-default backend authorizer
-(ADR-NC-013).
+(ADR-NC-013); one server-resolved tenant context and boundary guards protect new Neo Core operations (ADR-NC-014).
 
 ## Next dependency-ready work
 
-Active: [#135](https://github.com/r-scheele/Neo/issues/135) membership, invitations and
-scoped RBAC (migration `118_neo_workspace_membership.sql`,
-`src/neo-core/membership.ts`, focused tests, ADR-NC-013, spec/plan under `docs/specs/`).
+Active: [#136](https://github.com/r-scheele/Neo/issues/136) tenant isolation
+(`src/neo-core/tenant-isolation.ts`, focused tests, ADR-NC-014, spec/plan under
+`docs/specs/`).
 
-After #135: [#136](https://github.com/r-scheele/Neo/issues/136) tenant isolation,
-[#137](https://github.com/r-scheele/Neo/issues/137) public tokens and
+After #136: [#137](https://github.com/r-scheele/Neo/issues/137) public tokens and
 [#138](https://github.com/r-scheele/Neo/issues/138) audit/retention. The full order is
 in [EXECUTION-ORDER.md](EXECUTION-ORDER.md).
 
