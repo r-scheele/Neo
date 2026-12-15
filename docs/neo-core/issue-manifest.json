@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-15T15:25:30.893Z",
+  "generatedAt": "2026-12-15T16:59:12.982Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -1836,7 +1836,7 @@
       "title": "[M1] Implement organisation membership, invitations and scoped RBAC",
       "parentEpic": 129,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
       "status": "complete",
       "labels": [
@@ -1878,7 +1878,7 @@
         "F5 low: minor DRY/N+1 maintainability notes"
       ],
       "externalBlockers": [],
-      "nextAction": "PR #180 CI and merge to programme/neo-core; close issue with review evidence."
+      "nextAction": "Integrated via PR #180 (merge commit f0c5fd6); issue closed with review evidence."
     },
     {
       "programmeId": "NC-136",
@@ -1889,7 +1889,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "infrastructure",
@@ -1906,18 +1906,29 @@
       "branch": "ab/feat-0136-tenant-isolation",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0136-tenant-isolation",
       "baseCommit": "a9b6d919d45e2d33a1d4f5dc870ea2c31f2b882d",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "c85de3cdeef5d1d7ac8e5c4ee827bfa646d03c41",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/181",
       "acceptanceCriteria": [
         "Two workspaces with similar names/records cannot observe each other through any supported application, job or export path.",
         "Spoofed tenant IDs in requests, payloads or queue commands are rejected before any write.",
         "A cross-tenant access matrix test runs as part of the application-engine suite.",
         "Commerce/Homes regression suites pass unchanged."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-136/round-2/candidate.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-136/round-2/review.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-136/round-2/specialist.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-136/round-2/full_test.json"
+      ],
+      "reviewFindings": [
+        "F1/S1 high must-fix resolved: tenant-namespaced outbox idempotency keys + foreign duplicate defense",
+        "F2/S2 medium resolved: owner/role payload fields rejected",
+        "F3/S3 low resolved: JSON-only/function rejection + structuredClone error mapping",
+        "F4/S4 low resolved: 64KiB byte cap",
+        "F5-S5/F6/F7 low: concurrent double-enqueue inherited queue gap, Map/Set/Date JSON-only overclaim, provenance linkage note"
+      ],
       "externalBlockers": [],
-      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
+      "nextAction": "PR #181 CI and merge to programme/neo-core; close issue with review evidence."
     },
     {
       "programmeId": "NC-137",
@@ -1928,7 +1939,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "security",
@@ -1940,9 +1951,9 @@
       "dependencies": [
         134
       ],
-      "branch": null,
-      "worktree": null,
-      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "branch": "ab/feat-0137-public-access",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0137-public-access",
+      "baseCommit": "c85de3cdeef5d1d7ac8e5c4ee827bfa646d03c41",
       "implementationCommit": null,
       "pullRequest": null,
       "acceptanceCriteria": [
@@ -1954,7 +1965,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
     },
     {
       "programmeId": "NC-138",
