@@ -98,10 +98,12 @@ test("Neo Core programme records exist and the issue manifest is structurally va
     }
   }
 
-  const active = manifest.issues.find((issue) => issue.githubIssueNumber === 172);
-  assert.ok(active, "Active issue #172 missing");
-  assert.equal(active?.branch, "ab/docs-0128-neo-core-programme");
-  assert.equal(active?.worktree, "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0128-neo-core");
+  const activeIssues = manifest.issues.filter((issue) => issue.status === "in_progress");
+  assert.ok(activeIssues.length > 0, "At least one in-progress issue must be recorded");
+  for (const active of activeIssues) {
+    assert.ok(active.branch && active.branch.trim(), `Active issue #${active.githubIssueNumber} lacks a branch`);
+    assert.ok(active.worktree && active.worktree.trim(), `Active issue #${active.githubIssueNumber} lacks a worktree`);
+  }
 });
 
 test("Neo Core requirements, architecture and research records cover the accepted programme", () => {
@@ -158,7 +160,10 @@ test("Neo Core requirements, architecture and research records cover the accepte
   assert.ok(currentState.includes("full-test.log"), "Current state does not reference baseline suite evidence");
 
   const handoff = readProgrammeFile("HANDOFF.md");
-  assert.ok(handoff.includes("ab/docs-0128-neo-core-programme"), "Handoff does not record the current branch");
+  const active = manifest.issues.find((issue) => issue.status === "in_progress");
+  assert.ok(active, "No active issue is recorded in the manifest");
+  assert.ok(active?.branch && handoff.includes(active.branch), "Handoff does not record the current branch");
+  assert.ok(active?.worktree && handoff.includes(active.worktree), "Handoff does not record the current worktree");
   assert.ok(handoff.includes("issue-manifest.json"), "Handoff does not point to the issue manifest");
   assert.ok(handoff.includes("programme integration"), "Handoff does not explain integration branch policy");
 
