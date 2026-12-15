@@ -7,11 +7,11 @@ programme IDs to real issue URLs, dependencies, status and evidence.
 ## Current checkpoint
 
 - **Programme master:** [#128](https://github.com/r-scheele/Neo/issues/128)
-- **Active issue:** [#139](https://github.com/r-scheele/Neo/issues/139)
-- **Branch:** `ab/feat-0139-application-definition`
-- **Worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0139-application-definition`
-- **Base commit:** `825a4b09c1fb203bf601057ba763e67e231196d6` (issue #138 audit/retention commit; PR
-  [#183](https://github.com/r-scheele/Neo/pull/183) pending integration into `programme/neo-core`)
+- **Active issue:** [#140](https://github.com/r-scheele/Neo/issues/140)
+- **Branch:** `ab/feat-0140-application-versions`
+- **Worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0140-application-versions`
+- **Base commit:** `d755cd969713b3b54deddc20272acc5313efe3bc` (issue #139 definition compiler commit; PR
+  [#184](https://github.com/r-scheele/Neo/pull/184) pending integration into `programme/neo-core`)
 - **Programme integration branch:** `programme/neo-core` (remote). Target issue PRs at
   it. Do **not** push programme work to `main`: a `main` push triggers the protected
   production auto-deploy workflow. Final integration to `main` remains a reviewable
@@ -29,7 +29,7 @@ programme IDs to real issue URLs, dependencies, status and evidence.
    issue and the programme integration branch/PR state. Do not recreate existing
    issues; the manifest is idempotent by issue number/title.
 3. Check the worktree and branch:
-   `git -C /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0139-application-definition status --short --branch`.
+   `git -C /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0140-application-versions status --short --branch`.
 4. If raw evidence is missing, the copied baseline directory is
    `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/` (with
    `baseline/full-test.log`, `env.log`, `typecheck.log`, `docs.log`, `audit.log`,
@@ -47,8 +47,8 @@ Use Node 24 and an isolated PostgreSQL 17 database:
 ```sh
 export PATH=/Users/Abdul/.local/share/mise/installs/node/24.16.0/bin:$PATH
 export npm_config_cache=/tmp/neo-npm-cache
-cd /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0139-application-definition/platform/neo-api
-export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0138
+cd /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0140-application-versions/platform/neo-api
+export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0140
 
 # One-time database container if absent:
 # docker run -d --name neo-postgres-core-test --restart unless-stopped \
@@ -95,13 +95,13 @@ deterministic execution; workspace ID is the tenant key for new Neo Core data
 
 ## Next dependency-ready work
 
-Active: [#139](https://github.com/r-scheele/Neo/issues/139) versioned application
-definition schema and deterministic compiler/validator (`src/neo-core/application-definition.ts`,
-`application-examples.ts`, golden tests, ADR-NC-017, spec/plan).
+Active: [#140](https://github.com/r-scheele/Neo/issues/140) application definition
+lifecycle, immutable versions and compatibility (migration 121,
+`src/neo-core/application-lifecycle.ts`, tests, ADR-NC-018, spec/plan).
 
-After #139: [#140](https://github.com/r-scheele/Neo/issues/140) definition lifecycle and
-immutable versions, then [#141](https://github.com/r-scheele/Neo/issues/141) programme
-runtime/capacity. The full order is in [EXECUTION-ORDER.md](EXECUTION-ORDER.md).
+After #140: [#141](https://github.com/r-scheele/Neo/issues/141) programme instances,
+submissions and concurrency-safe capacity. The full order is in
+[EXECUTION-ORDER.md](EXECUTION-ORDER.md).
 
 ## Evidence and reporting rules
 

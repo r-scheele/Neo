@@ -151,9 +151,25 @@ real payment, production deployment or production database was used.
   actionable paths; canonicalises keyed collections and hashes contract v1 with
   SHA-256. No migration. Version lifecycle/compatibility (#140) and runtime (#141)
   remain deferred.
-- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0139-application-definition`
-  on branch `ab/feat-0139-application-definition`; pure compiler test/typecheck
-  (no database required; full regression suite uses isolated port `5549`).
+- Issue [#140](https://github.com/r-scheele/Neo/issues/140) adds application-definition
+  lifecycle persistence in migration `121_neo_application_versions.sql` and
+  `platform/neo-api/src/neo-core/application-lifecycle.ts`: workspace-scoped draft
+  create/update with #139 canonical compilation; preview with digest/compatibility;
+  preview-confirmed publish with stale-digest rejection, same-digest idempotency,
+  sequential version numbering and exact incompatible-path acknowledgement; immutable
+  published versions with Postgres UPDATE/DELETE trigger; replay with digest integrity
+  verification; retirement; and explicit compatibility analysis for additive/optional/
+  rename/incompatible changes. Mutations use #136 tenant context, #138 immutable audit and
+  existing legacy audit rows; submissions/capacity runtime (#141) and UI surfaces (#150)
+  remain deferred.
+- Issue [#139](https://github.com/r-scheele/Neo/issues/139) adds the versioned
+  application-definition contract and deterministic compiler/validator with
+  code-unit canonical ordering/digest, accessor/non-JSON hardening and built-in
+  football/academy fixtures; commit `d755cd969713b3b54deddc20272acc5313efe3bc`,
+  PR [#184](https://github.com/r-scheele/Neo/pull/184) pending integration.
+- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0140-application-versions`
+  on branch `ab/feat-0140-application-versions`; isolated test database
+  `neo_test_0140` on port `5549`.
 
 ## Known boundaries and external gates
 

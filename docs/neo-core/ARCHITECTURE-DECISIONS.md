@@ -276,3 +276,22 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
 - **Consequences:** New schema capabilities require a contract version bump and #140
   compatibility analysis. Conditions stay bounded/declarative; arbitrary expressions
   remain forbidden. Runtime surfaces (#140+) consume compiled definitions/digests.
+
+
+## ADR-NC-018 — Published application versions are immutable and draft edits never rewrite history
+
+- **Status:** Accepted
+- **Context:** A programme's form/rules may change over months while existing submissions
+  and running instances must replay their original behaviour (#140). Mutable published
+  definitions or raw JSON comparison would break replay and create false incompatibilities.
+- **Decision:** Mutable workspace-scoped drafts store canonical compiled JSON + digest;
+  publish requires the exact current preview digest, analyses compatibility against the
+  latest published version using canonical (key-order-independent) comparison, supports
+  one-to-one rename mappings, and fails closed on incompatible changes unless the exact
+  sorted incompatible paths are explicitly acknowledged. Published versions are immutable
+  rows (Postgres UPDATE/DELETE trigger) with sequential version numbers and digest
+  uniqueness per definition; same-digest republish is idempotent. Retirement stops new
+  edits/publishes while historical versions remain replayable and digest-verified.
+- **Consequences:** No destructive rewrite of stored answers; incompatibility is explicit
+  and auditable. Runtime submissions/instances (#141) bind to a version id and use replay
+  on read. New change types require analyzer/contract updates.
