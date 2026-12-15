@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
+import { seedNeoWorkspaceMembership } from "./membership";
 
 export const NEO_WORKSPACE_ENVIRONMENTS = ["local", "test", "staging", "production"] as const;
 export type NeoWorkspaceEnvironment = (typeof NEO_WORKSPACE_ENVIRONMENTS)[number];
@@ -134,6 +135,7 @@ export async function createNeoWorkspace(db: AppDatabase, input: CreateNeoWorksp
         ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULL)`,
         [id, actorUserId, name, slug, businessType ?? null, address ?? null, countryCode, city ?? null, region ?? null, timezone, locale, currency, environment, now, now],
       );
+      await seedNeoWorkspaceMembership(transaction, { workspaceId: id, ownerUserId: actorUserId, now });
       const row = await loadWorkspaceRow(transaction, id);
       const record = mapWorkspaceRow(row);
       await insertAuditLogAsync(transaction, {
