@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-15T17:40:06.297Z",
+  "generatedAt": "2026-12-15T19:07:01.191Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -1887,7 +1887,7 @@
       "title": "[M1] Enforce tenant isolation across queries, jobs, uploads, notifications, payments and exports",
       "parentEpic": 129,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
       "status": "complete",
       "labels": [
@@ -1937,7 +1937,7 @@
       "title": "[M1] Add secure public access tokens, secure registration links and ownership boundaries",
       "parentEpic": 129,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
       "status": "complete",
       "labels": [
@@ -1988,7 +1988,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P1",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -2005,18 +2005,32 @@
       "branch": "ab/feat-0138-workspace-audit",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0138-workspace-audit",
       "baseCommit": "6b627c14feb09bb3e41493b4e82786b945a8ce36",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "825a4b09c1fb203bf601057ba763e67e231196d6",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/183",
       "acceptanceCriteria": [
         "Every consequential action emits one immutable, correlated audit record with actor, tenant, action, subject and digest/time.",
         "Audit records survive rejection/retry paths and cannot be mutated by the application.",
         "New tables have explicit privacy classification and deletion/retention behaviour tested against the registry ratchet.",
         "A workspace owner can inspect its own audit events and cannot see another workspace's events."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-138/round-2/candidate.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-138/round-2/review.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-138/round-2/specialist.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-138/round-2/full_test.json"
+      ],
+      "reviewFindings": [
+        "F1 high fixed: per-workspace monotonic sequence ordering independent of caller timestamps/concurrency",
+        "F2 high fixed: address/city/region PII redacted from immutable audit metadata",
+        "F3 medium fixed: TRUNCATE trigger rejection + anchored non-empty sequence-1 chain verification",
+        "F4 medium fixed: workspace FK ON DELETE RESTRICT",
+        "F5 low fixed: spec/test corrected, out-of-order/truncate/redaction/immutable-insert rollback tests added",
+        "N1 low: unkeyed SHA-256 allows a DB appender to forge self-consistent tail; hardening deferred",
+        "N2 low: subword regex over-redacts beneficial keys; word-boundary allowlist recommended",
+        "N3 low: AGENTS/ADR/plan doc understatements"
+      ],
       "externalBlockers": [],
-      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
+      "nextAction": "PR #183 CI and merge to programme/neo-core; close issue with evidence."
     },
     {
       "programmeId": "NC-139",
@@ -2027,7 +2041,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "infrastructure",
@@ -2040,9 +2054,9 @@
         134,
         135
       ],
-      "branch": null,
-      "worktree": null,
-      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "branch": "ab/feat-0139-application-definition",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0139-application-definition",
+      "baseCommit": "825a4b09c1fb203bf601057ba763e67e231196d6",
       "implementationCommit": null,
       "pullRequest": null,
       "acceptanceCriteria": [
@@ -2054,7 +2068,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
     },
     {
       "programmeId": "NC-140",

@@ -258,3 +258,21 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
   immutable; privacy erasure/pseudonymization for new tables is declared in the registry
   and completed with #105. Legacy `audit_logs` remain during transition; future
   application/payment/document producers must use the same helper/service.
+
+
+## ADR-NC-017 — Application definitions are strict versioned data with a deterministic digest
+
+- **Status:** Accepted
+- **Context:** Model-emitted code or loose JSON cannot be safely validated, versioned,
+  previewed or replayed (#139). Registration programmes, forms, records, approvals,
+  capacity, payments and pages need a declarative contract shared across verticals.
+- **Decision:** Application definitions use explicit contract version 1 with strict
+  allowed keys, bounded sizes/counts/depths/strings, enum/type checks, declarative
+  conditions, reference validation, cycle rejection and no eval/Function/SQL/template
+  execution. Inputs canonicalise deterministically (sorted object keys and keyed
+  collections) and hash with SHA-256 for preview/version identity. Generic engine code
+  contains no vertical-specific rules; football and academy built-in fixtures live as
+  data in a separate examples module.
+- **Consequences:** New schema capabilities require a contract version bump and #140
+  compatibility analysis. Conditions stay bounded/declarative; arbitrary expressions
+  remain forbidden. Runtime surfaces (#140+) consume compiled definitions/digests.
