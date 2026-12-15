@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-15T14:14:40.258Z",
+  "generatedAt": "2026-12-15T15:25:30.893Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -1789,7 +1789,7 @@
       "title": "[M1] Establish canonical business workspace and organisation identity model",
       "parentEpic": 129,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
       "status": "complete",
       "labels": [
@@ -1827,7 +1827,7 @@
         "F4 low non-blocking: now test seam undocumented"
       ],
       "externalBlockers": [],
-      "nextAction": "PR #179 CI and merge to programme/neo-core; then close issue with review evidence."
+      "nextAction": "Integrated via PR #179; issue closed with review evidence."
     },
     {
       "programmeId": "NC-135",
@@ -1838,7 +1838,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -1853,18 +1853,32 @@
       "branch": "ab/feat-0135-membership-rbac",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0135-membership-rbac",
       "baseCommit": "536608798a36ad833cc465d907e2c0b77f2b2d0b",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "a9b6d919d45e2d33a1d4f5dc870ea2c31f2b882d",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/180",
       "acceptanceCriteria": [
         "Membership invite/accept/revoke is idempotent and audited; expired/used tokens are rejected.",
         "Permission checks deny across workspace, branch and application scopes; owner cannot be escalated by a lower role.",
         "Removing access or revoking a role takes effect on the next authenticated request and background job execution.",
         "Tests cover owner/admin/reviewer/customer role boundaries and cross-workspace denial."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-135/round-2/candidate.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-135/round-2/review.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-135/round-2/specialist.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-135/round-2/full_test.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-135/round-2/focused_test.json"
+      ],
+      "reviewFindings": [
+        "S1 high must-fix repaired: invitation permission ceiling enforced",
+        "S2 medium must-fix repaired: mandatory non-self refund initiator",
+        "R1/F1 low: revoked re-entry API wording mismatch; re-entry not yet implemented",
+        "R2/F2 low: SoD initiator identity validation deferred to refund workflow",
+        "R3/F3 low: concurrent double-accept not yet covered by test",
+        "R4/F4 low: caller-supplied now seam documented",
+        "F5 low: minor DRY/N+1 maintainability notes"
+      ],
       "externalBlockers": [],
-      "nextAction": "Run focused/full checks, independent review, then commit/push PR to programme/neo-core."
+      "nextAction": "PR #180 CI and merge to programme/neo-core; close issue with review evidence."
     },
     {
       "programmeId": "NC-136",
@@ -1875,7 +1889,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "infrastructure",
@@ -1889,9 +1903,9 @@
         134,
         135
       ],
-      "branch": null,
-      "worktree": null,
-      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "branch": "ab/feat-0136-tenant-isolation",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0136-tenant-isolation",
+      "baseCommit": "a9b6d919d45e2d33a1d4f5dc870ea2c31f2b882d",
       "implementationCommit": null,
       "pullRequest": null,
       "acceptanceCriteria": [
@@ -1903,7 +1917,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
     },
     {
       "programmeId": "NC-137",

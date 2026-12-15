@@ -117,9 +117,17 @@ real payment, production deployment or production database was used.
   changes. Workspace creation now seeds an explicit active owner membership and role
   templates. Tenant enforcement (#136), public tokens (#137), extended audit/retention
   (#138) and application-scoped surfaces (#152) remain deferred.
-- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0135-membership-rbac`
-  on branch `ab/feat-0135-membership-rbac`; isolated test database
-  `neo_test_0135` on port `5549`.
+- Issue [#136](https://github.com/r-scheele/Neo/issues/136) adds the server-resolved
+  Neo Core tenant context and reusable boundary guards in
+  `platform/neo-api/src/neo-core/tenant-isolation.ts`: recursive payload spoof/cycle/
+  depth rejection, tenant-scoped storage keys, outbox/notification/payment metadata
+  guards backed by the existing durable queue, and a permission-checked own-tenant
+  workspace export snapshot with no token hashes. No schema change; legacy Commerce/
+  Homes authority remains untouched. Public tokens (#137), extended audit/retention
+  (#138) and application workflows (#139+) remain deferred.
+- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0136-tenant-isolation`
+  on branch `ab/feat-0136-tenant-isolation`; isolated test database
+  `neo_test_0136` on port `5549`.
 
 ## Known boundaries and external gates
 
