@@ -181,3 +181,23 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
   fall back to the literal `"neo"`. Legacy exceptions are explicit and tested for
   non-regression. A future migration must map any legacy records only with verified
   ownership and an idempotent backfill; no speculative rewrite is authorised.
+
+## ADR-NC-013 — Workspace membership and scoped permissions use one backend authorizer
+
+- **Status:** Accepted
+- **Context:** Issue #134 gives each workspace a canonical owner and tenant key.
+  Delegated operations need invitations, configurable roles, branch/application scopes
+  and immediate revocation without widening global Commerce/Homes/admin roles.
+- **Decision:** Membership is stored per workspace with a fixed versioned permission
+  catalog and seeded system role templates; custom roles may use only catalog
+  permissions and can never grant more than the actor holds. A member can have
+  workspace, branch or application scopes. Invitations are high-entropy single-use
+  tokens with expiry, revocable status and only a SHA-256 hash stored. One
+  deny-by-default backend authorizer loads current membership/role/scopes and protects
+  the workspace owner from role/status changes or escalation. Sensitive refund approval
+  enforces separation of duties against the initiating actor. Permission and membership
+  mutations are audited atomically with tokens/phones excluded from audit snapshots.
+- **Consequences:** Channel, HTTP and worker callers must use the authorizer instead of
+  inspecting UI state. Branch/application scope references are validated strings until
+  the application engine owns concrete branch/application records. Membership changes
+  take effect on the next authorization without cache invalidation.

@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-15T12:53:05.581Z",
+  "generatedAt": "2026-12-15T14:14:40.258Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -1791,7 +1791,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "infrastructure",
@@ -1805,8 +1805,8 @@
       "branch": "ab/feat-0134-business-workspace",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0134-business-workspace",
       "baseCommit": "2ad7bfeef359d75b647e87e6fe20d4fb4cd87ee5",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "536608798a36ad833cc465d907e2c0b77f2b2d0b",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/179",
       "acceptanceCriteria": [
         "A canonical workspace can be created, read, and archived through a tested service API and PostgreSQL 17 migration.",
         "Ownership is derived from authenticated records and verified by tests that reject spoofed workspace/owner IDs.",
@@ -1814,10 +1814,20 @@
         "Cross-workspace read and write attempts fail closed.",
         "A successful business-workspace operation emits an audit event with actor/workspace/action/subject."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-134/round-2/candidate.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-134/round-2/review.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-134/round-2/full_test.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-134/round-2/focused_test.json"
+      ],
+      "reviewFindings": [
+        "F1 low non-blocking: DB CHECK constraints are a subset of service validators",
+        "F2 low non-blocking: spec says redacted snapshots while snapshots contain non-secret metadata",
+        "F3 low non-blocking: plan says no existing workspace path though Commerce has seller workspace concept",
+        "F4 low non-blocking: now test seam undocumented"
+      ],
       "externalBlockers": [],
-      "nextAction": "Run final issue checks, independent review, then commit/push PR to programme/neo-core."
+      "nextAction": "PR #179 CI and merge to programme/neo-core; then close issue with review evidence."
     },
     {
       "programmeId": "NC-135",
@@ -1828,7 +1838,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "security",
@@ -1840,9 +1850,9 @@
       "dependencies": [
         134
       ],
-      "branch": null,
-      "worktree": null,
-      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "branch": "ab/feat-0135-membership-rbac",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0135-membership-rbac",
+      "baseCommit": "536608798a36ad833cc465d907e2c0b77f2b2d0b",
       "implementationCommit": null,
       "pullRequest": null,
       "acceptanceCriteria": [
@@ -1854,7 +1864,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Run focused/full checks, independent review, then commit/push PR to programme/neo-core."
     },
     {
       "programmeId": "NC-136",
@@ -3259,7 +3269,7 @@
       "title": "[M0] Persist verified Neo Core audit, baseline, target architecture and durable programme records",
       "parentEpic": 129,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
       "status": "complete",
       "labels": [
@@ -3303,7 +3313,7 @@
       "title": "[Research] Comparative persistent-agent architecture research and selective reuse decisions",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
       "status": "complete",
       "labels": [
@@ -3331,7 +3341,7 @@
       ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Research record integrated via PR #178; close issue with evidence."
+      "nextAction": "Research record integrated via PR #178; issue closed."
     },
     {
       "programmeId": "NC-174",

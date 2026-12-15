@@ -109,9 +109,17 @@ real payment, production deployment or production database was used.
   as owner, workspace ID as tenant key, atomic audit evidence, owner-scoped reads and
   idempotent archive. Membership/RBAC (#135), tenant enforcement (#136), public
   tokens (#137) and extended audit/retention (#138) remain deferred.
-- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0134-business-workspace`
-  on branch `ab/feat-0134-business-workspace`; isolated test database
-  `neo_test_0134` on port `5549`.
+- Issue [#135](https://github.com/r-scheele/Neo/issues/135) adds workspace
+  memberships, seeded system/custom role templates, member scopes and invitations in
+  migration `118_neo_workspace_membership.sql` and
+  `platform/neo-api/src/neo-core/membership.ts`, with a deny-by-default backend
+  authorizer, owner protection, separation of duties and atomic audited membership
+  changes. Workspace creation now seeds an explicit active owner membership and role
+  templates. Tenant enforcement (#136), public tokens (#137), extended audit/retention
+  (#138) and application-scoped surfaces (#152) remain deferred.
+- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0135-membership-rbac`
+  on branch `ab/feat-0135-membership-rbac`; isolated test database
+  `neo_test_0135` on port `5549`.
 
 ## Known boundaries and external gates
 
