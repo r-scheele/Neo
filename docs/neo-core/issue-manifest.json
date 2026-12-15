@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-15T19:07:01.191Z",
+  "generatedAt": "2026-12-15T20:33:11.372Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -1986,7 +1986,7 @@
       "title": "[M1] Add workspace audit, retention and privacy boundaries for Neo Business operations",
       "parentEpic": 129,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
       "status": "complete",
       "labels": [
@@ -2041,7 +2041,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "infrastructure",
@@ -2057,18 +2057,29 @@
       "branch": "ab/feat-0139-application-definition",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0139-application-definition",
       "baseCommit": "825a4b09c1fb203bf601057ba763e67e231196d6",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "d755cd969713b3b54deddc20272acc5313efe3bc",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/184",
       "acceptanceCriteria": [
         "Valid football and academy definitions compile deterministically to the same digest for equivalent input.",
         "Unknown keys, unsafe expressions, invalid field types, dead references, cycles, excessive repeat bounds and unsupported capabilities fail closed with actionable errors.",
         "Compiler never executes model-provided JavaScript, SQL or templates.",
         "Golden schema/compiler tests cover allowed and rejected definitions."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-139/round-2/candidate.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-139/round-2/review.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-139/round-2/specialist.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-139/round-2/full_test.json"
+      ],
+      "reviewFindings": [
+        "F1 medium fixed: locale-independent code-unit canonical key ordering (no localeCompare)",
+        "F2 low fixed: accessor properties rejected before reading (zero getter execution)",
+        "F3 low: typed component binding extras still accepted; dead refs checked",
+        "F4 low: golden negative test coverage extended; more bounds/duplicate cases could be added",
+        "F5/F6 low: raw JSON duplicate key collapse documented; maxBytes canonical-output wording corrected"
+      ],
       "externalBlockers": [],
-      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
+      "nextAction": "PR CI and merge to programme/neo-core; close issue with evidence."
     },
     {
       "programmeId": "NC-140",
@@ -2079,7 +2090,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "infrastructure",
@@ -2091,9 +2102,9 @@
       "dependencies": [
         139
       ],
-      "branch": null,
-      "worktree": null,
-      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "branch": "ab/feat-0140-application-versions",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0140-application-versions",
+      "baseCommit": "d755cd969713b3b54deddc20272acc5313efe3bc",
       "implementationCommit": null,
       "pullRequest": null,
       "acceptanceCriteria": [
@@ -2106,7 +2117,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
     },
     {
       "programmeId": "NC-141",
