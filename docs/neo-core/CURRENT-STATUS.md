@@ -2,62 +2,61 @@
 
 ## CURRENT MILESTONE
 
-Milestone 0 — Engineering Programme (verified base, persisted audit, backlog,
-architecture, open-source research). Programme master:
+Milestone 1 — Missing Infrastructure Foundations. Programme master:
 [#128](https://github.com/r-scheele/Neo/issues/128).
 
 ## ACTIVE ISSUE
 
-[#172](https://github.com/r-scheele/Neo/issues/172) — Persist verified Neo Core audit,
-baseline, target architecture and durable programme records.
+[#134](https://github.com/r-scheele/Neo/issues/134) — Establish canonical business
+workspace and organisation identity model.
 
-Active branch: `ab/docs-0128-neo-core-programme` in worktree
-`/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0128-neo-core`, based on
-`32286c271e70001e6b0005c838c2aaf90cce5db6`.
+Active branch: `ab/feat-0134-business-workspace` in worktree
+`/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0134-business-workspace`, based on
+`2ad7bfeef359d75b647e87e6fe20d4fb4cd87ee5` (PR [#178](https://github.com/r-scheele/Neo/pull/178)
+merged into `programme/neo-core`; M0 records commit `9d4ce090f03aa4bfce8937bcacd95c83582e869f`).
 
 ## COMPLETED
 
-- Verified base environment and full PostgreSQL baseline (1,250 tests passing, zero
-  failures/skips) at commit `32286c271e70001e6b0005c838c2aaf90cce5db6`.
-- Created GitHub milestone **M8 — Neo Core Platform and Neo Registrations**.
-- Created master roadmap issue [#128](https://github.com/r-scheele/Neo/issues/128).
-- Created 50 new Neo Core tracking issues (#128–#177): five epics, workspace/tenant
-  foundations, application/process engine, four acceptance scenarios, shared
-  capabilities, computer use, commercial validation, Milestone 0 research/audit
-  records and four research-discovered intelligence gaps.
-- Persisted programme records under `docs/neo-core/` and generated the
-  machine-readable issue manifest from real GitHub issue numbers.
+- Milestone 0: verified baseline at `32286c271e70001e6b0005c838c2aaf90cce5db6`,
+  reconciled 92-issue programme manifest, target architecture/ADRs, traceability
+  matrix, open-source research and milestone M8 backlog (#128–#177).
+- Milestone 0 independent review: DeepSeek-v4-Pro reviewer, A1–A6 met, weighted score
+  9.5, quality gate PASS; three low non-blocking findings recorded.
+- [#172](https://github.com/r-scheele/Neo/issues/172) and research
+  [#173](https://github.com/r-scheele/Neo/issues/173) integrated via
+  PR [#178](https://github.com/r-scheele/Neo/pull/178) on `programme/neo-core`.
+- Issue [#134](https://github.com/r-scheele/Neo/issues/134) implementation draft:
+  migration `117_neo_core_workspaces.sql`, `src/neo-core/workspaces.ts`, focused
+  PostgreSQL tests, ADR-NC-012 and design/plan records.
 
 ## VERIFIED
 
-- `env:check`: exit 0 with CI-equivalent test environment (`neo_test_0128` on port
-  5549).
-- `typecheck`: exit 0.
-- `docs:check`: exit 0 on base commit.
-- `npm audit --omit=dev --audit-level=high`: exit 0, zero vulnerabilities.
-- `git diff --check`: exit 0.
-- Full PostgreSQL suite: exit 0, 1250/1250 tests passing, 0 failures/skips, duration
-  1,105,659 ms.
-- Baseline evidence:
-  `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/`.
+- Baseline on base commit: env, typecheck, docs, production dependency audit, diff
+  integrity and full PostgreSQL suite (1250/1250 passing) plus assistant benchmark
+  (12/12 turns, 6/6 fixtures, zero unintended writes).
+- Issue #134 candidate verification (focused PostgreSQL tests, typecheck, docs/
+  programme checks, full PostgreSQL suite, dependency audit, diff integrity and
+  independent review) is run as the issue gate; evidence is recorded with the issue PR.
 
 ## REVIEW FINDINGS
 
-Independent review for issue #172 is pending completion of the final candidate and
-research records. No runtime code was changed.
+- Milestone 0 review findings (F1 absolute workstation paths, F2 string-presence
+  prose checks, F3 one non-retrievable Hermes upstream commit) are low, non-blocking
+  and disclosed in the M0 PR/handoff.
+- Issue #134 independent review is pending final candidate freeze and checks.
 
 ## BLOCKERS
 
-No internal engineering blocker. External gates (not blocking local programme work):
-production deployment, real money/messages, live provider certification, physical
-Android qualification, paid infrastructure and customer commercial validation.
-Port `5432` on the workstation is occupied by an unrelated project; Neo tests use
-isolated port `5549` and database `neo_test_0128`.
+No internal engineering blocker. External gates remain production deployment, real
+money/messages, live provider certification, physical Android qualification, paid
+infrastructure and customer commercial validation. Port `5432` on the workstation is
+occupied by an unrelated project; Neo tests use isolated port `5549` and per-issue
+databases (`neo_test_0134` for this issue).
 
 ## NEXT ACTION
 
-Complete open-source research and programme records, run the final checks, obtain
-independent review, commit/push the issue branch, open a draft PR against the isolated
-programme integration branch, and continue with
-[#173](https://github.com/r-scheele/Neo/issues/173) then workspace foundation
-[#134](https://github.com/r-scheele/Neo/issues/134).
+Complete issue #134 checks and independent review, fix confirmed findings, commit/push
+branch `ab/feat-0134-business-workspace`, open PR against `programme/neo-core`, merge
+when CI passes, then continue with
+[#135](https://github.com/r-scheele/Neo/issues/135) membership/RBAC and
+[#136](https://github.com/r-scheele/Neo/issues/136) tenant isolation.

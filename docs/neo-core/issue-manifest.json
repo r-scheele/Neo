@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-15T12:43:23.443Z",
+  "generatedAt": "2026-12-15T12:53:05.581Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -1597,7 +1597,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "open",
       "labels": [
         "epic",
         "infrastructure",
@@ -1616,7 +1616,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Reconcile backlog; continuously update status, manifest and integration branch"
+      "nextAction": "Master programme roadmap; track integration and update statuses."
     },
     {
       "programmeId": "NC-129",
@@ -1791,7 +1791,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "ready",
+      "status": "in_progress",
       "labels": [
         "feature",
         "infrastructure",
@@ -1802,9 +1802,9 @@
         "neo-core"
       ],
       "dependencies": [],
-      "branch": null,
-      "worktree": null,
-      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "branch": "ab/feat-0134-business-workspace",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0134-business-workspace",
+      "baseCommit": "2ad7bfeef359d75b647e87e6fe20d4fb4cd87ee5",
       "implementationCommit": null,
       "pullRequest": null,
       "acceptanceCriteria": [
@@ -1817,7 +1817,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Implement after Milestone 0 integration; additive workspace migration and service with isolation/audit tests"
+      "nextAction": "Run final issue checks, independent review, then commit/push PR to programme/neo-core."
     },
     {
       "programmeId": "NC-135",
@@ -3261,7 +3261,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "documentation",
         "operations",
@@ -3273,8 +3273,8 @@
       "branch": "ab/docs-0128-neo-core-programme",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0128-neo-core",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "9d4ce090f03aa4bfce8937bcacd95c83582e869f",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/178",
       "acceptanceCriteria": [
         "Baseline checks are run and recorded with exact commands/exit codes on the base commit.",
         "`docs/neo-core/` contains the required programme records and `npm run docs:check` / typecheck pass.",
@@ -3283,16 +3283,18 @@
         "Durable handoff lets another session resume from repository + GitHub state alone."
       ],
       "verificationEvidence": [
-        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/environment.txt",
-        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/env.log",
-        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/typecheck.log",
-        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/docs.log",
-        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/audit.log",
-        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/full-test.log"
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m0-172/round-1/candidate.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m0-172/round-1/review.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/full-test.log",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/benchmark.log"
       ],
-      "reviewFindings": [],
+      "reviewFindings": [
+        "F1 low non-blocking: absolute workstation paths in checkpoint records/test",
+        "F2 low non-blocking: prose assertions use string-presence checks",
+        "F3 low non-blocking: Hermes inspected commit no longer retrievable upstream; disclosed"
+      ],
       "externalBlockers": [],
-      "nextAction": "Finish programme records, run checks, independent review, commit/push and open draft PR into programme integration branch"
+      "nextAction": "Integrated via PR #178; issue closed with review evidence."
     },
     {
       "programmeId": "NC-173",
@@ -3303,7 +3305,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P1",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "research",
         "evaluation",
@@ -3315,18 +3317,21 @@
       "branch": null,
       "worktree": null,
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "9d4ce090f03aa4bfce8937bcacd95c83582e869f",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/178",
       "acceptanceCriteria": [
         "`docs/neo-core/OPEN-SOURCE-RESEARCH.md` records every named project with exact repository/commit/licence and citations for material claims.",
         "Each meaningful pattern has a decision and rationale against current Neo code; no unnecessary framework dependency is introduced.",
         "Real gaps create concrete GitHub issues; existing capabilities are documented as retained rather than replaced.",
         "No live provider or external mutation is performed."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m0-172/round-1/review.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0134-business-workspace/docs/neo-core/OPEN-SOURCE-RESEARCH.md"
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Collect delegated source research, persist OPEN-SOURCE-RESEARCH.md decisions and map real gaps to issues"
+      "nextAction": "Research record integrated via PR #178; close issue with evidence."
     },
     {
       "programmeId": "NC-174",

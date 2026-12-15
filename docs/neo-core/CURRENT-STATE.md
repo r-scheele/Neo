@@ -3,8 +3,8 @@
 ## Verified programme base
 
 - **Base commit:** `32286c271e70001e6b0005c838c2aaf90cce5db6` (`main`, Merge pull request #127)
-- **Programme worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0128-neo-core`
-- **Active branch:** `ab/docs-0128-neo-core-programme` (branched from the base commit)
+- **Baseline verification worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0128-neo-core`
+- **Baseline verification branch:** `ab/docs-0128-neo-core-programme` (branched from the base commit)
 - **Base verification time:** 2026-12-15 (UTC)
 - **Runtime used:** Node `v24.16.0`, npm `11.13.0`, PostgreSQL `17.10` (`postgres:17-alpine`)
 - **PostgreSQL test target:** `NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0128`
@@ -95,6 +95,23 @@ real payment, production deployment or production database was used.
   Programme changes therefore integrate on an isolated programme integration branch
   and are proposed to `main` only through a final reviewable pull request. No
   programme change has been pushed to `main`.
+
+## Milestone 0 integration and Milestone 1 progress
+
+- Milestone 0 records, open-source research, target architecture/ADRs, traceability
+  matrix and issue manifest were integrated into `programme/neo-core` through
+  PR [#178](https://github.com/r-scheele/Neo/pull/178)
+  (implementation commit `9d4ce090f03aa4bfce8937bcacd95c83582e869f`).
+- Issue [#134](https://github.com/r-scheele/Neo/issues/134) adds the canonical
+  business workspace foundation: additive migration
+  `117_neo_core_workspaces.sql`, `platform/neo-api/src/neo-core/workspaces.ts`,
+  focused PostgreSQL tests and ADR-NC-012. It uses the canonical `users` participant
+  as owner, workspace ID as tenant key, atomic audit evidence, owner-scoped reads and
+  idempotent archive. Membership/RBAC (#135), tenant enforcement (#136), public
+  tokens (#137) and extended audit/retention (#138) remain deferred.
+- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0134-business-workspace`
+  on branch `ab/feat-0134-business-workspace`; isolated test database
+  `neo_test_0134` on port `5549`.
 
 ## Known boundaries and external gates
 

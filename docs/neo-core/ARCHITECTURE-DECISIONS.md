@@ -161,3 +161,23 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
 - **Consequences:** Fast paths such as balance arithmetic, permission checks,
   submission persistence, reminders and receipt rendering never require a model call.
   Model routing and cost observability issues remain part of the programme.
+
+## ADR-NC-012 — Workspace ID is the tenant key for new Neo Core data
+
+- **Status:** Accepted
+- **Context:** New Neo Core application tables need one stable tenant key. Legacy
+  Commerce tables use merchant/user ownership and legacy Homes tables use the
+  `"neo-homes"`/literal tenant convention. Rewriting those tables would risk the
+  preserved Commerce/Homes behaviour.
+- **Decision:** The canonical `neo_workspaces` record owns the tenant identity. The
+  workspace's server-generated `id` is its tenant key (`tenantId`) and every new Neo
+  Core application table references it as `tenant_id` with server-bound workspace
+  context. Existing Commerce/Homes tables are not rewritten or backfilled in this
+  slice; they keep their existing authority boundaries until an explicit future
+  migration proves compatibility. Workspace creation/archival is owner-only and
+  audited atomically; membership/RBAC is added in #135 and cross-workflow enforcement
+  in #136.
+- **Consequences:** New code must never accept a client-supplied tenant/owner ID or
+  fall back to the literal `"neo"`. Legacy exceptions are explicit and tested for
+  non-regression. A future migration must map any legacy records only with verified
+  ownership and an idempotent backfill; no speculative rewrite is authorised.

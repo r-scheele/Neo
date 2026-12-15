@@ -7,17 +7,20 @@ programme IDs to real issue URLs, dependencies, status and evidence.
 ## Current checkpoint
 
 - **Programme master:** [#128](https://github.com/r-scheele/Neo/issues/128)
-- **Active issue:** [#172](https://github.com/r-scheele/Neo/issues/172)
-- **Branch:** `ab/docs-0128-neo-core-programme`
-- **Worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0128-neo-core`
-- **Base commit:** `32286c271e70001e6b0005c838c2aaf90cce5db6` (`main`)
-- **Programme integration branch:** create/use an isolated branch such as
-  `programme/neo-core` from the base commit, and target issue PRs at it. Do **not**
-  push programme work to `main`: a `main` push triggers the protected production
-  auto-deploy workflow. Final integration to `main` remains a reviewable PR only.
-- **Status:** Milestone 0 records and backlog are being completed; baseline is
-  verified; open-source research is delegated and must be reconciled into
-  [OPEN-SOURCE-RESEARCH.md](OPEN-SOURCE-RESEARCH.md) before the next issue starts.
+- **Active issue:** [#134](https://github.com/r-scheele/Neo/issues/134)
+- **Branch:** `ab/feat-0134-business-workspace`
+- **Worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0134-business-workspace`
+- **Base commit:** `2ad7bfeef359d75b647e87e6fe20d4fb4cd87ee5` (merge of PR
+  [#178](https://github.com/r-scheele/Neo/pull/178) into `programme/neo-core`, including
+  Milestone 0 records commit `9d4ce090f03aa4bfce8937bcacd95c83582e869f`)
+- **Programme integration branch:** `programme/neo-core` (remote). Target issue PRs at
+  it. Do **not** push programme work to `main`: a `main` push triggers the protected
+  production auto-deploy workflow. Final integration to `main` remains a reviewable
+  PR only.
+- **Status:** Milestone 0 is integrated; issue #134 workspace foundation is implemented
+  and awaiting final checks/independent review. Membership/RBAC (#135), tenant
+  enforcement (#136), public tokens (#137) and extended workspace audit/retention
+  (#138) are next.
 
 ## Resume steps
 
@@ -27,7 +30,7 @@ programme IDs to real issue URLs, dependencies, status and evidence.
    issue and the programme integration branch/PR state. Do not recreate existing
    issues; the manifest is idempotent by issue number/title.
 3. Check the worktree and branch:
-   `git -C /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0128-neo-core status --short --branch`.
+   `git -C /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0134-business-workspace status --short --branch`.
 4. If raw evidence is missing, the copied baseline directory is
    `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/` (with
    `baseline/full-test.log`, `env.log`, `typecheck.log`, `docs.log`, `audit.log`,
@@ -45,8 +48,8 @@ Use Node 24 and an isolated PostgreSQL 17 database:
 ```sh
 export PATH=/Users/Abdul/.local/share/mise/installs/node/24.16.0/bin:$PATH
 export npm_config_cache=/tmp/neo-npm-cache
-cd /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0128-neo-core/platform/neo-api
-export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0128
+cd /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0134-business-workspace/platform/neo-api
+export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0134
 
 # One-time database container if absent:
 # docker run -d --name neo-postgres-core-test --restart unless-stopped \
@@ -87,14 +90,17 @@ definitions; AI proposes configuration and deterministic software executes; reus
 existing money authority; secure web surfaces for complex/public work; controlled
 component registry; isolated integration branch; capacity/application/payment facts
 distinct; Platform Core and provider boundaries preserved; affordability through
-deterministic execution.
+deterministic execution; workspace ID is the tenant key for new Neo Core data
+(ADR-NC-012).
 
 ## Next dependency-ready work
 
-After #172 and #173:
-[#134](https://github.com/r-scheele/Neo/issues/134) canonical business workspace and
-organisation identity, then [#135](https://github.com/r-scheele/Neo/issues/135)
-membership/RBAC, [#136](https://github.com/r-scheele/Neo/issues/136) tenant isolation,
+Active: [#134](https://github.com/r-scheele/Neo/issues/134) canonical business workspace
+and organisation identity (migration `117_neo_core_workspaces.sql`,
+`src/neo-core/workspaces.ts`, focused tests, ADR-NC-012, spec/plan under `docs/specs/`).
+
+After #134: [#135](https://github.com/r-scheele/Neo/issues/135) membership/RBAC,
+[#136](https://github.com/r-scheele/Neo/issues/136) tenant isolation,
 [#137](https://github.com/r-scheele/Neo/issues/137) public tokens and
 [#138](https://github.com/r-scheele/Neo/issues/138) audit/retention. The full order is
 in [EXECUTION-ORDER.md](EXECUTION-ORDER.md).
