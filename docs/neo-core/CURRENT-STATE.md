@@ -1,0 +1,106 @@
+# Neo Core Current State
+
+## Verified programme base
+
+- **Base commit:** `32286c271e70001e6b0005c838c2aaf90cce5db6` (`main`, Merge pull request #127)
+- **Programme worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0128-neo-core`
+- **Active branch:** `ab/docs-0128-neo-core-programme` (branched from the base commit)
+- **Base verification time:** 2026-12-15 (UTC)
+- **Runtime used:** Node `v24.16.0`, npm `11.13.0`, PostgreSQL `17.10` (`postgres:17-alpine`)
+- **PostgreSQL test target:** `NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0128`
+  via Docker container `neo-postgres-core-test` on port `5549`.
+
+Port `5432` on this workstation is occupied by an unrelated
+`charlottetown-taxi-main-postgres-1` container. The existing `neo-postgres-test`
+container could not bind the port; it was left intact. The programme uses the
+dedicated port `5549` instance and per-worktree database `neo_test_0128`. Never stop
+or remove the unrelated container, and never point tests at a development,
+staging or production database.
+
+`npm ci` at the worktree root used a temporary npm cache under `/tmp` because the
+sandbox denied writes to `~/.npm`. Root `npm ci` reported dependency advisories across
+the mobile/development workspace; the repository's production dependency gate
+(`npm audit --omit=dev --audit-level=high` in `platform/neo-api`) passed with zero
+vulnerabilities.
+
+## Baseline checks on the base commit
+
+Commands are run from `platform/neo-api` with the Node 24 PATH unless noted. Raw
+logs are preserved under `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/`
+(and `/tmp/neo-core-evidence/baseline/`).
+
+| Check | Command | Result |
+|---|---|---|
+| Environment | `APP_ENV=test APP_URL=http://localhost:3000 DATABASE_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0128 MOCK_WHATSAPP_PROVIDER=true MOCK_PAYMENT_PROVIDER=true MOCK_LOGISTICS_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_IDENTITY_PROVIDER=true MOCK_UPLOAD_PROVIDER=true npm run env:check` | exit 0 — `Environment OK for test` |
+| TypeScript | `npm run typecheck` | exit 0 |
+| Documentation | `npm run docs:check` | exit 0 — 25 public pages, 38 topics, 17 public Mermaid diagrams, 758 public internal links, 13 OpenAPI operations across 12 paths; 19 canonical repository files, 21 repository Mermaid diagrams, 89 repository links |
+| Production dependency audit | `npm audit --omit=dev --audit-level=high` | exit 0 — `found 0 vulnerabilities` |
+| Diff integrity | `git diff --check` | exit 0 |
+| Full PostgreSQL suite | `NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0128 npm test` | exit 0 — **1250 tests, 1250 pass, 0 fail, 0 skipped, 0 cancelled**; duration 1,105,659 ms (`full-test.log`) |
+
+The first environment-check invocation omitted `DATABASE_URL` and failed with the
+expected `DATABASE_URL is required and must point to Postgres` error. That was an
+invocation/environment omission, not a repository failure; the CI-equivalent rerun
+above passed. No baseline test failure was observed. No live provider, real message,
+real payment, production deployment or production database was used.
+
+## Repository inventory at the base commit
+
+- 284 TypeScript source files across `platform/neo-api/src` and `whatsapp/` (107,811 lines)
+- 160 TypeScript test files, 1,250 executed tests on PostgreSQL 17
+- 94 forward migrations; 212 distinct tables; latest migration
+  `116_homes_profile_photos.sql` (next additive migration number is `117`)
+- Platform Core: 20 modules under `platform/neo-api/src/shared/platform/` (2,862 lines)
+  providing typed domain registration, turn dispatch, tools, policy, goals, workflow,
+  confirmation, persistence, queue, replay, response, observability, versioning and
+  data-policy contracts.
+- Existing strong infrastructure: PostgreSQL-only runtime, durable inbox/outbox,
+  worker claims/leases/retries/reconciliation, signed provider callbacks, payment and
+  append-only financial ledger, refunds, payouts, privacy/retention, multi-vertical
+  WhatsApp routing, private uploads, audit logs and provider certification gates.
+
+## Audit findings carried into the programme
+
+1. **Existing Platform Core is reusable.** Do not rebuild conversation execution,
+   payments, queues, replay, audit or telemetry. Extend them.
+2. **Workspace tenancy is the first missing foundation.** `tenant_id` exists in newer
+   platform/Homes tables, but routes/services commonly use the literal `"neo"`, and
+   older Commerce tables are merchant/user scoped. There is no canonical business
+   workspace, organisation membership or configurable workspace RBAC.
+3. **Application/process definitions are missing.** Current Core is turn/conversation
+   centric; long-lived programmes, public submissions, capacity, approvals, schedules
+   and records need a durable application engine.
+4. **Dynamic forms and interfaces are missing.** Existing WhatsApp Flows are fixed
+   hand-authored contracts and web pages are server-rendered code. Generated
+   experiences need validated definitions and a controlled component registry.
+5. **Money authority must be reused.** Programme payments must bind to verified
+   provider callbacks and existing payment/evidence/ledger infrastructure, not a new
+   wallet or screenshot-based paid state.
+6. **WhatsApp coordinates; web completes complex tasks.** Secure web surfaces are
+   required for dynamic forms, repeating rosters, uploads, payment links, dashboards
+   and customer portals; public access needs scoped, expiring, revocable capability
+   tokens.
+
+## Programme backlog and GitHub state
+
+- Existing open backlog at the base commit: 42 issues (#84–#125) across milestones
+  M0–M7, plus open draft PR #126 for issue #90 (engineering workflow).
+- New Neo Core milestone **M8 — Neo Core Platform and Neo Registrations** (GitHub
+  milestone 9) with 50 new issues (#128–#177), including five epics, dependency-ordered
+  foundation/application/capability issues, four acceptance scenarios, Milestone 0
+  records and four research-discovered intelligence gaps.
+- Complete reconciled list: [ISSUE-INDEX.md](ISSUE-INDEX.md) and
+  [issue-manifest.json](issue-manifest.json).
+- `main` triggers the protected production auto-deploy workflow (`production-auto-deploy.yml`).
+  Programme changes therefore integrate on an isolated programme integration branch
+  and are proposed to `main` only through a final reviewable pull request. No
+  programme change has been pushed to `main`.
+
+## Known boundaries and external gates
+
+- No production deployment or production database changes.
+- No real payments, refunds, payouts, WhatsApp messages or provider mutations.
+- No live third-party integration or paid infrastructure is provisioned.
+- Live provider certification, physical-device qualification, paid-service accounts
+  and customer-based commercial validation remain external gates tracked by their
+  existing/new issues. Local mock/sandbox evidence is not production readiness.

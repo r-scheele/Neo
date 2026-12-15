@@ -1,6 +1,6 @@
 # Neo documentation
 
-This directory has four kinds of documents. Keeping them separate is part of the architecture.
+This directory has five kinds of documents. Keeping them separate is part of the architecture.
 
 Unless a command names another directory, run backend commands from `platform/neo-api`. See [the directory map](SEPARATION.md) and [local runbook](RUNBOOK.md).
 
@@ -40,7 +40,17 @@ Runbooks describe procedures, not architecture:
 
 Operational status is time-sensitive. Repository prose cannot prove the current state of a deployment, provider dashboard, credential, Flow asset, or production database. Use protected runtime evidence for those facts.
 
-## 4. Understand decisions and remaining work
+## 4. Neo Core programme
+
+The accepted Neo Core programme has durable records under [`docs/neo-core/`](neo-core/MASTER-ROADMAP.md):
+
+- [Master roadmap](neo-core/MASTER-ROADMAP.md): milestones, accepted direction and integration rules.
+- [Current state](neo-core/CURRENT-STATE.md): verified baseline, evidence and current constraints.
+- [Target architecture](neo-core/TARGET-ARCHITECTURE.md) and [architecture decisions](neo-core/ARCHITECTURE-DECISIONS.md): workspace tenancy, application engine, shared capabilities and preserved Platform Core boundaries.
+- [Requirements traceability](neo-core/REQUIREMENTS-TRACEABILITY.md), [issue index](neo-core/ISSUE-INDEX.md), [issue manifest](neo-core/issue-manifest.json) and [execution order](neo-core/EXECUTION-ORDER.md): mapping from requirements to real GitHub work.
+- [Open-source research](neo-core/OPEN-SOURCE-RESEARCH.md), [current status](neo-core/CURRENT-STATUS.md) and [handoff](neo-core/HANDOFF.md): research decisions and the exact resumable programme checkpoint.
+
+## 5. Understand decisions and remaining work
 
 - [Documentation audit](audits/documentation-rewrite-audit.md): contradictions found, missing coverage, and the remediation applied by this rewrite.
 - [Deprecated architecture](history/deprecated-architecture.md): why older designs existed, why they changed, and what replaced them.
