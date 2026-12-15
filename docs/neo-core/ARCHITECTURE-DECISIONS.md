@@ -1,0 +1,163 @@
+# Neo Core Architecture Decisions
+
+These records capture significant decisions for the Neo Core programme. They extend
+the existing architecture in [the engineering handbook](../handbook/02-system-architecture.md)
+and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-audit.md).
+
+## ADR-NC-001 — Retain one modular monolith
+
+- **Status:** Accepted
+- **Context:** Neo already runs one Node.js/TypeScript backend and one PostgreSQL source
+  of truth. Platform Core, Commerce and Homes boundaries are enforced in source and
+  tests. New business workflows need shared transactions, migrations and operational
+  simplicity.
+- **Decision:** Extend the existing modular monolith. Add a business-workspace and
+  application-engine domain inside the repository with explicit contracts and
+  tenant-scoped services. Do not create microservices, a separate repository or
+  separate runtimes now.
+- **Consequences:** Transactions and migrations remain coherent. Import and dependency
+  boundaries must be enforced by code review and tests. Revisit service separation
+  only after measured ownership or scaling pressure appears.
+
+## ADR-NC-002 — Workspace tenancy is a first-class foundation
+
+- **Status:** Accepted
+- **Context:** `tenant_id` exists in newer platform/Homes tables, but many paths use
+  the literal `"neo"` and older Commerce tables are merchant/user scoped. A
+  registration product needs multiple businesses, owners, members and staff scopes.
+- **Decision:** Introduce canonical business workspace/organisation identity linked to
+  canonical participants, with owner, membership, roles and scopes. Every new
+  application query, background job, upload, notification, payment record, export and
+  generated interface requires server-bound tenant context.
+- **Consequences:** Adding a `tenant_id` column is not sufficient. Cross-tenant denial
+  tests are mandatory. Legacy Commerce/Homes tables are not rewritten speculatively;
+  compatibility paths and exceptions are documented and verified.
+
+## ADR-NC-003 — Declarative, versioned application definitions
+
+- **Status:** Accepted
+- **Context:** Football, academy, document collection and travel need different forms,
+  rules and pages on shared infrastructure. A bespoke schema or code branch for each
+  vertical would not be reusable.
+- **Decision:** Applications are described by a strict versioned JSON definition
+  covering records, forms, fields, conditions, repeatable sections, capacity, payments,
+  approvals, roles, schedules and pages. A deterministic compiler validates it. Draft
+  definitions publish as immutable versions; historical submissions retain their
+  version and compatible migrations are explicit.
+- **Consequences:** The definition schema is a versioned contract with golden tests.
+  Domain-specific rules remain configuration or isolated extensions, not generic-engine
+  conditionals. Unknown or unsafe constructs fail closed.
+
+## ADR-NC-004 — AI proposes configuration; deterministic software executes
+
+- **Status:** Accepted
+- **Context:** Natural-language application creation is valuable, but unrestricted
+  model output is unsafe, expensive and hard to test. Existing Neo safety separates
+  language understanding from deterministic execution.
+- **Decision:** The model extracts intent and proposes a validated definition or diff.
+  A deterministic compiler validates it, policy/permission checks run, the owner sees
+  a preview and explicitly confirms publication. Runtime execution is deterministic.
+- **Consequences:** The model never emits executable JavaScript, SQL, templates or
+  arbitrary UI. Planner failures preserve a safe state. Evaluation covers valid,
+  ambiguous, missing-information, invalid and injection-like requests with zero writes
+  before confirmation.
+
+## ADR-NC-005 — Reuse existing money authority
+
+- **Status:** Accepted
+- **Context:** Neo already has signed payment callbacks, payment evidence, append-only
+  financial journals, refunds, payouts, reconciliation and receipts. Commerce depends
+  on those invariants.
+- **Decision:** Programme payment management binds to existing verified payment and
+  evidence infrastructure. It adds payment requirements, links, instalments,
+  allocations, balances and receipts without creating a parallel wallet, ledger or
+  provider integration. Live funds movement still requires exact provider
+  certification and eligible merchant accounts.
+- **Consequences:** Customer claims, screenshots and AI text never establish payment.
+  Delayed, duplicate or mismatched callbacks converge deterministically. Existing
+  Commerce payment tests remain authoritative.
+
+## ADR-NC-006 — Secure web surfaces for complex interaction and public access
+
+- **Status:** Accepted
+- **Context:** WhatsApp is the primary conversational entry point, but arbitrary
+  dynamic forms, 18-player rosters, document uploads, dashboards and public payment
+  pages are not suitable for fixed hand-authored WhatsApp Flows. Shareable links need
+  unauthenticated or limited-capability access.
+- **Decision:** WhatsApp coordinates the relationship and simple choices; secure web
+  pages handle complex forms, uploads, payments, dashboards and portals. Public pages
+  use scoped, expiring, revocable capability tokens or secure sessions with rate limits,
+  anti-enumeration and server-side ownership checks.
+- **Consequences:** Public token and document security are foundational issues. No raw
+  record IDs, secrets or cross-tenant projections appear in links or pages.
+
+## ADR-NC-007 — Controlled component registry for generated interfaces
+
+- **Status:** Accepted
+- **Context:** Chat is poor for inspecting many records, comparing packages, reviewing
+  documents or managing approvals. Generated interfaces must remain safe, accessible
+  and consistent.
+- **Decision:** Pages are composed from a controlled registry of vetted components
+  (tables, forms, charts, uploaders, calendars, financial summaries, approval cards,
+  profiles, timelines, Kanban, filters, payment components, navigation, registration
+  pages and reports) driven by validated definitions and permission-checked loaders.
+- **Consequences:** Unknown components or unsafe props fail closed. Models select from
+  the registry; they never emit arbitrary HTML or scripts. Server-side rendering and
+  tests enforce escaping, CSRF/session boundaries and tenant scoping.
+
+## ADR-NC-008 — Programme integration branch protects production deployment
+
+- **Status:** Accepted
+- **Context:** Pushing to `main` triggers the repository's protected production
+  auto-deploy workflow. The programme directive permits development integration but
+  forbids production deployment and production database changes.
+- **Decision:** Programme implementation pulls into an isolated programme integration
+  branch. Individual issue branches target that branch. `main` remains unchanged until
+  a final reviewable integration pull request; no programme work bypasses required
+  checks, reviews or environment protections.
+- **Consequences:** Dependent issues can progress without deploying. The final
+  integration handoff clearly identifies remaining review, external and production
+  gates.
+
+## ADR-NC-009 — Three distinct capacity and payment facts
+
+- **Status:** Accepted
+- **Context:** Registration programmes can receive more applications than capacity and
+  may require payment before or after approval. Treating every started application as
+  a taken place, or accepting payment for an unavailable place, causes oversubscription
+  or avoidable refunds.
+- **Decision:** Model applications, reserved places, verified payments and accepted
+  places as separate facts owned by the programme lifecycle. Define transitions in the
+  validated programme rules and enforce them with PostgreSQL concurrency controls.
+  Capacity changes and delayed payment notifications converge without double-counting.
+- **Consequences:** Acceptance criteria for football and academy derive counts and
+  maximum fees from authoritative records. Capacity races and delayed-callback tests
+  are mandatory.
+
+## ADR-NC-010 — Preserve existing Platform Core and provider boundaries
+
+- **Status:** Accepted
+- **Context:** Neo Platform Core already owns actor/session binding, authorization
+  order, confirmations, idempotency, dependency execution, goals, replay, grounded
+  responses, telemetry and durable queue delivery. Provider safety is fail-closed.
+- **Decision:** Extend Platform Core with domain-neutral application contracts where
+  needed. Reuse existing queues, payments, storage, uploads, identity and audit.
+  External open-source patterns are adopted only when they demonstrably improve Neo
+  and are licence-compatible; no unnecessary framework dependency or replacement of
+  working infrastructure.
+- **Consequences:** Persistent-agent research decisions are recorded in
+  [OPEN-SOURCE-RESEARCH.md](OPEN-SOURCE-RESEARCH.md). New capabilities require tests at
+  the strongest real boundary and must preserve Commerce/Homes suites.
+
+## ADR-NC-011 — Affordability through deterministic execution
+
+- **Status:** Accepted
+- **Context:** The target market is price-sensitive. Making every interaction depend on
+  expensive inference would undermine affordability and reliability.
+- **Decision:** Use AI where interpretation, generation or explanation helps. Use
+  conventional deterministic services, database queries, verified provider callbacks
+  and durable jobs for predictable work. Track model usage and task cost where the
+  existing infrastructure exposes it; enforce bounded budgets for automated work.
+- **Consequences:** Fast paths such as balance arithmetic, permission checks,
+  submission persistence, reminders and receipt rendering never require a model call.
+  Model routing and cost observability issues remain part of the programme.

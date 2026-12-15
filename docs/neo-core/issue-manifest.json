@@ -1,0 +1,3479 @@
+{
+  "schemaVersion": "neo-core-issue-manifest-v1",
+  "programme": "Neo Core Programme",
+  "masterIssue": 128,
+  "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+  "generatedAt": "2026-12-15T12:43:23.443Z",
+  "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
+  "issues": [
+    {
+      "programmeId": "NC-84",
+      "githubIssueNumber": 84,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/84",
+      "title": "Epic: Unified Neo WhatsApp Entry Point, Staging Isolation & Engineering Foundation",
+      "parentEpic": null,
+      "milestone": "M0 — Unified Neo and Engineering Foundation",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "open",
+      "labels": [
+        "epic",
+        "infrastructure",
+        "migration",
+        "priority:P0"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-85",
+      "githubIssueNumber": 85,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/85",
+      "title": "[Research] Assess Meta WhatsApp Business Platform Section 4.7 AI policy, Commerce Policy restrictions, and 24-hour template rules",
+      "parentEpic": 84,
+      "milestone": "M0 — Unified Neo and Engineering Foundation",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "ready",
+      "labels": [
+        "security",
+        "research",
+        "priority:P0",
+        "status:ready"
+      ],
+      "dependencies": [
+        87,
+        96,
+        118,
+        122
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "A versioned research report (`docs/research/WHATSAPP_POLICY_COMPLIANCE_ASSESSMENT.md`) cites live official Meta documentation URLs with exact effective dates, versions, and verification date.",
+        "Every Phase 0–2 Neo capability is classified across Section 4.7, Meta Commerce Policy, and 24-hour template category/pricing rules in a validation table.",
+        "Explicit human-handover, opt-in, restricted-category, and non-general-purpose scope guardrails are documented as concrete engineering constraints for #87, #96, and #118.",
+        "Open legal/policy questions requiring external counsel are isolated in a dedicated \"Owner / Legal Decisions\" section."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-86",
+      "githubIssueNumber": 86,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/86",
+      "title": "Introduce first-class staging APP_ENV with fail-closed credential, webhook, logistics, recipient, and payment isolation",
+      "parentEpic": 84,
+      "milestone": "M0 — Unified Neo and Engineering Foundation",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "ready",
+      "labels": [
+        "infrastructure",
+        "security",
+        "priority:P0",
+        "status:ready",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        87,
+        91,
+        97,
+        116,
+        117
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "`AppEnv` includes `\"staging\"`; `homes-mover-payments.ts` uses `AppEnv`; `HOMES_ACCESS_SANDBOX_SECRET` is parsed via `readEnv()` with zero direct `process.env` reads in `access-pass-http.ts`.",
+        "Every `APP_ENV` branch in `platform/neo-api/src/` and `whatsapp/` is audited; `APP_ENV=staging` retains `Secure` cookies, Homes/Commerce allowlist gates, and fail-closed defaults.",
+        "Booting `APP_ENV=staging` with `sk_live_*`, live logistics/Dojah endpoints, production-denylisted DB/bucket/WABA/phone IDs, or missing `STAGING_ALLOWED_RECIPIENT_PHONES` fails closed before HTTP bind.",
+        "Booting `APP_ENV=production` with `HOMES_ACCESS_SANDBOX_SECRET` or `MOCK_*_PROVIDER=true` fails closed.",
+        "Attempting outbound WhatsApp send to a non-allowlisted phone in `APP_ENV=staging` fails closed with zero provider network calls.",
+        "`deploy/coolify/staging.env.example` and `docs/DEPLOY_COOLIFY.md` document full staging/prod separation and rollback."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-87",
+      "githubIssueNumber": 87,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/87",
+      "title": "Decouple inbound WhatsApp transport routing from 1:1 product-number coupling for one unified Neo number",
+      "parentEpic": 84,
+      "milestone": "M0 — Unified Neo and Engineering Foundation",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "refactor",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        85,
+        86,
+        88,
+        94
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "All 12+ hardcoded `route.domain === \"homes\"|\"commerce\"` checks are migrated to `routeSupportsCapability(route, capability)` (verified by grep inventory).",
+        "A `domain: \"unified\"` route runs Commerce WhatsApp, Homes WhatsApp, and Homes Mobile OTP/matching/rental-cost alerts end-to-end on real PostgreSQL 17.",
+        "Flow tokens bind `environment`, `routeId`, and concrete `capability`; cross-capability or disabled-capability Flow/NIN requests fail closed.",
+        "Existing isolated-route configs remain 100% green across all regression suites.",
+        "Phased cutover & public-number continuity runbook documents both owner options for `+2347041074812` and `+2349165853918` without assuming either."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-88",
+      "githubIssueNumber": 88,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/88",
+      "title": "Unify canonical Neo participant identity across Commerce users and Homes participants and close Homes session/PII erasure gaps",
+      "parentEpic": 84,
+      "milestone": "M0 — Unified Neo and Engineering Foundation",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "ready",
+      "labels": [
+        "infrastructure",
+        "security",
+        "migration",
+        "priority:P0",
+        "status:ready",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        87,
+        94,
+        95,
+        102,
+        105,
+        107,
+        108,
+        122
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Additive migration (> `116`) links `homes_participants` to canonical `users` with idempotent backfill and never links deleted/pseudonymized rows.",
+        "One shared server-side resolver serves Commerce WhatsApp, Homes WhatsApp, and Homes Mobile with concurrency safety.",
+        "Deleting a Homes participant immediately revokes `homes_mobile_sessions` (prior token returns `401`) and clears auth challenges, device tokens, identity checks, and inspection bank PII.",
+        "`homes_mobile_sessions` cannot escalate to admin privileges via `users.roles_json`.",
+        "All backend PostgreSQL tests and mobile `.mjs` + `.cjs` auth tests pass."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-89",
+      "githubIssueNumber": 89,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/89",
+      "title": "Fix Coolify proxy-aware rate limiting, exempt signed provider webhooks, and add per-actor API/WhatsApp/LLM throttles",
+      "parentEpic": 84,
+      "milestone": "M0 — Unified Neo and Engineering Foundation",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "ready",
+      "labels": [
+        "infrastructure",
+        "security",
+        "priority:P0",
+        "status:ready",
+        "path:spec-implement"
+      ],
+      "dependencies": [
+        91,
+        97
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Right-to-left `TRUSTED_PROXY_CIDRS` peeling accurately extracts real client IPs and rejects leftmost spoofing.",
+        "Valid signed `POST /webhooks/{paystack,payout,flutterwave,kwik,sendbox,whatsapp/flows}` callbacks are never dropped by pre-signature IP rate limits, while invalid-signature floods are throttled.",
+        "`/creator/{claim,verify}`, `/orders/:ref/{claim,verify}`, `/api/homes/*`, `/seller/*`, and per-actor WhatsApp AI/STT bursts enforce PostgreSQL-backed rate limits with `Retry-After`.",
+        "`test/security.test.ts` and full `npm test` pass on PostgreSQL 17."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-90",
+      "githubIssueNumber": 90,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/90",
+      "title": "Adopt and reconcile Neo engineering execution workflow, spec templates, and multi-agent worktree isolation rules",
+      "parentEpic": 84,
+      "milestone": "M0 — Unified Neo and Engineering Foundation",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "ready",
+      "labels": [
+        "documentation",
+        "operations",
+        "priority:P1",
+        "status:ready",
+        "path:single-branch"
+      ],
+      "dependencies": [],
+      "branch": "ab/docs-0090-engineering-workflow",
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/126",
+      "acceptanceCriteria": [
+        "Commit/push contradiction between root `AGENTS.md` and `platform/neo-api/AGENTS.md` is resolved in favor of explicit human authorization.",
+        "Local Postgres port convention (`5432` vs `5549`) is reconciled cleanly in `AGENTS.md` and `docs/RUNBOOK.md`.",
+        "`docs/ENGINEERING_WORKFLOW.md`, `docs/specs/TEMPLATE-design-spec.md`, `docs/specs/TEMPLATE-engineering-plan.md`, and `.github/ISSUE_TEMPLATE/neo-task.yml` exist and cite actual Neo commands.",
+        "`npm run docs:check`, `test/documentation.test.ts`, and `git diff --check` pass cleanly."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-91",
+      "githubIssueNumber": 91,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/91",
+      "title": "Execute staging and physical-Android WhatsApp E2E qualification (Scenario I) and close production promotion hold",
+      "parentEpic": 84,
+      "milestone": "M0 — Unified Neo and Engineering Foundation",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "evaluation",
+        "operations",
+        "priority:P0",
+        "status:blocked",
+        "path:single-branch"
+      ],
+      "dependencies": [
+        86,
+        87
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Staging Coolify runs an immutable image digest with `APP_ENV=staging`, healthy `/health`, `/ready`, and `/health/providers`.",
+        "Live **Scenario I** passes on staging: zero production financial transactions, merchant messages, or customer DB mutations occur.",
+        "Fresh signed `neo-whatsapp-staging-e2e-v2` and `neo-whatsapp-device-e2e-v2` artifacts pass verification for the exact candidate SHA/digest.",
+        "`production-promotion.yml` verifies both artifacts cleanly and staging rollback is rehearsed."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-92",
+      "githubIssueNumber": 92,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/92",
+      "title": "Epic: Shared Intelligence Engine, Capability Contracts, Voice Notes & Durable Long-Running Tasks",
+      "parentEpic": null,
+      "milestone": "M1 — Shared Intelligence and Durable Execution",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "open",
+      "labels": [
+        "epic",
+        "feature",
+        "infrastructure",
+        "priority:P1"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-93",
+      "githubIssueNumber": 93,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/93",
+      "title": "[Research] Benchmark Nigerian English and Pidgin speech-to-text providers and licensing (incl. African Voices)",
+      "parentEpic": 92,
+      "milestone": "M1 — Shared Intelligence and Durable Execution",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "ready",
+      "labels": [
+        "research",
+        "evaluation",
+        "priority:P1",
+        "status:ready"
+      ],
+      "dependencies": [
+        97,
+        109
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "`docs/research/NIGERIAN_STT_BENCHMARK.md` records live official pricing, format support, data-retention/privacy terms, and commercial licensing (with URLs and verification dates) for every evaluated provider/model.",
+        "Quantitative benchmark table reports WER, critical entity accuracy (Naira amounts, units, Abuja landmarks, Pidgin), p95 latency, and cost per audio minute on representative clips.",
+        "Clear primary adapter recommendation (plus whether `ffmpeg` transcoding is required) unblocks #97."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-94",
+      "githubIssueNumber": 94,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/94",
+      "title": "Consolidate Homes and Commerce onto a shared turn orchestrator, scoped task/fact memory, and typed capability registry",
+      "parentEpic": 92,
+      "milestone": "M1 — Shared Intelligence and Durable Execution",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "refactor",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        87,
+        88,
+        96,
+        97,
+        98,
+        99,
+        104,
+        109,
+        110,
+        122
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Both Commerce and Homes WhatsApp runtimes execute through `SharedIntelligenceOrchestrator` on `origin/main` with zero regression across `npm run test:homes`, `homes-rental-costs*`, `homes-inspection-offers`, `homes-mobile-privacy-notifications`, `homes-profile-photo`, and Homes Mobile HTTP parity tests.",
+        "Planner prompt construction receives only scoped capabilities/tools relevant to the active turn and actor permissions (locked by contract test asserting excluded tools are absent).",
+        "Users can inspect, correct, and delete stored preferences/facts; unverified inferences never overwrite explicit user facts; privacy deletion clears all new tables.",
+        "Raw internal errors (`SQLSTATE`, `Meta metadata`, `SHA-256`, stack traces) never appear in customer-facing replies.",
+        "A minimal non-Commerce/non-Homes test capability runs through the exact same orchestrator without modifying core engine code."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-95",
+      "githubIssueNumber": 95,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/95",
+      "title": "Extend PostgreSQL durable execution for multi-hour/multi-day tasks, timers, lease heartbeats, and restart recovery",
+      "parentEpic": 92,
+      "milestone": "M1 — Shared Intelligence and Durable Execution",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        88,
+        96,
+        99,
+        111,
+        112,
+        117,
+        118,
+        119,
+        121
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Durable task/subtask/timer tables and state machine exist in PostgreSQL with monotonic fence enforcement.",
+        "Real process-restart test (Scenario F) proves pending quotation tasks and scheduled timers survive `SIGTERM` and `SIGKILL` and resume accurately.",
+        "`PROCESS_ROLE=worker` `SIGTERM` drains in-flight work cleanly before exit.",
+        "Lease heartbeat prevents premature reclaim on >30s tasks while crashed-worker leases reclaim cleanly.",
+        "Cancelling a waiting task immediately prevents its scheduled timer or late signal from executing.",
+        "New task tables are registered in `privacyFulfilmentRegistry` and verified by a deletion-reach test."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-96",
+      "githubIssueNumber": 96,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/96",
+      "title": "Support multi-intent decomposition, conversational corrections, and constraint preservation across turns",
+      "parentEpic": 92,
+      "milestone": "M1 — Shared Intelligence and Durable Execution",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        85,
+        94,
+        95,
+        99,
+        111,
+        121
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Single message containing 2–3 distinct requests creates separate tracked durable subtasks with independent status transitions.",
+        "Revising quantity, budget, or exclusions updates only the targeted task, preserves constraints across turns, and invalidates stale pending approvals/quotes (old approval button fails closed).",
+        "Valid fresh context suppresses redundant questions (0 unnecessary clarifications on positive fixture), AND stale, expired, or cross-task context triggers explicit confirmation (paired negative test).",
+        "Responses never report `completed` unless the authoritative domain/provider state is `completed`.",
+        "Legacy v2 replay envelopes remain auditable with zero regressions."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-97",
+      "githubIssueNumber": 97,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/97",
+      "title": "Implement voice-note transcription pipeline and Nigerian English/Pidgin NLU normalization",
+      "parentEpic": 92,
+      "milestone": "M1 — Shared Intelligence and Durable Execution",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "integration",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        86,
+        93,
+        94,
+        109,
+        120
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Inbound WhatsApp `audio` messages execute end-to-end through the durable worker and `SharedIntelligenceOrchestrator` in both Commerce and Homes capabilities.",
+        "Low-confidence transcriptions trigger targeted clarification and never trigger unconfirmed writes.",
+        "Spoofed MIME types, polyglot files, oversized (>6 MB / >300s) audio, and bounded `ffmpeg` timeouts fail closed with clean sanitized feedback.",
+        "Raw audio bytes are never stored in PostgreSQL/logs and transcripts are erased by privacy fulfilment.",
+        "Live staging voice-note smoke test meets #93 latency and accuracy thresholds."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-98",
+      "githubIssueNumber": 98,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/98",
+      "title": "Wire model routing, multi-provider LLM adapter support, and durable cost-per-completed-task observability",
+      "parentEpic": 92,
+      "milestone": "M1 — Shared Intelligence and Durable Execution",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "infrastructure",
+        "operations",
+        "priority:P2",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        94,
+        99
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "`selectCompatiblePlannerRoute()` is wired in production turn execution and deterministic fast-paths execute with 0 LLM tokens.",
+        "Both `/responses` and `/chat/completions` adapters pass strict JSON contract tests (fixing the broken `DEEPSEEK_API_KEY` config).",
+        "Durable PostgreSQL telemetry computes north-star weekly completed tasks per active user, completion/abandonment/correction/HITL rates, and cost per completed task across container restarts.",
+        "Daily LLM spend circuit-breaker and SSRF-safe alert webhook trigger on configured threshold breach in tests."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-99",
+      "githubIssueNumber": 99,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/99",
+      "title": "Build automated Nigerian real-world evaluation harness covering Scenarios A–J",
+      "parentEpic": 92,
+      "milestone": "M1 — Shared Intelligence and Durable Execution",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "evaluation",
+        "priority:P1",
+        "status:blocked",
+        "path:spec-implement"
+      ],
+      "dependencies": [
+        86,
+        94,
+        95,
+        96,
+        102,
+        103,
+        104,
+        110,
+        111,
+        115,
+        119,
+        121
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "`npm run ai:eval:scenarios` runs against real PostgreSQL 17, registers all 10 Scenarios A–J + operational failure fixtures, passes 100% of M0/M1 `active_gate` scenarios (Scenario F, Scenario I, multi-intent/correction, duplicate webhook, stale quote, malformed provider data, invalid approval), and marks unbuilt M2–M6 scenarios as `pending_capability`.",
+        "`pending_capability` scenarios are strictly excluded from pass counts and never reported as passing.",
+        "Evidence tier (`mocked_provider` vs `sandbox_provider` vs `staging_live`) is reported truthfully in JSON + Markdown output.",
+        "Negative-control test proves active assertions fail when their underlying guard is bypassed.",
+        "Wired into `.github/workflows/ci.yml` with green CI run."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-100",
+      "githubIssueNumber": 100,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/100",
+      "title": "Epic: Deterministic Permissions, Transaction Integrity, Anti-Injection & Data Protection",
+      "parentEpic": null,
+      "milestone": "M2 — Trust, Permissions and Transaction Safety",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "open",
+      "labels": [
+        "epic",
+        "security",
+        "priority:P0"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-101",
+      "githubIssueNumber": 101,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/101",
+      "title": "[Research] Complete Nigeria regulatory (CBN/payment holding) and NDPA data-protection compliance review",
+      "parentEpic": 100,
+      "milestone": "M2 — Trust, Permissions and Transaction Safety",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "ready",
+      "labels": [
+        "security",
+        "research",
+        "priority:P0",
+        "status:ready"
+      ],
+      "dependencies": [
+        105,
+        116,
+        118
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Research report cites official CBN, NDPA 2023 / NDPC, and licensed PSP split-payment/subaccount docs with exact URLs and verification dates.",
+        "Complete data-inventory table maps every Neo data class across migrations `001`–`116` (and planned post-`116` tables) to lawful basis, retention, erasure reach, cross-border transfer risk, and legal-hold rules.",
+        "Explicit \"Questions for Qualified Nigerian Legal Counsel\" list isolates every non-engineering legal decision (escrow vs PSP split settlement, bills aggregation licensing, cross-border AI processor adequacy).",
+        "Concrete engineering gate checklist unblocks #105."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-102",
+      "githubIssueNumber": 102,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/102",
+      "title": "Enforce deterministic spending limits, reserved-spend budgets, and scoped revocable permissions outside the LLM",
+      "parentEpic": 100,
+      "milestone": "M2 — Trust, Permissions and Transaction Safety",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "priority:P0",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        88,
+        103,
+        110,
+        111,
+        118,
+        119
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Pure `evaluateExecutionPolicy` passes 100% of boundary, currency, expiry, revocation, exclusion, and high-risk rule-table tests.",
+        "Over-budget orders (including delivery + fees) and excluded-recipient messages are deterministically blocked across chat, Flow, and HTTP boundaries before DB order/outbox creation.",
+        "Concurrent pending spend requests cannot exceed a rolling spending cap on PostgreSQL 17 (`reserved + pending + reconciling + confirmed` accounted atomically).",
+        "Revoking a grant immediately invalidates open approvals AND aborts already-queued outbox commands before network dispatch.",
+        "New tables are registered in `privacyFulfilmentRegistry` and verified by a deletion-reach test."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-103",
+      "githubIssueNumber": 103,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/103",
+      "title": "Bind payment & payout approvals to verified recipient details, close screenshot-to-paid bypass, and invalidate approvals on mutation",
+      "parentEpic": 100,
+      "milestone": "M2 — Trust, Permissions and Transaction Safety",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "security",
+        "priority:P0",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        102,
+        108,
+        111,
+        116,
+        118
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "All financial confirmation digests (`place_order`, `join_group_deal`, `request_refund`, quotes, bills) bind verified recipient destination hash/version, amount, currency, and material terms.",
+        "Mutating a recipient destination or material parameter invalidates open approvals and blocks replay (Scenario E passes on PostgreSQL 17).",
+        "`payout-execution.ts` re-verifies destination version and blocks transfers when a pending bank replacement exists.",
+        "Neither `submitPaymentReceipt` nor `reviewPaymentReceipt` can mark a payment confirmed from a screenshot alone without verified external settlement reference evidence."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-104",
+      "githubIssueNumber": 104,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/104",
+      "title": "Harden untrusted external content against direct/indirect prompt injection, confused-deputy tool misuse, and blind PII exfiltration",
+      "parentEpic": 100,
+      "milestone": "M2 — Trust, Permissions and Transaction Safety",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "security",
+        "priority:P1",
+        "status:blocked",
+        "path:spec-implement"
+      ],
+      "dependencies": [
+        94,
+        99,
+        102,
+        103
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Every external input class (including `profile.name`, captions, voice transcripts, merchant/product text) passes through `wrapUntrustedData`.",
+        "Context-minimization assertions prove zero secrets, NIN/BVN, unconsented phones, or exact Homes coordinates enter LLM prompts.",
+        "`test/security-prompt-injection.test.ts` (Scenario J + confused-deputy + compromised-LLM blind cross-party PII exfiltration) runs in `npm test` / CI and passes 100%."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-105",
+      "githubIssueNumber": 105,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/105",
+      "title": "Implement unified cross-domain NDPA privacy deletion reach and close PRIVACY_FULFILMENT_EXECUTION_ENABLED gate",
+      "parentEpic": 100,
+      "milestone": "M2 — Trust, Permissions and Transaction Safety",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "security",
+        "migration",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        88,
+        101
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Schema-inventory ratchet test runs in `npm test` / CI and enforces explicit privacy classification for every table across all migrations.",
+        "Confirmed erasure clears/pseudonymizes canonical identity, sessions, uploads, and all registered non-held tables across Commerce & Homes with verified postconditions.",
+        "Late retries or background workers cannot restore erased participant data.",
+        "Staging dry-run & destructive-execution drill passes cleanly under #101 legal-hold rules."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-106",
+      "githubIssueNumber": 106,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/106",
+      "title": "Epic: Abuja Informal Merchant Network, Procurement Coordination & Human-Assisted Operations",
+      "parentEpic": null,
+      "milestone": "M3 — Abuja Commerce and Merchant Pilot",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "open",
+      "labels": [
+        "epic",
+        "feature",
+        "priority:P1"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-107",
+      "githubIssueNumber": 107,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/107",
+      "title": "Establish structured local Abuja provider knowledge graph with provenance, freshness, and evidence-based reliability",
+      "parentEpic": 106,
+      "milestone": "M3 — Abuja Commerce and Merchant Pilot",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        88,
+        108,
+        111,
+        117,
+        119
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Local knowledge schema stores provenance, freshness, verification status, Abuja service areas, and evidence-derived reliability on PostgreSQL 17.",
+        "Discovery queries never present unverified self-reported scores as verified facts and explicitly flag stale prices.",
+        "Private merchant records remain unreachable through public discovery projections.",
+        "Schema supports `merchant`, `dispatch`, and `artisan` providers without Nigeria-hardcoded constraints and registers in `privacyFulfilmentRegistry`."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-108",
+      "githubIssueNumber": 108,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/108",
+      "title": "Implement informal Abuja merchant self-onboarding, verification tiers, settlement destination binding, and pilot ops readiness",
+      "parentEpic": 106,
+      "milestone": "M3 — Abuja Commerce and Merchant Pilot",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "operations",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        88,
+        103,
+        107,
+        109,
+        111
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Informal Abuja trader can complete WhatsApp onboarding, select an Abuja zone (#107), and bind a verified settlement destination (#103) end-to-end on PostgreSQL 17.",
+        "`tier_0` merchants cannot accept live payments; `tier_1` and `tier_2` display honest, backend-derived verification labels (never claiming NIN KYC without Dojah proof).",
+        "Protected `/admin/merchants/verify` supports auditable field-verification upgrades with RBAC + CSRF.",
+        "`docs/ABUJA_PILOT_RUNBOOK.md` documents pilot onboarding, safety limits, and rollback criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-109",
+      "githubIssueNumber": 109,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/109",
+      "title": "Enable conversational text and voice merchant inventory updates with packaging units, stock reservation, and confirmation",
+      "parentEpic": 106,
+      "milestone": "M3 — Abuja Commerce and Merchant Pilot",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        94,
+        97,
+        108,
+        111
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Both example merchant utterances (*\"20 bags of rice...\"* and *\"Rice don finish...\"*) work end-to-end via text (and simulated #94 transcript envelope) on real PostgreSQL 17.",
+        "Zero inventory or price mutation occurs prior to digest-bound merchant confirmation.",
+        "Buyer discovery and `/stores/:slug` reflect confirmed stock-outs and unit prices immediately while withholding `unit_cost_minor` and private fields.",
+        "Concurrent stock reservation + merchant update preserves ledger integrity with zero negative stock."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-110",
+      "githubIssueNumber": 110,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/110",
+      "title": "Add merchant sales summaries, outstanding payments, expense tracking, receipt generation, and exclusion-safe customer reminders",
+      "parentEpic": 106,
+      "milestone": "M3 — Abuja Commerce and Merchant Pilot",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "priority:P2",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        94,
+        99,
+        102
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Weekly sales, unpaid receivables, logged expenses, and estimated profit compute deterministically from PostgreSQL and explicitly disclose missing cost/expense data.",
+        "Batch payment reminders enforce recipient exclusions (Scenario D) and customer opt-outs deterministically before outbox creation.",
+        "Merchants can log expenses and generate verifiable invoices/receipts that strictly distinguish paid vs unpaid authoritative status with access control.",
+        "New tables are registered in `privacyFulfilmentRegistry` with a passing deletion-reach test."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-111",
+      "githubIssueNumber": 111,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/111",
+      "title": "Build constraint-preserving multi-item shopping procurement, merchant quotation fan-out, and inspection-vs-purchase separation",
+      "parentEpic": 106,
+      "milestone": "M3 — Abuja Commerce and Merchant Pilot",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        95,
+        96,
+        99,
+        102,
+        103,
+        107,
+        109,
+        121
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Scenario A passes: booking a product inspection creates an inspection record and 0 order/payment records.",
+        "Scenario C passes: revising a basket item quantity recalculates total (incl. delivery), enforces the ₦50,000 hard limit, invalidates prior approval, and offers grounded alternatives.",
+        "Scenario F passes: async merchant quotation fan-out survives a real process restart and correlates delayed merchant replies.",
+        "Expired quotes cannot be confirmed without fresh re-quotation, and `procurement_*` tables pass privacy deletion reach."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-112",
+      "githubIssueNumber": 112,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/112",
+      "title": "Build auditable human-in-the-loop (HITL) operator intervention queue and failure-reason taxonomy",
+      "parentEpic": 106,
+      "milestone": "M3 — Abuja Commerce and Merchant Pilot",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "operations",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        95,
+        98,
+        111,
+        117
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Protected `/admin/interventions` allows authorized operators to view, claim, resolve, and resume `waiting_human` tasks with CSRF and role-boundary RBAC (`support_admin` vs `ops_admin`/`super_admin`).",
+        "All 9 operational intervention reason codes are persisted and aggregatable.",
+        "Operator resolutions cannot bypass user approval gates, exceed #102 spending caps, or mutate #103 verified payout accounts.",
+        "Concurrent operator claim race is prevented in PostgreSQL 17, and `human_interventions` passes privacy deletion reach."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-113",
+      "githubIssueNumber": 113,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/113",
+      "title": "Epic: Certified Nigerian Payments, Deterministic Bills/Airtime/Data & Hybrid Abuja Logistics",
+      "parentEpic": null,
+      "milestone": "M4 — Payments, Bills and Logistics",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "open",
+      "labels": [
+        "epic",
+        "integration",
+        "priority:P1"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-114",
+      "githubIssueNumber": 114,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/114",
+      "title": "[Research] Evaluate Nigerian payment, bills/airtime/data, identity, and logistics providers",
+      "parentEpic": 113,
+      "milestone": "M4 — Payments, Bills and Logistics",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "ready",
+      "labels": [
+        "research",
+        "integration",
+        "priority:P1",
+        "status:ready"
+      ],
+      "dependencies": [
+        117,
+        118
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "All 16 evaluation criteria (API capabilities, current docs, commercial access, onboarding, pricing, Abuja coverage, regulatory implications, webhooks, sandbox, reliability, rate limits, tx limits, failure modes, refund/cancel, unit economics, alternatives) are documented for each evaluated provider.",
+        "Every fact cites live official documentation with URL and verification date.",
+        "Existing Neo adapters (Paystack, Flutterwave, Sendbox, Kwik, Dojah) are checked against current live API versions.",
+        "Clear go/no-go recommendation unblocks #118 (AEDC electricity + Nigerian telcos) and confirms logistics provider choice for #117."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-115",
+      "githubIssueNumber": 115,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/115",
+      "title": "Implement Paystack read-only transaction verify polling, data.domain & orderId binding guards, and concurrent Scenario H tests",
+      "parentEpic": 113,
+      "milestone": "M4 — Payments, Bills and Logistics",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "ready",
+      "labels": [
+        "security",
+        "integration",
+        "priority:P1",
+        "status:ready",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        99,
+        116,
+        118
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Scenario H passes under 5x concurrent webhooks + simultaneous verify-poll race with exactly 1 confirmed payment, 1 ledger journal, and 1 buyer/seller notification.",
+        "`data.domain` (`test` vs `live`) and `metadata.orderId` <-> `payments.order_id` mismatches fail closed on both webhooks and verify polling.",
+        "Aged `pending` payments converge automatically via read-only Paystack `/transaction/verify/:reference` polling.",
+        "Late `charge.success` after order cancellation opens a reconciliation case without resurrecting the cancelled order; duplicate/out-of-order refunds and disputes converge safely.",
+        "Unused `PAYSTACK_WEBHOOK_SECRET` confusion is cleanly resolved."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-116",
+      "githubIssueNumber": 116,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/116",
+      "title": "Certify Paystack payment/webhook/reconciliation lifecycle on isolated staging sandbox",
+      "parentEpic": 113,
+      "milestone": "M4 — Payments, Bills and Logistics",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "security",
+        "integration",
+        "operations",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        86,
+        101,
+        103,
+        115,
+        118
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "All `docs/PROVIDER_CERTIFICATION.md` Paystack drills (success, failure, duplicate webhook Scenario H, dropped-webhook verify-poll recovery, refund, dispute) pass on isolated `APP_ENV=staging` with real Paystack test keys.",
+        "Split-settlement / subaccount behavior matches #101 compliance requirements.",
+        "`/health/providers` on staging reports Paystack payment certification active with valid expiry and zero `sk_live_*` exposure.",
+        "Redacted certification evidence + production certification runbook are recorded."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-117",
+      "githubIssueNumber": 117,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/117",
+      "title": "Implement hybrid Abuja delivery coordination combining certified courier APIs with human-assisted local dispatch and hardened POD PIN",
+      "parentEpic": 113,
+      "milestone": "M4 — Payments, Bills and Logistics",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "integration",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        86,
+        95,
+        107,
+        111,
+        112,
+        114,
+        121
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Unified `shipments.ts` executes both API courier and structured local Abuja dispatch with identical order/settlement contracts.",
+        "Local dispatch POD PIN uses per-shipment salted/keyed HMAC-SHA256, locks after 5 failed attempts into dispute escalation, and is strictly blind to riders, merchants, logs, and admin UI.",
+        "Ambiguous API booking timeout enters `reconciling` with zero duplicate bookings.",
+        "Failed delivery, cancellation reconciliation, and `privacyFulfilmentRegistry` deletion reach pass on PostgreSQL 17.",
+        "Staging courier sandbox certification passes cleanly."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-118",
+      "githubIssueNumber": 118,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/118",
+      "title": "Implement deterministic airtime, mobile data, and electricity bill payment execution path",
+      "parentEpic": 113,
+      "milestone": "M4 — Payments, Bills and Logistics",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "integration",
+        "priority:P2",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        95,
+        101,
+        102,
+        103,
+        114,
+        115,
+        116,
+        121
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Standard airtime, data, and AEDC electricity requests execute via deterministic path (0 frontier LLM calls) in <60s median under sandbox conditions.",
+        "Meter validation displays verified holder name before confirmation and binds it to the approval digest (#103).",
+        "Zero `bill_vend` outbox execution can occur before authoritative `payments.status === 'confirmed'`; velocity, single-tx, and float-threshold guards enforce cleanly.",
+        "Timeout/ambiguous vend enters `reconciling` with zero duplicate charges and converges via status polling; failed post-payment vend triggers refund.",
+        "`bill_payment_orders` passes `privacyFulfilmentRegistry` deletion reach, and staging sandbox certification passes before any production enablement."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-119",
+      "githubIssueNumber": 119,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/119",
+      "title": "Epic: Verified Local Artisans Discovery, Inspection-vs-Repair Booking & Recurring Household Workflows",
+      "parentEpic": null,
+      "milestone": "M5 — Local Services and Household Automation",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "epic",
+        "feature",
+        "priority:P2",
+        "status:blocked"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-120",
+      "githubIssueNumber": 120,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/120",
+      "title": "[Research] Evaluate Nigerian multilingual task completion (Hausa, Yoruba, Igbo + Pidgin) and low-bandwidth accessibility",
+      "parentEpic": 119,
+      "milestone": "M5 — Local Services and Household Automation",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "research",
+        "evaluation",
+        "priority:P2",
+        "status:blocked"
+      ],
+      "dependencies": [
+        97,
+        99
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Native-speaker-validated evaluation dataset exists for Hausa, Yoruba, and Igbo covering text and voice tasks.",
+        "Benchmark report measures end-to-end task completion, constraint preservation, and confirmation-term accuracy per language (with model/STT cost & latency).",
+        "Low-bandwidth & accessibility specification defines concrete byte/media budgets and low-literacy interaction recommendations."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-121",
+      "githubIssueNumber": 121,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/121",
+      "title": "Epic: Cross-Domain Goal Orchestration, Neo Homes Deepening & Lagos Expansion",
+      "parentEpic": null,
+      "milestone": "M6 — Cross-Domain Execution and Expansion",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "epic",
+        "feature",
+        "priority:P2",
+        "status:blocked"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-122",
+      "githubIssueNumber": 122,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/122",
+      "title": "Epic: Channel-Independent Web/PWA & Unified Neo Mobile App with Secure Cross-Channel Account Linking",
+      "parentEpic": null,
+      "milestone": "M7 — Independent Channels and Localisation",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "epic",
+        "feature",
+        "infrastructure",
+        "priority:P2",
+        "status:blocked"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-123",
+      "githubIssueNumber": 123,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/123",
+      "title": "Epic: Multi-Country African Localisation & Regulated Verticals Feasibility (Healthcare, Government, Developer APIs)",
+      "parentEpic": null,
+      "milestone": "M7 — Independent Channels and Localisation",
+      "state": "OPEN",
+      "priority": "P3",
+      "status": "blocked",
+      "labels": [
+        "epic",
+        "research",
+        "priority:P3",
+        "status:blocked"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-124",
+      "githubIssueNumber": 124,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/124",
+      "title": "Implement non-custodial Paystack Split Payments & Subaccounts settlement policy and disable unsafe fund-holding defaults",
+      "parentEpic": 113,
+      "milestone": "M4 — Payments, Bills and Logistics",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "ready",
+      "labels": [
+        "security",
+        "integration",
+        "priority:P0",
+        "status:ready",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        101,
+        103,
+        108,
+        115,
+        116
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "`docs/decisions/ADR-001-non-custodial-marketplace-settlement.md` documents Paystack Split Payments/Subaccounts, merchant verification, refunds, disputes, settlement failures, and reconciliation.",
+        "`settlement-policy.ts` supports `non-custodial-split-ngn-v1` and deterministically blocks `platform-collected-ngn-v1` for live/pilot execution when `LICENSED_ESCROW_ENABLED` is not explicitly enabled.",
+        "Real PostgreSQL + unit tests verify split allocation, fail-closed custodial hold refusal, and zero regression on historical ledger replay.",
+        "Real money movement remains disabled until #101 counsel review and #116 staging certification pass."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-125",
+      "githubIssueNumber": 125,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/125",
+      "title": "Design and expose channel-independent Neo turn API (/api/neo/turns) and minimal shared Web/Mobile execution shell",
+      "parentEpic": 122,
+      "milestone": "M7 — Independent Channels and Localisation",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "priority:P1",
+        "status:blocked",
+        "path:design-eng-implement"
+      ],
+      "dependencies": [
+        88,
+        89,
+        94,
+        95,
+        102,
+        103,
+        122
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "`SharedIntelligenceOrchestrator` consumes only transport-neutral `ChannelInteractionEnvelope` with zero WhatsApp-specific imports (verified by boundary test).",
+        "Authenticated `/api/neo/turns`, `/api/neo/tasks`, and `/api/neo/approvals/:id/confirm` execute Commerce and Homes flows identically to WhatsApp with real PostgreSQL 17 integration tests.",
+        "A task created on WhatsApp appears in `/api/neo/tasks` and can be approved/cancelled on the lightweight `/app` web shell with identical digest-bound confirmation enforcement (and vice versa).",
+        "Unauthenticated, cross-user, CSRF-missing, or stale-approval requests fail closed at the HTTP boundary."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-128",
+      "githubIssueNumber": 128,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/128",
+      "title": "Epic: Neo Core Programme — workspaces, application engine, shared capabilities and Neo Registrations",
+      "parentEpic": null,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "in_progress",
+      "labels": [
+        "epic",
+        "infrastructure",
+        "priority:P0",
+        "status:ready"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": "Reconcile backlog; continuously update status, manifest and integration branch"
+    },
+    {
+      "programmeId": "NC-129",
+      "githubIssueNumber": 129,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/129",
+      "title": "Epic: Business Workspaces, Organisation Membership and Tenant Isolation",
+      "parentEpic": null,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "ready",
+      "labels": [
+        "epic",
+        "infrastructure",
+        "security",
+        "migration",
+        "priority:P0",
+        "status:ready",
+        "neo-core"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-130",
+      "githubIssueNumber": 130,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/130",
+      "title": "Epic: Application and Process Engine",
+      "parentEpic": null,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "ready",
+      "labels": [
+        "epic",
+        "feature",
+        "infrastructure",
+        "migration",
+        "priority:P0",
+        "status:ready",
+        "neo-core"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-131",
+      "githubIssueNumber": 131,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/131",
+      "title": "Epic: Neo Registrations — Commercial Vertical and Acceptance Scenarios",
+      "parentEpic": null,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "ready",
+      "labels": [
+        "epic",
+        "feature",
+        "operations",
+        "priority:P0",
+        "status:ready",
+        "neo-core"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-132",
+      "githubIssueNumber": 132,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/132",
+      "title": "Epic: Shared Capabilities, Platform Billing and Scale",
+      "parentEpic": null,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "ready",
+      "labels": [
+        "epic",
+        "feature",
+        "infrastructure",
+        "operations",
+        "priority:P1",
+        "status:ready",
+        "neo-core"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-133",
+      "githubIssueNumber": 133,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/133",
+      "title": "Epic: Browser and Computer Execution",
+      "parentEpic": null,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "ready",
+      "labels": [
+        "epic",
+        "feature",
+        "security",
+        "research",
+        "priority:P2",
+        "status:ready",
+        "neo-core"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "See the GitHub issue scope and acceptance criteria."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-134",
+      "githubIssueNumber": 134,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/134",
+      "title": "[M1] Establish canonical business workspace and organisation identity model",
+      "parentEpic": 129,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "ready",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "security",
+        "migration",
+        "priority:P0",
+        "status:ready",
+        "neo-core"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "A canonical workspace can be created, read, and archived through a tested service API and PostgreSQL 17 migration.",
+        "Ownership is derived from authenticated records and verified by tests that reject spoofed workspace/owner IDs.",
+        "Existing Commerce and Homes test suites remain unchanged in behaviour.",
+        "Cross-workspace read and write attempts fail closed.",
+        "A successful business-workspace operation emits an audit event with actor/workspace/action/subject."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": "Implement after Milestone 0 integration; additive workspace migration and service with isolation/audit tests"
+    },
+    {
+      "programmeId": "NC-135",
+      "githubIssueNumber": 135,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/135",
+      "title": "[M1] Implement organisation membership, invitations and scoped RBAC",
+      "parentEpic": 129,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        134
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Membership invite/accept/revoke is idempotent and audited; expired/used tokens are rejected.",
+        "Permission checks deny across workspace, branch and application scopes; owner cannot be escalated by a lower role.",
+        "Removing access or revoking a role takes effect on the next authenticated request and background job execution.",
+        "Tests cover owner/admin/reviewer/customer role boundaries and cross-workspace denial."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-136",
+      "githubIssueNumber": 136,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/136",
+      "title": "[M1] Enforce tenant isolation across queries, jobs, uploads, notifications, payments and exports",
+      "parentEpic": 129,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "security",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        134,
+        135
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Two workspaces with similar names/records cannot observe each other through any supported application, job or export path.",
+        "Spoofed tenant IDs in requests, payloads or queue commands are rejected before any write.",
+        "A cross-tenant access matrix test runs as part of the application-engine suite.",
+        "Commerce/Homes regression suites pass unchanged."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-137",
+      "githubIssueNumber": 137,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/137",
+      "title": "[M1] Add secure public access tokens, secure registration links and ownership boundaries",
+      "parentEpic": 129,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        134
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Expired, revoked, tampered and cross-programme tokens fail closed without revealing record existence.",
+        "A valid token permits only its bound operation and only the minimum projection.",
+        "Tests cover token replay, scope widening attempts, enumeration and rate limiting.",
+        "Token issuance/revocation is audited and documented for operators."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-138",
+      "githubIssueNumber": 138,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/138",
+      "title": "[M1] Add workspace audit, retention and privacy boundaries for Neo Business operations",
+      "parentEpic": 129,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "migration",
+        "operations",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        134,
+        135
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Every consequential action emits one immutable, correlated audit record with actor, tenant, action, subject and digest/time.",
+        "Audit records survive rejection/retry paths and cannot be mutated by the application.",
+        "New tables have explicit privacy classification and deletion/retention behaviour tested against the registry ratchet.",
+        "A workspace owner can inspect its own audit events and cannot see another workspace's events."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-139",
+      "githubIssueNumber": 139,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/139",
+      "title": "[M3] Define versioned application definition schema and deterministic compiler/validator",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        134,
+        135
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Valid football and academy definitions compile deterministically to the same digest for equivalent input.",
+        "Unknown keys, unsafe expressions, invalid field types, dead references, cycles, excessive repeat bounds and unsupported capabilities fail closed with actionable errors.",
+        "Compiler never executes model-provided JavaScript, SQL or templates.",
+        "Golden schema/compiler tests cover allowed and rejected definitions."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-140",
+      "githubIssueNumber": 140,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/140",
+      "title": "[M3] Implement application definition lifecycle, immutable published versions and compatibility",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        139
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Publishing creates an immutable version and rejects unvalidated or stale preview digests.",
+        "Editing a draft does not mutate any published version or existing submission.",
+        "Incompatible changes are identified before confirmation and fail closed when not explicitly migrated.",
+        "Replaying historical submissions and programme instances against their original version works after new versions are published.",
+        "Tests prove idempotent publish, stale-digest rejection and version preservation across edits."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-141",
+      "githubIssueNumber": 141,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/141",
+      "title": "[M3] Implement programme instances, participants, submissions and concurrency-safe capacity",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        140
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Programme survives process restart; no chat session is required for submission or status tracking.",
+        "Concurrent submissions cannot exceed capacity (real PostgreSQL race test).",
+        "Proposed/approved capacity changes and delayed payment events converge deterministically without double-counting.",
+        "Every state transition is idempotent, authorized and audited.",
+        "Football invariants (32 accepted teams, 576 players, max ₦3,200,000) are derivable from records, not hardcoded in the engine."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-142",
+      "githubIssueNumber": 142,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/142",
+      "title": "[M3] Build generic records, custom fields, relationships, search and import/export",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "migration",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        139,
+        141
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Custom record types and relationships can be defined, validated and used without code changes.",
+        "Search/filter/sort/group and bulk actions respect permissions and tenant boundaries.",
+        "Import preview rejects invalid rows and duplicate keys; export round-trips supported data.",
+        "Record history is append-only and readable; archived records are excluded from default views.",
+        "Same engine holds football teams/players and academy students/courses/payments with data isolation."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-143",
+      "githubIssueNumber": 143,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/143",
+      "title": "[M3] Implement generic workflow and approval engine",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        135,
+        141
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Sequential, parallel and conditional workflows execute deterministically with all transition branches tested.",
+        "A reviewer without the required role/scope is denied; a decision cannot be forged by model output or direct payload.",
+        "Changes-requested loops preserve history and allow resubmission without losing prior versions.",
+        "Deadlines/escalations and delegation are durable and recover after restart.",
+        "Every decision records actor, role, timestamp, reason and resulting state."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-144",
+      "githubIssueNumber": 144,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/144",
+      "title": "[M3] Build dynamic forms engine and conversational form editing",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        139,
+        140
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Football registration supports exactly 18 repeatable player sections per team with server-side validation and draft recovery.",
+        "Conversational edits produce a deterministic diff, preserve existing submissions and require confirmation before publishing.",
+        "Incompatible edits are blocked or migrated explicitly; prior published versions remain intact.",
+        "Validation rejects missing required fields, bad types, over-limit repeats and expired/closed submissions."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-145",
+      "githubIssueNumber": 145,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/145",
+      "title": "[M3] Implement controlled component registry and generated interfaces",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        139,
+        142,
+        144
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Each registry component renders from validated configuration with a contract test (including denial for unauthorized roles).",
+        "Unknown component names, unsafe props, cross-tenant data loaders or unsupported layouts fail closed.",
+        "A football management dashboard (overview, teams table, payments) and academy dashboard generate from definitions on the same registry.",
+        "Generated pages expose no secret, private upload URL or another tenant's data."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-146",
+      "githubIssueNumber": 146,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/146",
+      "title": "[M3] Implement durable scheduled actions, reminders and automation runtime",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "migration",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        141
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Scheduled reminders survive process restart and execute exactly once per due action under concurrent workers.",
+        "Cancelling or closing a programme cancels pending actions safely.",
+        "Conditional rules evaluate against authoritative records and record audit evidence for each execution.",
+        "Invalid/unsupported automation definitions fail validation before publish."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-147",
+      "githubIssueNumber": 147,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/147",
+      "title": "[M3] Implement public registration pages and customer status portals",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        137,
+        141,
+        144
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "A participant can start on WhatsApp/web, save a draft, resume, submit and track status without losing progress.",
+        "Status page shows only the bound participant's data and correct missing/payment/approval states.",
+        "Tampered/expired/revoked links and cross-programme access fail closed.",
+        "Unauthorized users cannot invoke admin actions from public pages."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-148",
+      "githubIssueNumber": 148,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/148",
+      "title": "[M3] Implement document collection, secure uploads, checklists and review",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        137,
+        141
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Document checklist and statuses appear for football/academy/education-consultant definitions from configuration.",
+        "Upload access is restricted to bound owner/authorized reviewer/workspace; cross-submission/tenant access fails.",
+        "Missing documents trigger reminders and can be requested across channels; replacement preserves history.",
+        "Files expire/delete according to policy and remain unreadable to unauthorized actors after token revocation."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-149",
+      "githubIssueNumber": 149,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/149",
+      "title": "[M3] Implement programme payment management with verified provider evidence and instalments",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "integration",
+        "migration",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        140,
+        141
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Verified provider callback confirms payment exactly once and binds it to the correct submission/instalment; duplicate/late/mismatched callbacks fail or reconcile deterministically.",
+        "Outstanding balance/instalment status is derived from evidence and survives restarts.",
+        "Screenshot/claim or client state cannot set paid; overpayment/refund paths are explicit and audited.",
+        "Capacity and payment ordering rules prevent double-selling a place; football max ₦3.2m and academy ₦30m totals are derivable and tested.",
+        "Existing Commerce payment tests pass unchanged."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-150",
+      "githubIssueNumber": 150,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/150",
+      "title": "[M6] Implement natural-language application creation with deterministic preview and publish",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "evaluation",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        139,
+        140,
+        143,
+        144,
+        145,
+        149
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "The exact football request produces a validated draft with capacity 32, 18 players/team, ₦100,000, approval required, preview and publish action; no publish without explicit confirmation.",
+        "Missing/ambiguous material information prompts a concise question rather than inventing values.",
+        "Planner failure/invalid output preserves a safe state and never creates/publishes a broken application.",
+        "Deterministic tests cover supported and refused requests; publish produces an immutable version."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-151",
+      "githubIssueNumber": 151,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/151",
+      "title": "[M6] Implement conversational application editing with version preservation and safe migration",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "evaluation",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        140,
+        144,
+        150
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Each sample edit produces the expected deterministic diff and, where necessary, a compatibility warning.",
+        "Existing submissions remain readable after publish; previous version remains inspectable.",
+        "Unauthorized users cannot edit/publish; rejected confirmation leaves published version unchanged.",
+        "Tests cover material vs safe edits and query-vs-edit intent distinction."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-152",
+      "githubIssueNumber": 152,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/152",
+      "title": "[M6] Enforce application-scoped permissions, audit and change history across generated surfaces",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        135,
+        143,
+        145,
+        150
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "A single cross-surface permission matrix passes for owner/admin/reviewer/coordinator/participant across WhatsApp/web/API/worker.",
+        "No surface trusts client/model-supplied role/tenant/owner identifiers.",
+        "Every permission and application-version change is audited and visible to authorized owners.",
+        "Cross-tenant and cross-application IDOR tests fail closed."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-153",
+      "githubIssueNumber": 153,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/153",
+      "title": "[M4] Deliver football competition end-to-end acceptance scenario",
+      "parentEpic": 131,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "evaluation",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        134,
+        135,
+        136,
+        139,
+        140,
+        141,
+        142,
+        143,
+        144,
+        145,
+        146,
+        147,
+        148,
+        149
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "End-to-end test drives the complete organiser and team journey through supported channels/surfaces on PostgreSQL 17, with restart recovery and concurrent submission capacity protection.",
+        "Accepted teams ≤32, registered players ≤576 (32×18), maximum registration fees ₦3,200,000 derivable from records before refunds/fees.",
+        "No oversubscription or avoidable payment for unavailable place; delayed payment notifications and capacity changes converge safely.",
+        "No football-specific rules hardcoded in generic engine code; configuration/domain extension owns them.",
+        "All permissions, tenant isolation, audit, and existing Commerce/Homes regression gates pass."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-154",
+      "githubIssueNumber": 154,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/154",
+      "title": "[M5] Deliver training academy reuse acceptance scenario",
+      "parentEpic": 131,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "evaluation",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        142,
+        148,
+        149,
+        153
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Academy programme generated on the same engine: form reuse, application-specific validation, document requirements, three-instalment payment plan, outstanding balances, verified provider evidence, reminders, student IDs and administrative reporting.",
+        "Maximum expected registration fees ₦30,000,000 derivable from records.",
+        "Academy data is isolated from football programme data and survives restart and permission checks.",
+        "Assessment of programme-specific engineering is recorded; any abstraction failure identified is corrected with regression coverage before expanding further.",
+        "Existing football scenario and Commerce/Homes suites remain green."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-155",
+      "githubIssueNumber": 155,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/155",
+      "title": "[M7] Deliver education-consultant document collection acceptance scenario",
+      "parentEpic": 131,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "evaluation",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        143,
+        145,
+        146,
+        147,
+        148
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "An applicant can upload/resume documents and see accurate per-document statuses; reviewers can request replacements.",
+        "Missing/expiring document reminders are scheduled and survive restart; status/audit is durable.",
+        "Consultant can view/filter applicants and generate a completion checklist/export within workspace scope.",
+        "Data isolation, permission boundaries, retention/deletion and secure upload access tests pass."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-156",
+      "githubIssueNumber": 156,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/156",
+      "title": "[M7] Deliver group travel management acceptance scenario",
+      "parentEpic": 131,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "evaluation",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        142,
+        143,
+        145,
+        146,
+        148,
+        149
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "A travel programme can be configured and run on the same application engine with traveller/booking/payment/document relationships and tenant isolation.",
+        "Verified sandbox payment, document checklist, approval/status flow and reminders work end to end.",
+        "Existing football/academy/document scenarios do not regress.",
+        "Reusable vs travel-specific engineering is documented with follow-up issues for domain extensions."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-157",
+      "githubIssueNumber": 157,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/157",
+      "title": "[M9] Package Neo Registrations onboarding and run commercial validation",
+      "parentEpic": 131,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "research",
+        "operations",
+        "priority:P2",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        153,
+        154
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "A documented onboarding path exists from workspace creation to published programme.",
+        "Commercial validation plan lists explicit hypotheses, target customers, interview/pilot method, success metrics and stop/continue criteria, clearly marked as unexecuted until real evidence exists.",
+        "Engineering prerequisites for each pricing hypothesis are mapped to issues; no revenue claim is made from mathematical scenarios.",
+        "External customer participation is recorded as an external gate, not a fabricated result."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-158",
+      "githubIssueNumber": 158,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/158",
+      "title": "[M7] Build unified messaging capability for applications",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "integration",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        134,
+        136
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Messaging jobs are idempotent, tenant scoped, consent/opt-out checked and durable across restart.",
+        "Delivery status maps provider evidence; failed/retried messages are auditable and bounded.",
+        "Templates cannot leak secrets/private fields; personalization comes from records.",
+        "Mock/sandbox adapters prove contracts without live sends."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-159",
+      "githubIssueNumber": 159,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/159",
+      "title": "[M7] Build scheduling and booking capability",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "migration",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        136,
+        146
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Availability and slot generation respect timezone, duration, buffers, capacity and blackout dates.",
+        "Concurrent booking of one slot yields exactly one booking; duplicate requests are idempotent.",
+        "Paid-before-confirm rules use verified payments; unpaid/expired reservations release safely.",
+        "Reschedule/cancel/waitlist and reminders survive restart and are audited."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-160",
+      "githubIssueNumber": 160,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/160",
+      "title": "[M7] Build reporting, scheduled reports and export capability",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        142,
+        145,
+        146
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Reporting totals reconcile to source records/payment evidence; empty and partial data are truthful.",
+        "A user can ask for monthly revenue/programme comparison/completion counts and receive grounded results in appropriate formats.",
+        "Scheduled report creation and delivery are durable and idempotent.",
+        "Cross-workspace data and unauthorized fields never appear."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-161",
+      "githubIssueNumber": 161,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/161",
+      "title": "[M7] Build document generation capability for receipts, invoices, certificates and letters",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        142,
+        149
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Template rendering escapes/validates data and rejects invalid bindings; no arbitrary code execution.",
+        "Receipts/invoices reconcile to payment/ledger evidence; certificate/student IDs are unique and audited.",
+        "Generated files are private and accessible only to authorized recipients/roles; regeneration preserves version history.",
+        "Football/academy acceptance scenarios produce the expected confirmation/receipt/ID documents."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-162",
+      "githubIssueNumber": 162,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/162",
+      "title": "[M7] Build communication campaigns and consented broadcasts capability",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "integration",
+        "priority:P2",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        135,
+        158
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Excluded/opted-out/bounced/unconsented recipients are deterministically excluded before outbox creation.",
+        "Campaign sends are bounded, idempotent, auditable and survive restart.",
+        "No real messages in local/test; provider adapters use mock/sandbox.",
+        "Owner/reviewer permissions and tenant boundaries are enforced."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-163",
+      "githubIssueNumber": 163,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/163",
+      "title": "[M7] Build reusable identity verification capability for applicants and businesses",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "integration",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        134,
+        135
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Verification state is derived only from provider/authorized evidence, never customer claims/screenshots.",
+        "Sensitive identifiers are redacted/encrypted per policy and purged where required; tests prove no leakage in logs/prompts.",
+        "Manual review/rejection/expiry and retries are durable and audited.",
+        "Workspace isolation and role permissions prevent cross-tenant verification access."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-164",
+      "githubIssueNumber": 164,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/164",
+      "title": "[M7] Build external integration connection framework for business systems",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "integration",
+        "priority:P2",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        134,
+        136,
+        158
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "A workspace can connect/disconnect a mock provider with encrypted credentials, verified webhook and audit trail; revocation fails closed.",
+        "Commands are idempotent/reconciled; duplicate/late/unknown callbacks cannot corrupt records.",
+        "Provider credentials are never exposed in UI/logs/prompts/exports; cross-workspace use denied.",
+        "New live provider adoption requires certification issue and evidence, not code presence."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-165",
+      "githubIssueNumber": 165,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/165",
+      "title": "[M7] Build data intelligence for patterns, anomalies and opportunities over authoritative records",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "evaluation",
+        "priority:P2",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        142,
+        160
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Detectors produce reproducible results from test fixtures and match exact source records.",
+        "AI explanations cite computed outputs only and refuse when data is insufficient/unauthorized.",
+        "False-positive/false-negative behavior is documented and covered by tests.",
+        "No cross-tenant data leaks."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-166",
+      "githubIssueNumber": 166,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/166",
+      "title": "[M7] Implement platform billing, plans and usage metering",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "integration",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        134,
+        135
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Entitlements gate capabilities server-side consistently across web/WhatsApp/worker; exceeding limits fails closed or prompts upgrade.",
+        "Usage metering is idempotent, tenant scoped and auditable; duplicate events do not double-charge/count.",
+        "Plan changes/trials/cancellation produce deterministic state and evidence.",
+        "No live money movement or production billing activation is claimed from sandbox tests."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-167",
+      "githubIssueNumber": 167,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/167",
+      "title": "[M7] Establish security, privacy, observability and reliability baseline for Neo Core applications",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "security",
+        "operations",
+        "priority:P0",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        136,
+        139
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Security/privacy/reliability test matrix passes on PostgreSQL 17 with negative cases.",
+        "No high/critical dependency advisory on production paths; no secrets in config/output.",
+        "Every new application table has explicit privacy classification/deletion policy.",
+        "Runbook documents local/test/sandbox boundaries, rollback and operator recovery."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-168",
+      "githubIssueNumber": 168,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/168",
+      "title": "[M7] Extend evaluation and regression harness to Neo Core acceptance scenarios",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "evaluation",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        153,
+        154,
+        155,
+        156
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "All acceptance scenarios have deterministic owning tests/fixtures and pass on PostgreSQL 17.",
+        "Negative/adversarial cases fail closed as specified.",
+        "The harness can run locally without live provider calls and produces reviewable evidence.",
+        "Existing Commerce/Homes evaluation suites remain green."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-169",
+      "githubIssueNumber": 169,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/169",
+      "title": "[M9] Build industry templates and isolated domain extensions",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "priority:P2",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        153,
+        154,
+        156
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Templates instantiate on the same engine with their own wording/branding and isolated domain extensions.",
+        "Generic engine contains no template-specific conditionals; extension contracts are versioned and tested.",
+        "Each template has an onboarding flow and acceptance test on PostgreSQL 17.",
+        "Unvalidated templates are clearly marked planned, not marketable."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-170",
+      "githubIssueNumber": 170,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/170",
+      "title": "[M9] Implement internationalisation, accessibility and low-bandwidth application experience",
+      "parentEpic": 132,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "evaluation",
+        "priority:P2",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        145,
+        147
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Accessibility checks and responsive tests pass for generated registration/dashboard components; no horizontal overflow at 390px.",
+        "Locale/timezone formatting and translated copy work through configuration without code changes.",
+        "Low-bandwidth/draft recovery tests pass and do not lose submissions.",
+        "Unsupported locales fall back safely and are disclosed."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-171",
+      "githubIssueNumber": 171,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/171",
+      "title": "[M8] Implement isolated browser and computer execution runtime with recovery and human takeover",
+      "parentEpic": 133,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "evaluation",
+        "priority:P2",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        135,
+        136,
+        167
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Authorised test task completes end to end with verification evidence and cost/step limits enforced.",
+        "Unauthorised navigation, credential escalation, external side effects without confirmation and runaway execution fail closed.",
+        "Checkpoint/human takeover/recovery after interruption works and is audited.",
+        "Local/mock environment needs no paid infrastructure; production credential/legal gates are explicit external blockers."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-172",
+      "githubIssueNumber": 172,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/172",
+      "title": "[M0] Persist verified Neo Core audit, baseline, target architecture and durable programme records",
+      "parentEpic": 129,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P0",
+      "status": "in_progress",
+      "labels": [
+        "documentation",
+        "operations",
+        "priority:P0",
+        "status:ready",
+        "neo-core"
+      ],
+      "dependencies": [],
+      "branch": "ab/docs-0128-neo-core-programme",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0128-neo-core",
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Baseline checks are run and recorded with exact commands/exit codes on the base commit.",
+        "`docs/neo-core/` contains the required programme records and `npm run docs:check` / typecheck pass.",
+        "Every meaningful requirement area maps to a verified implementation, existing issue or new issue with no silent losses.",
+        "Issue manifest contains real GitHub numbers/URLs and dependency/status fields.",
+        "Durable handoff lets another session resume from repository + GitHub state alone."
+      ],
+      "verificationEvidence": [
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/environment.txt",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/env.log",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/typecheck.log",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/docs.log",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/audit.log",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/baseline/full-test.log"
+      ],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": "Finish programme records, run checks, independent review, commit/push and open draft PR into programme integration branch"
+    },
+    {
+      "programmeId": "NC-173",
+      "githubIssueNumber": 173,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/173",
+      "title": "[Research] Comparative persistent-agent architecture research and selective reuse decisions",
+      "parentEpic": 130,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "in_progress",
+      "labels": [
+        "research",
+        "evaluation",
+        "priority:P1",
+        "status:ready",
+        "neo-core"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "`docs/neo-core/OPEN-SOURCE-RESEARCH.md` records every named project with exact repository/commit/licence and citations for material claims.",
+        "Each meaningful pattern has a decision and rationale against current Neo code; no unnecessary framework dependency is introduced.",
+        "Real gaps create concrete GitHub issues; existing capabilities are documented as retained rather than replaced.",
+        "No live provider or external mutation is performed."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": "Collect delegated source research, persist OPEN-SOURCE-RESEARCH.md decisions and map real gaps to issues"
+    },
+    {
+      "programmeId": "NC-174",
+      "githubIssueNumber": 174,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/174",
+      "title": "[M2] Add bounded context consolidation with replay-safe memory journaling",
+      "parentEpic": 92,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        95,
+        96
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Long conversations/contexts compact to configured bounds while retaining active goals, constraints, confirmations and required evidence.",
+        "Replay reproduces the same context/summary and never reads/writes providers or mutates authoritative domain state.",
+        "Redaction/retention rules apply; sensitive data does not leak into summaries.",
+        "Tests cover boundary, empty/oversized context and compaction failure preserving the safe original state."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-175",
+      "githubIssueNumber": 175,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/175",
+      "title": "[M2] Enforce per-goal and per-turn model cost budgets with fallback and telemetry",
+      "parentEpic": 92,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        98,
+        102
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "A turn/goal cannot exceed configured token/cost limits; over-budget work fails closed or takes the approved fallback while preserving safe state.",
+        "Budget decisions are deterministic and recorded with model/provider/attempt evidence.",
+        "Deterministic fast paths prove zero model calls; mock providers prove fallback/ceiling boundaries.",
+        "Tenant isolation prevents one workspace's usage from affecting another's budget policy."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-176",
+      "githubIssueNumber": 176,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/176",
+      "title": "[M2] Add versioned reusable procedure registry compiled through Platform Core tools",
+      "parentEpic": 92,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P1",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "infrastructure",
+        "priority:P1",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        94
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "A procedure compiles into a registered dependency graph only if every referenced tool/policy/confirmation contract exists and is allowed for the domain.",
+        "Unknown tools, cycles, missing confirmations, cross-domain tools or unauthorized procedures fail closed.",
+        "Procedures are replayable under their historical version and cannot bypass existing confirmation/idempotency/permission order.",
+        "Tests prove reuse across two domains without adding domain logic to Platform Core."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    },
+    {
+      "programmeId": "NC-177",
+      "githubIssueNumber": 177,
+      "githubIssueUrl": "https://github.com/r-scheele/Neo/issues/177",
+      "title": "[M2] Add consented, purpose-bound long-term profile memory with correction and deletion",
+      "parentEpic": 92,
+      "milestone": "M8 — Neo Core Platform and Neo Registrations",
+      "state": "OPEN",
+      "priority": "P2",
+      "status": "blocked",
+      "labels": [
+        "feature",
+        "security",
+        "priority:P2",
+        "status:blocked",
+        "neo-core"
+      ],
+      "dependencies": [
+        94,
+        105
+      ],
+      "branch": null,
+      "worktree": null,
+      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "implementationCommit": null,
+      "pullRequest": null,
+      "acceptanceCriteria": [
+        "Memory is stored/used only with recorded consent and purpose; opt-out/deletion removes or pseudonymizes it across reads, prompts and derived caches.",
+        "User corrections supersede prior values and preserve audit provenance; cross-workspace/participant access fails closed.",
+        "Prompt/context builder includes only permitted, relevant memory within budget and redacts sensitive fields.",
+        "Privacy deletion tests cover new tables and prove no stale memory remains in retrieval."
+      ],
+      "verificationEvidence": [],
+      "reviewFindings": [],
+      "externalBlockers": [],
+      "nextAction": null
+    }
+  ]
+}

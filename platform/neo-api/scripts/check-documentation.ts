@@ -6,6 +6,13 @@ import { validateDocumentation } from "../src/shared/documentation-validation";
 
 const repositoryRoot = resolve(import.meta.dirname, "../../..");
 const handbookDirectory = join(repositoryRoot, "docs", "handbook");
+const neoCoreDirectory = join(repositoryRoot, "docs", "neo-core");
+const neoCoreMarkdownFiles = existsSync(neoCoreDirectory)
+  ? readdirSync(neoCoreDirectory)
+      .filter((name) => extname(name) === ".md")
+      .sort()
+      .map((name) => `docs/neo-core/${name}`)
+  : [];
 const markdownFiles = [
   "README.md",
   "docs/README.md",
@@ -21,6 +28,7 @@ const markdownFiles = [
     .filter((name) => extname(name) === ".md")
     .sort()
     .map((name) => `docs/handbook/${name}`),
+  ...neoCoreMarkdownFiles,
 ];
 
 let repositoryLinks = 0;
