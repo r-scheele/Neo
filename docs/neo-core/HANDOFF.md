@@ -7,23 +7,17 @@ programme IDs to real issue URLs, dependencies, status and evidence.
 ## Current checkpoint
 
 - **Programme master:** [#128](https://github.com/r-scheele/Neo/issues/128)
-- **Active issue:** [#142](https://github.com/r-scheele/Neo/issues/142)
-- **Branch:** `ab/feat-0142-generic-records`
-- **Worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0142-generic-records`
-- **Base commit:** `756746ff23370a2b33e1e073fe68119187463e08` (`programme/neo-core` tip; includes
-  issue #141 programme runtime merged via PR
-  [#186](https://github.com/r-scheele/Neo/pull/186))
+- **Active issue:** [#143](https://github.com/r-scheele/Neo/issues/143)
+- **Branch:** `ab/feat-0143-workflow-engine`
+- **Worktree:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0143-workflow-engine`
+- **Base commit:** `a9b83fd6a764a04deee6245f562df123a4ce003a` on `programme/neo-core`.
 - **Programme integration branch:** `programme/neo-core` (remote). Target issue PRs at
   it. Do **not** push programme work to `main`: a `main` push triggers the protected
   production auto-deploy workflow. Final integration to `main` remains a reviewable
   PR only.
-- **Status:** The programme includes #134 through #141. The #142 records service,
-  migration 123 and tests are in this worktree. The fourth review covered the initial
-  link changes. The latest changes reject misplaced link values and invalid CSV data.
-  [PR #187](https://github.com/r-scheele/Neo/pull/187) started at `0f2e25d`. The follow-up
-  covers archive filters, custom field names, cross-instance links and history, CSV limits,
-  and exports with no CSV columns. Single and bulk archive use the same mutation and audit logic.
-  Verification records live in `.worktrees/neo-core-evidence/m1-142/` and on [#142](https://github.com/r-scheele/Neo/issues/142).
+- **Status:** #142 is closed and merged via [PR #187](https://github.com/r-scheele/Neo/pull/187).
+  All three GitHub checks passed on `7f8a442debecb8de901acf4fcdd32b1e47159093`. The independent
+  senior review scored 9.0/10 and the specialist review passed. #143 is in progress.
 
 ## Resume steps
 
@@ -33,14 +27,14 @@ programme IDs to real issue URLs, dependencies, status and evidence.
    issue and the programme integration branch/PR state. Do not recreate existing
    issues; the manifest is idempotent by issue number/title.
 3. Check the worktree and branch:
-   `git -C /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0142-generic-records status --short --branch`.
+   `git -C /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0143-workflow-engine status --short --branch`.
 4. If raw evidence is missing, the copied baseline directory is
    `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/` (with
    `baseline/full-test.log`, `env.log`, `typecheck.log`, `docs.log`, `audit.log`,
    `diffcheck.log`, `environment.txt`). `/tmp/neo-core-evidence` was the original
    scratch source.
 5. Finish the active issue, run the required checks, request fresh independent
-   review, correct confirmed findings, then commit and push to the existing PR against the
+   review, correct confirmed findings, then commit and push to the issue PR against the
    programme integration branch. Only after integration does the next dependency-ready
    issue become active.
 
@@ -51,14 +45,14 @@ Use Node 24 and an isolated PostgreSQL 17 database:
 ```sh
 export PATH=/Users/Abdul/.local/share/mise/installs/node/24.16.0/bin:$PATH
 export npm_config_cache=/tmp/neo-npm-cache
-cd /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0142-generic-records/platform/neo-api
-export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0142_r2
+cd /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0143-workflow-engine/platform/neo-api
+export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0143
 
 # One-time database container if absent:
 # docker run -d --name neo-postgres-core-test --restart unless-stopped \
 #   -e POSTGRES_USER=neo -e POSTGRES_PASSWORD=neo -e POSTGRES_DB=neo_test \
 #   -p 127.0.0.1:5549:5432 postgres:17-alpine
-# PGPASSWORD=neo createdb -h 127.0.0.1 -p 5549 -U neo neo_test_0142_r2
+# PGPASSWORD=neo createdb -h 127.0.0.1 -p 5549 -U neo neo_test_0143
 
 npm run typecheck
 npm run docs:check
@@ -99,12 +93,8 @@ deterministic execution; workspace ID is the tenant key for new Neo Core data
 
 ## Next dependency-ready work
 
-Active: [#142](https://github.com/r-scheele/Neo/issues/142) generic records,
-relationships, search, history and import/export (migration 123,
-`src/neo-core/generic-records.ts`, tests, ADR-NC-020, spec/plan).
-
-After #142: [#143](https://github.com/r-scheele/Neo/issues/143) generic workflow and
-approval engine. The full order is in [EXECUTION-ORDER.md](EXECUTION-ORDER.md).
+Active: [#143](https://github.com/r-scheele/Neo/issues/143) workflow and approval engine.
+The full order is in [EXECUTION-ORDER.md](EXECUTION-ORDER.md).
 
 ## Evidence and reporting rules
 

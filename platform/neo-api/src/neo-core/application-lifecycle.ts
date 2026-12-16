@@ -13,6 +13,7 @@ import {
   type NeoTenantIsolationErrorCode,
 } from "./tenant-isolation";
 import { insertNeoCoreAuditLog } from "./workspace-audit";
+import { validateApprovalAssignments } from "./workflow-store";
 
 export const NEO_APPLICATION_LIFECYCLE_ACTIONS = {
   definitionCreated: "neo.application_definition.created",
@@ -258,6 +259,11 @@ export async function publishNeoApplicationDefinition(db: AppDatabase, input: {
       if (!same) {
         throw new NeoApplicationLifecycleError("incompatible_change", `Incompatible changes require explicit acknowledgement: ${expectedAck.join(", ")}.`);
       }
+    }
+    if (compiled.definition.workflow.approvals) {
+      await validateApprovalAssignments(transaction, {
+        workspaceId: context.workspaceId, definitionId, policies: compiled.definition.workflow.approvals,
+      });
     }
     const versionNumber = (latest?.version_number ?? 0) + 1;
     const versionId = randomUUID();
@@ -507,6 +513,16 @@ function compareRoles(previous: NeoApplicationDefinition, candidate: NeoApplicat
 }
 
 function compareWorkflow(previous: NeoApplicationDefinition, candidate: NeoApplicationDefinition, add: (path: string, kind: NeoApplicationCompatibilityChange["kind"], description: string) => void): void {
+  const oldApprovals = new Map((previous.workflow.approvals ?? []).map((policy) => [policy.recordKey, policy]));
+  const newApprovals = new Map((candidate.workflow.approvals ?? []).map((policy) => [policy.recordKey, policy]));
+  for (const [key, policy] of oldApprovals) {
+    if (stableJson(policy) !== stableJson(newApprovals.get(key))) {
+      add(`workflow.approvals.${key}`, "incompatible", "Approval policy changed or was removed.");
+    }
+  }
+  for (const key of newApprovals.keys()) {
+    if (!oldApprovals.has(key)) add(`workflow.approvals.${key}`, "additive", "Approval policy was added for future versions.");
+  }
   if (previous.workflow.initialStage !== candidate.workflow.initialStage) add("workflow.initialStage", "incompatible", "Initial workflow stage changed.");
   const oldStages = new Map(previous.workflow.stages.map((stage) => [stage.key, stage]));
   const newStages = new Map(candidate.workflow.stages.map((stage) => [stage.key, stage]));
