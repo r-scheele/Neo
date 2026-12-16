@@ -316,7 +316,24 @@ export async function createProgrammeSubmission(db: AppDatabase, input: CreatePr
   return await createSubmission(db, context, input);
 }
 
-async function createSubmission(db: AppDatabase, context: ProgrammeSubmissionActor, input: CreateProgrammeSubmission): Promise<NeoProgrammeSubmissionRecord> {
+export async function createPublicProgrammeApplication(db: AppDatabase, input: {
+  workspaceId: string; instanceId: string; recordKey: string; programmeToken: string;
+}) {
+  return await db.transaction(async (tx) => {
+    await resolveNeoPublicAccessToken(tx, {
+      token: input.programmeToken, workspaceId: input.workspaceId, scopeType: "programme", scopeRef: input.instanceId,
+      requiredCapability: "form.submit", consume: true,
+    });
+    const submissionId = randomUUID();
+    return await createSubmission(tx, { workspaceId: input.workspaceId, publicFormSubmissionId: submissionId }, {
+      instanceId: input.instanceId, kind: "application", recordKey: input.recordKey,
+    }, submissionId);
+  });
+}
+
+async function createSubmission(
+  db: AppDatabase, context: ProgrammeSubmissionActor, input: CreateProgrammeSubmission, id = randomUUID(),
+): Promise<NeoProgrammeSubmissionRecord> {
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
   const kind = enumValue(input.kind, "Submission kind", ["application", "participant"] as const);
   const now = validateNow(input.now);
@@ -326,12 +343,19 @@ async function createSubmission(db: AppDatabase, context: ProgrammeSubmissionAct
   const parentSubmissionId = input.parentSubmissionId === undefined ? undefined : requiredText(input.parentSubmissionId, "Parent submission id", 200);
   if (kind === "application" && parentSubmissionId) throw new NeoProgrammeRuntimeError("invalid_input", "Applications cannot have a parent submission.");
   if (kind === "participant" && !parentSubmissionId) throw new NeoProgrammeRuntimeError("invalid_input", "Participants require an application parent.");
-  const id = randomUUID();
   try {
     return await db.transaction(async (transaction) => {
       const instance = await transaction.queryOne<InstanceRow>("SELECT * FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [context.workspaceId, instanceId]);
       if (!instance) throw new NeoProgrammeRuntimeError("not_found", "Programme instance not found.");
       if (instance.status === "closed" || instance.status === "archived") throw new NeoProgrammeRuntimeError("instance_closed", "Programme instance is closed.");
+      if (kind === "application" && context.publicFormSubmissionId) {
+        const workspace = await transaction.queryOne(
+          "SELECT id FROM neo_workspaces WHERE id = $1 AND status = 'active' FOR SHARE", [context.workspaceId],
+        );
+        if (!workspace || instance.status !== "open" || (instance.closes_at && instance.closes_at <= new Date().toISOString())) {
+          throw new NeoProgrammeRuntimeError("instance_closed", "Programme registration is unavailable.");
+        }
+      }
       const definition = (await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id)).compiled.definition;
       let recordKey: string;
       let participantIndex: number | undefined;
