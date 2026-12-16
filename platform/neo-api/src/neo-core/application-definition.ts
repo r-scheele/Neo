@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
 
+import {
+  capabilityKindForPageComponent, NEO_PAGE_COLUMN_COMPONENTS, NEO_PAGE_COLUMN_TYPES,
+  NEO_PAGE_COMPONENT_CONTRACT, NEO_PAGE_COMPONENT_TYPES, type NeoPageComponentType,
+} from "./page-component-contract";
 export const NEO_APPLICATION_DEFINITION_CONTRACT_VERSION = 1 as const;
 export const NEO_APPLICATION_DEFINITION_LIMITS = {
   maxBytes: 262_144,
@@ -124,10 +128,11 @@ export type NeoPaymentsDefinition = { currency: string; rules: NeoPaymentRuleDef
 export type NeoCapabilityDefinition = { key: string; kind: "whatsapp" | "web" | "payment" | "upload" | "notification" | "export"; required: boolean };
 export type NeoPageComponentDefinition = {
   key: string;
-  type: "text" | "form" | "record_list" | "status" | "payment" | "upload";
+  type: NeoPageComponentType;
   title?: string;
   capability?: string;
   binding?: { formKey?: string; recordKey?: string; paymentRuleKey?: string; workflowStageKey?: string };
+  columns?: string[];
 };
 export type NeoPageDefinition = { key: string; title: string; description?: string; components: NeoPageComponentDefinition[] };
 export type NeoScheduledActionDefinition = {
@@ -157,7 +162,6 @@ export type CompiledNeoApplicationDefinition = {
 const FORBIDDEN_KEYS = new Set(["expression", "expressions", "code", "script", "javascript", "sql", "template", "templates", "eval", "exec", "function"]);
 const FIELD_TYPES: readonly NeoFieldType[] = ["text", "long_text", "email", "phone", "date", "number", "select", "multi_select", "boolean", "file_upload", "reference", "identifier"];
 const CAPABILITY_KINDS = ["whatsapp", "web", "payment", "upload", "notification", "export"] as const;
-const COMPONENT_TYPES = ["text", "form", "record_list", "status", "payment", "upload"] as const;
 const STAGE_KINDS = ["draft", "submitted", "under_review", "changes_requested", "approved", "rejected", "withdrawn", "open", "paused", "closed", "archived"] as const;
 const CONDITION_OPS = ["equals", "not_equals", "in", "not_in", "exists", "gt", "lt"] as const;
 const KEY_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -171,7 +175,7 @@ export function compileNeoApplicationDraft(input: unknown): CompiledNeoApplicati
   return compileDefinition(input, true);
 }
 
-function compileDefinition(input: unknown, validateNewVisibility: boolean): CompiledNeoApplicationDefinition {
+function compileDefinition(input: unknown, strictDraft: boolean): CompiledNeoApplicationDefinition {
   validateJsonBoundary(input);
   const root = expectRecord(input, "$", new Set([
     "contractVersion", "identity", "records", "forms", "roles", "workflow", "capacity", "payments",
@@ -183,8 +187,8 @@ function compileDefinition(input: unknown, validateNewVisibility: boolean): Comp
   const identity = parseIdentity(root.identity);
   const records = sortByKey(parseRecords(root.records));
   const recordMap = new Map<string, NeoRecordDefinition>(records.map((record) => [record.key, record]));
-  validateRecordReferencesAndConditions(records, recordMap, validateNewVisibility);
-  const forms = sortByKey(parseForms(root.forms, recordMap, validateNewVisibility));
+  validateRecordReferencesAndConditions(records, recordMap, strictDraft);
+  const forms = sortByKey(parseForms(root.forms, recordMap, strictDraft));
   const roles = sortByKey(parseRoles(root.roles));
   const rolePermissions = new Set(roles.flatMap((role) => role.permissions));
   const capacity = parseCapacity(root.capacity, recordMap);
@@ -195,10 +199,13 @@ function compileDefinition(input: unknown, validateNewVisibility: boolean): Comp
   const payments = parsePayments(root.payments);
   const capabilities = sortByKey(root.capabilities === undefined ? [] : parseCapabilities(root.capabilities));
   const capabilityKeys = new Set(capabilities.map((capability) => capability.key));
-  const formKeys = new Set(forms.map((form) => form.key));
+  const formMap = new Map(forms.map((form) => [form.key, form]));
+  const capabilityKinds = new Map(capabilities.map((capability) => [capability.key, capability.kind]));
   const paymentRuleKeys = new Set(payments.rules.map((rule) => rule.key));
   const stageKeys = new Set(workflow.stages.map((stage) => stage.key));
-  const pages = sortByKey(root.pages === undefined ? [] : parsePages(root.pages, { formKeys, recordMap, paymentRuleKeys, stageKeys, capabilityKeys }));
+  const pages = sortByKey(root.pages === undefined ? [] : parsePages(
+    root.pages, { formMap, recordMap, paymentRuleKeys, stageKeys, capabilityKinds }, strictDraft,
+  ));
   const scheduledActions = sortByKey(root.scheduledActions === undefined ? [] : parseScheduledActions(root.scheduledActions, { stageKeys, paymentRuleKeys, capabilityKeys }));
   if (pages.length === 0) throw new NeoApplicationDefinitionError("invalid_value", "$.pages", "At least one application page is required.");
   const definition: NeoApplicationDefinition = {
@@ -736,7 +743,11 @@ function parseCapabilities(value: unknown): NeoCapabilityDefinition[] {
 
 function parsePages(
   value: unknown,
-  refs: { formKeys: Set<string>; recordMap: Map<string, NeoRecordDefinition>; paymentRuleKeys: Set<string>; stageKeys: Set<string>; capabilityKeys: Set<string> },
+  refs: {
+    formMap: Map<string, NeoFormDefinition>; recordMap: Map<string, NeoRecordDefinition>;
+    paymentRuleKeys: Set<string>; stageKeys: Set<string>; capabilityKinds: Map<string, NeoCapabilityDefinition["kind"]>;
+  },
+  strictDraft: boolean,
 ): NeoPageDefinition[] {
   const values = array(value, "$.pages", 1, NEO_APPLICATION_DEFINITION_LIMITS.maxPages);
   const pageKeys = new Set<string>();
@@ -752,14 +763,18 @@ function parsePages(
     const componentKeys = new Set<string>();
     const components = componentValues.map((componentItem, componentIndex) => {
       const componentPath = `${path}.components[${componentIndex}]`;
-      const component = expectRecord(componentItem, componentPath, new Set(["key", "type", "title", "capability", "binding"]));
+      const component = expectRecord(componentItem, componentPath, new Set(["key", "type", "title", "capability", "binding", "columns"]));
       const componentKey = keyValue(component.key, `${componentPath}.key`);
       if (componentKeys.has(componentKey)) throw new NeoApplicationDefinitionError("duplicate_key", `${componentPath}.key`, `Duplicate page component key: ${componentKey}.`);
       componentKeys.add(componentKey);
       const componentTitle = component.title === undefined ? undefined : text(component.title, `${componentPath}.title`, 1, 160);
-      const type = enumValue(component.type, `${componentPath}.type`, COMPONENT_TYPES);
+      const type = enumValue(component.type, `${componentPath}.type`, NEO_PAGE_COMPONENT_TYPES);
       const capability = component.capability === undefined ? undefined : keyValue(component.capability, `${componentPath}.capability`);
-      if (capability && !refs.capabilityKeys.has(capability)) throw new NeoApplicationDefinitionError("dead_reference", `${componentPath}.capability`, `Component references unknown capability: ${capability}.`);
+      if (capability && !refs.capabilityKinds.has(capability)) throw new NeoApplicationDefinitionError("dead_reference", `${componentPath}.capability`, `Component references unknown capability: ${capability}.`);
+      if (strictDraft && capability && refs.capabilityKinds.get(capability) !== capabilityKindForPageComponent(type)) {
+        throw new NeoApplicationDefinitionError("unsupported_capability", `${componentPath}.capability`,
+          `${type} components require a ${capabilityKindForPageComponent(type)} capability.`);
+      }
       let binding: NeoPageComponentDefinition["binding"];
       if (component.binding !== undefined) {
         const bindingRecord = expectRecord(component.binding, `${componentPath}.binding`, new Set(["formKey", "recordKey", "paymentRuleKey", "workflowStageKey"]));
@@ -767,24 +782,48 @@ function parsePages(
         const recordKey = bindingRecord.recordKey === undefined ? undefined : keyValue(bindingRecord.recordKey, `${componentPath}.binding.recordKey`);
         const paymentRuleKey = bindingRecord.paymentRuleKey === undefined ? undefined : keyValue(bindingRecord.paymentRuleKey, `${componentPath}.binding.paymentRuleKey`);
         const workflowStageKey = bindingRecord.workflowStageKey === undefined ? undefined : keyValue(bindingRecord.workflowStageKey, `${componentPath}.binding.workflowStageKey`);
-        if (formKey && !refs.formKeys.has(formKey)) throw new NeoApplicationDefinitionError("dead_reference", `${componentPath}.binding.formKey`, `Component references unknown form: ${formKey}.`);
+        if (formKey && !refs.formMap.has(formKey)) throw new NeoApplicationDefinitionError("dead_reference", `${componentPath}.binding.formKey`, `Component references unknown form: ${formKey}.`);
         if (recordKey && !refs.recordMap.has(recordKey)) throw new NeoApplicationDefinitionError("dead_reference", `${componentPath}.binding.recordKey`, `Component references unknown record: ${recordKey}.`);
         if (paymentRuleKey && !refs.paymentRuleKeys.has(paymentRuleKey)) throw new NeoApplicationDefinitionError("dead_reference", `${componentPath}.binding.paymentRuleKey`, `Component references unknown payment rule: ${paymentRuleKey}.`);
         if (workflowStageKey && !refs.stageKeys.has(workflowStageKey)) throw new NeoApplicationDefinitionError("dead_reference", `${componentPath}.binding.workflowStageKey`, `Component references unknown workflow stage: ${workflowStageKey}.`);
         binding = { ...(formKey ? { formKey } : {}), ...(recordKey ? { recordKey } : {}), ...(paymentRuleKey ? { paymentRuleKey } : {}), ...(workflowStageKey ? { workflowStageKey } : {}) };
       }
-      if (type === "form" || type === "upload") {
-        if (!binding?.formKey) throw new NeoApplicationDefinitionError("invalid_value", `${componentPath}.binding.formKey`, `${type} components require a form binding.`);
-      } else if (type === "record_list") {
-        if (!binding?.recordKey) throw new NeoApplicationDefinitionError("invalid_value", `${componentPath}.binding.recordKey`, "record_list components require a record binding.");
-      } else if (type === "payment") {
-        if (!binding?.paymentRuleKey) throw new NeoApplicationDefinitionError("invalid_value", `${componentPath}.binding.paymentRuleKey`, "payment components require a paymentRule binding.");
-      } else if (type === "status") {
-        if (!binding?.workflowStageKey) throw new NeoApplicationDefinitionError("invalid_value", `${componentPath}.binding.workflowStageKey`, "status components require a workflowStage binding.");
-      } else if (binding) {
-        throw new NeoApplicationDefinitionError("invalid_value", `${componentPath}.binding`, "text components cannot declare a binding.");
+      const requiredBinding = NEO_PAGE_COMPONENT_CONTRACT[type].binding;
+      if (requiredBinding && !binding?.[requiredBinding]) {
+        throw new NeoApplicationDefinitionError("invalid_value", `${componentPath}.binding.${requiredBinding}`,
+          `${type} components require a ${requiredBinding.slice(0, -3)} binding.`);
       }
-      return { key: componentKey, type, ...(componentTitle ? { title: componentTitle } : {}), ...(capability ? { capability } : {}), ...(binding ? { binding } : {}) };
+      if (!requiredBinding && binding) {
+        throw new NeoApplicationDefinitionError("invalid_value", `${componentPath}.binding`, `${type} components cannot declare a binding.`);
+      }
+      if (strictDraft && binding && Object.keys(binding).some((key) => key !== requiredBinding)) {
+        throw new NeoApplicationDefinitionError("invalid_value", `${componentPath}.binding`, "The component includes an unsupported binding.");
+      }
+      if (strictDraft && binding?.formKey) {
+        const form = refs.formMap.get(binding.formKey)!;
+        const fields = new Set(form.sections.flatMap((section) => section.fields));
+        if (refs.recordMap.get(form.recordKey)?.fields.some((field) => fields.has(field.key) && field.type === "reference")) {
+          throw new NeoApplicationDefinitionError("invalid_value", `${componentPath}.binding.formKey`,
+            "Relationship questions require a dedicated selection interface.");
+        }
+      }
+      let columns: string[] | undefined;
+      if (component.columns !== undefined) {
+        const record = binding?.recordKey ? refs.recordMap.get(binding.recordKey) : undefined;
+        if (!record || !NEO_PAGE_COLUMN_COMPONENTS.has(type)) {
+          throw new NeoApplicationDefinitionError("invalid_value", `${componentPath}.columns`, "Only record display components can select columns.");
+        }
+        columns = array(component.columns, `${componentPath}.columns`, 1, 8).map((item, index) => {
+          const key = keyValue(item, `${componentPath}.columns[${index}]`);
+          if (!record.fields.some((field) => field.key === key && NEO_PAGE_COLUMN_TYPES.has(field.type))) {
+            throw new NeoApplicationDefinitionError("invalid_value", `${componentPath}.columns[${index}]`, "Column must be a displayable field of the bound record.");
+          }
+          return key;
+        });
+        if (new Set(columns).size !== columns.length) throw new NeoApplicationDefinitionError("duplicate_key", `${componentPath}.columns`, "Columns must be unique.");
+      }
+      return { key: componentKey, type, ...(componentTitle ? { title: componentTitle } : {}), ...(capability ? { capability } : {}),
+        ...(binding ? { binding } : {}), ...(columns ? { columns } : {}) };
     });
     return { key, title, ...(description ? { description } : {}), components };
   });
