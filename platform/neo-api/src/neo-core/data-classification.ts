@@ -189,6 +189,48 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     deletion: { method: "revoke_and_expire", note: "Raw step-up secrets are never stored." },
     legalHold: "not_applicable",
   },
+  {
+    table: "neo_application_message_recipients", category: "membership", privacySensitiveFields: ["recipient_user_id"],
+    retention: { kind: "while_active", note: "Recipient binding stays with the submission and its message history." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Retire message history before deleting the recipient binding." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_application_message_preferences", category: "public_access", privacySensitiveFields: ["recipient_user_id"],
+    retention: { kind: "while_active", note: "Keep the recipient's current opt-in or opt-out for the workspace and purpose." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Workspace deletion removes recipient preferences." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_application_message_channels", category: "workspace_metadata", privacySensitiveFields: ["route_key"],
+    retention: { kind: "while_active", note: "Keep the approved route and budget while the workspace uses the channel." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Channel configuration contains a route reference and no credentials." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_application_message_templates", category: "workspace_metadata", privacySensitiveFields: ["approved_by_user_id", "body"],
+    retention: { kind: "while_active", note: "Keep each approved template with its pinned application version." },
+    deletion: { method: "immutable_audit_minimize", note: "Remove message references before deleting retired templates." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_application_message_handover", category: "workspace_metadata", privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "Keep the latest handover state for the bound submission." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Recipient binding deletion removes its handover state." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_application_messages", category: "workspace_metadata", privacySensitiveFields: ["recipient_user_id", "provider_reference", "occurrence_key", "rendered_body"],
+    retention: { kind: "while_active", note: "Delivery state and cost support retries, history and evidence." },
+    deletion: { method: "immutable_audit_minimize", note: "Retains scoped references and delivery evidence without recipient contact addresses or raw provider payloads." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_application_message_delivery_events", category: "audit", privacySensitiveFields: ["provider_reference", "provider_event_id"],
+    retention: { kind: "while_active", note: "Keep verified delivery outcomes with their message history." },
+    deletion: { method: "immutable_audit_minimize", note: "Normalizes provider outcomes and retains no raw provider payload." },
+    legalHold: "supported",
+  },
 ];
 
 export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {

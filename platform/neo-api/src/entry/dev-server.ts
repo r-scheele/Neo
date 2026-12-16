@@ -8,6 +8,7 @@ import { documentationResponseForPath } from "../shared/documentation";
 import { queueSnapshot, runDurableWorkerOnce } from "../shared/durable-queue";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
+import { neoApplicationMessagingQueue } from "../neo-core/application-messaging";
 import { randomUUID } from "node:crypto";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
 import { createHomesSearchAgentHandler } from "../homes/mobile-search-agent/index";
@@ -184,6 +185,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   }, betaPolicy);
   const ninVerificationProvider = createCertifiedNinProvider(db, rawNinVerificationProvider, providerCertificationGate(env, certificationTargets.identity), betaPolicy);
   const workerHandlers = createRuntimeWorkerHandlers(db, {
+    domainQueueRegistrations: [neoApplicationMessagingQueue()],
     whatsappProvider,
     paymentProvider,
     logisticsProvider,
