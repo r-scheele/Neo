@@ -147,13 +147,18 @@ export function createNeoWorkflowEngine(db: AppDatabase, options: { clock?: () =
       });
     },
 
-    async listReviewQueue(actor: Reviewer, input: { workspaceId: string; instanceId: string; limit?: number; offset?: number }) {
-      strictKeys(input, ["workspaceId", "instanceId", "limit", "offset"]);
+    async listReviewQueue(actor: Pick<Reviewer, "userId">, input: {
+      workspaceId: string; instanceId: string; limit?: number; offset?: number; stageKind?: "submitted" | "under_review";
+    }) {
+      strictKeys(input, ["workspaceId", "instanceId", "limit", "offset", "stageKind"]);
       const workspaceId = text(input.workspaceId, "Workspace id");
       const instanceId = text(input.instanceId, "Instance id");
       const userId = text(actor.userId, "Reviewer id");
       const limit = boundedInteger(input.limit, 25, 1, 100);
       const offset = boundedInteger(input.offset, 0, 0, 10_000);
+      if (input.stageKind !== undefined && input.stageKind !== "submitted" && input.stageKind !== "under_review") {
+        throw new NeoWorkflowError("invalid_input", "Unsupported review queue stage.");
+      }
       return await withMembershipSnapshot(db, workspaceId, userId, async (tx) => {
         const context = await instanceAccess(tx, workspaceId, instanceId, userId, "submission.review");
         if (!context.authorization.permissions.includes("submission.approve")) {
@@ -164,12 +169,13 @@ export function createNeoWorkflowEngine(db: AppDatabase, options: { clock?: () =
            AND (t.assigned_user_id = $4 OR (t.assigned_user_id IS NULL AND NOT ${hasOtherNamedSlot}))
            AND t.state = 'pending' AND r.status = 'pending' AND i.status <> 'archived'
            AND (t.due_at IS NULL OR t.due_at > $5)
+           AND ($8::text IS NULL OR s.status = $8)
            AND NOT EXISTS (SELECT 1 FROM neo_workflow_history h WHERE h.workspace_id = t.workspace_id
              AND h.run_id = t.run_id AND h.step = t.step AND h.actor_user_id = $4 AND h.confirmation_id IS NOT NULL)
            ORDER BY t.updated_at DESC, t.id LIMIT $6 OFFSET $7`,
-          [workspaceId, instanceId, context.authorization.roleKey, userId, now(), limit, offset],
+          [workspaceId, instanceId, context.authorization.roleKey, userId, now(), limit, offset, input.stageKind ?? null],
         );
-        return tasks.map(taskSummary);
+        return tasks.map((task) => ({ ...taskSummary(task), recordKey: task.record_key }));
       });
     },
 
