@@ -194,9 +194,14 @@ real payment, production deployment or production database was used.
   `23505`/`40P01`/`40001` to domain errors. Dynamic
   forms (#144), generated interfaces (#145), public pages (#147), documents (#148), payments
   (#149) and Excel/XLSX export (#160) remain deferred.
-- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0142-generic-records`
-  on branch `ab/feat-0142-generic-records`; isolated test database
-  `neo_test_0142_r2` on port `5549`.
+  Integrated in [#187](https://github.com/r-scheele/Neo/pull/187) at `a9b83fd`.
+- Issue [#143](https://github.com/r-scheele/Neo/issues/143) adds approval policies to
+  published definitions. The backend stores each run, decision and deadline, enforces
+  reviewer scope, and uses the programme transition and payment reconciliation for the
+  result. Generated review interfaces are planned in #145.
+- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0143-workflow-engine`
+  on branch `ab/feat-0143-workflow-engine`; isolated test database
+  `neo_test_0143` on port `5549`.
 
 ## Known boundaries and external gates
 

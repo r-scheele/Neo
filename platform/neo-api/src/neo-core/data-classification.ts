@@ -157,6 +157,38 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     deletion: { method: "cascade_on_workspace_delete", note: "Cascades with instance/workspace deletion; source CSV bytes are never stored, only preview diagnostics and result record ids." },
     legalHold: "supported",
   },
+  {
+    table: "neo_workflow_runs",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["answers_json"],
+    retention: { kind: "while_active", note: "Prior submission snapshots are retained with their programme for review history." },
+    deletion: { method: "immutable_audit_minimize", note: "Review snapshots require the programme retention and erasure process." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_workflow_tasks",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["assigned_user_id"],
+    retention: { kind: "while_active", note: "Task assignments follow the approval run." },
+    deletion: { method: "immutable_audit_minimize", note: "Retained with review decision evidence." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_workflow_history",
+    category: "audit",
+    privacySensitiveFields: ["actor_user_id", "target_user_id", "reason"],
+    retention: { kind: "legal_hold", note: "Reviewer decisions and changes are retained as approval evidence." },
+    deletion: { method: "immutable_audit_minimize", note: "Reasons are restricted to scoped readers and excluded from the workspace audit chain." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_workflow_step_up",
+    category: "public_access",
+    privacySensitiveFields: ["secret_hash"],
+    retention: { kind: "fixed_days", days: 1, note: "One-time verification expires with the decision preview and is removed after use or by the deadline worker." },
+    deletion: { method: "revoke_and_expire", note: "Raw step-up secrets are never stored." },
+    legalHold: "not_applicable",
+  },
 ];
 
 export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {

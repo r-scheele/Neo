@@ -7,6 +7,7 @@ import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
 import { queueSnapshot, runDurableWorkerOnce } from "../shared/durable-queue";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
+import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
 import { randomUUID } from "node:crypto";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
 import { createHomesSearchAgentHandler } from "../homes/mobile-search-agent/index";
@@ -234,6 +235,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   let workerRunning = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
+  let lastWorkflowDeadlineSweep = 0;
   const runWorker = async () => {
     if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
     workerRunning = true;
@@ -242,6 +244,12 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       if (Date.now() - lastHomesMediaCleanup >= 30_000) {
         lastHomesMediaCleanup = Date.now();
         await drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined);
+      }
+      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {
+        lastWorkflowDeadlineSweep = Date.now();
+        await sweepNeoWorkflowDeadlines(db).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo workflow deadline sweep failed", error instanceof Error ? error.name : "UnknownError");
+        });
       }
       for (let index = 0; index < 50 && !shuttingDown; index += 1) {
         if (input.workerEnabled?.() === false) break;

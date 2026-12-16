@@ -81,7 +81,23 @@ export type NeoFormDefinition = { key: string; title: string; description?: stri
 export type NeoRoleDefinition = { key: string; name: string; permissions: string[] };
 export type NeoWorkflowTransitionDefinition = { key: string; to: string; label?: string; requiresApproval?: boolean; permission?: string };
 export type NeoWorkflowStageDefinition = { key: string; label: string; kind: string; transitions: NeoWorkflowTransitionDefinition[] };
-export type NeoWorkflowDefinition = { initialStage: string; stages: NeoWorkflowStageDefinition[] };
+export type NeoApprovalReviewer = { roleKey: string; userId?: string };
+export type NeoApprovalStep = {
+  key: string;
+  label: string;
+  reviewers: NeoApprovalReviewer[];
+  requiredApprovals: number;
+  when?: { field: string; op: "gte" | "lt"; value: number };
+  deadline?: { minutes: number; escalationRoleKey: string };
+  allowDelegation?: boolean;
+  requireStepUp?: boolean;
+};
+export type NeoApprovalPolicy = { recordKey: string; steps: NeoApprovalStep[] };
+export type NeoWorkflowDefinition = {
+  initialStage: string;
+  stages: NeoWorkflowStageDefinition[];
+  approvals?: NeoApprovalPolicy[];
+};
 export type NeoCapacityDefinition = {
   maxRecords: number;
   recordKey: string;
@@ -156,8 +172,11 @@ export function compileNeoApplicationDefinition(input: unknown): CompiledNeoAppl
   const forms = sortByKey(parseForms(root.forms, recordMap));
   const roles = sortByKey(parseRoles(root.roles));
   const rolePermissions = new Set(roles.flatMap((role) => role.permissions));
-  const workflow = parseWorkflow(root.workflow, rolePermissions);
   const capacity = parseCapacity(root.capacity, recordMap);
+  const workflow = parseWorkflow(root.workflow, rolePermissions, recordMap, new Set(roles.map((role) => role.key)));
+  if (workflow.approvals?.some((policy) => policy.recordKey !== capacity.recordKey)) {
+    throw new NeoApplicationDefinitionError("dead_reference", "$.workflow.approvals", "Approval policies must target the programme application record.");
+  }
   const payments = parsePayments(root.payments);
   const capabilities = sortByKey(root.capabilities === undefined ? [] : parseCapabilities(root.capabilities));
   const capabilityKeys = new Set(capabilities.map((capability) => capability.key));
@@ -411,8 +430,13 @@ function parseRoles(value: unknown): NeoRoleDefinition[] {
   });
 }
 
-function parseWorkflow(value: unknown, rolePermissions: Set<string>): NeoWorkflowDefinition {
-  const workflow = expectRecord(value, "$.workflow", new Set(["initialStage", "stages"]));
+function parseWorkflow(
+  value: unknown,
+  rolePermissions: Set<string>,
+  records: ReadonlyMap<string, NeoRecordDefinition>,
+  roleKeys: ReadonlySet<string>,
+): NeoWorkflowDefinition {
+  const workflow = expectRecord(value, "$.workflow", new Set(["initialStage", "stages", "approvals"]));
   const initialStage = keyValue(workflow.initialStage, "$.workflow.initialStage");
   const stageValues = array(workflow.stages, "$.workflow.stages", 1, NEO_APPLICATION_DEFINITION_LIMITS.maxStages);
   const stageKeys = new Set<string>();
@@ -449,7 +473,90 @@ function parseWorkflow(value: unknown, rolePermissions: Set<string>): NeoWorkflo
       }
     }
   }
-  return { initialStage, stages: sortByKey(stages).map((stage) => ({ ...stage, transitions: sortByKey(stage.transitions) })) };
+  const approvals = workflow.approvals === undefined ? undefined : parseApprovalPolicies(workflow.approvals, records, roleKeys);
+  return {
+    initialStage,
+    stages: sortByKey(stages).map((stage) => ({ ...stage, transitions: sortByKey(stage.transitions) })),
+    ...(approvals ? { approvals } : {}),
+  };
+}
+
+function parseApprovalPolicies(
+  value: unknown, records: ReadonlyMap<string, NeoRecordDefinition>, roleKeys: ReadonlySet<string>,
+): NeoApprovalPolicy[] {
+  const recordKeys = new Set<string>();
+  const policies = array(value, "$.workflow.approvals", 1, NEO_APPLICATION_DEFINITION_LIMITS.maxRecords);
+  const roleKeyAt = (value: unknown, path: string): string => {
+    const key = keyValue(value, path);
+    if (!roleKeys.has(key)) throw new NeoApplicationDefinitionError("dead_reference", path, "Unknown approval role.");
+    return key;
+  };
+  return policies.map((value, index) => {
+    const path = `$.workflow.approvals[${index}]`;
+    const policy = expectRecord(value, path, new Set(["recordKey", "steps"]));
+    const recordKey = keyValue(policy.recordKey, `${path}.recordKey`);
+    const record = records.get(recordKey);
+    if (!record) throw new NeoApplicationDefinitionError("dead_reference", `${path}.recordKey`, "Unknown approval record type.");
+    if (recordKeys.has(recordKey)) throw new NeoApplicationDefinitionError("duplicate_key", `${path}.recordKey`, "Only one approval policy per record type is allowed.");
+    recordKeys.add(recordKey);
+    const stepKeys = new Set<string>();
+    const steps = array(policy.steps, `${path}.steps`, 1, NEO_APPLICATION_DEFINITION_LIMITS.maxStages).map((value, index): NeoApprovalStep => {
+      const stepPath = `${path}.steps[${index}]`;
+      const step = expectRecord(value, stepPath, new Set(["key", "label", "reviewers", "requiredApprovals", "when", "deadline", "allowDelegation", "requireStepUp"]));
+      const key = keyValue(step.key, `${stepPath}.key`);
+      if (stepKeys.has(key)) throw new NeoApplicationDefinitionError("duplicate_key", `${stepPath}.key`, "Approval step key is already used.");
+      stepKeys.add(key);
+      const reviewers = array(step.reviewers, `${stepPath}.reviewers`, 1, 20).map((value, index): NeoApprovalReviewer => {
+        const reviewerPath = `${stepPath}.reviewers[${index}]`;
+        const reviewer = expectRecord(value, reviewerPath, new Set(["roleKey", "userId"]));
+        const roleKey = roleKeyAt(reviewer.roleKey, `${reviewerPath}.roleKey`);
+        const userId = reviewer.userId === undefined ? undefined : text(reviewer.userId, `${reviewerPath}.userId`, 1, 200, /^\S+$/);
+        return { roleKey, ...(userId ? { userId } : {}) };
+      });
+      const namedUsers = reviewers.flatMap(({ userId }) => userId ? [userId] : []);
+      if (new Set(namedUsers).size !== namedUsers.length) {
+        throw new NeoApplicationDefinitionError("duplicate_key", `${stepPath}.reviewers`, "A named reviewer can occupy only one slot per step.");
+      }
+      const requiredApprovals = integerValue(step.requiredApprovals, `${stepPath}.requiredApprovals`, 1, reviewers.length);
+      let when: NeoApprovalStep["when"];
+      if (step.when !== undefined) {
+        const whenPath = `${stepPath}.when`;
+        const condition = expectRecord(step.when, whenPath, new Set(["field", "op", "value"]));
+        const field = keyValue(condition.field, `${whenPath}.field`);
+        const source = record.fields.find((candidate) => candidate.key === field);
+        if (!source || source.type !== "number" || !source.required || source.visibleWhen) {
+          throw new NeoApplicationDefinitionError("dead_reference", `${whenPath}.field`, "Approval conditions require an unconditional required number field.");
+        }
+        const op = enumValue(condition.op, `${whenPath}.op`, ["gte", "lt"] as const);
+        const value = condition.value;
+        if (typeof value !== "number" || !Number.isFinite(value) || value < (source.min ?? -Infinity) || value > (source.max ?? Infinity)) {
+          throw new NeoApplicationDefinitionError("invalid_value", `${whenPath}.value`, "Approval threshold must be within the number field bounds.");
+        }
+        when = { field, op, value };
+      }
+      let deadline: NeoApprovalStep["deadline"];
+      if (step.deadline !== undefined) {
+        const deadlinePath = `${stepPath}.deadline`;
+        const rule = expectRecord(step.deadline, deadlinePath, new Set(["minutes", "escalationRoleKey"]));
+        deadline = {
+          minutes: integerValue(rule.minutes, `${deadlinePath}.minutes`, 1, 90 * 24 * 60),
+          escalationRoleKey: roleKeyAt(rule.escalationRoleKey, `${deadlinePath}.escalationRoleKey`),
+        };
+      }
+      return {
+        key,
+        label: text(step.label, `${stepPath}.label`, 1, 160),
+        reviewers,
+        requiredApprovals,
+        ...(when ? { when } : {}),
+        ...(deadline ? { deadline } : {}),
+        ...(step.allowDelegation === undefined ? {} : { allowDelegation: booleanValue(step.allowDelegation, `${stepPath}.allowDelegation`) }),
+        ...(step.requireStepUp === undefined ? {} : { requireStepUp: booleanValue(step.requireStepUp, `${stepPath}.requireStepUp`) }),
+      };
+    });
+    if (steps.every((step) => step.when)) throw new NeoApplicationDefinitionError("invalid_value", `${path}.steps`, "At least one approval step must always run.");
+    return { recordKey, steps };
+  }).sort((left, right) => left.recordKey < right.recordKey ? -1 : left.recordKey > right.recordKey ? 1 : 0);
 }
 
 function parseCapacity(value: unknown, recordMap: Map<string, NeoRecordDefinition>): NeoCapacityDefinition {

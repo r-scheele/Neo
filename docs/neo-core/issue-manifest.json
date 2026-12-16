@@ -2184,9 +2184,9 @@
       "title": "[M3] Build generic records, custom fields, relationships, search and import/export",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "infrastructure",
@@ -2201,7 +2201,7 @@
       "branch": "ab/feat-0142-generic-records",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0142-generic-records",
       "baseCommit": "756746ff23370a2b33e1e073fe68119187463e08",
-      "implementationCommit": "0f2e25ded5187f7fc2425f86a1c2d94a1f798623",
+      "implementationCommit": "7f8a442debecb8de901acf4fcdd32b1e47159093",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/187",
       "acceptanceCriteria": [
         "Custom record types and relationships can be defined, validated and used without code changes.",
@@ -2213,7 +2213,9 @@
       "verificationEvidence": [
         "platform/neo-api/test/neo-core-generic-records.test.ts",
         "docs/specs/ENG-PLAN-0142-generic-records.md",
-        ".worktrees/neo-core-evidence/m1-142/archive-after.log"
+        ".worktrees/neo-core-evidence/m1-142/archive-after.log",
+        "https://github.com/r-scheele/Neo/actions/runs/49792993334",
+        ".worktrees/neo-core-evidence/m1-142/round-6/integration.json"
       ],
       "reviewFindings": [
         "Import and export now check permissions, duplicate keys and spreadsheet formula escaping.",
@@ -2221,10 +2223,11 @@
         "The resumed checks found empty single-column rows could disappear, malformed quotes could change values, and invalid dates or blank numbers could pass validation. Added regression tests.",
         "Rejected non-boolean archive options across query, traversal and export. Custom fields now use their own values even when their names match record metadata or inherited properties.",
         "CSV export now refuses relationship-only record types before reporting success or writing an export audit event.",
-        "Database constraints keep links and history inside their programme. CSV export truncates at 8,000,000 UTF-8 bytes without splitting rows, date validation rejects oversized values, and archive mutations share one path."
+        "Database constraints keep links and history inside their programme. CSV export truncates at 8,000,000 UTF-8 bytes without splitting rows, date validation rejects oversized values, and archive mutations share one path.",
+        "All 11 findings resolved. Senior review 9.0/10, specialist passed. All three GitHub checks passed and PR #187 merged into programme/neo-core at a9b83fd6a764a04deee6245f562df123a4ce003a."
       ],
       "externalBlockers": [],
-      "nextAction": "Verify the final revision, review and integrate into programme/neo-core before starting #143."
+      "nextAction": null
     },
     {
       "programmeId": "NC-143",
@@ -2235,22 +2238,21 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "security",
         "migration",
         "priority:P0",
-        "status:blocked",
         "neo-core"
       ],
       "dependencies": [
         135,
         141
       ],
-      "branch": null,
-      "worktree": null,
-      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "branch": "ab/feat-0143-workflow-engine",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0143-workflow-engine",
+      "baseCommit": "a9b83fd6a764a04deee6245f562df123a4ce003a",
       "implementationCommit": null,
       "pullRequest": null,
       "acceptanceCriteria": [
@@ -2260,10 +2262,13 @@
         "Deadlines/escalations and delegation are durable and recover after restart.",
         "Every decision records actor, role, timestamp, reason and resulting state."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "docs/specs/ENG-PLAN-0143-workflow-engine.md",
+        "platform/neo-api/test/neo-core-workflow-engine.test.ts"
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Implement and verify the approval engine in the isolated worktree."
     },
     {
       "programmeId": "NC-144",
