@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
+import { lookupNeoFormDocuments, refreshNeoMissingDocumentReminders } from "./document-collection";
 import { projectNeoForm, validateNeoFormAnswers, type NeoVerifiedFormUpload } from "./form-validation";
 import {
   commitPreparedProgrammeForm, createProgrammeSubmission, NEO_PROGRAMME_LIFECYCLE_ACTIONS,
@@ -127,14 +128,16 @@ async function saveFormRevision(tx: AppDatabase, input: DraftUpdate, draft: Bind
   // The reserved key cannot conflict with a compiled question. Root values remain
   // addressable by the programme's version-bound approval conditions.
   stored.$form_rows = repeated;
+  const now = new Date().toISOString();
   await tx.execute(
     "UPDATE neo_programme_submissions SET answers_json = $1, updated_at = $2 WHERE workspace_id = $3 AND instance_id = $4 AND id = $5",
-    [JSON.stringify(stored), new Date().toISOString(), input.workspaceId, input.instanceId, input.submissionId],
+    [JSON.stringify(stored), now, input.workspaceId, input.instanceId, input.submissionId],
   );
   await tx.execute(
     "UPDATE neo_form_drafts SET revision = revision + 1 WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
     [input.workspaceId, input.instanceId, input.submissionId],
   );
+  await refreshNeoMissingDocumentReminders(tx, input, now);
   return { versionId: draft.version_id, revision: draft.revision + 1, status: draft.status, answers };
 }
 
@@ -236,8 +239,8 @@ function formDuplicateKey(
   return createHash("sha256").update(JSON.stringify(fields.map((key) => values.get(key)))).digest("hex");
 }
 
-async function verifiedFormUploads(db: AppDatabase, { workspaceId, instanceId, submissionId }: DraftRef, lookup?: NeoFormUploadLookup) {
-  return await lookup?.(db, { workspaceId, instanceId, submissionId });
+async function verifiedFormUploads(db: AppDatabase, { workspaceId, instanceId, submissionId }: DraftRef, lookup = lookupNeoFormDocuments) {
+  return await lookup(db, { workspaceId, instanceId, submissionId });
 }
 
 async function lockOpenInstance(db: AppDatabase, input: Programme, submissionId?: string): Promise<Instance> {
