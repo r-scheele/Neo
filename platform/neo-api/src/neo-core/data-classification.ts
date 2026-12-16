@@ -125,6 +125,38 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     deletion: { method: "cascade_on_workspace_delete", note: "Cascades with instance/workspace deletion; answer erasure follows #105 policy." },
     legalHold: "supported",
   },
+  {
+    table: "neo_records",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["data_json", "created_by_user_id", "updated_by_user_id"],
+    retention: { kind: "while_active", note: "Record data retained while the workspace/instance exists; archived records are preserved for history until erasure follows #105." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Record deletion cascades from instance/workspace but is blocked while append-only history exists (see neo_record_history); record PII erasure follows #105 policy." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_record_relationships",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["created_by_user_id"],
+    retention: { kind: "while_active", note: "Relationship edges retained while the owning records/instance exist." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with records/instance/workspace deletion; record deletion is blocked while append-only history exists." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_record_history",
+    category: "audit",
+    privacySensitiveFields: ["actor_user_id", "before_json", "after_json"],
+    retention: { kind: "legal_hold", note: "Append-only record revisions are immutable while retained; erasure follows #105 without rewriting historical revisions." },
+    deletion: { method: "immutable_audit_minimize", note: "Rows are immutable via a Postgres UPDATE/DELETE trigger and the record FK is ON DELETE RESTRICT, so records/instances/workspaces with history cannot be deleted; explicit erasure is deferred to #105." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_record_imports",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["created_by_user_id", "preview_json", "result_json"],
+    retention: { kind: "while_active", note: "Import preview/result rows retained for idempotency replay while the workspace exists." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with instance/workspace deletion; source CSV bytes are never stored, only preview diagnostics and result record ids." },
+    legalHold: "supported",
+  },
 ];
 
 export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {

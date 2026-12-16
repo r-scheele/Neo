@@ -316,3 +316,37 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
 - **Consequences:** Instance-row locking serializes submissions per programme
   (correctness over parallel writes); vertical limits/amounts come from definition
   data, never engine constants. Provider money movement/refund execution remains #149.
+
+
+## ADR-NC-020 — Generic records are validated JSON with explicit relationships and append-only history
+
+- **Status:** Accepted
+- **Context:** Programmes need reusable record types (teams/players, students/courses/payments,
+  travel groups) without per-customer tables or model-supplied SQL, with tenant isolation,
+  bounded queries, import/export and history (#142).
+- **Decision:** Definition records/fields/reference fields drive strict validation of bounded
+  JSON record rows bound to a programme instance; relationships are explicit edge rows validated
+  against reference fields; every create/update/archive/restore/relationship/import mutation
+  appends immutable revision history (Postgres UPDATE/DELETE trigger with an `ON DELETE RESTRICT`
+  record FK). Reads require `programme.read` and mutations/import/export require `programme.manage`
+  (server-resolved tenant context, never `workspace.read`; export can exfiltrate a dataset and is
+  audited with counts/type only). Mutations use one global lock order (instance row, then record
+  rows sorted by id; bulk actions require a single instance) and map `23505`/`40P01`/`40001` to
+  domain errors. Reference fields are excluded from inline record data and are satisfied through
+  initial links on create or linkRecordRelationships; a required reference must be satisfied by at
+  least one initial link and cannot have its last link unlinked. Duplicate detection is persisted
+  per record (a key normalized per field type — trim + Unicode NFC, case-insensitive
+  email/identifier/text, canonical E.164 digits for phone with a leading `+` stripped, empty == absent
+  — plus a SHA-256 hash, with a partial unique index) and re-checked on update; restore (single and
+  bulk) pre-checks a reactivated key under the advisory lock and throws `duplicate` rather than a
+  retryable `conflict`. Queries filter/sort/group
+  in application code over a bounded snapshot (page 100, window 5000); CSV import requires a validated
+  preview (including its normalized `duplicateFields`) and commits atomically and idempotently by
+  workspace key/digest; export is tenant-scoped, bounded, excludes archived by default, returns a
+  `truncated` flag when the row cap is exceeded, and neutralizes spreadsheet formula prefixes with a
+  bijective rule (a text-like or non-E.164 phone value is prefixed with `'` when it starts with `'`
+  or, after leading Unicode whitespace, with `=`, `+`, `-`, `@`), preserving `+` for valid E.164 phone
+  numbers and `-` for number fields, with import reversing the prefix for round-trip.
+- **Consequences:** No arbitrary DDL/SQL/model expressions; large datasets may later need indexed
+  projections. Privacy erasure of record/history PII is declared in the classification registry and
+  coordinated with #105; historical version replay remains unchanged.

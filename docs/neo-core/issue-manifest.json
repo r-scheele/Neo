@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-15T22:17:08.454Z",
+  "generatedAt": "2026-12-16T06:15:50.936685Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -2047,7 +2047,6 @@
         "infrastructure",
         "migration",
         "priority:P0",
-        "status:blocked",
         "neo-core"
       ],
       "dependencies": [
@@ -2069,7 +2068,8 @@
         "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-139/round-2/candidate.json",
         "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-139/round-2/review.json",
         "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-139/round-2/specialist.json",
-        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-139/round-2/full_test.json"
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-139/round-2/full_test.json",
+        "https://github.com/r-scheele/Neo/pull/184/checks"
       ],
       "reviewFindings": [
         "F1 medium fixed: locale-independent code-unit canonical key ordering (no localeCompare)",
@@ -2079,7 +2079,7 @@
         "F5/F6 low: raw JSON duplicate key collapse documented; maxBytes canonical-output wording corrected"
       ],
       "externalBlockers": [],
-      "nextAction": "PR CI and merge to programme/neo-core; close issue with evidence."
+      "nextAction": null
     },
     {
       "programmeId": "NC-140",
@@ -2088,7 +2088,7 @@
       "title": "[M3] Implement application definition lifecycle, immutable published versions and compatibility",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
       "status": "complete",
       "labels": [
@@ -2096,7 +2096,6 @@
         "infrastructure",
         "migration",
         "priority:P0",
-        "status:blocked",
         "neo-core"
       ],
       "dependencies": [
@@ -2115,14 +2114,17 @@
         "Tests prove idempotent publish, stale-digest rejection and version preservation across edits."
       ],
       "verificationEvidence": [
-        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-1/candidate.json",
-        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-1/review.json",
-        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-1/specialist.json",
-        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-1/full_test.json"
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-2/candidate.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-2/review.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-2/specialist.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-2/full_test.json",
+        "https://github.com/r-scheele/Neo/pull/185/checks"
       ],
-      "reviewFindings": [],
+      "reviewFindings": [
+        "Resolved comparison gaps for newly added constraints and renamed fields before merging PR #185."
+      ],
       "externalBlockers": [],
-      "nextAction": "PR CI and merge to programme/neo-core; close issue with evidence."
+      "nextAction": null
     },
     {
       "programmeId": "NC-141",
@@ -2131,15 +2133,14 @@
       "title": "[M3] Implement programme instances, participants, submissions and concurrency-safe capacity",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "infrastructure",
         "migration",
         "priority:P0",
-        "status:blocked",
         "neo-core"
       ],
       "dependencies": [
@@ -2148,8 +2149,8 @@
       "branch": "ab/feat-0141-programme-runtime",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0141-programme-runtime",
       "baseCommit": "e47d1ba6bf450bfac937a6eb3608e3b6d83cb730",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "1dfcb0170e27af920bf10daa768fc397350ceb82",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/186",
       "acceptanceCriteria": [
         "Programme survives process restart; no chat session is required for submission or status tracking.",
         "Concurrent submissions cannot exceed capacity (real PostgreSQL race test).",
@@ -2157,10 +2158,14 @@
         "Every state transition is idempotent, authorized and audited.",
         "Football invariants (32 accepted teams, 576 players, max ₦3,200,000) are derivable from records, not hardcoded in the engine."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "https://github.com/r-scheele/Neo/pull/186/checks"
+      ],
+      "reviewFindings": [
+        "Resolved the capacity, payment, deadline and participant checks before merging PR #186."
+      ],
       "externalBlockers": [],
-      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-142",
@@ -2171,22 +2176,21 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P1",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "infrastructure",
         "migration",
         "priority:P1",
-        "status:blocked",
         "neo-core"
       ],
       "dependencies": [
         139,
         141
       ],
-      "branch": null,
-      "worktree": null,
-      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "branch": "ab/feat-0142-generic-records",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0142-generic-records",
+      "baseCommit": "756746ff23370a2b33e1e073fe68119187463e08",
       "implementationCommit": null,
       "pullRequest": null,
       "acceptanceCriteria": [
@@ -2196,10 +2200,17 @@
         "Record history is append-only and readable; archived records are excluded from default views.",
         "Same engine holds football teams/players and academy students/courses/payments with data isolation."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "platform/neo-api/test/neo-core-generic-records.test.ts",
+        "docs/specs/ENG-PLAN-0142-generic-records.md"
+      ],
+      "reviewFindings": [
+        "Import and export now check permissions, duplicate keys and spreadsheet formula escaping.",
+        "Required links are created with the record. Removing the last required link or passing link values as ordinary data is rejected.",
+        "The resumed checks found empty single-column rows could disappear, malformed quotes could change values, and invalid dates or blank numbers could pass validation. Added regression tests."
+      ],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Verify the final revision, review and integrate into programme/neo-core before starting #143."
     },
     {
       "programmeId": "NC-143",
