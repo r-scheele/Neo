@@ -167,9 +167,29 @@ real payment, production deployment or production database was used.
   code-unit canonical ordering/digest, accessor/non-JSON hardening and built-in
   football/academy fixtures; commit `d755cd969713b3b54deddc20272acc5313efe3bc`,
   PR [#184](https://github.com/r-scheele/Neo/pull/184) pending integration.
-- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0140-application-versions`
-  on branch `ab/feat-0140-application-versions`; isolated test database
-  `neo_test_0140` on port `5549`.
+- Issue [#141](https://github.com/r-scheele/Neo/issues/141) adds programme runtime
+  persistence in migration `122_neo_programme_runtime.sql` and
+  `platform/neo-api/src/neo-core/programme-runtime.ts`: programme instances bound to
+  immutable definition versions with effective capacity; application/participant
+  submissions; explicit idempotent lifecycle transitions authorized through #136/#135
+  and audited via #138; concurrency-safe capacity reservation under instance row lock
+  plus participant min/max and registration-window (opened_at/closes_at) enforcement via
+  the injected clock; capacity-change proposals/approvals; deduplicated payment evidence
+  events with refund_required flagging; and data-derived capacity/amount summaries
+  (football 32 teams/576 players/₦3.2m; academy 200 students/₦30m).
+  Dynamic forms (#144), public pages/portals (#147), documents (#148), payment
+  initiation/refunds (#149) and HTTP/generated admin interfaces (#145/#147) remain deferred.
+- Issue [#140](https://github.com/r-scheele/Neo/issues/140) adds application-definition
+  lifecycle persistence in migration `121_neo_application_versions.sql` and
+  `platform/neo-api/src/neo-core/application-lifecycle.ts`: draft/preview/publish/retire/
+  replay lifecycle, stale-preview rejection, idempotent publish, sequential immutable
+  versions with UPDATE/DELETE trigger, fail-closed compatibility analysis/rename
+  mappings/explicit acknowledgement, wrapped concurrent conflicts and classification
+  registry entries; commit `e47d1ba6bf450bfac937a6eb3608e3b6d83cb730`, PR
+  [#185](https://github.com/r-scheele/Neo/pull/185) pending integration.
+- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0141-programme-runtime`
+  on branch `ab/feat-0141-programme-runtime`; isolated test database
+  `neo_test_0141` on port `5549`.
 
 ## Known boundaries and external gates
 

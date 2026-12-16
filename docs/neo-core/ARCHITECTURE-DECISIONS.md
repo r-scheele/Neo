@@ -295,3 +295,24 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
 - **Consequences:** No destructive rewrite of stored answers; incompatibility is explicit
   and auditable. Runtime submissions/instances (#141) bind to a version id and use replay
   on read. New change types require analyzer/contract updates.
+
+
+## ADR-NC-019 — Programme capacity is reserved under a database lock and derived from records
+
+- **Status:** Accepted
+- **Context:** Registration programmes must survive process restart, accept concurrent
+  submissions without oversubscription, bind submissions to immutable definition
+  versions and keep vertical invariants data-derived (#141).
+- **Decision:** Programme instances reference a workspace+definition+immutable version
+  and initialise effective capacity from the version's compiled capacity record.
+  Submission submission acquires `SELECT ... FOR UPDATE` on the instance row inside a
+  transaction, counts occupied application states and validates participant min/max
+  before writing; all transitions use an explicit map, server-resolved permissions,
+  row locks, idempotent target-state returns and immutable+legacy audit events.
+  Capacity-change proposals are separate rows; approval locks the instance, fails
+  closed below occupied places, updates effective max and audits. Payment evidence
+  events are unique per workspace+provider key and never reoccupy released capacity;
+  verified payment on withdrawn/rejected applications flags refund_required.
+- **Consequences:** Instance-row locking serializes submissions per programme
+  (correctness over parallel writes); vertical limits/amounts come from definition
+  data, never engine constants. Provider money movement/refund execution remains #149.
