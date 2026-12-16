@@ -1,9 +1,16 @@
 # Neo Core Execution Order
 
-One implementation issue is active at a time. An issue starts only when its listed
-dependencies are merged into the programme integration branch and verified. The order
-below is the dependency-ordered starting point; adjust only when source evidence
-requires it and record the reason in the handoff.
+Start from verified dependencies on the programme integration branch or from a pinned,
+approved dependency commit in a managed stack. Merge prerequisite changes first.
+Before integrating a dependent issue, update it against the current programme branch
+and reverify the combined behavior. Independent issues can run in parallel when their
+file ownership and resources are disjoint and their shared contracts are defined.
+One coordinator oversees up to ten active sub-agents, subject to actual available
+capacity. Each implementation agent owns one issue at a time.
+The coordinator assigns unique migration numbers and records each worker's branch,
+verified base, checkout, test database and evidence before editing starts. The order
+below is the dependency-ordered starting point. Record any source-backed sequencing
+change in the programme handoff.
 
 ## Phase 0 — Programme foundation
 
