@@ -7,13 +7,11 @@ Programme master: [#128](https://github.com/r-scheele/Neo/issues/128).
 
 ## ACTIVE ISSUE
 
-[#142](https://github.com/r-scheele/Neo/issues/142) — Build generic records, custom fields,
-relationships, search and import/export.
+[#143](https://github.com/r-scheele/Neo/issues/143) implements the generic workflow and approval engine.
 
-Active branch: `ab/feat-0142-generic-records` in worktree
-`/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0142-generic-records`, based on
-`756746ff23370a2b33e1e073fe68119187463e08` (`programme/neo-core`, includes issue #141 programme
-runtime merged via PR [#186](https://github.com/r-scheele/Neo/pull/186)).
+Active branch `ab/feat-0143-workflow-engine` in
+`/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0143-workflow-engine`,
+based on `a9b83fd6a764a04deee6245f562df123a4ce003a` on `programme/neo-core`.
 
 ## COMPLETED
 
@@ -23,16 +21,17 @@ runtime merged via PR [#186](https://github.com/r-scheele/Neo/pull/186)).
   (PR #186) are implemented and reviewed.
 - #141 implementation commit `1dfcb0170e27af920bf10daa768fc397350ceb82`; merged into
   `programme/neo-core` as `756746ff23370a2b33e1e073fe68119187463e08`.
-- #142 implementation: migration 123, generic-records service, classification entries, focused
-  PostgreSQL tests, ADR-NC-020, spec/plan and status docs.
+- #142 merged in [#187](https://github.com/r-scheele/Neo/pull/187) at
+  `a9b83fd6a764a04deee6245f562df123a4ce003a`.
 
 ## VERIFIED
 
 - GitHub checks passed for the merged definition compiler, definition versions and
   programme runtime in [#184](https://github.com/r-scheele/Neo/pull/184),
   [#185](https://github.com/r-scheele/Neo/pull/185) and [#186](https://github.com/r-scheele/Neo/pull/186).
-- The #142 CSV, archive and custom field regression checks passed on PostgreSQL 17. The final suite and
-  review results belong on the issue and its pull request.
+- All 45 #142 records tests passed locally. GitHub Verify, the full PostgreSQL suite, and
+  WhatsApp Lab browser regression passed on `7f8a442debecb8de901acf4fcdd32b1e47159093`.
+  [GitHub CI](https://github.com/r-scheele/Neo/actions/runs/49792993334).
 
 ## REVIEW FINDINGS
 
@@ -54,11 +53,8 @@ runtime merged via PR [#186](https://github.com/r-scheele/Neo/pull/186)).
 No internal engineering blocker. External gates remain production deployment, real
 money/messages, live provider certification, physical Android qualification, paid
 infrastructure and customer commercial validation. Port `5432` is occupied by an unrelated
-project; Neo tests use isolated port `5549` and per-issue databases (`neo_test_0142_r2` for this
-issue).
+project; Neo tests use isolated port `5549` and per-issue databases (`neo_test_0143` for this issue).
 
 ## NEXT ACTION
 
-Finish verification and independent review of [#187](https://github.com/r-scheele/Neo/pull/187).
-Merge into `programme/neo-core` after checks pass, then continue with the workflow and approval engine
-[#143](https://github.com/r-scheele/Neo/issues/143).
+Implement and verify [#143](https://github.com/r-scheele/Neo/issues/143).

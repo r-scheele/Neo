@@ -350,3 +350,16 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
 - **Consequences:** No arbitrary DDL/SQL/model expressions; large datasets may later need indexed
   projections. Privacy erasure of record/history PII is declared in the classification registry and
   coordinated with #105; historical version replay remains unchanged.
+
+## ADR-NC-021 — Published versions govern programme approval
+
+Issue [#143](https://github.com/r-scheele/Neo/issues/143) binds each run to the immutable
+programme version and the submitted answers. The programme and submission locks serialize
+votes, changes, withdrawal and escalation. The last decision goes through the existing
+submission transition and payment reconciliation in the same transaction as the decision
+history and audit. Existing programme versions can keep their original review paths.
+
+Decision previews are short-lived and tied to the authenticated session and the exact
+review action. For a sensitive step, a trusted channel must deliver a separate one-time
+proof. Role and application scope are rechecked at confirmation. Reviewer cards, queues,
+and submitter notifications are backend projections for the generated interfaces in #145.

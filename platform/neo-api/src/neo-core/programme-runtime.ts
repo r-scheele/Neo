@@ -12,6 +12,7 @@ import {
   type NeoTenantIsolationErrorCode,
 } from "./tenant-isolation";
 import { insertNeoCoreAuditLog } from "./workspace-audit";
+import { cancelPendingApprovalRuns, loadLatestApprovalRun, startApprovalRun } from "./workflow-store";
 
 export const NEO_PROGRAMME_LIFECYCLE_ACTIONS = {
   instanceCreated: "neo.programme_instance.created",
@@ -203,6 +204,7 @@ export async function transitionProgrammeInstanceStatus(db: AppDatabase, input: 
        WHERE workspace_id = $7 AND id = $8`,
       [to, openedAt, closesAt ?? before.closesAt ?? null, closedAt, archivedAt, now, context.workspaceId, instanceId],
     );
+    if (to === "archived") await cancelPendingApprovalRuns(transaction, { workspaceId: context.workspaceId, instanceId, now });
     const updated = mapInstanceRow(await loadInstanceRow(transaction, context.workspaceId, instanceId));
     await insertNeoCoreAuditLog(transaction, context.workspaceId, {
       actor: { actorType: "user", actorId: context.actorUserId }, action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.instanceStatusChanged,
@@ -325,8 +327,22 @@ export async function transitionProgrammeSubmissionStatus(db: AppDatabase, input
   const permission: NeoProgrammePermission = to === "submitted" || to === "withdrawn" || to === "draft"
     ? "programme.manage"
     : to === "approved" ? "submission.approve" : "submission.review";
-  const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, permission);
-  const initial = await db.queryOne<SubmissionRow>("SELECT * FROM neo_programme_submissions WHERE workspace_id = $1 AND id = $2", [context.workspaceId, submissionId]);
+  const workspaceId = requiredText(input.workspaceId, "Workspace id", 200);
+  const initial = await db.queryOne<{ instance_id: string; definition_id: string; version_id: string; kind: NeoProgrammeSubmissionKind; record_key: string }>(
+    `SELECT s.instance_id, s.kind, s.record_key, i.definition_id, i.version_id FROM neo_programme_submissions s
+     JOIN neo_programme_instances i ON i.workspace_id = s.workspace_id AND i.id = s.instance_id
+     WHERE s.workspace_id = $1 AND s.id = $2`,
+    [workspaceId, submissionId],
+  );
+  let context: Awaited<ReturnType<typeof requireTenantContext>>;
+  try {
+    context = await requireTenantContext(db, input.actorUserId, workspaceId, permission);
+  } catch (error) {
+    if (!(error instanceof NeoProgrammeRuntimeError) || error.code !== "forbidden" || initial?.kind !== "application") throw error;
+    context = await requireTenantContext(db, input.actorUserId, workspaceId, permission, { type: "application", ref: initial.definition_id });
+    const { compiled } = await loadVerifiedVersion(db, workspaceId, initial.version_id);
+    if (!compiled.definition.workflow.approvals?.some((policy) => policy.recordKey === initial.record_key)) throw error;
+  }
   if (!initial) throw new NeoProgrammeRuntimeError("not_found", "Submission not found.");
   const now = validateNow(input.now);
   return await db.transaction(async (transaction) => {
@@ -338,6 +354,16 @@ export async function transitionProgrammeSubmissionStatus(db: AppDatabase, input
     if (!row) throw new NeoProgrammeRuntimeError("not_found", "Submission not found.");
     const before = mapSubmissionRow(row);
     if (before.status === to) return before;
+    const definition = before.kind === "application" || to === "withdrawn" || to === "rejected"
+      ? (await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id)).compiled.definition
+      : undefined;
+    const approvalPolicy = before.kind === "application"
+      ? definition?.workflow.approvals?.find((policy) => policy.recordKey === before.recordKey)
+      : undefined;
+    if (approvalPolicy && (to === "approved" || to === "rejected" || to === "changes_requested")) {
+      const run = await loadLatestApprovalRun(transaction, context.workspaceId, submissionId);
+      if (run?.status !== to) throw new NeoProgrammeRuntimeError("invalid_transition", "The configured workflow must decide this submission.");
+    }
     if (!SUBMISSION_TRANSITIONS[before.status].includes(to)) throw new NeoProgrammeRuntimeError("invalid_transition", `Submission cannot move from ${before.status} to ${to}.`);
     if (row.kind === "participant" && to !== "withdrawn") {
       const parent = await transaction.queryOne<{ status: NeoProgrammeSubmissionStatus }>(
@@ -360,8 +386,7 @@ export async function transitionProgrammeSubmissionStatus(db: AppDatabase, input
           [context.workspaceId, instance.id, submissionId],
         );
         if ((occupied?.count ?? 0) >= instance.effective_max_applications) throw new NeoProgrammeRuntimeError("capacity_full", "Programme capacity is full.");
-        const definition = (await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id)).compiled.definition;
-        const limit = definition.capacity.participantLimits.find((candidate) => candidate.recordKey === before.recordKey);
+        const limit = definition!.capacity.participantLimits.find((candidate) => candidate.recordKey === before.recordKey);
         if (limit) {
           const participants = await transaction.queryOne<{ count: number }>(
             "SELECT COUNT(*) AS count FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND parent_submission_id = $3 AND kind = 'participant' AND status NOT IN ('withdrawn', 'rejected')",
@@ -382,11 +407,20 @@ export async function transitionProgrammeSubmissionStatus(db: AppDatabase, input
        WHERE workspace_id = $6 AND id = $7`,
       [to, submittedAt, decidedAt, withdrawnAt, now, context.workspaceId, submissionId],
     );
+    if (to === "submitted" && approvalPolicy && definition) {
+      await startApprovalRun(transaction, {
+        workspaceId: context.workspaceId, instanceId: instance.id, submissionId,
+        versionId: instance.version_id,
+        definition, policy: approvalPolicy, answers: before.answers, now,
+      });
+    }
+    if (to === "withdrawn" && approvalPolicy) {
+      await cancelPendingApprovalRuns(transaction, { workspaceId: context.workspaceId, instanceId: instance.id, submissionId, now });
+    }
     const rowAfter = await loadSubmissionRow(transaction, context.workspaceId, submissionId);
     let updated = mapSubmissionRow(rowAfter);
     if (to === "withdrawn" || to === "rejected") {
-      const definition = (await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id)).compiled.definition;
-      updated = await reconcileSubmissionPaymentStatus(transaction, context.workspaceId, context.actorUserId, instance, rowAfter, resolveRequiredTotalMinorUnits(definition), now);
+      updated = await reconcileSubmissionPaymentStatus(transaction, context.workspaceId, context.actorUserId, instance, rowAfter, resolveRequiredTotalMinorUnits(definition!), now);
     }
     await insertNeoCoreAuditLog(transaction, context.workspaceId, {
       actor: { actorType: "user", actorId: context.actorUserId }, action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.submissionTransitioned,
@@ -582,9 +616,9 @@ export async function recordProgrammePaymentEvent(db: AppDatabase, input: {
   });
 }
 
-async function requireTenantContext(db: AppDatabase, actorUserId: string, workspaceId: string, permission: NeoProgrammePermission) {
+async function requireTenantContext(db: AppDatabase, actorUserId: string, workspaceId: string, permission: NeoProgrammePermission, scope?: { type: "application"; ref: string }) {
   try {
-    return await resolveNeoCoreTenantContext(db, { actorUserId, workspaceId, permission });
+    return await resolveNeoCoreTenantContext(db, { actorUserId, workspaceId, permission, ...(scope ? { scope } : {}) });
   } catch (error) {
     if (error instanceof NeoTenantIsolationError) throw new NeoProgrammeRuntimeError(error.code, error.message);
     throw error;
