@@ -1,0 +1,30 @@
+Vendored Rive web runtime (canvas-lite build), used lazily by landing/city/rive-status.js.
+
+package:   @rive-app/canvas-lite
+version:   2.55.1   (published to npm 2026-11-23T22:18:04Z; vendored 2026-12-16)
+license:   MIT (package.json "license"; the npm tarball ships no LICENSE file, so LICENSE here
+           is the upstream file from https://raw.githubusercontent.com/rive-app/rive-wasm/2.55.1/LICENSE,
+           byte-identical to the master branch copy)
+source:    npm pack @rive-app/canvas-lite@2.55.1
+tarball:   rive-app-canvas-lite-2.55.1.tgz, 1126842 bytes
+  integrity  sha512-kMksuV/Ljr8J5LAIMzZc6IN0L4uJtBGF91kcre1MNyWudAj/pYXPNjtWWOPjVOibqcPKqgHwDNS75qESfLJhTw==
+  shasum     8692cd640193ec5d202f416110824bc774a2dd97 (sha1, matches npm dist.shasum)
+  sha256     d96def4e5205666578de8ab55d654ffd80583e385a06f808993d5ab245e84ce3
+
+Files copied unmodified from package/ (only what the page needs):
+  file        raw bytes   gzip -9 bytes   sha256
+  rive.js       574035        129011       4cc3a0779b823b43b91e2c69ecd3ef9db076324f1f8a1db3df125d514f9808cf
+  rive.wasm     906400        372971       81f81597afee40ba1f7e3de36f826fbfa754d72675f124aaa3953286bd1d95f9
+  LICENSE         1066           652       8a1efa755d19446b51a18e1c15f6308728da0b36283c4d38050698ad6954b69a
+  total        1481501        502634
+
+Not vendored: rive_fallback.wasm (older-CPU fallback; rive-status.js disables the CDN fallback
+with RuntimeLoader.setWasmFallbackUrl(null) and falls back to the CSS indicator instead),
+rive.js.map (rive.js still ends with a sourceMappingURL comment; only devtools request it),
+TypeScript declarations.
+
+Format: rive.js is a webpack UMD bundle. Loaded as a classic <script>, it defines window.rive.
+It cannot be imported as an ES module (the UMD wrapper reads `this`, which is undefined there).
+
+Upgrade: npm pack @rive-app/canvas-lite@<version> in a scratch directory, copy package/rive.js
+and package/rive.wasm here, refresh LICENSE from the matching rive-wasm tag, and rewrite this file.
