@@ -149,8 +149,7 @@ real payment, production deployment or production database was used.
   pages/components and scheduled actions; rejects unknown/unsafe/template keys,
   cycles, dead references, unbounded values and unsupported capabilities with
   actionable paths; canonicalises keyed collections and hashes contract v1 with
-  SHA-256. No migration. Version lifecycle/compatibility (#140) and runtime (#141)
-  remain deferred.
+  SHA-256. Integrated in [#184](https://github.com/r-scheele/Neo/pull/184) at `3de67fd`.
 - Issue [#140](https://github.com/r-scheele/Neo/issues/140) adds application-definition
   lifecycle persistence in migration `121_neo_application_versions.sql` and
   `platform/neo-api/src/neo-core/application-lifecycle.ts`: workspace-scoped draft
@@ -160,13 +159,7 @@ real payment, production deployment or production database was used.
   published versions with Postgres UPDATE/DELETE trigger; replay with digest integrity
   verification; retirement; and explicit compatibility analysis for additive/optional/
   rename/incompatible changes. Mutations use #136 tenant context, #138 immutable audit and
-  existing legacy audit rows; submissions/capacity runtime (#141) and UI surfaces (#150)
-  remain deferred.
-- Issue [#139](https://github.com/r-scheele/Neo/issues/139) adds the versioned
-  application-definition contract and deterministic compiler/validator with
-  code-unit canonical ordering/digest, accessor/non-JSON hardening and built-in
-  football/academy fixtures; commit `d755cd969713b3b54deddc20272acc5313efe3bc`,
-  PR [#184](https://github.com/r-scheele/Neo/pull/184) pending integration.
+  existing legacy audit rows. Integrated in [#185](https://github.com/r-scheele/Neo/pull/185) at `496b034`.
 - Issue [#141](https://github.com/r-scheele/Neo/issues/141) adds programme runtime
   persistence in migration `122_neo_programme_runtime.sql` and
   `platform/neo-api/src/neo-core/programme-runtime.ts`: programme instances bound to
@@ -179,17 +172,31 @@ real payment, production deployment or production database was used.
   (football 32 teams/576 players/₦3.2m; academy 200 students/₦30m).
   Dynamic forms (#144), public pages/portals (#147), documents (#148), payment
   initiation/refunds (#149) and HTTP/generated admin interfaces (#145/#147) remain deferred.
-- Issue [#140](https://github.com/r-scheele/Neo/issues/140) adds application-definition
-  lifecycle persistence in migration `121_neo_application_versions.sql` and
-  `platform/neo-api/src/neo-core/application-lifecycle.ts`: draft/preview/publish/retire/
-  replay lifecycle, stale-preview rejection, idempotent publish, sequential immutable
-  versions with UPDATE/DELETE trigger, fail-closed compatibility analysis/rename
-  mappings/explicit acknowledgement, wrapped concurrent conflicts and classification
-  registry entries; commit `e47d1ba6bf450bfac937a6eb3608e3b6d83cb730`, PR
-  [#185](https://github.com/r-scheele/Neo/pull/185) pending integration.
-- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0141-programme-runtime`
-  on branch `ab/feat-0141-programme-runtime`; isolated test database
-  `neo_test_0141` on port `5549`.
+  Integrated in [#186](https://github.com/r-scheele/Neo/pull/186) at `756746f`.
+- Issue [#142](https://github.com/r-scheele/Neo/issues/142) adds definition-driven generic
+  records in migration `123_neo_generic_records.sql` and
+  `platform/neo-api/src/neo-core/generic-records.ts`: bounded JSON record validation against
+  replayed immutable definition versions, explicit many-to-many relationships validated by
+  reference fields, append-only record history with a Postgres UPDATE/DELETE trigger and an
+  `ON DELETE RESTRICT` record FK, duplicate detection persisted per record (a key normalized per
+  field type — trim + NFC, case-insensitive email/identifier/text, canonical E.164 digits for phone
+  with a leading `+` stripped, empty == absent — plus a SHA-256 hash, partial unique index,
+  re-checked on update; restore/bulk restore pre-check a reactivated key and throw `duplicate`),
+  required reference fields satisfied by initial links on create with unlink-last rejection and
+  up-front CSV import rejection, empty/whitespace-only text-like values canonicalized as absent,
+  email/phone length bounds, archive/restore/bounded
+  bulk actions (max 100, single programme instance), allowlisted filter/sort/group/pagination
+  queries, previewed idempotent CSV import and tenant-scoped CSV export with bijective type-aware
+  formula neutralization and a `truncated` flag. Reads require `programme.read`
+  and mutations/import/export require `programme.manage` via #136 tenant context (export can
+  exfiltrate a dataset and writes a counts/type-only audit event); mutations use one global lock
+  order (instance row, then record rows sorted by id), are audited via #138 and map
+  `23505`/`40P01`/`40001` to domain errors. Dynamic
+  forms (#144), generated interfaces (#145), public pages (#147), documents (#148), payments
+  (#149) and Excel/XLSX export (#160) remain deferred.
+- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0142-generic-records`
+  on branch `ab/feat-0142-generic-records`; isolated test database
+  `neo_test_0142_r2` on port `5549`.
 
 ## Known boundaries and external gates
 
