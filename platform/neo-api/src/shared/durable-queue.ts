@@ -7,7 +7,8 @@ import { safeRequestId } from "./request-correlation";
 
 export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
 export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "dead_letter";
-export type OutboxCommandType = "whatsapp_send" | "domain_notification" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
+export const NEO_SCHEDULED_COMMAND = "neo_scheduled_action" as const;
+export type OutboxCommandType = typeof NEO_SCHEDULED_COMMAND | "whatsapp_send" | "domain_notification" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
 export type OutboxStatus = "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled";
 export type DeliveryMode = "direct" | "outbox";
 
@@ -25,6 +26,7 @@ type OutboxRow = {
   attempts: number; max_attempts: number; next_attempt_at: string; lease_owner: string | null; lease_expires_at: string | null;
   provider_reference: string | null; response_json: string | null; reconciliation_status: "none" | "pending" | "succeeded" | "failed";
   error_type: string | null; error_message: string | null; trace_id: string; completed_at: string | null; created_at: string; updated_at: string;
+  lease_exhausted?: boolean;
 };
 
 export type InboxEvent<T = unknown, TEventType extends string = InboxEventType> = {
@@ -41,6 +43,7 @@ export type OutboxCommand<T = unknown, TCommandType extends string = OutboxComma
   nextAttemptAt: string; leaseOwner?: string; leaseExpiresAt?: string; providerReference?: string; response?: unknown;
   reconciliationStatus: "none" | "pending" | "succeeded" | "failed"; errorType?: string; errorMessage?: string;
   traceId: string; completedAt?: string; createdAt: string; updatedAt: string;
+  expiredFinalClaim?: true;
 };
 
 export class TransientProviderError extends Error {
@@ -228,16 +231,20 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
   });
 }
 
-export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: { now?: string; leaseMs?: number } = {}): Promise<OutboxCommand | undefined> {
+export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: { now?: string; leaseMs?: number; includeScheduledActions?: boolean } = {}): Promise<OutboxCommand | undefined> {
   const now = options.now ?? new Date().toISOString();
+  const scheduledLeaseOwner = `${workerId}:${randomUUID()}`;
   const leaseExpiresAt = new Date(Date.parse(now) + (options.leaseMs ?? 30_000)).toISOString();
   return await db.transaction(async (transaction) => {
     if (transaction.dialect === "postgres") {
       const claimed = await transaction.queryOne<OutboxRow>(
         `WITH candidate AS (
-           SELECT command.id FROM outbox_commands command
+           SELECT command.id,
+             (command.command_type = 'neo_scheduled_action' AND command.attempts >= command.max_attempts) AS lease_exhausted
+           FROM outbox_commands command
            WHERE ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
              OR (command.status = 'processing' AND command.lease_expires_at <= $2))
+           AND ($6 OR command.command_type <> 'neo_scheduled_action')
            AND NOT EXISTS (
              SELECT 1 FROM outbox_commands earlier
              WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
@@ -250,13 +257,14 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            ORDER BY command.priority, command.created_at, command.ordering_sequence
            FOR UPDATE SKIP LOCKED LIMIT 1
          )
-         UPDATE outbox_commands command SET status = 'processing', attempts = command.attempts + 1,
-           lease_owner = $3, lease_expires_at = $4, error_type = NULL, error_message = NULL, updated_at = $5
+         UPDATE outbox_commands command SET status = 'processing',
+           attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
+           lease_owner = CASE WHEN command.command_type = 'neo_scheduled_action' THEN $7 ELSE $3 END, lease_expires_at = $4, error_type = NULL, error_message = NULL, updated_at = $5
          FROM candidate WHERE command.id = candidate.id
            AND ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
              OR (command.status = 'processing' AND command.lease_expires_at <= $2))
-         RETURNING command.*`,
-        [now, now, workerId, leaseExpiresAt, now],
+         RETURNING command.*, candidate.lease_exhausted`,
+        [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, scheduledLeaseOwner],
       );
       if (!claimed) return undefined;
       const command = mapOutbox(claimed);
@@ -271,6 +279,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
       `SELECT command.* FROM outbox_commands command
        WHERE ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
           OR (command.status = 'processing' AND command.lease_expires_at <= $2))
+       AND ($3 OR command.command_type <> 'neo_scheduled_action')
        AND NOT EXISTS (
          SELECT 1 FROM outbox_commands earlier
          WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
@@ -281,14 +290,16 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
        )
        ORDER BY command.priority ASC, command.created_at ASC, command.ordering_sequence ASC LIMIT 1`,
-      [now, now],
+      [now, now, options.includeScheduledActions === true],
     );
     if (!row) return undefined;
+    const scheduled = row.command_type === NEO_SCHEDULED_COMMAND;
+    const expiredFinalClaim = scheduled && row.attempts >= row.max_attempts;
     const result = await transaction.execute(
-      `UPDATE outbox_commands SET status = 'processing', attempts = attempts + 1, lease_owner = $1, lease_expires_at = $2,
+      `UPDATE outbox_commands SET status = 'processing', attempts = attempts + $7, lease_owner = $1, lease_expires_at = $2,
        error_type = NULL, error_message = NULL, updated_at = $3
        WHERE id = $4 AND ((status IN ('pending', 'retry') AND next_attempt_at <= $5) OR (status = 'processing' AND lease_expires_at <= $6))`,
-      [workerId, leaseExpiresAt, now, row.id, now, now],
+      [scheduled ? scheduledLeaseOwner : workerId, leaseExpiresAt, now, row.id, now, now, expiredFinalClaim ? 0 : 1],
     );
     if (Number(result.changes) !== 1) return undefined;
     const command = await getOutboxCommand(transaction, row.id);
@@ -297,7 +308,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
       outcome: "started",
       occurredAt: now,
     });
-    return command;
+    return expiredFinalClaim ? { ...command, expiredFinalClaim: true } : command;
   });
 }
 
@@ -425,10 +436,17 @@ export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand
   });
 }
 
+export type ScheduledOutboxHandler = {
+  lockScope: (db: AppDatabase, command: OutboxCommand) => Promise<void>;
+  execute: (db: AppDatabase, command: OutboxCommand, now: string) => Promise<unknown>;
+  recordFailure: (db: AppDatabase, command: OutboxCommand, now: string) => Promise<void>;
+};
+
 export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   inbox: (event: InboxEvent) => Promise<unknown> | unknown;
   outbox: (command: OutboxCommand) => Promise<{ providerReference?: string; response?: unknown } | void> | { providerReference?: string; response?: unknown } | void;
   afterOutboxFailure?: (command: OutboxCommand, error: unknown) => Promise<void> | void;
+  scheduledOutbox?: ScheduledOutboxHandler;
 }, options: { workerId?: string; now?: string; afterHandler?: (kind: "inbox" | "outbox", id: string) => void } = {}): Promise<{ inbox?: InboxEvent; outbox?: OutboxCommand }> {
   const workerId = options.workerId ?? `worker-${process.pid}`;
   const inbox = await claimNextInboxEvent(db, workerId, { now: options.now });
@@ -448,8 +466,10 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
       await failInboxEvent(db, await getInboxEvent(db, inbox.id), error, options.now);
     }
   }
-  const outbox = await claimNextOutboxCommand(db, workerId, { now: options.now });
-  if (outbox) {
+  const outbox = await claimNextOutboxCommand(db, workerId, { now: options.now, includeScheduledActions: Boolean(handlers.scheduledOutbox) });
+  if (outbox?.commandType === NEO_SCHEDULED_COMMAND && handlers.scheduledOutbox) {
+    await runScheduledOutbox(db, outbox, handlers.scheduledOutbox, () => options.now ?? new Date().toISOString());
+  } else if (outbox) {
     try {
       await recordOutboxQueueLifecycle(db, outbox, {
         code: "queue.attempted",
@@ -470,6 +490,54 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
     }
   }
   return { inbox: inbox ? await getInboxEvent(db, inbox.id) : undefined, outbox: outbox ? await getOutboxCommand(db, outbox.id) : undefined };
+}
+
+async function runScheduledOutbox(
+  db: AppDatabase, command: OutboxCommand, handler: ScheduledOutboxHandler, clock: () => string,
+): Promise<void> {
+  try {
+    await db.transaction(async (transaction) => {
+      await handler.lockScope(transaction, command);
+      const now = clock();
+      if (!await renewScheduledClaim(transaction, command, now)) return;
+      if (command.expiredFinalClaim) {
+        const failed = await failOutboxCommand(transaction, command, new Error("Scheduled work exhausted its lease attempts."), now);
+        await handler.recordFailure(transaction, failed, now);
+        return;
+      }
+      await recordOutboxQueueLifecycle(transaction, command, { code: "queue.attempted", outcome: "started", occurredAt: now });
+      const response = await handler.execute(transaction, command, now);
+      const finishedAt = clock();
+      if (!await renewScheduledClaim(transaction, command, finishedAt)) throw new Error("Scheduled work lease expired.");
+      await completeOutboxCommand(transaction, command.id, { response, now: finishedAt });
+    });
+  } catch (error) {
+    await db.transaction(async (transaction) => {
+      await handler.lockScope(transaction, command);
+      const now = clock();
+      if (!await renewScheduledClaim(transaction, command, now)) return;
+      if (error instanceof DeferredCommandError) {
+        await deferOutboxCommand(transaction, command, error.until, now);
+        return;
+      }
+      const code = (error as { code?: string } | null)?.code;
+      const retryable = isTransient(error) || ["40001", "40P01", "55P03"].includes(code ?? "");
+      const failure = retryable ? new TransientProviderError("Scheduled work needs a retry.") : new Error("Scheduled work failed.");
+      const failed = await failOutboxCommand(transaction, command, failure, now);
+      await handler.recordFailure(transaction, failed, now);
+    });
+  }
+}
+
+async function renewScheduledClaim(db: AppDatabase, command: OutboxCommand, now: string): Promise<boolean> {
+  if (!command.leaseOwner) return false;
+  const renewed = await db.execute(
+    `UPDATE outbox_commands SET lease_expires_at = $1
+     WHERE id = $2 AND tenant_id = $3 AND command_type = $4
+       AND status = 'processing' AND lease_owner = $5 AND lease_expires_at > $6`,
+    [new Date(Date.parse(now) + 30_000).toISOString(), command.id, command.tenantId, NEO_SCHEDULED_COMMAND, command.leaseOwner, now],
+  );
+  return Number(renewed.changes) === 1;
 }
 
 export async function replayInboxEvent(db: AppDatabase, id: string, actor: AuditActor, now: string = new Date().toISOString()): Promise<InboxEvent> {
@@ -498,6 +566,7 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
     const before = await getOutboxCommand(transaction, id);
     if (before.commandType === "payout_transfer") throw new Error("Payout transfers require a fresh provider not-found check before replay.");
     if (before.commandType === "payment_refund") throw new Error("Payment refunds require signed provider evidence before replay.");
+    if (before.commandType === NEO_SCHEDULED_COMMAND) throw new Error("Scheduled actions cannot be replayed through the generic outbox.");
     if (!["dead_letter", "reconciling"].includes(before.status)) throw new Error("Only dead-letter or reconciling outbox commands can be replayed.");
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',
@@ -616,7 +685,8 @@ function mapOutbox(row: OutboxRow): OutboxCommand {
     leaseExpiresAt: row.lease_expires_at ?? undefined, providerReference: row.provider_reference ?? undefined,
     response: row.response_json ? JSON.parse(row.response_json) : undefined, reconciliationStatus: row.reconciliation_status,
     errorType: row.error_type ?? undefined, errorMessage: row.error_message ?? undefined, traceId: row.trace_id,
-    completedAt: row.completed_at ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at };
+    completedAt: row.completed_at ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at,
+    ...(row.lease_exhausted ? { expiredFinalClaim: true } : {}) };
 }
 
 type QueueLifecycleInput = {

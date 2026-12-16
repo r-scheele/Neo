@@ -85,7 +85,7 @@ test("instances bind published versions, persist and enforce lifecycle/idempoten
     const { user: owner, workspace } = await ownerAndWorkspace(db, "+2348014100001", "Runtime Owner");
     const other = await ownerAndWorkspace(db, "+2348014100002", "Runtime Other");
     const published = await publishedDefinition(db, owner.id, workspace.id, "football", NEO_FOOTBALL_COMPETITION_EXAMPLE);
-    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-2026");
+    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-2026", "2031-01-01T00:00:00.000Z");
     assert.equal(instance.status, "open");
     assert.equal(instance.effectiveMaxApplications, 32);
     assert.equal(instance.definitionId, published.draft.id);
@@ -263,7 +263,7 @@ test("football invariants derive from records and team 33 is rejected for capaci
     const { user: owner, workspace } = await ownerAndWorkspace(db, "+2348014100006", "Football Owner");
     const definition = cloneFixture(NEO_FOOTBALL_COMPETITION_EXAMPLE);
     const published = await publishedDefinition(db, owner.id, workspace.id, "football", definition);
-    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-2026");
+    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-2026", "2031-01-01T00:00:00.000Z");
 
     // Derive the expected invariants from the stored definition, not from engine constants.
     const maxRecords = definition.capacity.maxRecords; // 32 teams
@@ -521,7 +521,7 @@ test("participant transitions enforce an open parent application but still allow
     const fixture = cloneFixture(NEO_FOOTBALL_COMPETITION_EXAMPLE);
     fixture.capacity.participantLimits = [{ key: "players_per_team", recordKey: "team", minPerRecord: 0, maxPerRecord: 18 }];
     const published = await publishedDefinition(db, owner.id, workspace.id, "football", fixture);
-    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-parent");
+    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-parent", "2031-01-01T00:00:00.000Z");
 
     const app = await createProgrammeSubmission(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, kind: "application" });
     const participant = await createProgrammeSubmission(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, kind: "participant", parentSubmissionId: app.id });
@@ -556,7 +556,7 @@ test("a withdrawn participant reuses its slot for a replacement", async () => {
     const fixture = cloneFixture(NEO_FOOTBALL_COMPETITION_EXAMPLE);
     fixture.capacity.participantLimits = [{ key: "one_per_team", recordKey: "team", minPerRecord: 0, maxPerRecord: 1 }];
     const published = await publishedDefinition(db, owner.id, workspace.id, "football", fixture);
-    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-slot");
+    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-slot", "2031-01-01T00:00:00.000Z");
 
     const app = await createProgrammeSubmission(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, kind: "application" });
     const first = await createProgrammeSubmission(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, kind: "participant", parentSubmissionId: app.id });
@@ -717,7 +717,7 @@ test("a withdrawn non-last participant reuses the lowest unused index for its re
     const fixture = cloneFixture(NEO_FOOTBALL_COMPETITION_EXAMPLE);
     fixture.capacity.participantLimits = [{ key: "two_per_team", recordKey: "team", minPerRecord: 0, maxPerRecord: 2 }];
     const published = await publishedDefinition(db, owner.id, workspace.id, "football", fixture);
-    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-lowest");
+    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-lowest", "2031-01-01T00:00:00.000Z");
     const app = await createProgrammeSubmission(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, kind: "application" });
     const first = await createProgrammeSubmission(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, kind: "participant", parentSubmissionId: app.id });
     const second = await createProgrammeSubmission(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, kind: "participant", parentSubmissionId: app.id });
@@ -745,7 +745,7 @@ test("concurrent replacements fill distinct freed slots under the instance lock"
     const fixture = cloneFixture(NEO_FOOTBALL_COMPETITION_EXAMPLE);
     fixture.capacity.participantLimits = [{ key: "three_per_team", recordKey: "team", minPerRecord: 0, maxPerRecord: 3 }];
     const published = await publishedDefinition(db, owner.id, workspace.id, "football", fixture);
-    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-concurrent-slots");
+    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-concurrent-slots", "2031-01-01T00:00:00.000Z");
     const app = await createProgrammeSubmission(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, kind: "application" });
     const createParticipant = () => createProgrammeSubmission(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, kind: "participant", parentSubmissionId: app.id });
     const first = await createParticipant();
@@ -842,7 +842,7 @@ test("explicit duplicate participant index is rejected with a domain error", asy
     const fixture = cloneFixture(NEO_FOOTBALL_COMPETITION_EXAMPLE);
     fixture.capacity.participantLimits = [{ key: "two_per_team", recordKey: "team", minPerRecord: 0, maxPerRecord: 2 }];
     const published = await publishedDefinition(db, owner.id, workspace.id, "football", fixture);
-    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-dupindex");
+    const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, "football-dupindex", "2031-01-01T00:00:00.000Z");
     const app = await createProgrammeSubmission(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, kind: "application" });
     const first = await createProgrammeSubmission(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, kind: "participant", parentSubmissionId: app.id, participantIndex: 0 });
     assert.equal(first.participantIndex, 0);

@@ -7,6 +7,8 @@ import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
 import { queueSnapshot, runDurableWorkerOnce } from "../shared/durable-queue";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
+import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
+import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
 import { randomUUID } from "node:crypto";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
@@ -232,6 +234,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappProvidersByRouteId,
     homesMobileAuth: { env, route: homesRoute },
   });
+  const scheduledOutbox = buildNeoScheduledOutboxHandler({ closeProgramme: closeNeoProgrammeFromScheduledAction });
   let workerRunning = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
@@ -253,7 +256,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }
       for (let index = 0; index < 50 && !shuttingDown; index += 1) {
         if (input.workerEnabled?.() === false) break;
-        const result = await runDurableWorkerOnce(db, workerHandlers);
+        const result = await runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox });
         if (!result.inbox && !result.outbox) break;
       }
     } finally {
