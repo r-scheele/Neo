@@ -3,6 +3,7 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { neoProgrammePageResponse } from "./neo-programme-pages";
 import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
 
 import {
@@ -505,7 +506,12 @@ export async function webResponseForRequest(
     return adminWebResponse(db, env, method, parts, url, textBody, request);
   }
 
+  if (parts[0] === "workspace" && parts[1] === "programmes") {
+    return await neoProgrammePageResponse(db, method, parts, url.searchParams, request?.cookie, env.AUTH_SESSION_SECRET);
+  }
+
   if (parts[0] === "seller") {
+    if (parts[1] === "programmes") return await neoProgrammePageResponse(db, method, parts, url.searchParams, request?.cookie, env.AUTH_SESSION_SECRET);
     return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType, request?.sellerCatalogImportProvider);
   }
 
