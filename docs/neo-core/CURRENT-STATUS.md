@@ -31,7 +31,7 @@ runtime merged via PR [#186](https://github.com/r-scheele/Neo/pull/186)).
 - GitHub checks passed for the merged definition compiler, definition versions and
   programme runtime in [#184](https://github.com/r-scheele/Neo/pull/184),
   [#185](https://github.com/r-scheele/Neo/pull/185) and [#186](https://github.com/r-scheele/Neo/pull/186).
-- The #142 CSV regression checks passed on PostgreSQL 17. The final suite and
+- The #142 CSV, archive and custom field regression checks passed on PostgreSQL 17. The final suite and
   review results belong on the issue and its pull request.
 
 ## REVIEW FINDINGS
@@ -41,6 +41,13 @@ runtime merged via PR [#186](https://github.com/r-scheele/Neo/pull/186)).
   in the same transaction as the record.
 - Follow-up checks cover empty single-column rows, malformed quotes, impossible dates
   and blank numbers. CSV import excludes types with required relationship fields.
+- Export rejects a type containing only relationships. Previously it returned blank lines and counted the rows as exported.
+- Only an explicit boolean can opt into archived rows. Custom fields named
+  `constructor` and `created_at` now export and sort using the record values.
+- Database constraints bind relationships and history to one programme instance. CSV export
+  counts complete rows within its byte limit. Date validation rejects oversized values, and
+  single and bulk archive share the same mutation and audit logic.
+- Relationship changes only lock records in the programme being changed.
 
 ## BLOCKERS
 
@@ -52,6 +59,6 @@ issue).
 
 ## NEXT ACTION
 
-Run #142 final checks/independent reviews, commit/push PR to `programme/neo-core`, merge when CI
-passes, then continue with workflow/approval engine
+Finish verification and independent review of [#187](https://github.com/r-scheele/Neo/pull/187).
+Merge into `programme/neo-core` after checks pass, then continue with the workflow and approval engine
 [#143](https://github.com/r-scheele/Neo/issues/143).

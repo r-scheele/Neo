@@ -47,7 +47,7 @@ GitHub is the authoritative lifecycle record. This index mirrors the machine-rea
 | [#124](https://github.com/r-scheele/Neo/issues/124) | NC-124 | M4 — Payments, Bills and Logistics | #113 | P0 | ready | Implement non-custodial Paystack Split Payments & Subaccounts settlement policy and disable unsafe fund-holding defaults |
 | [#125](https://github.com/r-scheele/Neo/issues/125) | NC-125 | M7 — Independent Channels and Localisation | #122 | P1 | blocked | Design and expose channel-independent Neo turn API (/api/neo/turns) and minimal shared Web/Mobile execution shell |
 | [#128](https://github.com/r-scheele/Neo/issues/128) | NC-128 | M8 — Neo Core Platform and Neo Registrations | — | P0 | open | Epic: Neo Core Programme — workspaces, application engine, shared capabilities and Neo Registrations |
-| [#129](https://github.com/r-scheele/Neo/issues/129) | NC-129 | M8 — Neo Core Platform and Neo Registrations | — | P0 | ready | Epic: Business Workspaces, Organisation Membership and Tenant Isolation |
+| [#129](https://github.com/r-scheele/Neo/issues/129) | NC-129 | M8 — Neo Core Platform and Neo Registrations | — | P0 | complete | Epic: Business Workspaces, Organisation Membership and Tenant Isolation |
 | [#130](https://github.com/r-scheele/Neo/issues/130) | NC-130 | M8 — Neo Core Platform and Neo Registrations | — | P0 | ready | Epic: Application and Process Engine |
 | [#131](https://github.com/r-scheele/Neo/issues/131) | NC-131 | M8 — Neo Core Platform and Neo Registrations | — | P0 | ready | Epic: Neo Registrations — Commercial Vertical and Acceptance Scenarios |
 | [#132](https://github.com/r-scheele/Neo/issues/132) | NC-132 | M8 — Neo Core Platform and Neo Registrations | — | P1 | ready | Epic: Shared Capabilities, Platform Billing and Scale |

@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-16T06:15:50.936685Z",
+  "generatedAt": "2026-12-16T07:54:11.137248Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -1625,16 +1625,15 @@
       "title": "Epic: Business Workspaces, Organisation Membership and Tenant Isolation",
       "parentEpic": null,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
-      "status": "ready",
+      "status": "complete",
       "labels": [
         "epic",
         "infrastructure",
         "security",
         "migration",
         "priority:P0",
-        "status:ready",
         "neo-core"
       ],
       "dependencies": [],
@@ -1644,10 +1643,21 @@
       "implementationCommit": null,
       "pullRequest": null,
       "acceptanceCriteria": [
-        "See the GitHub issue scope and acceptance criteria."
+        "Business workspace is a canonical, server-resolved identity linked to canonical participants.",
+        "Every new application query, job, upload, export, payment and notification is tenant scoped and covered by cross-tenant deny tests.",
+        "Hardcoded tenant assumptions are removed from new workflow paths and explicitly documented for legacy paths.",
+        "Scoped permissions and public capability links are enforced by the backend."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "https://github.com/r-scheele/Neo/pull/179/checks",
+        "https://github.com/r-scheele/Neo/pull/180/checks",
+        "https://github.com/r-scheele/Neo/pull/181/checks",
+        "https://github.com/r-scheele/Neo/pull/182/checks",
+        "https://github.com/r-scheele/Neo/pull/183/checks"
+      ],
+      "reviewFindings": [
+        "Workspace issues #134 through #138 passed independent review and merged into programme/neo-core."
+      ],
       "externalBlockers": [],
       "nextAction": null
     },
@@ -2191,8 +2201,8 @@
       "branch": "ab/feat-0142-generic-records",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0142-generic-records",
       "baseCommit": "756746ff23370a2b33e1e073fe68119187463e08",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "0f2e25ded5187f7fc2425f86a1c2d94a1f798623",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/187",
       "acceptanceCriteria": [
         "Custom record types and relationships can be defined, validated and used without code changes.",
         "Search/filter/sort/group and bulk actions respect permissions and tenant boundaries.",
@@ -2202,12 +2212,16 @@
       ],
       "verificationEvidence": [
         "platform/neo-api/test/neo-core-generic-records.test.ts",
-        "docs/specs/ENG-PLAN-0142-generic-records.md"
+        "docs/specs/ENG-PLAN-0142-generic-records.md",
+        ".worktrees/neo-core-evidence/m1-142/archive-after.log"
       ],
       "reviewFindings": [
         "Import and export now check permissions, duplicate keys and spreadsheet formula escaping.",
         "Required links are created with the record. Removing the last required link or passing link values as ordinary data is rejected.",
-        "The resumed checks found empty single-column rows could disappear, malformed quotes could change values, and invalid dates or blank numbers could pass validation. Added regression tests."
+        "The resumed checks found empty single-column rows could disappear, malformed quotes could change values, and invalid dates or blank numbers could pass validation. Added regression tests.",
+        "Rejected non-boolean archive options across query, traversal and export. Custom fields now use their own values even when their names match record metadata or inherited properties.",
+        "CSV export now refuses relationship-only record types before reporting success or writing an export audit event.",
+        "Database constraints keep links and history inside their programme. CSV export truncates at 8,000,000 UTF-8 bytes without splitting rows, date validation rejects oversized values, and archive mutations share one path."
       ],
       "externalBlockers": [],
       "nextAction": "Verify the final revision, review and integrate into programme/neo-core before starting #143."

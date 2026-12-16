@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import type { AppDatabase } from "../shared/db";
 import type { NeoApplicationDefinition, NeoFieldDefinition, NeoFieldType, NeoRecordDefinition } from "./application-definition";
@@ -81,6 +82,8 @@ type InstanceRow = { id: string; workspace_id: string; definition_id: string; ve
 const MAX_RECORD_BYTES = 131_072;
 const MAX_QUERY_ROWS = 5000;
 const MAX_EXPORT_ROWS = 5000;
+const MAX_EXPORT_BYTES = 8_000_000;
+const EXPORT_BATCH_SIZE = 64;
 const MAX_IMPORT_ROWS = 2000;
 const MAX_IMPORT_BYTES = 1_000_000;
 const MAX_BULK_IDS = 100;
@@ -105,6 +108,11 @@ function requireContext(db: AppDatabase, actorUserId: string, workspaceId: strin
   });
 }
 
+// Field names are user-defined. An omitted field such as "constructor" has no value.
+function fieldValue(data: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(data, key) ? data[key] : undefined;
+}
+
 export function validateRecordData(definition: NeoApplicationDefinition, recordType: string, data: unknown): Record<string, unknown> {
   const record = definition.records.find((candidate) => candidate.key === recordType);
   if (!record) throw new NeoGenericRecordError("validation_failed", `Unknown record type: ${recordType}.`);
@@ -116,22 +124,20 @@ export function validateRecordData(definition: NeoApplicationDefinition, recordT
   }
   const normalized: Record<string, unknown> = {};
   for (const field of record.fields) {
+    const value = fieldValue(source, field.key);
     // Reference fields are never part of inline record data: they are satisfied through initial
     // links on create or linkRecordRelationships. An absent/null/blank value is ignored; any other
     // inline value is rejected rather than silently dropped.
     if (field.type === "reference") {
-      const inline = source[field.key];
-      if (inline !== undefined && inline !== null && !(typeof inline === "string" && inline.trim() === "")) {
+      if (value !== undefined && value !== null && !(typeof value === "string" && value.trim() === "")) {
         throw new NeoGenericRecordError("validation_failed", `Field ${field.key} is a relationship; provide it via initial links or linkRecordRelationships instead of an inline value.`);
       }
       continue;
     }
-    const present = Object.prototype.hasOwnProperty.call(source, field.key);
-    const value = present ? source[field.key] : undefined;
     // Empty and whitespace-only text-like values are canonicalized as ABSENT, so an optional ""
     // is stored as absent and a required "" is rejected as missing (matching the CSV empty-cell
     // path, where an empty cell is already absent), keeping export/import round-trips lossless.
-    if (!present || value === undefined || value === null || isBlankTextValue(field, value)) {
+    if (value === undefined || value === null || isBlankTextValue(field, value)) {
       if (field.required) throw new NeoGenericRecordError("validation_failed", `Field ${field.key} is required.`);
       continue;
     }
@@ -178,7 +184,7 @@ function validateFieldValue(field: NeoFieldDefinition, value: unknown): unknown 
     const day = typeof value === "string" ? value.slice(0, 10) : "";
     const parsedDay = Date.parse(day);
     // Date.parse rolls some impossible dates into the following month.
-    if (typeof value !== "string" || !Number.isFinite(parsedDay) || new Date(parsedDay).toISOString().slice(0, 10) !== day || !Number.isFinite(Date.parse(value))) {
+    if (typeof value !== "string" || value.length > MAX_TEXT_LENGTH || !Number.isFinite(parsedDay) || new Date(parsedDay).toISOString().slice(0, 10) !== day || !Number.isFinite(Date.parse(value))) {
       throw new NeoGenericRecordError("validation_failed", `${label} must be a valid date.`);
     }
     return value;
@@ -282,7 +288,7 @@ export async function updateGenericRecord(db: AppDatabase, input: {
       const probe = await loadRecordRow(transaction, context.workspaceId, recordId);
       const instance = await lockInstance(transaction, context.workspaceId, probe.instance_id);
       if (instance.status === "archived") throw new NeoGenericRecordError("conflict", "Programme instance is archived.");
-      const row = await loadRecordRowForUpdate(transaction, context.workspaceId, recordId);
+      const row = await loadRecordRowForUpdate(transaction, context.workspaceId, instance.id, recordId);
       const before = mapRecordRow(row);
       if (before.archivedAt) throw new NeoGenericRecordError("conflict", "Archived records are immutable except explicit restore.");
       const definition = await loadDefinition(transaction, context.workspaceId, instance.version_id);
@@ -337,22 +343,8 @@ async function setRecordArchived(db: AppDatabase, input: { actorUserId: string; 
       // Global lock order: instance row first, then the record row.
       const probe = await loadRecordRow(transaction, context.workspaceId, recordId);
       const instance = await lockInstance(transaction, context.workspaceId, probe.instance_id);
-      const row = await loadRecordRowForUpdate(transaction, context.workspaceId, recordId);
-      const before = mapRecordRow(row);
-      if (archived && before.archivedAt) return before;
-      if (!archived && !before.archivedAt) return before;
-      // Archived records are otherwise immutable; only an explicit transition mutates them, and
-      // an archived instance rejects both archive and restore.
-      if (instance.status === "archived") throw new NeoGenericRecordError("conflict", "Programme instance is archived.");
-      if (!archived) await assertRestoreNotDuplicate(transaction, context.workspaceId, row, recordId);
-      await transaction.execute(
-        "UPDATE neo_records SET archived_at = $1, updated_by_user_id = $2, updated_at = $3 WHERE workspace_id = $4 AND id = $5",
-        [archived ? now : null, context.actorUserId, now, context.workspaceId, recordId],
-      );
-      const updated = mapRecordRow(await loadRecordRow(transaction, context.workspaceId, recordId));
-      await appendHistory(transaction, updated, archived ? "archived" : "restored", context.actorUserId, before.data, updated.data, now);
-      await auditRecord(transaction, context.actorUserId, context.workspaceId, archived ? NEO_GENERIC_RECORD_ACTIONS.archived : NEO_GENERIC_RECORD_ACTIONS.restored, updated);
-      return updated;
+      const row = await loadRecordRowForUpdate(transaction, context.workspaceId, instance.id, recordId);
+      return await applyArchiveState(transaction, row, instance.status, context.actorUserId, archived, now);
     });
   } catch (error) {
     if (isUniqueViolation(error) || isRetryConflict(error)) throw new NeoGenericRecordError("conflict", "Concurrent modification conflict; retry the operation.");
@@ -377,23 +369,10 @@ export async function bulkSetRecordsArchived(db: AppDatabase, input: {
     return await db.transaction(async (transaction) => {
       // Global lock order: the single instance row first, then all record rows sorted by id.
       const instance = await lockInstance(transaction, context.workspaceId, instanceId);
-      const lockedRows = await lockRecordRowsSorted(transaction, context.workspaceId, recordIds);
+      const lockedRows = await lockRecordRowsSorted(transaction, context.workspaceId, instance.id, recordIds);
       const records: NeoGenericRecord[] = [];
       for (const recordId of recordIds) {
-        const raw = lockedRows.get(recordId)!;
-        const before = mapRecordRow(raw);
-        if (action === "archive" && before.archivedAt) { records.push(before); continue; }
-        if (action === "restore" && !before.archivedAt) { records.push(before); continue; }
-        if (instance.status === "archived") throw new NeoGenericRecordError("conflict", "Programme instance is archived.");
-        if (action === "restore") await assertRestoreNotDuplicate(transaction, context.workspaceId, raw, recordId);
-        await transaction.execute(
-          "UPDATE neo_records SET archived_at = $1, updated_by_user_id = $2, updated_at = $3 WHERE workspace_id = $4 AND id = $5",
-          [action === "archive" ? now : null, context.actorUserId, now, context.workspaceId, recordId],
-        );
-        const updated = mapRecordRow(await loadRecordRow(transaction, context.workspaceId, recordId));
-        await appendHistory(transaction, updated, action === "archive" ? "archived" : "restored", context.actorUserId, before.data, updated.data, now);
-        await auditRecord(transaction, context.actorUserId, context.workspaceId, action === "archive" ? NEO_GENERIC_RECORD_ACTIONS.archived : NEO_GENERIC_RECORD_ACTIONS.restored, updated);
-        records.push(updated);
+        records.push(await applyArchiveState(transaction, lockedRows.get(recordId)!, instance.status, context.actorUserId, action === "archive", now));
       }
       return records;
     });
@@ -401,6 +380,36 @@ export async function bulkSetRecordsArchived(db: AppDatabase, input: {
     if (isUniqueViolation(error) || isRetryConflict(error)) throw new NeoGenericRecordError("conflict", "Concurrent modification conflict; retry the operation.");
     throw error;
   }
+}
+
+// Both callers already hold the instance and record locks.
+async function applyArchiveState(db: AppDatabase, row: RecordRow, instanceStatus: string, actorUserId: string, archived: boolean, now: string): Promise<NeoGenericRecord> {
+  const { id: recordId, workspace_id: workspaceId } = row;
+  const before = mapRecordRow(row);
+  if (archived === Boolean(before.archivedAt)) return before;
+  if (instanceStatus === "archived") throw new NeoGenericRecordError("conflict", "Programme instance is archived.");
+  if (!archived) await assertRestoreNotDuplicate(db, workspaceId, row, recordId);
+  await db.execute(
+    "UPDATE neo_records SET archived_at = $1, updated_by_user_id = $2, updated_at = $3 WHERE workspace_id = $4 AND id = $5",
+    [archived ? now : null, actorUserId, now, workspaceId, recordId],
+  );
+  const updated = mapRecordRow(await loadRecordRow(db, workspaceId, recordId));
+  await appendHistory(db, updated, archived ? "archived" : "restored", actorUserId, before.data, updated.data, now);
+  await auditRecord(db, actorUserId, workspaceId, archived ? NEO_GENERIC_RECORD_ACTIONS.archived : NEO_GENERIC_RECORD_ACTIONS.restored, updated);
+  return updated;
+}
+
+function archiveOption(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") throw new NeoGenericRecordError("invalid_input", "includeArchived must be a boolean.");
+  return value;
+}
+
+function selectRecordRows(db: AppDatabase, workspaceId: string, instanceId: string, recordType: string, includeArchived: boolean, limit: number, offset = 0) {
+  return db.query<RecordRow>(
+    `SELECT * FROM neo_records WHERE workspace_id = $1 AND instance_id = $2 AND record_type = $3${includeArchived ? "" : " AND archived_at IS NULL"} ORDER BY created_at ASC, id ASC LIMIT $4 OFFSET $5`,
+    [workspaceId, instanceId, recordType, limit, offset],
+  );
 }
 
 export async function queryGenericRecords(db: AppDatabase, input: NeoRecordQueryInput): Promise<NeoRecordQueryResult> {
@@ -420,17 +429,17 @@ export async function queryGenericRecords(db: AppDatabase, input: NeoRecordQuery
   if (input.groupBy !== undefined && !fieldMap.has(input.groupBy)) throw new NeoGenericRecordError("validation_failed", `Group field is not allowed: ${input.groupBy}.`);
   // One bounded snapshot: all candidate rows are read in a single statement, then filtered/sorted/
   // grouped in application code so the group counts and the paginated page share the same snapshot.
-  const rows = await db.query<RecordRow>(
-    `SELECT * FROM neo_records WHERE workspace_id = $1 AND instance_id = $2 AND record_type = $3${input.includeArchived ? "" : " AND archived_at IS NULL"} ORDER BY created_at ASC, id ASC LIMIT $4`,
-    [context.workspaceId, instanceId, recordType, MAX_QUERY_ROWS + 1],
-  );
+  const rows = await selectRecordRows(db, context.workspaceId, instanceId, recordType, archiveOption(input.includeArchived), MAX_QUERY_ROWS + 1);
   if (rows.length > MAX_QUERY_ROWS) throw new NeoGenericRecordError("limit_exceeded", "Record query exceeds the bounded result window.");
   let records = rows.map(mapRecordRow).filter((candidate) => filters.every((filter) => matchesFilter(candidate.data, filter)));
   const groups = input.groupBy ? buildGroups(records, input.groupBy) : undefined;
   if (sort) {
     const field = sort.field;
     const direction = sort.direction === "desc" ? -1 : 1;
-    records = [...records].sort((left, right) => compareValues(sortValue(left, field), sortValue(right, field)) * direction);
+    const value = fieldMap.has(field)
+      ? (row: NeoGenericRecord) => fieldValue(row.data, field)
+      : (row: NeoGenericRecord) => field === "created_at" ? row.createdAt : field === "updated_at" ? row.updatedAt : row.id;
+    records.sort((left, right) => compareValues(value(left), value(right)) * direction);
   }
   const total = records.length;
   return { records: records.slice(offset, offset + limit), total, limit, offset, ...(groups ? { groups } : {}) };
@@ -462,10 +471,9 @@ export async function linkRecordRelationships(db: AppDatabase, input: {
       if (instance.status === "archived") throw new NeoGenericRecordError("conflict", "Programme instance is archived.");
       const definition = await loadDefinition(transaction, context.workspaceId, instance.version_id);
       // Lock both record rows in a single consistent order (sorted by id) after the instance lock.
-      const recordRows = await lockRecordRowsSorted(transaction, context.workspaceId, [fromRecordId, toRecordId]);
+      const recordRows = await lockRecordRowsSorted(transaction, context.workspaceId, instance.id, [fromRecordId, toRecordId]);
       const from = mapRecordRow(recordRows.get(fromRecordId)!);
       const to = mapRecordRow(recordRows.get(toRecordId)!);
-      if (from.instanceId !== instanceId || to.instanceId !== instanceId) throw new NeoGenericRecordError("not_found", "Record not found in programme instance.");
       if (from.archivedAt || to.archivedAt) throw new NeoGenericRecordError("conflict", "Archived records are immutable except explicit restore.");
       const recordDef = definition.records.find((candidate) => candidate.key === from.recordType);
       const field = recordDef?.fields.find((candidate) => candidate.key === fieldKey);
@@ -504,10 +512,9 @@ export async function unlinkRecordRelationships(db: AppDatabase, input: {
       const instance = await lockInstance(transaction, context.workspaceId, instanceId);
       if (instance.status === "archived") throw new NeoGenericRecordError("conflict", "Programme instance is archived.");
       const definition = await loadDefinition(transaction, context.workspaceId, instance.version_id);
-      const recordRows = await lockRecordRowsSorted(transaction, context.workspaceId, [fromRecordId, toRecordId]);
+      const recordRows = await lockRecordRowsSorted(transaction, context.workspaceId, instance.id, [fromRecordId, toRecordId]);
       const from = mapRecordRow(recordRows.get(fromRecordId)!);
       const to = mapRecordRow(recordRows.get(toRecordId)!);
-      if (from.instanceId !== instanceId || to.instanceId !== instanceId) throw new NeoGenericRecordError("not_found", "Record not found in programme instance.");
       if (from.archivedAt || to.archivedAt) throw new NeoGenericRecordError("conflict", "Archived records are immutable except explicit restore.");
       const previous = await transaction.queryOne<RelationshipRow>(
         "SELECT * FROM neo_record_relationships WHERE workspace_id = $1 AND instance_id = $2 AND from_record_id = $3 AND field_key = $4 AND to_record_id = $5 FOR UPDATE",
@@ -556,34 +563,16 @@ export async function listRelatedRecords(db: AppDatabase, input: {
   // Filter archived targets in SQL (a JOIN to neo_records) before LIMIT, so a page of edges that
   // point at archived records cannot crowd out non-archived targets beyond the limit. Default views
   // exclude archived related records, matching query/export semantics; includeArchived opts in.
-  const targetFilter = input.includeArchived === true ? "" : " AND target.archived_at IS NULL";
-  const rows = direction === "outgoing"
-    ? await db.query<RelationshipRow>(
-        `SELECT r.* FROM neo_record_relationships r
-         JOIN neo_records target ON target.workspace_id = r.workspace_id AND target.instance_id = r.instance_id AND target.id = r.to_record_id
-         WHERE r.workspace_id = $1 AND r.instance_id = $2 AND r.from_record_id = $3 AND r.field_key = $4${targetFilter}
-         ORDER BY r.created_at ASC, r.id ASC LIMIT $5`,
-        [context.workspaceId, instanceId, recordId, fieldKey, limit],
-      )
-    : await db.query<RelationshipRow>(
-        `SELECT r.* FROM neo_record_relationships r
-         JOIN neo_records target ON target.workspace_id = r.workspace_id AND target.instance_id = r.instance_id AND target.id = r.from_record_id
-         WHERE r.workspace_id = $1 AND r.instance_id = $2 AND r.to_record_id = $3 AND r.field_key = $4${targetFilter}
-         ORDER BY r.created_at ASC, r.id ASC LIMIT $5`,
-        [context.workspaceId, instanceId, recordId, fieldKey, limit],
-      );
-  const result: NeoGenericRecord[] = [];
-  for (const relationship of rows) {
-    const relatedId = direction === "outgoing" ? relationship.to_record_id : relationship.from_record_id;
-    // The JOIN above already filtered archived targets (unless includeArchived), so the target is
-    // fetched by identity only.
-    const related = await db.queryOne<RecordRow>(
-      "SELECT * FROM neo_records WHERE workspace_id = $1 AND instance_id = $2 AND id = $3",
-      [context.workspaceId, instanceId, relatedId],
-    );
-    if (related) result.push(mapRecordRow(related));
-  }
-  return result;
+  const targetFilter = archiveOption(input.includeArchived) ? "" : " AND target.archived_at IS NULL";
+  const [source, target] = direction === "outgoing" ? ["from_record_id", "to_record_id"] : ["to_record_id", "from_record_id"];
+  const rows = await db.query<RecordRow>(
+    `SELECT target.* FROM neo_record_relationships r
+     JOIN neo_records target ON target.workspace_id = r.workspace_id AND target.instance_id = r.instance_id AND target.id = r.${target}
+     WHERE r.workspace_id = $1 AND r.instance_id = $2 AND r.${source} = $3 AND r.field_key = $4${targetFilter}
+     ORDER BY r.created_at ASC, r.id ASC LIMIT $5`,
+    [context.workspaceId, instanceId, recordId, fieldKey, limit],
+  );
+  return rows.map(mapRecordRow);
 }
 
 export async function previewRecordCsvImport(db: AppDatabase, input: {
@@ -722,31 +711,48 @@ export async function exportRecordsCsv(db: AppDatabase, input: {
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
   const recordType = requiredKey(input.recordType, "Record type");
   return await db.transaction(async (transaction) => {
-    const instance = await loadInstanceRow(transaction, context.workspaceId, instanceId);
+    // Record writes take this same lock, so the batches see a stable set of rows.
+    const instance = await lockInstance(transaction, context.workspaceId, instanceId);
     const definition = await loadDefinition(transaction, context.workspaceId, instance.version_id);
     const record = definition.records.find((candidate) => candidate.key === recordType);
     if (!record) throw new NeoGenericRecordError("validation_failed", `Unknown record type: ${recordType}.`);
-    const fieldMap = new Map(record.fields.map((field) => [field.key, field]));
+    const columns = record.fields.filter((field) => field.type !== "reference");
+    if (columns.length === 0) throw new NeoGenericRecordError("validation_failed", "CSV export requires at least one field that is not a relationship.");
     const limit = input.limit === undefined ? MAX_EXPORT_ROWS : integerValue(input.limit, "Export limit", 1, MAX_EXPORT_ROWS);
-    // Fetch one extra row to detect truncation instead of silently dropping rows past the cap.
-    const rows = await transaction.query<RecordRow>(
-      `SELECT * FROM neo_records WHERE workspace_id = $1 AND instance_id = $2 AND record_type = $3${input.includeArchived ? "" : " AND archived_at IS NULL"} ORDER BY created_at ASC, id ASC LIMIT $4`,
-      [context.workspaceId, instanceId, recordType, limit + 1],
-    );
-    const truncated = rows.length > limit;
-    const page = truncated ? rows.slice(0, limit) : rows;
-    const headers = record.fields.filter((field) => field.type !== "reference").map((field) => field.key);
-    const csvRows: string[][] = [headers];
-    for (const row of page.map(mapRecordRow)) {
-      csvRows.push(headers.map((header) => serializeCell(row.data[header], fieldMap.get(header)!)));
+    const includeArchived = archiveOption(input.includeArchived);
+    const lines = [encodeCsv([columns.map((field) => field.key)])];
+    let bytes = Buffer.byteLength(lines[0]!);
+    let rowCount = 0;
+    let truncated = false;
+    // Read at most one extra row across all batches to distinguish a full export from truncation.
+    for (let offset = 0; offset <= limit && !truncated; offset += EXPORT_BATCH_SIZE) {
+      const size = Math.min(EXPORT_BATCH_SIZE, limit + 1 - offset);
+      const rows = await selectRecordRows(transaction, context.workspaceId, instanceId, recordType, includeArchived, size, offset);
+      for (const row of rows) {
+        if (rowCount === limit) {
+          truncated = true;
+          break;
+        }
+        const data = mapRecordRow(row).data;
+        const line = encodeCsv([columns.map((field) => serializeCell(fieldValue(data, field.key), field))]);
+        const lineBytes = Buffer.byteLength(line);
+        if (bytes + lineBytes > MAX_EXPORT_BYTES) {
+          truncated = true;
+          break;
+        }
+        lines.push(line);
+        bytes += lineBytes;
+        rowCount += 1;
+      }
+      if (rows.length < size) break;
     }
-    const csv = encodeCsv(csvRows);
+    const csv = lines.join("");
     await insertNeoCoreAuditLog(transaction, context.workspaceId, {
       actor: { actorType: "user", actorId: context.actorUserId }, action: NEO_GENERIC_RECORD_ACTIONS.exported,
       entityType: "neo_record_instance", entityId: instanceId, before: null,
-      after: { recordType, rowCount: page.length, truncated, includeArchived: input.includeArchived === true },
+      after: { recordType, rowCount, truncated, includeArchived },
     });
-    return { csv, rowCount: page.length, truncated };
+    return { csv, rowCount, truncated };
   });
 }
 
@@ -1005,14 +1011,13 @@ async function insertInitialLinks(
   if (initialLinks.length === 0) return;
   // Global lock order: instance row is already locked; lock every target record sorted by id.
   const allTargetIds = [...new Set(initialLinks.flatMap((link) => link.toRecordIds))].sort();
-  const targetRows = await lockRecordRowsSorted(db, context.workspaceId, allTargetIds);
+  const targetRows = await lockRecordRowsSorted(db, context.workspaceId, instanceId, allTargetIds);
   const recordDef = definition.records.find((candidate) => candidate.key === from.recordType)!;
   const fieldMap = new Map(recordDef.fields.map((field) => [field.key, field]));
   for (const link of initialLinks) {
     const field = fieldMap.get(link.fieldKey)!;
     for (const toRecordId of link.toRecordIds) {
       const to = mapRecordRow(targetRows.get(toRecordId)!);
-      if (to.instanceId !== instanceId) throw new NeoGenericRecordError("not_found", "Record not found in programme instance.");
       if (to.archivedAt) throw new NeoGenericRecordError("conflict", "Archived records are immutable except explicit restore.");
       if (field.referenceRecord !== to.recordType) throw new NeoGenericRecordError("relationship_invalid", "Relationship target record type does not match the field definition.");
       await writeRelationshipEdge(db, context.workspaceId, context.actorUserId, instanceId, from, link.fieldKey, toRecordId, now);
@@ -1118,8 +1123,8 @@ async function loadRecordRow(db: AppDatabase, workspaceId: string, recordId: str
   if (!row) throw new NeoGenericRecordError("not_found", "Record not found.");
   return row;
 }
-async function loadRecordRowForUpdate(db: AppDatabase, workspaceId: string, recordId: string): Promise<RecordRow> {
-  const row = await db.queryOne<RecordRow>("SELECT * FROM neo_records WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [workspaceId, recordId]);
+async function loadRecordRowForUpdate(db: AppDatabase, workspaceId: string, instanceId: string, recordId: string): Promise<RecordRow> {
+  const row = await db.queryOne<RecordRow>("SELECT * FROM neo_records WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 FOR UPDATE", [workspaceId, instanceId, recordId]);
   if (!row) throw new NeoGenericRecordError("not_found", "Record not found.");
   return row;
 }
@@ -1136,11 +1141,11 @@ async function resolveSingleInstance(db: AppDatabase, workspaceId: string, recor
 }
 // Locks multiple record rows in one globally consistent order (ascending id) after the owning
 // instance row is already locked, so no two operations can acquire record locks in opposite order.
-async function lockRecordRowsSorted(db: AppDatabase, workspaceId: string, recordIds: string[]): Promise<Map<string, RecordRow>> {
+async function lockRecordRowsSorted(db: AppDatabase, workspaceId: string, instanceId: string, recordIds: string[]): Promise<Map<string, RecordRow>> {
   const sorted = [...recordIds].sort();
   const rows = new Map<string, RecordRow>();
   for (const id of sorted) {
-    if (!rows.has(id)) rows.set(id, await loadRecordRowForUpdate(db, workspaceId, id));
+    if (!rows.has(id)) rows.set(id, await loadRecordRowForUpdate(db, workspaceId, instanceId, id));
   }
   return rows;
 }
@@ -1227,7 +1232,7 @@ function canonicalPhone(value: string): string {
 }
 
 function duplicateKey(data: Record<string, unknown>, fields: string[], fieldMap: Map<string, NeoFieldDefinition>): string {
-  return createHash("sha256").update(JSON.stringify(fields.map((field) => normalizeDuplicateValue(fieldMap.get(field), data[field])))).digest("hex");
+  return createHash("sha256").update(JSON.stringify(fields.map((field) => normalizeDuplicateValue(fieldMap.get(field), fieldValue(data, field))))).digest("hex");
 }
 async function lockDuplicateScope(db: AppDatabase, workspaceId: string, instanceId: string, recordType: string): Promise<void> {
   await db.queryOne("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`neo-record-dup:${workspaceId}:${instanceId}:${recordType}`]);
@@ -1266,12 +1271,23 @@ function validateFilters(input: unknown, fieldMap: Map<string, NeoFieldDefinitio
     assertKnownKeys(raw as object, new Set(["field", "op", "value"]), "Record filter");
     const filter = raw as Record<string, unknown>;
     const field = requiredKey(filter.field, "Filter field");
-    if (!fieldMap.has(field)) throw new NeoGenericRecordError("validation_failed", `Filter field does not exist: ${field}.`);
+    const definition = fieldMap.get(field);
+    if (!definition) throw new NeoGenericRecordError("validation_failed", `Filter field does not exist: ${field}.`);
     const op = enumValue(filter.op, "Filter operator", FILTER_OPS);
     if (filter.value === undefined) throw new NeoGenericRecordError("invalid_input", "Filter value is required.");
     if (op === "in" && (!Array.isArray(filter.value) || filter.value.length === 0 || filter.value.length > 100)) throw new NeoGenericRecordError("invalid_input", "The in filter requires 1-100 values.");
     if (op === "contains" && typeof filter.value !== "string") throw new NeoGenericRecordError("invalid_input", "The contains filter requires a string.");
     if ((op === "gte" || op === "lte") && typeof filter.value !== "number") throw new NeoGenericRecordError("invalid_input", "Range filters require a number.");
+    if (definition.type === "multi_select" || definition.type === "file_upload") {
+      if (op === "in") {
+        const values = filter.value as unknown[];
+        return { field, op, value: values.map((value) => validateFieldValue(definition, value)) };
+      }
+      if (op !== "eq" && op !== "not_eq") {
+        throw new NeoGenericRecordError("invalid_input", `Filter operator ${op} is not supported for ${field}.`);
+      }
+      return { field, op, value: validateFieldValue(definition, filter.value) };
+    }
     return { field, op, value: filter.value };
   });
 }
@@ -1284,27 +1300,24 @@ function validateSort(sort: NeoRecordQueryInput["sort"], fieldMap: Map<string, N
   const direction = sort.direction === undefined ? "asc" : enumValue(sort.direction, "Sort direction", ["asc", "desc"] as const);
   return { field, direction };
 }
-function sortValue(record: NeoGenericRecord, field: string): unknown {
-  if (field === "created_at") return record.createdAt;
-  if (field === "updated_at") return record.updatedAt;
-  if (field === "id") return record.id;
-  return record.data[field];
-}
-
 function matchesFilter(data: Record<string, unknown>, filter: NeoRecordFilter): boolean {
-  const value = data[filter.field];
-  if (filter.op === "eq") return value === filter.value;
-  if (filter.op === "not_eq") return value !== filter.value;
+  const value = fieldValue(data, filter.field);
+  if (filter.op === "eq") return filterValuesEqual(value, filter.value);
+  if (filter.op === "not_eq") return !filterValuesEqual(value, filter.value);
   if (filter.op === "contains") return typeof value === "string" && value.toLowerCase().includes(String(filter.value).toLowerCase());
-  if (filter.op === "in") return Array.isArray(filter.value) && filter.value.includes(value);
+  if (filter.op === "in") return Array.isArray(filter.value) && filter.value.some((candidate) => filterValuesEqual(value, candidate));
   if (filter.op === "gte") return typeof value === "number" && value >= (filter.value as number);
   return typeof value === "number" && value <= (filter.value as number);
+}
+
+function filterValuesEqual(value: unknown, candidate: unknown): boolean {
+  return value === candidate || (value !== null && typeof value === "object" && isDeepStrictEqual(value, candidate));
 }
 
 function buildGroups(records: NeoGenericRecord[], field: string): Array<{ key: string; count: number }> {
   const map = new Map<string, number>();
   for (const record of records) {
-    const value = record.data[field];
+    const value = fieldValue(record.data, field);
     const key = value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value);
     map.set(key, (map.get(key) ?? 0) + 1);
   }

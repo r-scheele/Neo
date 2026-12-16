@@ -20,7 +20,10 @@ programme IDs to real issue URLs, dependencies, status and evidence.
 - **Status:** The programme includes #134 through #141. The #142 records service,
   migration 123 and tests are in this worktree. The fourth review covered the initial
   link changes. The latest changes reject misplaced link values and invalid CSV data.
-  Check [#142](https://github.com/r-scheele/Neo/issues/142) for final verification and merge evidence.
+  [PR #187](https://github.com/r-scheele/Neo/pull/187) started at `0f2e25d`. The follow-up
+  covers archive filters, custom field names, cross-instance links and history, CSV limits,
+  and exports with no CSV columns. Single and bulk archive use the same mutation and audit logic.
+  Verification records live in `.worktrees/neo-core-evidence/m1-142/` and on [#142](https://github.com/r-scheele/Neo/issues/142).
 
 ## Resume steps
 
@@ -37,7 +40,7 @@ programme IDs to real issue URLs, dependencies, status and evidence.
    `diffcheck.log`, `environment.txt`). `/tmp/neo-core-evidence` was the original
    scratch source.
 5. Finish the active issue, run the required checks, request fresh independent
-   review, correct confirmed findings, then commit/push/open the draft PR against the
+   review, correct confirmed findings, then commit and push to the existing PR against the
    programme integration branch. Only after integration does the next dependency-ready
    issue become active.
 

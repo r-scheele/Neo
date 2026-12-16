@@ -11,7 +11,7 @@ CREATE TABLE neo_records (
   updated_by_user_id TEXT NOT NULL REFERENCES users(id),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  UNIQUE (workspace_id, id),
+  UNIQUE (workspace_id, instance_id, id),
   FOREIGN KEY (workspace_id, instance_id)
     REFERENCES neo_programme_instances(workspace_id, id) ON DELETE CASCADE,
   CHECK ((archived_at IS NULL) OR (length(archived_at) >= 20)),
@@ -31,10 +31,10 @@ CREATE TABLE neo_record_relationships (
   UNIQUE (workspace_id, instance_id, from_record_id, field_key, to_record_id),
   FOREIGN KEY (workspace_id, instance_id)
     REFERENCES neo_programme_instances(workspace_id, id) ON DELETE CASCADE,
-  FOREIGN KEY (workspace_id, from_record_id)
-    REFERENCES neo_records(workspace_id, id) ON DELETE CASCADE,
-  FOREIGN KEY (workspace_id, to_record_id)
-    REFERENCES neo_records(workspace_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (workspace_id, instance_id, from_record_id)
+    REFERENCES neo_records(workspace_id, instance_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (workspace_id, instance_id, to_record_id)
+    REFERENCES neo_records(workspace_id, instance_id, id) ON DELETE CASCADE,
   CHECK (from_record_id <> to_record_id)
 );
 
@@ -52,8 +52,8 @@ CREATE TABLE neo_record_history (
   after_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
   UNIQUE (workspace_id, record_id, revision),
-  FOREIGN KEY (workspace_id, record_id)
-    REFERENCES neo_records(workspace_id, id) ON DELETE RESTRICT
+  FOREIGN KEY (workspace_id, instance_id, record_id)
+    REFERENCES neo_records(workspace_id, instance_id, id) ON DELETE RESTRICT
 );
 
 CREATE TABLE neo_record_imports (

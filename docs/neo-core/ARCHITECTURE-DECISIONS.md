@@ -328,7 +328,7 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
   JSON record rows bound to a programme instance; relationships are explicit edge rows validated
   against reference fields; every create/update/archive/restore/relationship/import mutation
   appends immutable revision history (Postgres UPDATE/DELETE trigger with an `ON DELETE RESTRICT`
-  record FK). Reads require `programme.read` and mutations/import/export require `programme.manage`
+  record FK). Relation and history foreign keys include the workspace and instance. Reads require `programme.read` and mutations/import/export require `programme.manage`
   (server-resolved tenant context, never `workspace.read`; export can exfiltrate a dataset and is
   audited with counts/type only). Mutations use one global lock order (instance row, then record
   rows sorted by id; bulk actions require a single instance) and map `23505`/`40P01`/`40001` to
@@ -343,7 +343,7 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
   in application code over a bounded snapshot (page 100, window 5000); CSV import requires a validated
   preview (including its normalized `duplicateFields`) and commits atomically and idempotently by
   workspace key/digest; export is tenant-scoped, bounded, excludes archived by default, returns a
-  `truncated` flag when the row cap is exceeded, and neutralizes spreadsheet formula prefixes with a
+  `truncated` flag when the 5,000-row or 8,000,000-byte cap is exceeded, and neutralizes spreadsheet formula prefixes with a
   bijective rule (a text-like or non-E.164 phone value is prefixed with `'` when it starts with `'`
   or, after leading Unicode whitespace, with `=`, `+`, `-`, `@`), preserving `+` for valid E.164 phone
   numbers and `-` for number fields, with import reversing the prefix for round-trip.

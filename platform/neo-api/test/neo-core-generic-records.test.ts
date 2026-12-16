@@ -272,6 +272,15 @@ test("search filter sort group pagination respect bounds and default-exclude arc
     assert.equal(excludingArchived.total, 4);
     const includingArchived = await queryGenericRecords(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, recordType: "student", includeArchived: true });
     assert.equal(includingArchived.total, 5);
+    const invalidFlag = {
+      actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, recordType: "student",
+      includeArchived: "false" as unknown as boolean,
+    };
+    await assert.rejects(queryGenericRecords(db, invalidFlag), expectsCode("invalid_input"));
+    await assert.rejects(exportRecordsCsv(db, invalidFlag), expectsCode("invalid_input"));
+    const activeOnly = await exportRecordsCsv(db, { ...invalidFlag, includeArchived: false });
+    assert.equal(activeOnly.rowCount, 4);
+    assert.equal((await exportRecordsCsv(db, { ...invalidFlag, includeArchived: true })).rowCount, 5);
 
     const bulk = await bulkSetRecordsArchived(db, {
       actorUserId: owner.id, workspaceId: workspace.id, recordIds: students.slice(1).map((record) => record.id), action: "archive", now: NOW,
@@ -287,6 +296,82 @@ test("search filter sort group pagination respect bounds and default-exclude arc
     const restored = await restoreGenericRecord(db, { actorUserId: owner.id, workspaceId: workspace.id, recordId: students[0]!.id, now: NOW });
     assert.equal(restored.archivedAt, undefined);
     assert.equal((await queryGenericRecords(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, recordType: "student" })).total, 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("record filters compare structured fields by their saved values", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { user, workspace } = await ownerAndWorkspace(db, "+2348014200314", "Filter Owner");
+    const definition = academyDefinition();
+    definition.records.find((record) => record.key === "student")!.fields.push(
+      { key: "subjects", label: "Subjects", type: "multi_select", required: false, options: [
+        { value: "english", label: "English" }, { value: "maths", label: "Maths" },
+      ] },
+      { key: "document", label: "Document", type: "file_upload", required: false,
+        allowedMimeTypes: ["application/pdf"], maxFileSizeBytes: 10_000 },
+    );
+    const { draft, version } = await publishedDefinition(db, user.id, workspace.id, "structured-filter", definition);
+    const instance = await openInstance(db, user.id, workspace.id, draft.id, version.id, "structured-filter");
+    const scope = { actorUserId: user.id, workspaceId: workspace.id, instanceId: instance.id, recordType: "student" };
+    const data = { guardian_phone: "+2348010000099", programme: "senior" };
+    const matching = await createGenericRecord(db, { ...scope, data: {
+      ...data, student_name: "Ada", subjects: ["english", "maths"],
+      document: { name: "results.pdf", mimeType: "application/pdf", sizeBytes: 256 },
+    } });
+    const different = await createGenericRecord(db, { ...scope, data: {
+      ...data, student_name: "Bola", subjects: ["maths"],
+      document: { name: "results.pdf", mimeType: "application/pdf", sizeBytes: 512 },
+    } });
+    const absent = await createGenericRecord(db, { ...scope, data: { ...data, student_name: "Chidi" } });
+
+    for (const [field, matchingValue, otherValue] of [
+      ["subjects", ["maths", "english"], ["english"]],
+      ["document", { sizeBytes: 256, mimeType: "application/pdf", name: " results.pdf " },
+        { name: "results.pdf", sizeBytes: 1024, mimeType: "application/pdf" }],
+    ] as const) {
+      for (const [op, value] of [["eq", matchingValue], ["in", [otherValue, matchingValue]]] as const) {
+        const found = await queryGenericRecords(db, { ...scope, filters: [{ field, op, value }] });
+        assert.deepEqual(found.records.map((record) => record.id), [matching.id]);
+      }
+      const excluded = await queryGenericRecords(db, { ...scope, filters: [{ field, op: "not_eq", value: matchingValue }] });
+      assert.deepEqual(new Set(excluded.records.map((record) => record.id)), new Set([different.id, absent.id]));
+      await assert.rejects(queryGenericRecords(db, { ...scope, filters: [{ field, op: "eq", value: "invalid" }] }),
+        expectsCode("validation_failed"));
+      await assert.rejects(queryGenericRecords(db, { ...scope, filters: [{ field, op: "contains", value: "maths" }] }),
+        expectsCode("invalid_input"));
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("custom fields use their own values even when names overlap inherited properties or record metadata", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { user, workspace } = await ownerAndWorkspace(db, "+2348014200301", "Custom fields");
+    const definition = footballDefinition();
+    definition.records[0]!.fields.push(
+      { key: "constructor", label: "Constructor", type: "text", required: false },
+      { key: "created_at", label: "Founding year", type: "number", required: true },
+    );
+    const { draft, version } = await publishedDefinition(db, user.id, workspace.id, "custom", definition);
+    const instance = await openInstance(db, user.id, workspace.id, draft.id, version.id, "custom-2026");
+    const context = { actorUserId: user.id, workspaceId: workspace.id, instanceId: instance.id, recordType: "team" };
+    const data = { team_name: "Eagles", manager_phone: "+2348012345678", created_at: 2010 };
+    await createGenericRecord(db, { ...context, data, now: NOW });
+    await createGenericRecord(db, {
+      ...context, data: { ...data, team_name: "Lions", constructor: "A", created_at: 2005 }, now: "2026-12-15T10:01:00.000Z",
+    });
+    const csv = parseCsv((await exportRecordsCsv(db, context)).csv);
+    assert.deepEqual(csv.rows.map((row) => row[csv.headers.indexOf("constructor")]), ["", "A"]);
+    const result = await queryGenericRecords(db, { ...context, groupBy: "constructor", sort: { field: "created_at" } });
+    assert.deepEqual(result.groups, [{ key: "", count: 1 }, { key: "A", count: 1 }]);
+    assert.deepEqual(result.records.map((row) => row.data.team_name), ["Lions", "Eagles"]);
   } finally {
     await db.close();
   }
@@ -701,6 +786,10 @@ test("CSV preserves empty single-field records and rejects impossible dates and 
     const scope = { actorUserId: user.id, workspaceId: workspace.id, instanceId: instance.id, recordType: "visit" };
     await createGenericRecord(db, { ...scope, data: {} });
     await createGenericRecord(db, { ...scope, data: { day: "2028-02-29" } });
+    await assert.rejects(
+      createGenericRecord(db, { ...scope, data: { day: "2028-02-29" + " ".repeat(22_000) } }),
+      expectsCode("validation_failed"),
+    );
     const exported = await exportRecordsCsv(db, scope);
     const input = { ...scope, csv: exported.csv, idempotencyKey: "visits" };
     assert.equal((await previewRecordCsvImport(db, input)).validRowCount, 2);
@@ -1232,6 +1321,10 @@ test("listRelatedRecords filters archived targets before applying the limit", as
       fieldKey: "student_ref", direction: "incoming", limit: 2, includeArchived: true,
     });
     assert.equal(withArchived.length, 2);
+    await assert.rejects(listRelatedRecords(db, {
+      actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, recordId: student.id,
+      fieldKey: "student_ref", direction: "incoming", includeArchived: "false" as unknown as boolean,
+    }), expectsCode("invalid_input"));
   } finally {
     await db.close();
   }
@@ -1381,6 +1474,37 @@ test("duplicate keys normalize trim, Unicode NFC, case and empty-vs-absent acros
   }
 });
 
+test("CSV export rejects record types with only link fields without logging success", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { user, workspace } = await ownerAndWorkspace(db, "+2348014200883", "Interclub League");
+    const definition = footballDefinition();
+    definition.records.push({
+      key: "fixture", label: "Fixture", fields: [
+        { key: "home", label: "Home team", type: "reference", referenceRecord: "team", required: true },
+        { key: "away", label: "Away team", type: "reference", referenceRecord: "team", required: true },
+      ],
+    });
+    const { draft, version } = await publishedDefinition(db, user.id, workspace.id, "fixtures", definition);
+    const instance = await openInstance(db, user.id, workspace.id, draft.id, version.id, "fixtures");
+    const scope = { actorUserId: user.id, workspaceId: workspace.id, instanceId: instance.id };
+    const home = await createGenericRecord(db, { ...scope, recordType: "team", data: { team_name: "Eagles", manager_phone: "+2348012345678" } });
+    const away = await createGenericRecord(db, { ...scope, recordType: "team", data: { team_name: "Lions", manager_phone: "+2348023456789" } });
+    await createGenericRecord(db, { ...scope, recordType: "fixture", data: {}, links: { home: [home.id], away: [away.id] } });
+
+    await assert.rejects(exportRecordsCsv(db, { ...scope, recordType: "fixture" }), expectsCode("validation_failed"));
+    const audit = await db.queryOne<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM neo_workspace_audit_events WHERE workspace_id = $1 AND action = 'neo.record.exported'",
+      [workspace.id],
+    );
+    assert.equal(audit?.count, 0);
+    assert.equal((await exportRecordsCsv(db, { ...scope, recordType: "team" })).rowCount, 2);
+  } finally {
+    await db.close();
+  }
+});
+
 test("export reports truncated when the row cap is exceeded", async () => {
   const db = openTestDatabase();
   await runMigrations(db);
@@ -1397,6 +1521,115 @@ test("export reports truncated when the row cap is exceeded", async () => {
     const full = await exportRecordsCsv(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, recordType: "team" });
     assert.equal(full.truncated, false);
   } finally {
+    await db.close();
+  }
+});
+
+test("CSV export bounds UTF-8 bytes across batches and audits only the complete rows returned", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { user, workspace } = await ownerAndWorkspace(db, "+2348014200311", "Export Owner");
+    const definition = footballDefinition();
+    definition.records.push({ key: "note", label: "Note", fields: [
+      { key: "body", label: "Body", type: "long_text", required: true },
+    ] });
+    const { draft, version } = await publishedDefinition(db, user.id, workspace.id, "large-export", definition);
+    const instance = await openInstance(db, user.id, workspace.id, draft.id, version.id, "large-export");
+    const body = "é".repeat(9_997);
+    const note = (ordinal: number) => String(ordinal).padStart(3, "0") + body;
+    await db.execute(
+      `INSERT INTO neo_records (id, workspace_id, instance_id, record_type, data_json, created_by_user_id, updated_by_user_id, created_at, updated_at)
+       SELECT 'note-' || lpad(g::text, 3, '0'), $1, $2, 'note', json_build_object('body', lpad(g::text, 3, '0') || $3::text)::text, $4, $4, $5, $5
+       FROM generate_series(1, 430) AS g`,
+      [workspace.id, instance.id, body, user.id, NOW],
+    );
+
+    const scope = { actorUserId: user.id, workspaceId: workspace.id, instanceId: instance.id, recordType: "note" };
+    const result = await exportRecordsCsv(db, scope);
+    const parsed = parseCsv(result.csv);
+    const expectedRows = Math.floor((8_000_000 - Buffer.byteLength("body\r\n")) / Buffer.byteLength(note(1) + "\r\n"));
+    assert.equal(result.truncated, true);
+    assert.equal(result.rowCount, expectedRows);
+    assert.equal(parsed.rows.length, expectedRows);
+    assert.ok(parsed.rows.every(([value], index) => value === note(index + 1)));
+    const { metadata_json } = (await db.queryOne<{ metadata_json: string }>(
+      "SELECT metadata_json FROM neo_workspace_audit_events WHERE workspace_id = $1 AND action = 'neo.record.exported'",
+      [workspace.id],
+    ))!;
+    assert.deepEqual(JSON.parse(metadata_json).after, { rowCount: expectedRows, recordType: "note", truncated: true, includeArchived: false });
+
+    const exact = await exportRecordsCsv(db, { ...scope, limit: 1 });
+    assert.equal(exact.csv, "body\r\n" + note(1) + "\r\n");
+    assert.equal(exact.rowCount, 1);
+    assert.equal(exact.truncated, true);
+  } finally {
+    await db.close();
+  }
+});
+
+test("relationship endpoints and history cannot name another instance in the same workspace", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { user, workspace } = await ownerAndWorkspace(db, "+2348014200312", "Programme Owner");
+    const { draft, version } = await publishedDefinition(db, user.id, workspace.id, "instance-boundary", footballDefinition());
+    const a = await openInstance(db, user.id, workspace.id, draft.id, version.id, "instance-a");
+    const b = await openInstance(db, user.id, workspace.id, draft.id, version.id, "instance-b");
+    const scope = { actorUserId: user.id, workspaceId: workspace.id };
+    const team = await createGenericRecord(db, { ...scope, instanceId: a.id, recordType: "team", data: { team_name: "Eagles", manager_phone: "+2348012345678" } });
+    const player = await createGenericRecord(db, { ...scope, instanceId: b.id, recordType: "player", data: { player_name: "Ada", player_age: 22 } });
+    for (const instanceId of [a.id, b.id]) {
+      await assert.rejects(db.execute(
+        `INSERT INTO neo_record_relationships (id, workspace_id, instance_id, from_record_id, field_key, to_record_id, created_by_user_id, created_at)
+         VALUES ($1, $2, $3, $4, 'team_ref', $5, $6, $7)`,
+        [randomUUID(), workspace.id, instanceId, player.id, team.id, user.id, NOW],
+      ), { code: "23503" });
+    }
+    await assert.rejects(db.execute(
+      `INSERT INTO neo_record_history (id, workspace_id, instance_id, record_id, revision, action, actor_user_id, after_json, created_at)
+       VALUES ($1, $2, $3, $4, 2, 'updated', $5, '{}', $6)`,
+      [randomUUID(), workspace.id, b.id, team.id, user.id, NOW],
+    ), { code: "23503" });
+    assert.equal((await listRecordHistory(db, { ...scope, recordId: team.id })).length, 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("relationship mutations reject targets from another instance without waiting for their row lock", async () => {
+  const schema = `neo_test_${randomUUID().replaceAll("-", "")}`;
+  const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: true });
+  await runMigrations(db);
+  const other = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  try {
+    const { user, workspace } = await ownerAndWorkspace(db, "+2348014200313", "Programme Owner");
+    const { draft, version } = await publishedDefinition(db, user.id, workspace.id, "link-lock-scope", footballDefinition());
+    const a = await openInstance(db, user.id, workspace.id, draft.id, version.id, "instance-a");
+    const b = await openInstance(db, user.id, workspace.id, draft.id, version.id, "instance-b");
+    const scope = { actorUserId: user.id, workspaceId: workspace.id };
+    const team = await createGenericRecord(db, { ...scope, instanceId: a.id, recordType: "team", data: { team_name: "Eagles", manager_phone: "+2348012345678" } });
+    const playerInput = { ...scope, instanceId: b.id, recordType: "player", data: { player_name: "Ada", player_age: 22 } };
+    const player = await createGenericRecord(db, playerInput);
+    const edge = { ...scope, instanceId: b.id, fromRecordId: player.id, fieldKey: "team_ref", toRecordId: team.id };
+
+    await db.transaction(async (holder) => {
+      await holder.queryOne("SELECT id FROM neo_records WHERE id = $1 FOR UPDATE", [team.id]);
+      const mutations = [
+        (tx: AppDatabase) => createGenericRecord(tx, { ...playerInput, links: { team_ref: [team.id] } }),
+        (tx: AppDatabase) => linkRecordRelationships(tx, edge),
+        (tx: AppDatabase) => unlinkRecordRelationships(tx, edge),
+      ];
+      for (const mutate of mutations) {
+        await assert.rejects(other.transaction(async (tx) => {
+          await tx.execute("SET LOCAL lock_timeout = '250ms'");
+          await mutate(tx);
+        }), expectsCode("not_found"));
+      }
+    });
+    assert.ok((await archiveGenericRecord(db, { ...scope, recordId: team.id })).archivedAt);
+  } finally {
+    await other.close();
     await db.close();
   }
 });
