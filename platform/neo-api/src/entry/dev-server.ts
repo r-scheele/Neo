@@ -55,6 +55,7 @@ import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCa
 import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
 import { webResponseForRequest } from "./web";
+import { isNeoPublicRegistrationPath } from "./neo-public-registration";
 import { processBuyerCheckoutFlowRequest, BuyerCheckoutFlowError } from "../../../../whatsapp/neo-commerce/src/buyer-checkout-flow";
 import {
   decryptWhatsAppFlowRequest,
@@ -75,6 +76,7 @@ import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
 
 const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
+const REGISTRATION_RATE_LIMIT = { max: 60, name: "registration", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
 export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
@@ -775,12 +777,14 @@ async function checkRateLimit(
   }
 
   const remoteAddress = request.socket.remoteAddress ?? "unknown";
-  const key = `${rule.name}:${remoteAddress}:${request.method ?? "UNKNOWN"}:${url.pathname}`;
+  const path = rule === REGISTRATION_RATE_LIMIT ? "/register" : url.pathname;
+  const key = `${rule.name}:${remoteAddress}:${request.method ?? "UNKNOWN"}:${path}`;
   const decision = await consumeRateLimit(db, key, rule);
   return decision.allowed ? undefined : { retryAfterSeconds: decision.retryAfterSeconds, rule: rule.name };
 }
 
 function rateLimitRule(method: string | undefined, pathname: string): RateLimitRule | undefined {
+  if (isNeoPublicRegistrationPath(pathname)) return REGISTRATION_RATE_LIMIT;
   if (method === "POST" && (pathname === "/api/homes/auth/challenge" || pathname === "/api/homes/auth/verify")) return AUTH_RATE_LIMIT;
   if ((method === "POST" && (pathname === "/seller/claim" || pathname === "/admin/claim")) || (method === "GET" && (pathname === "/seller/verify" || pathname === "/admin/verify"))) {
     return AUTH_RATE_LIMIT;
