@@ -245,6 +245,14 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     deletion: { method: "cascade_on_workspace_delete", note: "The schedule reference cascades with its programme. Outbox and audit history follow their own retention rules." },
     legalHold: "supported",
   },
+  {
+    table: "neo_public_registration_starts",
+    category: "public_access",
+    privacySensitiveFields: ["operation_digest", "form_grant_id", "status_grant_id"],
+    retention: { kind: "while_active", note: "A start receipt follows its submission and scoped grants." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Deleting the draft or a referenced grant removes the receipt. Credentials are stored only as hashes in the grant store." },
+    legalHold: "not_applicable",
+  },
 ];
 
 export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {
