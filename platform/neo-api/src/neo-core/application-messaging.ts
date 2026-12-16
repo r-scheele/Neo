@@ -18,6 +18,10 @@ type Submission = { workspaceId: string; instanceId: string; submissionId: strin
 type ProgrammeFacts = { definition_id: string; version_id: string; status: string; submission_status: string };
 type ChannelPolicy = { enabled: boolean; route_key: string; currency: string; estimated_minor_units: number; limit_minor_units: number };
 
+function canMessageSubmission(status: string, sourceKind: MessageSource["kind"] | null | undefined) {
+  return status !== "withdrawn" && (status !== "rejected" || sourceKind === "schedule");
+}
+
 export class NeoApplicationMessagingError extends Error {
   constructor(public readonly code: "invalid_input" | "not_found" | "blocked" | "conflict", message: string) {
     super(message);
@@ -250,7 +254,12 @@ export async function handoffNeoApplicationMessages(db: AppDatabase, input: Subm
     throw new NeoApplicationMessagingError("invalid_input", "The reminder source is invalid.");
   }
   return await db.transaction(async (tx) => {
-    await programmeForMessaging(tx, input, true);
+    try {
+      await programmeForMessaging(tx, input, true);
+    } catch (error) {
+      if (error instanceof NeoApplicationMessagingError && error.code === "not_found") return [];
+      throw error;
+    }
     const templates = await tx.query<{ channel: Channel }>(
       `SELECT channel FROM neo_application_message_templates WHERE workspace_id = $1 AND version_id = $2
        AND capability_key = $3 AND purpose = $4 ORDER BY channel`,
@@ -300,7 +309,7 @@ async function reserveNeoApplicationMessage(
     if (source && current.version_id !== source.versionId) {
       throw new NeoApplicationMessagingError("blocked", "The reminder does not match the programme version.");
     }
-    if (current.status !== "open" || ["withdrawn", "rejected"].includes(current.submission_status)) {
+    if (current.status !== "open" || !canMessageSubmission(current.submission_status, source?.kind)) {
       throw new NeoApplicationMessagingError("blocked", "The programme is unavailable for this message.");
     }
     const recipient = await tx.queryOne<{ recipient_user_id: string }>(
@@ -520,7 +529,7 @@ export async function dispatchNeoApplicationMessage(
     const dispatchAt = clock().toISOString();
     if (!command.leaseExpiresAt || command.leaseExpiresAt <= dispatchAt) return { outcome: "claim_expired" } as const;
     if (!workspace || programme?.status !== "open" || (programme.closes_at && programme.closes_at <= dispatchAt)
-      || !submission || ["withdrawn", "rejected"].includes(submission.status)
+      || !submission || !canMessageSubmission(submission.status, message.source_kind)
       || !consent?.consented || handover?.held || !channel?.enabled || channel.route_key !== command.provider || !body
       || !providerAvailable || !currentSource || (budget?.used ?? 0) + ceiling > channel.limit_minor_units) {
       await tx.execute("UPDATE neo_application_messages SET status = 'suppressed', dispatch_token = NULL WHERE workspace_id = $1 AND id = $2", identity);

@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { insertNeoCoreAuditLog } from "./workspace-audit";
 import type { AppDatabase } from "../shared/db";
 import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
+import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
 import {
   NeoTenantIsolationError,
   resolveNeoCoreTenantContext,
@@ -58,7 +59,6 @@ export async function issueNeoPublicAccessToken(db: AppDatabase, input: {
   capabilities: readonly NeoPublicAccessCapability[]; label?: string; expiresAt: string; maxUses?: number; now?: string;
 }): Promise<{ record: NeoPublicAccessTokenRecord; token: string }> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "scopeType", "scopeRef", "capabilities", "label", "expiresAt", "maxUses", "now"]), "Public token issue");
-  const context = await requireAuthorizedContext(db, input.actorUserId, input.workspaceId);
   const scopeType = validateScopeType(input.scopeType);
   const scopeRef = requiredText(input.scopeRef, "Token scope reference", 200);
   const capabilities = validateCapabilities(input.capabilities);
@@ -70,6 +70,35 @@ export async function issueNeoPublicAccessToken(db: AppDatabase, input: {
   const tokenHash = hashToken(token);
   const id = randomUUID();
   return await db.transaction(async (transaction) => {
+    if (scopeType === "document_request") {
+      try {
+        await lockDocumentStaff(transaction, input.workspaceId, input.actorUserId);
+      } catch (error) {
+        if (error instanceof NeoTenantIsolationError) throw new NeoPublicAccessError(error.code, error.message);
+        throw error;
+      }
+    }
+    const context = await requireAuthorizedContext(transaction, input.actorUserId, input.workspaceId);
+    if (scopeType === "document_request") {
+      const request = await transaction.queryOne<{ definition_id: string }>(
+        `SELECT instance.definition_id FROM neo_document_requests request
+         JOIN neo_programme_instances instance ON instance.workspace_id = request.workspace_id AND instance.id = request.instance_id
+         WHERE request.workspace_id = $1 AND request.id = $2 FOR SHARE OF request`, [context.workspaceId, scopeRef],
+      );
+      if (!request) throw new NeoPublicAccessError("not_found", "The document request is unavailable.");
+      for (const capability of capabilities) {
+        if (capability !== "document.upload" && capability !== "document.download_own" && capability !== "status.read_own") {
+          throw new NeoPublicAccessError("invalid_payload", "This capability is unavailable for a document request.");
+        }
+        const permission = capability === "document.upload" ? "document.review" : "document.read";
+        try {
+          await authorizeDocumentReviewer(transaction, context.actorUserId, context.workspaceId, request.definition_id, permission);
+        } catch (error) {
+          if (error instanceof NeoTenantIsolationError) throw new NeoPublicAccessError(error.code, error.message);
+          throw error;
+        }
+      }
+    }
     await transaction.execute(
       `INSERT INTO neo_public_access_tokens (
         id, workspace_id, token_hash, scope_type, scope_ref, capabilities_json, label, status, expires_at,
@@ -131,20 +160,22 @@ export async function revokeNeoPublicAccessToken(db: AppDatabase, input: { actor
   });
 }
 
-export async function resolveNeoPublicAccessToken(db: AppDatabase, input: {
+type PublicTokenLookup = {
   token: string;
   workspaceId?: string;
   scopeType?: NeoPublicAccessScopeType;
   scopeRef?: string;
   requiredCapability?: NeoPublicAccessCapability;
+};
+
+export async function resolveNeoPublicAccessToken(db: AppDatabase, input: PublicTokenLookup & {
   consume?: boolean;
+  lockForRead?: boolean;
   rateLimit?: { bucketKey: string; rule: RateLimitRule };
   now?: string;
 }): Promise<NeoPublicAccessTokenRecord> {
-  const token = typeof input.token === "string" ? input.token.trim() : "";
-  if (token.length < 20 || token.length > 200) throw invalidToken();
+  const hash = publicTokenHash(input.token);
   const now = validateNow(input.now);
-  const hash = hashToken(token);
   if (input.rateLimit) {
     const bucketKey = requiredText(input.rateLimit.bucketKey, "Rate limit bucket", 200);
     const rule = input.rateLimit.rule;
@@ -160,25 +191,106 @@ export async function resolveNeoPublicAccessToken(db: AppDatabase, input: {
     throw new NeoPublicAccessError("invalid_input", "Unknown public capability.");
   }
   return await db.transaction(async (transaction) => {
-    const row = await transaction.queryOne<TokenRow>(
-      `SELECT * FROM neo_public_access_tokens WHERE token_hash = $1${input.consume ? " FOR UPDATE" : ""}`,
-      [hash],
-    );
-    if (!row || row.status !== "active" || row.expires_at <= now) throw invalidToken();
-    if (row.max_uses !== null && row.used_count >= row.max_uses) throw invalidToken();
-    if (input.workspaceId !== undefined && input.workspaceId !== row.workspace_id) throw invalidToken();
-    if (input.scopeType !== undefined && input.scopeType !== row.scope_type) throw invalidToken();
-    if (input.scopeRef !== undefined && input.scopeRef !== row.scope_ref) throw invalidToken();
-    if (input.requiredCapability !== undefined && !parseCapabilities(row.capabilities_json).includes(input.requiredCapability)) throw invalidToken();
-    if (input.consume) {
-      await transaction.execute(
-        "UPDATE neo_public_access_tokens SET used_count = used_count + 1, updated_at = $1 WHERE id = $2 AND status = 'active'",
-        [now, row.id],
-      );
-      row.used_count += 1;
-    }
+    const lock = input.consume ? " FOR UPDATE" : input.lockForRead === true ? " FOR SHARE" : "";
+    const row = await readPublicToken(transaction, input, hash, now, lock);
+    assertPublicTokenHasUses(row);
+    if (input.consume) await consumePublicTokenUse(transaction, row, now);
     return mapTokenRow(row);
   });
+}
+
+export async function submitWithNeoPublicFormAccess(db: AppDatabase, input: {
+  workspaceId: string; instanceId: string; submissionId: string; expectedRevision: number; token: string;
+}, submit: (transaction: AppDatabase) => Promise<string>) {
+  const hash = publicTokenHash(input.token);
+  return await db.transaction(async (transaction) => {
+    const now = new Date().toISOString();
+    const row = await readPublicToken(transaction, {
+      workspaceId: input.workspaceId, scopeType: "submission",
+      scopeRef: input.submissionId, requiredCapability: "form.submit",
+    }, hash, now, " FOR UPDATE");
+    const key = [row.workspace_id, input.instanceId, input.submissionId, input.expectedRevision, row.id];
+    const receipt = await transaction.queryOne<{ submitted_at: string }>(
+      `SELECT submitted_at FROM neo_form_submission_receipts
+       WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3 AND revision = $4 AND public_access_token_id = $5`,
+      key,
+    );
+    if (receipt) return { submissionId: input.submissionId, status: "submitted" as const, submittedAt: receipt.submitted_at };
+    assertPublicTokenHasUses(row);
+    const submittedAt = await submit(transaction);
+    await consumePublicTokenUse(transaction, row, submittedAt);
+    await transaction.execute(
+      `INSERT INTO neo_form_submission_receipts
+       (workspace_id, instance_id, submission_id, revision, public_access_token_id, submitted_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [...key, submittedAt],
+    );
+    return { submissionId: input.submissionId, status: "submitted" as const, submittedAt };
+  });
+}
+
+export async function readNeoPublicDocumentUploadReceipt(db: AppDatabase, input: {
+  token: string; workspaceId: string; instanceId: string; submissionId: string; requestId: string; operationKey: string;
+}) {
+  const hash = publicTokenHash(input.token);
+  return await db.transaction(async (tx) => {
+    const row = await readPublicToken(tx, {
+      workspaceId: input.workspaceId, scopeType: "document_request", scopeRef: input.requestId, requiredCapability: "document.upload",
+    }, hash, new Date().toISOString(), " FOR SHARE");
+    const workspace = await tx.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 AND status = 'active' FOR SHARE", [row.workspace_id]);
+    if (!workspace) throw invalidToken();
+    return await tx.queryOne<{
+      id: string; field_key: string; status: string; valid_until: string; content_hash: string;
+      content_type: string; display_name: string; replaces_revision_id: string | null;
+    }>(
+      `SELECT revision.id, revision.field_key, revision.status, revision.valid_until, revision.content_hash,
+         revision.content_type, revision.display_name, revision.replaces_revision_id
+       FROM neo_document_revisions revision JOIN neo_document_requests request
+         ON request.workspace_id = revision.workspace_id AND request.id = revision.request_id
+       WHERE request.workspace_id = $1 AND request.instance_id = $2 AND request.submission_id = $3 AND request.id = $4
+         AND revision.operation_key = $5 AND revision.uploaded_by_token_id = $6
+         AND revision.status IN ('awaiting_review', 'accepted', 'rejected', 'replacement_requested')
+         AND revision.valid_until > $7`,
+      [row.workspace_id, input.instanceId, input.submissionId, input.requestId, input.operationKey, row.id, new Date().toISOString()],
+    );
+  });
+}
+
+function publicTokenHash(value: unknown): string {
+  const token = typeof value === "string" ? value.trim() : "";
+  if (token.length < 20 || token.length > 200) throw invalidToken();
+  return hashToken(token);
+}
+
+async function readPublicToken(
+  db: AppDatabase,
+  input: Omit<PublicTokenLookup, "token">,
+  hash: string,
+  now: string,
+  lock: "" | " FOR SHARE" | " FOR UPDATE",
+): Promise<TokenRow> {
+  const row = await db.queryOne<TokenRow>(
+    `SELECT * FROM neo_public_access_tokens
+     WHERE token_hash = $1 AND status = 'active' AND expires_at > $2
+       AND ($3::text IS NULL OR workspace_id = $3) AND ($4::text IS NULL OR scope_type = $4)
+       AND ($5::text IS NULL OR scope_ref = $5)${lock}`,
+    [hash, now, input.workspaceId ?? null, input.scopeType ?? null, input.scopeRef ?? null],
+  );
+  if (!row) throw invalidToken();
+  if (input.requiredCapability !== undefined && !parseCapabilities(row.capabilities_json).includes(input.requiredCapability)) throw invalidToken();
+  return row;
+}
+
+function assertPublicTokenHasUses(row: TokenRow): void {
+  if (row.max_uses !== null && row.used_count >= row.max_uses) throw invalidToken();
+}
+
+async function consumePublicTokenUse(db: AppDatabase, row: TokenRow, now: string): Promise<void> {
+  await db.execute(
+    "UPDATE neo_public_access_tokens SET used_count = used_count + 1, updated_at = $1 WHERE workspace_id = $2 AND id = $3 AND status = 'active'",
+    [now, row.workspace_id, row.id],
+  );
+  row.used_count += 1;
 }
 
 async function requireAuthorizedContext(db: AppDatabase, actorUserId: string, workspaceId: string) {

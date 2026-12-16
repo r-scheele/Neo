@@ -34,8 +34,13 @@ and earlier charges.
 
 [#146](https://github.com/r-scheele/Neo/issues/146) supplies scheduled programme
 occurrences. [#148](https://github.com/r-scheele/Neo/issues/148) supplies
-document reminders and current checklist eligibility. The channel adapter
-registration requires the verified sender route and a verified delivery-event
-parser. Local verification uses injected adapters. The default worker
-configuration sends in-app messages and leaves external adapter registration
-disabled.
+document reminders and current checklist eligibility. An approved template
+uses the scheduled rule key as its purpose, or one of `document_missing`,
+`document_replacement_requested` and `document_expires_soon` for a document
+reminder. A document reminder has one approved notification capability across
+its templates. Both sources recheck current eligibility before delivery.
+
+The channel adapter registration requires an approved sender route and a
+verified receipt parser. Local verification uses injected adapters. The default
+worker delivers in-app messages. External adapters require separate route
+enablement.

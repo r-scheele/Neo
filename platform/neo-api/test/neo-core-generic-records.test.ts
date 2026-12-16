@@ -140,7 +140,7 @@ async function publishedDefinition(db: AppDatabase, ownerId: string, workspaceId
 }
 
 async function openInstance(db: AppDatabase, ownerId: string, workspaceId: string, definitionId: string, versionId: string, key: string) {
-  const instance = await createProgrammeInstance(db, { actorUserId: ownerId, workspaceId, definitionId, versionId, key, name: `Programme ${key}`, now: NOW });
+  const instance = await createProgrammeInstance(db, { actorUserId: ownerId, workspaceId, definitionId, versionId, key, name: `Programme ${key}`, closesAt: "2031-01-01T00:00:00.000Z", now: NOW });
   return await transitionProgrammeInstanceStatus(db, { actorUserId: ownerId, workspaceId, instanceId: instance.id, to: "open", now: "2026-12-15T10:00:01.000Z" });
 }
 

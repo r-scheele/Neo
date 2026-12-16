@@ -11,7 +11,11 @@ import {
 import {
   createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition,
 } from "../src/neo-core/application-lifecycle";
-import { createProgrammeInstance, createProgrammeSubmission, transitionProgrammeInstanceStatus } from "../src/neo-core/programme-runtime";
+import { closeNeoProgrammeFromScheduledAction, createProgrammeInstance, createProgrammeSubmission, transitionProgrammeInstanceStatus,
+  transitionProgrammeSubmissionStatus, updateProgrammeSubmissionDraft } from "../src/neo-core/programme-runtime";
+import { openNeoDocumentRequest, sealNeoDocumentPolicy } from "../src/neo-core/document-collection";
+import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../src/neo-core/programme-message-sources";
+import { buildNeoScheduledOutboxHandler } from "../src/neo-core/scheduled-actions";
 import { issueNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
@@ -370,6 +374,130 @@ test("message enqueue uses the verified recipient, approved template, opt-in, bu
       assert.equal((await getOutboxCommand(db, result.id)).status, "completed");
       assert.deepEqual(await db.queryOne("SELECT status FROM neo_application_messages WHERE outbox_id = $1", [result.id]), { status: "delivered" });
     }
+  } finally {
+    await db.close();
+  }
+});
+
+test("scheduled actions and document reminders send through the same consented queue and recheck the source", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348015800003", name: "Admissions Lead", roles: ["merchant_owner"] });
+    const applicant = await createUser(db, { phoneNumber: "+2348015800004", name: "Academy Applicant", roles: ["buyer"] });
+    const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Admissions", environment: "test" });
+    const actor = { actorUserId: owner.id, workspaceId: workspace.id };
+    const definition = structuredClone(NEO_TRAINING_ACADEMY_EXAMPLE);
+    definition.records[0]!.fields.push({
+      key: "school_letter", label: "School letter", type: "file_upload", required: true,
+      allowedMimeTypes: ["application/pdf"], visibleWhen: { field: "programme", op: "equals", value: "junior" },
+    });
+    definition.forms[0]!.sections[0]!.fields.push("school_letter");
+    definition.capacity.participantLimits = [{ key: "student_participants", recordKey: "student", minPerRecord: 0, maxPerRecord: 12 }];
+    definition.scheduledActions = [
+      { key: "submission_notice", trigger: { type: "after_submission", offsetDays: 0 },
+        action: { type: "notify", capability: "notifications" } },
+      { key: "rejection_notice", trigger: { type: "on_stage", stageKey: "rejected", offsetDays: 0 },
+        action: { type: "notify", capability: "notifications" } },
+    ];
+    const draft = await createNeoApplicationDraft(db, { ...actor, key: "admissions", name: "Admissions", definition });
+    const application = { ...actor, definitionId: draft.id };
+    const preview = await previewNeoApplicationDefinition(db, application);
+    const published = await publishNeoApplicationDefinition(db, { ...application, expectedDigest: preview.digestSha256 });
+    const versionId = published.version.id;
+    await sealNeoDocumentPolicy(db, { ...actor, versionId, rules: [
+      { recordKey: "student", fieldKey: "school_letter", validityDays: 90, retentionDays: 120 },
+    ] });
+    const instance = await createProgrammeInstance(db, { ...application, key: "spring", name: "Spring intake" });
+    const programme = { ...actor, instanceId: instance.id };
+    await transitionProgrammeInstanceStatus(db, { ...programme, to: "open" });
+    const channel = "in_app";
+    const routeKey = "in_app_admissions";
+    await configureNeoMessageChannel(db, { ...actor, channel, routeKey, enabled: true, currency: "NGN", estimate: 0, limit: 0 },
+      new Map([[routeKey, { workspaceId: workspace.id, channel }]]));
+    for (const [purpose, body] of [
+      ["submission_notice", "We received your application for {{programme_name}}."],
+      ["rejection_notice", "Your application for {{programme_name}} was declined."],
+      ["document_missing", "Your checklist for {{programme_name}} has a missing document."],
+    ]) {
+      await approveNeoMessageTemplate(db, { ...actor, versionId, channel, purpose, capabilityKey: "notifications", body });
+      await setNeoMessagePreference(db, { workspaceId: workspace.id, actorUserId: applicant.id, channel, purpose, consented: true });
+    }
+    const bindJunior = async () => {
+      const submission = await createProgrammeSubmission(db, { ...programme, kind: "application", answers: { programme: "junior" } });
+      const scope = { ...programme, submissionId: submission.id };
+      await inviteNeoMessageRecipient(db, { ...scope, recipientUserId: applicant.id });
+      await bindNeoMessageRecipient(db, { ...scope, actorUserId: applicant.id });
+      await openNeoDocumentRequest(db, owner.id, scope);
+      return scope;
+    };
+    const otherWorkspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Other Admissions", environment: "test" });
+    const other = { ...actor, workspaceId: otherWorkspace.id };
+    const otherDraft = await createNeoApplicationDraft(db, { ...other, key: "other", name: "Other Admissions", definition });
+    const otherApplication = { ...other, definitionId: otherDraft.id };
+    const otherPreview = await previewNeoApplicationDefinition(db, otherApplication);
+    const otherPublished = await publishNeoApplicationDefinition(db, { ...otherApplication, expectedDigest: otherPreview.digestSha256 });
+    await sealNeoDocumentPolicy(db, { ...other, versionId: otherPublished.version.id, rules: [
+      { recordKey: "student", fieldKey: "school_letter", validityDays: 90, retentionDays: 120 },
+    ] });
+    const otherInstance = await createProgrammeInstance(db, { ...otherApplication, key: "autumn", name: "Autumn intake" });
+    const unsupportedScope = { ...other, instanceId: otherInstance.id };
+    await transitionProgrammeInstanceStatus(db, { ...unsupportedScope, to: "open" });
+    const parent = await createProgrammeSubmission(db, { ...unsupportedScope, kind: "application", answers: { programme: "senior" } });
+    for (let index = 0; index < 10; index += 1) {
+      const participant = await createProgrammeSubmission(db, {
+        ...unsupportedScope, kind: "participant", parentSubmissionId: parent.id, answers: { programme: "junior" },
+      });
+      await openNeoDocumentRequest(db, owner.id, { ...unsupportedScope, submissionId: participant.id });
+    }
+    const unsupported = await db.queryOne<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM neo_document_reminders WHERE workspace_id = $1 AND handed_off_at IS NULL", [otherWorkspace.id],
+    );
+    assert.equal(unsupported?.count, 10);
+    const scheduled = await bindJunior();
+    const canBecomeStale = await bindJunior();
+    await transitionProgrammeSubmissionStatus(db, {
+      ...actor, submissionId: scheduled.submissionId, to: "submitted",
+    });
+    const sweepAt = Date.now();
+    const sweep = (elapsed = 0) => sweepNeoDocumentMessages(db, { now: new Date(sweepAt + elapsed).toISOString(), limit: 5 });
+    const counts = await Promise.all([sweep(), sweep()]);
+    assert.equal(counts[0]! + counts[1]!, 2);
+    for (const elapsed of [30_000, 60_000, 90_000]) assert.equal(await sweep(elapsed), 0);
+    const untouched = await db.queryOne<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM neo_document_reminders
+       WHERE workspace_id = $1 AND handed_off_at IS NULL AND next_check_at IS NULL`, [otherWorkspace.id],
+    );
+    assert.equal(untouched?.count, 10);
+    await updateProgrammeSubmissionDraft(db, { ...actor, submissionId: canBecomeStale.submissionId, answers: { programme: "senior" } });
+    const handlers = {
+      inbox: () => undefined,
+      outbox: (command: Parameters<typeof dispatchNeoApplicationMessage>[1]) =>
+        dispatchNeoApplicationMessage(db, command, undefined, undefined, isNeoProgrammeMessageSourceEligible),
+      scheduledOutbox: buildNeoScheduledOutboxHandler({
+        closeProgramme: closeNeoProgrammeFromScheduledAction, handoff: handoffNeoScheduledMessage,
+      }),
+    };
+    for (let work = 0; work < 4; work += 1) {
+      assert.equal((await runDurableWorkerOnce(db, handlers)).outbox?.status, "completed");
+    }
+    assert.equal((await runDurableWorkerOnce(db, handlers)).outbox, undefined);
+    assert.deepEqual(
+      (await listNeoInAppMessages(db, { workspaceId: workspace.id, actorUserId: applicant.id })).map((message) => message.rendered_body).sort(),
+      ["We received your application for Spring intake.", "Your checklist for Spring intake has a missing document."],
+    );
+    assert.deepEqual(await db.queryOne(
+      "SELECT status FROM neo_application_messages WHERE submission_id = $1 AND source_kind = 'document_reminder'", [canBecomeStale.submissionId],
+    ), { status: "suppressed" });
+    for (const to of ["under_review", "rejected"] as const) {
+      await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: scheduled.submissionId, to });
+    }
+    for (let work = 0; work < 2; work += 1) {
+      assert.equal((await runDurableWorkerOnce(db, handlers)).outbox?.status, "completed");
+    }
+    const rejection = (await listNeoInAppMessages(db, { workspaceId: workspace.id, actorUserId: applicant.id }))
+      .find((message) => message.rendered_body?.includes("declined"));
+    assert.equal(rejection?.rendered_body, "Your application for Spring intake was declined.");
   } finally {
     await db.close();
   }

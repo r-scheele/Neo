@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
+import { NEO_SCHEDULED_COMMAND, type OutboxCommand } from "../shared/durable-queue";
 import type { NeoApplicationDefinition } from "./application-definition";
 import {
   loadNeoApplicationDefinitionVersion,
@@ -11,8 +12,12 @@ import {
   resolveNeoCoreTenantContext,
   type NeoTenantIsolationErrorCode,
 } from "./tenant-isolation";
-import { insertNeoCoreAuditLog } from "./workspace-audit";
+import { resolveNeoPublicAccessToken } from "./public-access";
+import { refreshNeoMissingDocumentReminders } from "./document-collection";
+import { scheduledActionProblem } from "./scheduled-action-rules";
+import { auditUnsupportedNeoScheduleRules, cancelNeoScheduledActions, countOccupiedRegistrations, recordNeoScheduleEvent } from "./scheduled-actions";
 import { cancelPendingApprovalRuns, loadLatestApprovalRun, startApprovalRun } from "./workflow-store";
+import { insertNeoCoreAuditLog, recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
 export const NEO_PROGRAMME_LIFECYCLE_ACTIONS = {
   instanceCreated: "neo.programme_instance.created",
@@ -35,14 +40,15 @@ export type NeoProgrammePermission = "workspace.read" | "programme.read" | "prog
 
 export type NeoProgrammeInstanceRecord = {
   id: string; workspaceId: string; definitionId: string; versionId: string; key: string; name: string;
-  status: NeoProgrammeInstanceStatus; effectiveMaxApplications: number; openedAt?: string; closesAt?: string;
+  status: NeoProgrammeInstanceStatus; effectiveMaxApplications: number; timeZone: string; openedAt?: string; closesAt?: string;
   closedAt?: string; archivedAt?: string; createdByUserId: string; createdAt: string; updatedAt: string;
 };
 export type NeoProgrammeSubmissionRecord = {
   id: string; workspaceId: string; instanceId: string; kind: NeoProgrammeSubmissionKind;
   parentSubmissionId?: string; recordKey: string; participantIndex?: number; answers: Record<string, unknown>;
   status: NeoProgrammeSubmissionStatus; paymentStatus: NeoProgrammePaymentStatus; submittedAt?: string;
-  decidedAt?: string; withdrawnAt?: string; createdByUserId: string; createdAt: string; updatedAt: string;
+  decidedAt?: string; withdrawnAt?: string; createdByUserId: string | null;
+  createdByActorType?: "public_token"; createdAt: string; updatedAt: string;
 };
 export type NeoProgrammeCapacityChangeRecord = {
   id: string; workspaceId: string; instanceId: string; proposedMaxApplications: number;
@@ -70,14 +76,15 @@ export class NeoProgrammeRuntimeError extends Error {
 
 type InstanceRow = {
   id: string; workspace_id: string; definition_id: string; version_id: string; key: string; name: string;
-  status: NeoProgrammeInstanceStatus; effective_max_applications: number; opened_at: string | null; closes_at: string | null;
+  status: NeoProgrammeInstanceStatus; effective_max_applications: number; time_zone: string; opened_at: string | null; closes_at: string | null;
+  schedule_deadline_revision: number;
   closed_at: string | null; archived_at: string | null; created_by_user_id: string; created_at: string; updated_at: string;
 };
 type SubmissionRow = {
   id: string; workspace_id: string; instance_id: string; kind: NeoProgrammeSubmissionKind; parent_submission_id: string | null;
   record_key: string; participant_index: number | null; answers_json: string; status: NeoProgrammeSubmissionStatus;
   payment_status: NeoProgrammePaymentStatus; submitted_at: string | null; decided_at: string | null; withdrawn_at: string | null;
-  created_by_user_id: string; created_at: string; updated_at: string;
+  created_by_user_id: string | null; created_by_actor_type: "user" | "public_token"; created_at: string; updated_at: string;
 };
 type CapacityChangeRow = {
   id: string; workspace_id: string; instance_id: string; proposed_max_applications: number;
@@ -109,15 +116,16 @@ const PARTICIPANT_OPEN_PARENT_STATUSES: readonly NeoProgrammeSubmissionStatus[] 
 
 export async function createProgrammeInstance(db: AppDatabase, input: {
   actorUserId: string; workspaceId: string; definitionId: string; versionId?: string; key: string; name: string;
-  closesAt?: string; now?: string;
+  closesAt?: string; timeZone?: string; now?: string;
 }): Promise<NeoProgrammeInstanceRecord> {
-  assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "definitionId", "versionId", "key", "name", "closesAt", "now"]), "Programme instance creation");
+  assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "definitionId", "versionId", "key", "name", "closesAt", "timeZone", "now"]), "Programme instance creation");
   const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const definitionId = requiredText(input.definitionId, "Definition id", 200);
   const key = requiredKey(input.key, "Programme key");
   const name = requiredText(input.name, "Programme name", 160);
   const now = validateNow(input.now);
-  const closesAt = input.closesAt === undefined ? undefined : validateNowValue(input.closesAt, "Close timestamp");
+  const timeZone = validateProgrammeTimeZone(input.timeZone);
+  const explicitDeadline = input.closesAt === undefined ? undefined : validateProgrammeDeadline(input.closesAt, timeZone);
   const definition = await db.queryOne<{ id: string; latest_version_id: string | null }>(
     "SELECT id, latest_version_id FROM neo_application_definitions WHERE workspace_id = $1 AND id = $2",
     [context.workspaceId, definitionId],
@@ -127,7 +135,8 @@ export async function createProgrammeInstance(db: AppDatabase, input: {
   if (!versionId) throw new NeoProgrammeRuntimeError("conflict", "Publish an application definition version before creating a programme instance.");
   const replay = await loadVerifiedVersion(db, context.workspaceId, versionId);
   if (replay.version.definitionId !== definitionId) throw new NeoProgrammeRuntimeError("integrity_error", "Definition version does not belong to the selected application definition.");
-  const maxApplications = replay.compiled.definition.capacity.maxRecords;
+  const { maxRecords: maxApplications, registrationClosesAt } = replay.compiled.definition.capacity;
+  const closesAt = explicitDeadline ?? registrationClosesAt;
   const id = randomUUID();
   try {
     return await db.transaction(async (transaction) => {
@@ -136,9 +145,9 @@ export async function createProgrammeInstance(db: AppDatabase, input: {
       await transaction.execute(
         `INSERT INTO neo_programme_instances (
           id, workspace_id, definition_id, version_id, key, name, status, effective_max_applications,
-          opened_at, closes_at, closed_at, archived_at, created_by_user_id, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, 'draft', $7, NULL, $8, NULL, NULL, $9, $10, $10)`,
-        [id, context.workspaceId, definitionId, versionId, key, name, maxApplications, closesAt ?? null, context.actorUserId, now],
+          opened_at, closes_at, closed_at, archived_at, created_by_user_id, created_at, updated_at, time_zone
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'draft', $7, NULL, $8, NULL, NULL, $9, $10, $10, $11)`,
+        [id, context.workspaceId, definitionId, versionId, key, name, maxApplications, closesAt ?? null, context.actorUserId, now, timeZone],
       );
       const record = mapInstanceRow(await loadInstanceRow(transaction, context.workspaceId, id));
       await insertNeoCoreAuditLog(transaction, context.workspaceId, {
@@ -177,16 +186,19 @@ export async function transitionProgrammeInstanceStatus(db: AppDatabase, input: 
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
   const to = enumValue(input.to, "Instance status", ["draft", "open", "paused", "closed", "archived"] as const);
   const now = validateNow(input.now);
-  const closesAt = input.closesAt === undefined ? undefined : validateNowValue(input.closesAt, "Close timestamp");
   return await db.transaction(async (transaction) => {
     const row = await transaction.queryOne<InstanceRow>("SELECT * FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [context.workspaceId, instanceId]);
     if (!row) throw new NeoProgrammeRuntimeError("not_found", "Programme instance not found.");
     const before = mapInstanceRow(row);
+    const closesAt = input.closesAt === undefined ? undefined : validateProgrammeDeadline(input.closesAt, row.time_zone);
     if (before.status === "archived") throw new NeoProgrammeRuntimeError("conflict", "Archived programme instances are immutable.");
     if (before.status === to) {
       if (closesAt !== undefined && closesAt !== before.closesAt) {
         await transaction.execute("UPDATE neo_programme_instances SET closes_at = $1, updated_at = $2 WHERE workspace_id = $3 AND id = $4", [closesAt, now, context.workspaceId, instanceId]);
         const changed = mapInstanceRow(await loadInstanceRow(transaction, context.workspaceId, instanceId));
+        if (changed.status === "open" || changed.status === "paused") {
+          await refreshProgrammeDeadline(transaction, row, changed.closesAt, now);
+        }
         await insertNeoCoreAuditLog(transaction, context.workspaceId, {
           actor: { actorType: "user", actorId: context.actorUserId }, action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.instanceStatusChanged,
           entityType: "neo_programme_instance", entityId: instanceId, before: instanceAuditSnapshot(before), after: instanceAuditSnapshot(changed),
@@ -206,6 +218,13 @@ export async function transitionProgrammeInstanceStatus(db: AppDatabase, input: 
     );
     if (to === "archived") await cancelPendingApprovalRuns(transaction, { workspaceId: context.workspaceId, instanceId, now });
     const updated = mapInstanceRow(await loadInstanceRow(transaction, context.workspaceId, instanceId));
+    if (to === "closed" || to === "archived") {
+      await cancelNeoScheduledActions(transaction, {
+        workspaceId: context.workspaceId, instanceId, reason: to === "closed" ? "programme_closed" : "programme_archived", now,
+      });
+    } else if (to === "open" || (to === "paused" && closesAt !== undefined && closesAt !== before.closesAt)) {
+      await refreshProgrammeDeadline(transaction, row, updated.closesAt, now, to === "open" && !before.openedAt);
+    }
     await insertNeoCoreAuditLog(transaction, context.workspaceId, {
       actor: { actorType: "user", actorId: context.actorUserId }, action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.instanceStatusChanged,
       entityType: "neo_programme_instance", entityId: instanceId, before: instanceAuditSnapshot(before), after: instanceAuditSnapshot(updated),
@@ -214,12 +233,91 @@ export async function transitionProgrammeInstanceStatus(db: AppDatabase, input: 
   });
 }
 
-export async function createProgrammeSubmission(db: AppDatabase, input: {
-  actorUserId: string; workspaceId: string; instanceId: string; kind: NeoProgrammeSubmissionKind;
-  parentSubmissionId?: string; recordKey?: string; participantIndex?: number; answers?: Record<string, unknown>; now?: string;
+async function refreshProgrammeDeadline(
+  db: AppDatabase, instance: InstanceRow, closesAt: string | undefined, now: string, activating = false,
+): Promise<void> {
+  const { compiled } = await loadVerifiedVersion(db, instance.workspace_id, instance.version_id);
+  const scope = scheduleScope(instance, compiled.definition);
+  if (activating) await auditUnsupportedNeoScheduleRules(db, scope, now);
+  const ruleKeys = compiled.definition.scheduledActions.filter((rule) =>
+    rule.trigger.type === "before_deadline" && !scheduledActionProblem(compiled.definition, rule)).map(({ key }) => key);
+  if (ruleKeys.length === 0) return;
+  if (!closesAt) throw new NeoProgrammeRuntimeError("invalid_input", "Set a closing deadline before opening this programme.");
+  if (closesAt === instance.closes_at && instance.schedule_deadline_revision > 0) return;
+  await cancelNeoScheduledActions(db, {
+    workspaceId: instance.workspace_id, instanceId: instance.id, ruleKeys, reason: "deadline_changed", now,
+  });
+  const generation = await db.queryOne<{ schedule_deadline_revision: number }>(
+    `UPDATE neo_programme_instances SET schedule_deadline_revision = schedule_deadline_revision + 1
+     WHERE workspace_id = $1 AND id = $2 RETURNING schedule_deadline_revision`,
+    [instance.workspace_id, instance.id],
+  );
+  if (!generation) throw new NeoProgrammeRuntimeError("not_found", "Programme instance not found.");
+  await recordNeoScheduleEvent(db, scope, {
+    type: "deadline_changed", closesAt, revision: generation.schedule_deadline_revision, now,
+  });
+}
+
+export async function closeNeoProgrammeFromScheduledAction(db: AppDatabase, input: {
+  workspaceId: string; instanceId: string; actionId: string; command: OutboxCommand; now: string;
+}): Promise<boolean> {
+  return await db.transaction(async (transaction) => {
+    const instance = await transaction.queryOne<InstanceRow>(
+      "SELECT * FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+      [input.workspaceId, input.instanceId],
+    );
+    if (!instance || !["open", "paused"].includes(instance.status)) return false;
+    const validClaim = await transaction.queryOne<{ id: string }>(
+      `SELECT schedule.id FROM neo_scheduled_actions schedule JOIN outbox_commands command ON command.id = schedule.outbox_id
+       WHERE schedule.workspace_id = $1 AND schedule.instance_id = $2 AND schedule.id = $3 AND schedule.version_id = $4
+         AND command.tenant_id = schedule.workspace_id AND command.id = $5 AND command.command_type = $6
+         AND command.status = 'processing' AND command.lease_owner = $7 AND command.lease_expires_at > $8
+         AND schedule.due_at <= $8 AND schedule.submission_id IS NULL`,
+      [input.workspaceId, input.instanceId, input.actionId, instance.version_id, input.command.id,
+        NEO_SCHEDULED_COMMAND, input.command.leaseOwner ?? null, input.now],
+    );
+    if (!validClaim) return false;
+    await transaction.execute(
+      "UPDATE neo_programme_instances SET status = 'closed', closed_at = $1, updated_at = $1 WHERE workspace_id = $2 AND id = $3",
+      [input.now, input.workspaceId, input.instanceId],
+    );
+    await cancelNeoScheduledActions(transaction, {
+      workspaceId: input.workspaceId, instanceId: input.instanceId,
+      reason: "programme_closed", exceptId: input.actionId, now: input.now,
+    });
+    const after = mapInstanceRow(await loadInstanceRow(transaction, input.workspaceId, input.instanceId));
+    await recordNeoWorkspaceAuditEvent(transaction, {
+      workspaceId: input.workspaceId, actor: { type: "system" }, action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.instanceStatusChanged,
+      subjectType: "neo_programme_instance", subjectId: input.instanceId,
+      metadata: { before: instanceAuditSnapshot(mapInstanceRow(instance)), after: instanceAuditSnapshot(after), scheduledActionId: input.actionId },
+      now: input.now,
+    });
+    return true;
+  });
+}
+
+function scheduleScope(instance: InstanceRow, definition: NeoApplicationDefinition) {
+  return { workspaceId: instance.workspace_id, instanceId: instance.id, versionId: instance.version_id, timeZone: instance.time_zone, definition };
+}
+
+type ProgrammeSubmissionActor = { workspaceId: string } & (
+  { actorUserId: string; publicFormSubmissionId?: undefined }
+  | { actorUserId?: undefined; publicFormSubmissionId: string }
+);
+type CreateProgrammeSubmission = {
+  instanceId: string; kind: NeoProgrammeSubmissionKind; parentSubmissionId?: string;
+  recordKey?: string; participantIndex?: number; answers?: Record<string, unknown>; now?: string;
+};
+
+export async function createProgrammeSubmission(db: AppDatabase, input: CreateProgrammeSubmission & {
+  actorUserId: string; workspaceId: string;
 }): Promise<NeoProgrammeSubmissionRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "kind", "parentSubmissionId", "recordKey", "participantIndex", "answers", "now"]), "Programme submission creation");
   const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
+  return await createSubmission(db, context, input);
+}
+
+async function createSubmission(db: AppDatabase, context: ProgrammeSubmissionActor, input: CreateProgrammeSubmission): Promise<NeoProgrammeSubmissionRecord> {
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
   const kind = enumValue(input.kind, "Submission kind", ["application", "participant"] as const);
   const now = validateNow(input.now);
@@ -247,7 +345,14 @@ export async function createProgrammeSubmission(db: AppDatabase, input: {
         if (!PARTICIPANT_OPEN_PARENT_STATUSES.includes(parent.status)) throw new NeoProgrammeRuntimeError("invalid_transition", "Participants cannot be added to a closed application.");
         recordKey = input.recordKey === undefined ? parent.record_key : requiredKey(input.recordKey, "Submission record key");
         if (recordKey !== parent.record_key) throw new NeoProgrammeRuntimeError("invalid_input", "Participant record key must match the parent application capacity record.");
-        const limit = definition.capacity.participantLimits.find((candidate) => candidate.recordKey === recordKey);
+        const form = await transaction.queryOne<{ ready_to_submit: boolean }>(
+        "SELECT ready_to_submit FROM neo_form_drafts WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
+        [context.workspaceId, instanceId, parent.id],
+      );
+      if (form && !form.ready_to_submit) {
+        throw new NeoProgrammeRuntimeError("invalid_transition", "Update the participant through its registration form.");
+      }
+      const limit = definition.capacity.participantLimits.find((candidate) => candidate.recordKey === recordKey);
         if (!limit) throw new NeoProgrammeRuntimeError("participant_limit", "This programme does not define a participant limit for the record.");
         const active = await transaction.query<{ participant_index: number }>(
           "SELECT participant_index FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND parent_submission_id = $3 AND kind = 'participant' AND status NOT IN ('withdrawn', 'rejected')",
@@ -268,13 +373,14 @@ export async function createProgrammeSubmission(db: AppDatabase, input: {
       await transaction.execute(
         `INSERT INTO neo_programme_submissions (
           id, workspace_id, instance_id, kind, parent_submission_id, record_key, participant_index, answers_json,
-          status, payment_status, submitted_at, decided_at, withdrawn_at, created_by_user_id, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'draft', 'not_recorded', NULL, NULL, NULL, $9, $10, $10)`,
-        [id, context.workspaceId, instanceId, kind, parentSubmissionId ?? null, recordKey, participantIndex ?? null, answersJson, context.actorUserId, now],
+          status, payment_status, submitted_at, decided_at, withdrawn_at, created_by_user_id, created_by_actor_type, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'draft', 'not_recorded', NULL, NULL, NULL, $9, $10, $11, $11)`,
+        [id, context.workspaceId, instanceId, kind, parentSubmissionId ?? null, recordKey, participantIndex ?? null, answersJson,
+          context.actorUserId ?? null, context.publicFormSubmissionId ? "public_token" : "user", now],
       );
       const record = mapSubmissionRow(await loadSubmissionRow(transaction, context.workspaceId, id));
-      await insertNeoCoreAuditLog(transaction, context.workspaceId, {
-        actor: { actorType: "user", actorId: context.actorUserId }, action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.submissionCreated,
+      await auditSubmission(transaction, context, {
+        action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.submissionCreated,
         entityType: "neo_programme_submission", entityId: id, before: null, after: submissionAuditSnapshot(record),
       });
       return record;
@@ -292,6 +398,12 @@ export async function updateProgrammeSubmissionDraft(db: AppDatabase, input: {
 }): Promise<NeoProgrammeSubmissionRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "submissionId", "answers", "now"]), "Submission draft update");
   const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
+  return await updateSubmissionDraft(db, context, input);
+}
+
+async function updateSubmissionDraft(db: AppDatabase, context: ProgrammeSubmissionActor, input: {
+  submissionId: string; answers: Record<string, unknown>; now?: string;
+}): Promise<NeoProgrammeSubmissionRecord> {
   const submissionId = requiredText(input.submissionId, "Submission id", 200);
   const answers = validateAnswers(input.answers);
   const answersJson = JSON.stringify(answers);
@@ -307,11 +419,19 @@ export async function updateProgrammeSubmissionDraft(db: AppDatabase, input: {
     const row = await transaction.queryOne<SubmissionRow>("SELECT * FROM neo_programme_submissions WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [context.workspaceId, submissionId]);
     if (!row) throw new NeoProgrammeRuntimeError("not_found", "Submission not found.");
     if (row.status !== "draft" && row.status !== "changes_requested") throw new NeoProgrammeRuntimeError("invalid_transition", "Only draft or changes-requested submissions can be edited.");
+    const form = await transaction.queryOne<{ submission_id: string; ready_to_submit: boolean }>(
+      "SELECT submission_id, ready_to_submit FROM neo_form_drafts WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
+      [context.workspaceId, instance.id, row.parent_submission_id ?? submissionId],
+    );
+    if (form && (form.submission_id === submissionId || !form.ready_to_submit)) {
+      throw new NeoProgrammeRuntimeError("invalid_transition", "Update this draft through its registration form.");
+    }
     const before = mapSubmissionRow(row);
     await transaction.execute("UPDATE neo_programme_submissions SET answers_json = $1, updated_at = $2 WHERE workspace_id = $3 AND id = $4", [answersJson, now, context.workspaceId, submissionId]);
+    await refreshNeoMissingDocumentReminders(transaction, { workspaceId: context.workspaceId, instanceId: instance.id, submissionId }, now);
     const updated = mapSubmissionRow(await loadSubmissionRow(transaction, context.workspaceId, submissionId));
-    await insertNeoCoreAuditLog(transaction, context.workspaceId, {
-      actor: { actorType: "user", actorId: context.actorUserId }, action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.submissionUpdated,
+    await auditSubmission(transaction, context, {
+      action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.submissionUpdated,
       entityType: "neo_programme_submission", entityId: submissionId, before: submissionAuditSnapshot(before), after: submissionAuditSnapshot(updated),
     });
     return updated;
@@ -344,14 +464,23 @@ export async function transitionProgrammeSubmissionStatus(db: AppDatabase, input
     if (!compiled.definition.workflow.approvals?.some((policy) => policy.recordKey === initial.record_key)) throw error;
   }
   if (!initial) throw new NeoProgrammeRuntimeError("not_found", "Submission not found.");
-  const now = validateNow(input.now);
+  return await transitionSubmission(db, context, initial.instance_id, submissionId, to, input.now);
+}
+
+async function transitionSubmission(
+  db: AppDatabase, context: ProgrammeSubmissionActor, instanceId: string, submissionId: string, to: NeoProgrammeSubmissionStatus, requestedAt?: string,
+): Promise<NeoProgrammeSubmissionRecord> {
   return await db.transaction(async (transaction) => {
-    const instance = await transaction.queryOne<InstanceRow>("SELECT * FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [context.workspaceId, initial.instance_id]);
+    const instance = await transaction.queryOne<InstanceRow>("SELECT * FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [context.workspaceId, instanceId]);
     if (!instance) throw new NeoProgrammeRuntimeError("not_found", "Programme instance not found.");
     // Archived instances reject every submission transition (including withdrawal): the lifecycle is terminal.
     if (instance.status === "archived") throw new NeoProgrammeRuntimeError("conflict", "Archived programme instances are immutable.");
-    const row = await transaction.queryOne<SubmissionRow>("SELECT * FROM neo_programme_submissions WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [context.workspaceId, submissionId]);
+    const row = await transaction.queryOne<SubmissionRow>(
+      "SELECT * FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 FOR UPDATE",
+      [context.workspaceId, instanceId, submissionId],
+    );
     if (!row) throw new NeoProgrammeRuntimeError("not_found", "Submission not found.");
+    const now = validateNow(requestedAt);
     const before = mapSubmissionRow(row);
     if (before.status === to) return before;
     const definition = before.kind === "application" || to === "withdrawn" || to === "rejected"
@@ -365,6 +494,15 @@ export async function transitionProgrammeSubmissionStatus(db: AppDatabase, input
       if (run?.status !== to) throw new NeoProgrammeRuntimeError("invalid_transition", "The configured workflow must decide this submission.");
     }
     if (!SUBMISSION_TRANSITIONS[before.status].includes(to)) throw new NeoProgrammeRuntimeError("invalid_transition", `Submission cannot move from ${before.status} to ${to}.`);
+    if (row.parent_submission_id) {
+      const form = await transaction.queryOne<{ ready_to_submit: boolean }>(
+        "SELECT ready_to_submit FROM neo_form_drafts WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
+        [context.workspaceId, instance.id, row.parent_submission_id],
+      );
+      if (form && !form.ready_to_submit) {
+        throw new NeoProgrammeRuntimeError("invalid_transition", "Manage this participant through its registration form.");
+      }
+    }
     if (row.kind === "participant" && to !== "withdrawn") {
       const parent = await transaction.queryOne<{ status: NeoProgrammeSubmissionStatus }>(
         "SELECT status FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND id = $3",
@@ -375,17 +513,25 @@ export async function transitionProgrammeSubmissionStatus(db: AppDatabase, input
         throw new NeoProgrammeRuntimeError("invalid_transition", "Participants cannot transition while the parent application is withdrawn, rejected or approved.");
       }
     }
+    let reachedCapacity = false;
     if (to === "submitted") {
       if (instance.status !== "open") throw new NeoProgrammeRuntimeError("instance_closed", "Programme instance is not open for submissions.");
       assertRegistrationWindowOpen(instance, now);
       if (before.kind === "application") {
-        const occupied = await transaction.queryOne<{ count: number }>(
-          `SELECT COUNT(*) AS count FROM neo_programme_submissions
-           WHERE workspace_id = $1 AND instance_id = $2 AND kind = 'application' AND id <> $3
-             AND status IN ('submitted', 'under_review', 'changes_requested', 'approved')`,
+        const form = await transaction.queryOne<{ ready_to_submit: boolean }>(
+          "SELECT ready_to_submit FROM neo_form_drafts WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
           [context.workspaceId, instance.id, submissionId],
         );
-        if ((occupied?.count ?? 0) >= instance.effective_max_applications) throw new NeoProgrammeRuntimeError("capacity_full", "Programme capacity is full.");
+        if (form) {
+          if (!form.ready_to_submit) throw new NeoProgrammeRuntimeError("invalid_transition", "Complete and submit the registration form.");
+          await transaction.execute(
+            "UPDATE neo_form_drafts SET ready_to_submit = FALSE WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
+            [context.workspaceId, instance.id, submissionId],
+          );
+        }
+        const occupied = await countOccupiedRegistrations(transaction, context.workspaceId, instance.id, submissionId);
+        if (occupied >= instance.effective_max_applications) throw new NeoProgrammeRuntimeError("capacity_full", "Programme capacity is full.");
+        reachedCapacity = before.status === "draft" && occupied + 1 >= instance.effective_max_applications;
         const limit = definition!.capacity.participantLimits.find((candidate) => candidate.recordKey === before.recordKey);
         if (limit) {
           const participants = await transaction.queryOne<{ count: number }>(
@@ -420,14 +566,113 @@ export async function transitionProgrammeSubmissionStatus(db: AppDatabase, input
     const rowAfter = await loadSubmissionRow(transaction, context.workspaceId, submissionId);
     let updated = mapSubmissionRow(rowAfter);
     if (to === "withdrawn" || to === "rejected") {
-      updated = await reconcileSubmissionPaymentStatus(transaction, context.workspaceId, context.actorUserId, instance, rowAfter, resolveRequiredTotalMinorUnits(definition!), now);
+      updated = await reconcileSubmissionPaymentStatus(transaction, context.workspaceId, rowAfter, resolveRequiredTotalMinorUnits(definition!), now);
     }
-    await insertNeoCoreAuditLog(transaction, context.workspaceId, {
-      actor: { actorType: "user", actorId: context.actorUserId }, action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.submissionTransitioned,
+    if (before.kind === "application" && definition) {
+      if (to === "withdrawn" || to === "rejected") {
+        await cancelNeoScheduledActions(transaction, {
+          workspaceId: context.workspaceId, instanceId: instance.id, submissionId, reason: "submission_ended", now,
+        });
+      }
+      if (instance.status === "open" || instance.status === "paused") {
+        const scope = scheduleScope(instance, definition);
+        await recordNeoScheduleEvent(transaction, scope, {
+          type: "submission_transition", submissionId, status: updated.status, firstSubmission: to === "submitted" && !before.submittedAt, now,
+        });
+        if (reachedCapacity) {
+          await recordNeoScheduleEvent(transaction, scope, { type: "capacity_reached", transitionKey: submissionId, now });
+        }
+      }
+    }
+    await auditSubmission(transaction, context, {
+      action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.submissionTransitioned,
       entityType: "neo_programme_submission", entityId: submissionId, before: submissionAuditSnapshot(before), after: submissionAuditSnapshot(updated),
     });
     return updated;
   });
+}
+
+/**
+ * Finish a form after the form service validated the saved answers in the same transaction.
+ * The preparation flag cannot be set through the general programme APIs.
+ */
+export async function commitPreparedProgrammeForm(db: AppDatabase, input: {
+  workspaceId: string; instanceId: string; submissionId: string; roster: ReadonlyArray<Record<string, unknown>>;
+} & ({ actorUserId: string } | { token: string })): Promise<NeoProgrammeSubmissionRecord> {
+  return await db.transaction(async (transaction) => {
+    const publicAccess = "token" in input
+      ? await resolveNeoPublicAccessToken(transaction, {
+        token: input.token, workspaceId: input.workspaceId, scopeType: "submission", scopeRef: input.submissionId,
+        requiredCapability: "form.submit", lockForRead: true,
+      })
+      : undefined;
+    const member = "actorUserId" in input
+      ? await requireTenantContext(transaction, input.actorUserId, input.workspaceId, "programme.manage")
+      : undefined;
+    if (!publicAccess && !member) throw new NeoProgrammeRuntimeError("not_found", "Programme form not found.");
+    const workspaceId = input.workspaceId;
+    const instance = await transaction.queryOne<{ id: string }>(
+      `SELECT i.id FROM neo_programme_instances i WHERE i.workspace_id = $1 AND i.id = $2 AND EXISTS (
+         SELECT 1 FROM neo_form_drafts f WHERE f.workspace_id = i.workspace_id AND f.instance_id = i.id AND f.submission_id = $3
+       ) FOR UPDATE OF i`,
+      [workspaceId, input.instanceId, input.submissionId],
+    );
+    if (!instance) throw new NeoProgrammeRuntimeError("not_found", "Programme instance not found.");
+    const application = await transaction.queryOne<{ ready_to_submit: boolean; created_by_user_id: string; status: NeoProgrammeSubmissionStatus }>(
+      `SELECT f.ready_to_submit, s.created_by_user_id, s.status FROM neo_form_drafts f
+       JOIN neo_programme_submissions s ON s.workspace_id = f.workspace_id AND s.instance_id = f.instance_id AND s.id = f.submission_id
+       WHERE f.workspace_id = $1 AND f.instance_id = $2 AND f.submission_id = $3 AND s.kind = 'application'`,
+      [workspaceId, input.instanceId, input.submissionId],
+    );
+    if (!application || (member && application.created_by_user_id !== member.actorUserId)) {
+      throw new NeoProgrammeRuntimeError("not_found", "Programme form not found.");
+    }
+    const context: ProgrammeSubmissionActor = publicAccess
+      ? { workspaceId, publicFormSubmissionId: input.submissionId }
+      : { workspaceId, actorUserId: member!.actorUserId };
+    const now = new Date().toISOString();
+    if (application.status === "submitted") {
+      return await transitionSubmission(transaction, context, input.instanceId, input.submissionId, "submitted", now);
+    }
+    if (!application.ready_to_submit || (application.status !== "draft" && application.status !== "changes_requested")) {
+      throw new NeoProgrammeRuntimeError("invalid_transition", "Complete and submit the registration form.");
+    }
+    const existing = await transaction.query<{ id: string; participant_index: number }>(
+      `SELECT id, participant_index FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2
+       AND parent_submission_id = $3 AND kind = 'participant' AND status NOT IN ('withdrawn', 'rejected') ORDER BY participant_index`,
+      [workspaceId, input.instanceId, input.submissionId],
+    );
+    const previous = new Map(existing.map((row) => [row.participant_index, row.id]));
+    for (const row of existing) {
+      if (row.participant_index >= input.roster.length) await transitionSubmission(transaction, context, input.instanceId, row.id, "withdrawn", now);
+    }
+    for (const [index, answers] of input.roster.entries()) {
+      const existingId = previous.get(index);
+      if (existingId) {
+        await updateSubmissionDraft(transaction, context, { submissionId: existingId, answers, now });
+      } else {
+        await createSubmission(transaction, context, {
+          instanceId: input.instanceId, kind: "participant", parentSubmissionId: input.submissionId,
+          participantIndex: index, answers, now,
+        });
+      }
+    }
+    return await transitionSubmission(transaction, context, input.instanceId, input.submissionId, "submitted", now);
+  });
+}
+
+async function auditSubmission(db: AppDatabase, context: ProgrammeSubmissionActor, event: {
+  action: string; entityType: string; entityId: string; before: unknown; after: unknown;
+}): Promise<void> {
+  if (context.publicFormSubmissionId !== undefined) {
+    await recordNeoWorkspaceAuditEvent(db, {
+      workspaceId: context.workspaceId, actor: { type: "public_token" },
+      action: event.action, subjectType: event.entityType, subjectId: event.entityId,
+      metadata: { before: event.before, after: event.after, formSubmissionId: context.publicFormSubmissionId },
+    });
+  } else {
+    await insertNeoCoreAuditLog(db, context.workspaceId, { ...event, actor: { actorType: "user", actorId: context.actorUserId } });
+  }
 }
 
 export async function getProgrammeSubmission(db: AppDatabase, input: { actorUserId: string; workspaceId: string; submissionId: string }): Promise<NeoProgrammeSubmissionRecord> {
@@ -535,12 +780,15 @@ export async function decideProgrammeCapacityChange(db: AppDatabase, input: {
     if (before.status === decision) return before;
     if (before.status !== "proposed") throw new NeoProgrammeRuntimeError("conflict", "Capacity change has already been decided.");
     if (decision === "approved") {
-      const occupied = await transaction.queryOne<{ count: number }>(
-        `SELECT COUNT(*) AS count FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND kind = 'application' AND status IN ('submitted', 'under_review', 'changes_requested', 'approved')`,
-        [context.workspaceId, instanceId],
-      );
-      if ((occupied?.count ?? 0) > before.proposedMaxApplications) throw new NeoProgrammeRuntimeError("conflict", "Capacity cannot be reduced below the currently occupied places.");
+      const occupied = await countOccupiedRegistrations(transaction, context.workspaceId, instanceId);
+      if (occupied > before.proposedMaxApplications) throw new NeoProgrammeRuntimeError("conflict", "Capacity cannot be reduced below the currently occupied places.");
       await transaction.execute("UPDATE neo_programme_instances SET effective_max_applications = $1, updated_at = $2 WHERE workspace_id = $3 AND id = $4", [before.proposedMaxApplications, now, context.workspaceId, instanceId]);
+      if (["open", "paused"].includes(instance.status) && occupied === before.proposedMaxApplications && occupied < instance.effective_max_applications) {
+        const { compiled } = await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id);
+        await recordNeoScheduleEvent(transaction, scheduleScope(instance, compiled.definition), {
+          type: "capacity_reached", transitionKey: changeId, now,
+        });
+      }
     }
     await transaction.execute(
       "UPDATE neo_programme_capacity_changes SET status = $1, decided_by_user_id = $2, decided_at = $3, updated_at = $3 WHERE workspace_id = $4 AND instance_id = $5 AND id = $6",
@@ -572,6 +820,11 @@ export async function recordProgrammePaymentEvent(db: AppDatabase, input: {
   const now = validateNow(input.now);
   const id = randomUUID();
   return await db.transaction(async (transaction) => {
+    const instance = await transaction.queryOne<InstanceRow>(
+      "SELECT * FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+      [context.workspaceId, instanceId],
+    );
+    if (!instance) throw new NeoProgrammeRuntimeError("not_found", "Programme instance not found.");
     // Serialize deliveries of the same provider event so a concurrent duplicate sees the first row
     // and returns duplicate:true instead of surfacing a raw unique violation.
     await transaction.queryOne("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`neo-programme-payment:${context.workspaceId}:${providerEventKey}`]);
@@ -582,18 +835,15 @@ export async function recordProgrammePaymentEvent(db: AppDatabase, input: {
       }
       // Reconcile the duplicate delivery against the same single derivation so a payment that raced
       // a withdraw/reject transition converges to the same final payment status.
-      const instance = await loadInstanceRow(transaction, context.workspaceId, instanceId);
       const submission = await transaction.queryOne<SubmissionRow>(
         "SELECT * FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 FOR UPDATE",
         [context.workspaceId, instanceId, submissionId],
       );
       if (!submission) throw new NeoProgrammeRuntimeError("not_found", "Submission not found.");
       const requiredTotal = resolveRequiredTotalMinorUnits((await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id)).compiled.definition);
-      const reconciled = await reconcileSubmissionPaymentStatus(transaction, context.workspaceId, context.actorUserId, instance, submission, requiredTotal, now);
+      const reconciled = await reconcileSubmissionPaymentStatus(transaction, context.workspaceId, submission, requiredTotal, now);
       return { event: mapPaymentEventRow(existing), duplicate: true, submission: reconciled };
     }
-    const instance = await transaction.queryOne<InstanceRow>("SELECT * FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2", [context.workspaceId, instanceId]);
-    if (!instance) throw new NeoProgrammeRuntimeError("not_found", "Programme instance not found.");
     const row = await transaction.queryOne<SubmissionRow>("SELECT * FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 FOR UPDATE", [context.workspaceId, instanceId, submissionId]);
     if (!row) throw new NeoProgrammeRuntimeError("not_found", "Submission not found.");
     if (row.kind !== "application") throw new NeoProgrammeRuntimeError("payment_mismatch", "Only application submissions accept programme payments.");
@@ -605,7 +855,10 @@ export async function recordProgrammePaymentEvent(db: AppDatabase, input: {
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
       [id, context.workspaceId, instanceId, submissionId, providerEventKey, status, amountMinorUnits, currency, occurredAt, now],
     );
-    const updated = await reconcileSubmissionPaymentStatus(transaction, context.workspaceId, context.actorUserId, instance, row, resolveRequiredTotalMinorUnits(definition), now);
+    const updated = await reconcileSubmissionPaymentStatus(transaction, context.workspaceId, row, resolveRequiredTotalMinorUnits(definition), now);
+    if ((instance.status === "open" || instance.status === "paused") && row.payment_status !== "verified" && updated.paymentStatus === "verified") {
+      await recordNeoScheduleEvent(transaction, scheduleScope(instance, definition), { type: "payment_verified", submissionId, now });
+    }
     const event = mapPaymentEventRow(await loadPaymentEventRow(transaction, context.workspaceId, id));
     await insertNeoCoreAuditLog(transaction, context.workspaceId, {
       actor: { actorType: "user", actorId: context.actorUserId }, action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.paymentEventRecorded,
@@ -712,8 +965,6 @@ async function loadPaymentEvidence(db: AppDatabase, workspaceId: string, submiss
 async function reconcileSubmissionPaymentStatus(
   db: AppDatabase,
   workspaceId: string,
-  actorUserId: string,
-  instance: InstanceRow,
   submission: SubmissionRow,
   requiredTotalMinorUnits: number,
   now: string,
@@ -731,7 +982,7 @@ async function reconcileSubmissionPaymentStatus(
 function mapInstanceRow(row: InstanceRow): NeoProgrammeInstanceRecord {
   return {
     id: row.id, workspaceId: row.workspace_id, definitionId: row.definition_id, versionId: row.version_id, key: row.key, name: row.name,
-    status: row.status, effectiveMaxApplications: row.effective_max_applications,
+    status: row.status, effectiveMaxApplications: row.effective_max_applications, timeZone: row.time_zone,
     ...(row.opened_at ? { openedAt: row.opened_at } : {}), ...(row.closes_at ? { closesAt: row.closes_at } : {}),
     ...(row.closed_at ? { closedAt: row.closed_at } : {}), ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
     createdByUserId: row.created_by_user_id, createdAt: row.created_at, updatedAt: row.updated_at,
@@ -745,6 +996,7 @@ function mapSubmissionRow(row: SubmissionRow): NeoProgrammeSubmissionRecord {
     answers: parseAnswers(row.answers_json), status: row.status, paymentStatus: row.payment_status,
     ...(row.submitted_at ? { submittedAt: row.submitted_at } : {}), ...(row.decided_at ? { decidedAt: row.decided_at } : {}),
     ...(row.withdrawn_at ? { withdrawnAt: row.withdrawn_at } : {}), createdByUserId: row.created_by_user_id,
+    ...(row.created_by_actor_type === "public_token" ? { createdByActorType: row.created_by_actor_type } : {}),
     createdAt: row.created_at, updatedAt: row.updated_at,
   };
 }
@@ -819,6 +1071,40 @@ function validateNow(value: unknown): string {
   if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) throw new NeoProgrammeRuntimeError("invalid_input", "Timestamp must be an ISO date string.");
   return new Date(value).toISOString();
 }
+function validateProgrammeTimeZone(value: unknown): string {
+  if (value === undefined) return "UTC";
+  if (typeof value !== "string" || value.length > 100 || !/^[A-Za-z][A-Za-z0-9_+/-]*$/.test(value)) {
+    throw new NeoProgrammeRuntimeError("invalid_input", "Supply a valid IANA programme timezone.");
+  }
+  try {
+    return new Intl.DateTimeFormat("en", { timeZone: value }).resolvedOptions().timeZone;
+  } catch {
+    throw new NeoProgrammeRuntimeError("invalid_input", "Supply a valid IANA programme timezone.");
+  }
+}
+
+function validateProgrammeDeadline(value: unknown, timeZone: string): string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
+    throw new NeoProgrammeRuntimeError("invalid_input", "Close timestamp must include UTC or an explicit timezone offset.");
+  }
+  const calendarDay = value.slice(0, 10);
+  const day = new Date(`${calendarDay}T00:00:00Z`);
+  if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== calendarDay) {
+    throw new NeoProgrammeRuntimeError("invalid_input", "Close timestamp must use a valid calendar date.");
+  }
+  const instant = validateNowValue(value, "Close timestamp");
+  if (value.endsWith("Z")) return instant;
+  const format = new Intl.DateTimeFormat("en-GB", {
+    timeZone, calendar: "iso8601", numberingSystem: "latn", hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
+  const parts = Object.fromEntries(format.formatToParts(new Date(instant)).map(({ type, value }) => [type, value]));
+  const local = `${parts.year?.padStart(4, "0")}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}`;
+  if (local !== value.slice(0, 19)) {
+    throw new NeoProgrammeRuntimeError("invalid_input", "Close timestamp does not match the programme timezone at that local time.");
+  }
+  return instant;
+}
 function validateNowValue(value: unknown, label: string): string {
   if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) throw new NeoProgrammeRuntimeError("invalid_input", `${label} must be an ISO date string.`);
   return new Date(value).toISOString();
@@ -833,7 +1119,7 @@ function assertRegistrationWindowOpen(instance: InstanceRow, now: string): void 
   if (instance.opened_at && nowMs < Date.parse(instance.opened_at)) {
     throw new NeoProgrammeRuntimeError("instance_closed", "Programme registration has not opened yet.");
   }
-  if (instance.closes_at && nowMs > Date.parse(instance.closes_at)) {
+  if (instance.closes_at && nowMs >= Date.parse(instance.closes_at)) {
     throw new NeoProgrammeRuntimeError("instance_closed", "Programme registration has closed.");
   }
 }
