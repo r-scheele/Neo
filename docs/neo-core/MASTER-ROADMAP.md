@@ -30,15 +30,16 @@ Homes behaviour must not regress.
 
 ## Workflow and integration
 
-- One implementation issue is actively developed at a time.
+- Each implementation agent owns one issue at a time. Run dependency-ready issues in
+  parallel under the capacity and ownership rules in [Execution Order](EXECUTION-ORDER.md).
 - Commits, branches, pull requests and issue updates are authorised by the programme
   directive. Production deployment, real money, real messages and production database
   changes remain outside the programme boundary.
 - Every change uses an isolated worktree and branch, runs proportional verification,
   receives independent review where required, and records evidence before completion.
 - `main` triggers the protected production auto-deploy workflow. Programme work
-  integrates on an isolated programme integration branch; `main` is only proposed
-  through a final reviewable pull request. See
+  integrates on `programme/neo-core`. The final pull request to `main` must account
+  for automatic production promotion before its merge is authorised. See
   [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md) ADR-NC-008.
 - The complete issue list and dependencies live in
   [ISSUE-INDEX.md](ISSUE-INDEX.md) and [issue-manifest.json](issue-manifest.json).
