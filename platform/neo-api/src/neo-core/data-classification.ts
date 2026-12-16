@@ -206,6 +206,14 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "supported",
   },
   {
+    table: "neo_scheduled_actions",
+    category: "workspace_metadata",
+    privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "Action references follow the programme instance and the linked outbox command." },
+    deletion: { method: "cascade_on_workspace_delete", note: "The schedule reference cascades with its programme. Outbox and audit history follow their own retention rules." },
+    legalHold: "supported",
+  },
+  {
     table: "neo_document_policies", category: "workspace_metadata", privacySensitiveFields: [],
     retention: { kind: "while_active", note: "The sealed policy follows its published definition." },
     deletion: { method: "cascade_on_workspace_delete", note: "Cascades with the published definition after dependent requests are removed." },
