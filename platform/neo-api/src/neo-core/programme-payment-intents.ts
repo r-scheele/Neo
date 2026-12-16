@@ -5,6 +5,7 @@ import { isCurrency } from "../shared/domain";
 import { createPaystackPaymentProvider, type PaymentAdjustmentWebhookEvent, type PaymentProvider } from "../shared/payments";
 import type { NeoApplicationDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
+import { netPaymentForSlot, readPaymentSlotBalances } from "./programme-payment-balances";
 import { reconcileNeoProgrammePaymentEvidence, withProgrammePaymentCollectionLock } from "./programme-runtime";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
@@ -190,30 +191,6 @@ function hasUnlinkedPaymentEvidence(db: AppDatabase, scope: string[]) {
        AND NOT EXISTS (SELECT 1 FROM neo_programme_payment_refund_allocations refund WHERE refund.allocation_event_id = event.id)
      LIMIT 1`, scope,
   );
-}
-
-type SlotBalance = { rule_key: string; instalment_key: string | null; net: number };
-
-function readPaymentSlotBalances(db: AppDatabase, scope: string[]) {
-  return db.query<SlotBalance>(
-    `SELECT intent.rule_key, intent.instalment_key,
-       (COALESCE(SUM(capture.paid), 0) - COALESCE(SUM(refund.paid_back), 0))::bigint AS net
-     FROM neo_programme_payment_intents intent
-     LEFT JOIN LATERAL (
-       SELECT SUM(amount_minor_units) AS paid FROM neo_programme_payment_receipts
-       WHERE intent_id = intent.id AND disposition = 'allocated'
-     ) capture ON TRUE
-     LEFT JOIN LATERAL (
-       SELECT SUM(amount_minor_units) AS paid_back FROM neo_programme_payment_refund_evidence
-       WHERE intent_id = intent.id AND allocation_event_id IS NOT NULL
-     ) refund ON TRUE
-     WHERE intent.workspace_id = $1 AND intent.instance_id = $2 AND intent.submission_id = $3
-     GROUP BY intent.rule_key, intent.instalment_key`, scope,
-  );
-}
-
-function netPaymentForSlot(balances: SlotBalance[], slot: PaymentSlot) {
-  return balances.find((balance) => balance.rule_key === slot.ruleKey && balance.instalment_key === slot.instalmentKey)?.net ?? 0;
 }
 
 export async function getNeoProgrammePaymentPlan(db: AppDatabase, input: PaymentIdentity) {
@@ -439,7 +416,7 @@ export async function receiveNeoProgrammePaymentWebhook(db: AppDatabase, provide
       await tx.execute("UPDATE neo_programme_payment_intents SET status = $3 WHERE id = $1 AND workspace_id = $2",
         [intent.id, intent.workspace_id, earlyRefunds.length ? "refund_adjusted" : "confirmed"]);
       await reconcileNeoProgrammePaymentEvidence(tx, {
-        workspaceId: intent.workspace_id, instanceId: intent.instance_id, submissionId: intent.submission_id, now: receivedAt,
+        workspaceId: intent.workspace_id, instanceId: intent.instance_id, submissionId: intent.submission_id, evidenceEventId: allocationId, now: receivedAt,
       });
     } else {
       await releaseFullyRefundedCheckout(tx, intent);
@@ -498,6 +475,7 @@ async function settleProgrammeRefund(db: AppDatabase, intent: StoredIntent, refu
      (workspace_id, instance_id, submission_id, provider, provider_case_reference, allocation_event_id) VALUES ($1, $2, $3, $4, $5, $6)`,
     [...scope, intent.provider, refund.provider_case_reference, allocation],
   );
+  return allocation;
 }
 
 async function releaseFullyRefundedCheckout(db: AppDatabase, intent: StoredIntent) {
@@ -564,13 +542,13 @@ async function receiveProgrammeRefund(
         matched, !capture && providerTransactionId !== undefined, refund.amount, refund.currency, now],
     );
     if (allocation) {
-      await settleProgrammeRefund(tx, reference, {
+      const allocationId = await settleProgrammeRefund(tx, reference, {
         provider_case_reference: refund.providerCaseReference, amount_minor_units: refund.amount, currency: refund.currency,
       }, now, true);
       await tx.execute("UPDATE neo_programme_payment_intents SET status = 'refund_adjusted', checkout_url = NULL WHERE id = $1 AND workspace_id = $2",
         [reference.id, reference.workspace_id]);
       await reconcileNeoProgrammePaymentEvidence(tx, {
-        workspaceId: reference.workspace_id, instanceId: reference.instance_id, submissionId: reference.submission_id, now,
+        workspaceId: reference.workspace_id, instanceId: reference.instance_id, submissionId: reference.submission_id, evidenceEventId: allocationId!, now,
       });
     }
     if (matched && !allocation) await releaseFullyRefundedCheckout(tx, reference);

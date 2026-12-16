@@ -61,6 +61,8 @@ export type NeoFieldDefinition = {
   max?: number;
   allowedMimeTypes?: string[];
   maxFileSizeBytes?: number;
+  uploadCapture?: "image" | "signature";
+  calculateSumOf?: string[];
   visibleWhen?: NeoFieldCondition;
 };
 
@@ -74,10 +76,14 @@ export type NeoRecordDefinition = { key: string; label: string; description?: st
 export type NeoFormSectionDefinition = {
   key: string;
   title?: string;
+  step?: number;
   repeatable?: { min: number; max: number };
   fields: string[];
 };
-export type NeoFormDefinition = { key: string; title: string; description?: string; recordKey: string; sections: NeoFormSectionDefinition[] };
+export type NeoFormDefinition = {
+  key: string; title: string; description?: string; accentColor?: string; recordKey: string;
+  duplicateFields?: string[]; sections: NeoFormSectionDefinition[];
+};
 export type NeoRoleDefinition = { key: string; name: string; permissions: string[] };
 export type NeoWorkflowTransitionDefinition = { key: string; to: string; label?: string; requiresApproval?: boolean; permission?: string };
 export type NeoWorkflowStageDefinition = { key: string; label: string; kind: string; transitions: NeoWorkflowTransitionDefinition[] };
@@ -102,6 +108,7 @@ export type NeoCapacityDefinition = {
   maxRecords: number;
   recordKey: string;
   maxAmountMinorUnits?: number;
+  registrationClosesAt?: string;
   participantLimits: Array<{ key: string; recordKey: string; minPerRecord: number; maxPerRecord: number }>;
 };
 export type NeoPaymentInstalmentDefinition = { key: string; label: string; amountMinorUnits: number; dueOffsetDays?: number };
@@ -125,7 +132,11 @@ export type NeoPageComponentDefinition = {
 export type NeoPageDefinition = { key: string; title: string; description?: string; components: NeoPageComponentDefinition[] };
 export type NeoScheduledActionDefinition = {
   key: string;
-  trigger: { type: "before_deadline" | "after_submission" | "on_stage" | "before_due_date"; offsetDays?: number; stageKey?: string; paymentRuleKey?: string };
+  trigger: {
+    type: "before_deadline" | "after_submission" | "on_stage" | "before_due_date" | "on_payment_verified" | "on_capacity_reached";
+    offsetDays?: number; stageKey?: string; paymentRuleKey?: string;
+  };
+  guard?: { type: "missing_document_answer"; fieldKey: string };
   action: { type: "notify" | "close_registration" | "expire_drafts" | "request_payment"; capability?: string };
 };
 export type NeoApplicationDefinition = {
@@ -157,6 +168,14 @@ const KEY_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
 const PERMISSION_PATTERN = /^[a-z][a-z0-9_.:-]{1,63}$/;
 
 export function compileNeoApplicationDefinition(input: unknown): CompiledNeoApplicationDefinition {
+  return compileDefinition(input, false);
+}
+
+export function compileNeoApplicationDraft(input: unknown): CompiledNeoApplicationDefinition {
+  return compileDefinition(input, true);
+}
+
+function compileDefinition(input: unknown, validateNewVisibility: boolean): CompiledNeoApplicationDefinition {
   validateJsonBoundary(input);
   const root = expectRecord(input, "$", new Set([
     "contractVersion", "identity", "records", "forms", "roles", "workflow", "capacity", "payments",
@@ -168,8 +187,8 @@ export function compileNeoApplicationDefinition(input: unknown): CompiledNeoAppl
   const identity = parseIdentity(root.identity);
   const records = sortByKey(parseRecords(root.records));
   const recordMap = new Map<string, NeoRecordDefinition>(records.map((record) => [record.key, record]));
-  validateRecordReferencesAndConditions(records, recordMap);
-  const forms = sortByKey(parseForms(root.forms, recordMap));
+  validateRecordReferencesAndConditions(records, recordMap, validateNewVisibility);
+  const forms = sortByKey(parseForms(root.forms, recordMap, validateNewVisibility));
   const roles = sortByKey(parseRoles(root.roles));
   const rolePermissions = new Set(roles.flatMap((role) => role.permissions));
   const capacity = parseCapacity(root.capacity, recordMap);
@@ -281,7 +300,7 @@ function parseFields(value: unknown, path: string): NeoFieldDefinition[] {
     const fieldPath = `${path}[${index}]`;
     const field = expectRecord(item, fieldPath, new Set([
       "key", "label", "description", "type", "required", "options", "referenceRecord", "identifierPrefix",
-      "identifierPadding", "minLength", "maxLength", "min", "max", "allowedMimeTypes", "maxFileSizeBytes", "visibleWhen",
+      "identifierPadding", "minLength", "maxLength", "min", "max", "allowedMimeTypes", "maxFileSizeBytes", "uploadCapture", "calculateSumOf", "visibleWhen",
     ]));
     const key = keyValue(field.key, `${fieldPath}.key`);
     if (keys.has(key)) throw new NeoApplicationDefinitionError("duplicate_key", `${fieldPath}.key`, `Duplicate field key: ${key}.`);
@@ -334,6 +353,24 @@ function parseFields(value: unknown, path: string): NeoFieldDefinition[] {
     } else {
       rejectPresentForType(field, ["options", "referenceRecord", "identifierPrefix", "identifierPadding", "minLength", "maxLength", "min", "max", "allowedMimeTypes", "maxFileSizeBytes"], fieldPath, type);
     }
+    if (field.uploadCapture !== undefined) {
+      const capturePath = `${fieldPath}.uploadCapture`;
+      if (type !== "file_upload") throw new NeoApplicationDefinitionError("invalid_value", capturePath, "Only upload fields can configure capture.");
+      const capture = enumValue(field.uploadCapture, capturePath, ["image", "signature"] as const);
+      const allowed = capture === "signature" ? ["image/png"] : ["image/png", "image/jpeg", "image/webp"];
+      if (!output.allowedMimeTypes?.every((mimeType) => allowed.includes(mimeType))) {
+        throw new NeoApplicationDefinitionError("invalid_value", capturePath, "Capture MIME types must match the image or signature format.");
+      }
+      output.uploadCapture = capture;
+    }
+    if (field.calculateSumOf !== undefined) {
+      const calculationPath = `${fieldPath}.calculateSumOf`;
+      if (type !== "number") throw new NeoApplicationDefinitionError("invalid_value", calculationPath, "Only number fields can calculate a sum.");
+      const terms = array(field.calculateSumOf, calculationPath, 1, 12).map((term, termIndex) =>
+        keyValue(term, `${calculationPath}[${termIndex}]`));
+      if (new Set(terms).size !== terms.length) throw new NeoApplicationDefinitionError("duplicate_key", calculationPath, "Calculation inputs must be unique.");
+      output.calculateSumOf = terms.sort();
+    }
     if (field.visibleWhen !== undefined) output.visibleWhen = parseCondition(field.visibleWhen, `${fieldPath}.visibleWhen`);
     fields.push(output);
   });
@@ -360,13 +397,13 @@ function parseCondition(value: unknown, path: string): NeoFieldCondition {
   return { field, op, value: scalarValue(condition.value, `${path}.value`) };
 }
 
-function parseForms(value: unknown, recordMap: Map<string, NeoRecordDefinition>): NeoFormDefinition[] {
+function parseForms(value: unknown, recordMap: Map<string, NeoRecordDefinition>, validateNewVisibility: boolean): NeoFormDefinition[] {
   const values = array(value, "$.forms", 1, NEO_APPLICATION_DEFINITION_LIMITS.maxForms);
   const forms: NeoFormDefinition[] = [];
   const formKeys = new Set<string>();
   values.forEach((item, index) => {
     const path = `$.forms[${index}]`;
-    const form = expectRecord(item, path, new Set(["key", "title", "description", "recordKey", "sections"]));
+    const form = expectRecord(item, path, new Set(["key", "title", "description", "accentColor", "recordKey", "duplicateFields", "sections"]));
     const key = keyValue(form.key, `${path}.key`);
     if (formKeys.has(key)) throw new NeoApplicationDefinitionError("duplicate_key", `${path}.key`, `Duplicate form key: ${key}.`);
     formKeys.add(key);
@@ -377,7 +414,43 @@ function parseForms(value: unknown, recordMap: Map<string, NeoRecordDefinition>)
     if (!record) throw new NeoApplicationDefinitionError("dead_reference", `${path}.recordKey`, `Form references unknown record: ${recordKey}.`);
     const fieldKeys = new Set(record.fields.map((field) => field.key));
     const sections = parseSections(form.sections, `${path}.sections`, fieldKeys);
-    forms.push({ key, title, ...(description ? { description } : {}), recordKey, sections });
+    const fields = new Map(record.fields.map((field) => [field.key, field]));
+    const root = new Set(sections.filter((section) => !section.repeatable).flatMap((section) => section.fields));
+    for (const section of sections) {
+      const localFields = new Set(section.fields);
+      for (const fieldKey of section.fields) {
+        const field = fields.get(fieldKey)!;
+        const sourceKey = field.visibleWhen?.field;
+        if (validateNewVisibility && sourceKey && !root.has(sourceKey) && !localFields.has(sourceKey)) {
+          throw new NeoApplicationDefinitionError("invalid_value", `${path}.sections.${section.key}.fields.${fieldKey}.visibleWhen`, "Visibility must use a root question or one in the same repeating row.");
+        }
+        for (const term of field.calculateSumOf ?? []) {
+          const source = localFields.has(term) ? fields.get(term) : undefined;
+          if (source?.type !== "number" || source.calculateSumOf || source.visibleWhen) {
+            throw new NeoApplicationDefinitionError("invalid_value", `${path}.sections.${section.key}`, "Calculation inputs must be unconditional number questions in the same section.");
+          }
+        }
+      }
+    }
+    let duplicateFields: string[] | undefined;
+    if (form.duplicateFields !== undefined) {
+      const duplicatePath = `${path}.duplicateFields`;
+      duplicateFields = array(form.duplicateFields, duplicatePath, 1, 4).map((field, index) => keyValue(field, `${duplicatePath}[${index}]`)).sort();
+      if (new Set(duplicateFields).size !== duplicateFields.length) {
+        throw new NeoApplicationDefinitionError("duplicate_key", duplicatePath, "Duplicate-check questions must be unique.");
+      }
+      for (const key of duplicateFields) {
+        const field = root.has(key) ? fields.get(key) : undefined;
+        if (!field?.required || field.visibleWhen || !["text", "email", "phone", "identifier"].includes(field.type)) {
+          throw new NeoApplicationDefinitionError("invalid_value", duplicatePath, "Duplicate checks require visible, required text, email, phone or identifier questions outside the roster.");
+        }
+      }
+    }
+    const accentColor = form.accentColor === undefined ? undefined : text(form.accentColor, `${path}.accentColor`, 7, 7, /^#[0-9a-fA-F]{6}$/).toLowerCase();
+    forms.push({
+      key, title, ...(description ? { description } : {}), ...(accentColor ? { accentColor } : {}),
+      ...(duplicateFields ? { duplicateFields } : {}), recordKey, sections,
+    });
   });
   return forms;
 }
@@ -386,13 +459,20 @@ function parseSections(value: unknown, path: string, recordFieldKeys: Set<string
   const values = array(value, path, 1, NEO_APPLICATION_DEFINITION_LIMITS.maxSectionsPerForm);
   const sectionKeys = new Set<string>();
   const usedFields = new Set<string>();
+  let previousStep = 0;
   return values.map((item, index) => {
     const sectionPath = `${path}[${index}]`;
-    const section = expectRecord(item, sectionPath, new Set(["key", "title", "repeatable", "fields"]));
+    const section = expectRecord(item, sectionPath, new Set(["key", "title", "step", "repeatable", "fields"]));
     const key = keyValue(section.key, `${sectionPath}.key`);
     if (sectionKeys.has(key)) throw new NeoApplicationDefinitionError("duplicate_key", `${sectionPath}.key`, `Duplicate section key: ${key}.`);
     sectionKeys.add(key);
     const title = section.title === undefined ? undefined : text(section.title, `${sectionPath}.title`, 1, 160);
+    const step = section.step === undefined ? undefined : integerValue(section.step, `${sectionPath}.step`, 1, NEO_APPLICATION_DEFINITION_LIMITS.maxSectionsPerForm);
+    const currentStep = step ?? 1;
+    if (currentStep < previousStep || currentStep > previousStep + 1) {
+      throw new NeoApplicationDefinitionError("invalid_value", `${sectionPath}.step`, "Form steps must start at one and continue in order.");
+    }
+    previousStep = currentStep;
     let repeatable: { min: number; max: number } | undefined;
     if (section.repeatable !== undefined) {
       const repeat = expectRecord(section.repeatable, `${sectionPath}.repeatable`, new Set(["min", "max"]));
@@ -408,7 +488,7 @@ function parseSections(value: unknown, path: string, recordFieldKeys: Set<string
       usedFields.add(fieldKey);
       return fieldKey;
     });
-    return { key, ...(title ? { title } : {}), ...(repeatable ? { repeatable } : {}), fields: fieldRefs };
+    return { key, ...(title ? { title } : {}), ...(step === undefined ? {} : { step }), ...(repeatable ? { repeatable } : {}), fields: fieldRefs };
   });
 }
 
@@ -560,11 +640,22 @@ function parseApprovalPolicies(
 }
 
 function parseCapacity(value: unknown, recordMap: Map<string, NeoRecordDefinition>): NeoCapacityDefinition {
-  const capacity = expectRecord(value, "$.capacity", new Set(["maxRecords", "recordKey", "maxAmountMinorUnits", "participantLimits"]));
+  const capacity = expectRecord(value, "$.capacity", new Set(["maxRecords", "recordKey", "maxAmountMinorUnits", "registrationClosesAt", "participantLimits"]));
   const maxRecords = integerValue(capacity.maxRecords, "$.capacity.maxRecords", 1, 100_000);
   const recordKey = keyValue(capacity.recordKey, "$.capacity.recordKey");
   if (!recordMap.has(recordKey)) throw new NeoApplicationDefinitionError("dead_reference", "$.capacity.recordKey", `Capacity references unknown record: ${recordKey}.`);
   const maxAmountMinorUnits = capacity.maxAmountMinorUnits === undefined ? undefined : integerValue(capacity.maxAmountMinorUnits, "$.capacity.maxAmountMinorUnits", 1, 1_000_000_000_000);
+  let registrationClosesAt: string | undefined;
+  if (capacity.registrationClosesAt !== undefined) {
+    const path = "$.capacity.registrationClosesAt";
+    const timestamp = text(capacity.registrationClosesAt, path, 20, 24, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/);
+    const normalized = timestamp.length === 20 ? timestamp.replace(/Z$/, ".000Z") : timestamp;
+    const parsed = new Date(normalized);
+    if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== normalized) {
+      throw new NeoApplicationDefinitionError("invalid_value", path, "Registration deadline must be a valid UTC timestamp.");
+    }
+    registrationClosesAt = normalized;
+  }
   const limitValues = capacity.participantLimits === undefined ? [] : array(capacity.participantLimits, "$.capacity.participantLimits", 0, 10);
   const limitKeys = new Set<string>();
   const participantLimits = limitValues.map((item, index) => {
@@ -580,7 +671,12 @@ function parseCapacity(value: unknown, recordMap: Map<string, NeoRecordDefinitio
     if (minPerRecord > maxPerRecord) throw new NeoApplicationDefinitionError("invalid_value", `${path}.maxPerRecord`, "maxPerRecord must be greater than or equal to minPerRecord.");
     return { key, recordKey: limitRecordKey, minPerRecord, maxPerRecord };
   });
-  return { maxRecords, recordKey, ...(maxAmountMinorUnits ? { maxAmountMinorUnits } : {}), participantLimits: sortByKey(participantLimits) };
+  return {
+    maxRecords, recordKey,
+    ...(maxAmountMinorUnits !== undefined ? { maxAmountMinorUnits } : {}),
+    ...(registrationClosesAt ? { registrationClosesAt } : {}),
+    participantLimits: sortByKey(participantLimits),
+  };
 }
 
 function parsePayments(value: unknown): NeoPaymentsDefinition {
@@ -706,12 +802,12 @@ function parseScheduledActions(
   const keys = new Set<string>();
   return values.map((item, index) => {
     const path = `$.scheduledActions[${index}]`;
-    const scheduled = expectRecord(item, path, new Set(["key", "trigger", "action"]));
+    const scheduled = expectRecord(item, path, new Set(["key", "trigger", "guard", "action"]));
     const key = keyValue(scheduled.key, `${path}.key`);
     if (keys.has(key)) throw new NeoApplicationDefinitionError("duplicate_key", `${path}.key`, `Duplicate scheduled action key: ${key}.`);
     keys.add(key);
     const triggerRecord = expectRecord(scheduled.trigger, `${path}.trigger`, new Set(["type", "offsetDays", "stageKey", "paymentRuleKey"]));
-    const triggerType = enumValue(triggerRecord.type, `${path}.trigger.type`, ["before_deadline", "after_submission", "on_stage", "before_due_date"] as const);
+    const triggerType = enumValue(triggerRecord.type, `${path}.trigger.type`, ["before_deadline", "after_submission", "on_stage", "before_due_date", "on_payment_verified", "on_capacity_reached"] as const);
     const offsetDays = triggerRecord.offsetDays === undefined ? undefined : integerValue(triggerRecord.offsetDays, `${path}.trigger.offsetDays`, -365, 365);
     const stageKey = triggerRecord.stageKey === undefined ? undefined : keyValue(triggerRecord.stageKey, `${path}.trigger.stageKey`);
     const paymentRuleKey = triggerRecord.paymentRuleKey === undefined ? undefined : keyValue(triggerRecord.paymentRuleKey, `${path}.trigger.paymentRuleKey`);
@@ -721,6 +817,15 @@ function parseScheduledActions(
     if (triggerType === "before_due_date" && !paymentRuleKey) throw new NeoApplicationDefinitionError("invalid_value", `${path}.trigger.paymentRuleKey`, "before_due_date triggers require paymentRuleKey.");
     if (triggerType !== "on_stage" && stageKey) throw new NeoApplicationDefinitionError("invalid_value", `${path}.trigger.stageKey`, `${triggerType} triggers cannot set stageKey.`);
     if (triggerType !== "before_due_date" && paymentRuleKey) throw new NeoApplicationDefinitionError("invalid_value", `${path}.trigger.paymentRuleKey`, `${triggerType} triggers cannot set paymentRuleKey.`);
+    let guard: NeoScheduledActionDefinition["guard"];
+    if (scheduled.guard !== undefined) {
+      const guardPath = `${path}.guard`;
+      const record = expectRecord(scheduled.guard, guardPath, new Set(["type", "fieldKey"]));
+      guard = {
+        type: enumValue(record.type, `${guardPath}.type`, ["missing_document_answer"] as const),
+        fieldKey: keyValue(record.fieldKey, `${guardPath}.fieldKey`),
+      };
+    }
     const actionRecord = expectRecord(scheduled.action, `${path}.action`, new Set(["type", "capability"]));
     const actionType = enumValue(actionRecord.type, `${path}.action.type`, ["notify", "close_registration", "expire_drafts", "request_payment"] as const);
     const capability = actionRecord.capability === undefined ? undefined : keyValue(actionRecord.capability, `${path}.action.capability`);
@@ -728,12 +833,15 @@ function parseScheduledActions(
     return {
       key,
       trigger: { type: triggerType, ...(offsetDays !== undefined ? { offsetDays } : {}), ...(stageKey ? { stageKey } : {}), ...(paymentRuleKey ? { paymentRuleKey } : {}) },
+      ...(guard ? { guard } : {}),
       action: { type: actionType, ...(capability ? { capability } : {}) },
     };
   });
 }
 
-function validateRecordReferencesAndConditions(records: NeoRecordDefinition[], recordMap: Map<string, NeoRecordDefinition>): void {
+function validateRecordReferencesAndConditions(
+  records: NeoRecordDefinition[], recordMap: Map<string, NeoRecordDefinition>, validateNewVisibility: boolean,
+): void {
   const edges = new Map<string, string[]>();
   for (const record of records) {
     const referenced: string[] = [];
@@ -754,14 +862,14 @@ function validateRecordReferencesAndConditions(records: NeoRecordDefinition[], r
       }
       if (field.visibleWhen) {
         const target = fieldMap.get(field.visibleWhen.field);
+        const path = `$.records[recordKey=${record.key}].fields[${field.key}].visibleWhen`;
         if (!target) {
-          const recordIndex = records.findIndex((candidate) => candidate.key === record.key);
-          const fieldIndex = record.fields.findIndex((candidate) => candidate.key === field.key);
-          throw new NeoApplicationDefinitionError("dead_reference", `$.records[${recordIndex}].fields[${fieldIndex}].visibleWhen.field`, `Condition references unknown field: ${field.visibleWhen.field}.`);
+          throw new NeoApplicationDefinitionError("dead_reference", `${path}.field`, `Condition references unknown field: ${field.visibleWhen.field}.`);
         }
         if (target.key === field.key) {
-          throw new NeoApplicationDefinitionError("cycle", `$.records.find(r => r.key === '${record.key}').fields.find(f => f.key === '${field.key}').visibleWhen.field`, "A field condition cannot reference itself.");
+          throw new NeoApplicationDefinitionError("cycle", `${path}.field`, "A field condition cannot reference itself.");
         }
+        if (validateNewVisibility) validateVisibilityOperand(field.visibleWhen, target, path);
       }
     }
     edges.set(record.key, referenced);
@@ -771,6 +879,24 @@ function validateRecordReferencesAndConditions(records: NeoRecordDefinition[], r
     })), record.key);
   }
   detectNamedCycles(edges, "$.records", "Record relationships form a cycle");
+}
+
+function validateVisibilityOperand(condition: NeoFieldCondition, field: NeoFieldDefinition, path: string): void {
+  if (condition.op === "exists") return;
+  if ((condition.op === "gt" || condition.op === "lt") && field.type !== "number") {
+    throw new NeoApplicationDefinitionError("invalid_value", `${path}.op`, "Numeric visibility comparisons require a number question.");
+  }
+  if (field.type === "multi_select" || field.type === "file_upload" || field.type === "reference") {
+    throw new NeoApplicationDefinitionError("invalid_value", `${path}.op`, "This question only supports a presence check.");
+  }
+  const values = Array.isArray(condition.value) ? condition.value : [condition.value];
+  const operandType = field.type === "number" || field.type === "boolean" ? field.type : "string";
+  if (values.some((value) => typeof value !== operandType)) {
+    throw new NeoApplicationDefinitionError("invalid_value", `${path}.value`, "Visibility values must match the source question type.");
+  }
+  if (field.type === "select" && values.some((value) => !field.options?.some((option) => option.value === value))) {
+    throw new NeoApplicationDefinitionError("invalid_value", `${path}.value`, "Visibility values must use an available option.");
+  }
 }
 
 function detectDependencyCycles(fields: Array<{ key: string; dependsOn: string[] }>, recordKey: string): void {

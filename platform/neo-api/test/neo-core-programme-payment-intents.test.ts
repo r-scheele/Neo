@@ -18,12 +18,14 @@ import {
   receiveNeoProgrammePaymentWebhook, reconcileNeoProgrammeSandboxCheckout, reserveNeoProgrammePayment, startNeoProgrammeSandboxCheckout,
 } from "../src/neo-core/programme-payment-intents";
 import {
-  createProgrammeInstance, createProgrammeSubmission, recordProgrammePaymentEvent, transitionProgrammeInstanceStatus,
+  closeNeoProgrammeFromScheduledAction, createProgrammeInstance, createProgrammeSubmission, recordProgrammePaymentEvent, transitionProgrammeInstanceStatus,
   transitionProgrammeSubmissionStatus, withProgrammePaymentCollectionLock,
 } from "../src/neo-core/programme-runtime";
+import { buildNeoScheduledOutboxHandler } from "../src/neo-core/scheduled-actions";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { recordNeoWorkspaceAuditEvent } from "../src/neo-core/workspace-audit";
 import { openDatabase, openTestDatabase, runMigrations } from "../src/shared/db";
+import { runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { createPaystackPaymentProvider } from "../src/shared/payments";
 
 test("published football and academy plans derive major commercial totals from minor units", () => {
@@ -33,6 +35,105 @@ test("published football and academy plans derive major commercial totals from m
   assert.equal(total(NEO_TRAINING_ACADEMY_EXAMPLE), 3_000_000_000);
   assert.equal(programmePaymentSlots(NEO_TRAINING_ACADEMY_EXAMPLE, "2030-03-09T17:00:00.000Z")[1]?.dueAt,
     "2030-04-08T17:00:00.000Z");
+});
+
+test("signed slot allocations drive exact instalment reminders and the verified payment notice", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348014900004", name: "Tuition Manager", roles: ["merchant_owner"] });
+    const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Scheduled Tuition", environment: "test" });
+    const actor = { workspaceId: workspace.id, actorUserId: owner.id };
+    const definition = structuredClone(NEO_TRAINING_ACADEMY_EXAMPLE);
+    definition.scheduledActions[0]!.trigger.offsetDays = 0;
+    definition.scheduledActions.push({
+      key: "paid_notice", trigger: { type: "on_payment_verified" }, action: { type: "notify", capability: "notifications" },
+    });
+    const draft = await createNeoApplicationDraft(db, { ...actor, key: "scheduled-tuition", name: "Scheduled Tuition", definition });
+    const application = { ...actor, definitionId: draft.id };
+    const preview = await previewNeoApplicationDefinition(db, application);
+    await publishNeoApplicationDefinition(db, { ...application, expectedDigest: preview.digestSha256 });
+    const instance = await createProgrammeInstance(db, { ...application, key: "scheduled", name: "Scheduled" });
+    const programme = { ...actor, instanceId: instance.id };
+    const now = "2030-03-09T17:00:00.000Z";
+    await transitionProgrammeInstanceStatus(db, { ...programme, to: "open", now });
+    const submission = await createProgrammeSubmission(db, { ...programme, kind: "application", now });
+    const subject = { ...actor, submissionId: submission.id };
+    await transitionProgrammeSubmissionStatus(db, { ...subject, to: "submitted", now });
+    const secret = "sk_test_programme_schedule_fixture";
+    const provider = createNeoProgrammeSandboxPaystackProvider(secret);
+    function reserveFor(submissionId: string, instalmentKey: string, operationKey = `pay-${instalmentKey}`) {
+      return reserveNeoProgrammePayment(db, {
+        ...programme, submissionId, provider: "paystack", ruleKey: "tuition",
+        instalmentKey, operationKey, now,
+      });
+    }
+    function sign(rawBody: string) {
+      return { rawBody, signature: createHmac("sha512", secret).update(rawBody).digest("hex") };
+    }
+    async function captureReserved(intent: Awaited<ReturnType<typeof reserveFor>>, id: number) {
+      const rawBody = JSON.stringify({
+        event: "charge.success", data: { id, reference: intent.providerReference, status: "success",
+          amount: intent.amountMinorUnits, currency: intent.currency, paid_at: now,
+          metadata: { orderId: intent.id, orderNumber: intent.providerReference },
+        },
+      });
+      const payload = sign(rawBody);
+      assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, payload, new Date(now))).disposition, "allocated");
+      assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, payload, new Date(now))).duplicate, true);
+    }
+    const capture = async (instalmentKey: string, id: number) => await captureReserved(await reserveFor(submission.id, instalmentKey), id);
+    await capture("second", 821);
+    const handedOff: string[] = [];
+    const handlers = {
+      inbox: () => undefined, outbox: () => undefined,
+      scheduledOutbox: buildNeoScheduledOutboxHandler({
+        closeProgramme: closeNeoProgrammeFromScheduledAction,
+        handoff: async (_tx, { ruleKey }) => { handedOff.push(ruleKey); },
+      }),
+    };
+    assert.equal((await runDurableWorkerOnce(db, handlers, { now })).outbox?.status, "completed");
+    assert.deepEqual(handedOff, ["instalment_reminder"]);
+    await capture("first", 822);
+    await capture("third", 823);
+    assert.equal((await runDurableWorkerOnce(db, handlers, { now })).outbox?.status, "completed");
+    assert.deepEqual(handedOff, ["instalment_reminder", "paid_notice"]);
+    assert.deepEqual(await db.query(
+      "SELECT COUNT(*) AS count FROM neo_scheduled_actions WHERE workspace_id = $1 AND submission_id = $2 AND rule_key = 'paid_notice'",
+      [workspace.id, submission.id],
+    ), [{ count: 1 }]);
+    for (const refundFirst of [false, true]) {
+      const applicant = await createProgrammeSubmission(db, { ...programme, kind: "application", now });
+      await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: applicant.id, to: "submitted", now });
+      const sequence = refundFirst ? 840 : 830;
+      await captureReserved(await reserveFor(applicant.id, "second"), sequence + 1);
+      await captureReserved(await reserveFor(applicant.id, "third"), sequence + 2);
+      const first = await reserveFor(applicant.id, "first");
+      const refund = sign(JSON.stringify({
+        event: "refund.processed", data: { transaction: { id: sequence + 3, reference: first.providerReference },
+          refund_reference: `schedule-refund-${sequence}`, refund_amount: first.amountMinorUnits, currency: first.currency },
+      }));
+      if (refundFirst) assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, refund, new Date(now))).disposition, "refund_review");
+      await captureReserved(first, sequence + 3);
+      if (!refundFirst) assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, refund, new Date(now))).disposition, "refunded");
+      const run = async () => (await runDurableWorkerOnce(db, handlers, { now })).outbox;
+      for (let index = 0; index < (refundFirst ? 1 : 2); index += 1) assert.equal((await run())?.status, "completed");
+      const paidNotices = () => db.query<{ outcome: string | null }>(
+        `SELECT command.response_json::jsonb ->> 'outcome' AS outcome
+         FROM neo_scheduled_actions action JOIN outbox_commands command ON command.tenant_id = action.workspace_id AND command.id = action.outbox_id
+         WHERE action.workspace_id = $1 AND action.submission_id = $2 AND action.rule_key = 'paid_notice'
+         ORDER BY outcome`, [workspace.id, applicant.id],
+      );
+      assert.deepEqual(await paidNotices(), refundFirst ? [] : [{ outcome: "condition_false" }]);
+      await captureReserved(await reserveFor(applicant.id, "first", "repay-first"), sequence + 4);
+      assert.equal((await run())?.status, "completed");
+      assert.equal(await run(), undefined);
+      assert.deepEqual(await paidNotices(), refundFirst ? [{ outcome: "handed_off" }]
+        : [{ outcome: "condition_false" }, { outcome: "handed_off" }]);
+    }
+  } finally {
+    await db.close();
+  }
 });
 
 test("reservations bind signed checkout, refund and reconciliation to their exact instalment and transaction", async (t) => {

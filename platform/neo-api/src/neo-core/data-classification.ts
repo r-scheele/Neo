@@ -221,6 +221,30 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     deletion: { method: "revoke_and_expire", note: "Raw step-up secrets are never stored." },
     legalHold: "not_applicable",
   },
+  {
+    table: "neo_form_drafts",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["duplicate_key"],
+    retention: { kind: "while_active", note: "Draft binding and revision follow the associated programme submission." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with the associated programme submission; answers remain in the existing classified submission row." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_form_submission_receipts",
+    category: "public_access",
+    privacySensitiveFields: ["public_access_token_id"],
+    retention: { kind: "while_active", note: "A retry receipt stays with its form draft and access link." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with the form draft or its public access link." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_scheduled_actions",
+    category: "workspace_metadata",
+    privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "Action references follow the programme instance and the linked outbox command." },
+    deletion: { method: "cascade_on_workspace_delete", note: "The schedule reference cascades with its programme. Outbox and audit history follow their own retention rules." },
+    legalHold: "supported",
+  },
 ];
 
 export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {

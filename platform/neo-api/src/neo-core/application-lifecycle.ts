@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
+import { claimDomainConfirmation, completeDomainConfirmation } from "../shared/platform/domain-confirmation";
 import {
   compileNeoApplicationDefinition,
+  compileNeoApplicationDraft,
   NEO_APPLICATION_DEFINITION_CONTRACT_VERSION,
   NeoApplicationDefinitionError,
   type NeoApplicationDefinition,
@@ -12,6 +14,8 @@ import {
   resolveNeoCoreTenantContext,
   type NeoTenantIsolationErrorCode,
 } from "./tenant-isolation";
+import { formPublicationRegistration, formPublicationSession } from "./form-publication-confirmation";
+import { assertSupportedScheduledActions } from "./scheduled-action-rules";
 import { insertNeoCoreAuditLog } from "./workspace-audit";
 import { validateApprovalAssignments } from "./workflow-store";
 
@@ -80,7 +84,7 @@ export type NeoApplicationReplayResult = {
   compiled: ReturnType<typeof compileNeoApplicationDefinition>;
 };
 
-export type NeoApplicationLifecycleErrorCode = NeoTenantIsolationErrorCode | "conflict" | "stale_preview" | "incompatible_change" | "invalid_mapping" | "retired" | "integrity_error";
+export type NeoApplicationLifecycleErrorCode = NeoTenantIsolationErrorCode | "conflict" | "stale_preview" | "incompatible_change" | "confirmation_required" | "invalid_mapping" | "retired" | "integrity_error";
 export class NeoApplicationLifecycleError extends Error {
   constructor(public readonly code: NeoApplicationLifecycleErrorCode, message: string) {
     super(message);
@@ -91,6 +95,7 @@ export class NeoApplicationLifecycleError extends Error {
 type DefinitionRow = {
   id: string; workspace_id: string; key: string; name: string; status: NeoApplicationDefinitionStatus;
   draft_definition_json: string; draft_digest_sha256: string; latest_version_id: string | null;
+  form_publish_requires_confirmation: boolean;
   created_by_user_id: string; updated_by_user_id: string; created_at: string; updated_at: string; retired_at: string | null;
 };
 type VersionRow = {
@@ -105,7 +110,7 @@ export async function createNeoApplicationDraft(db: AppDatabase, input: {
   const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const key = requiredKey(input.key, "Application key");
   const name = requiredText(input.name, "Application name", 160);
-  const compiled = compileOrThrow(input.definition);
+  const compiled = compileOrThrow(input.definition, compileNeoApplicationDraft);
   const now = validateNow(input.now);
   const id = randomUUID();
   try {
@@ -142,7 +147,7 @@ export async function updateNeoApplicationDraft(db: AppDatabase, input: {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "definitionId", "name", "definition", "now"]), "Application draft update");
   const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const definitionId = requiredText(input.definitionId, "Application definition id", 200);
-  const compiled = compileOrThrow(input.definition);
+  const compiled = compileOrThrow(input.definition, compileNeoApplicationDraft);
   const now = validateNow(input.now);
   return await db.transaction(async (transaction) => {
     const row = await transaction.queryOne<DefinitionRow>(
@@ -218,13 +223,15 @@ export async function previewNeoApplicationDefinition(db: AppDatabase, input: {
 }
 
 export async function publishNeoApplicationDefinition(db: AppDatabase, input: {
-  actorUserId: string; workspaceId: string; definitionId: string; expectedDigest: string;
+  actorUserId: string; workspaceId: string; definitionId: string;
   acknowledgeIncompatiblePaths?: string[]; renameMappings?: NeoApplicationDefinitionRenameMapping[]; now?: string;
-}): Promise<NeoApplicationVersionPublishResult> {
-  assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "definitionId", "expectedDigest", "acknowledgeIncompatiblePaths", "renameMappings", "now"]), "Application publish");
+} & ({ expectedDigest: string; formConfirmation?: undefined } | {
+  expectedDigest?: undefined; formConfirmation: { token: string; sessionId: string };
+})): Promise<NeoApplicationVersionPublishResult> {
+  assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "definitionId", "expectedDigest", "formConfirmation", "acknowledgeIncompatiblePaths", "renameMappings", "now"]), "Application publish");
   const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const definitionId = requiredText(input.definitionId, "Application definition id", 200);
-  const expectedDigest = digestValue(input.expectedDigest, "Expected preview digest");
+  const expectedDigest = input.formConfirmation ? undefined : digestValue(input.expectedDigest, "Expected preview digest");
   const now = validateNow(input.now);
   const acknowledged = input.acknowledgeIncompatiblePaths === undefined ? [] : validatePathList(input.acknowledgeIncompatiblePaths);
   return await db.transaction(async (transaction) => {
@@ -234,15 +241,36 @@ export async function publishNeoApplicationDefinition(db: AppDatabase, input: {
     );
     if (!row) throw new NeoApplicationLifecycleError("not_found", "Application definition not found.");
     if (row.status === "retired") throw new NeoApplicationLifecycleError("retired", "Retired application definitions cannot publish new versions.");
+    if (row.form_publish_requires_confirmation && !input.formConfirmation) {
+      throw new NeoApplicationLifecycleError("confirmation_required", "Review and confirm these form changes before publishing.");
+    }
+    const confirmation = input.formConfirmation
+      ? await claimDomainConfirmation(transaction, formPublicationRegistration, {
+        tenantId: context.workspaceId, token: input.formConfirmation.token,
+        actorId: context.actorUserId, subjectId: row.id,
+        sessionId: formPublicationSession(context.actorUserId, input.formConfirmation.sessionId, row.id),
+        confirmationEventId: randomUUID(),
+      }) : undefined;
     const compiled = compileStoredDefinition(row.draft_definition_json, row.draft_digest_sha256);
-    if (compiled.digestSha256 !== expectedDigest) {
-      throw new NeoApplicationLifecycleError("stale_preview", "The preview digest does not match the current draft; preview the draft again before publishing.");
+    if (compiled.digestSha256 !== (confirmation?.payload.digest ?? expectedDigest)
+      || (confirmation && row.latest_version_id !== confirmation.payload.latestVersionId)) {
+      throw new NeoApplicationLifecycleError("stale_preview", "The form or published version changed; review the latest draft before publishing.");
     }
     const latest = await loadLatestVersion(transaction, context.workspaceId, definitionId);
     if (latest && latest.digest_sha256 === compiled.digestSha256) {
       const compatibility = analyzeNeoApplicationDefinitionCompatibility(parseStoredDefinition(latest.definition_json), compiled.definition, { renameMappings: input.renameMappings });
+      if (confirmation) {
+        await transaction.execute(
+          "UPDATE neo_application_definitions SET form_publish_requires_confirmation = FALSE WHERE workspace_id = $1 AND id = $2",
+          [context.workspaceId, definitionId],
+        );
+        await completeDomainConfirmation(transaction, formPublicationRegistration, {
+          tenantId: context.workspaceId, id: confirmation.id, result: { versionId: latest.id, created: false },
+        });
+      }
       return { version: mapVersionRow(latest), created: false, compatibility };
     }
+    compileOrThrow(compiled.definition, compileNeoApplicationDraft);
     const existingDigest = await transaction.queryOne<VersionRow>(
       "SELECT * FROM neo_application_definition_versions WHERE workspace_id = $1 AND definition_id = $2 AND digest_sha256 = $3",
       [context.workspaceId, definitionId, compiled.digestSha256],
@@ -256,10 +284,11 @@ export async function publishNeoApplicationDefinition(db: AppDatabase, input: {
     if (!compatibility.compatible) {
       const expectedAck = compatibility.incompatiblePaths;
       const same = acknowledged.length === expectedAck.length && acknowledged.every((value, index) => value === expectedAck[index]);
-      if (!same) {
+      if (confirmation || !same) {
         throw new NeoApplicationLifecycleError("incompatible_change", `Incompatible changes require explicit acknowledgement: ${expectedAck.join(", ")}.`);
       }
     }
+    assertSupportedScheduledActions(compiled.definition);
     if (compiled.definition.workflow.approvals) {
       await validateApprovalAssignments(transaction, {
         workspaceId: context.workspaceId, definitionId, policies: compiled.definition.workflow.approvals,
@@ -274,7 +303,7 @@ export async function publishNeoApplicationDefinition(db: AppDatabase, input: {
       [versionId, context.workspaceId, definitionId, versionNumber, compiled.definition.contractVersion ?? NEO_APPLICATION_DEFINITION_CONTRACT_VERSION, compiled.digestSha256, compiled.canonicalJson, context.actorUserId, now],
     );
     await transaction.execute(
-      "UPDATE neo_application_definitions SET latest_version_id = $1, updated_by_user_id = $2, updated_at = $3 WHERE workspace_id = $4 AND id = $5",
+      "UPDATE neo_application_definitions SET latest_version_id = $1, updated_by_user_id = $2, updated_at = $3, form_publish_requires_confirmation = FALSE WHERE workspace_id = $4 AND id = $5",
       [versionId, context.actorUserId, now, context.workspaceId, definitionId],
     );
     const version = mapVersionRow(await loadVersionRow(transaction, context.workspaceId, versionId));
@@ -286,6 +315,11 @@ export async function publishNeoApplicationDefinition(db: AppDatabase, input: {
       before: null,
       after: { definitionId, key: row.key, versionNumber, contractVersion: version.contractVersion, digestSha256: version.digestSha256 },
     });
+    if (confirmation) {
+      await completeDomainConfirmation(transaction, formPublicationRegistration, {
+        tenantId: context.workspaceId, id: confirmation.id, result: { versionId, created: true },
+      });
+    }
     return { version, created: true, compatibility };
   });
 }
@@ -475,6 +509,10 @@ function compareForms(previous: NeoApplicationDefinition, candidate: NeoApplicat
     if (!newForm) continue;
     if (oldForm.recordKey !== newForm.recordKey) add(`forms.${key}.recordKey`, "incompatible", "Form bound to a different record.");
     if (oldForm.title !== newForm.title) add(`forms.${key}.title`, "compatible", "Form title changed.");
+    if (stableJson(oldForm.duplicateFields ?? []) !== stableJson(newForm.duplicateFields ?? [])) {
+      add(`forms.${key}.duplicateFields`, "incompatible", "Form duplicate policy changed.");
+    }
+    if (oldForm.accentColor !== newForm.accentColor) add(`forms.${key}.accentColor`, "compatible", "Form accent color changed.");
     if (oldForm.description !== newForm.description) add(`forms.${key}.description`, "compatible", "Form description changed.");
     const oldSections = new Map(oldForm.sections.map((section) => [section.key, section]));
     const newSections = new Map(newForm.sections.map((section) => [section.key, section]));
@@ -485,6 +523,7 @@ function compareForms(previous: NeoApplicationDefinition, candidate: NeoApplicat
       const newSection = newSections.get(sectionKey);
       if (!newSection) continue;
       if (stableJson(oldSection.repeatable ?? null) !== stableJson(newSection.repeatable ?? null)) add(`forms.${key}.sections.${sectionKey}.repeatable`, "incompatible", "Repeatable section bounds changed.");
+      if ((oldSection.step ?? 1) !== (newSection.step ?? 1)) add(`forms.${key}.sections.${sectionKey}.step`, "compatible", "Form section step changed.");
       if ((oldSection.title ?? "") !== (newSection.title ?? "")) add(`forms.${key}.sections.${sectionKey}.title`, "compatible", "Section title changed.");
       const renamesForRecord = new Map(mappings.filter((mapping) => mapping.recordKey === oldForm.recordKey).map((mapping) => [mapping.toFieldKey, mapping.fromFieldKey]));
       const oldFields = new Set(oldSection.fields);
@@ -548,7 +587,10 @@ function compareWorkflow(previous: NeoApplicationDefinition, candidate: NeoAppli
 }
 
 function compareCapacity(previous: NeoApplicationDefinition, candidate: NeoApplicationDefinition, add: (path: string, kind: NeoApplicationCompatibilityChange["kind"], description: string) => void): void {
-  if (stableJson(previous.capacity) !== stableJson(candidate.capacity)) add("capacity", "incompatible", "Capacity policy changed.");
+  const { registrationClosesAt: previousDeadline, ...previousPolicy } = previous.capacity;
+  const { registrationClosesAt: candidateDeadline, ...candidatePolicy } = candidate.capacity;
+  if (stableJson(previousPolicy) !== stableJson(candidatePolicy)) add("capacity", "incompatible", "Capacity policy changed.");
+  if (previousDeadline !== candidateDeadline) add("capacity.registrationClosesAt", "compatible", "Default deadline for new programme instances changed.");
 }
 
 function comparePayments(previous: NeoApplicationDefinition, candidate: NeoApplicationDefinition, add: (path: string, kind: NeoApplicationCompatibilityChange["kind"], description: string) => void): void {
@@ -627,9 +669,11 @@ async function requireTenantContext(db: AppDatabase, actorUserId: string, worksp
   }
 }
 
-function compileOrThrow(definition: unknown): ReturnType<typeof compileNeoApplicationDefinition> {
+function compileOrThrow(
+  definition: unknown, compile = compileNeoApplicationDefinition,
+): ReturnType<typeof compileNeoApplicationDefinition> {
   try {
-    return compileNeoApplicationDefinition(definition);
+    return compile(definition);
   } catch (error) {
     if (error instanceof NeoApplicationDefinitionError) throw new NeoApplicationLifecycleError("invalid_input", `${error.code} at ${error.path}: ${error.message}`);
     throw error;
