@@ -4,11 +4,11 @@ import type { AppDatabase } from "../shared/db";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { projectNeoForm, validateNeoFormAnswers, type NeoVerifiedFormUpload } from "./form-validation";
 import {
-  commitPreparedProgrammeForm, createProgrammeSubmission, NEO_PROGRAMME_LIFECYCLE_ACTIONS,
+  commitPreparedProgrammeForm, createProgrammeSubmission, createPublicProgrammeApplication, NEO_PROGRAMME_LIFECYCLE_ACTIONS,
   type NeoProgrammeInstanceStatus, type NeoProgrammeSubmissionStatus,
 } from "./programme-runtime";
 import { insertNeoCoreAuditLog, recordNeoWorkspaceAuditEvent } from "./workspace-audit";
-import { resolveNeoPublicAccessToken, submitWithNeoPublicFormAccess } from "./public-access";
+import { resolveNeoPublicAccessToken, startWithNeoPublicProgrammeAccess, submitWithNeoPublicFormAccess } from "./public-access";
 import { resolveNeoCoreTenantContext } from "./tenant-isolation";
 
 type Programme = { workspaceId: string; instanceId: string };
@@ -22,8 +22,9 @@ type Binding = {
   version_id: string;
   answers_json: string;
   status: NeoProgrammeSubmissionStatus;
-  created_by_user_id: string;
+  created_by_user_id: string | null;
 };
+const PUBLIC_FORM_COMPONENTS = new Set(["text", "form", "registration", "upload", "payment"]);
 
 export class NeoFormDraftError extends Error {
   constructor(public readonly code: "not_found" | "conflict" | "closed" | "invalid_input", message: string) {
@@ -47,6 +48,67 @@ export async function createNeoFormDraft(db: AppDatabase, actorUserId: string, i
       [context.workspaceId, input.instanceId, submission.id, form.formKey],
     );
     return { submissionId: submission.id, versionId: instance.version_id, form, revision: 1, status: submission.status };
+  });
+}
+
+export async function createPublicNeoFormDraft(db: AppDatabase, input: Programme & {
+  pageKey: string; formKey: string; token: string; operationKey: string; secret: string;
+}) {
+  return await startWithNeoPublicProgrammeAccess(db, input, async (tx) => {
+    const instance = await lockOpenInstance(tx, input);
+    const form = await loadPublicRegistrationForm(tx, input, instance.version_id);
+    const submission = await createPublicProgrammeApplication(tx, {
+      workspaceId: input.workspaceId, instanceId: input.instanceId, recordKey: form.recordKey, programmeToken: input.token,
+    });
+    await tx.execute(
+      "INSERT INTO neo_form_drafts (workspace_id, instance_id, submission_id, form_key) VALUES ($1,$2,$3,$4)",
+      [input.workspaceId, input.instanceId, submission.id, form.formKey],
+    );
+    return { submissionId: submission.id };
+  });
+}
+
+export async function readNeoPublicRegistrationForm(db: AppDatabase, input: Programme & {
+  pageKey: string; formKey: string; token: string;
+}) {
+  return await db.transaction(async (tx) => {
+    await resolveNeoPublicAccessToken(tx, {
+      token: input.token, workspaceId: input.workspaceId, scopeType: "programme", scopeRef: input.instanceId,
+      requiredCapability: "form.submit", lockForRead: true,
+    });
+    const instance = await tx.queryOne<Instance>(
+      `SELECT i.version_id, i.status, i.closes_at FROM neo_programme_instances i
+       JOIN neo_workspaces w ON w.id = i.workspace_id AND w.status = 'active'
+       WHERE i.workspace_id = $1 AND i.id = $2`, [input.workspaceId, input.instanceId],
+    );
+    if (!instance || instance.status !== "open" || (instance.closes_at && instance.closes_at <= new Date().toISOString())) throw unavailable();
+    const { title, description } = await loadPublicRegistrationForm(tx, input, instance.version_id);
+    return { title, description };
+  });
+}
+
+async function loadPublicRegistrationForm(db: AppDatabase, input: Programme & { pageKey: string; formKey: string }, versionId: string) {
+  const { compiled } = await loadNeoApplicationDefinitionVersion(db, { workspaceId: input.workspaceId, versionId });
+  const page = compiled.definition.pages.find(({ key }) => key === input.pageKey);
+  if (!page || !page.components.every(({ type }) => PUBLIC_FORM_COMPONENTS.has(type))
+    || !page.components.some(({ type, binding }) => ["form", "registration"].includes(type) && binding?.formKey === input.formKey)) throw unavailable();
+  return projectNeoForm(compiled.definition, input.formKey);
+}
+
+export async function readNeoPublicRegistrationStatus(db: AppDatabase, input: DraftRef & { token: string }) {
+  return await db.transaction(async (tx) => {
+    await resolveNeoPublicAccessToken(tx, {
+      token: input.token, workspaceId: input.workspaceId, scopeType: "submission", scopeRef: input.submissionId,
+      requiredCapability: "status.read_own", lockForRead: true,
+    });
+    const row = await tx.queryOne<{ status: NeoProgrammeSubmissionStatus; payment_status: string; submitted_at: string | null }>(
+      `SELECT submission.status, submission.payment_status, submission.submitted_at FROM neo_programme_submissions submission
+       JOIN neo_workspaces workspace ON workspace.id = submission.workspace_id AND workspace.status = 'active'
+       WHERE submission.workspace_id = $1 AND submission.instance_id = $2 AND submission.id = $3 AND submission.kind = 'application'`,
+      [input.workspaceId, input.instanceId, input.submissionId],
+    );
+    if (!row) throw unavailable();
+    return { submissionId: input.submissionId, status: row.status, paymentStatus: row.payment_status, submittedAt: row.submitted_at };
   });
 }
 
