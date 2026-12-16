@@ -93,6 +93,38 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     deletion: { method: "cascade_on_workspace_delete", note: "Cascades with workspace deletion subject to immutable version/audit restrictions." },
     legalHold: "supported",
   },
+  {
+    table: "neo_programme_capacity_changes",
+    category: "audit",
+    privacySensitiveFields: ["proposed_by_user_id", "decided_by_user_id"],
+    retention: { kind: "while_active", note: "Capacity change decisions retained with programme." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with instance/workspace deletion." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_programme_instances",
+    category: "workspace_metadata",
+    privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "Programme instance and version binding retained while active/archived." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with workspace deletion; historical versions/audit remain protected." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_programme_payment_events",
+    category: "audit",
+    privacySensitiveFields: ["provider_event_key"],
+    retention: { kind: "while_active", note: "Deduplicated payment evidence retained with programme history." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with submission/workspace deletion; provider evidence erasure per #105." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_programme_submissions",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["answers_json", "created_by_user_id"],
+    retention: { kind: "while_active", note: "Submission answers retained for programme history; privacy erasure coordinated with #105." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with instance/workspace deletion; answer erasure follows #105 policy." },
+    legalHold: "supported",
+  },
 ];
 
 export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {

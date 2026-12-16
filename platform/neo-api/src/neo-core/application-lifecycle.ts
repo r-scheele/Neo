@@ -348,20 +348,20 @@ export async function replayNeoApplicationDefinitionVersion(db: AppDatabase, inp
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "versionId"]), "Application version replay");
   const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "workspace.read");
   const versionId = requiredText(input.versionId, "Application version id", 200);
-  const row = await db.queryOne<VersionRow>("SELECT * FROM neo_application_definition_versions WHERE workspace_id = $1 AND id = $2", [context.workspaceId, versionId]);
-  if (!row) throw new NeoApplicationLifecycleError("not_found", "Application version not found.");
-  const parsed = parseStoredDefinition(row.definition_json);
-  let compiled: ReturnType<typeof compileNeoApplicationDefinition>;
-  try {
-    compiled = compileNeoApplicationDefinition(parsed);
-  } catch (error) {
-    if (error instanceof NeoApplicationDefinitionError) throw new NeoApplicationLifecycleError("integrity_error", `Stored application version definition is invalid: ${error.message}`);
-    throw error;
-  }
-  if (compiled.digestSha256 !== row.digest_sha256 || compiled.canonicalJson !== row.definition_json || compiled.definition.contractVersion !== row.contract_version) {
-    throw new NeoApplicationLifecycleError("integrity_error", "Stored application version failed digest integrity verification.");
-  }
-  return { version: mapVersionRow(row), compiled };
+  const row = await loadVersionRow(db, context.workspaceId, versionId);
+  return compileStoredVersionRow(row);
+}
+
+// Workspace-scoped, integrity-verified version load with NO authorisation check. Callers that have
+// already resolved their own operation context (programme-runtime) use this so a role holding only
+// the operation's specific permission is not additionally required to hold workspace.read.
+export async function loadNeoApplicationDefinitionVersion(db: AppDatabase, input: {
+  workspaceId: string; versionId: string;
+}): Promise<NeoApplicationReplayResult> {
+  assertKnownKeys(input, new Set(["workspaceId", "versionId"]), "Application version load");
+  const versionId = requiredText(input.versionId, "Application version id", 200);
+  const row = await loadVersionRow(db, input.workspaceId, versionId);
+  return compileStoredVersionRow(row);
 }
 
 export function analyzeNeoApplicationDefinitionCompatibility(
@@ -638,6 +638,21 @@ function parseStoredDefinition(json: string): NeoApplicationDefinition {
   } catch {
     throw new NeoApplicationLifecycleError("integrity_error", "Stored application definition is not valid JSON.");
   }
+}
+
+function compileStoredVersionRow(row: VersionRow): NeoApplicationReplayResult {
+  const parsed = parseStoredDefinition(row.definition_json);
+  let compiled: ReturnType<typeof compileNeoApplicationDefinition>;
+  try {
+    compiled = compileNeoApplicationDefinition(parsed);
+  } catch (error) {
+    if (error instanceof NeoApplicationDefinitionError) throw new NeoApplicationLifecycleError("integrity_error", `Stored application version definition is invalid: ${error.message}`);
+    throw error;
+  }
+  if (compiled.digestSha256 !== row.digest_sha256 || compiled.canonicalJson !== row.definition_json || compiled.definition.contractVersion !== row.contract_version) {
+    throw new NeoApplicationLifecycleError("integrity_error", "Stored application version failed digest integrity verification.");
+  }
+  return { version: mapVersionRow(row), compiled };
 }
 
 async function loadDefinitionRow(db: AppDatabase, workspaceId: string, definitionId: string): Promise<DefinitionRow> {

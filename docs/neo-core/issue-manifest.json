@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-15T20:33:11.372Z",
+  "generatedAt": "2026-12-15T22:17:08.454Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -2039,7 +2039,7 @@
       "title": "[M3] Define versioned application definition schema and deterministic compiler/validator",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
       "status": "complete",
       "labels": [
@@ -2090,7 +2090,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "infrastructure",
@@ -2105,8 +2105,8 @@
       "branch": "ab/feat-0140-application-versions",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0140-application-versions",
       "baseCommit": "d755cd969713b3b54deddc20272acc5313efe3bc",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "e47d1ba6bf450bfac937a6eb3608e3b6d83cb730",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/185",
       "acceptanceCriteria": [
         "Publishing creates an immutable version and rejects unvalidated or stale preview digests.",
         "Editing a draft does not mutate any published version or existing submission.",
@@ -2114,10 +2114,15 @@
         "Replaying historical submissions and programme instances against their original version works after new versions are published.",
         "Tests prove idempotent publish, stale-digest rejection and version preservation across edits."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-1/candidate.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-1/review.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-1/specialist.json",
+        "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/m1-140/round-1/full_test.json"
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
+      "nextAction": "PR CI and merge to programme/neo-core; close issue with evidence."
     },
     {
       "programmeId": "NC-141",
@@ -2128,7 +2133,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "infrastructure",
@@ -2140,9 +2145,9 @@
       "dependencies": [
         140
       ],
-      "branch": null,
-      "worktree": null,
-      "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
+      "branch": "ab/feat-0141-programme-runtime",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0141-programme-runtime",
+      "baseCommit": "e47d1ba6bf450bfac937a6eb3608e3b6d83cb730",
       "implementationCommit": null,
       "pullRequest": null,
       "acceptanceCriteria": [
@@ -2155,7 +2160,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Run final focused/full checks, independent reviews, then commit/push PR to programme/neo-core."
     },
     {
       "programmeId": "NC-142",
