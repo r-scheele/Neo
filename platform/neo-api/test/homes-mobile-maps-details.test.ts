@@ -619,13 +619,14 @@ test("MD boundaries refuse stale versions and another participant's pins without
 
 test("MDP-PRIV-01/02 two hidden property pins in one public cell produce identical public measurements", async () => {
   const base = { tenantId: TENANT, listingId: "private", subscriptionId: "owned-search", searchLatitude: 9.12, searchLongitude: 7.45, listingAreaLabel: "Public area", listingLatitude: 9.11347, listingLongitude: 7.40723 };
+  const options = { now: "2026-10-21T10:00:00.000Z" };
   const first = homesClientDistanceContext(base);
   const second = homesClientDistanceContext({ ...base, listingLatitude: 9.11947, listingLongitude: 7.41323 });
   assert.deepEqual(first, second);
   assert.equal(first.distanceBasis, "public_area");
   assert.deepEqual(homesStraightLineSummary(first), homesStraightLineSummary(second));
-  assert.deepEqual(await homesDistanceComparison(first, stubRouting), await homesDistanceComparison(second, stubRouting));
-  const amenity = async (context: typeof first) => homesNearbyAmenities({ tenantId: TENANT, matchId: "same-match", listingId: context.listingId, areaLabel: "Public area", listingLatitude: context.listingLatitude, listingLongitude: context.listingLongitude, distanceBasis: context.distanceBasis }, stubAmenities);
+  assert.deepEqual(await homesDistanceComparison(first, stubRouting, options), await homesDistanceComparison(second, stubRouting, options));
+  const amenity = async (context: typeof first) => homesNearbyAmenities({ tenantId: TENANT, matchId: "same-match", listingId: context.listingId, areaLabel: "Public area", listingLatitude: context.listingLatitude, listingLongitude: context.listingLongitude, distanceBasis: context.distanceBasis }, stubAmenities, options);
   assert.deepEqual(await amenity(first), await amenity(second));
   assert.notEqual(homesStraightLineSummary(homesClientDistanceContext(base, true)).distanceKm, homesStraightLineSummary(first).distanceKm);
 });
