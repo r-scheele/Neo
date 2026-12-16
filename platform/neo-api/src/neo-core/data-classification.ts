@@ -213,6 +213,22 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     deletion: { method: "cascade_on_workspace_delete", note: "The schedule reference cascades with its programme. Outbox and audit history follow their own retention rules." },
     legalHold: "supported",
   },
+  {
+    table: "neo_verification_requests",
+    category: "membership",
+    privacySensitiveFields: ["subject_user_id"],
+    retention: { kind: "while_active", note: "Verification expires after 30 days. The request stores only minimal consent and status until erasure." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Authorized erasure removes the request and its attempts. Minimal audit history follows the workspace audit policy." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_verification_attempts",
+    category: "workspace_metadata",
+    privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "Attempt state follows the verification request and contains no captured identifiers." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Deleting the associated verification request also removes its attempts." },
+    legalHold: "not_applicable",
+  },
 ];
 
 export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {
