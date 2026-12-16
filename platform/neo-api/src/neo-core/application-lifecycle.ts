@@ -15,6 +15,7 @@ import {
   type NeoTenantIsolationErrorCode,
 } from "./tenant-isolation";
 import { formPublicationRegistration, formPublicationSession } from "./form-publication-confirmation";
+import { assertSupportedScheduledActions } from "./scheduled-action-rules";
 import { insertNeoCoreAuditLog } from "./workspace-audit";
 import { validateApprovalAssignments } from "./workflow-store";
 
@@ -287,6 +288,7 @@ export async function publishNeoApplicationDefinition(db: AppDatabase, input: {
         throw new NeoApplicationLifecycleError("incompatible_change", `Incompatible changes require explicit acknowledgement: ${expectedAck.join(", ")}.`);
       }
     }
+    assertSupportedScheduledActions(compiled.definition);
     if (compiled.definition.workflow.approvals) {
       await validateApprovalAssignments(transaction, {
         workspaceId: context.workspaceId, definitionId, policies: compiled.definition.workflow.approvals,
