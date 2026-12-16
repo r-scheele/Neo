@@ -132,7 +132,11 @@ export type NeoPageComponentDefinition = {
 export type NeoPageDefinition = { key: string; title: string; description?: string; components: NeoPageComponentDefinition[] };
 export type NeoScheduledActionDefinition = {
   key: string;
-  trigger: { type: "before_deadline" | "after_submission" | "on_stage" | "before_due_date"; offsetDays?: number; stageKey?: string; paymentRuleKey?: string };
+  trigger: {
+    type: "before_deadline" | "after_submission" | "on_stage" | "before_due_date" | "on_payment_verified" | "on_capacity_reached";
+    offsetDays?: number; stageKey?: string; paymentRuleKey?: string;
+  };
+  guard?: { type: "missing_document_answer"; fieldKey: string };
   action: { type: "notify" | "close_registration" | "expire_drafts" | "request_payment"; capability?: string };
 };
 export type NeoApplicationDefinition = {
@@ -798,12 +802,12 @@ function parseScheduledActions(
   const keys = new Set<string>();
   return values.map((item, index) => {
     const path = `$.scheduledActions[${index}]`;
-    const scheduled = expectRecord(item, path, new Set(["key", "trigger", "action"]));
+    const scheduled = expectRecord(item, path, new Set(["key", "trigger", "guard", "action"]));
     const key = keyValue(scheduled.key, `${path}.key`);
     if (keys.has(key)) throw new NeoApplicationDefinitionError("duplicate_key", `${path}.key`, `Duplicate scheduled action key: ${key}.`);
     keys.add(key);
     const triggerRecord = expectRecord(scheduled.trigger, `${path}.trigger`, new Set(["type", "offsetDays", "stageKey", "paymentRuleKey"]));
-    const triggerType = enumValue(triggerRecord.type, `${path}.trigger.type`, ["before_deadline", "after_submission", "on_stage", "before_due_date"] as const);
+    const triggerType = enumValue(triggerRecord.type, `${path}.trigger.type`, ["before_deadline", "after_submission", "on_stage", "before_due_date", "on_payment_verified", "on_capacity_reached"] as const);
     const offsetDays = triggerRecord.offsetDays === undefined ? undefined : integerValue(triggerRecord.offsetDays, `${path}.trigger.offsetDays`, -365, 365);
     const stageKey = triggerRecord.stageKey === undefined ? undefined : keyValue(triggerRecord.stageKey, `${path}.trigger.stageKey`);
     const paymentRuleKey = triggerRecord.paymentRuleKey === undefined ? undefined : keyValue(triggerRecord.paymentRuleKey, `${path}.trigger.paymentRuleKey`);
@@ -813,6 +817,15 @@ function parseScheduledActions(
     if (triggerType === "before_due_date" && !paymentRuleKey) throw new NeoApplicationDefinitionError("invalid_value", `${path}.trigger.paymentRuleKey`, "before_due_date triggers require paymentRuleKey.");
     if (triggerType !== "on_stage" && stageKey) throw new NeoApplicationDefinitionError("invalid_value", `${path}.trigger.stageKey`, `${triggerType} triggers cannot set stageKey.`);
     if (triggerType !== "before_due_date" && paymentRuleKey) throw new NeoApplicationDefinitionError("invalid_value", `${path}.trigger.paymentRuleKey`, `${triggerType} triggers cannot set paymentRuleKey.`);
+    let guard: NeoScheduledActionDefinition["guard"];
+    if (scheduled.guard !== undefined) {
+      const guardPath = `${path}.guard`;
+      const record = expectRecord(scheduled.guard, guardPath, new Set(["type", "fieldKey"]));
+      guard = {
+        type: enumValue(record.type, `${guardPath}.type`, ["missing_document_answer"] as const),
+        fieldKey: keyValue(record.fieldKey, `${guardPath}.fieldKey`),
+      };
+    }
     const actionRecord = expectRecord(scheduled.action, `${path}.action`, new Set(["type", "capability"]));
     const actionType = enumValue(actionRecord.type, `${path}.action.type`, ["notify", "close_registration", "expire_drafts", "request_payment"] as const);
     const capability = actionRecord.capability === undefined ? undefined : keyValue(actionRecord.capability, `${path}.action.capability`);
@@ -820,6 +833,7 @@ function parseScheduledActions(
     return {
       key,
       trigger: { type: triggerType, ...(offsetDays !== undefined ? { offsetDays } : {}), ...(stageKey ? { stageKey } : {}), ...(paymentRuleKey ? { paymentRuleKey } : {}) },
+      ...(guard ? { guard } : {}),
       action: { type: actionType, ...(capability ? { capability } : {}) },
     };
   });
