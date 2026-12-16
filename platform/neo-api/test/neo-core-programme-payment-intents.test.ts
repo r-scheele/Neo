@@ -9,10 +9,13 @@ import test from "node:test";
 
 import { createUser } from "../src/commerce/commerce";
 import { createAppServer } from "../src/entry/dev-server";
+import { renderNeoGeneratedPage } from "../src/entry/neo-programme-pages";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE, NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
 import {
   createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition,
 } from "../src/neo-core/application-lifecycle";
+import { loadNeoGeneratedPage } from "../src/neo-core/generated-pages";
+import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation } from "../src/neo-core/membership";
 import {
   createNeoProgrammeSandboxPaystackProvider, exportNeoProgrammePaymentSummary, getNeoProgrammePaymentPlan, programmePaymentSlots,
   receiveNeoProgrammePaymentWebhook, reconcileNeoProgrammeSandboxCheckout, reserveNeoProgrammePayment, startNeoProgrammeSandboxCheckout,
@@ -142,15 +145,23 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348014900001", name: "Tuition Lead", roles: ["merchant_owner"] });
+    const reviewer = await createUser(db, { phoneNumber: "+2348014900007", name: "Admissions Reviewer", roles: ["buyer"] });
     const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Tuition", environment: "test" });
     const actor = { workspaceId: workspace.id, actorUserId: owner.id };
-    const definition = NEO_TRAINING_ACADEMY_EXAMPLE;
+    const definition = structuredClone(NEO_TRAINING_ACADEMY_EXAMPLE);
+    definition.pages.push({ key: "finance", title: "Tuition payments", components: [{ key: "balances", type: "financial_summary" }] });
     const draft = await createNeoApplicationDraft(db, { ...actor, key: "tuition", name: "Tuition", definition });
     const application = { ...actor, definitionId: draft.id };
     const preview = await previewNeoApplicationDefinition(db, application);
     await publishNeoApplicationDefinition(db, { ...application, expectedDigest: preview.digestSha256 });
     const instance = await createProgrammeInstance(db, { ...application, key: "intake", name: "Intake" });
     const programme = { ...actor, instanceId: instance.id };
+    const financePage = { ...programme, pageKey: "finance" };
+    const invitation = await createNeoWorkspaceInvitation(db, {
+      ...actor, invitedPhoneNumber: "+2348014900007", roleKey: "reviewer",
+      scopes: [{ type: "application", ref: draft.id }], expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    });
+    await acceptNeoWorkspaceInvitation(db, { actorUserId: reviewer.id, token: invitation.token });
     await transitionProgrammeInstanceStatus(db, { ...programme, to: "open" });
     const submission = await createProgrammeSubmission(db, { ...programme, kind: "application" });
     const reserve = {
@@ -224,6 +235,13 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
     assert.deepEqual(await db.queryOne("SELECT payment_status FROM neo_programme_submissions WHERE id = $1", [submission.id]),
       { payment_status: "partially_paid" });
     assert.deepEqual(await db.queryOne("SELECT COUNT(*) AS count FROM neo_programme_payment_events WHERE submission_id = $1", [submission.id]), { count: 1 });
+    assert.deepEqual((await loadNeoGeneratedPage(db, financePage)).components[0]?.content, {
+      kind: "summary", items: [
+        { label: "Verified payments", value: "NGN 50,000.00" },
+        { label: "Refunds", value: "NGN 0.00" },
+        { label: "Net received", value: "NGN 50,000.00" },
+      ],
+    });
     const server = createAppServer({
       db, paymentProvider: sandbox.provider, env: {
         APP_ENV: "test", APP_URL: "http://localhost", PROCESS_ROLE: "web", RUN_LIVE_INTEGRATION_TESTS: false,
@@ -271,6 +289,17 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
       submissionId: submission.id, submissionStatus: "submitted", verifiedMinorUnits: 5_000_000, refundedMinorUnits: 2_000_000,
       outstandingMinorUnits: 12_000_000, pendingReconciliation: 1,
     }]);
+    const refundedPage = await loadNeoGeneratedPage(db, financePage);
+    assert.deepEqual(refundedPage.components[0]?.content, {
+      kind: "summary", items: [
+        { label: "Verified payments", value: "NGN 50,000.00" },
+        { label: "Refunds", value: "NGN 20,000.00" },
+        { label: "Net received", value: "NGN 30,000.00" },
+      ],
+    });
+    assert.match(renderNeoGeneratedPage(refundedPage, "/workspace/programmes/workspace/instance", "finance"),
+      /<dt>Net received<\/dt><dd>NGN 30,000\.00<\/dd>/);
+    await assert.rejects(loadNeoGeneratedPage(db, { ...financePage, actorUserId: reviewer.id }), { code: "forbidden" });
     const recoverBalance = await reserveNeoProgrammePayment(db, { ...reserve, operationKey: "balance-after-refund", now: receivedAt.toISOString() });
     assert.equal(recoverBalance.amountMinorUnits, 2_000_000);
     assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, signed(recoverBalance, 104, 2_000_000), receivedAt)).disposition,

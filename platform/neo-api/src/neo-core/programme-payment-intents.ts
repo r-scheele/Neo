@@ -5,7 +5,7 @@ import { isCurrency } from "../shared/domain";
 import { createPaystackPaymentProvider, type PaymentAdjustmentWebhookEvent, type PaymentProvider } from "../shared/payments";
 import type { NeoApplicationDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
-import { netPaymentForSlot, readPaymentSlotBalances } from "./programme-payment-balances";
+import { netPaymentForSlot, PROGRAMME_PAYMENT_EVENT_TOTALS_SQL, readPaymentSlotBalances } from "./programme-payment-balances";
 import { reconcileNeoProgrammePaymentEvidence, withProgrammePaymentCollectionLock } from "./programme-runtime";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
@@ -261,9 +261,7 @@ export async function exportNeoProgrammePaymentSummary(
          FROM neo_programme_payment_intents intent JOIN submissions s ON s.id = intent.submission_id
          WHERE intent.workspace_id = $1 AND intent.instance_id = $2
        ), totals AS (
-         SELECT event.submission_id,
-           COALESCE(SUM(event.amount_minor_units) FILTER (WHERE event.status = 'verified'), 0)::bigint AS paid,
-           COALESCE(SUM(event.amount_minor_units) FILTER (WHERE event.status = 'refunded'), 0)::bigint AS refunded,
+         SELECT event.submission_id, ${PROGRAMME_PAYMENT_EVENT_TOTALS_SQL},
            BOOL_OR(event.status IN ('verified', 'refunded') AND event.amount_minor_units > 0
              AND receipt.intent_id IS NULL AND refund.allocation_event_id IS NULL) AS has_unlinked
          FROM neo_programme_payment_events event JOIN submissions s ON s.id = event.submission_id
@@ -288,7 +286,7 @@ export async function exportNeoProgrammePaymentSummary(
        ), case_counts AS (
          SELECT submission_id, COUNT(*) AS count FROM open_cases GROUP BY submission_id
        )
-       SELECT s.id, s.status, COALESCE(t.paid, 0) AS paid, COALESCE(t.refunded, 0) AS refunded,
+       SELECT s.id, s.status, COALESCE(t.paid, 0)::bigint AS paid, COALESCE(t.refunded, 0)::bigint AS refunded,
          COALESCE(t.has_unlinked, FALSE) AS has_unlinked, COALESCE(c.count, 0) AS cases, review.ids AS checkout_review
        FROM submissions s LEFT JOIN totals t ON t.submission_id = s.id
        LEFT JOIN case_counts c ON c.submission_id = s.id

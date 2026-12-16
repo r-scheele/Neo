@@ -39,6 +39,9 @@ report and affects the overall balance. Unlinked evidence blocks new instalment
 checkout and reminder eligibility until its allocation is reviewed. Staff can
 locate issued checkouts with unresolved outcomes after cancellation.
 
+The generated finance page shows verified payments, posted refunds and net
+received from the same programme payment events.
+
 The per-instalment view uses the pinned version, the first recorded submission
 date, verified payments, refunds and configured reminder offsets. Earlier
 resubmissions whose first date is unavailable stay out of scheduled reminders

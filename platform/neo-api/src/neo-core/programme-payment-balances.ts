@@ -2,6 +2,10 @@ import type { AppDatabase } from "../shared/db";
 
 type SlotBalance = { rule_key: string; instalment_key: string | null; net: number };
 
+export const PROGRAMME_PAYMENT_EVENT_TOTALS_SQL = `
+  COALESCE(SUM(event.amount_minor_units) FILTER (WHERE event.status = 'verified'), 0) AS paid,
+  COALESCE(SUM(event.amount_minor_units) FILTER (WHERE event.status = 'refunded'), 0) AS refunded`;
+
 export function readPaymentSlotBalances(db: AppDatabase, scope: string[]) {
   return db.query<SlotBalance>(
     `SELECT intent.rule_key, intent.instalment_key,
