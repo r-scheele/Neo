@@ -8,10 +8,10 @@ import { sealNeoDocumentPolicy } from "../src/neo-core/document-collection";
 import { createProgrammeInstance, transitionProgrammeInstanceStatus } from "../src/neo-core/programme-runtime";
 import { issueNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
-import type { AppDatabase } from "../src/shared/db";
+import { type AppDatabase, testPostgresDatabaseUrl } from "../src/shared/db";
 
 export const documentOrigin = "http://127.0.0.1:9447";
-export const documentDatabase = "postgresql://neo:neo@127.0.0.1:5549/neo_test_0147_upload_night1";
+export const documentDatabase = testPostgresDatabaseUrl();
 export const syntheticPdf = Buffer.from("%PDF-1.7\nSynthetic school letter for Neo tests.\n%%EOF\n");
 export const syntheticReplacement = Buffer.from("%PDF-1.7\nSynthetic replacement school letter.\n%%EOF\n");
 export const secret = "synthetic-public-registration-session-key";

@@ -11,7 +11,7 @@ import { neoCurrentDocument } from "./document-review-state";
 import type { NeoFormUploadLookup } from "./form-drafts";
 import { neoDocumentUploadTokenScope, readNeoPublicDocumentUploadReceipt, resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess } from "./public-access";
 import {
-  assertNeoCoreTenantStorageKey, resolveNeoCoreTenantContext, tenantScopedStorageKey,
+  assertNeoCoreTenantStorageKey, NeoTenantIsolationError, resolveNeoCoreTenantContext, tenantScopedStorageKey,
 } from "./tenant-isolation";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
@@ -204,6 +204,84 @@ export async function listNeoDocumentsForReview(
   });
 }
 
+type DocumentCompletion = "complete" | "incomplete";
+type ApplicantCompletion = { requestId: string; submissionId: string; completion: DocumentCompletion };
+
+export async function listNeoApplicantDocumentProgrammes(db: AppDatabase, actorUserId: string) {
+  return await db.transaction(async (tx) => {
+    const programmes = await tx.query<{
+      workspace_id: string; workspace_name: string; definition_id: string; id: string; name: string;
+    }>(
+      `SELECT w.id AS workspace_id, w.name AS workspace_name, i.definition_id, i.id, i.name
+       FROM neo_workspaces w
+       JOIN neo_programme_instances i ON i.workspace_id = w.id
+       JOIN neo_document_policies p ON p.workspace_id = i.workspace_id AND p.version_id = i.version_id
+       WHERE w.status = 'active' AND (w.owner_user_id = $1 OR EXISTS (
+         SELECT 1 FROM neo_workspace_members m WHERE m.workspace_id = w.id AND m.user_id = $1 AND m.status = 'active'
+       ))
+       ORDER BY w.id, i.definition_id, i.name, i.id`,
+      [actorUserId],
+    );
+    const allowed = new Map<string, boolean>();
+    const links: Array<{ workspaceId: string; workspaceName: string; instanceId: string; name: string }> = [];
+    for (const programme of programmes) {
+      const { workspace_id: workspaceId, workspace_name: workspaceName, definition_id: definitionId, id: instanceId, name } = programme;
+      const key = `${workspaceId}/${definitionId}`;
+      if (!allowed.has(key)) {
+        try {
+          await authorizeDocumentReviewer(tx, actorUserId, workspaceId, definitionId, "document.read");
+          allowed.set(key, true);
+        } catch (error) {
+          if (!(error instanceof NeoTenantIsolationError)) throw error;
+          allowed.set(key, false);
+        }
+      }
+      if (allowed.get(key)) links.push({ workspaceId, workspaceName, instanceId, name });
+    }
+    return links;
+  });
+}
+
+// The limit caps submissions checked per page. A filtered page can be empty and still have a next cursor.
+export async function listNeoDocumentApplicants(db: AppDatabase, actorUserId: string, input: {
+  workspaceId: string; instanceId: string; completion?: DocumentCompletion; after?: string; limit?: number;
+}) {
+  const limit = input.limit ?? 25;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100
+    || (input.after !== undefined && !/^[a-f0-9-]{36}$/.test(input.after))
+    || (input.completion !== undefined && input.completion !== "complete" && input.completion !== "incomplete")) {
+    throw new NeoDocumentCollectionError("conflict", "Supply a bounded applicant page, a valid cursor and a valid completion filter.");
+  }
+
+  return await db.transaction(async (tx) => {
+    const instance = await loadDocumentProgramme(tx, input, false);
+    await authorizeDocumentReviewer(tx, actorUserId, input.workspaceId, instance.definition_id, "document.read");
+
+    const rows = await tx.query<{ id: string; submission_id: string }>(
+      `SELECT id, submission_id FROM neo_document_requests
+       WHERE workspace_id = $1 AND instance_id = $2 AND submission_id > $3 ORDER BY submission_id LIMIT $4`,
+      [input.workspaceId, input.instanceId, input.after ?? "", limit + 1],
+    );
+    if (!rows.length) return { items: [], nextCursor: undefined };
+
+    const now = new Date().toISOString();
+    const policy = await loadDocumentPolicyDefinition(tx, input.workspaceId, instance.version_id);
+    const page = rows.slice(0, limit);
+    const items: ApplicantCompletion[] = [];
+    for (const row of page) {
+      const request = { ...input, requestId: row.id, submissionId: row.submission_id };
+      const submission = await loadDocumentSubmission(tx, request, false);
+      const requirements = projectDocumentRequirements(policy, submission);
+      const fields = await checklist(tx, request, requirements, now);
+      const completion = fields.some(({ required, status }) => required && status !== "accepted") ? "incomplete" : "complete";
+      if (input.completion === undefined || input.completion === completion) {
+        items.push({ requestId: row.id, submissionId: row.submission_id, completion });
+      }
+    }
+    return { items, nextCursor: rows.length > limit ? page.at(-1)?.submission_id : undefined };
+  });
+}
+
 export async function exportNeoDocumentChecklist(db: AppDatabase, actorUserId: string, input: RequestRef) {
   return await db.transaction(async (tx) => {
     const view = await getNeoDocumentChecklist(tx, actorUserId, input);
@@ -244,6 +322,12 @@ async function checklist(
 }
 
 async function loadSubmissionFacts(db: AppDatabase, input: SubmissionRef, lock: boolean): Promise<SubmissionDocumentFacts> {
+  const instance = await loadDocumentProgramme(db, input, lock);
+  const submission = await loadDocumentSubmission(db, input, lock);
+  return { ...instance, ...submission };
+}
+
+async function loadDocumentProgramme(db: AppDatabase, input: Pick<SubmissionRef, "workspaceId" | "instanceId">, lock: boolean) {
   const instance = await db.queryOne<Pick<SubmissionDocumentFacts, "definition_id" | "version_id" | "programme_status" | "closes_at">>(
     `SELECT i.definition_id, i.version_id, i.status AS programme_status, i.closes_at FROM neo_programme_instances i
      JOIN neo_workspaces w ON w.id = i.workspace_id
@@ -251,6 +335,10 @@ async function loadSubmissionFacts(db: AppDatabase, input: SubmissionRef, lock: 
     [input.workspaceId, input.instanceId],
   );
   if (!instance) throw unavailable();
+  return instance;
+}
+
+async function loadDocumentSubmission(db: AppDatabase, input: SubmissionRef, lock: boolean) {
   const submission = await db.queryOne<Pick<SubmissionDocumentFacts, "record_key" | "answers_json" | "submission_status" | "submitted_at" | "form_key">>(
     `SELECT s.record_key, s.answers_json, s.status AS submission_status, s.submitted_at, draft.form_key FROM neo_programme_submissions s
      LEFT JOIN neo_form_drafts draft ON draft.workspace_id = s.workspace_id AND draft.instance_id = s.instance_id AND draft.submission_id = s.id
@@ -258,7 +346,7 @@ async function loadSubmissionFacts(db: AppDatabase, input: SubmissionRef, lock: 
     [input.workspaceId, input.instanceId, input.submissionId],
   );
   if (!submission) throw unavailable();
-  return { ...instance, ...submission };
+  return submission;
 }
 
 async function authorizeDocumentLink(
@@ -293,14 +381,24 @@ async function readPolicy(db: AppDatabase, workspaceId: string, versionId: strin
 }
 
 async function readRequirements(db: AppDatabase, workspaceId: string, facts: SubmissionDocumentFacts) {
-  const policy = await readPolicy(db, workspaceId, facts.version_id);
-  const { compiled } = await loadNeoApplicationDefinitionVersion(db, { workspaceId, versionId: facts.version_id });
-  const rules = JSON.parse(policy.rules_json) as NeoDocumentRule[];
-  if (!facts.form_key) return projectNeoDocumentRequirements(compiled.definition, rules, facts.record_key, JSON.parse(facts.answers_json));
-  const form = compiled.definition.forms.find(({ key, recordKey }) => key === facts.form_key && recordKey === facts.record_key);
+  return projectDocumentRequirements(await loadDocumentPolicyDefinition(db, workspaceId, facts.version_id), facts);
+}
+
+async function loadDocumentPolicyDefinition(db: AppDatabase, workspaceId: string, versionId: string) {
+  const policy = await readPolicy(db, workspaceId, versionId);
+  const { compiled } = await loadNeoApplicationDefinitionVersion(db, { workspaceId, versionId });
+  return { definition: compiled.definition, rules: JSON.parse(policy.rules_json) as NeoDocumentRule[] };
+}
+
+function projectDocumentRequirements(
+  { definition, rules }: Awaited<ReturnType<typeof loadDocumentPolicyDefinition>>,
+  facts: Pick<SubmissionDocumentFacts, "record_key" | "answers_json" | "form_key">,
+) {
+  if (!facts.form_key) return projectNeoDocumentRequirements(definition, rules, facts.record_key, JSON.parse(facts.answers_json));
+  const form = definition.forms.find(({ key, recordKey }) => key === facts.form_key && recordKey === facts.record_key);
   if (!form) throw unavailable();
   const fields = new Set(form.sections.flatMap((section) => section.repeatable ? [] : section.fields));
-  return projectNeoDocumentRequirements(compiled.definition, rules.filter(({ fieldKey }) => fields.has(fieldKey)),
+  return projectNeoDocumentRequirements(definition, rules.filter(({ fieldKey }) => fields.has(fieldKey)),
     facts.record_key, JSON.parse(facts.answers_json));
 }
 
@@ -765,7 +863,7 @@ type DocumentReminder = {
 type DocumentReminderRef = { workspaceId: string; instanceId: string; reminderId: string; now: string };
 
 export async function listDueNeoDocumentReminders(
-  db: AppDatabase, input: { workspaceId?: string; now: string; limit?: number },
+  db: AppDatabase, input: { workspaceId?: string; now: string; limit?: number; submissionKind?: "application" | "participant" },
 ): Promise<DocumentReminderRef[]> {
   const limit = input.limit ?? 25;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isFinite(Date.parse(input.now))) {
@@ -774,9 +872,13 @@ export async function listDueNeoDocumentReminders(
   const rows = await db.query<{ id: string; workspace_id: string; instance_id: string }>(
     `SELECT reminder.id, request.workspace_id, request.instance_id FROM neo_document_reminders reminder
      JOIN neo_document_requests request ON request.workspace_id = reminder.workspace_id AND request.id = reminder.request_id
+     JOIN neo_programme_submissions submission ON submission.workspace_id = request.workspace_id
+       AND submission.instance_id = request.instance_id AND submission.id = request.submission_id
      WHERE ($1::text IS NULL OR reminder.workspace_id = $1) AND reminder.due_at <= $2 AND reminder.handed_off_at IS NULL
        AND (reminder.next_check_at IS NULL OR reminder.next_check_at <= $2)
-     ORDER BY reminder.due_at, reminder.id LIMIT $3`, [input.workspaceId ?? null, input.now, limit],
+       AND ($4::text IS NULL OR submission.kind = $4)
+     ORDER BY GREATEST(reminder.due_at, reminder.next_check_at), reminder.id LIMIT $3`,
+    [input.workspaceId ?? null, input.now, limit, input.submissionKind ?? null],
   );
   return rows.map((row) => ({ workspaceId: row.workspace_id, instanceId: row.instance_id, reminderId: row.id, now: input.now }));
 }
@@ -788,7 +890,9 @@ async function findDueDocumentReminder(db: AppDatabase, input: DocumentReminderR
      FROM neo_document_reminders reminder
      JOIN neo_document_requests request ON request.workspace_id = reminder.workspace_id AND request.id = reminder.request_id
      WHERE reminder.workspace_id = $1 AND request.instance_id = $2 AND reminder.id = $3
-       AND reminder.due_at <= $4${lock ? " AND reminder.handed_off_at IS NULL FOR UPDATE OF reminder" : ""}`,
+       AND reminder.due_at <= $4${lock ? `
+       AND reminder.handed_off_at IS NULL AND (reminder.next_check_at IS NULL OR reminder.next_check_at <= $4)
+       FOR UPDATE OF reminder` : ""}`,
     [input.workspaceId, input.instanceId, input.reminderId, input.now],
   );
 }
@@ -829,28 +933,28 @@ async function readEligibleDocumentReminder(db: AppDatabase, input: DocumentRemi
     if (revision.review_sequence !== reminder.review_sequence || revision.status !== field.status) return undefined;
   }
   if (reminder.purpose === "expires_soon" && !["awaiting_review", "accepted"].includes(field.status)) return undefined;
-  return { ...scope, reminderId: input.reminderId, fieldKey: reminder.field_key, purpose: reminder.purpose, dueAt: reminder.due_at };
+  return { ...scope, reminderId: input.reminderId, versionId: facts.version_id, fieldKey: reminder.field_key, purpose: reminder.purpose, dueAt: reminder.due_at };
 }
 
 type EligibleDocumentReminder = NonNullable<Awaited<ReturnType<typeof getEligibleNeoDocumentReminder>>>;
 
 export async function handoffNeoDocumentReminder(
   db: AppDatabase, input: DocumentReminderRef,
-  enqueue: (transaction: AppDatabase, reminder: EligibleDocumentReminder) => Promise<void>,
+  enqueue: (transaction: AppDatabase, reminder: EligibleDocumentReminder) => Promise<void | boolean>,
 ) {
   return await db.transaction(async (tx) => {
     const eligible = await readEligibleDocumentReminder(tx, input, true);
-    if (!eligible) {
+    if (!eligible || await enqueue(tx, eligible) === false) {
       const nextCheckAt = new Date(Date.parse(input.now) + CLEANUP_RETRY_MS).toISOString();
       await tx.execute(
         `UPDATE neo_document_reminders reminder SET next_check_at = $1
          FROM neo_document_requests request WHERE request.workspace_id = reminder.workspace_id AND request.id = reminder.request_id
-           AND reminder.workspace_id = $2 AND request.instance_id = $3 AND reminder.id = $4 AND reminder.handed_off_at IS NULL`,
-        [nextCheckAt, input.workspaceId, input.instanceId, input.reminderId],
+           AND reminder.workspace_id = $2 AND request.instance_id = $3 AND reminder.id = $4 AND reminder.handed_off_at IS NULL
+           AND (reminder.next_check_at IS NULL OR reminder.next_check_at <= $5)`,
+        [nextCheckAt, input.workspaceId, input.instanceId, input.reminderId, input.now],
       );
       return false;
     }
-    await enqueue(tx, eligible);
     await tx.execute("UPDATE neo_document_reminders SET handed_off_at = $1 WHERE workspace_id = $2 AND id = $3",
       [input.now, input.workspaceId, input.reminderId]);
     return true;
