@@ -1,3 +1,4 @@
+import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, NEO_REGISTRATION_TURN } from "../../../../whatsapp/neo-registration/src/registration";
 import { createHash } from "node:crypto";
 
 import { neoBrandForDomain, type NeoBrandId } from "./brand";
@@ -90,6 +91,7 @@ const SUPPORTED_WHATSAPP_VERTICAL_CONTRACTS: Readonly<Record<string, {
     eventContractVersion: "neo-commerce-provider-events-v1",
     turnContractVersion: "neo-commerce-whatsapp-turn-v1",
   },
+  [NEO_REGISTRATION_DOMAIN]: { eventContractVersion: NEO_REGISTRATION_EVENTS, turnContractVersion: NEO_REGISTRATION_TURN },
   homes: {
     eventContractVersion: "neo-homes-provider-events-v1",
     turnContractVersion: "neo-homes-whatsapp-turn-v1",

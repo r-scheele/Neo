@@ -12,7 +12,7 @@ import {
   resolveNeoCoreTenantContext,
   type NeoTenantIsolationErrorCode,
 } from "./tenant-isolation";
-import { resolveNeoPublicAccessToken } from "./public-access";
+import { resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess } from "./public-access";
 import { refreshNeoMissingDocumentReminders } from "./document-collection";
 import { scheduledActionProblem } from "./scheduled-action-rules";
 import { auditUnsupportedNeoScheduleRules, cancelNeoScheduledActions, countOccupiedRegistrations, recordNeoScheduleEvent } from "./scheduled-actions";
@@ -668,12 +668,8 @@ export async function commitPreparedProgrammeForm(db: AppDatabase, input: {
   workspaceId: string; instanceId: string; submissionId: string; roster: ReadonlyArray<Record<string, unknown>>;
 } & ({ actorUserId: string } | { token: string })): Promise<NeoProgrammeSubmissionRecord> {
   return await db.transaction(async (transaction) => {
-    const publicAccess = "token" in input
-      ? await resolveNeoPublicAccessToken(transaction, {
-        token: input.token, workspaceId: input.workspaceId, scopeType: "submission", scopeRef: input.submissionId,
-        requiredCapability: "form.submit", lockForRead: true,
-      })
-      : undefined;
+    const publicAccess = "token" in input;
+    const replacement = publicAccess ? await resolveNeoRegistrationFormAccess(transaction, input) : undefined;
     const member = "actorUserId" in input
       ? await requireTenantContext(transaction, input.actorUserId, input.workspaceId, "programme.manage")
       : undefined;
@@ -686,6 +682,9 @@ export async function commitPreparedProgrammeForm(db: AppDatabase, input: {
       [workspaceId, input.instanceId, input.submissionId],
     );
     if (!instance) throw new NeoProgrammeRuntimeError("not_found", "Programme instance not found.");
+    if (publicAccess && replacement && !(await resolveNeoRegistrationFormAccess(transaction, input))?.canResubmit) {
+      throw new NeoProgrammeRuntimeError("invalid_transition", "Replace the requested documents before submitting.");
+    }
     const application = await transaction.queryOne<{ ready_to_submit: boolean; created_by_user_id: string; status: NeoProgrammeSubmissionStatus }>(
       `SELECT f.ready_to_submit, s.created_by_user_id, s.status FROM neo_form_drafts f
        JOIN neo_programme_submissions s ON s.workspace_id = f.workspace_id AND s.instance_id = f.instance_id AND s.id = f.submission_id

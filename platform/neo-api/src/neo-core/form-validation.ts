@@ -4,15 +4,19 @@ import {
   type NeoFieldCondition,
   type NeoFieldDefinition,
 } from "./application-definition";
-import { NeoGenericRecordError, validateRecordData } from "./generic-records";
+import { NeoGenericRecordError, validateRecordData, type NeoValidationDetail } from "./generic-records";
 
 const MAX_FORM_BYTES = 131_072;
 
 export class NeoFormValidationError extends Error {
-  constructor(public readonly path: string, message: string) {
+  constructor(public readonly path: string, message: string, public readonly detail: NeoValidationDetail) {
     super(message);
     this.name = "NeoFormValidationError";
   }
+}
+
+function formError(path: string, reason: string, message: string, field?: NeoFieldDefinition) {
+  return new NeoFormValidationError(path, message, { reason, template: field ? `{label}: ${message}` : message, field });
 }
 
 type FormSection = {
@@ -30,7 +34,7 @@ export function projectNeoForm(definition: unknown, formKey: string) {
   const compiled = compileNeoApplicationDefinition(definition);
   const form = compiled.definition.forms.find((item) => item.key === formKey);
   const record = compiled.definition.records.find((item) => item.key === form?.recordKey);
-  if (!form || !record) throw new NeoFormValidationError("form", "The selected form is unavailable.");
+  if (!form || !record) throw formError("form", "formUnavailable", "The selected form is unavailable.");
   const fields = new Map(record.fields.map((field) => [field.key, field]));
   const sections = form.sections.map((section): FormSection => ({
     ...section,
@@ -39,7 +43,7 @@ export function projectNeoForm(definition: unknown, formKey: string) {
   }));
   for (const { fields } of sections) {
     const reference = fields.find((field) => field.type === "reference");
-    if (reference) throw new NeoFormValidationError(reference.key, "Relationship fields need a dedicated selection flow.");
+    if (reference) throw formError(reference.key, "relationship", "Relationship fields need a dedicated selection flow.", reference);
   }
   const pages = compiled.definition.pages.filter((page) => page.components.some((component) => component.binding?.formKey === form.key));
   const paymentKeys = new Set(pages.flatMap((page) => page.components.flatMap((component) =>
@@ -72,11 +76,11 @@ export function validateNeoFormAnswers(input: {
   mode: "draft" | "submit";
   verifiedUploads?: ReadonlyMap<string, NeoVerifiedFormUpload>;
 }): Record<string, AnswerRow | AnswerRow[]> {
-  if (input.mode !== "draft" && input.mode !== "submit") throw new NeoFormValidationError("mode", "Choose draft or submit validation.");
+  if (input.mode !== "draft" && input.mode !== "submit") throw formError("mode", "mode", "Choose draft or submit validation.");
   const form = projectNeoForm(input.definition, input.formKey);
   const submitted = plainRow(input.answers, "form");
   if (Object.keys(submitted).some((key) => !form.sections.some((section) => section.key === key))) {
-    throw new NeoFormValidationError("form", "The submission contains an unknown section.");
+    throw formError("form", "unknownSection", "The submission contains an unknown section.");
   }
   const rows = new Map<string, Array<{ normalized: AnswerRow; uploadIds: Map<string, string> }>>();
   const rootValues = new Map<string, unknown>();
@@ -86,10 +90,10 @@ export function validateNeoFormAnswers(input: {
     const value = Object.hasOwn(submitted, section.key) ? submitted[section.key] : undefined;
     const candidates = section.repeatable ? value ?? [] : [value ?? {}];
     if (!Array.isArray(candidates) || (section.repeatable && candidates.length > section.repeatable.max)) {
-      throw new NeoFormValidationError(section.key, "The number of repeating rows is invalid.");
+      throw formError(section.key, "rowCount", "The number of repeating rows is invalid.");
     }
     if (input.mode === "submit" && section.repeatable && candidates.length < section.repeatable.min) {
-      throw new NeoFormValidationError(section.key, "More repeating rows are required.");
+      throw formError(section.key, "requiredRows", "More repeating rows are required.");
     }
     const normalizedRows = Array.from(candidates, (candidate, index) => {
       const path = section.repeatable ? `${section.key}[${index}]` : section.key;
@@ -98,12 +102,12 @@ export function validateNeoFormAnswers(input: {
       const prepared: AnswerRow = Object.create(null);
       for (const [key, value] of Object.entries(values)) {
         const field = section.fields.find((field) => field.key === key);
-        if (!field) throw new NeoFormValidationError(path, "The section contains an unknown question.");
-        if (field.calculateSumOf) throw new NeoFormValidationError(`${path}.${key}`, "This value is calculated from the form answers.");
+        if (!field) throw formError(path, "unknownQuestion", "The section contains an unknown question.");
+        if (field.calculateSumOf) throw formError(`${path}.${key}`, "calculated", "This value is calculated from the form answers.", field);
         if (field.type === "file_upload" && value !== undefined && value !== null) {
           const upload = typeof value === "string" ? input.verifiedUploads?.get(value) : undefined;
           if (!upload || (upload.fieldKey !== undefined && upload.fieldKey !== key)) {
-            throw new NeoFormValidationError(`${path}.${key}`, "Provide a verified upload for this question.");
+            throw formError(`${path}.${key}`, "verifiedUpload", "Provide a verified upload for this question.", field);
           }
           prepared[key] = { name: upload.name, mimeType: upload.mimeType, sizeBytes: upload.sizeBytes };
           uploadIds.set(key, value as string);
@@ -124,7 +128,9 @@ export function validateNeoFormAnswers(input: {
         }
         return { normalized, uploadIds };
       } catch (error) {
-        if (error instanceof NeoGenericRecordError) throw new NeoFormValidationError(path, error.message);
+        if (error instanceof NeoGenericRecordError) throw new NeoFormValidationError(path, error.message, error.detail ?? {
+          reason: "invalidAnswers", template: "Check the answers in this section.",
+        });
         throw error;
       }
     });
@@ -155,17 +161,17 @@ export function validateNeoFormAnswers(input: {
       for (const field of section.fields) {
         const present = Object.hasOwn(normalized, field.key);
         if (!visible(field)) {
-          if (present && !field.calculateSumOf) throw new NeoFormValidationError(`${path}.${field.key}`, "This question is hidden for the supplied answers.");
+          if (present && !field.calculateSumOf) throw formError(`${path}.${field.key}`, "hidden", "This question is hidden for the supplied answers.", field);
         } else if (present) {
           if (field.calculateSumOf) {
             const value = normalized[field.key] as number;
             if (!Number.isFinite(value) || (field.min !== undefined && value < field.min) || (field.max !== undefined && value > field.max)) {
-              throw new NeoFormValidationError(`${path}.${field.key}`, "The calculated value is outside the allowed range.");
+              throw formError(`${path}.${field.key}`, "calculatedRange", "The calculated value is outside the allowed range.", field);
             }
           }
           result[field.key] = uploadIds.get(field.key) ?? normalized[field.key];
         } else if (input.mode === "submit" && field.required) {
-          throw new NeoFormValidationError(`${path}.${field.key}`, "An answer is required.");
+          throw formError(`${path}.${field.key}`, "required", "An answer is required.", field);
         }
       }
       return result;
@@ -173,7 +179,7 @@ export function validateNeoFormAnswers(input: {
     answers[section.key] = section.repeatable ? accepted : accepted[0]!;
   }
   if (Buffer.byteLength(JSON.stringify(answers), "utf8") > MAX_FORM_BYTES) {
-    throw new NeoFormValidationError("form", "The submission exceeds the size limit.");
+    throw formError("form", "submissionTooLarge", "The submission exceeds the size limit.");
   }
   return answers;
 }
@@ -199,7 +205,7 @@ function plainRow(value: unknown, path: string): AnswerRow {
   if (!value || typeof value !== "object" || Array.isArray(value)
     || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
     || Object.values(Object.getOwnPropertyDescriptors(value)).some((descriptor) => descriptor.get || descriptor.set)) {
-    throw new NeoFormValidationError(path, "Use a JSON object for this section.");
+    throw formError(path, "invalidRow", "Use a JSON object for this section.");
   }
   return value as AnswerRow;
 }
