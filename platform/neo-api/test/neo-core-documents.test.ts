@@ -271,14 +271,20 @@ test("generated documents on PostgreSQL", async (t) => {
     });
     await t.test("academy prints approved student identity and preserves serials, versions and audit under concurrent commands", async () => {
       const actor = await workspace(db, "+2348016100003", "Academy");
-      const { instanceId } = await programme(db, actor, "academy", NEO_TRAINING_ACADEMY_EXAMPLE);
+      const academy = structuredClone(NEO_TRAINING_ACADEMY_EXAMPLE);
+      const record = academy.records[0]!;
+      record.nameFieldKey = "learner_full_name";
+      record.fields[0]!.key = record.nameFieldKey;
+      record.fields.unshift({ key: "student_name", label: "Previous name", type: "text", required: true });
+      academy.forms[0]!.sections[0]!.fields.push(record.nameFieldKey);
+      const { instanceId } = await programme(db, actor, "academy", academy);
       const submissions: string[] = [];
       for (const [name, identifier] of [["Nora David", "NEO-ACAD-001001"], ["Osas Alex", "NEO-ACAD-001002"]]) {
         const scope = { workspaceId: actor.workspaceId, instanceId };
         const created = await createNeoFormDraft(db, actor.actorUserId, { ...scope, formKey: "student_registration" });
         const ref = { ...scope, submissionId: created.submissionId };
         const saved = await saveNeoFormDraft(db, actor.actorUserId, { ...ref, expectedRevision: created.revision,
-          answers: { student_details: { student_name: name, guardian_phone: "+2348016100004", student_identifier: identifier, programme: "junior" } } });
+          answers: { student_details: { student_name: "Private previous name", learner_full_name: name, guardian_phone: "+2348016100004", student_identifier: identifier, programme: "junior" } } });
         await submitNeoFormDraft(db, actor.actorUserId, { ...ref, expectedRevision: saved.revision });
         await moveToApproved(db, actor, created.submissionId);
         submissions.push(created.submissionId);
@@ -300,7 +306,7 @@ test("generated documents on PostgreSQL", async (t) => {
       assert.match(String(firstDownload.body), /<dt>Student name<\/dt><dd>Nora David<\/dd><dt>Student ID<\/dt><dd>NEO-ACAD-001001<\/dd>/);
       assert.match(String(secondDownload.body), /<dt>Student name<\/dt><dd>Osas Alex<\/dd><dt>Student ID<\/dt><dd>NEO-ACAD-001002<\/dd>/);
       assert.ok(String(firstDownload.body).includes(`<dt>Document number</dt><dd>${id.serial}</dd>`));
-      assert.doesNotMatch(String(firstDownload.body), /2348016100004|NEO-ACAD-001002/);
+      assert.doesNotMatch(String(firstDownload.body), /2348016100004|NEO-ACAD-001002|Private previous name/);
       if (process.env.NEO_TEST_DOCUMENT_EVIDENCE_FILE) {
         await writeFile(process.env.NEO_TEST_DOCUMENT_EVIDENCE_FILE, String(firstDownload.body));
       }

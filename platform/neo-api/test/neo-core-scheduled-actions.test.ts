@@ -513,7 +513,7 @@ test("a scheduled outbox claim that expired on its final attempt becomes termina
   }
 });
 
-test("paused approvals and payments persist, current stages control notices, and equal-offset instalments follow key order", async () => {
+test("paused approvals and payments persist, current stages control notices, and unallocated payments hold both equal-offset reminders", async () => {
   const schema = `neo_test_${randomUUID().replaceAll("-", "")}`;
   const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: true });
   let worker: AppDatabase | undefined;
@@ -563,7 +563,7 @@ test("paused approvals and payments persist, current stages control notices, and
        FROM neo_scheduled_actions action JOIN outbox_commands command ON command.id = action.outbox_id
        WHERE action.submission_id = $1 AND action.instalment_key IN ('a_first', 'z_first') ORDER BY action.instalment_key`,
       [saved.id],
-    ), [{ instalment_key: "a_first", outcome: "instalment_paid" }, { instalment_key: "z_first", outcome: "handed_off" }]);
+    ), [{ instalment_key: "a_first", outcome: "payment_reconciliation_required" }, { instalment_key: "z_first", outcome: "payment_reconciliation_required" }]);
 
     await transitionProgrammeInstanceStatus(db, { ...programme, to: "paused", now: first });
     await transitionProgrammeSubmissionStatus(db, { ...subject, to: "under_review" });
@@ -731,7 +731,7 @@ test("programme events schedule reminders, verified payment, guarded closure and
       [workspace.id],
     );
     assert.deepEqual(outcomes.map(({ rule_key, outcome }) => [rule_key, outcome]), [
-      ["instalment_reminder", "instalment_paid"], ["instalment_reminder", null], ["instalment_reminder", null],
+      ["instalment_reminder", "payment_reconciliation_required"], ["instalment_reminder", null], ["instalment_reminder", null],
       ["missing_permission", "condition_false"],
     ]);
     assert.ok(outcomes.every(({ time_zone }) => time_zone === "America/New_York"));

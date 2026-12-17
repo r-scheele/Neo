@@ -46,7 +46,7 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
     definition.forms[0]!.sections[0]!.fields.push("school_letter");
     definition.forms.push({
       key: "quick_intake", title: "Quick intake", recordKey: "student",
-      sections: [{ key: "quick_details", fields: ["programme"] }],
+      sections: [{ key: "quick_details", fields: ["student_name", "programme"] }],
     });
     const draft = await createNeoApplicationDraft(db, { ...manager, key: "academy", name: "Training Academy", definition });
     const application = { ...manager, definitionId: draft.id };
@@ -83,7 +83,7 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
     const request = { ...juniorDraft, requestId: first.requestId };
     const quick = await createNeoFormDraft(db, owner.id, { ...scope, formKey: "quick_intake" });
     const quickDraft = { ...scope, submissionId: quick.submissionId };
-    await saveNeoFormDraft(db, owner.id, { ...quickDraft, expectedRevision: quick.revision, answers: { quick_details: { programme: "junior" } } });
+    await saveNeoFormDraft(db, owner.id, { ...quickDraft, expectedRevision: quick.revision, answers: { quick_details: { student_name: "Nora David", programme: "junior" } } });
     const quickRequest = await openNeoDocumentRequest(db, owner.id, quickDraft);
     assert.deepEqual(quickRequest.checklist, []);
     assert.deepEqual(await db.query("SELECT id FROM neo_document_reminders WHERE request_id = $1", [quickRequest.requestId]), []);
@@ -262,9 +262,14 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
       throw new Error("Mock queue unavailable.");
     }), /Mock queue unavailable/);
     assert.deepEqual(await db.query("SELECT * FROM test_document_delivery_queue"), []);
+    // A competing worker already selected this reminder before the first reservation failed.
+    const after = (ms: number) => ({ ...handoff, now: new Date(Date.parse(handoff.now) + ms).toISOString() });
+    assert.equal(await handoffNeoDocumentReminder(db, handoff, async () => false), false);
+    assert.equal(await handoffNeoDocumentReminder(db, after(30_000), enqueue), false);
+    assert.deepEqual(await db.query("SELECT * FROM test_document_delivery_queue"), []);
     assert.deepEqual(await Promise.all([
-      handoffNeoDocumentReminder(db, handoff, enqueue),
-      handoffNeoDocumentReminder(db, handoff, enqueue),
+      handoffNeoDocumentReminder(db, after(60_000), enqueue),
+      handoffNeoDocumentReminder(db, after(60_000), enqueue),
     ]), [true, false]);
     assert.deepEqual(await db.query("SELECT * FROM test_document_delivery_queue"), [{ reminder_id: replacementReminder!.id }]);
     assert.equal((await eligible(replacementReminder!.id))?.purpose, "replacement_requested");

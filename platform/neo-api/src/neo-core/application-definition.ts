@@ -76,7 +76,7 @@ export type NeoFieldCondition = {
   value?: string | number | boolean | Array<string | number | boolean>;
 };
 
-export type NeoRecordDefinition = { key: string; label: string; description?: string; fields: NeoFieldDefinition[] };
+export type NeoRecordDefinition = { key: string; label: string; description?: string; nameFieldKey?: string; fields: NeoFieldDefinition[] };
 export type NeoFormSectionDefinition = {
   key: string;
   title?: string;
@@ -287,14 +287,18 @@ function parseRecords(value: unknown): NeoRecordDefinition[] {
   const keys = new Set<string>();
   values.forEach((item, index) => {
     const path = `$.records[${index}]`;
-    const record = expectRecord(item, path, new Set(["key", "label", "description", "fields"]));
+    const record = expectRecord(item, path, new Set(["key", "label", "description", "nameFieldKey", "fields"]));
     const key = keyValue(record.key, `${path}.key`);
     if (keys.has(key)) throw new NeoApplicationDefinitionError("duplicate_key", `${path}.key`, `Duplicate record key: ${key}.`);
     keys.add(key);
     const label = text(record.label, `${path}.label`, 1, 160);
     const description = record.description === undefined ? undefined : text(record.description, `${path}.description`, 1, 1000);
     const fields = parseFields(record.fields, `${path}.fields`);
-    records.push({ key, label, ...(description ? { description } : {}), fields });
+    const nameFieldKey = record.nameFieldKey === undefined ? undefined : keyValue(record.nameFieldKey, `${path}.nameFieldKey`);
+    if (nameFieldKey && !fields.some((field) => field.key === nameFieldKey && field.type === "text" && field.required)) {
+      throw new NeoApplicationDefinitionError("dead_reference", `${path}.nameFieldKey`, "The name must reference a required text field on this record.");
+    }
+    records.push({ key, label, ...(description ? { description } : {}), ...(nameFieldKey ? { nameFieldKey } : {}), fields });
   });
   return records;
 }
@@ -423,6 +427,10 @@ function parseForms(value: unknown, recordMap: Map<string, NeoRecordDefinition>,
     const sections = parseSections(form.sections, `${path}.sections`, fieldKeys);
     const fields = new Map(record.fields.map((field) => [field.key, field]));
     const root = new Set(sections.filter((section) => !section.repeatable).flatMap((section) => section.fields));
+    if (record.nameFieldKey && (!root.has(record.nameFieldKey) || fields.get(record.nameFieldKey)?.visibleWhen)) {
+      throw new NeoApplicationDefinitionError("invalid_value", `$.records.${recordKey}.nameFieldKey`,
+        `Form ${key} must always collect the record name outside repeating sections.`);
+    }
     for (const section of sections) {
       const localFields = new Set(section.fields);
       for (const fieldKey of section.fields) {
