@@ -10,7 +10,9 @@ import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
+import { neoApplicationMessagingQueue } from "../neo-core/application-messaging";
 import { purgeExpiredNeoDocuments } from "../neo-core/document-collection";
+import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../neo-core/programme-message-sources";
 import { randomUUID } from "node:crypto";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
 import { createHomesSearchAgentHandler } from "../homes/mobile-search-agent/index";
@@ -189,6 +191,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   }, betaPolicy);
   const ninVerificationProvider = createCertifiedNinProvider(db, rawNinVerificationProvider, providerCertificationGate(env, certificationTargets.identity), betaPolicy);
   const workerHandlers = createRuntimeWorkerHandlers(db, {
+    domainQueueRegistrations: [neoApplicationMessagingQueue(undefined, isNeoProgrammeMessageSourceEligible)],
     whatsappProvider,
     paymentProvider,
     logisticsProvider,
@@ -237,7 +240,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappProvidersByRouteId,
     homesMobileAuth: { env, route: homesRoute },
   });
-  const scheduledOutbox = buildNeoScheduledOutboxHandler({ closeProgramme: closeNeoProgrammeFromScheduledAction });
+  const scheduledOutbox = buildNeoScheduledOutboxHandler({
+    closeProgramme: closeNeoProgrammeFromScheduledAction, handoff: handoffNeoScheduledMessage,
+  });
   let workerRunning = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
@@ -256,6 +261,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         lastNeoDocumentCleanup = Date.now();
         await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5 }).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", error instanceof Error ? error.name : "UnknownError");
+        });
+        await sweepNeoDocumentMessages(db, { now: new Date().toISOString(), limit: 5 }).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo document reminder sweep failed", error instanceof Error ? error.name : "UnknownError");
         });
       }
       if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {
