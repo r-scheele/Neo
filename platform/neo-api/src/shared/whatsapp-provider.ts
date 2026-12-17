@@ -390,7 +390,7 @@ function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
     flowResponse: metaFlowResponse(message),
     location: metaLocation(message),
     media: metaInboundMedia(message, messageType),
-    rawPayload: payload,
+    rawPayload: context.rawPayload,
     occurredAt: metaOccurredAt(message),
     providerSequence: stringValue(message.timestamp),
     channelAddress: context?.channelAddress,
@@ -400,6 +400,42 @@ function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
 export function metaWhatsAppChannelAddress(rawBody: string): WhatsAppInboundWebhookEvent["channelAddress"] {
   const payload = JSON.parse(rawBody) as unknown;
   return firstMetaChannelAddress(payload);
+}
+
+export function metaWhatsAppAcceptanceReceipts(rawBody: string) {
+  const receipts: {
+    address: NonNullable<WhatsAppInboundWebhookEvent["channelAddress"]>;
+    providerReference: string;
+    recipient: string;
+    callbackData: string;
+  }[] = [];
+  let payload: Record<string, unknown> | undefined;
+  try {
+    payload = recordValue(JSON.parse(rawBody) as unknown);
+  } catch {
+    return receipts;
+  }
+  if (payload?.object !== "whatsapp_business_account") return receipts;
+  for (const entry of arrayValue(payload?.entry)) {
+    const account = recordValue(entry);
+    for (const change of arrayValue(account?.changes)) {
+      const value = recordValue(recordValue(change)?.value);
+      const address = metaChannelAddress(account, value);
+      if (!address) continue;
+      for (const item of arrayValue(value?.statuses)) {
+        const status = recordValue(item);
+        const providerReference = stringValue(status?.id);
+        const recipient = stringValue(status?.recipient_id);
+        const callbackData = stringValue(status?.biz_opaque_callback_data);
+        if (providerReference && /^[A-Za-z0-9._:=+-]{1,512}$/.test(providerReference)
+          && recipient && /^[1-9]\d{7,14}$/.test(recipient) && callbackData
+          && (status?.status === "sent" || status?.status === "delivered" || status?.status === "read")) {
+          receipts.push({ address, providerReference, recipient, callbackData });
+        }
+      }
+    }
+  }
+  return receipts;
 }
 
 function metaOccurredAt(message: Record<string, unknown>): string | undefined {
@@ -417,7 +453,11 @@ function firstMetaMessage(payload: unknown): Record<string, unknown> | undefined
   return firstMetaMessageContext(payload)?.message;
 }
 
-function firstMetaMessageContext(payload: unknown): { message: Record<string, unknown>; channelAddress?: NonNullable<WhatsAppInboundWebhookEvent["channelAddress"]> } | undefined {
+function firstMetaMessageContext(payload: unknown): {
+  message: Record<string, unknown>;
+  channelAddress: WhatsAppInboundWebhookEvent["channelAddress"];
+  rawPayload: unknown;
+} | undefined {
   const root = recordValue(payload);
 
   for (const entry of arrayValue(root?.entry)) {
@@ -430,7 +470,16 @@ function firstMetaMessageContext(payload: unknown): { message: Record<string, un
       const messageRecord = recordValue(message);
 
       if (messageRecord) {
-        return { message: messageRecord, channelAddress: metaChannelAddress(entryRecord, valueRecord) };
+        return {
+          message: messageRecord,
+          channelAddress: metaChannelAddress(entryRecord, valueRecord),
+          rawPayload: {
+            object: root?.object,
+            entry: [{ id: entryRecord?.id, changes: [{ field: changeRecord?.field, value: {
+              messaging_product: valueRecord?.messaging_product, metadata: valueRecord?.metadata, messages: [messageRecord],
+            } }] }],
+          },
+        };
       }
     }
   }
@@ -597,6 +646,7 @@ function metaOutboundPayload(message: WhatsAppOutboundMessage): Record<string, u
     messaging_product: "whatsapp",
     recipient_type: "individual",
     to: metaRecipientPhoneNumber(message.toPhoneNumber),
+    ...(message.commandContext?.statusCallbackData ? { biz_opaque_callback_data: message.commandContext.statusCallbackData } : {}),
   };
 
   const mediaButtons = (message.messageType === "image" || message.messageType === "video") && message.interactive?.type === "button";

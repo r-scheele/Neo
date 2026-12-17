@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import type { NeoApplicationDefinition, NeoApprovalPolicy, NeoApprovalStep } from "./application-definition";
 import { resolveNeoCoreTenantContext } from "./tenant-isolation";
+import { meterNeoSandboxOperation, NeoBillingEntitlementError } from "./workspace-billing";
 
 export type NeoWorkflowRunStatus = "pending" | "approved" | "rejected" | "changes_requested" | "withdrawn" | "cancelled";
 export type NeoWorkflowRun = {
@@ -74,13 +75,19 @@ export async function startApprovalRun(db: AppDatabase, input: {
   if (previous && previous.status !== "changes_requested") {
     throw new NeoWorkflowError("conflict", "The previous approval run is not awaiting corrections.");
   }
+  const attempt = (previous?.attempt ?? 0) + 1;
+  const entitlement = await meterNeoSandboxOperation(db, {
+    workspaceId: input.workspaceId, source: "approval_workflow",
+    operationId: `${input.submissionId}-${attempt}`, metric: "automation_runs", delta: 1,
+  }, () => new Date(input.now));
+  if (entitlement?.allowed === false) throw new NeoBillingEntitlementError(entitlement.reason);
   const runId = randomUUID();
   await db.execute(
     `INSERT INTO neo_workflow_runs (
       id, workspace_id, instance_id, submission_id, version_id, attempt, answers_json, step_keys, status, started_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)`,
     [runId, input.workspaceId, input.instanceId, input.submissionId, input.versionId,
-      (previous?.attempt ?? 0) + 1, JSON.stringify(input.answers), steps.map((step) => step.key), input.now],
+      attempt, JSON.stringify(input.answers), steps.map((step) => step.key), input.now],
   );
   await openApprovalStep(db, { workspaceId: input.workspaceId, runId, step: steps[0]!, index: 1, now: input.now });
 }
