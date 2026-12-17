@@ -7,7 +7,8 @@ import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, com
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
-import { queueSnapshot, runDurableWorkerOnce } from "../shared/durable-queue";
+import { queueSnapshot, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
+import { buildNeoBookingOutboxHandler, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
@@ -84,7 +85,7 @@ const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const REGISTRATION_RATE_LIMIT = { max: 60, name: "registration", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; bookingHandoff?: Parameters<typeof buildNeoBookingOutboxHandler>[0]; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
   const env = input.env ?? readEnv();
   const whatsappChannelRoutes = whatsappRouteDirectoryFromEnv(env);
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
@@ -243,9 +244,17 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappProvidersByRouteId,
     homesMobileAuth: { env, route: homesRoute },
   });
-  const scheduledOutbox = buildNeoScheduledOutboxHandler({
+  const programmeOutbox = buildNeoScheduledOutboxHandler({
     closeProgramme: closeNeoProgrammeFromScheduledAction, handoff: handoffNeoScheduledMessage,
   });
+  const bookingOutbox = buildNeoBookingOutboxHandler(input.bookingHandoff);
+  const scheduledHandler = (command: Parameters<ScheduledOutboxHandler["execute"]>[1]) =>
+    command.commandContractVersion === NEO_BOOKING_COMMAND_CONTRACT ? bookingOutbox : programmeOutbox;
+  const scheduledOutbox: ScheduledOutboxHandler = {
+    lockScope: (db, command) => scheduledHandler(command).lockScope(db, command),
+    execute: (db, command, now) => scheduledHandler(command).execute(db, command, now),
+    recordFailure: (db, command, now) => scheduledHandler(command).recordFailure(db, command, now),
+  };
   let workerRunning = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
