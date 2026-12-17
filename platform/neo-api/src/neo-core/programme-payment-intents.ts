@@ -3,9 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import { isCurrency } from "../shared/domain";
 import { createPaystackPaymentProvider, type PaymentAdjustmentWebhookEvent, type PaymentProvider } from "../shared/payments";
-import type { NeoApplicationDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
-import { netPaymentForSlot, PROGRAMME_PAYMENT_EVENT_TOTALS_SQL, readPaymentSlotBalances } from "./programme-payment-balances";
+import { netPaymentForSlot, PROGRAMME_PAYMENT_EVENT_TOTALS_SQL, programmePaymentSlots, readPaymentSlotBalances } from "./programme-payment-balances";
 import { reconcileNeoProgrammePaymentEvidence, withProgrammePaymentCollectionLock } from "./programme-runtime";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
@@ -37,27 +36,7 @@ export function createNeoProgrammeSandboxPaystackProvider(secretKey: string): Pa
   return adapter;
 }
 
-type PaymentSlot = {
-  ruleKey: string;
-  instalmentKey: string | null;
-  label: string;
-  amountMinorUnits: number;
-  dueAt?: string;
-};
-
-export function programmePaymentSlots(definition: NeoApplicationDefinition, firstSubmittedAt?: string): PaymentSlot[] {
-  return definition.payments.rules.flatMap((rule): PaymentSlot[] => {
-    if (rule.schedule === "one_off") {
-      return [{ ruleKey: rule.key, instalmentKey: null, label: rule.label, amountMinorUnits: rule.amountMinorUnits }];
-    }
-    return (rule.instalments ?? []).map((instalment) => ({
-      ruleKey: rule.key, instalmentKey: instalment.key, label: instalment.label, amountMinorUnits: instalment.amountMinorUnits,
-      ...(firstSubmittedAt && instalment.dueOffsetDays !== undefined ? {
-        dueAt: new Date(Date.parse(firstSubmittedAt) + instalment.dueOffsetDays * DAY_MS).toISOString(),
-      } : {}),
-    }));
-  });
-}
+export { programmePaymentSlots } from "./programme-payment-balances";
 
 export class NeoProgrammePaymentError extends Error {
   constructor(public readonly code: "not_found" | "invalid_input" | "invalid_signature" | "unavailable" | "conflict", message: string) {

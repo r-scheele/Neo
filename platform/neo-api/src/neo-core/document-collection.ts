@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import { looksLikeContentType, type IncomingUploadFile, type UploadStorage } from "../shared/uploads";
+import type { NeoApplicationDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
 import {
@@ -250,13 +251,19 @@ async function readPolicy(db: AppDatabase, workspaceId: string, versionId: strin
 async function readRequirements(db: AppDatabase, workspaceId: string, facts: SubmissionDocumentFacts) {
   const policy = await readPolicy(db, workspaceId, facts.version_id);
   const { compiled } = await loadNeoApplicationDefinitionVersion(db, { workspaceId, versionId: facts.version_id });
-  const rules = JSON.parse(policy.rules_json) as NeoDocumentRule[];
-  if (!facts.form_key) return projectNeoDocumentRequirements(compiled.definition, rules, facts.record_key, JSON.parse(facts.answers_json));
-  const form = compiled.definition.forms.find(({ key, recordKey }) => key === facts.form_key && recordKey === facts.record_key);
-  if (!form) throw unavailable();
-  const fields = new Set(form.sections.flatMap((section) => section.repeatable ? [] : section.fields));
-  return projectNeoDocumentRequirements(compiled.definition, rules.filter(({ fieldKey }) => fields.has(fieldKey)),
-    facts.record_key, JSON.parse(facts.answers_json));
+  return projectSubmissionDocumentRequirements(compiled.definition, JSON.parse(policy.rules_json) as NeoDocumentRule[], facts);
+}
+
+function projectSubmissionDocumentRequirements<Rule extends Pick<NeoDocumentRule, "recordKey" | "fieldKey">>(
+  definition: NeoApplicationDefinition, rules: readonly Rule[], facts: SubmissionDocumentFacts,
+) {
+  if (facts.form_key) {
+    const form = definition.forms.find(({ key, recordKey }) => key === facts.form_key && recordKey === facts.record_key);
+    if (!form) throw unavailable();
+    const fields = new Set(form.sections.flatMap((section) => section.repeatable ? [] : section.fields));
+    rules = rules.filter(({ fieldKey }) => fields.has(fieldKey));
+  }
+  return projectNeoDocumentRequirements(definition, rules, facts.record_key, JSON.parse(facts.answers_json));
 }
 
 export async function refreshNeoMissingDocumentReminders(db: AppDatabase, input: SubmissionRef, now: string): Promise<void> {
@@ -604,6 +611,28 @@ export const lookupNeoFormDocuments: NeoFormUploadLookup = async (db, scope) => 
     name: row.display_name, mimeType: row.content_type, sizeBytes: row.size_bytes, fieldKey: row.field_key,
   }]));
 };
+
+// Called with the programme and submission locked, as in review and replacement.
+export async function hasCurrentReviewedNeoDocuments(
+  db: AppDatabase, scope: SubmissionRef, definition: NeoApplicationDefinition, fields: readonly string[], now: string,
+): Promise<boolean> {
+  const facts = await loadSubmissionFacts(db, scope, false);
+  const rules = fields.map((fieldKey) => ({ recordKey: facts.record_key, fieldKey }));
+  const applicableFields = projectSubmissionDocumentRequirements(definition, rules, facts)
+    .filter(({ applicable }) => applicable).map(({ fieldKey }) => fieldKey);
+  if (!applicableFields.length) return true;
+  const answers = JSON.parse(facts.answers_json) as Record<string, unknown>;
+  const reviewed = await db.query<{ id: string; field_key: string }>(
+    `SELECT revision.id, revision.field_key
+     FROM neo_document_requests request
+     JOIN neo_document_revisions revision ON revision.workspace_id = request.workspace_id AND revision.request_id = request.id
+     WHERE request.workspace_id = $1 AND request.instance_id = $2 AND request.submission_id = $3
+       AND revision.field_key = ANY($4::text[]) AND revision.status = 'accepted' AND revision.replaced_at IS NULL
+       AND revision.valid_until > $5 FOR SHARE OF revision`,
+    [scope.workspaceId, scope.instanceId, scope.submissionId, applicableFields, now],
+  );
+  return applicableFields.every((field) => reviewed.some((file) => file.field_key === field && file.id === answers[field]));
+}
 
 export async function purgeExpiredNeoDocuments(
   db: AppDatabase, storage: UploadStorage, input: { workspaceId?: string; limit?: number; now?: string } = {},
