@@ -506,7 +506,7 @@ export async function webResponseForRequest(
     return adminWebResponse(db, env, method, parts, url, textBody, request);
   }
 
-  if (parts[0] === "workspace" && parts[1] === "programmes") {
+  if (parts[0] === "workspace" && (parts.length === 1 || parts[1] === "programmes")) {
     return await neoProgrammePageResponse(db, method, parts, url.searchParams, request?.cookie, env.AUTH_SESSION_SECRET);
   }
 

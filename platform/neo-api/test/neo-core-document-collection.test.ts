@@ -262,9 +262,14 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
       throw new Error("Mock queue unavailable.");
     }), /Mock queue unavailable/);
     assert.deepEqual(await db.query("SELECT * FROM test_document_delivery_queue"), []);
+    // A competing worker already selected this reminder before the first reservation failed.
+    const after = (ms: number) => ({ ...handoff, now: new Date(Date.parse(handoff.now) + ms).toISOString() });
+    assert.equal(await handoffNeoDocumentReminder(db, handoff, async () => false), false);
+    assert.equal(await handoffNeoDocumentReminder(db, after(30_000), enqueue), false);
+    assert.deepEqual(await db.query("SELECT * FROM test_document_delivery_queue"), []);
     assert.deepEqual(await Promise.all([
-      handoffNeoDocumentReminder(db, handoff, enqueue),
-      handoffNeoDocumentReminder(db, handoff, enqueue),
+      handoffNeoDocumentReminder(db, after(60_000), enqueue),
+      handoffNeoDocumentReminder(db, after(60_000), enqueue),
     ]), [true, false]);
     assert.deepEqual(await db.query("SELECT * FROM test_document_delivery_queue"), [{ reminder_id: replacementReminder!.id }]);
     assert.equal((await eligible(replacementReminder!.id))?.purpose, "replacement_requested");
