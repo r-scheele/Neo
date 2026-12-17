@@ -20,6 +20,7 @@ import {
   NEO_MEMBERSHIP_ACTIONS,
   NEO_WORKSPACE_INVITATION_ENTITY_TYPE,
   NEO_WORKSPACE_MEMBER_ENTITY_TYPE,
+  NEO_WORKSPACE_PERMISSIONS,
   NeoMembershipError,
   reactivateNeoWorkspaceMember,
   revokeNeoWorkspaceInvitation,
@@ -74,7 +75,7 @@ test("workspace creation seeds default role templates and an explicit owner memb
     const roles = await listNeoWorkspaceRoles(db, { actorUserId: user.id, workspaceId: workspace.id });
     assert.deepEqual(roles.map((role) => role.key), ["administrator", "branch_manager", "coordinator", "customer", "finance", "owner", "reviewer"]);
     assert.ok(roles.every((role) => role.isSystem));
-    assert.equal(roles.find((role) => role.key === "owner")?.permissions.length, 16);
+    assert.deepEqual(roles.find((role) => role.key === "owner")?.permissions, [...NEO_WORKSPACE_PERMISSIONS]);
     assert.deepEqual(roles.find((role) => role.key === "finance")?.permissions, ["workspace.read", "programme.read", "submission.read", "payment.read", "payment.manage", "payment.refund_approve"]);
 
     const members = await listNeoWorkspaceMembers(db, { actorUserId: user.id, workspaceId: workspace.id });
@@ -87,7 +88,7 @@ test("workspace creation seeds default role templates and an explicit owner memb
     const ownerAuth = await authorizeNeoWorkspacePermission(db, { actorUserId: user.id, workspaceId: workspace.id, permission: "payment.refund_approve", initiatedByUserId: "initiator-owner-test" });
     assert.equal(ownerAuth.owner, true);
     assert.equal(ownerAuth.roleKey, "owner");
-    assert.equal(ownerAuth.permissions.length, 16);
+    assert.deepEqual(ownerAuth.permissions, [...NEO_WORKSPACE_PERMISSIONS]);
   } finally {
     await db.close();
   }
