@@ -1,9 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AuditActor } from "./audit";
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "../commerce/commerce-conversation-domain";
 import type { AppDatabase } from "./db";
+import { hasNeoSandboxBilling, meterNeoSandboxOperation, NeoBillingEntitlementError } from "../neo-core/workspace-billing";
 import type { AppEnv, RuntimeEnv } from "./env";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
 import { HOMES_DOMAIN_MODULE } from "../homes/homes-domain";
@@ -17,7 +19,7 @@ import { deliverHomesDomainNotification } from "../../../../whatsapp/neo-homes/s
 import { type HomesDomainNotificationCommandPayload } from "../homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
-import { AmbiguousProviderError, ProviderResponseError, enqueueOutboxCommand, getOutboxCommand, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -201,6 +203,20 @@ export async function deliverWhatsAppOutboxCommand(
     return { providerReference, response };
   }
 
+  try {
+    await requireWhatsAppMessageAllowance(db, command);
+  } catch (error) {
+    if (error instanceof NeoBillingEntitlementError && homesMediaUrl) {
+      try {
+        await db.execute("UPDATE homes_media_dispatches SET status='failed' WHERE tenant_id=$1 AND source_event_id=$2 AND status='prepared'", [command.tenantId, command.payload.sourceEventId]);
+      } catch (settlementError) {
+        if (isRetryablePostgresError(settlementError)) throw new TransientProviderError("Homes media quota denial needs a retry.");
+        throw settlementError;
+      }
+    }
+    throw error;
+  }
+
   let delivery;
   try {
     delivery = await provider.sendMessage({
@@ -222,6 +238,70 @@ export async function deliverWhatsAppOutboxCommand(
     throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp send succeeded but local persistence failed.", delivery.providerMessageId, delivery.rawPayload ?? delivery);
   }
   return { providerReference: delivery.providerMessageId, response: delivery.rawPayload ?? delivery };
+}
+
+const HOMES_MATCH_QUOTA_SETTLEMENT = "homes_match_alert_quota_settlement";
+const HOMES_MATCH_QUOTA_SETTLEMENT_JSON = JSON.stringify(HOMES_MATCH_QUOTA_SETTLEMENT);
+
+class HomesMatchAlertQuotaDenied extends Error {}
+
+async function settleHomesMatchAlertQuotaDenial(db: AppDatabase, command: OutboxCommand, alertId: string) {
+  try {
+    await db.execute(
+      `UPDATE homes_match_alerts SET status='suppressed',error_code='billing_entitlement_denied',updated_at=$1
+       WHERE tenant_id=$2 AND id=$3 AND outbox_command_id=$4 AND status='pending'`,
+      [new Date().toISOString(), command.tenantId, alertId, command.id],
+    );
+  } catch (error) {
+    if (!isRetryablePostgresError(error)) throw error;
+    // Quota already denied the send. Retry only the settlement, even after renewal.
+    throw new DeferredCommandError(new Date(Date.now() + 5000).toISOString(),
+      "Homes match alert quota denial needs a retry.", HOMES_MATCH_QUOTA_SETTLEMENT);
+  }
+  return { providerReference: `homes-alert:${alertId}:suppressed` };
+}
+
+async function requireWhatsAppMessageAllowance(db: AppDatabase, command: OutboxCommand): Promise<void> {
+  try {
+    const entitlement = await meterNeoSandboxOperation(db, {
+      workspaceId: command.tenantId, source: "whatsapp_outbox", operationId: command.id, metric: "messages", delta: 1,
+    });
+    if (entitlement?.allowed === false) throw new NeoBillingEntitlementError(entitlement.reason);
+  } catch (error) {
+    if (isRetryablePostgresError(error)) throw new TransientProviderError("WhatsApp message allowance needs a retry.");
+    throw error;
+  }
+}
+
+async function requireHomesMatchAlertAllowance(db: AppDatabase, command: OutboxCommand): Promise<void> {
+  let quotaDenied = false;
+  try {
+    await db.transaction(async tx => {
+      // Check the stored decision in case this worker claimed before another worker saved it.
+      const row = await tx.queryOne<{ response_json: string | null }>(
+        `SELECT response_json FROM outbox_commands
+         WHERE id=$1 AND tenant_id=$2 AND domain='homes' AND command_type='domain_notification' AND status='processing' FOR UPDATE`,
+        [command.id, command.tenantId],
+      );
+      if (!row) throw new Error("Homes match alert command is not processing in this tenant.");
+      if (row.response_json === HOMES_MATCH_QUOTA_SETTLEMENT_JSON) {
+        quotaDenied = true;
+        return;
+      }
+      try {
+        await requireWhatsAppMessageAllowance(tx, command);
+      } catch (error) {
+        if (!(error instanceof NeoBillingEntitlementError)) throw error;
+        quotaDenied = true;
+        await tx.execute("UPDATE outbox_commands SET response_json=$1 WHERE id=$2", [HOMES_MATCH_QUOTA_SETTLEMENT_JSON, command.id]);
+      }
+    });
+  } catch (error) {
+    if (!isRetryablePostgresError(error)) throw error;
+    if (!quotaDenied) throw new TransientProviderError("Homes match alert allowance needs a retry.");
+    // The marker write rolled back. Still settle the known denial through the alert path.
+  }
+  if (quotaDenied) throw new HomesMatchAlertQuotaDenied();
 }
 
 async function enqueueWhatsAppFlowFailureFallback(
@@ -512,7 +592,9 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         inbound = { ...inbound, identityVerification };
       }
       const routeProvider = whatsappProviderForRoute(dependencies, inbound.channelRoute?.routeId);
-      const deliveryProvider = dependencies.whatsappDeliveryMode === "outbox"
+      const useOutbox = dependencies.whatsappDeliveryMode === "outbox"
+        || (inbound.channelRoute?.tenantId === event.tenantId && await hasNeoSandboxBilling(db, event.tenantId));
+      const deliveryProvider = useOutbox
         ? createOutboxWhatsAppProvider(db, routeProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event), tenantId: event.tenantId })
         : routeProvider;
       const provider = inbound.channelAddress
@@ -663,7 +745,9 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
             urgencyAccess: Boolean(dependencies.homesUrgencyAccessEnabled),
           },
         });
-        const deliveryProvider = dependencies.whatsappDeliveryMode === "outbox"
+        const useOutbox = dependencies.whatsappDeliveryMode === "outbox"
+          || (event.payload.channelRoute.tenantId === event.tenantId && await hasNeoSandboxBilling(db, event.tenantId));
+        const deliveryProvider = useOutbox
           ? createOutboxWhatsAppProvider(db, routeProvider, {
             sourceEventId: event.id,
             aggregateId: event.conversationKey,
@@ -689,13 +773,14 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
           toPhoneNumber: event.payload.fromPhoneNumber,
           ...message,
         });
-        if (dependencies.whatsappDeliveryMode === "direct" && message.mediaUrl) await db.execute("UPDATE homes_media_dispatches SET status='accepted' WHERE tenant_id=$1 AND source_event_id=$2 AND status='prepared'", [event.tenantId, event.id]);
+        if (!useOutbox && message.mediaUrl) await db.execute("UPDATE homes_media_dispatches SET status='accepted' WHERE tenant_id=$1 AND source_event_id=$2 AND status='prepared'", [event.tenantId, event.id]);
         return { outcome: result.outcome, listingId: result.listingId, writes: result.writes };
       },
     },
     outbox: {
       whatsapp_send: async (_database, command) => {
         if ((command.payload as Partial<HomesMobileAuthDeliveryPayload>).kind === "homes_mobile_auth_v1") {
+          // Sign-in uses the platform's fixed Homes route and does not spend workspace message quota.
           if (!dependencies.homesMobileAuth) throw new Error("Homes mobile verification delivery is not configured.");
           return await deliverHomesMobileAuthCommand(db, command as OutboxCommand<HomesMobileAuthDeliveryPayload>, {
             ...dependencies.homesMobileAuth, provider: dependencies.whatsappProvidersByRouteId?.get(dependencies.homesMobileAuth.route?.routeId ?? ""),
@@ -705,9 +790,32 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         return await deliverWhatsAppOutboxCommand(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId), dependencies.identityHashSecret);
       },
       domain_notification: async (_database, command) => {
-        if (!dependencies.homesEnabled || !dependencies.homesMatchingEnabled) return;
         const typed = command as OutboxCommand<HomesDomainNotificationCommandPayload>;
-        return await deliverHomesDomainNotification(db, typed, whatsappProviderForRoute(dependencies, typed.payload.routeId), dependencies.uploadStorage, { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" }, { urgencyAccessEnabled: dependencies.homesUrgencyAccessEnabled });
+        const payload = typed.payload;
+        const matchAlert = payload.kind === undefined || payload.kind === "match_alert" ? payload : undefined;
+        if (matchAlert && typed.response === HOMES_MATCH_QUOTA_SETTLEMENT) {
+          return await settleHomesMatchAlertQuotaDenial(db, typed, matchAlert.alertId);
+        }
+        if (!dependencies.homesEnabled || !dependencies.homesMatchingEnabled) return;
+        const provider = whatsappProviderForRoute(dependencies, payload.routeId);
+        // Commit quota usage or denial outside the delivery transaction, even if it rolls back.
+        const requireAllowance = AsyncLocalStorage.bind(() => matchAlert
+          ? requireHomesMatchAlertAllowance(db, typed)
+          : requireWhatsAppMessageAllowance(db, typed));
+        try {
+          return await deliverHomesDomainNotification(db, typed, {
+            ...provider,
+            async sendMessage(message) {
+              await requireAllowance();
+              return await provider.sendMessage(message);
+            },
+          }, dependencies.uploadStorage, { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" }, { urgencyAccessEnabled: dependencies.homesUrgencyAccessEnabled });
+        } catch (error) {
+          if (error instanceof HomesMatchAlertQuotaDenied && matchAlert) {
+            return await settleHomesMatchAlertQuotaDenial(db, typed, matchAlert.alertId);
+          }
+          throw error;
+        }
       },
     },
   });

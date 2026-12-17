@@ -70,7 +70,7 @@ export class AmbiguousProviderError extends Error {
  * command returns to `pending` at `until`.
  */
 export class DeferredCommandError extends Error {
-  constructor(readonly until: string, message = "Command is not due yet.") {
+  constructor(readonly until: string, message = "Command is not due yet.", readonly response?: unknown) {
     super(message);
     this.name = "DeferredCommandError";
     if (!Number.isFinite(Date.parse(until))) throw new Error("Deferred commands need an ISO instant.");
@@ -415,15 +415,16 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
   });
 }
 
-export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand, until: string, now: string = new Date().toISOString()): Promise<OutboxCommand> {
+export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand, until: string, now: string = new Date().toISOString(), response?: unknown): Promise<OutboxCommand> {
   if (!Number.isFinite(Date.parse(until))) throw new Error("Deferred outbox commands need an ISO instant.");
   return await db.transaction(async (transaction) => {
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', next_attempt_at = $1,
        attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
-       lease_owner = NULL, lease_expires_at = NULL, error_type = NULL, error_message = NULL, updated_at = $2
+       lease_owner = NULL, lease_expires_at = NULL, error_type = NULL, error_message = NULL, updated_at = $2,
+       response_json = COALESCE($4, response_json)
        WHERE id = $3 AND status = 'processing'`,
-      [until, now, command.id],
+      [until, now, command.id, response === undefined ? null : canonicalJson(response)],
     );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimed for deferral.");
     const deferred = await getOutboxCommand(transaction, command.id);
@@ -482,7 +483,7 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
       await completeOutboxCommand(db, outbox.id, { ...(result ?? {}), now: options.now });
     } catch (error) {
       if (error instanceof DeferredCommandError) {
-        await deferOutboxCommand(db, outbox, error.until, options.now);
+        await deferOutboxCommand(db, outbox, error.until, options.now, error.response);
       } else {
         const failed = await failOutboxCommand(db, await getOutboxCommand(db, outbox.id), error, options.now);
         await handlers.afterOutboxFailure?.(failed, error);
@@ -517,11 +518,10 @@ async function runScheduledOutbox(
       const now = clock();
       if (!await renewScheduledClaim(transaction, command, now)) return;
       if (error instanceof DeferredCommandError) {
-        await deferOutboxCommand(transaction, command, error.until, now);
+        await deferOutboxCommand(transaction, command, error.until, now, error.response);
         return;
       }
-      const code = (error as { code?: string } | null)?.code;
-      const retryable = isTransient(error) || ["40001", "40P01", "55P03"].includes(code ?? "");
+      const retryable = isTransient(error) || isRetryablePostgresError(error);
       const failure = retryable ? new TransientProviderError("Scheduled work needs a retry.") : new Error("Scheduled work failed.");
       const failed = await failOutboxCommand(transaction, command, failure, now);
       await handler.recordFailure(transaction, failed, now);
@@ -784,6 +784,11 @@ function canonicalValue(value: unknown): unknown {
     .sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => [key, canonicalValue(item)]));
 }
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
+export function isRetryablePostgresError(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  return code === "40001" || code === "40P01" || code === "55P03";
+}
+
 function isTransient(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;

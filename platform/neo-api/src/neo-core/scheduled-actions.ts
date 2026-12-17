@@ -8,6 +8,7 @@ import type { NeoApplicationDefinition, NeoScheduledActionDefinition } from "./a
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { scheduledActionProblem } from "./scheduled-action-rules";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
+import { meterNeoSandboxOperation } from "./workspace-billing";
 
 const SCHEDULED_DOMAIN = "neo_core";
 const SCHEDULED_CONTRACT = "neo-scheduled-action-v1";
@@ -232,6 +233,8 @@ async function executeScheduledAction(
       ? instance.closes_at === action.anchor_at && instance.closes_at <= now
       : await countOccupiedRegistrations(db, action.workspace_id, action.instance_id) >= instance.effective_max_applications;
     if (!matches) return "condition_false";
+    const denial = await scheduledEntitlementDenial(db, action, now);
+    if (denial) return denial;
     const closed = await dependencies.closeProgramme(db, {
       workspaceId: action.workspace_id, instanceId: action.instance_id, actionId: action.id, command, now,
     });
@@ -266,12 +269,22 @@ async function executeScheduledAction(
   if (rate?.first && rate.count >= HANDOFFS_PER_WINDOW) {
     throw new DeferredCommandError(new Date(Date.parse(rate.first) + HANDOFF_WINDOW_MS).toISOString());
   }
+  const denial = await scheduledEntitlementDenial(db, action, now);
+  if (denial) return denial;
   await handoff(db, {
     workspaceId: action.workspace_id, instanceId: action.instance_id, submissionId: action.submission_id,
     capabilityKey: rule.action.capability, ruleKey: rule.key, idempotencyKey: command.idempotencyKey, now,
   });
   await db.execute("UPDATE neo_scheduled_actions SET handed_off_at = $1 WHERE workspace_id = $2 AND id = $3", [now, action.workspace_id, action.id]);
   return "handed_off";
+}
+
+async function scheduledEntitlementDenial(db: AppDatabase, action: ScheduleRow, now: string) {
+  const entitlement = await meterNeoSandboxOperation(db, {
+    workspaceId: action.workspace_id, source: "scheduled_action",
+    operationId: action.id, metric: "automation_runs", delta: 1,
+  }, () => new Date(now));
+  return entitlement?.allowed === false ? `billing_${entitlement.reason}` : undefined;
 }
 
 function notificationMatches(definition: NeoApplicationDefinition, rule: NeoScheduledActionDefinition, submission: SubmissionFacts): boolean {

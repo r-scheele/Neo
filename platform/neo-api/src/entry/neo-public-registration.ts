@@ -9,6 +9,7 @@ import {
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError, type NeoProgrammeSubmissionStatus } from "../neo-core/programme-runtime";
 import { NeoPublicAccessError } from "../neo-core/public-access";
+import { NeoBillingEntitlementError } from "../neo-core/workspace-billing";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import type { WebResponse } from "./web";
@@ -136,6 +137,9 @@ export async function neoPublicRegistrationResponse(
     const guard = csrf(path, credential) + hidden("revision", String(draft.revision));
     return page(200, draft.form.title, renderDraft(draft, path, guard));
   } catch (error) {
+    if (error instanceof NeoBillingEntitlementError) {
+      return page(409, "Registration temporarily unavailable", "<p role=\"alert\">Contact the programme organiser to submit your registration.</p>");
+    }
     if (error instanceof NeoFormValidationError) return page(400, "Check your answers", `<p role="alert">${escapeHtml(error.message)}</p>`);
     if (error instanceof NeoFormDraftError && error.code === "conflict") {
       return page(409, "Draft changed", "<p role=\"alert\">Open the latest draft and try again.</p>");
