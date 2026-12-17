@@ -30,7 +30,7 @@ export async function sweepNeoDocumentMessages(db: AppDatabase, input: { now: st
       const purpose = `document_${reminder.purpose}`;
       const capabilities = await tx.query<{ capability_key: string }>(
         `SELECT DISTINCT capability_key FROM neo_application_message_templates
-         WHERE workspace_id = $1 AND version_id = $2 AND purpose = $3 ORDER BY capability_key LIMIT 2`,
+         WHERE workspace_id = $1 AND version_id = $2 AND purpose = $3 AND variant = '' ORDER BY capability_key LIMIT 2`,
         [reminder.workspaceId, reminder.versionId, purpose],
       );
       if (capabilities.length !== 1) return false;

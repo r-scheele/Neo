@@ -10,7 +10,8 @@ import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
-import { neoApplicationMessagingQueue } from "../neo-core/application-messaging";
+import { neoApplicationMessagingQueue, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
+import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campaigns";
 import { purgeExpiredNeoDocuments } from "../neo-core/document-collection";
 import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../neo-core/programme-message-sources";
 import { randomUUID } from "node:crypto";
@@ -82,7 +83,7 @@ const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const REGISTRATION_RATE_LIMIT = { max: 60, name: "registration", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
   const env = input.env ?? readEnv();
   const whatsappChannelRoutes = whatsappRouteDirectoryFromEnv(env);
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
@@ -190,8 +191,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     refund: providerCertificationGate(env, certificationTargets.refund),
   }, betaPolicy);
   const ninVerificationProvider = createCertifiedNinProvider(db, rawNinVerificationProvider, providerCertificationGate(env, certificationTargets.identity), betaPolicy);
+  const campaignAdapters = env.APP_ENV === "local" || env.APP_ENV === "test"
+    ? new Map(input.neoCampaignMockAdapters) : undefined;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
-    domainQueueRegistrations: [neoApplicationMessagingQueue(undefined, isNeoProgrammeMessageSourceEligible)],
+    domainQueueRegistrations: [neoApplicationMessagingQueue(undefined, isNeoProgrammeMessageSourceEligible, campaignAdapters)],
     whatsappProvider,
     paymentProvider,
     logisticsProvider,
@@ -247,6 +250,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
   let lastNeoDocumentCleanup = 0;
+  let lastNeoCampaignSweep = 0;
   let lastWorkflowDeadlineSweep = 0;
   const runWorker = async () => {
     if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
@@ -270,6 +274,12 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         lastWorkflowDeadlineSweep = Date.now();
         await sweepNeoWorkflowDeadlines(db).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo workflow deadline sweep failed", error instanceof Error ? error.name : "UnknownError");
+        });
+      }
+      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoCampaignSweep >= 1_000) {
+        lastNeoCampaignSweep = Date.now();
+        await sweepNeoCommunicationCampaigns(db, { now: new Date().toISOString() }, campaignAdapters).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", error instanceof Error ? error.name : "UnknownError");
         });
       }
       for (let index = 0; index < 50 && !shuttingDown; index += 1) {

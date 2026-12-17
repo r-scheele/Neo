@@ -664,7 +664,7 @@ export async function resolveOutboxReconciliation(
       `SELECT 1 FROM neo_application_messages message
        JOIN neo_application_message_delivery_events delivery ON delivery.workspace_id = message.workspace_id AND delivery.message_id = message.id
        WHERE message.workspace_id = $1 AND message.outbox_id = $2 AND message.id = $3 AND message.status = 'failed'
-         AND message.provider_reference = $4 AND delivery.provider_reference = $4 AND delivery.route_key = $5 AND delivery.status = 'failed'`,
+         AND message.provider_reference = $4 AND delivery.provider_reference = $4 AND delivery.route_key = $5 AND delivery.status IN ('failed', 'bounced')`,
       [before.tenantId, before.id, before.actionId, reportedReference, before.provider],
     )) throw new Error("Programme message failure requires a verified delivery receipt.");
   }
