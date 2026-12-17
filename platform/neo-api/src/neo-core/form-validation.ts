@@ -23,7 +23,7 @@ type FormSection = {
   fields: NeoFieldDefinition[];
 };
 
-export type NeoVerifiedFormUpload = { name: string; mimeType: string; sizeBytes: number };
+export type NeoVerifiedFormUpload = { name: string; mimeType: string; sizeBytes: number; fieldKey?: string };
 type AnswerRow = Record<string, unknown>;
 
 export function projectNeoForm(definition: unknown, formKey: string) {
@@ -102,8 +102,10 @@ export function validateNeoFormAnswers(input: {
         if (field.calculateSumOf) throw new NeoFormValidationError(`${path}.${key}`, "This value is calculated from the form answers.");
         if (field.type === "file_upload" && value !== undefined && value !== null) {
           const upload = typeof value === "string" ? input.verifiedUploads?.get(value) : undefined;
-          if (!upload) throw new NeoFormValidationError(`${path}.${key}`, "Provide a verified upload for this submission.");
-          prepared[key] = upload;
+          if (!upload || (upload.fieldKey !== undefined && upload.fieldKey !== key)) {
+            throw new NeoFormValidationError(`${path}.${key}`, "Provide a verified upload for this question.");
+          }
+          prepared[key] = { name: upload.name, mimeType: upload.mimeType, sizeBytes: upload.sizeBytes };
           uploadIds.set(key, value as string);
         } else prepared[key] = value;
       }
@@ -144,7 +146,7 @@ export function validateNeoFormAnswers(input: {
         if (cached !== undefined) return cached;
         const condition = field.visibleWhen;
         const source = condition && fields.get(condition.field);
-        const result = !condition || Boolean(source && visible(source) && conditionPasses(condition, values.get(source.key)));
+        const result = !condition || Boolean(source && visible(source) && neoFieldConditionPasses(condition, values.get(source.key)));
         visibility.set(field.key, result);
         return result;
       };
@@ -176,7 +178,7 @@ export function validateNeoFormAnswers(input: {
   return answers;
 }
 
-function conditionPasses(condition: NeoFieldCondition, value: unknown): boolean {
+export function neoFieldConditionPasses(condition: NeoFieldCondition, value: unknown): boolean {
   if (value === undefined) return false;
   if (condition.op === "exists") return true;
   if (condition.op === "gt" || condition.op === "lt") {

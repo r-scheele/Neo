@@ -116,7 +116,7 @@ export function assertNeoCoreTenantPayload(value: unknown, context: NeoCoreTenan
   visit(value, 0);
 }
 
-export function tenantScopedStorageKey(context: NeoCoreTenantContext, objectName: string): string {
+export function tenantScopedStorageKey(context: Pick<NeoCoreTenantContext, "tenantId">, objectName: string): string {
   if (typeof objectName !== "string") throw new NeoTenantIsolationError("invalid_input", "Storage object name is required.");
   const trimmed = objectName.trim();
   if (!trimmed || trimmed.length > 240 || trimmed.startsWith("/") || trimmed.includes("\\") || /[\u0000-\u001f\u007f]/.test(trimmed)) {
@@ -129,7 +129,7 @@ export function tenantScopedStorageKey(context: NeoCoreTenantContext, objectName
   return `neo-core/${context.tenantId}/${trimmed}`;
 }
 
-export function assertNeoCoreTenantStorageKey(context: NeoCoreTenantContext, key: string): string {
+export function assertNeoCoreTenantStorageKey(context: Pick<NeoCoreTenantContext, "tenantId">, key: string): string {
   if (typeof key !== "string" || !key.startsWith(`neo-core/${context.tenantId}/`)) {
     throw new NeoTenantIsolationError("tenant_mismatch", "Storage key does not belong to the resolved workspace.");
   }

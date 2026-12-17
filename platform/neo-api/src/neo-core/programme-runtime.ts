@@ -13,6 +13,7 @@ import {
   type NeoTenantIsolationErrorCode,
 } from "./tenant-isolation";
 import { resolveNeoPublicAccessToken } from "./public-access";
+import { refreshNeoMissingDocumentReminders } from "./document-collection";
 import { scheduledActionProblem } from "./scheduled-action-rules";
 import { auditUnsupportedNeoScheduleRules, cancelNeoScheduledActions, countOccupiedRegistrations, recordNeoScheduleEvent } from "./scheduled-actions";
 import { cancelPendingApprovalRuns, loadLatestApprovalRun, startApprovalRun } from "./workflow-store";
@@ -451,6 +452,7 @@ async function updateSubmissionDraft(db: AppDatabase, context: ProgrammeSubmissi
     }
     const before = mapSubmissionRow(row);
     await transaction.execute("UPDATE neo_programme_submissions SET answers_json = $1, updated_at = $2 WHERE workspace_id = $3 AND id = $4", [answersJson, now, context.workspaceId, submissionId]);
+    await refreshNeoMissingDocumentReminders(transaction, { workspaceId: context.workspaceId, instanceId: instance.id, submissionId }, now);
     const updated = mapSubmissionRow(await loadSubmissionRow(transaction, context.workspaceId, submissionId));
     await auditSubmission(transaction, context, {
       action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.submissionUpdated,
