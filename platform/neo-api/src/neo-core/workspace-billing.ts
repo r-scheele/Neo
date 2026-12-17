@@ -21,6 +21,7 @@ type Subscription = {
 };
 type UsageInput = { workspaceId: string; source: string; operationId: string; metric: Metric; delta: number };
 type BillingActor = { workspaceId: string; actorUserId: string };
+type BillingWorkspace = { environment: string; status: string };
 type Invoice = { id: string; plan_version_id: string; amount_minor_units: number; currency: string; period_starts_at: Date | string; period_ends_at: Date | string };
 type InvoiceDisposition = "matched" | "mismatch" | "duplicate_payment";
 export type NeoSandboxBillingAdapter = {
@@ -44,6 +45,13 @@ export class NeoBillingError extends Error {
   }
 }
 
+export class NeoBillingEntitlementError extends Error {
+  constructor(public readonly reason: Extract<BillingAccess, { allowed: false }>["reason"]) {
+    super("The workspace plan does not allow this operation.");
+    this.name = "NeoBillingEntitlementError";
+  }
+}
+
 export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: () => Date; sandbox?: NeoSandboxBillingAdapter } = {}) {
   const clock = options.clock ?? (() => new Date());
   return {
@@ -64,7 +72,8 @@ export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: ()
         const now = clock();
         const current = await readSubscription(tx, input.workspaceId);
         const next = nextSubscription(input.workspaceId, current, transition, now);
-        if (!current || current.plan_version_id !== next.plan_version_id) {
+        if (!current || current.plan_version_id !== next.plan_version_id
+          || transition.kind === "activate") {
           const plan = await tx.queryOne("SELECT id FROM neo_billing_plan_versions WHERE id = $1 AND enabled FOR SHARE", [next.plan_version_id]);
           if (!plan) throw new NeoBillingError("invalid_input", "The selected plan is unavailable.");
         }
@@ -203,45 +212,69 @@ export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: ()
       validateUsage(metric, units);
       return await billingTransaction(db, workspaceId, async (tx) => {
         await lockBillingWorkspace(tx, workspaceId);
-        return (await evaluate(tx, workspaceId, metric, units, clock())).access;
+        return await evaluate(tx, workspaceId, await readSubscription(tx, workspaceId), metric, units, clock());
       });
     },
     async meter(input: UsageInput): Promise<BillingAccess> {
-      validateUsage(input.metric, input.delta);
-      if (!SOURCE.test(input.source) || !KEY.test(input.operationId)) throw new NeoBillingError("invalid_input", "Supply a stable meter source and operation.");
-      return await billingTransaction(db, input.workspaceId, async (tx) => {
-        await lockBillingWorkspace(tx, input.workspaceId);
-        const replay = await tx.queryOne<{ metric: Metric; delta: number; used_after: number; allowance: number }>(
-          `SELECT metric, delta, used_after, allowance FROM neo_billing_usage_events
-           WHERE workspace_id = $1 AND source = $2 AND operation_id = $3`,
-          [input.workspaceId, input.source, input.operationId],
-        );
-        if (replay) {
-          if (replay.metric !== input.metric || replay.delta !== input.delta) {
-            throw new NeoBillingError("conflict", "The operation already recorded different usage.");
-          }
-          return { allowed: true, used: replay.used_after, limit: replay.allowance, replay: true };
-        }
-        const now = clock();
-        const { access, subscription } = await evaluate(tx, input.workspaceId, input.metric, input.delta, now);
-        if (!access.allowed) return access;
-        const usedAfter = access.used + input.delta;
-        await tx.execute(
-          `INSERT INTO neo_billing_usage_events
-             (workspace_id, source, operation_id, metric, delta, used_after, allowance, plan_version_id, period_starts_at, recorded_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-          [input.workspaceId, input.source, input.operationId, input.metric, input.delta, usedAfter, access.limit,
-            subscription?.plan_version_id ?? null, isCapacity(input.metric) ? null : subscription?.period_starts_at, now.toISOString()],
-        );
-        await recordNeoWorkspaceAuditEvent(tx, {
-          workspaceId: input.workspaceId, actor: { type: "system" }, action: "neo.billing.usage_recorded",
-          subjectType: "neo_workspace_subscription", subjectId: input.workspaceId, now: now.toISOString(),
-          metadata: { metric: input.metric, delta: input.delta, usedAfter },
-        });
-        return { allowed: true, used: usedAfter, limit: access.limit, replay: false };
-      });
+      return (await recordUsage(db, input, clock))!;
     },
   };
+}
+
+export async function hasNeoSandboxBilling(db: AppDatabase, workspaceId: string): Promise<boolean> {
+  return Boolean(await db.queryOne(
+    `SELECT 1 FROM neo_workspaces w JOIN neo_workspace_subscriptions s ON s.workspace_id = w.id
+     WHERE w.id = $1 AND w.environment IN ('local', 'test')`,
+    [workspaceId],
+  ));
+}
+
+export function meterNeoSandboxOperation(db: AppDatabase, input: UsageInput, clock = () => new Date()) {
+  return recordUsage(db, input, clock, true);
+}
+
+async function recordUsage(db: AppDatabase, input: UsageInput, clock: () => Date, sandboxOnly = false): Promise<BillingAccess | undefined> {
+  validateUsage(input.metric, input.delta);
+  if (!SOURCE.test(input.source) || !KEY.test(input.operationId)) throw new NeoBillingError("invalid_input", "Supply a stable meter source and operation.");
+  return await billingTransaction(db, input.workspaceId, async (tx) => {
+    const workspace = sandboxOnly
+      ? await lockBillingWorkspace(tx, input.workspaceId, true)
+      : await lockBillingWorkspace(tx, input.workspaceId);
+    if (!workspace) return undefined;
+    const subscription = await readSubscription(tx, input.workspaceId);
+    if (sandboxOnly) {
+      if (!subscription) return undefined;
+      requireActiveBillingWorkspace(workspace);
+    }
+    const replay = await tx.queryOne<{ metric: Metric; delta: number; used_after: number; allowance: number }>(
+      `SELECT metric, delta, used_after, allowance FROM neo_billing_usage_events
+       WHERE workspace_id = $1 AND source = $2 AND operation_id = $3`,
+      [input.workspaceId, input.source, input.operationId],
+    );
+    if (replay) {
+      if (replay.metric !== input.metric || replay.delta !== input.delta) {
+        throw new NeoBillingError("conflict", "The operation already recorded different usage.");
+      }
+      return { allowed: true, used: replay.used_after, limit: replay.allowance, replay: true };
+    }
+    const now = clock();
+    const access = await evaluate(tx, input.workspaceId, subscription, input.metric, input.delta, now);
+    if (!access.allowed) return access;
+    const usedAfter = access.used + input.delta;
+    await tx.execute(
+      `INSERT INTO neo_billing_usage_events
+         (workspace_id, source, operation_id, metric, delta, used_after, allowance, plan_version_id, period_starts_at, recorded_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [input.workspaceId, input.source, input.operationId, input.metric, input.delta, usedAfter, access.limit,
+        subscription?.plan_version_id ?? null, isCapacity(input.metric) ? null : subscription?.period_starts_at, now.toISOString()],
+    );
+    await recordNeoWorkspaceAuditEvent(tx, {
+      workspaceId: input.workspaceId, actor: { type: "system" }, action: "neo.billing.usage_recorded",
+      subjectType: "neo_workspace_subscription", subjectId: input.workspaceId, now: now.toISOString(),
+      metadata: { metric: input.metric, delta: input.delta, usedAfter },
+    });
+    return { allowed: true, used: usedAfter, limit: access.limit, replay: false };
+  });
 }
 
 function normalizeTransition(input: Transition): Transition {
@@ -339,13 +372,27 @@ async function lockSandboxBilling(db: AppDatabase, input: BillingActor) {
   if (environment !== "test" && environment !== "local") throw new NeoBillingError("forbidden", "Sandbox billing is unavailable in this workspace.");
 }
 
-async function lockBillingWorkspace(db: AppDatabase, workspaceId: string) {
-  await db.queryOne("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`neo-billing-workspace:${workspaceId}`]);
+function lockBillingWorkspace(db: AppDatabase, workspaceId: string): Promise<BillingWorkspace>;
+function lockBillingWorkspace(db: AppDatabase, workspaceId: string, sandboxOnly: true): Promise<BillingWorkspace | undefined>;
+async function lockBillingWorkspace(db: AppDatabase, workspaceId: string, sandboxOnly = false): Promise<BillingWorkspace | undefined> {
   const workspace = await db.queryOne<{ environment: string }>(
-    "SELECT environment FROM neo_workspaces WHERE id = $1 AND status = 'active' FOR SHARE", [workspaceId],
+    `SELECT environment FROM neo_workspaces WHERE id = $1
+     AND (NOT $2::boolean OR environment IN ('local', 'test')) FOR KEY SHARE`, [workspaceId, sandboxOnly],
   );
-  if (!workspace) throw new NeoBillingError("forbidden", "The billing workspace is unavailable.");
-  return workspace;
+  if (!workspace) {
+    if (sandboxOnly) return undefined;
+    throw new NeoBillingError("forbidden", "The billing workspace is unavailable.");
+  }
+  // Read status under the audit lock so callers that already wrote audit and workspace archival can finish in order.
+  await db.execute("SELECT pg_advisory_xact_lock(hashtext($1))", [`neo-workspace-audit:${workspaceId}`]);
+  const status = (await db.queryOne<{ status: string }>("SELECT status FROM neo_workspaces WHERE id = $1", [workspaceId]))!.status;
+  const lockedWorkspace = { ...workspace, status };
+  if (!sandboxOnly) requireActiveBillingWorkspace(lockedWorkspace);
+  return lockedWorkspace;
+}
+
+function requireActiveBillingWorkspace(workspace: BillingWorkspace) {
+  if (workspace.status !== "active") throw new NeoBillingError("forbidden", "The billing workspace is unavailable.");
 }
 
 function billingTransaction<T>(db: AppDatabase, workspaceId: string, action: (transaction: AppDatabase) => Promise<T>) {
@@ -420,8 +467,7 @@ function isCapacity(metric: Metric) {
   return metric === "storage_bytes" || metric === "team_seats";
 }
 
-async function evaluate(db: AppDatabase, workspaceId: string, metric: Metric, delta: number, at: Date) {
-  const subscription = await readSubscription(db, workspaceId);
+async function evaluate(db: AppDatabase, workspaceId: string, subscription: Subscription | undefined, metric: Metric, delta: number, at: Date): Promise<BillingAccess> {
   const { used } = (await db.queryOne<{ used: number }>(
     `SELECT COALESCE(SUM(delta),0)::bigint AS used FROM neo_billing_usage_events
      WHERE workspace_id = $1 AND metric = $2 AND ($3::boolean OR period_starts_at = $4)`,
@@ -443,5 +489,5 @@ async function evaluate(db: AppDatabase, workspaceId: string, metric: Metric, de
   } else {
     access = delta <= limit - used ? { allowed: true, used, limit } : { allowed: false, reason: "limit_reached", used, limit };
   }
-  return { access, subscription };
+  return access;
 }

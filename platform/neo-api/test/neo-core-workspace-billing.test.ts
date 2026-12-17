@@ -66,8 +66,13 @@ test("sandbox subscription changes and metering share the workspace boundary and
     assert.deepEqual(await billing.meter({ ...use("store", 5), metric: "storage_bytes" }), { allowed: true, used: 5, limit: 5, replay: false });
     await db.execute("UPDATE neo_billing_plan_versions SET enabled = FALSE WHERE id = 'demo-v1'");
     await assert.rejects(db.execute("UPDATE neo_billing_plan_versions SET limits = '{}' WHERE id = 'demo-v1'"), { code: "23514" });
+    const samePlanActivation = { ...ownerContext, operationId: "convert-on-disabled-terms", transition: { kind: "activate", planVersionId: "demo-v1", period } } as const;
+    await assert.rejects(billing.change(samePlanActivation), { code: "invalid_input" });
+    assert.equal((await billing.readStatement(workspace.id, owner.id))?.active, true);
     current = new Date(trial.trialEndsAt);
     assert.equal((await billing.check(workspace.id, "messages")).allowed, false);
+    await assert.rejects(billing.change(samePlanActivation), { code: "invalid_input" });
+    assert.equal((await billing.readStatement(workspace.id, owner.id))?.status, "trial");
     await billing.change({ ...ownerContext, operationId: "convert", transition: { kind: "activate", planVersionId: "demo-v2", period } });
     assert.deepEqual(await billing.check(workspace.id, "messages"), { allowed: true, used: 2, limit: 4 });
     await assert.rejects(db.transaction(async () => {
@@ -148,15 +153,24 @@ test("sandbox subscription changes and metering share the workspace boundary and
       return { pendingAuditMeter };
     });
     assert.equal((await pendingAuditMeter).allowed, true);
+    await db.execute("UPDATE neo_billing_plan_versions SET enabled = FALSE WHERE id = 'demo-v2'");
     await billing.change({ ...ownerContext, operationId: "cancel-plan", transition: { kind: "cancel" } });
+    assert.equal((await billing.readStatement(workspace.id, owner.id))?.active, true);
+    assert.equal((await billing.check(workspace.id, "messages")).allowed, true);
     current = new Date(nextPeriod.endsAt);
     assert.equal((await billing.readStatement(workspace.id, owner.id))?.status, "cancelled");
     assert.deepEqual(await billing.meter({ ...use("release", -5), metric: "storage_bytes" }),
       { allowed: true, used: 0, limit: 10, replay: false });
-    const reactivated = await billing.change({
-      ...ownerContext, operationId: "reactivate", transition: { kind: "activate", planVersionId: "demo-v2",
+    const activation = { ...ownerContext, operationId: "reactivate",
+      transition: { kind: "activate", planVersionId: "demo-v2",
         period: { startsAt: nextPeriod.endsAt, endsAt: "2030-04-01T00:00:00.000Z" } },
-    });
+    } as const;
+    await assert.rejects(billing.change(activation), { code: "invalid_input" });
+    await billing.change({ ...ownerContext, operationId: "confirm-cancelled", transition: { kind: "cancel" } });
+    await assert.rejects(billing.change(activation), { code: "invalid_input" });
+    assert.equal((await billing.readStatement(workspace.id, owner.id))?.status, "cancelled");
+    await db.execute("UPDATE neo_billing_plan_versions SET enabled = TRUE WHERE id = 'demo-v2'");
+    const reactivated = await billing.change(activation);
     assert.equal(reactivated.subscription.active, true);
     await assert.rejects(db.execute("DELETE FROM neo_billing_usage_events WHERE workspace_id = $1", [workspace.id]), { code: "23514" });
     for (const table of ["neo_billing_usage_events", "neo_billing_invoice_receipts"]) {
