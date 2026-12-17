@@ -187,6 +187,27 @@ test("signed slot allocations drive exact instalment reminders and the verified 
     await step();
     await step();
     assert.deepEqual(await messages(), ["Payment verified"]);
+
+    // An older payment without a slot freezes reminders, including a message already queued.
+    for (const queued of [true, false]) {
+      const legacy = await createProgrammeSubmission(db, { ...programme, kind: "application", now });
+      const identity = { ...programme, submissionId: legacy.id };
+      await inviteNeoMessageRecipient(db, { ...identity, recipientUserId: recipient.id });
+      await bindNeoMessageRecipient(db, { ...identity, actorUserId: recipient.id });
+      await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: legacy.id, to: "submitted", now });
+      if (queued) {
+        assert.deepEqual((await runDurableWorkerOnce(db, worker, { now })).outbox?.response, { outcome: "handed_off" });
+      }
+      await recordProgrammePaymentEvent(db, {
+        ...identity, providerEventKey: `legacy-${legacy.id}`, status: "verified", amountMinorUnits: 1, currency: "NGN", now,
+      });
+      const plan = await getNeoProgrammePaymentPlan(db, identity);
+      assert.equal(plan.hasUnlinkedEvidence, true);
+      assert.ok(plan.slots.every(slot => slot.reminders.length === 0));
+      assert.deepEqual((await runDurableWorkerOnce(db, worker, { now })).outbox?.response,
+        { outcome: queued ? "suppressed" : "payment_reconciliation_required" });
+      assert.deepEqual(await messages(), ["Payment verified"]);
+    }
     assert.equal((await runDurableWorkerOnce(db, worker, { now })).outbox, undefined);
   } finally {
     await db.close();

@@ -6,7 +6,7 @@ import {
 } from "../shared/durable-queue";
 import type { NeoApplicationDefinition, NeoScheduledActionDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
-import { netPaymentForSlot, readPaymentSlotBalances } from "./programme-payment-balances";
+import { hasUnlinkedPaymentEvidence, netPaymentForSlot, readPaymentSlotBalances } from "./programme-payment-balances";
 import { scheduledActionProblem } from "./scheduled-action-rules";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
@@ -353,23 +353,12 @@ function ownProperty(source: unknown, key: string): unknown {
 
 async function instalmentReminderBlock(db: AppDatabase, definition: NeoApplicationDefinition, rule: NeoScheduledActionDefinition, action: ScheduleRow) {
   const ruleKey = rule.trigger.paymentRuleKey!;
-  const instalments = scheduledInstalments(definition, ruleKey);
-  const position = instalments.findIndex(({ key }) => key === action.instalment_key);
-  if (position < 0) throw new Error("Scheduled instalment is unavailable.");
-  const balances = await readPaymentSlotBalances(db, [action.workspace_id, action.instance_id, action.submission_id!]);
-  if (balances.length) {
-    const instalment = instalments[position]!;
-    return netPaymentForSlot(balances, { ruleKey, instalmentKey: instalment.key }) >= instalment.amountMinorUnits ? "instalment_paid" : undefined;
-  }
-  const totalDue = instalments.slice(0, position + 1).reduce((total, instalment) => total + instalment.amountMinorUnits, 0);
-  const evidence = await db.queryOne<{ total: number }>(
-    `SELECT COALESCE(SUM(amount_minor_units), 0) AS total FROM neo_programme_payment_events
-     WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3 AND status = 'verified' AND currency = $4`,
-    [action.workspace_id, action.instance_id, action.submission_id, definition.payments.currency],
-  );
-  const unlinked = evidence?.total ?? 0;
-  if (unlinked > 0 && definition.payments.rules.length > 1) return "payment_reconciliation_required";
-  return unlinked >= totalDue ? "instalment_paid" : undefined;
+  const instalment = scheduledInstalments(definition, ruleKey).find(({ key }) => key === action.instalment_key);
+  if (!instalment) throw new Error("Scheduled instalment is unavailable.");
+  const scope = [action.workspace_id, action.instance_id, action.submission_id!];
+  if (await hasUnlinkedPaymentEvidence(db, scope)) return "payment_reconciliation_required";
+  const balances = await readPaymentSlotBalances(db, scope);
+  return netPaymentForSlot(balances, { ruleKey, instalmentKey: instalment.key }) >= instalment.amountMinorUnits ? "instalment_paid" : undefined;
 }
 
 function scheduledInstalments(definition: NeoApplicationDefinition, ruleKey: string | undefined) {
