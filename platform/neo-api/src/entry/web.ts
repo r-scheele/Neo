@@ -3,6 +3,9 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { neoProgrammePageResponse } from "./neo-programme-pages";
+import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
+import type { NeoDocumentInspection } from "../neo-core/document-collection";
 
 import {
   adminDisputeCentrePage,
@@ -192,6 +195,7 @@ type WebRequestContext = {
   contentType?: string;
   cookie?: string;
   uploadStorage?: UploadStorage;
+  inspectNeoDocument?: NeoDocumentInspection;
   identityProvider?: IdentityProvider;
   payoutProvider?: PayoutProvider;
   paymentProvider?: import("../shared/payments").PaymentProvider;
@@ -441,12 +445,21 @@ export async function webResponseForRequest(
   rawBody?: WebRequestBody,
   request?: WebRequestContext,
 ): Promise<WebResponse | undefined> {
+  const url = new URL(requestUrl ?? "/", applicationUrl(env));
+  const registration = isNeoPublicRegistrationPath(url.pathname);
   if (method !== "GET" && method !== "POST") {
-    return undefined;
+    return registration
+      ? { status: 405, contentType: "text/plain; charset=utf-8", body: "Method not allowed.", headers: { Allow: "GET, POST" } }
+      : undefined;
   }
 
-  const url = new URL(requestUrl ?? "/", applicationUrl(env));
   const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  if (registration) {
+    return await neoPublicRegistrationResponse(db, env, method, parts, url.searchParams, {
+      body: rawBody, cookie: request?.cookie, contentType: request?.contentType,
+      storage: request?.uploadStorage, inspect: request?.inspectNeoDocument,
+    });
+  }
   const textBody = bodyText(rawBody);
   const brandHosts = neoBrandHostnames(env);
   const requestHostname = request?.hostname ?? url.hostname;
@@ -520,7 +533,12 @@ export async function webResponseForRequest(
     return adminWebResponse(db, env, method, parts, url, textBody, request);
   }
 
+  if (parts[0] === "workspace" && (parts.length === 1 || parts[1] === "programmes")) {
+    return await neoProgrammePageResponse(db, method, parts, url.searchParams, request?.cookie, env.AUTH_SESSION_SECRET);
+  }
+
   if (parts[0] === "seller") {
+    if (parts[1] === "programmes") return await neoProgrammePageResponse(db, method, parts, url.searchParams, request?.cookie, env.AUTH_SESSION_SECRET);
     return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType, request?.sellerCatalogImportProvider);
   }
 
