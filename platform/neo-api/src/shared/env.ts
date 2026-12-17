@@ -73,6 +73,7 @@ export type RuntimeEnv = {
   MOCK_IDENTITY_PROVIDER: boolean;
   MOCK_NIN_PROVIDER?: boolean;
   MOCK_UPLOAD_PROVIDER: boolean;
+  NEO_DOCUMENT_SCANNER_PATH?: string;
   UPLOAD_PROVIDER?: string;
   PAYMENT_PROVIDER?: string;
   IDENTITY_PROVIDER?: string;
@@ -145,6 +146,7 @@ const BOOLEAN_FIELDS = [
 type BooleanField = (typeof BOOLEAN_FIELDS)[number];
 
 const OPTIONAL_STRING_FIELDS = [
+  "NEO_DOCUMENT_SCANNER_PATH",
   "UPLOAD_PROVIDER",
   "APPLICATION_RELEASE",
   "APPLICATION_COMMIT",
