@@ -58,6 +58,7 @@ import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCa
 import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
 import { webResponseForRequest } from "./web";
+import { createNeoRegistrationQueue, NEO_REGISTRATION_DOMAIN, parseNeoRegistrationProgrammes } from "../../../../whatsapp/neo-registration/src/registration";
 import { isNeoPublicRegistrationPath } from "./neo-public-registration";
 import { processBuyerCheckoutFlowRequest, BuyerCheckoutFlowError } from "../../../../whatsapp/neo-commerce/src/buyer-checkout-flow";
 import {
@@ -144,6 +145,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       ),
     ];
   }));
+  const registrationProgrammes = parseNeoRegistrationProgrammes(env.NEO_WHATSAPP_REGISTRATION);
+  const registrationRoutes = [...whatsappRoutesById.values()].filter((route) => route.enabled && route.domain === NEO_REGISTRATION_DOMAIN);
+  if (registrationProgrammes.some((programme) => !registrationRoutes.some((route) => route.routeId === programme.routeId))) {
+    throw new Error("WhatsApp registration programme needs an enabled registration route.");
+  }
+  const registrationQueue = registrationRoutes.length ? createNeoRegistrationQueue({
+    programmes: registrationProgrammes, routes: whatsappRoutesById, providers: whatsappProvidersByRouteId,
+    secret: env.AUTH_SESSION_SECRET ?? "", origin: applicationUrl(env),
+  }) : undefined;
   const homesRoute = whatsappRoutesById.get(HOMES_MOBILE_DEFAULT_ROUTE_ID);
   const homesWhatsAppProvider = homesRoute?.enabled && homesRoute.domain === "homes"
     && homesRoute.tenantId === HOMES_MOBILE_DEFAULT_TENANT_ID && homesRoute.environment === env.APP_ENV
@@ -191,7 +201,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   }, betaPolicy);
   const ninVerificationProvider = createCertifiedNinProvider(db, rawNinVerificationProvider, providerCertificationGate(env, certificationTargets.identity), betaPolicy);
   const workerHandlers = createRuntimeWorkerHandlers(db, {
-    domainQueueRegistrations: [neoApplicationMessagingQueue(undefined, isNeoProgrammeMessageSourceEligible)],
+    domainQueueRegistrations: [
+      neoApplicationMessagingQueue(undefined, isNeoProgrammeMessageSourceEligible),
+      ...(registrationQueue ? [registrationQueue] : []),
+    ],
     whatsappProvider,
     paymentProvider,
     logisticsProvider,
@@ -461,6 +474,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             signature,
             traceId: requestId,
             channelRoutes: whatsappChannelRoutes,
+            registrationProgrammes,
             environment: env.APP_ENV,
             closedBeta: betaPolicy,
             prepareSensitiveEvent: async (event) => {

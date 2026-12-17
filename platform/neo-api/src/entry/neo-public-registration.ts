@@ -13,6 +13,8 @@ import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import type { WebResponse } from "./web";
 
+import { enqueueNeoRegistrationConfirmation, exchangeNeoWhatsAppRegistration } from "../../../../whatsapp/neo-registration/src/registration";
+
 type Draft = Awaited<ReturnType<typeof recoverNeoFormDraft>>;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
@@ -100,6 +102,13 @@ export async function neoPublicRegistrationResponse(
         throw error;
       }
     }
+    if (operation === "whatsapp" && parts.length === 6 && method === "GET") {
+      const access = await exchangeNeoWhatsAppRegistration(db, scope, query.get("handoff") ?? "", secret);
+      if (!access) return unavailable();
+      const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: access.statusToken });
+      const draft = await editableDraft(access.formToken, status.status);
+      return redirect(path, `${draft ? access.formToken : "-"}.${access.statusToken}`);
+    }
     if (operation === "resume" && parts.length === 6 && method === "GET") {
       const formToken = query.get("form");
       const statusToken = query.get("status") ?? "";
@@ -118,7 +127,10 @@ export async function neoPublicRegistrationResponse(
       const expectedRevision = Number(form.get("revision"));
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) return page(400, "Registration", "<p>Open the latest revision and try again.</p>");
       if (form.get("action") === "submit") {
-        await submitPublicNeoFormDraft(db, { ...scope, token: formToken, expectedRevision });
+        await db.transaction(async (tx) => {
+          await submitPublicNeoFormDraft(tx, { ...scope, token: formToken, expectedRevision });
+          await enqueueNeoRegistrationConfirmation(tx, scope);
+        });
       } else if (form.get("action") === "save" && (status.status === "draft" || status.status === "changes_requested")) {
         const draft = await recoverNeoFormDraft(db, { ...scope, token: formToken });
         await savePublicNeoFormDraft(db, { ...scope, token: formToken, expectedRevision, answers: submittedAnswers(draft, form) });
