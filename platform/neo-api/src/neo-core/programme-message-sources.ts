@@ -3,10 +3,11 @@ import { handoffNeoApplicationMessages, type NeoMessageSourceEligibility } from 
 import { getEligibleNeoDocumentReminder, handoffNeoDocumentReminder, listDueNeoDocumentReminders } from "./document-collection";
 import { isNeoScheduledMessageEligible, type NeoScheduledMessageHandoff } from "./scheduled-actions";
 
-export async function handoffNeoScheduledMessage(db: AppDatabase, action: NeoScheduledMessageHandoff): Promise<boolean> {
+export async function handoffNeoScheduledMessage(db: AppDatabase, action: NeoScheduledMessageHandoff, allowQueue: () => Promise<boolean>): Promise<boolean> {
   const messages = await handoffNeoApplicationMessages(db, {
     workspaceId: action.workspaceId, instanceId: action.instanceId, submissionId: action.submissionId,
     capabilityKey: action.capabilityKey, purpose: action.ruleKey,
+    allowQueue,
     source: { kind: "schedule", id: action.actionId, versionId: action.versionId },
   });
   return messages.length > 0;

@@ -9,6 +9,7 @@ import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { hasUnlinkedPaymentEvidence, netPaymentForSlot, readPaymentSlotBalances } from "./programme-payment-balances";
 import { scheduledActionProblem } from "./scheduled-action-rules";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
+import { meterNeoSandboxOperation } from "./workspace-billing";
 
 const SCHEDULED_DOMAIN = "neo_core";
 const SCHEDULED_CONTRACT = "neo-scheduled-action-v1";
@@ -182,7 +183,7 @@ export type NeoScheduledMessageHandoff = ScheduleIdentity & {
 };
 type ScheduledHandlerDependencies = {
   closeProgramme: (db: AppDatabase, input: ScheduleIdentity & { actionId: string; command: OutboxCommand; now: string }) => Promise<boolean>;
-  handoff?: (db: AppDatabase, input: NeoScheduledMessageHandoff) => Promise<void | boolean>;
+  handoff?: (db: AppDatabase, input: NeoScheduledMessageHandoff, allowQueue: () => Promise<boolean>) => Promise<void | boolean>;
 };
 
 export function buildNeoScheduledOutboxHandler(dependencies: ScheduledHandlerDependencies): ScheduledOutboxHandler {
@@ -251,6 +252,8 @@ async function executeScheduledAction(
       ? instance.closes_at === action.anchor_at && instance.closes_at <= now
       : await countOccupiedRegistrations(db, action.workspace_id, action.instance_id) >= instance.effective_max_applications;
     if (!matches) return "condition_false";
+    const denial = await scheduledEntitlementDenial(db, action, now);
+    if (denial) return denial;
     const closed = await dependencies.closeProgramme(db, {
       workspaceId: action.workspace_id, instanceId: action.instance_id, actionId: action.id, command, now,
     });
@@ -283,14 +286,29 @@ async function executeScheduledAction(
   if (rate?.first && rate.count >= HANDOFFS_PER_WINDOW) {
     throw new DeferredCommandError(new Date(Date.parse(rate.first) + HANDOFF_WINDOW_MS).toISOString());
   }
+  // Take the audit lock only after messaging locks its channels and finds an eligible recipient.
+  let entitlement: Promise<string | undefined> | undefined;
   const handedOff = await handoff(db, {
     workspaceId: action.workspace_id, instanceId: action.instance_id, submissionId: action.submission_id,
     actionId: action.id, versionId: action.version_id, capabilityKey: rule.action.capability,
     ruleKey: rule.key, idempotencyKey: command.idempotencyKey, now,
+  }, async () => {
+    entitlement ??= scheduledEntitlementDenial(db, action, now);
+    return !(await entitlement);
   });
+  const denial = await entitlement;
+  if (denial) return denial;
   if (handedOff === false) return "delivery_unavailable";
   await db.execute("UPDATE neo_scheduled_actions SET handed_off_at = $1 WHERE workspace_id = $2 AND id = $3", [now, action.workspace_id, action.id]);
   return "handed_off";
+}
+
+async function scheduledEntitlementDenial(db: AppDatabase, action: ScheduleRow, now: string) {
+  const entitlement = await meterNeoSandboxOperation(db, {
+    workspaceId: action.workspace_id, source: "scheduled_action",
+    operationId: action.id, metric: "automation_runs", delta: 1,
+  }, () => new Date(now));
+  return entitlement?.allowed === false ? `billing_${entitlement.reason}` : undefined;
 }
 
 export async function isNeoScheduledMessageEligible(db: AppDatabase, input: ScheduleIdentity & {
