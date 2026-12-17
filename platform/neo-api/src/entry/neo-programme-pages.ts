@@ -1,11 +1,10 @@
-import { sellerSessionContext } from "../commerce/seller-auth";
-import { HOMES_MOBILE_SESSION_COOKIE, resolveHomesMobileSession } from "../homes/homes-mobile-auth";
 import { NeoApplicationLifecycleError } from "../neo-core/application-lifecycle";
 import type { NeoFieldDefinition } from "../neo-core/application-definition";
 import { exportNeoDocumentChecklist, listNeoApplicantDocumentProgrammes, listNeoDocumentApplicants, NeoDocumentCollectionError } from "../neo-core/document-collection";
 import { loadNeoGeneratedPage, NeoGeneratedPageError, previewNeoGeneratedPage, type NeoGeneratedPage } from "../neo-core/generated-pages";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
+import { resolveNeoProgrammeSession } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 const APPLICANT_DOCUMENTS_PATH = "document-checklists/applicants";
@@ -15,15 +14,11 @@ export async function neoProgrammePageResponse(
 ): Promise<WebResponse> {
   if (method !== "GET") return programmeHtmlResponse(405, "<h1>This page is read-only</h1>");
   const seller = parts[0] === "seller";
-  const token = cookie?.split(";").map((value) => value.trim()).find((value) =>
-    value.startsWith(`${HOMES_MOBILE_SESSION_COOKIE}=`),
-  )?.slice(HOMES_MOBILE_SESSION_COOKIE.length + 1);
-  const actorUserId = seller
-    ? (await sellerSessionContext(db, cookie, secret))?.user.id
-    : token && /^[A-Za-z0-9_-]{43}$/.test(token) ? (await resolveHomesMobileSession(db, { token }))?.userId : undefined;
-  if (!actorUserId) return programmeHtmlResponse(401, seller
+  const session = await resolveNeoProgrammeSession(db, seller, cookie, secret);
+  if (!session) return programmeHtmlResponse(401, seller
     ? '<h1>Sign in to view this programme</h1><a href="/seller">Sign in</a>'
     : "<h1>Sign in with your WhatsApp number to view this programme</h1>");
+  const { actorUserId } = session;
   if (!seller && parts.length === 1) {
     const programmes = await listNeoApplicantDocumentProgrammes(db, actorUserId);
     const links = programmes.map(({ workspaceId, workspaceName, instanceId, name }) =>
@@ -53,7 +48,8 @@ export async function neoProgrammePageResponse(
     const page = isPreview
       ? await previewNeoGeneratedPage(db, { ...params, definitionId: parts[4]! })
       : await loadNeoGeneratedPage(db, { ...params, instanceId: parts[3]! });
-    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey), page.title);
+    const reporting = isPreview ? "" : `<nav><a href="/${parts[0]}/reports/${encodeURIComponent(actor.workspaceId)}">Programme reports</a></nav>`;
+    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey) + reporting, page.title);
   } catch (error) {
     const expected = error instanceof NeoGeneratedPageError || error instanceof NeoApplicationLifecycleError || error instanceof NeoTenantIsolationError;
     if (!expected) throw error;
