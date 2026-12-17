@@ -28,7 +28,8 @@ const QUESTIONS = {
 } as const;
 
 type Question = keyof typeof QUESTIONS;
-type Actor = { actorUserId: string; workspaceId: string; sessionId: string };
+export type NeoApplicationPreviewActor = { actorUserId: string; workspaceId: string; sessionId: string };
+type Actor = NeoApplicationPreviewActor;
 type Role = Pick<Awaited<ReturnType<typeof listNeoProgrammeRoles>>[number], "key" | "name" | "permissions">;
 type PlannerTurn = { description: string; roles: Role[] };
 type PlannerDecision =
@@ -38,7 +39,7 @@ type PlannerDecision =
 export type NeoApplicationCreationPlanner = DomainPlannerProvider<PlannerTurn, unknown>;
 
 const MAX_DESCRIPTION_LENGTH = 4_000;
-const CONFIRMATION_MS = 5 * 60_000;
+export const NEO_APPLICATION_PREVIEW_MS = 5 * 60_000;
 const APPLICATION_KEY = /^[a-z][a-z0-9-]{1,62}$/;
 
 export class NeoApplicationCreationError extends Error {
@@ -143,8 +144,8 @@ export async function previewNeoApplicationCreation(
   ])) {
     throw new NeoApplicationCreationError("conflict", "That application key already exists. Choose a different name and preview it again.");
   }
-  const expiresAt = Date.now() + CONFIRMATION_MS;
-  const signature = signPreview(boundActor, compiled.digestSha256, expiresAt, secret);
+  const expiresAt = Date.now() + NEO_APPLICATION_PREVIEW_MS;
+  const token = signNeoApplicationPreview(boundActor, ["neo-application-creation-v1", compiled.digestSha256], expiresAt, secret);
   const { identity, capacity, payments, workflow } = compiled.definition;
   return {
     kind: "preview",
@@ -156,7 +157,7 @@ export async function previewNeoApplicationCreation(
         participantLimits: capacity.participantLimits, payment: payments, approvalRequired: Boolean(workflow.approvals),
       },
     },
-    publish: { action: "publish_application", token: `${expiresAt}.${signature.toString("base64url")}` },
+    publish: { action: "publish_application", token },
   } as const;
 }
 
@@ -164,8 +165,8 @@ export async function confirmNeoApplicationCreation(
   db: AppDatabase, actor: Actor, input: { action: unknown; token: unknown; definition: unknown }, secret: string,
 ) {
   assertSession(actor, secret);
-  const token = typeof input.token === "string" ? /^(\d{13})\.([A-Za-z0-9_-]{43})$/.exec(input.token) : null;
-  if (input.action !== "publish_application" || !token || Number(token[1]) <= Date.now()) throw invalidConfirmation();
+  const expiresAt = neoApplicationPreviewExpiry(input.token);
+  if (input.action !== "publish_application" || !expiresAt) throw invalidConfirmation();
   let compiled: ReturnType<typeof compileCandidate>;
   try {
     compiled = compileCandidate(input.definition);
@@ -173,8 +174,8 @@ export async function confirmNeoApplicationCreation(
     if (error instanceof NeoApplicationDefinitionError) throw invalidConfirmation();
     throw error;
   }
-  const signature = signPreview(actor, compiled.digestSha256, Number(token[1]), secret);
-  if (!timingSafeEqual(signature, Buffer.from(token[2]!, "base64url"))) throw invalidConfirmation();
+  const expected = signNeoApplicationPreview(actor, ["neo-application-creation-v1", compiled.digestSha256], expiresAt, secret);
+  if (!matchesNeoApplicationPreview(input.token, expected)) throw invalidConfirmation();
 
   return await db.transaction(async (tx) => {
     const args = workspaceActor(actor);
@@ -199,10 +200,25 @@ function assertSession(actor: Actor, secret: string) {
   if (typeof actor.sessionId !== "string" || !actor.sessionId.trim() || actor.sessionId.length > 200 || !secret) throw invalidConfirmation();
 }
 
-function signPreview(actor: Actor, digest: string, expiresAt: number, secret: string) {
-  return createHmac("sha256", secret).update(JSON.stringify([
-    "neo-application-creation-v1", actor.workspaceId, actor.actorUserId, actor.sessionId, digest, expiresAt,
-  ])).digest();
+export function signNeoApplicationPreview(actor: Actor, [purpose, ...binding]: string[], expiresAt: number, secret: string) {
+  assertSession(actor, secret);
+  const signature = createHmac("sha256", secret).update(JSON.stringify([
+    purpose, actor.workspaceId, actor.actorUserId, actor.sessionId, ...binding, expiresAt,
+  ])).digest("base64url");
+  return `${expiresAt}.${signature}`;
+}
+
+export function neoApplicationPreviewExpiry(token: unknown): number | undefined {
+  const match = typeof token === "string" && /^(\d{13})\.[A-Za-z0-9_-]{43}$/.exec(token);
+  const expiresAt = match ? Number(match[1]) : 0;
+  return expiresAt > Date.now() ? expiresAt : undefined;
+}
+
+export function matchesNeoApplicationPreview(token: unknown, expected: string): boolean {
+  if (typeof token !== "string" || token.length !== expected.length) return false;
+  const supplied = Buffer.from(token);
+  const signed = Buffer.from(expected);
+  return supplied.length === signed.length && timingSafeEqual(supplied, signed);
 }
 
 function invalidConfirmation() {

@@ -7,6 +7,10 @@ import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
 import type { WebResponse } from "./web";
 
+export function neoApplicationDefinitionHref(workspaceId: string, definitionId: string) {
+  return `/seller/programmes/${encodeURIComponent(workspaceId)}/definitions/${encodeURIComponent(definitionId)}`;
+}
+
 export async function neoProgrammePageResponse(
   db: AppDatabase, method: string, parts: string[], search: URLSearchParams, cookie: string | undefined, secret: string | undefined,
 ): Promise<WebResponse> {
@@ -34,7 +38,10 @@ export async function neoProgrammePageResponse(
     const page = isPreview
       ? await previewNeoGeneratedPage(db, { ...params, definitionId: parts[4]! })
       : await loadNeoGeneratedPage(db, { ...params, instanceId: parts[3]! });
-    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey), page.title);
+    const reportHref = seller && page.paymentReportDefinitionId
+      ? `${neoApplicationDefinitionHref(actor.workspaceId, page.paymentReportDefinitionId)}/payments`
+      : undefined;
+    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey, reportHref), page.title);
   } catch (error) {
     const expected = error instanceof NeoGeneratedPageError || error instanceof NeoApplicationLifecycleError || error instanceof NeoTenantIsolationError;
     if (!expected) throw error;
@@ -42,7 +49,7 @@ export async function neoProgrammePageResponse(
   }
 }
 
-export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key: string): string {
+export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key: string, reportHref?: string): string {
   const pageHref = `${base}/${encodeURIComponent(key)}`;
   const components = page.components.map(({ title, type, content }) => {
     let body: string;
@@ -125,6 +132,7 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
     return `<section class="panel">${title ? `<h2>${escapeHtml(title)}</h2>` : ""}${body}</section>`;
   }).join("");
   return `<header><p>${escapeHtml(page.name)}${page.preview ? " · Preview" : ""}</p><h1>${escapeHtml(page.title)}</h1>
+    ${reportHref ? `<p><a href="${escapeHtml(reportHref)}">Incomplete payments</a></p>` : ""}
     ${page.description ? `<p>${escapeHtml(page.description)}</p>` : ""}</header>${components}`;
 }
 
