@@ -102,14 +102,29 @@ function returnFocus(state) {
   target?.focus({ preventScroll: true });
 }
 
+/**
+ * The panel opens beside (wide) or under (narrow) the city, so the city must be in view, not the title above it.
+ * When the city is not sticky (phones held sideways) the panel fills the screen and there is nothing to bring up.
+ */
+const wideLayout = matchMedia("(min-width: 64em)");
+function bringCityIntoView() {
+  const visual = $(".stage-visual");
+  if (!visual || getComputedStyle(visual).position !== "sticky") return;
+  const band = $(".stage").getBoundingClientRect().top;
+  const header = $(".site-header")?.getBoundingClientRect().height ?? 0;
+  if (band <= header) return;
+  scrollBy({ top: band - header, behavior: reducedMotion() ? "auto" : "smooth" });
+}
+
 let wasOpen = false;
 store.subscribe((state) => {
   if (state.panelOpen === wasOpen) return;
   wasOpen = state.panelOpen;
+  if (state.panelOpen) bringCityIntoView();
   document.body.classList.toggle("panel-open", state.panelOpen);
   // While the conversation is open, the page it covers is out of reach. The page heading stays
   // in the accessibility tree (it has nothing to focus); the header and the city stay usable.
-  for (const node of $$(".story > :not(.hero), .hero > :not(h1), main > .section, .site-footer")) node.inert = state.panelOpen;
+  for (const node of $$(".hero > :not(h1), .story > *, main > .section, .site-footer")) node.inert = state.panelOpen;
   if (!state.panelOpen && panel.contains(document.activeElement)) returnFocus(state);
 });
 // Only conversation state redraws the panel; hover, scroll scenes and pulses do not.
@@ -521,10 +536,9 @@ function mountBusiness() {
     button.addEventListener("click", () => select(type, true));
     return button;
   }));
-  const vertical = matchMedia("(min-width: 64em)");
-  const orient = () => tabs.setAttribute("aria-orientation", vertical.matches ? "vertical" : "horizontal");
+  const orient = () => tabs.setAttribute("aria-orientation", wideLayout.matches ? "vertical" : "horizontal");
   orient();
-  vertical.addEventListener("change", orient);
+  wideLayout.addEventListener("change", orient);
   tabs.addEventListener("keydown", (event) => {
     const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
     if (event.altKey || event.ctrlKey || event.metaKey) return;

@@ -5,12 +5,12 @@
 ## Design direction
 
 - **Light, warm and quiet.** The page is warm paper (`#f3eee5`) with ink text (`#272735`). Neo teal (`#126b8e`) is the only interface accent: links, selected states, focus rings. A deeper WhatsApp green (`#1b7748`) is used only for actions that open WhatsApp and for "On WhatsApp" status. There are no gradients, glows, glass effects, pills or per-feature colours.
-- **One typeface.** Familjen Grotesk (SIL Open Font License, `platform/neo-api/assets/fonts/familjen-grotesk/`), subset to Latin with the naira sign, 400–700. Headings use 600, text 400, figures use tabular numbers.
+- **One typeface.** Familjen Grotesk (SIL Open Font License, `platform/neo-api/assets/fonts/familjen-grotesk/`), subset to Latin with the naira sign, 400–700. Large headings use 400 with slightly tightened tracking, small headings and actions 600, text 400; figures use tabular numbers.
 - **The city is a daylight architectural model** in late-afternoon light whose edges dissolve into the paper. Its signature is the Neo "N" monument on the central roundabout, in the three brand tones. When Neo finishes a task in a district, that district's windows light up for a moment.
-- **Labels are progressive.** The map shows a small dot per district and one street-sign label (the district under the pointer or in focus). The list of places beside the map is the keyboard and screen-reader route.
+- **Labels are progressive.** The map shows a small dot per district and one street-sign label (the district under the pointer or in focus). The list of places next to the map (a row above it on wide screens, below it on phones) is the keyboard and screen-reader route.
 - **Copy is plain Nigerian English** with specific situations (a two-bedroom flat in Gwarinpa, teams that haven't paid, a second school-fees instalment). Sample conversations are labelled as samples. `landing/tests/content.test.mjs` rejects emoji, exclamation marks and stock marketing phrases.
 
-Layout: on wide screens the story is a left column and the city is sticky on the right; the conversation opens as a side sheet over the story so the city stays visible. Below 64em the city is a sticky band at the top with the list of places under it, and the conversation opens as a sheet below the band.
+Layout: the headline and the lede open the page, side by side on wide screens, and the city follows as the one picture. On wide screens the city is a framed window, with the list of places as a row above it, that stays in view on the right while the request box and the five sections scroll on the left; the conversation opens as a side sheet over that column, after the page scrolls the city into full view. Below 64em the city is a band that sticks under the header once reached, with the list of places under it, and the conversation opens as a sheet below the band. The business and question sections put their title left of the content on wide screens, the same split as the headline and the lede, and sections are separated by space rather than rules. "What works today" sits beside the final WhatsApp action.
 
 ## How the page is built
 
@@ -104,7 +104,7 @@ Measured on 17 December 2026 with Playwright Chromium against a local server, me
 
 | Profile | LCP | CLS | Slowest interaction | Frame rate |
 | --- | --- | --- | --- | --- |
-| Desktop 1440×900 | 84 ms | 0 | 72 ms | 60 fps |
-| Mobile 390×844 DPR 3, CPU ×4 slowdown, throttled network | 716 ms (poster) | 0 | 96 ms | 60 fps |
+| Desktop 1440×900 | 68 ms (poster) | 0 | 72 ms | 60 fps |
+| Mobile 390×844 DPR 3, CPU ×4 slowdown, throttled network | 716 ms (poster) | 0 | 104 ms | 60 fps |
 
 Chromium's CPU slowdown does not throttle the GPU, so these numbers do not represent a low-end Android GPU. The automatic still-image fallback covers that case and has not been measured on a physical device. Transfer sizes (gzip): HTML 12 KB, page modules 60 KB, poster 232 KB (one image for every viewport), font 20 KB, Rive runtime 490 KB only when enabled.
