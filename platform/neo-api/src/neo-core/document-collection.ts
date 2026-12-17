@@ -1,0 +1,766 @@
+import { createHash, randomUUID } from "node:crypto";
+
+import type { AppDatabase } from "../shared/db";
+import { looksLikeContentType, type IncomingUploadFile, type UploadStorage } from "../shared/uploads";
+import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
+import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
+import {
+  compileNeoDocumentPolicy, projectNeoDocumentRequirements, type NeoDocumentRule,
+} from "./document-policy";
+import type { NeoFormUploadLookup } from "./form-drafts";
+import { readNeoPublicDocumentUploadReceipt, resolveNeoPublicAccessToken } from "./public-access";
+import {
+  assertNeoCoreTenantStorageKey, resolveNeoCoreTenantContext, tenantScopedStorageKey,
+} from "./tenant-isolation";
+import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
+
+export class NeoDocumentCollectionError extends Error {
+  constructor(public readonly code: "not_found" | "conflict" | "unavailable" | "invalid_file", message: string) {
+    super(message);
+    this.name = "NeoDocumentCollectionError";
+  }
+}
+
+type SubmissionRef = { workspaceId: string; instanceId: string; submissionId: string };
+type RequestRef = SubmissionRef & { requestId: string };
+type SubmissionDocumentFacts = {
+  definition_id: string; version_id: string; programme_status: string;
+  record_key: string; answers_json: string; submission_status: string; form_key: string | null;
+};
+type PolicyRow = { rules_json: string; sealed_at: string };
+type FileStatus = "awaiting_review" | "accepted" | "rejected" | "replacement_requested";
+type DocumentRevisionSummary = { id: string; field_key: string; status: FileStatus; valid_until: string; review_sequence: number };
+type PublicUpload = RequestRef & {
+  token: string; fieldKey: string; operationKey: string; expectedRevisionId?: string; file: IncomingUploadFile;
+};
+type DocumentUploadServices = {
+  storage: UploadStorage;
+  inspect: (file: Readonly<IncomingUploadFile>) => Promise<"accepted" | "rejected">;
+};
+type DocumentRevision = Omit<DocumentRevisionSummary, "status"> & {
+  status: FileStatus | "staging" | "purge_pending" | "purged";
+  replaces_revision_id: string | null; content_hash: string | null; storage_key: string | null;
+  uploaded_by_token_id: string | null;
+  display_name: string | null; content_type: string | null; size_bytes: number | null; replaced_at: string | null;
+};
+const DAY_MS = 86_400_000;
+const MAX_DOCUMENT_BYTES = 50_000_000;
+const STAGING_GRACE_MS = 15 * 60_000;
+const CLEANUP_RETRY_MS = 60_000;
+
+export async function sealNeoDocumentPolicy(db: AppDatabase, input: {
+  actorUserId: string; workspaceId: string; versionId: string; rules: unknown;
+}) {
+  return await db.transaction(async (tx) => {
+    await lockDocumentStaff(tx, input.workspaceId, input.actorUserId);
+    const context = await resolveNeoCoreTenantContext(tx, { actorUserId: input.actorUserId, workspaceId: input.workspaceId, permission: "programme.manage" });
+    const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: context.workspaceId, versionId: input.versionId });
+    const rules = compileNeoDocumentPolicy(compiled.definition, input.rules);
+    const json = JSON.stringify(rules);
+    const now = new Date().toISOString();
+    const inserted = await tx.execute(
+      `INSERT INTO neo_document_policies (workspace_id, version_id, rules_json, sealed_at)
+       VALUES ($1, $2, $3, $4) ON CONFLICT (workspace_id, version_id) DO NOTHING`,
+      [context.workspaceId, input.versionId, json, now],
+    );
+    const saved = await readPolicy(tx, context.workspaceId, input.versionId);
+    if (saved.rules_json !== json) throw new NeoDocumentCollectionError("conflict", "Changing the document policy requires a new published version.");
+    if (Number(inserted.changes) === 1) {
+      await auditDocument(tx, context.workspaceId, { type: "user", userId: context.actorUserId }, "neo.document_policy.sealed", input.versionId, {});
+    }
+    return { versionId: input.versionId, sealedAt: saved.sealed_at, rules };
+  });
+}
+
+export async function openNeoDocumentRequest(db: AppDatabase, actorUserId: string, input: SubmissionRef) {
+  return await db.transaction(async (tx) => {
+    const located = await loadSubmissionFacts(tx, input, false);
+    const actor = await authorizeDocumentReviewer(tx, actorUserId, input.workspaceId, located.definition_id, "document.review");
+    const facts = await loadSubmissionFacts(tx, input, true);
+    const requirements = await readRequirements(tx, input.workspaceId, facts);
+    const requestId = randomUUID();
+    const now = new Date().toISOString();
+    const inserted = await tx.queryOne<{ id: string }>(
+      `INSERT INTO neo_document_requests (id, workspace_id, instance_id, submission_id, created_at)
+       VALUES ($1, $2, $3, $4, $5) ON CONFLICT (workspace_id, instance_id, submission_id) DO NOTHING RETURNING id`,
+      [requestId, input.workspaceId, input.instanceId, input.submissionId, now],
+    );
+    const existing = inserted ?? await tx.queryOne<{ id: string }>(
+      "SELECT id FROM neo_document_requests WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
+      [input.workspaceId, input.instanceId, input.submissionId],
+    );
+    if (!existing) throw unavailable();
+    const request = { ...input, requestId: existing.id };
+    const view = await checklist(tx, request, requirements, now);
+    await reserveInitiallyMissingDocuments(tx, request, view, now);
+    if (inserted) {
+      await auditDocument(tx, input.workspaceId, { type: "user", userId: actor.actorUserId }, "neo.document_request.opened", existing.id, {
+        submissionId: input.submissionId, versionId: facts.version_id,
+      });
+    }
+    return { requestId: existing.id, versionId: facts.version_id, checklist: view };
+  });
+}
+
+export async function getNeoDocumentChecklist(db: AppDatabase, actorUserId: string, input: RequestRef) {
+  return await db.transaction(async (tx) => {
+    const facts = await loadSubmissionFacts(tx, input, false);
+    await authorizeDocumentReviewer(tx, actorUserId, input.workspaceId, facts.definition_id, "document.read");
+    await requireDocumentRequest(tx, input);
+    const requirements = await readRequirements(tx, input.workspaceId, facts);
+    return { versionId: facts.version_id, checklist: await checklist(tx, input, requirements, new Date().toISOString()) };
+  });
+}
+
+export async function getPublicNeoDocumentChecklist(db: AppDatabase, input: RequestRef & { token: string }) {
+  return await db.transaction(async (tx) => {
+    await authorizeDocumentLink(tx, input, "status.read_own");
+    const facts = await loadSubmissionFacts(tx, input, false);
+    await requireDocumentRequest(tx, input);
+    const requirements = await readRequirements(tx, input.workspaceId, facts);
+    return { versionId: facts.version_id, checklist: await checklist(tx, input, requirements, new Date().toISOString()) };
+  });
+}
+
+export async function listNeoDocumentsForReview(
+  db: AppDatabase, actorUserId: string, input: {
+    workspaceId: string; instanceId: string; after?: string; limit?: number;
+  },
+) {
+  const limit = input.limit ?? 25;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100 || (input.after !== undefined && !/^[a-f0-9-]{36}$/.test(input.after))) {
+    throw new NeoDocumentCollectionError("conflict", "Supply a bounded review page and a valid cursor.");
+  }
+  return await db.transaction(async (tx) => {
+    const instance = await tx.queryOne<{ definition_id: string }>(
+      "SELECT definition_id FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2",
+      [input.workspaceId, input.instanceId],
+    );
+    if (!instance) throw unavailable();
+    await authorizeDocumentReviewer(tx, actorUserId, input.workspaceId, instance.definition_id, "document.review");
+    const rows = await tx.query<{
+      id: string; request_id: string; submission_id: string; field_key: string; created_at: string; valid_until: string; review_sequence: number;
+    }>(
+      `SELECT revision.id, request.id AS request_id, request.submission_id,
+         revision.field_key, revision.created_at, revision.valid_until, revision.review_sequence
+       FROM neo_document_requests request
+       JOIN neo_document_revisions revision ON revision.workspace_id = request.workspace_id AND revision.request_id = request.id
+       WHERE request.workspace_id = $1 AND request.instance_id = $2 AND revision.id > $3
+         AND revision.status = 'awaiting_review' AND revision.replaced_at IS NULL AND revision.valid_until > $4
+       ORDER BY revision.id LIMIT $5`,
+      [input.workspaceId, input.instanceId, input.after ?? "", new Date().toISOString(), limit + 1],
+    );
+    const page = rows.slice(0, limit);
+    return {
+      items: page.map((row) => ({
+        documentId: row.id, requestId: row.request_id, submissionId: row.submission_id,
+        fieldKey: row.field_key, receivedAt: row.created_at, validUntil: row.valid_until, reviewSequence: row.review_sequence,
+      })),
+      nextCursor: rows.length > limit ? page.at(-1)?.id : undefined,
+    };
+  });
+}
+
+export async function exportNeoDocumentChecklist(db: AppDatabase, actorUserId: string, input: RequestRef) {
+  return await db.transaction(async (tx) => {
+    const view = await getNeoDocumentChecklist(tx, actorUserId, input);
+    await auditDocument(tx, input.workspaceId, { type: "user", userId: actorUserId }, "neo.document_checklist.exported",
+      input.requestId, { fieldCount: view.checklist.length });
+    return {
+      requestId: input.requestId, submissionId: input.submissionId, versionId: view.versionId,
+      documents: view.checklist.map(({ fieldKey, label, required, status, documentId, validUntil }) => ({
+        fieldKey, label, required, status, ...(documentId ? { documentId, validUntil } : {}),
+      })),
+    };
+  });
+}
+
+async function checklist(
+  db: AppDatabase, input: RequestRef, requirements: ReturnType<typeof projectNeoDocumentRequirements>, now: string,
+) {
+  const files = await db.query<DocumentRevisionSummary>(
+    `SELECT id, field_key, status, valid_until, review_sequence FROM neo_document_revisions
+     WHERE workspace_id = $1 AND request_id = $2 AND replaced_at IS NULL
+       AND status IN ('awaiting_review', 'accepted', 'rejected', 'replacement_requested')`,
+    [input.workspaceId, input.requestId],
+  );
+  const byField = new Map(files.map((file) => [file.field_key, file]));
+  return requirements.filter(({ applicable }) => applicable).map((requirement) => {
+    const file = byField.get(requirement.fieldKey);
+    const available = file && file.valid_until > now;
+    return {
+      fieldKey: requirement.fieldKey, label: requirement.label, required: requirement.required,
+      allowedMimeTypes: requirement.allowedMimeTypes, maxFileSizeBytes: requirement.maxFileSizeBytes,
+      status: available ? file.status : "missing",
+      ...(file ? { currentRevisionId: file.id } : {}),
+      ...(available ? { documentId: file.id, validUntil: file.valid_until, reviewSequence: file.review_sequence } : {}),
+    };
+  });
+}
+
+async function loadSubmissionFacts(db: AppDatabase, input: SubmissionRef, lock: boolean): Promise<SubmissionDocumentFacts> {
+  const instance = await db.queryOne<{ definition_id: string; version_id: string; programme_status: string }>(
+    `SELECT i.definition_id, i.version_id, i.status AS programme_status FROM neo_programme_instances i
+     JOIN neo_workspaces w ON w.id = i.workspace_id
+     WHERE i.workspace_id = $1 AND i.id = $2 AND w.status = 'active'${lock ? " FOR UPDATE OF i" : ""}`,
+    [input.workspaceId, input.instanceId],
+  );
+  if (!instance) throw unavailable();
+  const submission = await db.queryOne<Pick<SubmissionDocumentFacts, "record_key" | "answers_json" | "submission_status" | "form_key">>(
+    `SELECT s.record_key, s.answers_json, s.status AS submission_status, draft.form_key FROM neo_programme_submissions s
+     LEFT JOIN neo_form_drafts draft ON draft.workspace_id = s.workspace_id AND draft.instance_id = s.instance_id AND draft.submission_id = s.id
+     WHERE s.workspace_id = $1 AND s.instance_id = $2 AND s.id = $3${lock ? " FOR UPDATE OF s" : ""}`,
+    [input.workspaceId, input.instanceId, input.submissionId],
+  );
+  if (!submission) throw unavailable();
+  return { ...instance, ...submission };
+}
+
+async function authorizeDocumentLink(
+  db: AppDatabase, input: RequestRef & { token: string },
+  capability: "status.read_own" | "document.upload" | "document.download_own",
+  consume = false,
+) {
+  const access = await resolveNeoPublicAccessToken(db, {
+    token: input.token, workspaceId: input.workspaceId, scopeType: "document_request", scopeRef: input.requestId,
+    requiredCapability: capability, lockForRead: !consume, consume,
+  });
+  const workspace = await db.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 AND status = 'active' FOR SHARE", [access.workspaceId]);
+  if (!workspace) throw unavailable();
+  return access;
+}
+
+async function requireDocumentRequest(db: AppDatabase, input: RequestRef) {
+  const request = await db.queryOne<{ id: string }>(
+    "SELECT id FROM neo_document_requests WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3 AND id = $4",
+    [input.workspaceId, input.instanceId, input.submissionId, input.requestId],
+  );
+  if (!request) throw unavailable();
+}
+
+async function readPolicy(db: AppDatabase, workspaceId: string, versionId: string): Promise<PolicyRow> {
+  const policy = await db.queryOne<PolicyRow>(
+    "SELECT rules_json, sealed_at FROM neo_document_policies WHERE workspace_id = $1 AND version_id = $2",
+    [workspaceId, versionId],
+  );
+  if (!policy) throw new NeoDocumentCollectionError("unavailable", "Seal a policy for the published version before collecting files.");
+  return policy;
+}
+
+async function readRequirements(db: AppDatabase, workspaceId: string, facts: SubmissionDocumentFacts) {
+  const policy = await readPolicy(db, workspaceId, facts.version_id);
+  const { compiled } = await loadNeoApplicationDefinitionVersion(db, { workspaceId, versionId: facts.version_id });
+  const rules = JSON.parse(policy.rules_json) as NeoDocumentRule[];
+  if (!facts.form_key) return projectNeoDocumentRequirements(compiled.definition, rules, facts.record_key, JSON.parse(facts.answers_json));
+  const form = compiled.definition.forms.find(({ key, recordKey }) => key === facts.form_key && recordKey === facts.record_key);
+  if (!form) throw unavailable();
+  const fields = new Set(form.sections.flatMap((section) => section.repeatable ? [] : section.fields));
+  return projectNeoDocumentRequirements(compiled.definition, rules.filter(({ fieldKey }) => fields.has(fieldKey)),
+    facts.record_key, JSON.parse(facts.answers_json));
+}
+
+export async function refreshNeoMissingDocumentReminders(db: AppDatabase, input: SubmissionRef, now: string): Promise<void> {
+  const request = await db.queryOne<{ id: string }>(
+    "SELECT id FROM neo_document_requests WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
+    [input.workspaceId, input.instanceId, input.submissionId],
+  );
+  if (!request) return;
+  const ref = { ...input, requestId: request.id };
+  const facts = await loadSubmissionFacts(db, input, false);
+  const requirements = await readRequirements(db, input.workspaceId, facts);
+  await reserveInitiallyMissingDocuments(db, ref, await checklist(db, ref, requirements, now), now);
+}
+
+async function reserveInitiallyMissingDocuments(
+  db: AppDatabase, input: RequestRef, view: Awaited<ReturnType<typeof checklist>>, now: string,
+) {
+  for (const field of view) {
+    if (!field.required || field.status !== "missing" || field.currentRevisionId) continue;
+    const hadFile = await db.queryOne(
+      "SELECT 1 FROM neo_document_revisions WHERE workspace_id = $1 AND request_id = $2 AND field_key = $3 AND finalized_at IS NOT NULL",
+      [input.workspaceId, input.requestId, field.fieldKey],
+    );
+    if (!hadFile) await reserveDocumentReminder(db, input, field.fieldKey, "missing", now);
+  }
+}
+
+async function reserveDocumentReminder(
+  db: AppDatabase, input: RequestRef, fieldKey: string, purpose: "missing" | "expires_soon" | "replacement_requested",
+  dueAt: string, revisionId?: string, reviewSequence?: number,
+) {
+  const id = createHash("sha256").update(JSON.stringify([
+    input.workspaceId, input.requestId, fieldKey, purpose, revisionId ?? null, reviewSequence ?? null,
+  ])).digest("hex");
+  await db.execute(
+    `INSERT INTO neo_document_reminders (id, workspace_id, request_id, field_key, revision_id, review_sequence, purpose, due_at, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING`,
+    [id, input.workspaceId, input.requestId, fieldKey, revisionId ?? null, reviewSequence ?? null, purpose, dueAt, new Date().toISOString()],
+  );
+}
+
+async function auditDocument(
+  db: AppDatabase, workspaceId: string, actor: { type: "user"; userId: string } | { type: "public_token" | "system" },
+  action: string, subjectId: string, metadata: Record<string, unknown>,
+) {
+  await recordNeoWorkspaceAuditEvent(db, { workspaceId, actor, action, subjectType: "neo_document_collection", subjectId, metadata });
+}
+
+function unavailable() {
+  return new NeoDocumentCollectionError("not_found", "The document request is unavailable.");
+}
+
+export async function uploadPublicNeoDocument(db: AppDatabase, input: PublicUpload, services: DocumentUploadServices) {
+  if (typeof input.operationKey !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(input.operationKey)) {
+    throw new NeoDocumentCollectionError("conflict", "A valid upload operation key is required.");
+  }
+  const upload = prepareDocumentFile(input.file);
+  const hash = createHash("sha256").update(upload.data).digest("hex");
+  const reservation = await db.transaction(async (tx) => {
+    const receipt = await readUploadRetry(tx, input, upload, hash);
+    if (receipt) return { receipt } as const;
+    const access = await authorizeDocumentLink(tx, input, "document.upload");
+    const facts = await loadSubmissionFacts(tx, input, true);
+    await requireDocumentRequest(tx, input);
+    const requirement = await requireUploadQuestion(tx, input, facts, upload);
+    const existing = await tx.queryOne<DocumentRevision>(
+      "SELECT * FROM neo_document_revisions WHERE workspace_id = $1 AND request_id = $2 AND operation_key = $3",
+      [input.workspaceId, input.requestId, input.operationKey],
+    );
+    if (existing) {
+      if (existing.uploaded_by_token_id !== access.id) throw unavailable();
+      assertUploadIdentity(existing, input, upload, hash);
+      if (existing.status !== "staging") throw unavailable();
+      return { staged: existing } as const;
+    }
+    await confirmCurrentDocument(tx, input);
+    const now = new Date();
+    const documentId = randomUUID();
+    const storageKey = tenantScopedStorageKey({ tenantId: input.workspaceId }, `documents/${documentId}`);
+    const created = await tx.queryOne<DocumentRevision>(
+      `INSERT INTO neo_document_revisions
+       (id, workspace_id, request_id, field_key, operation_key, content_hash, status, storage_key, uploaded_by_token_id,
+        display_name, content_type, size_bytes, created_at, valid_until, retain_until, replaces_revision_id)
+       VALUES ($1, $2, $3, $4, $5, $6, 'staging', $7, $8, $9, $10, $11, $12, $13, $14, $15)
+       RETURNING *`,
+      [documentId, input.workspaceId, input.requestId, input.fieldKey, input.operationKey, hash, storageKey, access.id,
+        upload.fileName, upload.contentType, upload.data.byteLength, now.toISOString(),
+        new Date(now.getTime() + requirement.validityDays * DAY_MS).toISOString(),
+        new Date(now.getTime() + requirement.retentionDays * DAY_MS).toISOString(),
+        input.expectedRevisionId ?? null],
+    );
+    if (!created) throw unavailable();
+    return { staged: created } as const;
+  });
+  if (reservation.receipt) return reservation.receipt;
+  const { staged } = reservation;
+  return await db.withAdvisoryLock(`neo-document-blob:${staged.id}`, async () => {
+    const receipt = await readUploadRetry(db, input, upload, hash);
+    if (receipt) return receipt;
+    const current = await db.transaction(async (tx) => {
+      await authorizeDocumentLink(tx, input, "document.upload");
+      return await loadDocumentRevision(tx, input, staged.id);
+    });
+    if (current.status !== "staging") throw unavailable();
+    if (!current.storage_key || current.valid_until <= new Date().toISOString()) throw unavailable();
+    if (await services.inspect({ ...upload, data: Buffer.from(upload.data) }) !== "accepted") {
+      throw new NeoDocumentCollectionError("invalid_file", "The uploaded file did not pass document inspection.");
+    }
+    const key = assertNeoCoreTenantStorageKey({ tenantId: input.workspaceId }, current.storage_key);
+    await storeDocumentOnce(services.storage, key, upload, hash);
+    return await db.transaction(async (tx) => {
+      const access = await authorizeDocumentLink(tx, input, "document.upload", true);
+      const facts = await loadSubmissionFacts(tx, input, true);
+      const requirement = await requireUploadQuestion(tx, input, facts, upload);
+      const prior = await confirmCurrentDocument(tx, input);
+      const now = new Date().toISOString();
+      if (current.valid_until <= now) throw unavailable();
+      if (prior) {
+        await tx.execute(
+          "UPDATE neo_document_revisions SET replaced_at = $1 WHERE workspace_id = $2 AND request_id = $3 AND id = $4",
+          [now, input.workspaceId, input.requestId, prior.id],
+        );
+      }
+      const finalized = await tx.queryOne<DocumentRevision>(
+        `UPDATE neo_document_revisions SET status = 'awaiting_review', finalized_at = $5
+         WHERE workspace_id = $1 AND request_id = $2 AND id = $3 AND uploaded_by_token_id = $4
+           AND status = 'staging' RETURNING *`,
+        [input.workspaceId, input.requestId, staged.id, access.id, now],
+      );
+      if (!finalized) throw unavailable();
+      if (requirement.remindBeforeDays !== undefined) {
+        const dueAt = new Date(Date.parse(finalized.valid_until) - requirement.remindBeforeDays * DAY_MS).toISOString();
+        await reserveDocumentReminder(tx, input, input.fieldKey, "expires_soon", dueAt, finalized.id);
+      }
+      if (requirement.required) {
+        await reserveDocumentReminder(tx, input, input.fieldKey, "missing", finalized.valid_until, finalized.id);
+      }
+      await auditDocument(tx, input.workspaceId, { type: "public_token" }, "neo.document.uploaded", finalized.id, {
+        requestId: input.requestId, fieldKey: input.fieldKey, priorRevisionId: prior?.id ?? null,
+      });
+      return projectUploadReceipt(finalized);
+    });
+  });
+}
+
+type UploadIdentity = {
+  field_key: string; content_hash: string | null; content_type: string | null; display_name: string | null; replaces_revision_id: string | null;
+};
+
+function assertUploadIdentity(existing: UploadIdentity, input: PublicUpload, upload: IncomingUploadFile, hash: string): void {
+  if (existing.field_key !== input.fieldKey || existing.content_hash !== hash || existing.content_type !== upload.contentType
+    || existing.display_name !== upload.fileName || existing.replaces_revision_id !== (input.expectedRevisionId ?? null)) {
+    throw new NeoDocumentCollectionError("conflict", "This upload operation belongs to a different file or revision.");
+  }
+}
+
+async function readUploadRetry(db: AppDatabase, input: PublicUpload, upload: IncomingUploadFile, hash: string) {
+  const receipt = await readNeoPublicDocumentUploadReceipt(db, input);
+  if (!receipt) return undefined;
+  assertUploadIdentity(receipt, input, upload, hash);
+  return projectUploadReceipt(receipt);
+}
+
+async function requireUploadQuestion(db: AppDatabase, input: PublicUpload, facts: SubmissionDocumentFacts, file: IncomingUploadFile) {
+  const requirements = await readRequirements(db, input.workspaceId, facts);
+  const requirement = requirements.find(({ fieldKey, applicable }) => fieldKey === input.fieldKey && applicable);
+  if (!requirement) throw unavailable();
+  if (!requirement.allowedMimeTypes.includes(file.contentType) || file.data.byteLength > requirement.maxFileSizeBytes) {
+    throw new NeoDocumentCollectionError("invalid_file", "The document type or size is outside the published limits.");
+  }
+  return requirement;
+}
+
+function prepareDocumentFile(file: IncomingUploadFile): IncomingUploadFile {
+  if (!Buffer.isBuffer(file.data) || file.data.byteLength === 0 || file.data.byteLength > MAX_DOCUMENT_BYTES) {
+    throw new NeoDocumentCollectionError("invalid_file", "The document file size is outside the allowed range.");
+  }
+  const contentType = typeof file.contentType === "string" ? file.contentType.trim().toLowerCase().split(";", 1)[0] ?? "" : "";
+  if (!looksLikeContentType(file.data, contentType)) {
+    throw new NeoDocumentCollectionError("invalid_file", "The file content does not match the selected document type.");
+  }
+  const suppliedName = typeof file.fileName === "string" ? file.fileName : "";
+  const fileName = suppliedName.split(/[\\/]/).at(-1)?.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 200) || "document";
+  return { contentType, fileName, data: Buffer.from(file.data) };
+}
+
+async function storeDocumentOnce(storage: UploadStorage, key: string, file: IncomingUploadFile, expectedHash: string) {
+  let stored: Buffer;
+  try {
+    stored = await storage.get(key);
+  } catch (error) {
+    const reason = error as { code?: string; name?: string };
+    if (reason.code !== "ENOENT" && !["NoSuchKey", "NotFound"].includes(reason.name ?? "")) throw error;
+    await storage.put(key, { contentType: file.contentType, data: file.data });
+    return;
+  }
+  if (createHash("sha256").update(stored).digest("hex") !== expectedHash) {
+    throw new NeoDocumentCollectionError("conflict", "The staged file does not match the requested upload.");
+  }
+}
+
+async function confirmCurrentDocument(db: AppDatabase, input: PublicUpload) {
+  const current = await db.queryOne<{ id: string }>(
+    `SELECT id FROM neo_document_revisions WHERE workspace_id = $1 AND request_id = $2 AND field_key = $3
+     AND replaced_at IS NULL AND status IN ('awaiting_review', 'accepted', 'rejected', 'replacement_requested') FOR UPDATE`,
+    [input.workspaceId, input.requestId, input.fieldKey],
+  );
+  if (current?.id !== input.expectedRevisionId) {
+    throw new NeoDocumentCollectionError("conflict", "The document changed. Check the current revision before replacing it.");
+  }
+  return current;
+}
+
+async function loadDocumentRevision(db: AppDatabase, input: RequestRef, documentId: string, lock = false): Promise<DocumentRevision> {
+  const row = await db.queryOne<DocumentRevision>(
+    `SELECT * FROM neo_document_revisions WHERE workspace_id = $1 AND request_id = $2 AND id = $3${lock ? " FOR UPDATE" : ""}`,
+    [input.workspaceId, input.requestId, documentId],
+  );
+  if (!row) throw unavailable();
+  return row;
+}
+
+function projectUploadReceipt(revision: { id: string; field_key: string; status: string; valid_until: string }) {
+  if (!["awaiting_review", "accepted", "rejected", "replacement_requested"].includes(revision.status)) throw unavailable();
+  return { documentId: revision.id, fieldKey: revision.field_key, status: revision.status, validUntil: revision.valid_until };
+}
+
+export async function reviewNeoDocument(
+  db: AppDatabase,
+  actorUserId: string,
+  input: RequestRef & {
+    documentId: string; expectedStatus: FileStatus; expectedReviewSequence: number;
+    decision: "accepted" | "rejected" | "replacement_requested";
+  },
+) {
+  if (!Number.isInteger(input.expectedReviewSequence) || input.expectedReviewSequence < 0) {
+    throw new NeoDocumentCollectionError("conflict", "Open the current document review before deciding.");
+  }
+  return await db.transaction(async (tx) => {
+    const located = await loadSubmissionFacts(tx, input, false);
+    const actor = await authorizeDocumentReviewer(tx, actorUserId, input.workspaceId, located.definition_id, "document.review");
+    await loadSubmissionFacts(tx, input, true);
+    await requireDocumentRequest(tx, input);
+    const revision = await loadDocumentRevision(tx, input, input.documentId, true);
+    const now = new Date().toISOString();
+    if (revision.replaced_at || revision.valid_until <= now || ["staging", "purge_pending", "purged"].includes(revision.status)) throw unavailable();
+    if (revision.status === input.decision && revision.review_sequence === input.expectedReviewSequence + 1) {
+      const replay = await tx.queryOne(
+        `SELECT id FROM neo_document_review_events
+         WHERE workspace_id = $1 AND request_id = $2 AND revision_id = $3 AND review_sequence = $4
+           AND reviewer_user_id = $5 AND decision = $6`,
+        [input.workspaceId, input.requestId, revision.id, revision.review_sequence, actor.actorUserId, input.decision],
+      );
+      if (replay) return { ...projectUploadReceipt(revision), reviewSequence: revision.review_sequence };
+    }
+    if (revision.status !== input.expectedStatus || revision.review_sequence !== input.expectedReviewSequence) {
+      throw new NeoDocumentCollectionError("conflict", "The document decision changed. Review the latest status.");
+    }
+    if (revision.status === input.decision) return { ...projectUploadReceipt(revision), reviewSequence: revision.review_sequence };
+    const reviewed = await tx.queryOne<DocumentRevision>(
+      `UPDATE neo_document_revisions SET status = $1, review_sequence = review_sequence + 1
+       WHERE workspace_id = $2 AND request_id = $3 AND id = $4 RETURNING *`,
+      [input.decision, input.workspaceId, input.requestId, input.documentId],
+    );
+    if (!reviewed) throw unavailable();
+    await tx.execute(
+      `INSERT INTO neo_document_review_events (id, workspace_id, request_id, revision_id, reviewer_user_id, decision, review_sequence, recorded_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [randomUUID(), input.workspaceId, input.requestId, input.documentId, actor.actorUserId, input.decision, reviewed.review_sequence, now],
+    );
+    if (input.decision === "replacement_requested") {
+      await reserveDocumentReminder(tx, input, revision.field_key, "replacement_requested", now, revision.id, reviewed.review_sequence);
+    }
+    await auditDocument(tx, input.workspaceId, { type: "user", userId: actor.actorUserId }, "neo.document.reviewed", reviewed.id, {
+      requestId: input.requestId, fieldKey: revision.field_key, decision: input.decision,
+    });
+    return { ...projectUploadReceipt(reviewed), reviewSequence: reviewed.review_sequence };
+  });
+}
+
+type DocumentRead = RequestRef & { documentId: string };
+
+export async function readPublicNeoDocument(db: AppDatabase, storage: UploadStorage, input: DocumentRead & { token: string }) {
+  return await readDocumentFile(db, storage, input, async (tx, final) => {
+    await authorizeDocumentLink(tx, input, "document.download_own", final);
+    return { type: "public_token" as const };
+  }, true);
+}
+
+export async function readNeoDocumentForReviewer(db: AppDatabase, storage: UploadStorage, actorUserId: string, input: DocumentRead) {
+  return await readDocumentFile(db, storage, input, async (tx) => {
+    const facts = await loadSubmissionFacts(tx, input, false);
+    const actor = await authorizeDocumentReviewer(tx, actorUserId, input.workspaceId, facts.definition_id, "document.read");
+    return { type: "user" as const, userId: actor.actorUserId };
+  }, false);
+}
+
+async function readDocumentFile(
+  db: AppDatabase, storage: UploadStorage, input: DocumentRead,
+  authorize: (tx: AppDatabase, final: boolean) => Promise<{ type: "user"; userId: string } | { type: "public_token" }>,
+  currentOnly: boolean,
+) {
+  const verified = await db.transaction(async (tx) => {
+    await authorize(tx, false);
+    return await requireReadableDocument(tx, input, currentOnly);
+  });
+  const key = assertNeoCoreTenantStorageKey({ tenantId: input.workspaceId }, verified.storageKey);
+  const data = await storage.get(key);
+  const confirmed = await db.transaction(async (tx) => {
+    const actor = await authorize(tx, true);
+    const file = await requireReadableDocument(tx, input, currentOnly);
+    if (file.storageKey !== verified.storageKey || createHash("sha256").update(data).digest("hex") !== file.contentHash) {
+      throw new NeoDocumentCollectionError("unavailable", "The private file does not match the recorded document.");
+    }
+    await auditDocument(tx, input.workspaceId, actor, "neo.document.opened", input.documentId, { requestId: input.requestId });
+    return file;
+  });
+  return { data, fileName: confirmed.displayName, contentType: confirmed.contentType };
+}
+
+async function requireReadableDocument(db: AppDatabase, input: DocumentRead, currentOnly: boolean) {
+  await requireDocumentRequest(db, input);
+  const facts = await loadSubmissionFacts(db, input, false);
+  const revision = await loadDocumentRevision(db, input, input.documentId);
+  if (!revision.storage_key || !revision.content_hash || !revision.display_name || !revision.content_type || revision.valid_until <= new Date().toISOString()
+    || (currentOnly && revision.replaced_at) || ["staging", "purge_pending", "purged"].includes(revision.status)) throw unavailable();
+  if (currentOnly) {
+    const requirements = await readRequirements(db, input.workspaceId, facts);
+    if (!requirements.some(({ fieldKey, applicable }) => fieldKey === revision.field_key && applicable)) throw unavailable();
+  }
+  return { storageKey: revision.storage_key, contentHash: revision.content_hash, displayName: revision.display_name, contentType: revision.content_type };
+}
+
+export const lookupNeoFormDocuments: NeoFormUploadLookup = async (db, scope) => {
+  const rows = await db.query<{ id: string; field_key: string; display_name: string; content_type: string; size_bytes: number }>(
+    `SELECT revision.id, revision.field_key, revision.display_name, revision.content_type, revision.size_bytes
+     FROM neo_document_requests request
+     JOIN neo_document_revisions revision ON revision.workspace_id = request.workspace_id AND revision.request_id = request.id
+     WHERE request.workspace_id = $1 AND request.instance_id = $2 AND request.submission_id = $3
+       AND revision.status IN ('awaiting_review', 'accepted') AND revision.replaced_at IS NULL
+       AND revision.valid_until > $4 FOR SHARE OF revision`,
+    [scope.workspaceId, scope.instanceId, scope.submissionId, new Date().toISOString()],
+  );
+  return new Map(rows.map((row) => [row.id, {
+    name: row.display_name, mimeType: row.content_type, sizeBytes: row.size_bytes, fieldKey: row.field_key,
+  }]));
+};
+
+export async function purgeExpiredNeoDocuments(
+  db: AppDatabase, storage: UploadStorage, input: { workspaceId?: string; limit?: number; now?: string } = {},
+) {
+  const now = input.now === undefined ? new Date() : new Date(input.now);
+  const limit = input.limit ?? 20;
+  if (!Number.isFinite(now.getTime()) || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new NeoDocumentCollectionError("conflict", "Supply a bounded cleanup limit and a valid time.");
+  }
+  const expires = now.toISOString();
+  const abandoned = new Date(now.getTime() - STAGING_GRACE_MS).toISOString();
+  const retryAt = new Date(now.getTime() + CLEANUP_RETRY_MS).toISOString();
+  const pending = await db.query<{ id: string; workspace_id: string }>(
+    `SELECT id, workspace_id FROM neo_document_revisions WHERE ($1::text IS NULL OR workspace_id = $1) AND status <> 'purged'
+       AND (cleanup_not_before IS NULL OR cleanup_not_before <= $2)
+       AND (status = 'purge_pending' OR retain_until <= $2 OR (status = 'staging' AND created_at <= $3))
+     ORDER BY retain_until, id LIMIT $4`,
+    [input.workspaceId ?? null, expires, abandoned, limit],
+  );
+  let removed = 0;
+  let retry = 0;
+  for (const { id, workspace_id: workspaceId } of pending) {
+    const cleaned = await db.withAdvisoryLock(`neo-document-blob:${id}`, async () => {
+      const work = await db.queryOne<{ storage_key: string; request_id: string }>(
+        `UPDATE neo_document_revisions SET status = 'purge_pending'
+         WHERE workspace_id = $1 AND id = $2 AND status <> 'purged'
+           AND (cleanup_not_before IS NULL OR cleanup_not_before <= $3)
+           AND (status = 'purge_pending' OR retain_until <= $3 OR (status = 'staging' AND created_at <= $4))
+         RETURNING storage_key, request_id`,
+        [workspaceId, id, expires, abandoned],
+      );
+      if (!work) return false;
+      const key = assertNeoCoreTenantStorageKey({ tenantId: workspaceId }, work.storage_key);
+      try {
+        await storage.remove(key);
+      } catch {
+        await db.execute(
+          "UPDATE neo_document_revisions SET cleanup_not_before = $1 WHERE workspace_id = $2 AND id = $3 AND status = 'purge_pending'",
+          [retryAt, workspaceId, id],
+        );
+        retry += 1;
+        return false;
+      }
+      await db.transaction(async (tx) => {
+        await tx.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [workspaceId]);
+        await tx.execute(
+          `UPDATE neo_document_revisions SET status = 'purged', purged_at = $1, storage_key = NULL,
+             display_name = NULL, content_type = NULL, size_bytes = NULL, content_hash = NULL, cleanup_not_before = NULL,
+             operation_key = NULL, uploaded_by_token_id = NULL
+           WHERE workspace_id = $2 AND id = $3 AND status = 'purge_pending'`,
+          [expires, workspaceId, id],
+        );
+        await auditDocument(tx, workspaceId, { type: "system" }, "neo.document.purged", id, { requestId: work.request_id });
+      });
+      return true;
+    });
+    if (cleaned) removed += 1;
+  }
+  return { removed, retry };
+}
+
+type DocumentReminder = {
+  field_key: string; revision_id: string | null; purpose: "missing" | "expires_soon" | "replacement_requested";
+  due_at: string; request_id: string; instance_id: string; submission_id: string; review_sequence: number | null;
+};
+
+type DocumentReminderRef = { workspaceId: string; instanceId: string; reminderId: string; now: string };
+
+export async function listDueNeoDocumentReminders(
+  db: AppDatabase, input: { workspaceId?: string; now: string; limit?: number },
+): Promise<DocumentReminderRef[]> {
+  const limit = input.limit ?? 25;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isFinite(Date.parse(input.now))) {
+    throw new NeoDocumentCollectionError("conflict", "Supply a bounded reminder page and a valid time.");
+  }
+  const rows = await db.query<{ id: string; workspace_id: string; instance_id: string }>(
+    `SELECT reminder.id, request.workspace_id, request.instance_id FROM neo_document_reminders reminder
+     JOIN neo_document_requests request ON request.workspace_id = reminder.workspace_id AND request.id = reminder.request_id
+     WHERE ($1::text IS NULL OR reminder.workspace_id = $1) AND reminder.due_at <= $2 AND reminder.handed_off_at IS NULL
+       AND (reminder.next_check_at IS NULL OR reminder.next_check_at <= $2)
+     ORDER BY reminder.due_at, reminder.id LIMIT $3`, [input.workspaceId ?? null, input.now, limit],
+  );
+  return rows.map((row) => ({ workspaceId: row.workspace_id, instanceId: row.instance_id, reminderId: row.id, now: input.now }));
+}
+
+async function findDueDocumentReminder(db: AppDatabase, input: DocumentReminderRef, lock = false) {
+  return await db.queryOne<DocumentReminder>(
+    `SELECT reminder.field_key, reminder.revision_id, reminder.purpose, reminder.due_at, reminder.review_sequence,
+       request.id AS request_id, request.instance_id, request.submission_id
+     FROM neo_document_reminders reminder
+     JOIN neo_document_requests request ON request.workspace_id = reminder.workspace_id AND request.id = reminder.request_id
+     WHERE reminder.workspace_id = $1 AND request.instance_id = $2 AND reminder.id = $3
+       AND reminder.due_at <= $4${lock ? " AND reminder.handed_off_at IS NULL FOR UPDATE OF reminder" : ""}`,
+    [input.workspaceId, input.instanceId, input.reminderId, input.now],
+  );
+}
+
+export async function getEligibleNeoDocumentReminder(db: AppDatabase, input: DocumentReminderRef) {
+  return await readEligibleDocumentReminder(db, input, false);
+}
+
+async function readEligibleDocumentReminder(db: AppDatabase, input: DocumentReminderRef, lock: boolean) {
+  const reminder = await findDueDocumentReminder(db, input);
+  if (!reminder) return undefined;
+  const scope = {
+    workspaceId: input.workspaceId, instanceId: input.instanceId, submissionId: reminder.submission_id, requestId: reminder.request_id,
+  };
+  const workspace = await db.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 AND status = 'active'", [input.workspaceId]);
+  if (!workspace) return undefined;
+  const facts = await loadSubmissionFacts(db, scope, lock);
+  if (lock) {
+    const active = await db.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 AND status = 'active' FOR SHARE", [input.workspaceId]);
+    if (!active || !await findDueDocumentReminder(db, input, true)) return undefined;
+  }
+  if (facts.programme_status !== "open" || ["rejected", "withdrawn"].includes(facts.submission_status)) return undefined;
+  const requirements = await readRequirements(db, input.workspaceId, facts);
+  const field = (await checklist(db, scope, requirements, input.now)).find(({ fieldKey }) => fieldKey === reminder.field_key);
+  if (!field) return undefined;
+  if (reminder.purpose === "missing") {
+    if (!field.required || field.status !== "missing") return undefined;
+    const latestFile = await db.queryOne<{ id: string }>(
+      `SELECT id FROM neo_document_revisions WHERE workspace_id = $1 AND request_id = $2 AND field_key = $3
+         AND finalized_at IS NOT NULL ORDER BY finalized_at DESC, id DESC LIMIT 1`, [input.workspaceId, scope.requestId, reminder.field_key],
+    );
+    if ((latestFile?.id ?? null) !== reminder.revision_id) return undefined;
+  }
+  if (reminder.purpose !== "missing" && field.documentId !== reminder.revision_id) return undefined;
+  if (reminder.purpose === "replacement_requested") {
+    if (field.status !== "replacement_requested" || !field.documentId) return undefined;
+    const revision = await loadDocumentRevision(db, scope, field.documentId);
+    if (revision.review_sequence !== reminder.review_sequence || revision.status !== field.status) return undefined;
+  }
+  if (reminder.purpose === "expires_soon" && !["awaiting_review", "accepted"].includes(field.status)) return undefined;
+  return { ...scope, reminderId: input.reminderId, fieldKey: reminder.field_key, purpose: reminder.purpose, dueAt: reminder.due_at };
+}
+
+type EligibleDocumentReminder = NonNullable<Awaited<ReturnType<typeof getEligibleNeoDocumentReminder>>>;
+
+export async function handoffNeoDocumentReminder(
+  db: AppDatabase, input: DocumentReminderRef,
+  enqueue: (transaction: AppDatabase, reminder: EligibleDocumentReminder) => Promise<void>,
+) {
+  return await db.transaction(async (tx) => {
+    const eligible = await readEligibleDocumentReminder(tx, input, true);
+    if (!eligible) {
+      const nextCheckAt = new Date(Date.parse(input.now) + CLEANUP_RETRY_MS).toISOString();
+      await tx.execute(
+        `UPDATE neo_document_reminders reminder SET next_check_at = $1
+         FROM neo_document_requests request WHERE request.workspace_id = reminder.workspace_id AND request.id = reminder.request_id
+           AND reminder.workspace_id = $2 AND request.instance_id = $3 AND reminder.id = $4 AND reminder.handed_off_at IS NULL`,
+        [nextCheckAt, input.workspaceId, input.instanceId, input.reminderId],
+      );
+      return false;
+    }
+    await enqueue(tx, eligible);
+    await tx.execute("UPDATE neo_document_reminders SET handed_off_at = $1 WHERE workspace_id = $2 AND id = $3",
+      [input.now, input.workspaceId, input.reminderId]);
+    return true;
+  });
+}

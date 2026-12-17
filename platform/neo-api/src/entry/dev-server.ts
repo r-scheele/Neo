@@ -10,6 +10,7 @@ import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
+import { purgeExpiredNeoDocuments } from "../neo-core/document-collection";
 import { createNeoProgrammeSandboxPaystackProvider, NeoProgrammePaymentError, receiveNeoProgrammePaymentWebhook } from "../neo-core/programme-payment-intents";
 import { randomUUID } from "node:crypto";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
@@ -243,6 +244,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   let workerRunning = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
+  let lastNeoDocumentCleanup = 0;
   let lastWorkflowDeadlineSweep = 0;
   const runWorker = async () => {
     if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
@@ -252,6 +254,12 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       if (Date.now() - lastHomesMediaCleanup >= 30_000) {
         lastHomesMediaCleanup = Date.now();
         await drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined);
+      }
+      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoDocumentCleanup >= 30_000) {
+        lastNeoDocumentCleanup = Date.now();
+        await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5 }).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", error instanceof Error ? error.name : "UnknownError");
+        });
       }
       if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {
         lastWorkflowDeadlineSweep = Date.now();

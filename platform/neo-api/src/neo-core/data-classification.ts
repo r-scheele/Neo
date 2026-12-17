@@ -246,6 +246,36 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "supported",
   },
   {
+    table: "neo_document_policies", category: "workspace_metadata", privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "The sealed policy follows its published definition." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with the published definition after dependent requests are removed." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_document_requests", category: "workspace_metadata", privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "The request follows its owning submission." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with the submission after file cleanup." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_document_revisions", category: "workspace_metadata", privacySensitiveFields: ["display_name", "storage_key", "content_hash", "operation_key", "uploaded_by_token_id"],
+    retention: { kind: "while_active", note: "The sealed policy sets the file's validity and deletion dates. The revision retains a minimal history record after removal." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Remove private bytes before deleting the request or workspace records." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_document_review_events", category: "audit", privacySensitiveFields: ["reviewer_user_id"],
+    retention: { kind: "while_active", note: "Keep reviewer decisions with the revision history." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with the revision." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_document_reminders", category: "workspace_metadata", privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "A reminder tracks the request or revision that produced it." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with the request or revision." },
+    legalHold: "supported",
+  },
+  {
     table: "neo_verification_requests",
     category: "membership",
     privacySensitiveFields: ["subject_user_id"],

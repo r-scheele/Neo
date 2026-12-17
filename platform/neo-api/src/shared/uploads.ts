@@ -361,7 +361,7 @@ function safeFileName(fileName: string): string {
   return (basename(fileName).replace(/[^A-Za-z0-9._ -]/g, "_").slice(0, 120) || "upload").trim();
 }
 
-function looksLikeContentType(data: Buffer, contentType: string): boolean {
+export function looksLikeContentType(data: Buffer, contentType: string): boolean {
   if (contentType === "application/pdf") return data.subarray(0, 5).toString("ascii") === "%PDF-";
   if (contentType === "image/gif") return ["GIF87a", "GIF89a"].includes(data.subarray(0, 6).toString("ascii"));
   if (contentType === "image/jpeg") return data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
