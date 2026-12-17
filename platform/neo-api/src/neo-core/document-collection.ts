@@ -765,7 +765,7 @@ type DocumentReminder = {
 type DocumentReminderRef = { workspaceId: string; instanceId: string; reminderId: string; now: string };
 
 export async function listDueNeoDocumentReminders(
-  db: AppDatabase, input: { workspaceId?: string; now: string; limit?: number },
+  db: AppDatabase, input: { workspaceId?: string; now: string; limit?: number; submissionKind?: "application" | "participant" },
 ): Promise<DocumentReminderRef[]> {
   const limit = input.limit ?? 25;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isFinite(Date.parse(input.now))) {
@@ -774,9 +774,13 @@ export async function listDueNeoDocumentReminders(
   const rows = await db.query<{ id: string; workspace_id: string; instance_id: string }>(
     `SELECT reminder.id, request.workspace_id, request.instance_id FROM neo_document_reminders reminder
      JOIN neo_document_requests request ON request.workspace_id = reminder.workspace_id AND request.id = reminder.request_id
+     JOIN neo_programme_submissions submission ON submission.workspace_id = request.workspace_id
+       AND submission.instance_id = request.instance_id AND submission.id = request.submission_id
      WHERE ($1::text IS NULL OR reminder.workspace_id = $1) AND reminder.due_at <= $2 AND reminder.handed_off_at IS NULL
        AND (reminder.next_check_at IS NULL OR reminder.next_check_at <= $2)
-     ORDER BY reminder.due_at, reminder.id LIMIT $3`, [input.workspaceId ?? null, input.now, limit],
+       AND ($4::text IS NULL OR submission.kind = $4)
+     ORDER BY GREATEST(reminder.due_at, reminder.next_check_at), reminder.id LIMIT $3`,
+    [input.workspaceId ?? null, input.now, limit, input.submissionKind ?? null],
   );
   return rows.map((row) => ({ workspaceId: row.workspace_id, instanceId: row.instance_id, reminderId: row.id, now: input.now }));
 }
@@ -829,18 +833,18 @@ async function readEligibleDocumentReminder(db: AppDatabase, input: DocumentRemi
     if (revision.review_sequence !== reminder.review_sequence || revision.status !== field.status) return undefined;
   }
   if (reminder.purpose === "expires_soon" && !["awaiting_review", "accepted"].includes(field.status)) return undefined;
-  return { ...scope, reminderId: input.reminderId, fieldKey: reminder.field_key, purpose: reminder.purpose, dueAt: reminder.due_at };
+  return { ...scope, reminderId: input.reminderId, versionId: facts.version_id, fieldKey: reminder.field_key, purpose: reminder.purpose, dueAt: reminder.due_at };
 }
 
 type EligibleDocumentReminder = NonNullable<Awaited<ReturnType<typeof getEligibleNeoDocumentReminder>>>;
 
 export async function handoffNeoDocumentReminder(
   db: AppDatabase, input: DocumentReminderRef,
-  enqueue: (transaction: AppDatabase, reminder: EligibleDocumentReminder) => Promise<void>,
+  enqueue: (transaction: AppDatabase, reminder: EligibleDocumentReminder) => Promise<void | boolean>,
 ) {
   return await db.transaction(async (tx) => {
     const eligible = await readEligibleDocumentReminder(tx, input, true);
-    if (!eligible) {
+    if (!eligible || await enqueue(tx, eligible) === false) {
       const nextCheckAt = new Date(Date.parse(input.now) + CLEANUP_RETRY_MS).toISOString();
       await tx.execute(
         `UPDATE neo_document_reminders reminder SET next_check_at = $1
@@ -850,7 +854,6 @@ export async function handoffNeoDocumentReminder(
       );
       return false;
     }
-    await enqueue(tx, eligible);
     await tx.execute("UPDATE neo_document_reminders SET handed_off_at = $1 WHERE workspace_id = $2 AND id = $3",
       [input.now, input.workspaceId, input.reminderId]);
     return true;
