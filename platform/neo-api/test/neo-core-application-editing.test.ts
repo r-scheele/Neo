@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 
 import { sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { webResponseForRequest } from "../src/entry/web";
 import { compileNeoApplicationDefinition } from "../src/neo-core/application-definition";
 import { planNeoApplicationEdit, requestsUnpaidReport } from "../src/neo-core/application-edit-request";
-import { replayNeoApplicationDefinitionVersion, updateNeoApplicationDraft } from "../src/neo-core/application-lifecycle";
-import { createProgrammeInstance, getProgrammeInstance, getProgrammeSubmission, recordProgrammePaymentEvent } from "../src/neo-core/programme-runtime";
+import { createNeoApplicationDraft, publishNeoApplicationDefinition, replayNeoApplicationDefinitionVersion, updateNeoApplicationDraft } from "../src/neo-core/application-lifecycle";
+import { getNeoRegistrationDocuments, sealNeoDocumentPolicy } from "../src/neo-core/document-collection";
+import { createPublicNeoFormDraft, uploadPublicNeoFormDocument } from "../src/neo-core/form-drafts";
+import { issueNeoPublicAccessToken } from "../src/neo-core/public-access";
+import { createNeoWorkspace } from "../src/neo-core/workspaces";
+import { educationConsultantDefinition, educationDocumentPolicy, educationForm } from "./neo-core-education-consultant-fixture";
+import { createProgrammeInstance, getProgrammeInstance, getProgrammeSubmission, recordProgrammePaymentEvent, transitionProgrammeInstanceStatus } from "../src/neo-core/programme-runtime";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { editionFixture, editTestEnv, seedApplicationEditor, seedApplicationFinance, syntheticSeller } from "./fixtures/neo-application-editing";
 
@@ -164,4 +170,111 @@ test("seller edit route protects confirmation, keeps old submissions, and report
   const keepDraft = await state();
   assert.equal((await post("publish", next))?.status, 409);
   assert.deepEqual(await state(), keepDraft);
+});
+
+test("capacity edit carries the sealed passport policy into future intakes", async (t) => {
+  t.mock.method(globalThis, "fetch", () => assert.fail("The edit and upload must not contact a provider"));
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const { owner, challenge } = await syntheticSeller(db, "+2348015100040", "Education Consultant");
+  const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Education Consultancy", environment: "test" });
+  const actor = { workspaceId: workspace.id, actorUserId: owner.id };
+  const draft = await createNeoApplicationDraft(db, {
+    ...actor, key: "education", name: "Education Applications", definition: educationConsultantDefinition,
+  });
+  const target = { ...actor, definitionId: draft.id };
+  const { version } = await publishNeoApplicationDefinition(db, { ...target, expectedDigest: draft.draftDigestSha256 });
+  await sealNeoDocumentPolicy(db, { ...actor, versionId: version.id, rules: educationDocumentPolicy });
+  const policy = (id: string) => db.queryOne<{ rules_json: string; sealed_at: string }>(
+    "SELECT rules_json, sealed_at FROM neo_document_policies WHERE workspace_id = $1 AND version_id = $2", [workspace.id, id],
+  );
+  const oldPolicy = await policy(version.id);
+  assert.ok(oldPolicy);
+  const cookie = sellerSessionCookie(await verifySellerAuthChallenge(db, (await challenge()).token), editTestEnv.AUTH_SESSION_SECRET);
+  const post = (step: string, payload: unknown) => webResponseForRequest(db, editTestEnv, "POST",
+    `/seller/programmes/${workspace.id}/definitions/${draft.id}/edit/${step}`,
+    JSON.stringify(payload), { cookie, contentType: "application/json" },
+  );
+  const passport = "international_passport";
+  async function startIntake(key: string) {
+    const instance = await createProgrammeInstance(db, { ...target, key, name: key });
+    await transitionProgrammeInstanceStatus(db, { ...actor, instanceId: instance.id, to: "open" });
+    const link = await issueNeoPublicAccessToken(db, {
+      ...actor, scopeType: "programme", scopeRef: instance.id, capabilities: ["form.submit", "document.upload"],
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    });
+    const scope = { workspaceId: workspace.id, instanceId: instance.id };
+    const registration = await createPublicNeoFormDraft(db, {
+      ...scope, ...educationForm, token: link.token, operationKey: randomUUID(), secret: editTestEnv.AUTH_SESSION_SECRET,
+    });
+    return {
+      instance, registration,
+      documents: { ...scope, submissionId: registration.submissionId, token: registration.statusToken },
+    };
+  }
+
+  const old = await startIntake("original");
+  const oldChecklist = await getNeoRegistrationDocuments(db, old.documents);
+  assert.ok(oldChecklist?.items.some((item) => item.fieldKey === passport && item.required && item.status === "missing"));
+  async function prepareCapacity(capacity: number) {
+    const input = { request: `Increase capacity to ${capacity} applicants`, formKey: educationForm.formKey };
+    const preview = await post("preview", input);
+    assert.equal(preview?.status, 200, String(preview?.body));
+    return { ...input, ...JSON.parse(String(preview?.body)).publish };
+  }
+  const result = await post("publish", await prepareCapacity(650));
+  assert.equal(result?.status, 201, String(result?.body));
+  const { versionId } = JSON.parse(String(result?.body));
+  const future = await startIntake("future");
+  assert.equal(future.instance.versionId, versionId);
+  assert.equal(future.instance.effectiveMaxApplications, 650);
+  const checklist = await getNeoRegistrationDocuments(db, future.documents);
+  assert.ok(checklist?.canUpload, "The new intake must open a public document request for uploads");
+  assert.ok(checklist.items.some((item) => item.fieldKey === passport && item.required && item.status === "missing"));
+  const payload = Buffer.from("%PDF-1.7\nSynthetic passport fixture.\n%%EOF\n");
+  let written: Buffer | undefined;
+  function missingUpload(): never {
+    throw Object.assign(new Error("Missing synthetic upload"), { code: "ENOENT" });
+  }
+  const uploaded = await uploadPublicNeoFormDocument(db, {
+    ...future.documents, requestId: checklist.requestId, formToken: future.registration.formToken,
+    fieldKey: passport, operationKey: randomUUID(),
+    file: { fileName: "synthetic-passport.pdf", contentType: "application/pdf", data: payload },
+  }, {
+    storage: {
+      async put(_key, file) { written = file.data; },
+      async get() { return written ?? missingUpload(); },
+      async remove() { written = undefined; },
+    },
+    inspect: async () => "accepted",
+  });
+  assert.deepEqual(written, payload);
+  assert.ok((await getNeoRegistrationDocuments(db, future.documents))?.items.some(
+    (item) => item.fieldKey === passport && item.documentId === uploaded.documentId && item.status === "awaiting_review",
+  ));
+  assert.deepEqual(await policy(versionId), oldPolicy);
+  assert.deepEqual(await policy(version.id), oldPolicy);
+  assert.deepEqual(await getNeoRegistrationDocuments(db, old.documents), oldChecklist);
+  const original = await getProgrammeInstance(db, { ...actor, instanceId: old.instance.id });
+  assert.equal(original.versionId, version.id);
+  assert.equal(original.effectiveMaxApplications, 500);
+
+  const next = await prepareCapacity(800);
+  const definitionState = () => db.queryOne(
+    "SELECT latest_version_id, draft_digest_sha256 FROM neo_application_definitions WHERE id = $1", [draft.id],
+  );
+  const before = await definitionState();
+  const versions = () => db.query(
+    "SELECT id FROM neo_application_definition_versions WHERE definition_id = $1 ORDER BY version_number", [draft.id],
+  );
+  const beforeVersions = await versions();
+  // Model a stored legacy policy whose passport rule no longer matches the definition.
+  await db.execute("UPDATE neo_document_policies SET rules_json = $1 WHERE workspace_id = $2 AND version_id = $3",
+    [JSON.stringify(educationDocumentPolicy.filter((rule) => rule.fieldKey !== passport)), workspace.id, versionId]);
+  const blocked = await post("publish", next);
+  assert.equal(blocked?.status, 409, String(blocked?.body));
+  assert.match(String(blocked?.body), /compatible document policy/i);
+  assert.deepEqual(await definitionState(), before);
+  assert.deepEqual(await versions(), beforeVersions);
 });

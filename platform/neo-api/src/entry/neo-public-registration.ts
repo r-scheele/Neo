@@ -1,19 +1,27 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 
 import type { NeoFieldDefinition } from "../neo-core/application-definition";
 import { NeoApplicationLifecycleError } from "../neo-core/application-lifecycle";
 import {
   createPublicNeoFormDraft, NeoFormDraftError, readNeoPublicRegistrationForm, readNeoPublicRegistrationStatus,
-  recoverNeoFormDraft, savePublicNeoFormDraft, submitPublicNeoFormDraft,
+  recoverNeoFormDraft, savePublicNeoFormDraft, submitPublicNeoFormDraft, uploadPublicNeoFormDocument,
 } from "../neo-core/form-drafts";
+import { getNeoRegistrationDocuments, NeoDocumentCollectionError, type NeoDocumentInspection } from "../neo-core/document-collection";
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError, type NeoProgrammeSubmissionStatus } from "../neo-core/programme-runtime";
 import { NeoPublicAccessError } from "../neo-core/public-access";
+import { NeoBillingEntitlementError } from "../neo-core/workspace-billing";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
+import type { UploadStorage } from "../shared/uploads";
 import type { WebResponse } from "./web";
+import { interpolateRegistrationCopy, publicRegistrationCopy } from "./neo-public-registration-copy";
+
+import { enqueueNeoRegistrationConfirmation, exchangeNeoWhatsAppRegistration } from "../../../../whatsapp/neo-registration/src/registration";
 
 type Draft = Awaited<ReturnType<typeof recoverNeoFormDraft>>;
+type Documents = NonNullable<Awaited<ReturnType<typeof getNeoRegistrationDocuments>>>;
+const MAX_BROWSER_DOCUMENT_BYTES = 5_000_000;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const KEY = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -31,9 +39,33 @@ export function isNeoPublicRegistrationPath(pathname: string): boolean {
 
 export async function neoPublicRegistrationResponse(
   db: AppDatabase, env: RuntimeEnv, method: "GET" | "POST", parts: string[], query: URLSearchParams,
-  request: { body: string; contentType?: string; cookie?: string },
+  request: { body?: string | Buffer; contentType?: string; cookie?: string; storage?: UploadStorage; inspect?: NeoDocumentInspection },
 ): Promise<WebResponse> {
   const [, workspaceId, instanceId, route, submissionId, operation] = parts;
+  const copy = publicRegistrationCopy(env.NEO_PUBLIC_REGISTRATION_COPY);
+  const t = escapedUi(copy);
+  const data = (key: string, fallback: string) => copy.text(`data.${workspaceId}.${instanceId}.${key}`, fallback);
+  function validationDetail(error: NeoFormValidationError, formKey?: string) {
+    const { reason, template, field, values } = error.detail;
+    const labelKey = field?.type === "file_upload" ? documentLabelKey(field.key)
+      : field && formKey ? `form.${formKey}.field.${field.key}` : undefined;
+    const localizedLabel = labelKey && field
+      ? copy.localized(`data.${workspaceId}.${instanceId}.${labelKey}`, field.label) : undefined;
+    const message = copy.localized(`validation.${reason}`, template);
+    const labelText = escapeHtml(localizedLabel?.value ?? field?.label ?? "");
+    const label = message.englishFallback && localizedLabel && !localizedLabel.englishFallback
+      ? `<span lang="${escapeHtml(copy.locale)}" dir="${copy.direction}">${labelText}</span>` : labelText;
+    const substitutions = Object.fromEntries(Object.entries(values ?? {}).map(([key, value]) =>
+      [key, escapeHtml(typeof value === "number" ? copy.number(value) : value)]));
+    const text = interpolateRegistrationCopy(escapeHtml(message.value), { ...substitutions, label });
+    return message.englishFallback ? `<span lang="en" dir="ltr">${text}</span>` : text;
+  }
+  const renderPage = (status: number, title: string, content: string) => page(copy, status, title, content);
+  const returnLink = (path: string, label = t("returnToRegistration")) => `<p><a href="${path}">${label}</a></p>`;
+  const unavailable = () => renderPage(404, copy.ui("unavailable"), `<p>${t("checkLink")}</p>`);
+  const forbidden = () => renderPage(403, copy.ui("forbidden"), `<p>${t("refresh")}</p>`);
+  const uploadUnavailable = (path: string) => renderPage(503, copy.ui("uploadUnavailable"),
+    `<p>${t("tryLater")}</p>${returnLink(path)}`);
   const secret = env.AUTH_SESSION_SECRET;
   if (!secret || secret.length < 32 || !workspaceId || !ID.test(workspaceId) || !instanceId || !ID.test(instanceId)) return unavailable();
   const programme = { workspaceId, instanceId };
@@ -52,12 +84,14 @@ export async function neoPublicRegistrationResponse(
       "Set-Cookie": `${nameFor(path)}=${value}; Path=${path}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure}`,
     } : {}) },
   });
-  const form = new URLSearchParams(request.body);
-  function verifiedWrite(path: string, credential: string) {
-    if (request.contentType?.split(";")[0]?.trim().toLowerCase() !== "application/x-www-form-urlencoded") return false;
-    const supplied = form.get("csrf");
-    return Boolean(supplied && TOKEN.test(supplied) && timingSafeEqual(Buffer.from(supplied, "base64url"), stamp(path, credential)));
+  const mediaType = request.contentType?.split(";")[0]?.trim().toLowerCase();
+  const form = new URLSearchParams(typeof request.body === "string" ? request.body : undefined);
+  function verifiedCsrf(path: string, credential: string, supplied: unknown) {
+    return typeof supplied === "string" && TOKEN.test(supplied)
+      && timingSafeEqual(Buffer.from(supplied, "base64url"), stamp(path, credential));
   }
+  const verifiedWrite = (path: string, credential: string) =>
+    mediaType === "application/x-www-form-urlencoded" && verifiedCsrf(path, credential, form.get("csrf"));
   const csrf = (path: string, credential: string) => hidden("csrf", stamp(path, credential).toString("base64url"));
 
   try {
@@ -78,8 +112,10 @@ export async function neoPublicRegistrationResponse(
       const scope = { ...programme, token, pageKey, formKey };
       if (method === "GET") {
         const preview = await readNeoPublicRegistrationForm(db, scope);
-        return page(200, preview.title, `${preview.description ? `<p>${escapeHtml(preview.description)}</p>` : ""}
-          <form method="post" action="${start}">${csrf(start, credential)}<button>Start registration</button></form>`);
+        const formText = (key: string, fallback: string) => data(`form.${formKey}.${key}`, fallback);
+        const description = formText("description", preview.description ?? "");
+        return renderPage(200, formText("title", preview.title), `${description ? `<p>${escapeHtml(description)}</p>` : ""}
+          <form method="post" action="${start}">${csrf(start, credential)}<button>${t("start")}</button></form>`);
       }
       if (!verifiedWrite(start, credential)) return forbidden();
       const draft = await createPublicNeoFormDraft(db, { ...scope, operationKey, secret });
@@ -100,6 +136,13 @@ export async function neoPublicRegistrationResponse(
         throw error;
       }
     }
+    if (operation === "whatsapp" && parts.length === 6 && method === "GET") {
+      const access = await exchangeNeoWhatsAppRegistration(db, scope, query.get("handoff") ?? "", secret);
+      if (!access) return unavailable();
+      const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: access.statusToken });
+      const draft = await editableDraft(access.formToken, status.status);
+      return redirect(path, `${draft ? access.formToken : "-"}.${access.statusToken}`);
+    }
     if (operation === "resume" && parts.length === 6 && method === "GET") {
       const formToken = query.get("form");
       const statusToken = query.get("status") ?? "";
@@ -108,45 +151,138 @@ export async function neoPublicRegistrationResponse(
       const draft = await editableDraft(formToken, status.status);
       return redirect(path, `${draft ? formToken : "-"}.${statusToken}`);
     }
-    if (parts.length !== 5) return unavailable();
+    const uploadPath = `${path}/upload`;
+    const isUpload = operation === "upload" && parts.length === 6 && method === "POST";
+    if (parts.length !== 5 && !isUpload) return unavailable();
     const credential = credentialFor(path) ?? "";
     const [formToken, statusToken, extra] = credential.split(".");
     if (!formToken || !statusToken || extra !== undefined || !TOKEN.test(statusToken) || (formToken !== "-" && !TOKEN.test(formToken))) return unavailable();
     const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: statusToken });
+    const documentScope = { ...scope, token: statusToken };
+    if (isUpload) {
+      if (formToken === "-" || status.status !== "draft" && status.status !== "changes_requested") return forbidden();
+      if (mediaType !== "multipart/form-data" || !request.contentType || !Buffer.isBuffer(request.body)) return forbidden();
+      let upload: FormData;
+      try {
+        upload = await new Response(new Uint8Array(request.body), { headers: { "Content-Type": request.contentType } }).formData();
+      } catch {
+        return renderPage(400, copy.ui("chooseDocument"), returnLink(path));
+      }
+      if (!verifiedCsrf(uploadPath, credential, upload.get("csrf"))) return forbidden();
+      const documents = await getNeoRegistrationDocuments(db, documentScope);
+      if (!documents?.canUpload) return forbidden();
+      const { inspect, storage } = request;
+      if (!inspect || !storage) return uploadUnavailable(path);
+      const fieldKey = upload.get("field");
+      const operationKey = upload.get("uploadOperation");
+      const revision = upload.get("currentDocument");
+      const files = upload.getAll("document");
+      const file = files[0];
+      if (typeof fieldKey !== "string" || !KEY.test(fieldKey) || typeof operationKey !== "string" || !ID.test(operationKey)
+        || (revision !== null && (typeof revision !== "string" || !ID.test(revision)))
+        || files.length !== 1 || !file || typeof file === "string" || file.size === 0 || file.size > MAX_BROWSER_DOCUMENT_BYTES) {
+        return renderPage(400, copy.ui("supportedDocument"), returnLink(path));
+      }
+      try {
+        await uploadPublicNeoFormDocument(db, {
+          ...documentScope, requestId: documents.requestId, formToken, fieldKey, operationKey,
+          expectedRevisionId: revision ?? undefined,
+          file: { fileName: file.name, contentType: file.type, data: Buffer.from(await file.arrayBuffer()) },
+        }, {
+          storage,
+          async inspect(file) {
+            try {
+              return await inspect(file);
+            } catch {
+              throw new NeoDocumentCollectionError("unavailable", "Document inspection is unavailable.");
+            }
+          },
+        });
+      } catch (error) {
+        if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") return uploadUnavailable(path);
+        if (error instanceof NeoDocumentCollectionError && (error.code === "invalid_file" || error.code === "conflict")) {
+          return renderPage(error.code === "conflict" ? 409 : 400, copy.ui("uploadFailed"),
+            `<p role="alert">${t("uploadError", { detail: error.message })}</p>${returnLink(path)}`);
+        }
+        throw error;
+      }
+      return redirect(path);
+    }
+    function draftPage(draft: Draft, documents?: Documents, validationError?: NeoFormValidationError) {
+      const guard = csrf(path, credential) + hidden("revision", String(draft.revision));
+      const upload = documents?.canUpload && request.inspect && request.storage
+        ? { path: uploadPath, guard: csrf(uploadPath, credential), replacementOnly: status.status === "changes_requested" } : undefined;
+      const documentSection = renderDocuments(copy, data, documents, upload, Boolean(documents?.canUpload && !upload));
+      if (draft.replacement) {
+        const submit = draft.replacement.canResubmit && documents?.canUpload
+          ? `<form method="post" action="${path}">${guard}${hidden("action", "submit")}<button>${t("submitReplacement")}</button></form>` : "";
+        return renderPage(200, copy.ui("replaceDocuments"), documentSection + submit);
+      }
+      const formText = (key: string, fallback: string) => data(`form.${draft.form.formKey}.${key}`, fallback);
+      const error = validationError ? `<div role="alert" tabindex="-1" autofocus><h2>${t("checkAnswers")}</h2><p>${t("answersNotSaved")} ${validationDetail(validationError, draft.form.formKey)}</p></div>` : "";
+      return renderPage(validationError ? 400 : 200, formText("title", draft.form.title),
+        error + renderDraft(copy, formText, draft, path, guard, documentSection));
+    }
     if (method === "POST") {
       if (formToken === "-" || !verifiedWrite(path, credential)) return forbidden();
       const expectedRevision = Number(form.get("revision"));
-      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) return page(400, "Registration", "<p>Open the latest revision and try again.</p>");
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) return renderPage(400, copy.ui("registration"), returnLink(path, t("latestRevision")));
       if (form.get("action") === "submit") {
-        await submitPublicNeoFormDraft(db, { ...scope, token: formToken, expectedRevision });
+        try {
+          await db.transaction(async (tx) => {
+            await submitPublicNeoFormDraft(tx, { ...scope, token: formToken, expectedRevision });
+            await enqueueNeoRegistrationConfirmation(tx, scope);
+          });
+        } catch (error) {
+          if (!(error instanceof NeoFormValidationError)) throw error;
+          const draft = await editableDraft(formToken, status.status);
+          return renderPage(400, copy.ui("checkAnswers"),
+            `<p role="alert">${validationDetail(error, draft?.form.formKey)}</p>${returnLink(path)}`);
+        }
       } else if (form.get("action") === "save" && (status.status === "draft" || status.status === "changes_requested")) {
         const draft = await recoverNeoFormDraft(db, { ...scope, token: formToken });
-        await savePublicNeoFormDraft(db, { ...scope, token: formToken, expectedRevision, answers: submittedAnswers(draft, form) });
+        const documents = await getNeoRegistrationDocuments(db, documentScope);
+        const answers = submittedAnswers(draft, form, documents);
+        try {
+          await savePublicNeoFormDraft(db, { ...scope, token: formToken, expectedRevision, answers });
+        } catch (error) {
+          if (error instanceof NeoFormValidationError && !draft.replacement) {
+            return draftPage({ ...draft, answers, revision: expectedRevision }, documents, error);
+          }
+          throw error;
+        }
       } else {
         return forbidden();
       }
       return redirect(path);
     }
     const draft = await editableDraft(formToken, status.status);
+    const documents = await getNeoRegistrationDocuments(db, documentScope);
     if (!draft) {
-      const label = status.status.replaceAll("_", " ");
-      return page(200, "Registration status", `<dl><dt>Application</dt><dd>${escapeHtml(label)}</dd>
-        <dt>Payment</dt><dd>${escapeHtml(status.paymentStatus.replaceAll("_", " "))}</dd></dl>`);
+      const label = (key: string, value: string) => escapeHtml(copy.text(`status.${key}.${value}`, value.replaceAll("_", " ")));
+      const submitted = status.submittedAt ? `<dt>${t("submittedAt")}</dt><dd><time datetime="${escapeHtml(status.submittedAt)}"><bdi>${escapeHtml(copy.date(status.submittedAt))}</bdi></time></dd>` : "";
+      return renderPage(200, copy.ui("status"), `<dl><dt>${t("application")}</dt><dd>${label("application", status.status)}</dd>
+        <dt>${t("payment")}</dt><dd>${label("payment", status.paymentStatus)}</dd>${submitted}</dl>${renderDocuments(copy, data, documents)}`);
     }
-    const guard = csrf(path, credential) + hidden("revision", String(draft.revision));
-    return page(200, draft.form.title, renderDraft(draft, path, guard));
+    return draftPage(draft, documents);
   } catch (error) {
-    if (error instanceof NeoFormValidationError) return page(400, "Check your answers", `<p role="alert">${escapeHtml(error.message)}</p>`);
+    const path = submissionId && ID.test(submissionId) ? `${root}/draft/${submissionId}` : start;
+    if (error instanceof NeoFormValidationError) return renderPage(400, copy.ui("checkAnswers"),
+      `<p role="alert">${validationDetail(error)}</p>${returnLink(path)}`);
+    if (error instanceof NeoBillingEntitlementError) {
+      return renderPage(409, copy.ui("submissionUnavailable"), `<p role="alert">${t("contactOrganiser")}</p>`);
+    }
     if (error instanceof NeoFormDraftError && error.code === "conflict") {
-      return page(409, "Draft changed", "<p role=\"alert\">Open the latest draft and try again.</p>");
+      return renderPage(409, copy.ui("draftChanged"), `<div role="alert">${returnLink(path, t("latestDraft"))}</div>`);
     }
     if (error instanceof NeoFormDraftError || error instanceof NeoPublicAccessError
-      || error instanceof NeoApplicationLifecycleError || error instanceof NeoProgrammeRuntimeError) return unavailable();
+      || error instanceof NeoApplicationLifecycleError || error instanceof NeoProgrammeRuntimeError || error instanceof NeoDocumentCollectionError) return unavailable();
     throw error;
   }
 }
 
-function submittedAnswers(draft: Draft, form: URLSearchParams) {
+function submittedAnswers(draft: Draft, form: URLSearchParams, documents?: Documents) {
+  const byField = new Map(documents?.items.map((item) => [item.fieldKey, item]));
   return Object.fromEntries(draft.form.sections.map((section) => {
     const previous = draft.answers[section.key];
     const rowCount = section.repeatable?.max ?? 1;
@@ -155,6 +291,9 @@ function submittedAnswers(draft: Draft, form: URLSearchParams) {
       const row = Object.fromEntries(section.fields.flatMap((field) => {
         if (field.calculateSumOf) return [];
         if (field.type === "file_upload") {
+          const item = byField.get(field.key);
+          if (item) return item.documentId && (item.status === "awaiting_review" || item.status === "accepted")
+            ? [[field.key, item.documentId]] : [];
           const previousRow = Array.isArray(previous) ? previous[index] : index === 0 ? previous : undefined;
           const value = previousRow && typeof previousRow === "object" && Object.hasOwn(previousRow, field.key)
             ? (previousRow as Record<string, unknown>)[field.key] : undefined;
@@ -172,42 +311,91 @@ function submittedAnswers(draft: Draft, form: URLSearchParams) {
   }));
 }
 
-function renderDraft(draft: Draft, path: string, guard: string) {
-  const sections = [...draft.form.sections].sort((left, right) => left.step - right.step);
-  const description = draft.form.description ? `<p>${escapeHtml(draft.form.description)}</p>` : "";
+const DOCUMENT_STATUS = {
+  missing: "Missing", awaiting_review: "Awaiting review", accepted: "Accepted", rejected: "Rejected",
+  replacement_requested: "Replacement requested",
+};
+
+const DOCUMENT_FORMAT = { "application/pdf": "PDF", "image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WebP" };
+
+type Copy = ReturnType<typeof publicRegistrationCopy>;
+type DataCopy = (key: string, fallback: string) => string;
+
+function escapedUi(copy: Copy) {
+  return (...args: Parameters<Copy["ui"]>) => escapeHtml(copy.ui(...args));
+}
+
+const documentLabelKey = (fieldKey: string) => `document.${fieldKey}`;
+
+function renderDocuments(copy: Copy, data: DataCopy, documents?: Documents,
+  upload?: { path: string; guard: string; replacementOnly: boolean }, temporarilyUnavailable = false) {
+  if (!documents?.items.length) return "";
+  const t = escapedUi(copy);
+  return `<section aria-labelledby="documents-heading"><h2 id="documents-heading">${t("documents")}</h2>
+    ${temporarilyUnavailable ? `<p>${t("uploadTemporarilyUnavailable")}</p>` : ""}
+    ${upload && !upload.replacementOnly ? `<p>${t("saveBeforeUpload")}</p>` : ""}
+    ${documents.items.map((item, index) => {
+      const rawLabel = data(documentLabelKey(item.fieldKey), item.label);
+      const max = Math.min(item.maxFileSizeBytes, MAX_BROWSER_DOCUMENT_BYTES);
+      const formats = item.allowedMimeTypes.map((type) => DOCUMENT_FORMAT[type as keyof typeof DOCUMENT_FORMAT] ?? type);
+      return `<fieldset><legend>${escapeHtml(rawLabel)}</legend><p>${escapeHtml(copy.text(`status.document.${item.status}`, DOCUMENT_STATUS[item.status]))}${item.required ? ` · ${t("required")}` : ""}</p>
+        ${upload && (!upload.replacementOnly || item.status === "replacement_requested") ? `<form method="post" action="${upload.path}" enctype="multipart/form-data">
+          ${upload.guard}${hidden("field", item.fieldKey)}${hidden("uploadOperation", randomUUID())}
+          ${item.currentRevisionId ? hidden("currentDocument", item.currentRevisionId) : ""}
+          <label for="document-${index}">${t("fileFor", { label: rawLabel })}</label>
+          <small id="document-limit-${index}">${t("fileLimit", { formats: formats.join(", "), bytes: copy.number(max) })}</small>
+          <input id="document-${index}" aria-describedby="document-limit-${index}" type="file" name="document" accept="${escapeHtml(item.allowedMimeTypes.join(","))}" required>
+          <button>${item.currentRevisionId ? t("replaceDocument") : t("uploadDocument")}</button></form>` : ""}
+        </fieldset>`;
+    }).join("")}</section>`;
+}
+
+function renderDraft(copy: Copy, data: DataCopy, draft: Draft, path: string, guard: string, documents: string) {
+  const t = escapedUi(copy);
+  const sections = draft.form.sections
+    .filter(({ fields }) => fields.some(({ type }) => type !== "file_upload"))
+    .sort((left, right) => left.step - right.step);
+  const description = data("description", draft.form.description ?? "");
   const fields = sections.map((section) => {
     const current = draft.answers[section.key];
     const rows = Array.isArray(current) ? current : current ? [current] : [];
     const count = section.repeatable ? Math.min(section.repeatable.max, Math.max(section.repeatable.min, rows.length + 1)) : 1;
-    return `<fieldset><legend>${escapeHtml(section.title ?? section.key)}</legend>
+    return `<fieldset><legend>${escapeHtml(data(`section.${section.key}`, section.title ?? section.key))}</legend>
       ${Array.from({ length: count }, (_, index) => `<div class="row">
-        ${section.repeatable ? `<h3>Entry ${index + 1}</h3>` : ""}
-        ${section.fields.map((field) => renderField(field, fieldName(section.key, index, field.key), rows[index]?.[field.key])).join("")}
+        ${section.repeatable ? `<h3>${t("entry", { number: copy.number(index + 1) })}</h3>` : ""}
+        ${section.fields.filter((field) => field.type !== "file_upload").map((field) =>
+          renderField(copy, data, field, fieldName(section.key, index, field.key), rows[index]?.[field.key])).join("")}
       </div>`).join("")}</fieldset>`;
   }).join("");
-  return `${description}<form method="post" action="${path}">${guard}${hidden("action", "save")}${fields}<button>Save draft</button></form>
-    <form method="post" action="${path}">${guard}${hidden("action", "submit")}<button>Submit saved draft</button></form>`;
+  return `${description ? `<p>${escapeHtml(description)}</p>` : ""}<p id="save-help">${t("saveHelp")}</p>
+    <form method="post" action="${path}" aria-describedby="save-help">${guard}${hidden("action", "save")}${fields}<button>${t("saveDraft")}</button></form>
+    ${documents}
+    <form method="post" action="${path}" aria-describedby="save-help">${guard}${hidden("action", "submit")}<button>${t("submitSavedDraft")}</button></form>`;
 }
 
-function renderField(field: NeoFieldDefinition, name: string, value: unknown): string {
-  const label = escapeHtml(field.label);
-  if (field.calculateSumOf) return `<p>${label} <small>Calculated from your answers</small></p>`;
-  if (field.type === "file_upload") return `<p>${label} <small>${value ? "Upload saved" : "No upload saved"}</small></p>`;
-  const attr = `name="${name}"`;
-  const text = typeof value === "string" || typeof value === "number" ? escapeHtml(String(value)) : "";
+function renderField(copy: Copy, data: DataCopy, field: NeoFieldDefinition, name: string, value: unknown): string {
+  const t = escapedUi(copy);
+  const key = `field.${field.key}`;
+  const label = escapeHtml(data(key, field.label));
+  if (field.calculateSumOf) return `<p>${label} <small>${t("calculated")}</small></p>`;
+  const description = data(`${key}.description`, field.description ?? "");
+  const attr = `id="${name}" name="${name}"${description ? ` aria-describedby="${name}-help"` : ""}`;
+  const text = typeof value === "string" || (typeof value === "number" && Number.isFinite(value)) ? escapeHtml(String(value)) : "";
   let input: string;
   if (field.type === "select" || field.type === "multi_select" || field.type === "boolean") {
-    const options = field.type === "boolean" ? [{ value: "yes", label: "Yes" }, { value: "no", label: "No" }] : field.options ?? [];
+    const options = field.type === "boolean" ? [{ value: "yes", label: copy.ui("yes") }, { value: "no", label: copy.ui("no") }] : field.options ?? [];
     const selected = Array.isArray(value) ? value : [typeof value === "boolean" ? (value ? "yes" : "no") : value];
-    input = `<select ${attr}${field.type === "multi_select" ? " multiple" : ""}><option value="">Choose</option>
-      ${options.map((option) => `<option value="${escapeHtml(option.value)}"${selected.includes(option.value) ? " selected" : ""}>${escapeHtml(option.label)}</option>`).join("")}</select>`;
+    const multiple = field.type === "multi_select";
+    input = `<select ${attr}${multiple ? " multiple" : ""}>${multiple ? "" : `<option value="">${t("choose")}</option>`}
+      ${options.map((option) => `<option value="${escapeHtml(option.value)}"${selected.includes(option.value) ? " selected" : ""}>${escapeHtml(data(`${key}.option.${option.value}`, option.label))}</option>`).join("")}</select>`;
   } else if (field.type === "long_text") {
     input = `<textarea ${attr}>${text}</textarea>`;
   } else {
     const type = field.type === "phone" ? "tel" : ["date", "email", "number"].includes(field.type) ? field.type : "text";
     input = `<input type="${type}" ${attr} value="${text}"${type === "number" ? ' step="any"' : ""}>`;
   }
-  return `<label>${label}${field.required ? " <small>Required to submit</small>" : ""}${input}</label>`;
+  return `<div class="field"><label for="${name}">${label}${field.required ? ` <small>${t("requiredToSubmit")}</small>` : ""}</label>
+    ${description ? `<small id="${name}-help">${escapeHtml(description)}</small>` : ""}${input}</div>`;
 }
 
 function fieldName(section: string, index: number, field: string) {
@@ -218,23 +406,28 @@ function hidden(name: string, value: string) {
   return `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`;
 }
 
-function page(status: number, title: string, content: string): WebResponse {
+function page(copy: Copy, status: number, title: string, content: string): WebResponse {
+  const t = escapedUi(copy);
   return {
-    status, contentType: "text/html; charset=utf-8", headers: HEADERS,
-    body: `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    status, contentType: "text/html; charset=utf-8", headers: { ...HEADERS, "Content-Language": copy.locale },
+    body: `<!doctype html><html lang="${escapeHtml(copy.locale)}" dir="${copy.direction}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <title>${escapeHtml(title)} · Neo</title><style>
-      *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:1rem/1.5 system-ui,sans-serif}
-      main{max-width:40rem;margin:auto;padding:clamp(1rem,4vw,2.5rem)}fieldset{margin:0 0 1rem;padding:1rem;border:1px solid #b6c4cc;border-radius:.5rem;background:white}
-      legend{font-weight:650}label{display:block;margin:0 0 1rem}input,textarea,select,button{font:inherit}
-      input:not([type=hidden]),textarea,select{display:block;width:100%;padding:.5rem;border:1px solid #879aa5;border-radius:.25rem}
-      button{margin:0 0 1rem;padding:.6rem 1rem;border:0;border-radius:.25rem;background:#006a62;color:white}
-      :focus-visible{outline:3px solid #087a69;outline-offset:3px}dd{text-transform:capitalize}
-      </style><main><h1>${escapeHtml(title)}</h1>${content}</main></html>`,
+      *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:1rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
+      main{max-inline-size:40rem;margin-inline:auto;padding:clamp(1rem,4vw,2.5rem)}
+      fieldset{min-inline-size:0;margin:0 0 1rem;padding:1rem;border:1px solid #687c89;border-radius:.5rem;background:white}
+      legend{max-inline-size:100%;font-weight:650}label,small{display:block}small{font-size:.875rem}.field{margin-block-end:1rem}
+      input,textarea,select,button{font:inherit}
+      input:not([type=hidden]),textarea,select{display:block;inline-size:100%;min-block-size:44px;margin-block-start:.25rem;padding:.5rem;border:1px solid #687c89;border-radius:.25rem;background:white;color:inherit}
+      input[type=file]{margin-block-end:.75rem}
+      button{max-inline-size:100%;min-block-size:44px;margin-block-end:1rem;padding:.6rem 1rem;border:0;border-radius:.25rem;background:#006a62;color:white}
+      a{display:inline-flex;align-items:center;min-block-size:44px;color:#005f55}
+      :focus-visible{outline:3px solid #087a69;outline-offset:3px}
+      dd{margin-inline-start:1rem}[role=alert]{border-inline-start:.25rem solid #a12622;padding-inline-start:.75rem}
+      </style></head><body><main><h1>${escapeHtml(title)}</h1>${copy.disclosure ? `<p>${escapeHtml(copy.disclosure)}</p>` : ""}
+      ${status === 200 ? `<p><small>${t("lowData")}</small></p>` : ""}${content}</main></body></html>`,
   };
 }
 
-function unavailable() { return page(404, "Registration unavailable", "<p>Check the link or request a new one.</p>"); }
-function forbidden() { return page(403, "Registration action unavailable", "<p>Refresh your registration page and try again.</p>"); }
 function escapeHtml(value: string) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }

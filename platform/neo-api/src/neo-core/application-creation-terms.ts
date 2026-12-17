@@ -42,7 +42,7 @@ function matchesRequiredFields(text: string, definition: NeoApplicationDefinitio
   const addressed = new RegExp("^(?:please )?ask (?:" + subject + "|" + quantified + ") (?:for|to (?:" + supply + ")) (?<fields>.+)$", "u");
   const collection = /^(?:(?:(?:please )?(?:collect|capture|gather|record|request|ask for|require)|we require)\s+|(?:required (?:form |registration )?fields?|mandatory fields?)\s*:\s*)(?<fields>.+)$/;
   const fieldMention = /\b(?:names?|phone(?: numbers?)?|e-?mails?(?: addresses?)?|fields?|addresses?|date of birth|passport(?: numbers?)?|contact (?:details|information))\b/;
-  const passive = /^(?<fields>.+?)\s+(?:(?:is|are)\s+(?:required|mandatory|compulsory)|must be\s+(?:provided|entered|submitted|collected|captured))(?:\s+(?:on|in) the (?:registration |application )?form|\s+for registration|\s+(?:by|for)\s+(?<subject>(?:each|every|all|the)\s+.+))?$/;
+  const passive = /^(?<fields>.+?)\s+(?:(?:is|are|will be|must be|shall be)\s+(?:required|mandatory|compulsory)|must be\s+(?:provided|entered|submitted|collected|captured))(?:\s+(?:on|in) the (?:registration |application )?form|\s+for registration|\s+(?:by|for)\s+(?<subject>(?:each|every|all|the)\s+.+))?$/;
   const subjectRequirement = new RegExp("^(?:" + subject + "|" + quantified + ") (?:" + OBLIGATION + ")\\b", "u");
   const formRequirement = new RegExp("^" + form + " (?:" + OBLIGATION + ")\\b");
   const directFields = /^(?:please )?(?:add|include|provide|enter|submit|we need)\s+(?<fields>.+)$/;
@@ -95,9 +95,10 @@ function matchesRequiredFields(text: string, definition: NeoApplicationDefinitio
       if (!/^[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+)*$/u.test(name)
         || /\b(?:optional|optionally|if|unless|when|or|only|must|per|each|from|not)\b/.test(name)) return false;
       const type = name === "phone number" ? "phone" : name === "email address" ? "email" : name === "name" ? "text" : undefined;
+      const upload = /\b(?:scan|attachment|upload)s?$/.test(name);
       const matches = record.fields.filter((field) => {
         const label = field.label.toLowerCase();
-        return fieldsByForm.some((keys) => keys.has(field.key))
+        return (!upload || field.type === "file_upload") && fieldsByForm.some((keys) => keys.has(field.key))
           && (fieldName(label) === name || fieldName(label.replace(labelPrefix, "")) === name) && (!type || field.type === type);
       });
       const field = matches[0];

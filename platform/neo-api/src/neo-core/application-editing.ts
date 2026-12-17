@@ -5,6 +5,8 @@ import {
 } from "./application-creation";
 import { NeoApplicationEditError, normalizeApplicationEditRequest, planNeoApplicationEdit, requestsUnpaidReport } from "./application-edit-request";
 import { loadNeoApplicationDefinitionVersion, publishNeoApplicationDefinition, updateNeoApplicationDraft } from "./application-lifecycle";
+import { carryForwardNeoDocumentPolicy } from "./document-collection";
+import { NeoDocumentPolicyError } from "./document-policy";
 import { resolveNeoCoreTenantContext } from "./tenant-isolation";
 
 type Target = { workspaceId: string; actorUserId: string; definitionId: string };
@@ -85,10 +87,22 @@ export async function confirmNeoApplicationEdit(
       throw new NeoApplicationEditError("stale_preview", "The closing time has passed. Preview a new time.");
     }
     const target = { workspaceId: actor.workspaceId, actorUserId: actor.actorUserId, definitionId: actor.definitionId };
+    // Order this lock before publish audit writes, matching the first seal's foreign-key lock order.
+    await tx.queryOne(
+      "SELECT id FROM neo_application_definition_versions WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+      [target.workspaceId, base.latest_version_id],
+    );
     await updateNeoApplicationDraft(tx, { ...target, definition: preview.definition });
-    return publishNeoApplicationDefinition(tx, {
+    const published = await publishNeoApplicationDefinition(tx, {
       ...target, expectedDigest: preview.digest, acknowledgeIncompatiblePaths: preview.compatibility.incompatiblePaths,
     });
+    try {
+      await carryForwardNeoDocumentPolicy(tx, base.latest_version_id, published.version);
+    } catch (error) {
+      if (!(error instanceof NeoDocumentPolicyError)) throw error;
+      throw new NeoApplicationEditError("migration_required", error.message);
+    }
+    return published;
   });
 }
 
