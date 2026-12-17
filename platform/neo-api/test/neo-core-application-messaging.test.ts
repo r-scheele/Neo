@@ -123,7 +123,7 @@ test("message enqueue uses the verified recipient, approved template, opt-in, bu
       await approveNeoMessageTemplate(db, { ...template, channel });
       await setNeoMessagePreference(db, { ...preferences, channel, consented: true });
       adapters.set(routeKey, {
-        workspaceId: workspace.id, channel, maximumCostMinorUnits: 10,
+        workspaceId: workspace.id, channel, receiptCorrelation: "idempotency_key", maximumCostMinorUnits: 10,
         send: async (outbound) => {
           attempts[channel] += 1;
           assert.equal(outbound.recipientUserId, recipient.id);
@@ -133,7 +133,7 @@ test("message enqueue uses the verified recipient, approved template, opt-in, bu
           return { status: "accepted", providerReference: `test-${channel}-${outbound.idempotencyKey}`, costMinorUnits: 4 };
         },
         verifyDeliveryEvent: async (payload) => {
-          const delivery = payload as { signature: string; status: "delivered" | "failed"; eventId: string; idempotencyKey?: string };
+          const delivery = payload as { signature: string; status: "delivered" | "failed"; eventId: string; idempotencyKey: string };
           if (delivery.signature !== `synthetic-${channel}`) throw new Error("Invalid mock signature.");
           return { status: delivery.status, eventId: delivery.eventId,
             providerReference: `test-${channel}-${delivery.idempotencyKey}`, idempotencyKey: delivery.idempotencyKey };
@@ -157,6 +157,9 @@ test("message enqueue uses the verified recipient, approved template, opt-in, bu
         idempotencyKey: processed?.idempotencyKey,
       };
       await assert.rejects(receiveNeoMessageDeliveryEvent(db, routeKey, { ...delivered, signature: "invalid" }, adapters), /Invalid mock signature/);
+      await assert.rejects(receiveNeoMessageDeliveryEvent(db, routeKey, {
+        ...delivered, idempotencyKey: undefined,
+      }, adapters), { code: "invalid_input" });
       if (channel === "sms") {
         const otherAdapter = { ...adapters.get(routeKey)!, workspaceId: otherWorkspace.id };
         const otherRoutes = new Map([[routeKey, otherAdapter]]);
@@ -271,6 +274,13 @@ test("message enqueue uses the verified recipient, approved template, opt-in, bu
     } as unknown as NeoApplicationMessageAdapter);
     await enqueueNeoApplicationMessage(db, { ...email, occurrenceKey: "no-receipt-verifier" });
     assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "suppressed" });
+    const sendsBefore = attempts.email;
+    adapters.set(emailPolicy.routeKey, {
+      ...savedEmailAdapter, receiptCorrelation: undefined,
+    } as unknown as NeoApplicationMessageAdapter);
+    await enqueueNeoApplicationMessage(db, { ...email, occurrenceKey: "reference-only-receipts" });
+    assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "suppressed" });
+    assert.equal(attempts.email, sendsBefore);
     adapters.set(emailPolicy.routeKey, savedEmailAdapter);
 
     await enqueueNeoApplicationMessage(db, { ...email, occurrenceKey: "db-write-fails-after-acceptance" });
@@ -305,6 +315,15 @@ test("message enqueue uses the verified recipient, approved template, opt-in, bu
     const recovered = await getOutboxCommand(db, failed.id);
     assert.equal(recovered.status, "completed");
     assert.equal(recovered.reconciliationStatus, "succeeded");
+    const audits = await db.query<{ before_snapshot: string; after_snapshot: string }>(
+      "SELECT before_snapshot, after_snapshot FROM audit_logs WHERE entity_id = $1 AND action LIKE 'outbox.reconciliation_%'", [failed.id],
+    );
+    assert.equal(audits.length, 2);
+    for (const row of audits) {
+      for (const snapshot of [row.before_snapshot, row.after_snapshot]) {
+        assert.deepEqual(Object.keys(JSON.parse(snapshot)).sort(), ["reconciliationStatus", "status"]);
+      }
+    }
     assert.deepEqual(await db.queryOne("SELECT status FROM neo_application_messages WHERE outbox_id = $1", [failed.id]), { status: "delivered" });
     assert.deepEqual(await db.query(
       `SELECT receipt.status FROM neo_application_message_delivery_events receipt
