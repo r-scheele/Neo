@@ -16,6 +16,7 @@ import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
 import { neoApplicationMessagingQueue, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
 import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campaigns";
 import { purgeExpiredNeoDocuments, type NeoDocumentInspection } from "../neo-core/document-collection";
+import { createNeoProgrammeSandboxPaystackProvider, NeoProgrammePaymentError, receiveNeoProgrammePaymentWebhook } from "../neo-core/programme-payment-intents";
 import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../neo-core/programme-message-sources";
 import { randomUUID } from "node:crypto";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
@@ -101,6 +102,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const rawLogisticsProvider = input.logisticsProvider ?? createLogisticsProviderFromEnv(env);
   const rawWhatsAppProvider = input.whatsappProvider ?? whatsappProviderForEnv(env) ?? mockWhatsAppProvider;
   const rawPaymentProvider = input.paymentProvider ?? createPaymentProviderFromEnv(env);
+  const programmeSandboxPayments = (env.APP_ENV === "local" || env.APP_ENV === "test") && env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")
+    ? createNeoProgrammeSandboxPaystackProvider(env.PAYSTACK_SECRET_KEY) : undefined;
   const certificationTargets = providerCertificationTargetsFromEnv(env, {
     whatsapp: rawWhatsAppProvider.name,
     payment: rawPaymentProvider.name,
@@ -591,6 +594,23 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         return;
       }
 
+      if (request.method === "POST" && url.pathname === "/webhooks/neo-core/paystack") {
+        if (!programmeSandboxPayments) {
+          send(404, "application/json", JSON.stringify({ ok: false, error: "Programme payment callback is unavailable." }));
+          return;
+        }
+        const rawBody = await readBody(request);
+        const signature = headerValue(request.headers["x-paystack-signature"]);
+        try {
+          const result = await receiveNeoProgrammePaymentWebhook(db, programmeSandboxPayments, { rawBody, signature });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate }));
+        } catch (error) {
+          const status = error instanceof NeoProgrammePaymentError ? error.code === "invalid_signature" ? 401 : 400 : 503;
+          send(status, "application/json", JSON.stringify({ ok: false, error: "Programme payment callback could not be recorded." }));
+        }
+        return;
+      }
+
       if (request.method === "POST" && url.pathname === "/webhooks/paystack") {
         const rawBody = await readBody(request);
         const signature = headerValue(request.headers["x-paystack-signature"]);
@@ -867,7 +887,7 @@ function rateLimitRule(method: string | undefined, pathname: string): RateLimitR
 
   if (method === "POST" && pathname === "/webhooks/whatsapp/flows") return WEBHOOK_RATE_LIMIT;
 
-  if (method === "POST" && pathname === "/webhooks/paystack") {
+  if (method === "POST" && (pathname === "/webhooks/paystack" || pathname === "/webhooks/neo-core/paystack")) {
     return WEBHOOK_RATE_LIMIT;
   }
 

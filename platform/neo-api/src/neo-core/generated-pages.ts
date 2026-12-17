@@ -3,6 +3,7 @@ import { compileNeoApplicationDefinition, type NeoApplicationDefinition, type Ne
 import { loadNeoApplicationDefinitionVersion, previewNeoApplicationDefinition } from "./application-lifecycle";
 import { NeoFormValidationError, projectNeoForm } from "./form-validation";
 import { NEO_PAGE_COMPONENT_CONTRACT, type NeoPageComponentType } from "./page-component-contract";
+import { PROGRAMME_PAYMENT_EVENT_TOTALS_SQL } from "./programme-payment-balances";
 import { resolveNeoPublicAccessToken } from "./public-access";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { createNeoWorkflowEngine } from "./workflow-engine";
@@ -185,13 +186,20 @@ export async function loadNeoGeneratedPage(db: AppDatabase, input: Viewer & Page
               .format(new Date(instance.closes_at)) + " UTC",
           }] : [] };
         case "financial_summary": {
-          const result = await tx.queryOne<{ paid: string }>(
-            `SELECT COALESCE(SUM(amount_minor_units), 0)::text AS paid FROM neo_programme_payment_events
-             WHERE workspace_id = $1 AND instance_id = $2 AND status = 'verified' AND currency = $3`,
-            [workspaceId, instanceId, definition.payments.currency],
+          const currency = definition.payments.currency;
+          const totals = await tx.queryOne<{ paid: string; refunded: string; net: string }>(
+            `SELECT paid::text, refunded::text, (paid - refunded)::text AS net FROM (
+               SELECT ${PROGRAMME_PAYMENT_EVENT_TOTALS_SQL}
+               FROM neo_programme_payment_events event
+               WHERE event.workspace_id = $1 AND event.instance_id = $2 AND event.currency = $3
+                 AND event.status IN ('verified', 'refunded')
+             ) totals`,
+            [workspaceId, instanceId, currency],
           );
           return { kind: "summary", items: [
-            { label: "Verified payments", value: displayAmount(result?.paid ?? "0", definition.payments.currency) },
+            { label: "Verified payments", value: displayAmount(totals?.paid ?? "0", currency) },
+            { label: "Refunds", value: displayAmount(totals?.refunded ?? "0", currency) },
+            { label: "Net received", value: displayAmount(totals?.net ?? "0", currency) },
           ] };
         }
         case "approval_card": {
@@ -345,6 +353,7 @@ async function projectPage(
 
 function displayAmount(minorUnits: string, currency: string): string {
   const amount = BigInt(minorUnits);
-  const major = amount / 100n;
-  return `${currency} ${major.toLocaleString("en")}.${(amount % 100n).toString().padStart(2, "0")}`;
+  const absolute = amount < 0n ? -amount : amount;
+  const sign = amount < 0n ? "-" : "";
+  return `${currency} ${sign}${(absolute / 100n).toLocaleString("en")}.${(absolute % 100n).toString().padStart(2, "0")}`;
 }
