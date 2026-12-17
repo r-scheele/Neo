@@ -22,6 +22,22 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_report_schedules",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["recipient_user_id", "selection_json"],
+    retention: { kind: "while_active", note: "Retains schedule settings and recipient until workspace or recipient deletion." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with workspace or recipient deletion." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_report_deliveries",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["report_json"],
+    retention: { kind: "while_active", note: "Stores aggregate reports with their delivery status. Current report authorization is required to read." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with workspace or recipient deletion through the schedule." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_workspaces",
     category: "workspace_metadata",
     privacySensitiveFields: ["address", "city", "region"],
