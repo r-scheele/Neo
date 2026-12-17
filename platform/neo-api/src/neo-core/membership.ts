@@ -284,9 +284,18 @@ export async function authorizeNeoWorkspacePermission(db: AppDatabase, input: {
 
 export async function listNeoWorkspaceRoles(db: AppDatabase, input: { actorUserId: string; workspaceId: string }): Promise<NeoWorkspaceRoleRecord[]> {
   const actor = await authorizeNeoWorkspacePermission(db, { actorUserId: input.actorUserId, workspaceId: input.workspaceId, permission: "workspace.read" });
+  return await loadNeoWorkspaceRoles(db, actor.workspaceId);
+}
+
+export async function listNeoProgrammeRoles(db: AppDatabase, input: { actorUserId: string; workspaceId: string }): Promise<NeoWorkspaceRoleRecord[]> {
+  const actor = await authorizeNeoWorkspacePermission(db, { ...input, permission: "programme.manage" });
+  return await loadNeoWorkspaceRoles(db, actor.workspaceId);
+}
+
+async function loadNeoWorkspaceRoles(db: AppDatabase, workspaceId: string): Promise<NeoWorkspaceRoleRecord[]> {
   const rows = await db.query<RoleRow>(
     "SELECT * FROM neo_workspace_roles WHERE workspace_id = $1 ORDER BY is_system DESC, key ASC",
-    [actor.workspaceId],
+    [workspaceId],
   );
   return rows.map(mapRoleRow);
 }

@@ -187,7 +187,7 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
   };
 }
 
-export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
+export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlannerConfig) {
   const apiKey = required(config.apiKey, "OpenAI API key");
   const model = optional(config.model) ?? DEFAULT_OPENAI_CONVERSATION_MODEL;
   const baseUrl = (optional(config.baseUrl) ?? DEFAULT_OPENAI_API_BASE_URL).replace(/\/$/, "");
@@ -197,7 +197,7 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
     throw new Error("OpenAI conversation planner maximum attempts must be an integer from 1 to 3.");
   }
 
-  const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
+  const generate = async (buildPayload: (model: string) => unknown) => {
     for (let attempt = 0; attempt < maximumAttempts; attempt += 1) {
       const response = await fetchWithTimeout(
         `${baseUrl}/responses`,
@@ -207,7 +207,7 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
             authorization: `Bearer ${apiKey}`,
             "content-type": "application/json",
           },
-          body: JSON.stringify(bindings.payload(model, input)),
+          body: JSON.stringify(buildPayload(model)),
         },
         requestTimeoutMs,
       );
@@ -217,16 +217,7 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
         const proposedOutput = parseJsonObject(openAiOutputText(payload), "OpenAI conversation planner output");
         const providerResponseId = stringValue(recordValue(payload)?.id);
         const providerUsage = openAiPlannerUsage(payload);
-        return {
-          proposedOutput,
-          effectiveOutput: {
-            ...bindings.interpret(proposedOutput, input),
-            providerResponseId,
-            providerUsage,
-          },
-          providerResponseId,
-          providerUsage,
-        };
+        return { proposedOutput, providerResponseId, providerUsage };
       }
 
       if (attempt < maximumAttempts - 1 && isRetryableOpenAiResponse(response.status, payload)) {
@@ -239,6 +230,20 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
     throw new Error("OpenAI conversation planner exhausted its retry policy.");
   };
 
+  return { model, maximumAttempts, generate };
+}
+
+export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
+  const { model, maximumAttempts, generate } = createOpenAiJsonPlannerTransport(config);
+  const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
+    const { proposedOutput, providerResponseId, providerUsage } = await generate((model) => bindings.payload(model, input));
+    return {
+      proposedOutput,
+      effectiveOutput: { ...bindings.interpret(proposedOutput, input), providerResponseId, providerUsage },
+      providerResponseId,
+      providerUsage,
+    };
+  };
   return {
     name: "openai",
     model,
