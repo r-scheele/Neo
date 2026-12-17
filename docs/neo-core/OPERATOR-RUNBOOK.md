@@ -55,6 +55,8 @@ See [Server roles, health and shutdown](../../platform/neo-api/src/entry/dev-ser
 
 Use the actual operator identifier and a single known synthetic item for either replay command. Verify the existing item returns to `pending`, the original identifier is preserved and the replay is audited. Then run one mock worker and verify one terminal outcome and no duplicate effect. Stop if outcomes disagree. Keep queue rows, leases, keys and audit records intact. A replay or database rollback cannot undo a message, transfer or other effect that has already happened.
 
+Generic queue replay stores before-and-after snapshots in the operator audit log, which can contain the raw payload and provider response. Keep those snapshots private. Programme message reconciliation records only the queue and reconciliation statuses in its snapshots. For recovery evidence, use the lifecycle summary in `platform_lifecycle_events` filtered by the command ID in `source_id`.
+
 See [Queue replay and reconciliation rules](../../platform/neo-api/src/shared/durable-queue.ts), [provider reconciliation](../../platform/neo-api/src/shared/provider-runtime.ts), and [lease, deduplication and ambiguity tests](../../platform/neo-api/test/durable-queue.test.ts). The restore drill retried a record archive with empty effect queues. It did not execute queue replay or restart a running worker.
 
 ## 4. Restore a synthetic backup to empty PostgreSQL 17
