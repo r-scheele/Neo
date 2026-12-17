@@ -34,12 +34,17 @@ transition is instant and goes to a still pose: the same timeline at `speed="0"`
 
 | State | Motion | Colour |
 | --- | --- | --- |
-| idle | 3 s breathing of node and halo (ping-pong) | `#4cc3ea` |
-| listening | ring at full brightness, gentle swell (1 s ping-pong) | `#4cc3ea` |
-| processing | the orbit dot goes round the ring every 1.2 s | `#4cc3ea` |
-| waiting | node pulse and a ripple every 2 s | `#4cc3ea` |
-| completed | node and ring turn green, a burst ring expands, a check draws on; plays once and holds | `#2fd27a` |
-| error | node and ring turn red, one shake; plays once and holds | `#ff6b6b` |
+| idle | 3 s breathing of node and halo (ping-pong) | `#126b8e` |
+| listening | ring at full brightness, gentle swell (1 s ping-pong) | `#126b8e` |
+| processing | the orbit dot goes round the ring every 1.2 s | `#126b8e` |
+| waiting | node pulse and a ripple every 2 s | `#126b8e` |
+| completed | node and ring turn green, a burst ring expands, a check draws on; plays once and holds | `#1b7748` |
+| error | node and ring turn red, one shake; plays once and holds | `#b3261e` |
+
+Colours follow the landing page's design system (Neo teal for activity, the WhatsApp green
+for completion). Before this file is published (issue #201), the idle and waiting loops
+should become still poses: the page avoids motion that repeats without a reason, and the
+indicator only needs to move while Neo is doing something.
 
 Every timeline keys the same 20 properties, so a state never inherits a value from the
 state before it.

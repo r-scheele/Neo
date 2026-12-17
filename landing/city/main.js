@@ -5,7 +5,7 @@
 // without WebGL2 (or on a slow or constrained device) the lightweight map offers
 // the same districts, conversation and calls to action.
 
-import { CAPABILITIES, DISTRICTS, EVENTS, STATUS, districtById, whatsappEntry, whatsappHref } from "./config.js";
+import { CAPABILITIES, DISTRICTS, EVENTS, whatsappEntry, whatsappHref } from "./config.js";
 import { routeIntent } from "./intent.js";
 import { INITIAL_STATE, createStore } from "./store.js";
 import { createConversation, renderMessage, statusBadge } from "./chat.js";
@@ -66,12 +66,13 @@ addEventListener("unhandledrejection", () => track(EVENTS.error, { area: "promis
 function upgradeWhatsAppLinks(root = document) {
   for (const link of $$("[data-wa]", root)) {
     const href = whatsappHref(config.whatsappNumber, whatsappEntry(link.dataset.wa));
-    if (href) {
-      link.href = href;
-      link.target = "_blank";
-      link.rel = "noopener";
-      link.removeAttribute("aria-disabled");
+    if (!href) {
+      // No number in this environment: the link stays an ordinary link to #start, where the note says so.
+      continue;
     }
+    link.href = href;
+    link.target = "_blank";
+    link.rel = "noopener";
     if (!link.dataset.tracked) {
       link.dataset.tracked = "1";
       link.addEventListener("click", () => track(EVENTS.whatsapp, { capability: link.dataset.wa || "general", placement: link.dataset.placement ?? "page" }));
@@ -95,12 +96,21 @@ const chat = createConversation({
   },
 });
 
+/** Where focus goes when the panel closes: the control that opened it, or the place it belongs to. */
+function returnFocus(state) {
+  const target = lastTrigger?.isConnected ? lastTrigger : $(`.places [data-district="${state.focus}"]`) ?? heroInput;
+  target?.focus({ preventScroll: true });
+}
+
+let wasOpen = false;
 store.subscribe((state) => {
+  if (state.panelOpen === wasOpen) return;
+  wasOpen = state.panelOpen;
   document.body.classList.toggle("panel-open", state.panelOpen);
-  // On single-column layouts the sheet covers the dimmed story, so take the story out of reach while it is open.
-  const story = $(".story");
-  if (story) story.inert = state.panelOpen && matchMedia("(max-width: 63.99em)").matches;
-  if (!state.panelOpen && lastTrigger && document.activeElement && panel.contains(document.activeElement)) lastTrigger.focus({ preventScroll: true });
+  // While the conversation is open, the page it covers is out of reach. The page heading stays
+  // in the accessibility tree (it has nothing to focus); the header and the city stay usable.
+  for (const node of $$(".story > :not(.hero), .hero > :not(h1), main > .section, .site-footer")) node.inert = state.panelOpen;
+  if (!state.panelOpen && panel.contains(document.activeElement)) returnFocus(state);
 });
 // Only conversation state redraws the panel; hover, scroll scenes and pulses do not.
 let chatView = null;
@@ -145,23 +155,17 @@ store.subscribe((state) => {
 const heroForm = $("#intent-form");
 const heroInput = $("#intent-input");
 const heroResult = $("#intent-result");
-const finalForm = $("#final-intent-form");
-const finalInput = $("#final-intent-input");
-const finalResult = $("#final-intent-result");
 
 function resultNode(result, slot) {
   slot.replaceChildren();
   const line = document.createElement("p");
   line.className = "intent-line";
   if (result.kind === "match") {
-    const capability = CAPABILITIES[result.capability];
-    const district = districtById(capability.district);
-    line.append(Object.assign(document.createElement("span"), { className: "dot", style: `--c:${district.colour}` }));
-    line.append(document.createTextNode(`${capability.title} · ${district.name}`));
+    line.textContent = `Showing “${CAPABILITIES[result.capability].title}”`;
     if (result.matched.length) {
       const why = document.createElement("span");
       why.className = "why";
-      why.textContent = ` because you mentioned “${result.matched.slice(0, 2).join("”, “")}”`;
+      why.textContent = ` because you mentioned “${result.matched.slice(0, 2).join("”, “")}”.`;
       line.append(why);
     }
     slot.append(line);
@@ -169,10 +173,10 @@ function resultNode(result, slot) {
   }
   const messages = {
     ambiguous: result.prompt ?? "Which of these did you mean?",
-    greeting: "Hi 👋 Here's what Neo can do. Pick one or tell me more.",
-    unsupported: `Neo doesn't cover ${result.topic} in this preview. Try one of these instead:`,
-    none: "I couldn't match that to something in this preview. Try one of these:",
-    empty: "Tell Neo what you'd like to get done, or pick an example.",
+    greeting: "Hi. Here's what Neo can do. Pick one or tell me more.",
+    unsupported: `This preview doesn't cover ${result.topic}. Try one of these instead:`,
+    none: "I can't help with that in this preview. Try one of these:",
+    empty: "Type what you need, or pick an example.",
   };
   line.textContent = messages[result.kind] ?? messages.none;
   slot.append(line);
@@ -183,26 +187,17 @@ function resultNode(result, slot) {
     for (const option of options) {
       const button = document.createElement("button");
       button.type = "button";
-      button.className = "chip chip-choice";
-      button.style.setProperty("--c", districtById(CAPABILITIES[option].district).colour);
+      button.className = "choice";
       button.textContent = CAPABILITIES[option].title;
       button.addEventListener("click", () => {
-        lastTrigger = button;
+        // This button is replaced below, so focus returns to the input the visitor typed in.
+        lastTrigger = heroInput;
         startCapability(option, { source: "clarify" });
         resultNode({ kind: "match", capability: option, matched: [], slots: {} }, slot);
       });
       list.append(button);
     }
     slot.append(list);
-  }
-}
-
-function bringCityIntoView() {
-  const stage = $(".stage");
-  if (!stage) return;
-  const rect = stage.getBoundingClientRect();
-  if (rect.bottom < innerHeight * 0.4 || rect.top > innerHeight * 0.6) {
-    scrollTo({ top: scrollY + rect.top, behavior: reducedMotion() ? "auto" : "smooth" });
   }
 }
 
@@ -230,34 +225,18 @@ function handleRequest(text, source, slot) {
   return result;
 }
 
-for (const [form, input, slot, source] of [[heroForm, heroInput, heroResult, "hero"], [finalForm, finalInput, finalResult, "final"]]) {
-  form?.addEventListener("submit", (event) => {
-    event.preventDefault();
-    lastTrigger = input;
-    const value = input.value;
-    const result = handleRequest(value, `${source}_typed`, slot);
-    if (result.kind === "match" && source === "final") bringCityIntoView();
-    if (result.kind === "empty") input.focus();
-  });
-}
+heroForm?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  lastTrigger = heroInput;
+  const result = handleRequest(heroInput.value, "hero_typed", heroResult);
+  if (result.kind === "empty") heroInput.focus();
+});
 
-for (const chip of $$("[data-example]")) {
-  chip.addEventListener("click", () => {
-    lastTrigger = chip;
-    const slot = chip.closest("[data-intent-area]")?.querySelector("[data-intent-result]") ?? heroResult;
-    const input = chip.closest("[data-intent-area]")?.querySelector("input");
-    if (input) input.value = chip.dataset.example;
-    handleRequest(chip.dataset.example, "example", slot);
-    if (chip.closest("#start")) bringCityIntoView();
-  });
-}
-
-for (const trigger of $$("[data-open-menu]")) {
-  trigger.addEventListener("click", (event) => {
-    event.preventDefault();
-    lastTrigger = trigger;
-    track(EVENTS.heroCta, { type: "preview" });
-    chat.openMenu("cta");
+for (const example of $$("[data-example]")) {
+  example.addEventListener("click", () => {
+    lastTrigger = example;
+    heroInput.value = example.dataset.example;
+    handleRequest(example.dataset.example, "example", heroResult);
   });
 }
 
@@ -270,9 +249,21 @@ for (const trigger of $$("[data-demo]")) {
 
 $$("[data-hero-cta]").forEach((link) => link.addEventListener("click", () => track(EVENTS.heroCta, { type: link.dataset.heroCta })));
 
-// ---------------------------------------------------------------- district markers and map
+// ---------------------------------------------------------------- district markers and places
+// The map shows a small dot per district and one street-sign label: the district under the
+// pointer or keyboard focus, otherwise the one in view. The list of places beside the map is
+// the keyboard and screen-reader route to the same districts.
 const markerLayer = $("#city-markers");
 const markers = new Map();
+const places = $$(".places [data-district]");
+
+function hoverHandlers(element, id) {
+  element.addEventListener("pointerenter", () => store.set({ hover: id }));
+  element.addEventListener("pointerleave", () => store.get().hover === id && store.set({ hover: null }));
+  element.addEventListener("focus", () => store.set({ hover: id }));
+  element.addEventListener("blur", () => store.get().hover === id && store.set({ hover: null }));
+}
+
 function buildMarkers() {
   markerLayer.replaceChildren();
   for (const district of DISTRICTS) {
@@ -280,24 +271,25 @@ function buildMarkers() {
     button.type = "button";
     button.className = "marker";
     button.tabIndex = -1;
-    button.style.setProperty("--c", district.colour);
     button.dataset.district = district.id;
-    const capability = CAPABILITIES[DISTRICT_DEMO[district.id]];
-    button.setAttribute("aria-label", `${district.name}, ${district.kind}. ${capability.title}.`);
     const label = document.createElement("span");
     label.className = "marker-label";
-    label.textContent = capability.short === "Payments" ? "Business" : district.kind.replace(" district", "").replace("School and academy", "Academy").replace("Football stadium", "Stadium");
-    button.append(Object.assign(document.createElement("span"), { className: "marker-dot" }), label);
+    label.textContent = district.name;
+    button.append(label);
     button.addEventListener("click", () => {
       lastTrigger = button;
       selectDistrict(district.id, "map");
     });
-    button.addEventListener("pointerenter", () => store.set({ hover: district.id }));
-    button.addEventListener("pointerleave", () => store.get().hover === district.id && store.set({ hover: null }));
-    button.addEventListener("focus", () => store.set({ hover: district.id }));
-    button.addEventListener("blur", () => store.get().hover === district.id && store.set({ hover: null }));
+    hoverHandlers(button, district.id);
     markerLayer.append(button);
     markers.set(district.id, button);
+  }
+  for (const place of places) {
+    place.addEventListener("click", () => {
+      lastTrigger = place;
+      selectDistrict(place.dataset.district, "places");
+    });
+    hoverHandlers(place, place.dataset.district);
   }
 }
 
@@ -305,71 +297,38 @@ function selectDistrict(id, source) {
   startCapability(DISTRICT_DEMO[id], { source });
 }
 
-// Story copy sits over the city. A district label that would land on top of it is tucked away
-// (the district stays reachable from the intent box and the Explore list), unless it is in focus.
-const OCCLUDERS = ".story :is(h1, h2, h3, p, .kicker, .button, .intent, .card, .chip)";
-const TEXT_BLOCKS = new Set(["H1", "H2", "H3", "P"]);
-let copyRects = [];
-let measureQueued = false;
-function measureCopy() {
-  measureQueued = false;
-  const rects = [];
-  const range = document.createRange();
-  for (const element of document.querySelectorAll(OCCLUDERS)) {
-    const box = element.getBoundingClientRect();
-    if (box.bottom < 0 || box.top > innerHeight || box.width === 0) continue;
-    if (TEXT_BLOCKS.has(element.tagName)) {
-      range.selectNodeContents(element);
-      for (const line of range.getClientRects()) if (line.width > 0) rects.push(line);
-    } else rects.push(box);
-  }
-  copyRects = rects;
-  placeMarkers();
-}
-function queueMeasure() {
-  if (measureQueued) return;
-  measureQueued = true;
-  requestAnimationFrame(measureCopy);
-}
-addEventListener("scroll", queueMeasure, { passive: true });
-addEventListener("resize", queueMeasure, { passive: true });
-document.fonts?.ready.then(queueMeasure);
-
-function overlapsCopy(x, y, button) {
-  const width = button.offsetWidth || 120;
-  const height = (button.offsetHeight || 36) + 10;
-  const pad = 6;
-  const left = x - width / 2 - pad, right = x + width / 2 + pad, top = y - height - pad, bottom = y + pad;
-  return copyRects.some((r) => r.left < right && r.right > left && r.top < bottom && r.bottom > top);
-}
-
 let projector = null;
 function placeMarkers() {
   if (!projector) return;
   const state = store.get();
+  const active = state.hover ?? state.focus;
   for (const [id, button] of markers) {
     const point = projector(markerPoint(id));
-    const focused = state.focus === id;
     button.hidden = !point.visible;
     button.style.transform = `translate3d(${point.x.toFixed(1)}px, ${point.y.toFixed(1)}px, 0)`;
-    button.classList.toggle("is-focus", focused);
-    button.classList.toggle("is-hover", state.hover === id);
-    button.classList.toggle("is-tucked", !focused && point.visible && overlapsCopy(point.x, point.y, button));
+    button.classList.toggle("is-active", active === id);
   }
 }
 store.subscribe(placeMarkers);
-queueMeasure();
+
+let currentPlace;
+store.subscribe((state) => {
+  if (state.focus === currentPlace) return;
+  currentPlace = state.focus;
+  for (const place of places) place.setAttribute("aria-current", String(state.focus === place.dataset.district));
+});
 
 /** Lightweight mode: project markers onto the poster using the same camera as the scene. */
 function posterProjector() {
-  const visual = $(".stage-visual");
-  const poster = $(".poster img");
+  const visual = $(".city-frame");
+  const poster = $(".poster");
+  // Before the image has loaded, its width and height attributes give the same ratio.
   return (point) => {
     const box = visual.getBoundingClientRect();
-    const natural = poster?.naturalWidth ? poster.naturalWidth / poster.naturalHeight : 1.6;
+    const natural = poster.naturalWidth ? poster.naturalWidth / poster.naturalHeight : poster.width / poster.height;
     const scale = Math.max(box.width / natural, box.height);
     const drawnW = natural * scale, drawnH = scale;
-    const view = viewFor(null, natural, { scene: "meet" });
+    const view = viewFor(null, natural);
     const { matrix } = viewProjection(view, natural);
     const p = project(matrix, point, drawnW, drawnH);
     return { x: p.x - (drawnW - box.width) / 2, y: p.y - (drawnH - box.height) / 2, visible: p.visible };
@@ -412,16 +371,22 @@ function qualityTier(QUALITY) {
 function setMode(mode, reason) {
   document.body.dataset.mode = mode;
   store.set({ mode });
-  modeButton.textContent = mode === "full" ? "Use the light view" : "Show the 3D city";
+  modeButton.textContent = mode === "full" ? "Show a still image" : "Show the 3D city";
   track(EVENTS.renderMode, { mode, reason });
 }
+
+/** Below this frame rate at the lowest resolution, the still image serves the device better. */
+const MIN_FPS = 20;
+/** The 3D city starts once the page is idle, and at the latest after this long. */
+const CITY_START_TIMEOUT_MS = 1200;
+const CITY_START_FALLBACK_MS = 200;
 
 async function enterFull(reason) {
   wantedMode = "full";
   const attempt = ++fullAttempt;
   try {
     const { createCity, QUALITY } = await import("./scene.js");
-    // The visitor chose the light view (or asked again) while the renderer was loading.
+    // The visitor chose the still image (or asked again) while the renderer was loading.
     if (attempt !== fullAttempt || wantedMode !== "full") return;
     const quality = qualityTier(QUALITY);
     city?.destroy();
@@ -432,8 +397,7 @@ async function enterFull(reason) {
       onFrame: placeMarkers,
       onPerformance: ({ fps, quality: tier, final }) => {
         track(EVENTS.performance, { fps, quality: tier, type: "fps" });
-        // Still under 20 fps at the lowest resolution: the light view serves this device better.
-        if (final && fps < 20 && !params.get("view")) {
+        if (final && fps < MIN_FPS && !params.get("view")) {
           track(EVENTS.fallback, { reason: "slow-frames" });
           enterLite("slow-frames");
         }
@@ -446,16 +410,18 @@ async function enterFull(reason) {
     setMode("full", reason);
     const created = city;
     requestAnimationFrame(() => {
-      // The visitor may have switched to the light view before this frame.
+      // The visitor may have switched to the still image before this frame.
       if (city !== created || wantedMode !== "full") return;
       document.body.classList.add("city-live");
       placeMarkers();
     });
     if (capture) document.body.classList.add("capture");
   } catch (error) {
-    console.warn("Neo city fell back to the light view:", error?.message ?? error);
+    console.warn("Neo city fell back to the still image:", error?.message ?? error);
     track(EVENTS.fallback, { reason: /WebGL2/.test(String(error?.message)) ? "no-webgl2" : "init-error" });
     enterLite("unsupported");
+    // This device cannot draw the 3D city, so do not offer it.
+    modeButton.hidden = true;
   }
 }
 
@@ -481,12 +447,19 @@ addEventListener("resize", () => {
   if (store.get().mode === "lite") placeMarkers();
 }, { passive: true });
 
-// Registered once: the canvas outlives switches between the 3D and light views.
+// Registered once: the canvas outlives switches between the 3D city and the still image.
 $("#city-canvas")?.addEventListener("cityselect", (event) => {
-  if (store.get().mode === "full" && event.detail.district) selectDistrict(event.detail.district, "canvas");
+  if (store.get().mode !== "full" || !event.detail.district) return;
+  // The canvas is not focusable, so closing the panel returns focus to the matching place.
+  lastTrigger = null;
+  selectDistrict(event.detail.district, "canvas");
 });
+$(".poster")?.addEventListener("load", () => placeMarkers());
 
 // ---------------------------------------------------------------- scroll story
+/** After the visitor opens a conversation, scrolling does not move the camera away for this long. */
+const SCROLL_GRACE_MS = 800;
+
 function observeScenes() {
   let userFocusAt = 0;
   store.subscribe((state) => { if (state.panelOpen) userFocusAt = performance.now(); });
@@ -494,11 +467,10 @@ function observeScenes() {
   const observer = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
-      const scene = entry.target.closest("[data-scene]")?.dataset.scene ?? "meet";
+      const scene = entry.target.dataset.scene ?? "meet";
       const focus = entry.target.dataset.focus || null;
       const state = store.get();
-      $$(".progress a").forEach((link) => link.classList.toggle("is-current", link.hash === `#${entry.target.closest("[data-scene]")?.id}`));
-      if (state.panelOpen || performance.now() - userFocusAt < 800) {
+      if (state.panelOpen || performance.now() - userFocusAt < SCROLL_GRACE_MS) {
         store.set({ scene });
         continue;
       }
@@ -514,24 +486,28 @@ function mountBusiness() {
   if (!root) return;
   const tabs = $("[data-business-tabs]", root);
   const view = $("[data-business-view]", root);
+  const bubble = (from, text) => Object.assign(document.createElement("p"), { className: `msg msg-${from}`, textContent: text });
   const select = (type, user) => {
-    for (const button of $$("button", tabs)) button.setAttribute("aria-selected", String(button.dataset.type === type.id));
-    const district = districtById(CAPABILITIES[type.capability].district);
-    view.style.setProperty("--c", district.colour);
-    const bubble = (from, text) => Object.assign(document.createElement("p"), { className: `pb-bubble from-${from}`, textContent: text });
+    for (const button of $$("button", tabs)) {
+      const selected = button.dataset.type === type.id;
+      button.setAttribute("aria-selected", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+    }
     const conversation = document.createElement("div");
     conversation.className = "pb-chat";
-    conversation.append(bubble("user", type.ask), bubble("neo", type.reply));
-    const workflow = renderMessage({ type: "timeline", title: "Workflow", items: type.workflow.map((label, index) => ({ label, state: index < 2 ? "done" : index === 2 ? "active" : "todo" })) }, {});
-    const form = renderMessage({ type: "form", ...type.form }, {});
+    conversation.append(bubble("you", type.ask), bubble("neo", type.reply));
+    const flow = document.createElement("ol");
+    flow.className = "pb-flow";
+    flow.setAttribute("aria-label", "What happens next");
+    flow.append(...type.workflow.map((label) => Object.assign(document.createElement("li"), { textContent: label })));
     const dashboard = renderMessage({ type: "dashboard", ...type.dashboard, rows: [] }, {});
-    const footer = document.createElement("div");
+    const footer = document.createElement("p");
     footer.className = "pb-foot";
-    const tryIt = Object.assign(document.createElement("button"), { type: "button", className: "button button-quiet", textContent: "Try it in the chat" });
+    const tryIt = Object.assign(document.createElement("button"), { type: "button", className: "text-button", textContent: "Try this conversation" });
     tryIt.addEventListener("click", () => { lastTrigger = tryIt; startCapability(type.capability, { source: "platform" }); });
-    const sample = Object.assign(document.createElement("span"), { className: "fine", textContent: "Sample conversation and figures" });
-    footer.append(statusBadge(type.capability), sample, tryIt);
-    view.replaceChildren(conversation, form, workflow, dashboard, footer);
+    const sample = Object.assign(document.createElement("span"), { className: "fine", textContent: "Sample figures" });
+    footer.append(tryIt, statusBadge(type.capability), sample);
+    view.replaceChildren(conversation, flow, dashboard, footer);
     view.setAttribute("aria-label", `${type.label} example`);
     if (user) track(EVENTS.businessType, { type: type.id });
   };
@@ -545,11 +521,18 @@ function mountBusiness() {
     button.addEventListener("click", () => select(type, true));
     return button;
   }));
+  const vertical = matchMedia("(min-width: 64em)");
+  const orient = () => tabs.setAttribute("aria-orientation", vertical.matches ? "vertical" : "horizontal");
+  orient();
+  vertical.addEventListener("change", orient);
   tabs.addEventListener("keydown", (event) => {
-    if (!["ArrowRight", "ArrowLeft"].includes(event.key)) return;
+    const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (!(event.key in keys) && event.key !== "Home" && event.key !== "End") return;
+    event.preventDefault();
     const buttons = $$("button", tabs);
     const index = buttons.indexOf(document.activeElement);
-    const next = buttons[(index + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length];
+    const next = event.key === "Home" ? buttons[0] : event.key === "End" ? buttons.at(-1) : buttons[(index + keys[event.key] + buttons.length) % buttons.length];
     next.focus();
     next.click();
   });
@@ -559,7 +542,6 @@ function mountBusiness() {
 // ---------------------------------------------------------------- start
 function showAvailability() {
   for (const node of $$("[data-status-for]")) node.replaceChildren(statusBadge(node.dataset.statusFor));
-  for (const node of $$("[data-status-note]")) node.textContent = STATUS[CAPABILITIES[node.dataset.statusNote]?.status]?.note ?? "";
 }
 
 function measureVitals() {
@@ -579,7 +561,7 @@ function start() {
   showAvailability();
   mountBusiness();
   const builder = $("#builder");
-  if (builder) mountBuilder(builder, { track, reducedMotion, onStage: (stage) => { if (stage === "payment") store.set({ pulse: { district: "stadium", event: "payment", at: performance.now() } }); } });
+  if (builder) mountBuilder(builder, { track, onStage: (stage) => { if (stage === "payment") store.set({ pulse: { district: "stadium", event: "payment", at: performance.now() } }); } });
   observeScenes();
   measureVitals();
   track(EVENTS.view, { mode: preferredMode().mode });
@@ -590,11 +572,11 @@ function start() {
     projector = posterProjector();
     placeMarkers();
     wantedMode = "full";
-    modeButton.textContent = "Use the light view";
+    modeButton.textContent = "Show a still image";
     const go = () => { if (wantedMode === "full" && !city) enterFull(reason); };
     if (capture) go();
-    else if ("requestIdleCallback" in window) requestIdleCallback(go, { timeout: 1200 });
-    else setTimeout(go, 200);
+    else if ("requestIdleCallback" in window) requestIdleCallback(go, { timeout: CITY_START_TIMEOUT_MS });
+    else setTimeout(go, CITY_START_FALLBACK_MS);
   }
   // Deep links carry a capability id only, never visitor text.
   if (params.get("demo") && CAPABILITIES[params.get("demo")]) startCapability(params.get("demo"), { source: "url" });

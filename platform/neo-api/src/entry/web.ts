@@ -277,6 +277,7 @@ const LANDING_CITY_RIVE_READY = LANDING_CITY_ASSETS.has("/assets/landing/city/ri
 const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
   ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/geist/GeistMono-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/GeistMono-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
+  ["/assets/fonts/familjen-grotesk/FamiljenGrotesk.woff2", { body: readFileSync(new URL("../../assets/fonts/familjen-grotesk/FamiljenGrotesk.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/newsreader/Newsreader.woff2", { body: readFileSync(new URL("../../assets/fonts/newsreader/Newsreader.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/newsreader/Newsreader-Italic.woff2", { body: readFileSync(new URL("../../assets/fonts/newsreader/Newsreader-Italic.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/source-sans-3/SourceSans3.woff2", { body: readFileSync(new URL("../../assets/fonts/source-sans-3/SourceSans3.woff2", import.meta.url)), contentType: "font/woff2" }],

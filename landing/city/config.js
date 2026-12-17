@@ -6,10 +6,10 @@
 
 /** Availability labels. Only claim what the repository actually ships. */
 export const STATUS = {
-  available: { label: "Available", note: "Live for everyone." },
-  beta: { label: "Beta", note: "Open for testing on WhatsApp. Some steps are still gated." },
-  preview: { label: "Interactive preview", note: "A demonstration of work in progress. Nothing is sent or charged." },
-  planned: { label: "Planned", note: "On the roadmap. Not available yet." },
+  available: { label: "On WhatsApp", note: "You can do this on WhatsApp today." },
+  beta: { label: "On WhatsApp, in beta", note: "You can do this on WhatsApp today. Some steps are still being tested." },
+  preview: { label: "Preview only", note: "This isn't on WhatsApp yet. The preview uses sample data." },
+  planned: { label: "Planned", note: "Not available yet." },
 };
 
 /**
@@ -20,14 +20,14 @@ export const STATUS = {
 export const CITY_RADIUS = 38;
 
 export const DISTRICTS = [
-  { id: "shopping", name: "Market Square", kind: "Shopping district", angle: 0, colour: "#ef5b24", blurb: "Shops, stalls and storefronts where people find products and merchants take orders." },
-  { id: "business", name: "Marina Office Quarter", kind: "Business district", angle: Math.PI * 0.25, colour: "#a3b8ff", blurb: "Offices where teams onboard clients, approve work and collect payments." },
-  { id: "logistics", name: "Harbour Logistics Hub", kind: "Logistics hub", angle: Math.PI * 0.5, colour: "#f2c14e", blurb: "Warehouses, vans and dispatch riders that move orders to doorsteps." },
-  { id: "stadium", name: "Unity Stadium", kind: "Football stadium", angle: Math.PI * 0.75, colour: "#7bd389", blurb: "Competitions where teams register players, pay fees and get approved." },
-  { id: "events", name: "Eko Event Centre", kind: "Event centre", angle: Math.PI, colour: "#ff6fa5", blurb: "Concerts, conferences and celebrations with tickets, guest lists and check-in." },
-  { id: "travel", name: "Lagoon Travel Centre", kind: "Travel centre", angle: Math.PI * 1.25, colour: "#5cc8ff", blurb: "Group trips with traveller registration, documents and instalments." },
-  { id: "academy", name: "Bright Minds Academy", kind: "School and academy", angle: Math.PI * 1.5, colour: "#b48cff", blurb: "Admissions, tuition instalments, attendance and parent updates." },
-  { id: "homes", name: "Palm Grove Residences", kind: "Residential district", angle: Math.PI * 1.75, colour: "#10a99a", blurb: "Flats and houses where renters search, compare and book inspections." },
+  { id: "shopping", name: "Central Market", kind: "Market", angle: 0 },
+  { id: "business", name: "Marina Offices", kind: "Offices", angle: Math.PI * 0.25 },
+  { id: "logistics", name: "Wharf Road Depot", kind: "Depot", angle: Math.PI * 0.5 },
+  { id: "stadium", name: "Unity Stadium", kind: "Stadium", angle: Math.PI * 0.75 },
+  { id: "events", name: "Harmony Event Centre", kind: "Event centre", angle: Math.PI },
+  { id: "travel", name: "Lagoon Motor Park", kind: "Motor park", angle: Math.PI * 1.25 },
+  { id: "academy", name: "Bright Minds Academy", kind: "School", angle: Math.PI * 1.5 },
+  { id: "homes", name: "Palm Grove Estate", kind: "Estate", angle: Math.PI * 1.75 },
 ];
 
 export function districtById(id) {
@@ -49,83 +49,67 @@ export const CAPABILITIES = {
   shop: {
     district: "shopping", title: "Shop for something", short: "Shop", status: "beta",
     entry: "Hi Neo, I want to shop for something.",
-    promise: "Describe what you want. Neo shows matching products with prices and stock, then you order in the chat.",
   },
   sell: {
-    district: "shopping", title: "Sell or manage my business", short: "Sell", status: "beta",
+    district: "shopping", title: "Sell from your chat", short: "Sell", status: "beta",
     entry: "Hi Neo, I want to start selling.",
-    promise: "Add products by chat, receive orders, and keep track of stock and sales without another app.",
   },
   homes: {
     district: "homes", title: "Find a home", short: "Homes", status: "beta",
     entry: "Hi Neo, I want to find a home.",
-    promise: "Search by area and budget, compare listings and book an inspection. Contacts are shared only when both sides agree.",
   },
   registration: {
     district: "stadium", title: "Create a registration", short: "Registration", status: "preview",
     entry: "Hi Neo, I want to create a registration.",
-    promise: "Describe who should register and what they pay. Neo prepares the form, payments and approvals.",
   },
   competition: {
-    district: "stadium", title: "Organise a competition", short: "Competition", status: "preview",
+    district: "stadium", title: "Run a competition", short: "Competition", status: "preview",
     entry: "Hi Neo, I want to organise a competition.",
-    promise: "Team and player registration, documents, fees, approvals and a live dashboard from one description.",
   },
   academy: {
-    district: "academy", title: "Run a school or academy", short: "Academy", status: "preview",
+    district: "academy", title: "Collect school fees", short: "Academy", status: "preview",
     entry: "Hi Neo, I want to manage my school or academy.",
-    promise: "Admissions, tuition instalments, student records and parent updates from one conversation.",
   },
   travel: {
     district: "travel", title: "Plan a group trip", short: "Travel", status: "preview",
     entry: "Hi Neo, I want to organise a trip.",
-    promise: "Traveller sign-up, document collection, instalments and itinerary reminders for the whole group.",
   },
   payments: {
     district: "business", title: "Collect payments", short: "Payments", status: "preview",
     entry: "Hi Neo, I want to collect payments.",
-    promise: "Payment requests, instalments and polite reminders, with every payment checked before it is marked paid.",
   },
   onboarding: {
-    district: "business", title: "Onboard clients", short: "Onboarding", status: "preview",
+    district: "business", title: "Take on new clients", short: "Onboarding", status: "preview",
     entry: "Hi Neo, I want to manage my business.",
-    promise: "Client forms, document collection, team approval and automatic confirmations.",
   },
   events: {
-    district: "events", title: "Organise an event", short: "Events", status: "preview",
+    district: "events", title: "Sell event tickets", short: "Events", status: "preview",
     entry: "Hi Neo, I want to sell tickets for an event.",
-    promise: "Tickets, guest registration, payment tracking, reminders and check-in at the door.",
   },
   delivery: {
-    district: "logistics", title: "Arrange a delivery", short: "Delivery", status: "beta",
+    district: "logistics", title: "Track a delivery", short: "Delivery", status: "beta",
     entry: "Hi Neo, I want to track a delivery.",
-    promise: "Order fulfilment and delivery updates in the same chat where the order was placed.",
   },
 };
-
-export const CAPABILITY_IDS = Object.keys(CAPABILITIES);
 
 /** The choices Neo offers after "Hi" (WhatsApp list message, section 9). */
 export const MENU = [
   { id: "shop", label: "Shop for something" },
   { id: "homes", label: "Find a home" },
-  { id: "sell", label: "Sell or manage my business" },
+  { id: "sell", label: "Sell from my chat" },
   { id: "registration", label: "Create a registration" },
-  { id: "events", label: "Organise an event" },
+  { id: "events", label: "Sell event tickets" },
   { id: "travel", label: "Plan a trip" },
-  { id: "activities", label: "View my activities" },
-  { id: "more", label: "Explore more" },
+  { id: "activities", label: "Things I've started" },
+  { id: "more", label: "Something else" },
 ];
 
-/** Example requests offered under the hero input (section 28) and in the chat. */
+/** Example requests offered under the hero input and in the chat. */
 export const EXAMPLES = [
-  "Find me a house",
-  "I want to sell clothes",
-  "I want to organise a football competition",
-  "I run a school",
-  "I want to organise a trip",
-  "I want to collect payments",
-  "I want to sell tickets",
+  "Find a flat in Abuja",
+  "I sell clothes",
+  "Collect school fees",
+  "Register teams for a football tournament",
 ];
 
 /** Generic first message used by the primary "Chat with Neo" actions. */

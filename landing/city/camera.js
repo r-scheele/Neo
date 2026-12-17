@@ -6,7 +6,7 @@ import { DISTRICTS, districtCentre } from "./config.js";
 export const FOV = (30 * Math.PI) / 180;
 export const CITY_EXTENT = 60;
 
-export function perspective(fovy, aspect, near, far, shiftX = 0, shiftY = 0) {
+export function perspective(fovy, aspect, near, far) {
   const f = 1 / Math.tan(fovy / 2);
   const nf = 1 / (near - far);
   const out = new Float32Array(16);
@@ -15,9 +15,6 @@ export function perspective(fovy, aspect, near, far, shiftX = 0, shiftY = 0) {
   out[10] = (far + near) * nf;
   out[11] = -1;
   out[14] = 2 * far * near * nf;
-  // Shift the image horizontally in clip space (used to keep the focus visible beside the panel).
-  out[8] = -shiftX;
-  out[9] = -shiftY;
   return out;
 }
 
@@ -67,40 +64,32 @@ export function fitDistance(radius, aspect, fov = FOV) {
 }
 
 /**
- * Camera pose for a focus (null = whole city). `panel` reserves room on the right
- * for the conversation panel on wide screens.
+ * Camera pose for a focus (null = whole city). The city has its own box on the page (beside
+ * the story on wide screens, a band above it on narrow ones), so the pose only depends on
+ * that box's aspect ratio.
  */
-export function viewFor(focus, aspect, { panel = false, scene = "meet" } = {}) {
-  const narrow = aspect < 0.8;
+export function viewFor(focus, aspect) {
   if (!focus) {
-    const radius = scene === "together" ? CITY_EXTENT * 1.02 : CITY_EXTENT * 0.86;
     return {
-      target: [2, 0, 4],
-      distance: fitDistance(radius, aspect) * (aspect < 0.8 ? 0.95 : 1.02),
-      yaw: scene === "together" ? 0.95 : 0.62,
-      pitch: aspect < 0.8 ? 0.92 : 0.8,
-      // Wide screens: hero copy sits on the left, the conversation panel on the right.
-      shift: aspect > 1.15 ? (panel ? 0.02 : 0.3) : 0,
-      // On tall screens the hero copy sits at the top, so the city is drawn lower.
-      shiftY: narrow ? (panel ? 0.5 : -0.32) : 0,
+      target: [0, 0, 2],
+      distance: fitDistance(CITY_EXTENT * 0.8, aspect),
+      yaw: 0.62,
+      pitch: 0.78,
     };
   }
   const centre = districtCentre(focus);
   const district = DISTRICTS.find((item) => item.id === focus);
   return {
-    target: [centre.x * 0.92, 2, centre.z * 0.92],
-    distance: fitDistance(aspect < 0.8 ? 19 : 22, aspect),
+    target: [centre.x * 0.92, 1.5, centre.z * 0.92],
+    distance: fitDistance(24, aspect),
     yaw: district.angle + 0.35,
-    pitch: 0.62,
-    shift: aspect > 1.15 ? (panel ? 0.1 : 0.32) : 0,
-    // On tall screens the conversation sheet covers the lower part of the view.
-    shiftY: narrow ? (panel ? 0.52 : 0.28) : 0,
+    pitch: 0.64,
   };
 }
 
 export function viewProjection(view, aspect) {
   const eye = eyeFor(view);
-  const projection = perspective(FOV, aspect, 1, 900, view.shift ?? 0, view.shiftY ?? 0);
+  const projection = perspective(FOV, aspect, 1, 900);
   return { matrix: multiply(projection, lookAt(eye, view.target)), eye };
 }
 
@@ -126,6 +115,6 @@ export function lerpAngle(from, to, t) {
 /** Marker anchor (top of the district's tallest landmark) in world space. */
 export function markerPoint(id) {
   const centre = districtCentre(id);
-  const heights = { business: 20, stadium: 9, events: 9, shopping: 9, homes: 10, academy: 8, travel: 10, logistics: 8 };
+  const heights = { business: 15, stadium: 9, events: 9, shopping: 9, homes: 10, academy: 8, travel: 10, logistics: 8 };
   return [centre.x, heights[id] ?? 8, centre.z];
 }

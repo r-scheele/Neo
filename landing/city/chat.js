@@ -14,7 +14,6 @@ const ICONS = {
   ticket: "M4 7.5A1.5 1.5 0 0 1 5.5 6h13A1.5 1.5 0 0 1 20 7.5v2a2.5 2.5 0 0 0 0 5v2a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 16.5v-2a2.5 2.5 0 0 0 0-5v-2Zm10 0v9",
   home: "M4 11 12 4l8 7v8.5a.5.5 0 0 1-.5.5H15v-5h-6v5H4.5a.5.5 0 0 1-.5-.5V11Z",
   check: "M5 12.5 10 17l9-10",
-  doc: "M7 3.5h7l4 4V20a.5.5 0 0 1-.5.5h-10A.5.5 0 0 1 7 20V3.5Zm7 0V8h4M9.5 12h6M9.5 15h6",
 };
 
 function el(tag, attrs = {}, ...children) {
@@ -40,10 +39,13 @@ export function icon(name, className = "icon") {
   svg.setAttribute("class", className);
   svg.setAttribute("aria-hidden", "true");
   const path = document.createElementNS(SVG, "path");
-  path.setAttribute("d", ICONS[name] ?? ICONS.doc);
+  path.setAttribute("d", ICONS[name]);
   svg.append(path);
   return svg;
 }
+
+/** Time between two of Neo's messages in a step, in milliseconds. */
+const MESSAGE_GAP = 160;
 
 const naira = (value) => `₦${Number(value).toLocaleString("en-NG")}`;
 
@@ -66,7 +68,7 @@ export const RENDERERS = {
   products: (message, ctx) => el("div", { class: "msg-products", role: "list" }, (message.items ?? []).map((item, index) => {
     const choice = ctx.choices?.[index];
     const body = [
-      el("span", { class: "product-art", style: `--tone:${item.tone ?? "#eee"}` }, icon(message.icon ?? (item.price > 60000 ? "ticket" : ctx.capability === "events" ? "ticket" : "shoe"), "product-icon")),
+      el("span", { class: "product-art", style: `--tone:${item.tone ?? "#eee"}` }, icon(ctx.capability === "events" ? "ticket" : "shoe", "product-icon")),
       el("strong", { text: item.name }),
       el("span", { class: "product-shop", text: item.shop }),
       el("span", { class: "product-price", text: naira(item.price) }),
@@ -90,15 +92,15 @@ export const RENDERERS = {
       : el("div", { role: "listitem", class: "product" }, body);
   })),
   form: (message, ctx) => el("div", { class: "msg-card msg-form" },
-    el("p", { class: "card-title" }, icon("doc", "card-icon"), ctx.fill(message.title)),
+    el("p", { class: "card-title", text: ctx.fill(message.title) }),
     el("dl", {}, (message.fields ?? []).map((field) => el("div", {}, el("dt", { text: field.label }), el("dd", { text: ctx.fill(field.value) }))))),
   builder: (message, ctx) => el("div", { class: "msg-card msg-builder" },
     el("p", { class: "card-title", text: ctx.fill(message.title) }),
-    el("ol", {}, (message.blocks ?? []).map((block, index) => el("li", { style: `--i:${index}` },
+    el("ol", {}, (message.blocks ?? []).map((block, index) => el("li", {},
       el("strong", { text: ctx.fill(block.label) }), el("span", { text: ctx.fill(block.detail) }))))),
   dashboard: (message, ctx) => el("div", { class: "msg-card msg-dashboard" },
-    el("p", { class: "card-title" }, el("span", { class: "web-dot", "aria-hidden": "true" }), ctx.fill(message.title), el("span", { class: "card-kicker", text: "Neo web view" })),
-    el("div", { class: "stats" }, (message.stats ?? []).map((stat) => el("div", {}, el("strong", { text: ctx.fill(stat.value) }), el("span", { text: stat.label })))),
+    el("p", { class: "card-title", text: ctx.fill(message.title) }),
+    message.stats?.length ? el("div", { class: "stats" }, message.stats.map((stat) => el("div", {}, el("strong", { text: ctx.fill(stat.value) }), el("span", { text: stat.label })))) : null,
     el("ul", { role: "list" }, (message.rows ?? []).map((row) => el("li", {}, el("span", { text: row.label }), el("span", { text: row.value }))))),
   payment: (message, ctx) => {
     const base = Number(ctx.data?.[message.amountKey] ?? message.amount ?? 0);
@@ -106,7 +108,7 @@ export const RENDERERS = {
     return el("div", { class: "msg-card msg-payment" },
       el("p", { class: "card-title", text: message.label ?? "Amount" }),
       el("p", { class: "amount", text: naira(total) }),
-      el("p", { class: "fine", text: "Simulated checkout. No money moves in this preview." }));
+      el("p", { class: "fine", text: "Sample checkout. No money moves." }));
   },
   timeline: (message, ctx) => el("div", { class: "msg-card msg-timeline" },
     el("p", { class: "card-title", text: ctx.fill(message.title) }),
@@ -144,10 +146,12 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
   const form = root.querySelector("[data-chat-form]");
   const input = root.querySelector("[data-chat-input]");
   let token = 0;
-  let typing = false;
+  // True while Neo is posting a step, so a second click cannot post twice.
+  let busy = false;
 
   const threads = () => store.get().threads;
   const thread = (id) => threads()[id];
+  // Messages arrive one after another so they read in order; there is no pretend thinking time.
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, reducedMotion() ? 0 : ms));
   const ctxFor = (id) => {
     const current = thread(id) ?? {};
@@ -171,23 +175,26 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
   async function playStep(id, stepId, from = 0) {
     const scenario = SCENARIOS[id];
     const step = scenario?.steps[stepId];
-    if (!step) return;
+    if (!step) {
+      busy = false;
+      return;
+    }
     const mine = ++token;
     writeThread(id, { stepId, shown: from, played: false, pendingNext: undefined, ...(from === 0 ? { aside: undefined } : {}) });
-    typing = true;
+    busy = true;
     store.set({ status: "processing" });
     render();
     const district = CAPABILITIES[scenario.capability]?.district;
     if (step.city && from === 0) store.set({ pulse: { district, event: step.city, at: performance.now() } });
     for (let index = from; index < step.neo.length; index += 1) {
       const message = step.neo[index];
-      await delay(message.type === "text" ? 420 : 620);
+      await delay(MESSAGE_GAP);
       if (mine !== token) return;
       push(id, { from: "neo", message });
       writeThread(id, { shown: index + 1 });
       render();
     }
-    typing = false;
+    busy = false;
     writeThread(id, { played: true });
     if (step.done) {
       writeThread(id, { done: true });
@@ -201,17 +208,17 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
   }
 
   async function choose(id, choice) {
-    if (typing) return;
+    if (busy) return;
     // Busy from the click until Neo starts replying, so a double click or a simulated payment
     // delay cannot post twice or replay this conversation over one the visitor switched to.
-    typing = true;
+    busy = true;
     const mine = token;
     push(id, { from: "user", text: choice.label });
     writeThread(id, { pendingNext: choice.next, ...(choice.set ? { data: { ...(thread(id)?.data ?? {}), ...choice.set } } : {}) });
     render();
     if (choice.pay) {
       store.set({ status: "processing" });
-      await delay(700);
+      await delay(MESSAGE_GAP * 2);
     }
     if (mine !== token) return;
     await playStep(id, choice.next);
@@ -232,7 +239,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
       return;
     }
     token += 1;
-    typing = false;
+    busy = false;
     const district = CAPABILITIES[capabilityId].district;
     store.set({ active: capabilityId, panelOpen: true, focus: district });
     onOpen(source);
@@ -263,14 +270,14 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
 
   function openMenu(source = "navigation") {
     token += 1;
-    typing = false;
+    busy = false;
     store.set({ active: "menu", panelOpen: true, focus: null, status: "waiting" });
     onOpen(source);
     if (!thread("menu")) {
       writeThread("menu", {
         log: [
           { from: "user", text: "Hi" },
-          { from: "neo", message: { type: "text", text: "Hi, I'm Neo 👋 What would you like to do today?" } },
+          { from: "neo", message: { type: "text", text: "Hi, I'm Neo. What do you need today?" } },
           { from: "neo", message: { type: "menu" } },
         ],
       });
@@ -280,7 +287,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
 
   function openActivities() {
     token += 1;
-    typing = false;
+    busy = false;
     store.set({ active: "activities", panelOpen: true, status: "idle" });
     render();
   }
@@ -313,15 +320,15 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     push(target, { from: "user", text });
     store.set({ active: target });
     if (result.kind === "match") {
-      say(target, "We're already on that. Pick one of the options below to keep going.");
+      say(target, "We're already doing that. Pick an option below to carry on.");
     } else if (result.kind === "ambiguous") {
       say(target, result.prompt ?? "Which of these did you mean?", result.options.map((option) => ({ label: CAPABILITIES[option].title, capability: option })));
     } else if (result.kind === "greeting") {
-      say(target, "Hi 👋 Pick something below, or tell me what you'd like to get done.", MENU.filter((item) => CAPABILITIES[item.id]).slice(0, 3).map((item) => ({ label: item.label, capability: item.id })));
+      say(target, "Hi. Pick something below, or tell me what you need.", MENU.filter((item) => CAPABILITIES[item.id]).slice(0, 3).map((item) => ({ label: item.label, capability: item.id })));
     } else if (result.kind === "unsupported") {
       say(target, `This preview doesn't cover ${result.topic}. Here's what I can show you instead.`, ["shop", "homes", "payments"].map((option) => ({ label: CAPABILITIES[option].title, capability: option })));
     } else {
-      say(target, "I couldn't match that to something in this preview. Try one of these:", EXAMPLES.slice(0, 3).map((example) => ({ label: example, example })));
+      say(target, "I can't help with that in this preview. Try one of these:", EXAMPLES.slice(0, 3).map((example) => ({ label: example, example })));
     }
   }
 
@@ -335,7 +342,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
 
   function close() {
     token += 1;
-    typing = false;
+    busy = false;
     store.set({ panelOpen: false, status: "idle" });
   }
 
@@ -349,8 +356,8 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
   }
 
   function renderMore() {
-    push("menu", { from: "user", text: "Explore more" });
-    push("menu", { from: "neo", message: { type: "text", text: "Neo can also help with these:" } });
+    push("menu", { from: "user", text: "Something else" });
+    push("menu", { from: "neo", message: { type: "text", text: "You can also try these:" } });
     writeThread("menu", { aside: ["academy", "payments", "onboarding", "delivery", "competition"].map((option) => ({ label: CAPABILITIES[option].title, capability: option })) });
     render();
   }
@@ -378,9 +385,9 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     const href = whatsappHref(whatsappNumber, whatsappEntry(id));
     return el("div", { class: "msg-card msg-done" },
       el("p", { class: "card-title" }, "That's how it works", statusBadge(id)),
-      el("p", { class: "fine", text: live ? STATUS[capability.status].note : `${STATUS[capability.status].note} You can't do this on WhatsApp yet, but you can ask Neo what's ready today.` }),
+      el("p", { class: "fine", text: live ? STATUS[capability.status].note : `${STATUS[capability.status].note} You can still message Neo to see what's ready today.` }),
       href
-        ? el("a", { class: "wa-button", href, target: "_blank", rel: "noopener", "data-wa": id, onclick: () => track("whatsapp_cta_selected", { capability: id, placement: "chat_done" }) }, live ? "Do this on WhatsApp" : "Chat with Neo on WhatsApp")
+        ? el("a", { class: "button button-wa", href, target: "_blank", rel: "noopener", "data-wa": id, onclick: () => track("whatsapp_cta_selected", { capability: id, placement: "chat_done" }) }, live ? "Do this on WhatsApp" : "Message Neo on WhatsApp")
         : el("p", { class: "fine", text: "WhatsApp chat isn't open in this environment." }),
       el("button", { type: "button", class: "ghost-button", onclick: () => openMenu("chat") }, "Try something else"));
   }
@@ -392,22 +399,22 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     root.inert = !state.panelOpen;
     const id = state.active;
     const capability = CAPABILITIES[id];
-    title.textContent = capability ? capability.title : id === "activities" ? "Your activities" : "Neo";
-    badge.replaceChildren(capability ? statusBadge(id) : el("span", { class: "badge badge-preview", text: "Interactive preview" }));
+    title.textContent = capability ? capability.title : id === "activities" ? "Things you've started" : "Neo";
+    badge.replaceChildren(capability ? statusBadge(id) : el("span", { class: "badge", text: "Preview" }));
     const live = capability && onWhatsApp(id);
     const ctaKey = `${id}:${Boolean(live)}`;
     if (cta.dataset.key !== ctaKey) {
       cta.dataset.key = ctaKey;
       const href = whatsappHref(whatsappNumber, live ? capability.entry : DEFAULT_ENTRY);
       cta.replaceChildren(href
-        ? el("a", { href, target: "_blank", rel: "noopener", class: "wa-link", "data-wa": id ?? "menu", onclick: () => track("whatsapp_cta_selected", { capability: id ?? "menu", placement: "chat_footer" }) }, live ? `Continue “${capability.short}” on WhatsApp` : "Chat with Neo on WhatsApp")
+        ? el("a", { href, target: "_blank", rel: "noopener", class: "wa-link", "data-wa": id ?? "menu", onclick: () => track("whatsapp_cta_selected", { capability: id ?? "menu", placement: "chat_footer" }) }, live ? "Do this on WhatsApp instead" : "Message Neo on WhatsApp")
         : el("span", { class: "fine", text: "WhatsApp chat isn't open in this environment." }));
     }
 
     const previousFocus = root.contains(document.activeElement) ? document.activeElement : null;
     let choicesRebuilt = false;
     const restoreFocus = () => {
-      // Focus parked on the log while Neo was typing moves on to the new choices.
+      // Focus parked on the log while Neo was replying moves on to the new choices.
       if (previousFocus === log && choicesRebuilt) return void choicesBox.querySelector("button")?.focus({ preventScroll: true });
       if (!previousFocus || previousFocus.isConnected) return;
       const next = choicesBox.querySelector("button") ?? log.querySelector(".bubble:last-child button");
@@ -428,7 +435,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
       return;
     }
     const step = SCENARIOS[id]?.steps[current.stepId];
-    const liveChoices = !typing && !current.done ? step?.choices ?? [] : [];
+    const liveChoices = !busy && !current.done ? step?.choices ?? [] : [];
     const ctx = { ...ctxFor(id), choices: step?.choices, onChoice: (choice) => choose(id, choice), onRow: (row) => open(row.goto, { source: "chat" }) };
     const items = current.log.map((entry, index) => {
       if (entry.from === "user") return { key: `${index}:user`, build: () => bubble("user", el("p", { class: "msg-text", text: entry.text })) };
@@ -438,9 +445,8 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
       const live = isLast && liveChoices.length > 0;
       return { key: `${index}:${entry.message.type}:${live ? "live" : "still"}`, build: () => bubble("neo", renderMessage(entry.message, { ...ctx, live })) };
     });
-    if (typing) items.push({ key: "typing", build: () => el("div", { class: "bubble from-neo typing", role: "status", "aria-label": "Neo is typing" }, el("span"), el("span"), el("span")) });
     const grew = syncLog(id, items);
-    const choiceKey = JSON.stringify([id, current.stepId, current.done, typing, (current.aside ?? []).map((item) => item.label), liveChoices.map((choice) => choice.label)]);
+    const choiceKey = JSON.stringify([id, current.stepId, current.done, busy, (current.aside ?? []).map((item) => item.label), liveChoices.map((choice) => choice.label)]);
     if (choicesBox.dataset.key !== choiceKey) {
       choicesBox.dataset.key = choiceKey;
       choicesRebuilt = true;

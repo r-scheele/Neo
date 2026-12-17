@@ -309,13 +309,17 @@ test("parent page uses one Neo number while Commerce and Homes keep their produc
     const homes = await webResponseForRequest(db, homesRouteEnv, "GET", "/homes");
     assert.equal(landing?.status, 200);
     const landingHtml = String(landing?.body);
-    assert.match(landingHtml, /<title>Neo \| One number\. A world of possibilities\.<\/title>/);
-    assert.match(landingHtml, /One number\.<br>A world of <em>possibilities\.<\/em>/);
+    assert.match(landingHtml, /<title>Neo \| Get things done on WhatsApp<\/title>/);
+    assert.match(landingHtml, /<h1 id="hero-title">Get things done on WhatsApp\.<\/h1>/);
     assert.match(landingHtml, /rel="canonical" href="\/"/);
-    assert.match(landingHtml, /placeholder="What would you like to get done today\?"/);
+    assert.match(landingHtml, /placeholder="What do you need today\?"/);
     assert.match(landingHtml, /href="\/docs"/);
     assert.match(landingHtml, /only when both people agree/);
     assert.match(landingHtml, /\/assets\/landing\/city\/main\.js/);
+    const font = await webResponseForRequest(db, testEnv, "GET", "/assets/fonts/familjen-grotesk/FamiljenGrotesk.woff2");
+    assert.equal(font?.status, 200);
+    assert.equal(font?.contentType, "font/woff2");
+    assert.equal((await webResponseForRequest(db, testEnv, "GET", "/assets/landing/city/poster.jpg"))?.status, 200);
     // The parent page never links to product subdomains or a product-specific number.
     assert.doesNotMatch(landingHtml, /__[A-Z_]+__|href="\/(?:commerce|homes)"|2349165853918/);
     assert.doesNotMatch(landingHtml, /wa\.me\//);
@@ -593,8 +597,8 @@ test("seller waitlist captures normalized WhatsApp phone idempotently", async ()
       assert.match(pageBody, /Bring customers back/);
       assert.match(pageBody, /Get early access/);
       assert.doesNotMatch(pageBody.replace(/<style>[\s\S]*?<\/style>/, ""), /\b(?:AI|LLM|automation|intelligent)\b/i);
-      assert.match(homeBody, /Neo \| One number\. A world of possibilities\./);
-      assert.match(homeBody, /What would you like to get done today\?/);
+      assert.match(homeBody, /Neo \| Get things done on WhatsApp/);
+      assert.match(homeBody, /What do you need today\?/);
       assert.doesNotMatch(homeBody, /invite-only, controlled experience/i);
       assert.doesNotMatch(homeBody, /action="\/waitlist" method="post"/);
 

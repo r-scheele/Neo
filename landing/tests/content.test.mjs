@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 import { CAPABILITIES, DEFAULT_ENTRY, DISTRICTS, EXAMPLES, MENU, STATUS, onWhatsApp, whatsappEntry, whatsappHref } from "../city/config.js";
 import { MESSAGE_TYPES, SCENARIOS, validateScenarios } from "../city/scenarios.js";
@@ -82,6 +82,32 @@ test("only capabilities Neo handles on WhatsApp today get their own entry messag
 
 test("free-text inputs have no name, so a form submitted without JavaScript never puts typed words in the URL", () => {
   const inputs = [...html.matchAll(/<input\b[^>]*>/g)].map((match) => match[0]);
-  assert.ok(inputs.length >= 3);
+  assert.ok(inputs.length >= 2);
   for (const input of inputs) assert.doesNotMatch(input, /\bname=/, input);
+});
+
+test("the copy has no emoji, exclamation marks or stock marketing phrases", () => {
+  const modules = ["config.js", "scenarios.js", "business.js", "builder.js", "main.js", "chat.js"].map((name) => readFileSync(new URL(`../city/${name}`, import.meta.url), "utf8"));
+  const stock = /unlock the power|seamless|say goodbye to|revolutioni[sz]e|game.?changer|supercharge|effortless|cutting.edge|next.generation|world.class|elevate your|a world of possibilities/i;
+  for (const source of [html, ...modules]) {
+    assert.doesNotMatch(source, /\p{Extended_Pictographic}/u);
+    assert.doesNotMatch(source, stock);
+  }
+  for (const [, value] of html.matchAll(/(?:aria-label|placeholder|alt|content)="([^"]*)"/g)) assert.doesNotMatch(value, /!/, value);
+  const visibleText = html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/g, "").replace(/<[^>]+>/g, " ");
+  assert.doesNotMatch(visibleText, /!/);
+});
+
+test("every landing asset the page references exists", () => {
+  const paths = new Set([...html.matchAll(/\/assets\/landing\/city\/([\w./-]+)/g)].map((match) => match[1]));
+  assert.ok(paths.has("main.js") && paths.has("poster.jpg"));
+  for (const path of paths) assert.ok(existsSync(new URL(`../city/${path}`, import.meta.url)), `${path} is referenced but missing`);
+  const font = html.match(/\/assets\/fonts\/([\w./-]+\.woff2)/)?.[1];
+  assert.ok(font && existsSync(new URL(`../../platform/neo-api/assets/fonts/${font}`, import.meta.url)), `font ${font} missing`);
+});
+
+test("the list of places beside the map covers every district once", () => {
+  const listed = [...html.matchAll(/<button type="button" data-district="(\w+)"><span class="place">([^<]+)<\/span>/g)].map((match) => [match[1], match[2]]);
+  assert.deepEqual(listed.map(([id]) => id).sort(), DISTRICTS.map((district) => district.id).sort());
+  for (const [id, name] of listed) assert.equal(name, DISTRICTS.find((district) => district.id === id).name, id);
 });
