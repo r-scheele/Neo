@@ -135,7 +135,9 @@ test("both programmes render controlled components with session, workspace, role
     assert.match(html, /<h3>Step 2<\/h3>/);
     assert.match(html, /Maximum file size 1,000,000 bytes/);
     assert.match(html, /href="\/seller\/programmes\/workspace\/instance\/registration"/);
-    assert.doesNotMatch(html, /internal\.example|private\.example|nested-secret|2348014500999|Refunds/);
+    assert.doesNotMatch(html, /internal\.example|private\.example|nested-secret|2348014500999/);
+    assert.match(html, /<dt>Refunds<\/dt><dd>NGN 0\.00<\/dd>/);
+    assert.match(html, /<dt>Net received<\/dt><dd>NGN 0\.00<\/dd>/);
     for (const search of ["private.example", "nested-secret", "2348014500999"]) {
       const filtered = await loadNeoGeneratedPage(db, { ...programme, pageKey: "overview", search });
       const records = filtered.components.find(({ type }) => type === "record_list")?.content;
@@ -244,7 +246,7 @@ test("both programmes render controlled components with session, workspace, role
     const staffPage = await readAsStaff(staffParts);
     assert.equal(staffPage.status, 200);
     assert.match(String(staffPage.body), /Abuja Stars/);
-    assert.doesNotMatch(String(staffPage.body), /Verified payments|NGN 100,000/);
+    assert.doesNotMatch(String(staffPage.body), /Verified payments|Refunds|Net received|NGN 100,000/);
     assert.equal((await readAsStaff(["workspace", "programmes", workspace.id, academyInstance.instanceId, "overview"])).status, 404);
     await revokeHomesMobileSession(db, { sessionId: staff.session.sessionId, participantId: participant.id });
     assert.equal((await readAsStaff(staffParts)).status, 401);

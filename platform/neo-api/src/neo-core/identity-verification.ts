@@ -126,17 +126,20 @@ export function createNeoVerificationService(db: AppDatabase, options: NeoVerifi
       return await db.transaction(async (tx) => {
         const application = input.application;
         const [instanceId, submissionId] = applicationIds(application);
-        const submission = application && await tx.queryOne<{ definition_id: string; created_by_user_id: string | null }>(
-          `SELECT i.definition_id, s.created_by_user_id
-           FROM neo_programme_submissions s JOIN neo_programme_instances i
-             ON i.workspace_id = s.workspace_id AND i.id = s.instance_id
-           WHERE s.workspace_id = $1 AND s.instance_id = $2 AND s.id = $3 AND s.kind = 'application'
-           FOR SHARE OF s, i`, [input.workspaceId, instanceId, submissionId],
+        // Match payment reservations and callbacks by locking the programme before its submission.
+        const programme = application && await tx.queryOne<{ definition_id: string }>(
+          "SELECT definition_id FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR SHARE",
+          [input.workspaceId, instanceId],
+        );
+        const submission = programme && await tx.queryOne<{ created_by_user_id: string | null }>(
+          `SELECT created_by_user_id FROM neo_programme_submissions
+           WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 AND kind = 'application' FOR SHARE`,
+          [input.workspaceId, instanceId, submissionId],
         );
         if (application && !submission) throw requestUnavailable();
         const scope = {
           workspace_id: input.workspaceId,
-          definition_id: submission?.definition_id ?? input.definitionId ?? null,
+          definition_id: programme?.definition_id ?? input.definitionId ?? null,
           application_instance_id: instanceId,
         };
         await authorize(tx, scope, input.actorUserId, "verification.request");
