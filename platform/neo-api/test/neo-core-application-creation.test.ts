@@ -279,6 +279,7 @@ test("ordinary field requirements either match the registration or ask before si
   const clarification = { kind: "needs_input", questions: ["What information must each applicant provide?"] };
 
   for (const request of [
+    "Name and phone number will be required for registration.",
     "Each traveller must give their name and phone number.",
     "Every traveller has to enter a name and phone number.",
     "Each traveler shall give their name and phone number.",
@@ -324,6 +325,18 @@ test("ordinary field requirements either match the registration or ask before si
   ]) {
     assert.deepEqual(await preview(request), clarification, request);
   }
+
+  const attachment = "A passport scan will be required for registration.";
+  assert.deepEqual(await preview(attachment), clarification);
+  const withScan = structuredClone(travel);
+  withScan.forms[0]!.sections[0]!.fields.push("scan");
+  withScan.records[0]!.fields.push({ key: "scan", label: "Passport scan", type: "text", required: true });
+  assert.deepEqual(await preview(attachment, withScan), clarification);
+  withScan.records[0]!.fields.pop();
+  withScan.records[0]!.fields.push({
+    key: "scan", label: "Passport scan", type: "file_upload", allowedMimeTypes: ["application/pdf"], required: true,
+  });
+  assert.equal((await preview(attachment, withScan)).kind, "preview");
 
   for (const context of [
     "Include the itinerary title in the overview. The trip name and help desk phone number appear on the itinerary.",

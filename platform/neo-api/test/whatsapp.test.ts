@@ -65,6 +65,7 @@ test("Meta WhatsApp provider verifies and parses inbound text webhooks", () => {
             field: "messages",
             value: {
               metadata: { phone_number_id: "1165764879947784" },
+              statuses: [{ id: "same-address-status", biz_opaque_callback_data: "same-address-callback" }],
               messages: [
                 {
                   id: "wamid.inbound-1",
@@ -77,6 +78,8 @@ test("Meta WhatsApp provider verifies and parses inbound text webhooks", () => {
           },
         ],
       },
+      { id: "another-account", changes: [{ value: { metadata: { phone_number_id: "another-number" },
+        statuses: [{ id: "other-tenant-status", biz_opaque_callback_data: "other-tenant-callback" }] } }] },
     ],
   });
   const event = provider.parseInboundWebhook(rawBody);
@@ -88,6 +91,8 @@ test("Meta WhatsApp provider verifies and parses inbound text webhooks", () => {
   assert.equal(event.fromPhoneNumber, "+2349074721412");
   assert.equal(event.messageType, "text");
   assert.equal(event.body, "Register my shop");
+  assert.match(JSON.stringify(event.rawPayload), /wamid.inbound-1/);
+  assert.doesNotMatch(JSON.stringify(event.rawPayload), /same-address-status|same-address-callback|another-account|other-tenant/);
   assert.deepEqual(event.channelAddress, { businessAccountId: "1921704305211721", phoneNumberId: "1165764879947784" });
 });
 
@@ -149,15 +154,18 @@ test("Meta WhatsApp provider sends outbound text through Graph messages API", as
       messageType: "text",
       body: "Neo test message",
       channelAddress: { businessAccountId: "1921704305211721", phoneNumberId: "1165764879947784" },
+      commandContext: { commandId: "test-command", idempotencyKey: "test-send", attempt: 1,
+        timeoutMs: 10_000, traceId: "test-trace", statusCallbackData: "test-status-correlation" },
     });
     const headers = requestInit?.headers as Record<string, string>;
-    const body = JSON.parse(String(requestInit?.body)) as { to: string; type: string; text: { body: string; preview_url: boolean } };
+    const body = JSON.parse(String(requestInit?.body));
 
     assert.equal(requestUrl, "https://graph.facebook.com/v25.0/1165764879947784/messages");
     assert.equal(requestInit?.method, "POST");
     assert.equal(headers.authorization, "Bearer meta-access-token");
     assert.equal(body.to, "2349074721412");
     assert.equal(body.type, "text");
+    assert.equal(body.biz_opaque_callback_data, "test-status-correlation");
     assert.equal(body.text.body, "Neo test message");
     assert.equal(body.text.preview_url, false);
     assert.equal(delivery.providerMessageId, "wamid.outbound-1");

@@ -50,8 +50,15 @@ export type NeoCsvImportResult = {
   importId: string; status: "committed"; duplicate: boolean; recordIds: string[]; importedCount: number; digestSha256: string;
 };
 export type NeoGenericRecordErrorCode = NeoTenantIsolationErrorCode | "conflict" | "validation_failed" | "duplicate" | "relationship_invalid" | "import_invalid" | "limit_exceeded" | "integrity_error";
+export type NeoValidationDetail = {
+  reason: string;
+  template: string;
+  field?: Pick<NeoFieldDefinition, "key" | "label" | "type">;
+  values?: Record<string, string | number>;
+};
+
 export class NeoGenericRecordError extends Error {
-  constructor(public readonly code: NeoGenericRecordErrorCode, message: string) {
+  constructor(public readonly code: NeoGenericRecordErrorCode, message: string, public readonly detail?: NeoValidationDetail) {
     super(message);
     this.name = "NeoGenericRecordError";
   }
@@ -146,7 +153,7 @@ export function validateRecordData(definition: NeoApplicationDefinition, recordT
     normalized[field.key] = validateFieldValue(field, value);
   }
   const serialized = JSON.stringify(normalized);
-  if (Buffer.byteLength(serialized, "utf8") > MAX_RECORD_BYTES) throw new NeoGenericRecordError("validation_failed", "Record data is too large.");
+  if (Buffer.byteLength(serialized, "utf8") > MAX_RECORD_BYTES) throw new NeoGenericRecordError("validation_failed", "Record data is too large.", { reason: "recordTooLarge", template: "Record data is too large." });
   return normalized;
 }
 
@@ -158,28 +165,31 @@ function isBlankTextValue(field: NeoFieldDefinition, value: unknown): boolean {
 }
 
 function validateFieldValue(field: NeoFieldDefinition, value: unknown): unknown {
-  const label = `Field ${field.key}`;
+  const invalid = (reason: string, template: string, values: Record<string, string | number> = {}) =>
+    new NeoGenericRecordError("validation_failed", template.replace(/\{([a-z]+)\}/g, (match, key: string) =>
+      key === "label" ? `Field ${field.key}` : Object.hasOwn(values, key) ? String(values[key]) : match),
+    { reason, template, field, values });
   if (field.type === "text" || field.type === "long_text" || field.type === "identifier") {
-    if (typeof value !== "string") throw new NeoGenericRecordError("validation_failed", `${label} must be text.`);
-    if (value.length > MAX_TEXT_LENGTH) throw new NeoGenericRecordError("validation_failed", `${label} is too long.`);
-    if (field.minLength !== undefined && value.length < field.minLength) throw new NeoGenericRecordError("validation_failed", `${label} is shorter than ${field.minLength} characters.`);
-    if (field.maxLength !== undefined && value.length > field.maxLength) throw new NeoGenericRecordError("validation_failed", `${label} exceeds ${field.maxLength} characters.`);
+    if (typeof value !== "string") throw invalid("text", "{label} must be text.");
+    if (value.length > MAX_TEXT_LENGTH) throw invalid("textTooLong", "{label} is too long.");
+    if (field.minLength !== undefined && value.length < field.minLength) throw invalid("minLength", "{label} is shorter than {limit} characters.", { limit: field.minLength });
+    if (field.maxLength !== undefined && value.length > field.maxLength) throw invalid("maxLength", "{label} exceeds {limit} characters.", { limit: field.maxLength });
     if (field.type === "identifier") {
-      if (!/^[A-Za-z0-9_-]{1,100}$/.test(value)) throw new NeoGenericRecordError("validation_failed", `${label} is not a valid identifier.`);
-      if (field.identifierPrefix && !value.startsWith(field.identifierPrefix)) throw new NeoGenericRecordError("validation_failed", `${label} must start with ${field.identifierPrefix}.`);
+      if (!/^[A-Za-z0-9_-]{1,100}$/.test(value)) throw invalid("identifier", "{label} is not a valid identifier.");
+      if (field.identifierPrefix && !value.startsWith(field.identifierPrefix)) throw invalid("identifierPrefix", "{label} must start with {prefix}.", { prefix: field.identifierPrefix });
     }
     return value;
   }
   if (field.type === "email") {
-    if (typeof value !== "string" || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value) || value.length > 320) throw new NeoGenericRecordError("validation_failed", `${label} must be a valid email address.`);
-    if (field.minLength !== undefined && value.length < field.minLength) throw new NeoGenericRecordError("validation_failed", `${label} is shorter than ${field.minLength} characters.`);
-    if (field.maxLength !== undefined && value.length > field.maxLength) throw new NeoGenericRecordError("validation_failed", `${label} exceeds ${field.maxLength} characters.`);
+    if (typeof value !== "string" || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value) || value.length > 320) throw invalid("email", "{label} must be a valid email address.");
+    if (field.minLength !== undefined && value.length < field.minLength) throw invalid("minLength", "{label} is shorter than {limit} characters.", { limit: field.minLength });
+    if (field.maxLength !== undefined && value.length > field.maxLength) throw invalid("maxLength", "{label} exceeds {limit} characters.", { limit: field.maxLength });
     return value;
   }
   if (field.type === "phone") {
-    if (typeof value !== "string" || !/^\+?[0-9][0-9\s-]{6,24}$/.test(value)) throw new NeoGenericRecordError("validation_failed", `${label} must be a valid phone number.`);
-    if (field.minLength !== undefined && value.length < field.minLength) throw new NeoGenericRecordError("validation_failed", `${label} is shorter than ${field.minLength} characters.`);
-    if (field.maxLength !== undefined && value.length > field.maxLength) throw new NeoGenericRecordError("validation_failed", `${label} exceeds ${field.maxLength} characters.`);
+    if (typeof value !== "string" || !/^\+?[0-9][0-9\s-]{6,24}$/.test(value)) throw invalid("phone", "{label} must be a valid phone number.");
+    if (field.minLength !== undefined && value.length < field.minLength) throw invalid("minLength", "{label} is shorter than {limit} characters.", { limit: field.minLength });
+    if (field.maxLength !== undefined && value.length > field.maxLength) throw invalid("maxLength", "{label} exceeds {limit} characters.", { limit: field.maxLength });
     return value;
   }
   if (field.type === "date") {
@@ -187,49 +197,49 @@ function validateFieldValue(field: NeoFieldDefinition, value: unknown): unknown 
     const parsedDay = Date.parse(day);
     // Date.parse rolls some impossible dates into the following month.
     if (typeof value !== "string" || value.length > MAX_TEXT_LENGTH || !Number.isFinite(parsedDay) || new Date(parsedDay).toISOString().slice(0, 10) !== day || !Number.isFinite(Date.parse(value))) {
-      throw new NeoGenericRecordError("validation_failed", `${label} must be a valid date.`);
+      throw invalid("date", "{label} must be a valid date.");
     }
     return value;
   }
   if (field.type === "number") {
-    if (typeof value !== "number" || !Number.isFinite(value)) throw new NeoGenericRecordError("validation_failed", `${label} must be a number.`);
-    if (field.min !== undefined && value < field.min) throw new NeoGenericRecordError("validation_failed", `${label} must be at least ${field.min}.`);
-    if (field.max !== undefined && value > field.max) throw new NeoGenericRecordError("validation_failed", `${label} must be at most ${field.max}.`);
+    if (typeof value !== "number" || !Number.isFinite(value)) throw invalid("number", "{label} must be a number.");
+    if (field.min !== undefined && value < field.min) throw invalid("min", "{label} must be at least {limit}.", { limit: field.min });
+    if (field.max !== undefined && value > field.max) throw invalid("max", "{label} must be at most {limit}.", { limit: field.max });
     return value;
   }
   if (field.type === "select") {
-    if (typeof value !== "string" || !(field.options ?? []).some((option) => option.value === value)) throw new NeoGenericRecordError("validation_failed", `${label} is not an allowed option.`);
+    if (typeof value !== "string" || !(field.options ?? []).some((option) => option.value === value)) throw invalid("option", "{label} is not an allowed option.");
     return value;
   }
   if (field.type === "multi_select") {
-    if (!Array.isArray(value) || value.length === 0 || value.length > (field.options?.length ?? 0)) throw new NeoGenericRecordError("validation_failed", `${label} must be a non-empty option list.`);
+    if (!Array.isArray(value) || value.length === 0 || value.length > (field.options?.length ?? 0)) throw invalid("optionList", "{label} must be a non-empty option list.");
     const allowed = new Set((field.options ?? []).map((option) => option.value));
     const unique = new Set<string>();
     for (const item of value) {
-      if (typeof item !== "string" || !allowed.has(item)) throw new NeoGenericRecordError("validation_failed", `${label} contains an invalid option.`);
+      if (typeof item !== "string" || !allowed.has(item)) throw invalid("invalidOption", "{label} contains an invalid option.");
       unique.add(item);
     }
-    if (unique.size !== value.length) throw new NeoGenericRecordError("validation_failed", `${label} options must be unique.`);
+    if (unique.size !== value.length) throw invalid("uniqueOptions", "{label} options must be unique.");
     return [...unique].sort();
   }
   if (field.type === "boolean") {
-    if (typeof value !== "boolean") throw new NeoGenericRecordError("validation_failed", `${label} must be a boolean.`);
+    if (typeof value !== "boolean") throw invalid("boolean", "{label} must be a boolean.");
     return value;
   }
   if (field.type === "file_upload") {
-    if (typeof value !== "object" || value === null || Array.isArray(value)) throw new NeoGenericRecordError("validation_failed", `${label} must be an upload descriptor.`);
+    if (typeof value !== "object" || value === null || Array.isArray(value)) throw invalid("upload", "{label} must be an upload descriptor.");
     const upload = value as Record<string, unknown>;
-    for (const key of Object.keys(upload)) if (!["name", "mimeType", "sizeBytes"].includes(key)) throw new NeoGenericRecordError("validation_failed", `${label} has an unknown upload field: ${key}.`);
-    if (typeof upload.name !== "string" || !upload.name.trim() || upload.name.length > 240) throw new NeoGenericRecordError("validation_failed", `${label} upload name is invalid.`);
-    if (typeof upload.mimeType !== "string" || !(field.allowedMimeTypes ?? []).includes(upload.mimeType)) throw new NeoGenericRecordError("validation_failed", `${label} upload MIME type is not allowed.`);
-    if (typeof upload.sizeBytes !== "number" || !Number.isInteger(upload.sizeBytes) || upload.sizeBytes <= 0 || (field.maxFileSizeBytes !== undefined && upload.sizeBytes > field.maxFileSizeBytes)) throw new NeoGenericRecordError("validation_failed", `${label} upload size is invalid.`);
+    for (const key of Object.keys(upload)) if (!["name", "mimeType", "sizeBytes"].includes(key)) throw invalid("unknownUploadField", "{label} has an unknown upload field: {key}.", { key: key });
+    if (typeof upload.name !== "string" || !upload.name.trim() || upload.name.length > 240) throw invalid("uploadName", "{label} upload name is invalid.");
+    if (typeof upload.mimeType !== "string" || !(field.allowedMimeTypes ?? []).includes(upload.mimeType)) throw invalid("uploadType", "{label} upload MIME type is not allowed.");
+    if (typeof upload.sizeBytes !== "number" || !Number.isInteger(upload.sizeBytes) || upload.sizeBytes <= 0 || (field.maxFileSizeBytes !== undefined && upload.sizeBytes > field.maxFileSizeBytes)) throw invalid("uploadSize", "{label} upload size is invalid.");
     return { name: upload.name.trim(), mimeType: upload.mimeType, sizeBytes: upload.sizeBytes };
   }
   if (field.type === "reference") {
     // Defensive guard: validateRecordData rejects inline reference values before reaching here.
-    throw new NeoGenericRecordError("validation_failed", `${label} is a relationship; provide it via initial links or linkRecordRelationships instead of an inline value.`);
+    throw invalid("relationship", "{label} is a relationship; provide it via initial links or linkRecordRelationships instead of an inline value.");
   }
-  throw new NeoGenericRecordError("validation_failed", `${label} has an unsupported field type.`);
+  throw invalid("unsupportedField", "{label} has an unsupported field type.");
 }
 
 export async function createGenericRecord(db: AppDatabase, input: {
