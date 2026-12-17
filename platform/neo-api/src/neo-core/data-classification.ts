@@ -257,6 +257,20 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "supported",
   },
   {
+    table: "neo_communication_campaigns", category: "workspace_metadata",
+    privacySensitiveFields: ["created_by", "approved_by", "excluded_recipient_ids"],
+    retention: { kind: "while_active", note: "Keep campaign approval and budget evidence with delivery history." },
+    deletion: { method: "immutable_audit_minimize", note: "Retain only scoped references and counts in audit evidence." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_communication_campaign_targets", category: "membership",
+    privacySensitiveFields: ["recipient_user_id", "submission_id"],
+    retention: { kind: "while_active", note: "The approved audience supports suppression and delivery evidence." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Removing the campaign removes its approved audience." },
+    legalHold: "supported",
+  },
+  {
     table: "neo_form_drafts",
     category: "workspace_metadata",
     privacySensitiveFields: ["duplicate_key"],
