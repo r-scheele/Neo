@@ -658,6 +658,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       const webBody = request.method === "POST" ? await readWebBody(request, contentType) : undefined;
       const webResponse = await webResponseForRequest(db, env, request.method, request.url, webBody, {
         hostname,
+        authorization: headerValue(request.headers.authorization),
         cookie: headerValue(request.headers.cookie),
         contentType,
         uploadStorage,

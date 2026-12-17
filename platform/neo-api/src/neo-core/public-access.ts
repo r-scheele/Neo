@@ -10,7 +10,7 @@ import {
   type NeoTenantIsolationErrorCode,
 } from "./tenant-isolation";
 
-export const NEO_PUBLIC_ACCESS_SCOPE_TYPES = ["programme", "submission", "document_request", "status_page"] as const;
+export const NEO_PUBLIC_ACCESS_SCOPE_TYPES = ["programme", "submission", "document_request", "status_page", "generated_document_version"] as const;
 export type NeoPublicAccessScopeType = (typeof NEO_PUBLIC_ACCESS_SCOPE_TYPES)[number];
 export const NEO_PUBLIC_ACCESS_CAPABILITIES = ["record.read", "form.submit", "document.upload", "document.download_own", "payment.initiate", "status.read_own"] as const;
 export type NeoPublicAccessCapability = (typeof NEO_PUBLIC_ACCESS_CAPABILITIES)[number];
@@ -98,6 +98,15 @@ export async function issueNeoPublicAccessToken(db: AppDatabase, input: {
           throw error;
         }
       }
+    }
+    if (scopeType === "generated_document_version") {
+      if (capabilities.length !== 1 || capabilities[0] !== "document.download_own" || maxUses !== 1) {
+        throw new NeoPublicAccessError("invalid_payload", "A generated document token permits one download.");
+      }
+      const version = await transaction.queryOne(
+        "SELECT 1 FROM neo_generated_document_versions WHERE workspace_id = $1 AND id = $2", [context.workspaceId, scopeRef],
+      );
+      if (!version) throw new NeoPublicAccessError("not_found", "The generated document is unavailable.");
     }
     await transaction.execute(
       `INSERT INTO neo_public_access_tokens (

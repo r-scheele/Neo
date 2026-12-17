@@ -347,6 +347,30 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     deletion: { method: "cascade_on_workspace_delete", note: "Deleting the draft or a referenced grant removes the receipt. Credentials are stored only as hashes in the grant store." },
     legalHold: "not_applicable",
   },
+  {
+    table: "neo_generated_documents",
+    category: "audit",
+    privacySensitiveFields: ["submission_id", "serial"],
+    retention: { kind: "legal_hold", note: "Stable source and serial for generated document history." },
+    deletion: { method: "immutable_audit_minimize", note: "The identity retains scoped references and carries no rendered content." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_generated_document_versions",
+    category: "audit",
+    privacySensitiveFields: ["html", "generated_by_user_id"],
+    retention: { kind: "legal_hold", note: "Immutable copies preserve the exact issued document and its evidence." },
+    deletion: { method: "immutable_audit_minimize", note: "Fixed templates omit contact details, raw answers and provider credentials." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_generated_document_grants",
+    category: "public_access",
+    privacySensitiveFields: ["grant_id", "version_id"],
+    retention: { kind: "while_active", note: "Scope link for a one-use public download grant." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Deletion of the public grant removes its download scope link." },
+    legalHold: "not_applicable",
+  },
 ];
 
 export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {

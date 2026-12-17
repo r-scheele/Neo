@@ -7,17 +7,23 @@ import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
 import type { WebResponse } from "./web";
 
+export async function neoProgrammeSessionUser(
+  db: AppDatabase, seller: boolean, cookie: string | undefined, secret: string | undefined,
+) {
+  const token = cookie?.split(";").map((value) => value.trim()).find((value) =>
+    value.startsWith(`${HOMES_MOBILE_SESSION_COOKIE}=`),
+  )?.slice(HOMES_MOBILE_SESSION_COOKIE.length + 1);
+  return seller
+    ? (await sellerSessionContext(db, cookie, secret))?.user.id
+    : token && /^[A-Za-z0-9_-]{43}$/.test(token) ? (await resolveHomesMobileSession(db, { token }))?.userId : undefined;
+}
+
 export async function neoProgrammePageResponse(
   db: AppDatabase, method: string, parts: string[], search: URLSearchParams, cookie: string | undefined, secret: string | undefined,
 ): Promise<WebResponse> {
   if (method !== "GET") return pageResponse(405, "<h1>This page is read-only</h1>");
   const seller = parts[0] === "seller";
-  const token = cookie?.split(";").map((value) => value.trim()).find((value) =>
-    value.startsWith(`${HOMES_MOBILE_SESSION_COOKIE}=`),
-  )?.slice(HOMES_MOBILE_SESSION_COOKIE.length + 1);
-  const actorUserId = seller
-    ? (await sellerSessionContext(db, cookie, secret))?.user.id
-    : token && /^[A-Za-z0-9_-]{43}$/.test(token) ? (await resolveHomesMobileSession(db, { token }))?.userId : undefined;
+  const actorUserId = await neoProgrammeSessionUser(db, seller, cookie, secret);
   if (!actorUserId) return pageResponse(401, seller
     ? '<h1>Sign in to view this programme</h1><a href="/seller">Sign in</a>'
     : "<h1>Sign in with your WhatsApp number to view this programme</h1>");

@@ -3,6 +3,7 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { neoDocumentDownloadResponse } from "./neo-document-download";
 import { neoProgrammePageResponse } from "./neo-programme-pages";
 import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
 
@@ -191,6 +192,7 @@ type BuyerOrderContinuation = {
 
 type WebRequestContext = {
   hostname?: string;
+  authorization?: string;
   contentType?: string;
   cookie?: string;
   uploadStorage?: UploadStorage;
@@ -430,6 +432,13 @@ export async function webResponseForRequest(
   request?: WebRequestContext,
 ): Promise<WebResponse | undefined> {
   const url = new URL(requestUrl ?? "/", applicationUrl(env));
+  const document = /^\/(workspace|seller)\/documents\/([A-Za-z0-9_-]{1,200})\/([A-Za-z0-9_-]{1,200})$/.exec(url.pathname);
+  if (document) {
+    return await neoDocumentDownloadResponse(db, {
+      method: method ?? "", workspaceId: document[2]!, versionId: document[3]!, seller: document[1] === "seller",
+      cookie: request?.cookie, secret: env.AUTH_SESSION_SECRET, authorization: request?.authorization,
+    });
+  }
   const registration = isNeoPublicRegistrationPath(url.pathname);
   if (method !== "GET" && method !== "POST") {
     return registration
