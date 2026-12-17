@@ -320,6 +320,15 @@ export async function createProgrammeSubmission(db: AppDatabase, input: CreatePr
   return await createSubmission(db, context, input);
 }
 
+export async function createStaffProgrammeFormApplication(db: AppDatabase, input: {
+  actorUserId: string; workspaceId: string; instanceId: string; formKey: string; recordKey: string; linkedRecordId?: string;
+}) {
+  const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
+  return await createSubmission(db, context, {
+    instanceId: input.instanceId, kind: "application", recordKey: input.recordKey,
+  }, randomUUID(), { key: input.formKey, linkedRecordId: input.linkedRecordId });
+}
+
 export async function createPublicProgrammeApplication(db: AppDatabase, input: {
   workspaceId: string; instanceId: string; recordKey: string; programmeToken: string;
 }) {
@@ -336,7 +345,8 @@ export async function createPublicProgrammeApplication(db: AppDatabase, input: {
 }
 
 async function createSubmission(
-  db: AppDatabase, context: ProgrammeSubmissionActor, input: CreateProgrammeSubmission, id = randomUUID(),
+  db: AppDatabase, context: ProgrammeSubmissionActor, input: CreateProgrammeSubmission, generatedId: string = randomUUID(),
+  staffForm?: { key: string; linkedRecordId?: string },
 ): Promise<NeoProgrammeSubmissionRecord> {
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
   const kind = enumValue(input.kind, "Submission kind", ["application", "participant"] as const);
@@ -361,11 +371,24 @@ async function createSubmission(
         }
       }
       const definition = (await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id)).compiled.definition;
+      let id = generatedId;
       let recordKey: string;
       let participantIndex: number | undefined;
       if (kind === "application") {
         recordKey = input.recordKey === undefined ? definition.capacity.recordKey : requiredKey(input.recordKey, "Submission record key");
         if (recordKey !== definition.capacity.recordKey) throw new NeoProgrammeRuntimeError("invalid_input", "Application submission record key does not match the programme capacity record.");
+        const linkedRecordKey = definition.capacity.linkedRecordKey;
+        if (linkedRecordKey) {
+          if (!staffForm?.linkedRecordId) throw new NeoProgrammeRuntimeError("invalid_input", "Select an existing record for this application.");
+          id = requiredText(staffForm.linkedRecordId, "Linked record id", 200);
+          await requireActiveLinkedRecord(transaction, context.workspaceId, instanceId, linkedRecordKey, id);
+          // Sharing the source record's ID makes its application unique through the existing primary key.
+        } else if (staffForm?.linkedRecordId !== undefined) {
+          throw new NeoProgrammeRuntimeError("invalid_input", "This programme does not link applications to records.");
+        }
+        if (staffForm && !definition.forms.some((form) => form.key === staffForm.key && form.recordKey === recordKey)) {
+          throw new NeoProgrammeRuntimeError("not_found", "Programme form not found.");
+        }
       } else {
         const parent = await transaction.queryOne<SubmissionRow>("SELECT * FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND id = $3", [context.workspaceId, instanceId, parentSubmissionId!]);
         if (!parent || parent.kind !== "application") throw new NeoProgrammeRuntimeError("not_found", "Parent application submission not found.");
@@ -405,6 +428,12 @@ async function createSubmission(
         [id, context.workspaceId, instanceId, kind, parentSubmissionId ?? null, recordKey, participantIndex ?? null, answersJson,
           context.actorUserId ?? null, context.publicFormSubmissionId ? "public_token" : "user", now],
       );
+      if (staffForm) {
+        await transaction.execute(
+          "INSERT INTO neo_form_drafts (workspace_id, instance_id, submission_id, form_key) VALUES ($1, $2, $3, $4)",
+          [context.workspaceId, instanceId, id, staffForm.key],
+        );
+      }
       const record = mapSubmissionRow(await loadSubmissionRow(transaction, context.workspaceId, id));
       await auditSubmission(transaction, context, {
         action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.submissionCreated,
@@ -418,6 +447,14 @@ async function createSubmission(
     if (isUniqueViolation(error)) throw new NeoProgrammeRuntimeError("conflict", "A submission with the same identity or participant index already exists.");
     throw error;
   }
+}
+
+async function requireActiveLinkedRecord(db: AppDatabase, workspaceId: string, instanceId: string, recordKey: string, recordId: string) {
+  const record = await db.queryOne(
+    "SELECT id FROM neo_records WHERE workspace_id = $1 AND instance_id = $2 AND record_type = $3 AND id = $4 AND archived_at IS NULL",
+    [workspaceId, instanceId, recordKey, recordId],
+  );
+  if (!record) throw new NeoProgrammeRuntimeError("not_found", "Linked record not found.");
 }
 
 export async function updateProgrammeSubmissionDraft(db: AppDatabase, input: {
@@ -545,6 +582,8 @@ async function transitionSubmission(
       if (instance.status !== "open") throw new NeoProgrammeRuntimeError("instance_closed", "Programme instance is not open for submissions.");
       assertRegistrationWindowOpen(instance, now);
       if (before.kind === "application") {
+        const linkedRecordKey = definition?.capacity.linkedRecordKey;
+        if (linkedRecordKey) await requireActiveLinkedRecord(transaction, context.workspaceId, instanceId, linkedRecordKey, submissionId);
         const form = await transaction.queryOne<{ ready_to_submit: boolean }>(
           "SELECT ready_to_submit FROM neo_form_drafts WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
           [context.workspaceId, instance.id, submissionId],
