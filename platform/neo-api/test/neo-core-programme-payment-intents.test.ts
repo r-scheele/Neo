@@ -14,6 +14,11 @@ import { NEO_FOOTBALL_COMPETITION_EXAMPLE, NEO_TRAINING_ACADEMY_EXAMPLE } from "
 import {
   createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition,
 } from "../src/neo-core/application-lifecycle";
+import {
+  approveNeoMessageTemplate, bindNeoMessageRecipient, configureNeoMessageChannel, dispatchNeoApplicationMessage,
+  inviteNeoMessageRecipient, listNeoInAppMessages, setNeoMessagePreference,
+} from "../src/neo-core/application-messaging";
+import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible } from "../src/neo-core/programme-message-sources";
 import { loadNeoGeneratedPage } from "../src/neo-core/generated-pages";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation } from "../src/neo-core/membership";
 import {
@@ -55,7 +60,7 @@ test("signed slot allocations drive exact instalment reminders and the verified 
     const draft = await createNeoApplicationDraft(db, { ...actor, key: "scheduled-tuition", name: "Scheduled Tuition", definition });
     const application = { ...actor, definitionId: draft.id };
     const preview = await previewNeoApplicationDefinition(db, application);
-    await publishNeoApplicationDefinition(db, { ...application, expectedDigest: preview.digestSha256 });
+    const published = await publishNeoApplicationDefinition(db, { ...application, expectedDigest: preview.digestSha256 });
     const instance = await createProgrammeInstance(db, { ...application, key: "scheduled", name: "Scheduled" });
     const programme = { ...actor, instanceId: instance.id };
     const now = "2030-03-09T17:00:00.000Z";
@@ -134,6 +139,55 @@ test("signed slot allocations drive exact instalment reminders and the verified 
       assert.deepEqual(await paidNotices(), refundFirst ? [{ outcome: "handed_off" }]
         : [{ outcome: "condition_false" }, { outcome: "handed_off" }]);
     }
+
+    const recipient = await createUser(db, { phoneNumber: "+2348014900099", name: "Student", roles: ["buyer"] });
+    const channel = "in_app";
+    const routeKey = "in_app_tuition";
+    await configureNeoMessageChannel(db, { ...actor, channel, routeKey, enabled: true, currency: "NGN", estimate: 0, limit: 0 },
+      new Map([[routeKey, { workspaceId: workspace.id, channel }]]));
+    const inbox = { workspaceId: workspace.id, actorUserId: recipient.id };
+    for (const [purpose, body] of [["instalment_reminder", "Payment due"], ["paid_notice", "Payment verified"]] as const) {
+      await approveNeoMessageTemplate(db, { ...actor, versionId: published.version.id, channel, purpose, capabilityKey: "notifications", body });
+      await setNeoMessagePreference(db, { ...inbox, channel, purpose, consented: true });
+    }
+    const student = await createProgrammeSubmission(db, { ...programme, kind: "application", now });
+    const scope = { ...programme, submissionId: student.id };
+    await inviteNeoMessageRecipient(db, { ...scope, recipientUserId: recipient.id });
+    await bindNeoMessageRecipient(db, { ...scope, actorUserId: recipient.id });
+    await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: student.id, to: "submitted", now });
+    const worker = {
+      inbox: () => undefined,
+      outbox: (command: Parameters<typeof dispatchNeoApplicationMessage>[1]) =>
+        dispatchNeoApplicationMessage(db, command, undefined, () => new Date(now), isNeoProgrammeMessageSourceEligible),
+      scheduledOutbox: buildNeoScheduledOutboxHandler({
+        closeProgramme: closeNeoProgrammeFromScheduledAction, handoff: handoffNeoScheduledMessage,
+      }),
+    };
+    const step = async () => assert.equal((await runDurableWorkerOnce(db, worker, { now })).outbox?.status, "completed");
+    const messages = async () => (await listNeoInAppMessages(db, inbox)).map(row => row.rendered_body);
+    await step(); // Hand off the first instalment reminder before its payment arrives.
+    const tuition = await reserveFor(student.id, "first");
+    await captureReserved(tuition, 851);
+    await step();
+    assert.deepEqual(await messages(), []);
+    await captureReserved(await reserveFor(student.id, "second"), 852);
+    await captureReserved(await reserveFor(student.id, "third"), 853);
+    await step(); // Refund after handoff but before delivery.
+    const reversal = sign(JSON.stringify({
+      event: "refund.processed", data: { transaction: { id: 851, reference: tuition.providerReference },
+        refund_reference: "notice-reversal", refund_amount: tuition.amountMinorUnits, currency: tuition.currency },
+    }));
+    assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, reversal, new Date(now))).disposition, "refunded");
+    await step();
+    assert.deepEqual(await messages(), []);
+    assert.deepEqual(await db.queryOne(
+      "SELECT COUNT(*) AS count FROM neo_application_messages WHERE submission_id = $1 AND status = 'suppressed'", [student.id],
+    ), { count: 2 });
+    await captureReserved(await reserveFor(student.id, "first", "restore-notice"), 854);
+    await step();
+    await step();
+    assert.deepEqual(await messages(), ["Payment verified"]);
+    assert.equal((await runDurableWorkerOnce(db, worker, { now })).outbox, undefined);
   } finally {
     await db.close();
   }
