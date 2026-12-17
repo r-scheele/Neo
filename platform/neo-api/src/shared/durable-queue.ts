@@ -519,13 +519,14 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   return { inbox: inbox ? await getInboxEvent(db, inbox.id) : undefined, outbox: outbox ? await getOutboxCommand(db, outbox.id) : undefined };
 }
 
-export async function lockLiveMessageClaim(db: AppDatabase, command: OutboxCommand<unknown, string>, now: string) {
-  if (!command.leaseOwner || !command.leaseExpiresAt) return false;
-  return Boolean(await db.queryOne(
+export async function lockMessageClaim(db: AppDatabase, command: OutboxCommand<unknown, string>) {
+  if (!command.leaseOwner || !command.leaseExpiresAt) return;
+  const locked = await db.queryOne(
     `SELECT id FROM outbox_commands WHERE id = $1 AND tenant_id = $2 AND command_type = $3 AND status = 'processing'
-       AND lease_owner = $4 AND lease_expires_at = $5 AND lease_expires_at > $6 FOR UPDATE`,
-    [command.id, command.tenantId, NEO_APPLICATION_MESSAGE, command.leaseOwner, command.leaseExpiresAt, now],
-  ));
+       AND lease_owner = $4 AND lease_expires_at = $5 FOR UPDATE`,
+    [command.id, command.tenantId, NEO_APPLICATION_MESSAGE, command.leaseOwner, command.leaseExpiresAt],
+  );
+  if (locked) return command.leaseExpiresAt;
 }
 
 async function settleOutboxClaim<T>(
@@ -533,8 +534,8 @@ async function settleOutboxClaim<T>(
 ): Promise<T | undefined> {
   if (command.commandType !== NEO_APPLICATION_MESSAGE) return await settle(db);
   return await db.transaction(async (transaction) => {
-    const now = time ?? new Date().toISOString();
-    if (await lockLiveMessageClaim(transaction, command, now)) return await settle(transaction);
+    const leaseExpiresAt = await lockMessageClaim(transaction, command);
+    if (leaseExpiresAt && leaseExpiresAt > (time ?? new Date().toISOString())) return await settle(transaction);
   });
 }
 
@@ -668,7 +669,7 @@ export async function resolveOutboxReconciliation(
       `SELECT 1 FROM neo_application_messages message
        JOIN neo_application_message_delivery_events delivery ON delivery.workspace_id = message.workspace_id AND delivery.message_id = message.id
        WHERE message.workspace_id = $1 AND message.outbox_id = $2 AND message.id = $3 AND message.status = 'failed'
-         AND message.provider_reference = $4 AND delivery.provider_reference = $4 AND delivery.route_key = $5 AND delivery.status = 'failed'`,
+         AND message.provider_reference = $4 AND delivery.provider_reference = $4 AND delivery.route_key = $5 AND delivery.status IN ('failed', 'bounced')`,
       [before.tenantId, before.id, before.actionId, reportedReference, before.provider],
     )) throw new Error("Programme message failure requires a verified delivery receipt.");
   }
