@@ -22,6 +22,31 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_external_connections", category: "workspace_metadata",
+    privacySensitiveFields: ["target_ref", "credential_ciphertext"],
+    retention: { kind: "while_active", note: "Connection history stays with its workspace. Revocation and failed authentication clear the encrypted credentials." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Workspace deletion removes the connection and its binding." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_external_webhook_keys", category: "workspace_metadata", privacySensitiveFields: ["webhook_key_digest"],
+    retention: { kind: "while_active", note: "Keep all signing key digests for the connection lifetime, including through revocation, to prevent reuse." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Signing key digests cascade with their workspace connection." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_external_commands", category: "workspace_metadata", privacySensitiveFields: ["subject_id", "idempotency_digest"],
+    retention: { kind: "while_active", note: "Command history records reconciliation and prevents repeat dispatch within each connection generation." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Command state cascades with its workspace connection." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_external_receipts", category: "audit", privacySensitiveFields: ["event_digest", "body_digest"],
+    retention: { kind: "while_active", note: "Keep receipt digests and outcomes with the command to detect duplicates." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Receipts cascade with their command. Raw callback bodies are never stored." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_workspaces",
     category: "workspace_metadata",
     privacySensitiveFields: ["address", "city", "region"],
