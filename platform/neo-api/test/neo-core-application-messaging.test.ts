@@ -1,3 +1,4 @@
+import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -524,6 +525,60 @@ test("scheduled actions and document reminders send through the same consented q
     assert.deepEqual(await db.queryOne(
       "SELECT status FROM neo_application_messages WHERE submission_id = $1 AND source_kind = 'document_reminder'", [pending.submissionId],
     ), { status: "delivered" });
+
+    // A scheduled action is billable only when a recipient can actually be queued.
+    await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
+      VALUES ('notice-v1', 'notice', 1, 'Notice', '{"automation_runs":2}')`);
+    const billing = createNeoWorkspaceBilling(db);
+    await billing.change({ ...actor, operationId: "activate", transition: {
+      kind: "activate", planVersionId: "notice-v1",
+      period: { startsAt: new Date(Date.now() - 60_000).toISOString(), endsAt: new Date(Date.now() + 3_600_000).toISOString() },
+    } });
+    const submit = async (instanceId: string, bind = true) => {
+      const row = await createProgrammeSubmission(db, { ...actor, instanceId, kind: "application", answers: { programme: "senior" } });
+      const scope = { ...actor, instanceId, submissionId: row.id };
+      if (bind) {
+        await inviteNeoMessageRecipient(db, { ...scope, recipientUserId: applicant.id });
+        await bindNeoMessageRecipient(db, { ...scope, actorUserId: applicant.id });
+      }
+      await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: row.id, to: "submitted" });
+    };
+    await submit(instance.id, false);
+    assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "delivery_unavailable" });
+    assert.deepEqual((await billing.readStatement(workspace.id, owner.id))?.usage, []);
+    await submit(instance.id);
+    assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "handed_off" });
+
+    const summer = await createProgrammeInstance(db, { ...application, key: "summer", name: "Summer intake" });
+    await transitionProgrammeInstanceStatus(db, { ...actor, instanceId: summer.id, to: "open" });
+    await submit(summer.id);
+    const schema = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!.schema;
+    const peer = openDatabase(process.env.NEO_TEST_POSTGRES_URL!, { schema, dropSchemaOnClose: false });
+    try {
+      // Hold the channel during Spring delivery while Summer waits to hand off on another connection.
+      let handoff: ReturnType<typeof runDurableWorkerOnce> | undefined;
+      const delivery = await runDurableWorkerOnce(db, { ...handlers, outbox: command => db.transaction(async tx => {
+        await tx.queryOne("SELECT channel FROM neo_application_message_channels WHERE workspace_id = $1 AND channel = 'in_app' FOR UPDATE", [workspace.id]);
+        handoff = runDurableWorkerOnce(peer, handlers, { workerId: "summer" });
+        const until = Date.now() + 5000;
+        while (!await tx.queryOne("SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))")) {
+          if (Date.now() > until) throw new Error("Summer worker did not reach channel lock");
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        return dispatchNeoApplicationMessage(tx, command, undefined, undefined, isNeoProgrammeMessageSourceEligible);
+      }) });
+      assert.ok(handoff);
+      assert.deepEqual((await handoff).outbox?.response, { outcome: "handed_off" });
+      assert.deepEqual(delivery.outbox?.response, { outcome: "delivered" }, JSON.stringify(delivery.outbox));
+    } finally {
+      await peer.close();
+    }
+    assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "delivered" });
+    await submit(instance.id);
+    assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "billing_limit_reached" });
+    assert.equal((await runDurableWorkerOnce(db, handlers)).outbox, undefined);
+    assert.deepEqual((await billing.readStatement(workspace.id, owner.id))?.usage,
+      [{ metric: "automation_runs", units: "2", evidenceCount: 2 }]);
   } finally {
     await db.close();
   }

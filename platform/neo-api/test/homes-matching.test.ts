@@ -1,11 +1,11 @@
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { readFileSync } from "node:fs";
 
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { confirmRentalCostReview, extractRentalCosts, listRentalFeeTypes, stageRentalCostReview, type RentalCostsInput } from "../src/homes/homes-rental-costs";
-import { AmbiguousProviderError, claimNextOutboxCommand, failOutboxCommand, getOutboxCommand } from "../src/shared/durable-queue";
+import { AmbiguousProviderError, TransientProviderError, claimNextOutboxCommand, failOutboxCommand, getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import type { UploadStorage } from "../src/shared/uploads";
 import { withdrawHomesInterest, confirmHomesInterest, confirmHomesListerConsent, evaluateHomesListingMatches, evaluateHomesSearchMatches, homesMetrics, queueHomesMatchMediaNotifications, queueHomesRentalCostChangeNotifications, stageHomesInterest, stageHomesListerConsent, type HomesMatchAlertCommandPayload, type HomesDomainNotificationCommandPayload } from "../src/homes/homes-matching";
 import { deliverHomesDomainNotification, deliverHomesMatchAlert } from "../../../whatsapp/neo-homes/src/homes-notifications";
@@ -24,6 +24,15 @@ import { processHomesConversation } from "../../../whatsapp/neo-homes/src/homes-
 import { findHomesRequestedListings } from "../src/homes/homes-matching";
 import { updateHomesNotificationPreference } from "../src/homes/mobile-privacy-notifications/notifications";
 import { setHomesSearchAlertConsent } from "../src/homes/mobile-privacy-notifications/alert-consents";
+
+import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { createUser } from "../src/commerce/commerce";
+import { recordDispatch, signedUrl } from "../src/homes/homes-native-media";
+import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
+import { createNeoWorkspace } from "../src/neo-core/workspaces";
+import { mockPaymentProvider } from "../src/shared/payments";
+import { createOutboxWhatsAppProvider, createRuntimeWorkerHandlers } from "../src/shared/provider-runtime";
+import { mockLogisticsProvider } from "../src/shared/shipments";
 
 const jpeg = readFileSync(new URL("../assets/lab/sample-room.jpg", import.meta.url));
 const storage: UploadStorage = { async get() { return jpeg; }, async put() {}, async remove() {} };
@@ -119,6 +128,305 @@ test("Browsing has no alert side effects; automatic alerts deduplicate recipient
     assert.deepEqual(await findHomesRequestedListings(db, { tenantId: "neo-homes", criteria: {} }), []);
   } finally { await db.close(); }
 });
+
+test("Homes worker checks notification and media quota after suppression and keeps the allowance across a period boundary", async context => {
+  const period = { startsAt: "2026-08-03T12:00:00.000Z", endsAt: "2026-08-03T12:00:02.000Z" };
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse(period.startsAt) });
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348016600040", name: "Homes Workspace Owner", roles: ["merchant_owner"] });
+    const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Homes Workspace", environment: "test" });
+    const tenantId = workspace.id;
+    const billingActor = { workspaceId: tenantId, actorUserId: owner.id };
+    await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
+      VALUES ('homes-v1', 'homes', 1, 'Homes', '{"messages":1}')`);
+    const billing = createNeoWorkspaceBilling(db);
+    await billing.change({ ...billingActor, operationId: "activate", transition: { kind: "activate", planVersionId: "homes-v1", period } });
+
+    const listing = await seedListing(db, "+2348016600041", "Gwarinpa", 9.0765, 7.3986, {}, [], tenantId);
+    const channelAddress = { businessAccountId: "waba-homes", phoneNumberId: "phone-homes", routeId: "homes-primary" };
+    async function queueMatch(phone: string) {
+      const search = await seedSearch(db, phone, "Gwarinpa", 400_000_000, true, "legacy", "Two-bedroom flat", "", tenantId);
+      const result = await evaluateHomesListingMatches(db, { tenantId, listingId: listing.id, subscriptionId: search.id,
+        routeId: channelAddress.routeId, channelAddress, sourceEventId: "billing-match", traceId: "billing-match" });
+      assert.equal(result.queuedAlerts, 1);
+      const [match] = result.eligible;
+      assert.ok(match);
+      return match;
+    }
+    const attempts: Array<string | undefined> = [];
+    const provider = { ...mockWhatsAppProvider, sendMessage(message: WhatsAppOutboundMessage) {
+      attempts.push(message.commandContext?.commandId);
+      if (attempts.length === 1) throw new TransientProviderError("Synthetic alert provider retry");
+      return mockWhatsAppProvider.sendMessage(message);
+    } };
+    const secret = "synthetic-homes-billing-media";
+    const handlers = createRuntimeWorkerHandlers(db, {
+      whatsappProvider: provider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false, homesEnabled: true, homesMatchingEnabled: true,
+      identityHashSecret: secret,
+    });
+    const usage = () => db.query("SELECT operation_id, period_starts_at FROM neo_billing_usage_events WHERE workspace_id=$1", [tenantId]);
+
+    const optedOut = await queueMatch("+2348016600042");
+    await updateHomesNotificationPreference(db, { tenantId, participantId: optedOut.seekerParticipantId, kind: "match_alert", enabled: false });
+    const suppressed = await runDurableWorkerOnce(db, handlers);
+    assert.equal(suppressed.outbox?.status, "completed");
+    assert.match(suppressed.outbox?.providerReference ?? "", /:suppressed$/);
+    assert.deepEqual(attempts, []);
+    assert.deepEqual(await usage(), []);
+
+    await queueMatch("+2348016600043");
+    const first = (await runDurableWorkerOnce(db, handlers)).outbox;
+    assert.equal(first?.status, "retry");
+    assert.ok(first);
+    assert.deepEqual(attempts, [first.id]);
+    assert.deepEqual(await db.queryOne("SELECT status FROM homes_match_alerts WHERE outbox_command_id=$1", [first.id]), { status: "pending" });
+    assert.deepEqual(await usage(), [{ operation_id: first.id, period_starts_at: new Date(period.startsAt) }]);
+
+    const mediaPhone = "+2348016600044";
+    const deniedMatch = await queueMatch(mediaPhone);
+    const deniedAlert = (await runDurableWorkerOnce(db, handlers)).outbox;
+    assert.equal(deniedAlert?.status, "completed");
+    assert.match(deniedAlert?.providerReference ?? "", /:suppressed$/);
+    assert.deepEqual(await db.queryOne("SELECT status, error_code, delivered_at, provider_reference_hash FROM homes_match_alerts WHERE outbox_command_id=$1", [deniedAlert?.id]),
+      { status: "suppressed", error_code: "billing_entitlement_denied", delivered_at: null, provider_reference_hash: null });
+    assert.deepEqual(attempts, [first.id]);
+
+    await db.execute("UPDATE homes_listings SET matched_media_permission=TRUE WHERE id=$1", [listing.id]);
+    const photo = await db.queryOne<{ id: string }>("SELECT id FROM homes_listing_media WHERE listing_id=$1 AND classification='interior'", [listing.id]);
+    assert.ok(photo);
+    const scope = { tenantId, participantId: deniedMatch.seekerParticipantId };
+    const sourceEventId = "billing-media";
+    assert.equal(await recordDispatch(db, scope, deniedMatch.id, "interior", photo.id, sourceEventId), true);
+    const mediaUrl = signedUrl({ baseUrl: "https://homes.test", secret }, {
+      ...scope, matchId: deniedMatch.id, listingId: listing.id, mediaId: photo.id, routeId: channelAddress.routeId, expiry: Date.now() + 60_000,
+    });
+    const queue = createOutboxWhatsAppProvider(db, provider, { ...scope, sourceEventId, aggregateId: mediaPhone,
+      traceId: sourceEventId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1" });
+    const queued = await queue.sendMessage({ toPhoneNumber: mediaPhone, messageType: "image", mediaUrl, channelAddress });
+    const deniedMedia = (await runDurableWorkerOnce(db, handlers)).outbox;
+    assert.equal(`outbox:${deniedMedia?.id}`, queued.providerMessageId);
+    assert.equal(deniedMedia?.status, "dead_letter");
+    assert.equal(deniedMedia?.errorType, "NeoBillingEntitlementError");
+    assert.deepEqual(await db.queryOne("SELECT status FROM homes_media_dispatches WHERE tenant_id=$1 AND source_event_id=$2", [tenantId, sourceEventId]), { status: "failed" });
+    assert.deepEqual(attempts, [first.id]);
+
+    context.mock.timers.setTime(Date.parse(period.endsAt));
+    await billing.change({ ...billingActor, operationId: "renew", transition: { kind: "renew",
+      period: { startsAt: period.endsAt, endsAt: "2026-09-03T12:00:02.000Z" } } });
+    const retry = (await runDurableWorkerOnce(db, handlers)).outbox;
+    assert.equal(retry?.id, first.id);
+    assert.equal(retry?.status, "completed");
+    assert.deepEqual(attempts, [first.id, first.id]);
+    assert.deepEqual(await usage(), [{ operation_id: first.id, period_starts_at: new Date(period.startsAt) }]);
+    assert.deepEqual(await db.queryOne("SELECT status FROM homes_match_alerts WHERE outbox_command_id=$1", [first.id]), { status: "delivered" });
+
+    // A new search version can match the same listing for the same renter after renewal.
+    await db.execute("UPDATE homes_search_subscriptions SET version=version+1 WHERE tenant_id=$1 AND id=$2", [tenantId, deniedMatch.subscriptionId]);
+    const later = await evaluateHomesListingMatches(db, { tenantId, listingId: listing.id, subscriptionId: deniedMatch.subscriptionId,
+      routeId: channelAddress.routeId, channelAddress, sourceEventId: "billing-match-after-renewal", traceId: "billing-match-after-renewal" });
+    assert.equal(later.queuedAlerts, 1);
+    assert.equal(later.eligible[0]?.listingVersion, deniedMatch.listingVersion);
+    const laterDelivery = (await runDurableWorkerOnce(db, handlers)).outbox;
+    assert.ok(laterDelivery);
+    assert.equal(laterDelivery.status, "completed");
+    assert.deepEqual(attempts, [first.id, first.id, laterDelivery.id]);
+    assert.deepEqual(await db.queryOne("SELECT match_id, status FROM homes_match_alerts WHERE outbox_command_id=$1", [laterDelivery.id]),
+      { match_id: later.eligible[0]?.id, status: "delivered" });
+  } finally {
+    await db.close();
+  }
+});
+
+test("166-R6 settles a quota-denied match alert after a retryable write failure on the final attempt",
+  context => checkMatchAlertQuotaRecovery(context));
+
+for (const interruption of ["before suppression", "during deferral"] as const) {
+  test(`166-R7 reclaims a quota-denied match alert after interruption ${interruption} and quota renewal`,
+    context => checkMatchAlertQuotaRecovery(context, interruption));
+}
+
+test("166-R8 recovers after PostgreSQL rejects the denial marker on the final attempt",
+  context => checkMatchAlertQuotaRecovery(context, "during marker write"));
+
+async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?: "before suppression" | "during deferral" | "during marker write") {
+  const period = { startsAt: "2026-08-03T12:00:00.000Z", endsAt: "2026-08-03T12:00:02.000Z" };
+  const renewedPeriodEndsAt = "2026-08-03T12:01:02.000Z";
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse(period.startsAt) });
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348016600060", name: "Homes Workspace Owner", roles: ["merchant_owner"] });
+    const { id: tenantId } = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Homes Workspace", environment: "test" });
+    const billingActor = { workspaceId: tenantId, actorUserId: owner.id };
+    const billing = createNeoWorkspaceBilling(db);
+    await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
+      VALUES ('homes-r6', 'homes', 1, 'Homes', '{"messages":1}')`);
+    await billing.change({ ...billingActor, operationId: "activate", transition: { kind: "activate", planVersionId: "homes-r6", period } });
+    assert.equal((await billing.meter({ workspaceId: tenantId, source: "fixture", operationId: "fill-period", metric: "messages", delta: 1 })).allowed, true);
+
+    const listing = await seedListing(db, "+2348016600061", "Gwarinpa", 9.0765, 7.3986, {}, [], tenantId);
+    const search = await seedSearch(db, "+2348016600062", "Gwarinpa", 400_000_000, true, "legacy", "Two-bedroom flat", "", tenantId);
+    const routeId = "homes-primary";
+    const input = { tenantId, listingId: listing.id, subscriptionId: search.id, routeId,
+      channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes", routeId },
+      sourceEventId: "billing-settlement", traceId: "billing-settlement" };
+    const first = await evaluateHomesListingMatches(db, input);
+    assert.equal(first.queuedAlerts, 1);
+    const alert = await db.queryOne<{ id: string; outbox_command_id: string }>("SELECT id, outbox_command_id FROM homes_match_alerts WHERE tenant_id=$1", [tenantId]);
+    assert.ok(alert);
+    await db.execute("UPDATE outbox_commands SET attempts=max_attempts-1 WHERE tenant_id=$1 AND id=$2", [tenantId, alert.outbox_command_id]);
+
+    // PostgreSQL rejects only the quota suppression write while the trigger is installed.
+    await db.execute(`CREATE FUNCTION reject_quota_suppression() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'Synthetic suppression write failure' USING ERRCODE = '40001'; END
+      $$`);
+    await db.execute(`CREATE TRIGGER reject_quota_suppression BEFORE UPDATE ON homes_match_alerts
+      FOR EACH ROW WHEN (NEW.error_code = 'billing_entitlement_denied') EXECUTE FUNCTION reject_quota_suppression()`);
+
+    if (interruption === "during marker write") {
+      // Sequence increments survive rollback, proving the failing statement reached PostgreSQL.
+      await db.execute("CREATE SEQUENCE rejected_quota_marker_writes");
+      await db.execute(`CREATE FUNCTION reject_quota_marker() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM nextval('rejected_quota_marker_writes');
+          RAISE EXCEPTION 'Synthetic denial marker write failure' USING ERRCODE = '40001';
+        END
+      $$`);
+      await db.execute(`CREATE TRIGGER reject_quota_marker BEFORE UPDATE OF response_json ON outbox_commands
+        FOR EACH ROW WHEN (NEW.status = 'processing' AND NEW.response_json = '"homes_match_alert_quota_settlement"')
+        EXECUTE FUNCTION reject_quota_marker()`);
+    }
+
+    const sends: string[] = [];
+    const provider = { ...mockWhatsAppProvider, sendMessage(message: WhatsAppOutboundMessage) {
+      sends.push(message.commandContext!.commandId);
+      return mockWhatsAppProvider.sendMessage(message);
+    } };
+    const makeHandlers = (whatsappProvider: WhatsAppProvider = provider) => createRuntimeWorkerHandlers(db, {
+      whatsappProvider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false, homesEnabled: true, homesMatchingEnabled: true,
+    });
+    const alertState = () => db.queryOne("SELECT status, error_code, delivered_at, provider_reference_hash FROM homes_match_alerts WHERE tenant_id=$1 AND id=$2", [tenantId, alert.id]);
+    const usage = () => db.query("SELECT workspace_id, operation_id, delta FROM neo_billing_usage_events WHERE source='whatsapp_outbox'");
+    const pending = { status: "pending", error_code: null, delivered_at: null, provider_reference_hash: null };
+
+    if (interruption === "before suppression") {
+      const claimed = await claimNextOutboxCommand(db, "interrupted");
+      assert.ok(claimed);
+      const execute = db.execute.bind(db);
+      const suppression = context.mock.method(db, "execute", (sql: string, params?: unknown[]) => {
+        if (sql.includes("error_code='billing_entitlement_denied'")) throw new Error("Synthetic interruption before suppression");
+        return execute(sql, params);
+      });
+      // Stop the handler before the suppression statement or any queue transition runs.
+      await assert.rejects(makeHandlers().outbox(claimed), /Synthetic interruption before suppression/);
+      suppression.mock.restore();
+    } else if (interruption === "during deferral") {
+      await db.execute(`CREATE TRIGGER reject_quota_deferral BEFORE UPDATE ON outbox_commands
+        FOR EACH ROW WHEN (OLD.status = 'processing' AND NEW.status = 'pending')
+        EXECUTE FUNCTION reject_quota_suppression()`);
+      await assert.rejects(runDurableWorkerOnce(db, makeHandlers(), { workerId: "interrupted" }),
+        (error: Error & { code?: string }) => error.code === "40001");
+      await db.execute("DROP TRIGGER reject_quota_deferral ON outbox_commands");
+    } else {
+      await runDurableWorkerOnce(db, makeHandlers());
+    }
+
+    const afterDenial = await getOutboxCommand(db, alert.outbox_command_id);
+    assert.deepEqual(await alertState(), pending);
+    assert.deepEqual(sends, []);
+    assert.deepEqual(await usage(), []);
+    if (interruption === "during marker write") {
+      assert.deepEqual(await db.queryOne("SELECT last_value::int, is_called FROM rejected_quota_marker_writes"),
+        { last_value: 1, is_called: true });
+    }
+    if (interruption === "before suppression" || interruption === "during deferral") {
+      assert.equal(afterDenial.status, "processing");
+      assert.equal(afterDenial.leaseOwner, "interrupted");
+      assert.equal(afterDenial.attempts, afterDenial.maxAttempts);
+      assert.ok(afterDenial.leaseExpiresAt);
+    } else {
+      assert.equal(afterDenial.status, "pending", "final-attempt quota denial must leave recoverable work");
+      assert.equal(afterDenial.attempts, afterDenial.maxAttempts - 1);
+    }
+
+    context.mock.timers.setTime(Date.parse(period.endsAt));
+    await billing.change({ ...billingActor, operationId: "renew", transition: { kind: "renew",
+      period: { startsAt: period.endsAt, endsAt: renewedPeriodEndsAt } } });
+    if (interruption === "before suppression" || interruption === "during deferral") {
+      assert.equal((await runDurableWorkerOnce(db, makeHandlers(), { workerId: "reclaimer" })).outbox, undefined);
+      context.mock.timers.setTime(Date.parse(afterDenial.leaseExpiresAt!) + 1);
+    } else {
+      context.mock.timers.setTime(Date.parse(afterDenial.nextAttemptAt));
+      const stillDeferred = (await runDurableWorkerOnce(db, makeHandlers())).outbox;
+      assert.equal(stillDeferred?.status, "pending");
+      assert.deepEqual(await alertState(), pending);
+      assert.deepEqual(sends, []);
+      assert.deepEqual(await usage(), []);
+      context.mock.timers.setTime(Date.parse(stillDeferred.nextAttemptAt));
+    }
+
+    await db.execute("DROP TRIGGER reject_quota_suppression ON homes_match_alerts");
+    const handlers = makeHandlers();
+    if (!interruption) {
+      await handlers.outbox({ ...afterDenial, tenantId: "another-tenant" });
+      await handlers.outbox({ ...afterDenial, id: "another-command" });
+      assert.deepEqual(await alertState(), pending);
+    }
+
+    const settled = (await runDurableWorkerOnce(db, handlers, { workerId: "reclaimer" })).outbox;
+    assert.equal(settled?.id, alert.outbox_command_id);
+    assert.equal(settled?.status, "completed");
+    assert.deepEqual(sends, [], "reclaim must not send a previously denied alert after renewal");
+    assert.deepEqual(await usage(), []);
+    assert.deepEqual(await alertState(), { ...pending, status: "suppressed", error_code: "billing_entitlement_denied" });
+    assert.equal(afterDenial.response, "homes_match_alert_quota_settlement");
+    assert.equal((await evaluateHomesListingMatches(db, input)).queuedAlerts, 0);
+
+    await db.execute("UPDATE homes_search_subscriptions SET version=version+1 WHERE tenant_id=$1 AND id=$2", [tenantId, search.id]);
+    const later = await evaluateHomesListingMatches(db, input);
+    assert.equal(later.queuedAlerts, 1);
+    assert.equal(later.eligible[0]?.listingVersion, first.eligible[0]?.listingVersion);
+    const delivery = (await runDurableWorkerOnce(db, handlers)).outbox;
+    assert.equal(delivery?.status, "completed");
+    assert.ok(delivery);
+    assert.deepEqual(await db.queryOne("SELECT status FROM homes_match_alerts WHERE tenant_id=$1 AND outbox_command_id=$2", [tenantId, delivery.id]), { status: "delivered" });
+    assert.equal((await evaluateHomesListingMatches(db, input)).queuedAlerts, 0);
+    assert.equal((await runDurableWorkerOnce(db, handlers)).outbox, undefined);
+    assert.deepEqual(sends, [delivery.id]);
+    assert.deepEqual(await usage(), [{ workspace_id: tenantId, operation_id: delivery.id, delta: 1 }]);
+
+    if (interruption === "during marker write") {
+      // A genuine provider failure on the final attempt still uses the normal attempt limit.
+      const startsAt = renewedPeriodEndsAt;
+      context.mock.timers.setTime(Date.parse(startsAt));
+      await billing.change({ ...billingActor, operationId: "renew-again", transition: { kind: "renew",
+        period: { startsAt, endsAt: "2026-10-03T12:00:02.000Z" } } });
+      const nextSearch = await seedSearch(db, "+2348016600063", "Gwarinpa", 400_000_000, true, "legacy", "Two-bedroom flat", "", tenantId);
+      assert.equal((await evaluateHomesListingMatches(db, { ...input, subscriptionId: nextSearch.id })).queuedAlerts, 1);
+      await db.execute("UPDATE outbox_commands SET attempts=max_attempts-1 WHERE tenant_id=$1 AND status='pending'", [tenantId]);
+
+      let providerAttempts = 0;
+      const failingHandlers = makeHandlers({ ...provider, async sendMessage() {
+        providerAttempts++;
+        throw new TransientProviderError("Synthetic final-attempt provider failure");
+      } });
+      const failed = (await runDurableWorkerOnce(db, failingHandlers)).outbox;
+      assert.equal(failed?.status, "dead_letter");
+      assert.equal(failed?.attempts, failed?.maxAttempts);
+      assert.equal(failed?.errorType, "TransientProviderError");
+      assert.equal((await runDurableWorkerOnce(db, failingHandlers)).outbox, undefined);
+      assert.equal(providerAttempts, 1);
+    }
+  } finally {
+    await db.close();
+  }
+}
 
 for (const change of ["opt-out", "withdrawal"] as const) test(`Alert delivery waits for concurrent ${change} without deadlock or a stale send`, { timeout: 20000 }, async context => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
@@ -424,9 +732,9 @@ test("MV-05 the interest and mutual-consent introduction loop completes through 
   } finally { await db.close(); }
 });
 
-async function seedListing(db: AppDatabase, phone: string, area: string, latitude: number, longitude: number, details: Partial<Pick<HomesListing, "apartmentType" | "rentMinorUnits" | "rentPeriod" | "rentPeriodsDueUpfront">> = {}, fees: Pick<HomesListingFee, "label" | "amountMinorUnits" | "cadence" | "dueTiming" | "refundable" | "periodsDueUpfront">[] = []) {
-  const created = await createOrResumeHomesListingDraft(db, { tenantId: "neo-homes", actorId: phone, phoneNumber: phone, conversationIdentity: `homes-primary:${phone}`, sourceRouteId: "homes-primary", sourceEventId: `listing:${phone}`, traceId: `trace:listing:${phone}`, now: "2026-08-03T10:00:00.000Z" });
-  const scope = { tenantId: "neo-homes", actorId: phone, ownerParticipantId: created.participant.id, listingId: created.listing.id, conversationIdentity: `homes-primary:${phone}` };
+async function seedListing(db: AppDatabase, phone: string, area: string, latitude: number, longitude: number, details: Partial<Pick<HomesListing, "apartmentType" | "rentMinorUnits" | "rentPeriod" | "rentPeriodsDueUpfront">> = {}, fees: Pick<HomesListingFee, "label" | "amountMinorUnits" | "cadence" | "dueTiming" | "refundable" | "periodsDueUpfront">[] = [], tenantId = "neo-homes") {
+  const created = await createOrResumeHomesListingDraft(db, { tenantId, actorId: phone, phoneNumber: phone, conversationIdentity: `homes-primary:${phone}`, sourceRouteId: "homes-primary", sourceEventId: `listing:${phone}`, traceId: `trace:listing:${phone}`, now: "2026-08-03T10:00:00.000Z" });
+  const scope = { tenantId, actorId: phone, ownerParticipantId: created.participant.id, listingId: created.listing.id, conversationIdentity: `homes-primary:${phone}` };
   let listing = await setHomesListingLocation(db, { ...scope, expectedVersion: 1, latitude, longitude, source: "whatsapp_shared_location", sourceEventId: `location:${phone}`, traceId: `trace:location:${phone}`, now: "2026-08-03T10:01:00.000Z" });
   listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, apartmentType: "Two-bedroom flat", rentMinorUnits: 3_500_000_00, rentPeriod: "annual", rentPeriodsDueUpfront: 1, ...details, feesConfirmed: fees.length === 0, availabilityDate: "2026-09-01", areaLabel: area, sourceEventId: `details:${phone}`, traceId: `trace:details:${phone}`, now: "2026-08-03T10:02:00.000Z" });
   for (const fee of fees) listing = await replaceHomesListingFee(db, { ...scope, expectedVersion: listing.version, ...fee, sourceEventId: `fee:${phone}:${fee.label}`, traceId: `fee:${phone}`, now: "2026-08-03T10:02:10.000Z" });
@@ -439,9 +747,9 @@ async function seedListing(db: AppDatabase, phone: string, area: string, latitud
   return await publishHomesListing(db, { ...scope, token: review.token, confirmationEventId: `publish:${phone}`, traceId: `trace:publish:${phone}`, now: "2026-08-03T10:06:00.000Z" });
 }
 
-async function seedSearch(db: AppDatabase, phone: string, area: string, maximum: number, consent: boolean, budget: "legacy" | "upfront" | "monthly" | "rent_only" = "legacy", apartmentType = "Two-bedroom flat", eventSuffix = "") {
-  const created = await createOrResumeHomesSearchDraft(db, { tenantId: "neo-homes", actorId: phone, phoneNumber: phone, conversationIdentity: `homes-primary:${phone}`, sourceRouteId: "homes-primary", sourceEventId: `search:${phone}${eventSuffix}`, traceId: `trace:search:${phone}`, now: "2026-08-03T11:00:00.000Z" });
-  const scope = { tenantId: "neo-homes", actorId: phone, participantId: created.participant.id, subscriptionId: created.subscription.id, conversationIdentity: `homes-primary:${phone}` };
+async function seedSearch(db: AppDatabase, phone: string, area: string, maximum: number, consent: boolean, budget: "legacy" | "upfront" | "monthly" | "rent_only" = "legacy", apartmentType = "Two-bedroom flat", eventSuffix = "", tenantId = "neo-homes") {
+  const created = await createOrResumeHomesSearchDraft(db, { tenantId, actorId: phone, phoneNumber: phone, conversationIdentity: `homes-primary:${phone}`, sourceRouteId: "homes-primary", sourceEventId: `search:${phone}${eventSuffix}`, traceId: `trace:search:${phone}`, now: "2026-08-03T11:00:00.000Z" });
+  const scope = { tenantId, actorId: phone, participantId: created.participant.id, subscriptionId: created.subscription.id, conversationIdentity: `homes-primary:${phone}` };
   const search = await updateHomesSearch(db, { ...scope, expectedVersion: 1, apartmentType, areaLabel: area, ...(budget === "upfront" ? { maxUpfrontMinorUnits: maximum } : { maxRentMinorUnits: maximum, maxRentPeriod: budget === "monthly" ? "monthly" as const : "annual" as const, ...(budget === "legacy" ? { feeTreatment: "rent_plus_disclosed_fees" as const } : budget === "rent_only" ? { feeTreatment: "rent_only" as const } : {}) }), moveInStart: "2026-09-01", moveInEnd: "2026-09-30", mobilityPreferenceConfirmed: true, notificationPreference: "standard", notificationConsent: consent, expiresAt: "2026-10-01T00:00:00.000Z", sourceEventId: `search-details:${phone}`, traceId: `trace:search-details:${phone}`, now: "2026-08-03T11:01:00.000Z" });
   if (!consent) return { ...search, participantId: created.participant.id };
   const review = await stageHomesSearchAction(db, { ...scope, action: "activate_search", expectedVersion: search.version, sourceEventId: `search-review:${phone}`, traceId: `trace:search-review:${phone}`, expiresAt: "2026-08-03T11:30:00.000Z", now: "2026-08-03T11:02:00.000Z" });

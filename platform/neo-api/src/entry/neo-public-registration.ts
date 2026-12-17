@@ -10,10 +10,13 @@ import { getNeoRegistrationDocuments, NeoDocumentCollectionError, type NeoDocume
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError, type NeoProgrammeSubmissionStatus } from "../neo-core/programme-runtime";
 import { NeoPublicAccessError } from "../neo-core/public-access";
+import { NeoBillingEntitlementError } from "../neo-core/workspace-billing";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import type { UploadStorage } from "../shared/uploads";
 import type { WebResponse } from "./web";
+
+import { enqueueNeoRegistrationConfirmation, exchangeNeoWhatsAppRegistration } from "../../../../whatsapp/neo-registration/src/registration";
 
 type Draft = Awaited<ReturnType<typeof recoverNeoFormDraft>>;
 type Documents = NonNullable<Awaited<ReturnType<typeof getNeoRegistrationDocuments>>>;
@@ -106,6 +109,13 @@ export async function neoPublicRegistrationResponse(
         throw error;
       }
     }
+    if (operation === "whatsapp" && parts.length === 6 && method === "GET") {
+      const access = await exchangeNeoWhatsAppRegistration(db, scope, query.get("handoff") ?? "", secret);
+      if (!access) return unavailable();
+      const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: access.statusToken });
+      const draft = await editableDraft(access.formToken, status.status);
+      return redirect(path, `${draft ? access.formToken : "-"}.${access.statusToken}`);
+    }
     if (operation === "resume" && parts.length === 6 && method === "GET") {
       const formToken = query.get("form");
       const statusToken = query.get("status") ?? "";
@@ -176,7 +186,10 @@ export async function neoPublicRegistrationResponse(
       const expectedRevision = Number(form.get("revision"));
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) return page(400, "Registration", "<p>Open the latest revision and try again.</p>");
       if (form.get("action") === "submit") {
-        await submitPublicNeoFormDraft(db, { ...scope, token: formToken, expectedRevision });
+        await db.transaction(async (tx) => {
+          await submitPublicNeoFormDraft(tx, { ...scope, token: formToken, expectedRevision });
+          await enqueueNeoRegistrationConfirmation(tx, scope);
+        });
       } else if (form.get("action") === "save" && (status.status === "draft" || status.status === "changes_requested")) {
         const draft = await recoverNeoFormDraft(db, { ...scope, token: formToken });
         const documents = await getNeoRegistrationDocuments(db, documentScope);
@@ -206,6 +219,9 @@ export async function neoPublicRegistrationResponse(
     }
     return page(200, draft.form.title, renderDraft(draft, path, guard, documentSection));
   } catch (error) {
+    if (error instanceof NeoBillingEntitlementError) {
+      return page(409, "Registration temporarily unavailable", "<p role=\"alert\">Contact the programme organiser to submit your registration.</p>");
+    }
     if (error instanceof NeoFormValidationError) return page(400, "Check your answers", `<p role="alert">${escapeHtml(error.message)}</p>`);
     if (error instanceof NeoFormDraftError && error.code === "conflict") {
       return page(409, "Draft changed", "<p role=\"alert\">Open the latest draft and try again.</p>");
