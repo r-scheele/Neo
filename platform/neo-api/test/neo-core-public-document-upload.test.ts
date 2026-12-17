@@ -1,0 +1,406 @@
+import assert from "node:assert/strict";
+import { createHmac, randomUUID } from "node:crypto";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+
+import { openNeoDocumentRequest, purgeExpiredNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
+import { recoverNeoFormDraft } from "../src/neo-core/form-drafts";
+import { transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
+import { revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
+import { openDatabase, runMigrations } from "../src/shared/db";
+import { readEnv } from "../src/shared/env";
+import { createUploadStorageFromEnv } from "../src/shared/uploads";
+import {
+  documentDatabase, documentOrigin, secret, seedPublicDocumentRegistration, startSyntheticDocumentServer, syntheticPdf, syntheticReplacement,
+} from "./neo-core-public-document-fixture";
+
+const hidden = (html: string, name: string) => html.match(new RegExp(`name="${name}" value="([^"]+)"`))?.[1] ?? assert.fail(name);
+const uploadControls = /enctype="multipart\/form-data"/;
+const request = (path: string, cookie?: string, body?: FormData | URLSearchParams) => fetch(documentOrigin + path, {
+  method: body ? "POST" : "GET", redirect: "manual", headers: { connection: "close", ...(cookie && { cookie }) }, body,
+});
+const cookieFrom = (response: Response) => response.headers.get("set-cookie")!.split(";")[0]!;
+function postForm(html: string, action: string, answers = {}) {
+  return new URLSearchParams({ csrf: hidden(html, "csrf"), revision: hidden(html, "revision"), action, ...answers });
+}
+function uploadForm(html: string, data = syntheticPdf, field = "school_letter") {
+  const forms = html.match(/<form[^>]*enctype="multipart\/form-data"[\s\S]*?<\/form>/g) ?? [];
+  const upload = forms.find((form) => hidden(form, "field") === field) ?? assert.fail(`upload form for ${field}`);
+  const body = new FormData();
+  for (const name of ["csrf", "field", "uploadOperation"]) body.set(name, hidden(upload, name));
+  const revision = upload.match(/name="currentDocument" value="([^"]+)"/)?.[1];
+  if (revision) body.set("currentDocument", revision);
+  body.set("document", new Blob([new Uint8Array(data)], { type: "application/pdf" }), "school-letter.pdf");
+  return body;
+}
+function csrfFor(path: string, cookie: string) {
+  const credential = cookie.slice(cookie.indexOf("=") + 1);
+  return createHmac("sha256", secret).update(JSON.stringify(["neo-portal-csrf", path, credential])).digest("base64url");
+}
+function scopedUpload(path: string, cookie: string, body: FormData) {
+  body.set("csrf", csrfFor(`${path}/upload`, cookie));
+  return body;
+}
+
+test("normal API startup serves registration uploads and a scoped post-submission replacement", async (t) => {
+  const schema = `neo_test_${randomUUID().replaceAll("-", "")}`;
+  const db = openDatabase(documentDatabase, { schema, dropSchemaOnClose: true });
+  t.after(() => db.close());
+  const storage = await mkdtemp(join(tmpdir(), "neo-147-upload-"));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const localStorage = createUploadStorageFromEnv(readEnv({
+    APP_ENV: "test", DATABASE_URL: documentDatabase, PRIVATE_UPLOAD_DIR: storage, MOCK_UPLOAD_PROVIDER: "true",
+  }));
+  async function expireRetention(documentId: string) {
+    const now = new Date().toISOString();
+    const prior = await db.queryOne<{ storage_key: string }>(
+      "UPDATE neo_document_revisions SET valid_until = $1, retain_until = $1 WHERE id = $2 RETURNING storage_key",
+      [now, documentId],
+    );
+    assert.ok(prior?.storage_key);
+    assert.deepEqual(await localStorage.get(prior.storage_key), syntheticPdf);
+    return { now, key: prior.storage_key };
+  }
+  await runMigrations(db);
+  const { actor, programme, join: registrationLink } = await seedPublicDocumentRegistration(db);
+  const scanner = resolve("test/neo-core-public-document-scanner.sh");
+  const countBlobs = async () => (await readdir(storage, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile()).length;
+  async function applicant(index: number, mayUpload: boolean) {
+    const entry = await request(await registrationLink(mayUpload));
+    assert.equal(entry.status, 303);
+    const startPath = entry.headers.get("location")!;
+    const startCookie = cookieFrom(entry);
+    const start = await request(startPath, startCookie);
+    const started = await request(startPath, startCookie, new URLSearchParams({ csrf: hidden(await start.text(), "csrf") }));
+    assert.equal(started.status, 303);
+    const path = started.headers.get("location")!;
+    const cookie = cookieFrom(started);
+    const [formToken, statusToken] = cookie.slice(cookie.indexOf("=") + 1).split(".") as [string, string];
+    const submissionId = path.split("/").at(-1)!;
+    const view = () => request(path, cookie).then((response) => response.text());
+    const saved = await request(path, cookie, postForm(await view(), "save", {
+      "answer.student_details.0.student_name": index === 1 ? "Ada Bello" : "Tomi Ade",
+      "answer.student_details.0.guardian_phone": `+234801470010${index}`,
+      "answer.student_details.0.student_identifier": `NEO-ACAD-00010${index}`,
+      "answer.student_details.0.programme": "senior",
+    }));
+    assert.equal(saved.status, 303, await saved.text());
+    return { ...programme, submissionId, path, cookie, view, formToken, statusToken };
+  }
+  type Guest = Awaited<ReturnType<typeof applicant>>;
+  function resume(guest: Guest, form = guest.formToken, status = guest.statusToken) {
+    return request(`${guest.path}/resume?${new URLSearchParams({ form, status })}`);
+  }
+  const upload = (guest: Guest, body: FormData, cookie = guest.cookie) => request(`${guest.path}/upload`, cookie, body);
+
+  const stop = await startSyntheticDocumentServer(schema, storage, scanner);
+  let second!: Guest;
+  let secondUpload!: FormData;
+  try {
+    const first = await applicant(1, true);
+    second = await applicant(2, true);
+    const limited = await applicant(3, false);
+    // Give the limited applicant a request too, so the only difference is the grant capability.
+    await openNeoDocumentRequest(db, actor.actorUserId, limited);
+    const html = await first.view();
+    assert.match(html, /School letter<\/legend><p>Missing/);
+    assert.match(html, /Supporting letter<\/legend><p>Missing/);
+    assert.doesNotMatch(html, /Junior letter|storage_key|content_hash|review_sequence/);
+    assert.equal((await request(first.path, first.cookie, postForm(html, "submit"))).status, 400);
+    const firstUpload = uploadForm(html);
+    secondUpload = uploadForm(await second.view());
+    assert.equal((await resume(first, first.formToken, second.statusToken)).status, 404);
+    assert.equal((await upload(second, firstUpload)).status, 403);
+    assert.equal((await request(`${first.path}/upload`, undefined, firstUpload)).status, 404);
+    const statusCookie = cookieFrom(await resume(first, "-"));
+    assert.equal((await upload(first, scopedUpload(first.path, statusCookie, uploadForm(html)), statusCookie)).status, 403);
+    assert.match(await limited.view(), /School letter<\/legend><p>Missing/);
+    assert.doesNotMatch(await limited.view(), uploadControls);
+    const limitedUpload = scopedUpload(limited.path, limited.cookie, uploadForm(html));
+    assert.equal((await upload(limited, limitedUpload)).status, 403);
+    t.diagnostic("Limited grant denied with its own cookie and valid CSRF; staff-opened request exists.");
+
+    const misplacedCookie = first.cookie.replace(first.formToken, second.formToken);
+    const foreignResume = await resume(first, second.formToken);
+    assert.equal(foreignResume.status, 303);
+    assert.match(cookieFrom(foreignResume), /=-\./);
+    assert.doesNotMatch(await (await request(first.path, cookieFrom(foreignResume))).text(), uploadControls);
+    assert.equal((await upload(first, scopedUpload(first.path, misplacedCookie, uploadForm(html)), misplacedCookie)).status, 404);
+
+    const revoked = await applicant(4, true);
+    const revokedUpload = uploadForm(await revoked.view());
+    const grant = await db.queryOne<{ form_grant_id: string }>(
+      "SELECT form_grant_id FROM neo_public_registration_starts WHERE workspace_id = $1 AND submission_id = $2",
+      [actor.workspaceId, revoked.submissionId],
+    );
+    await revokeNeoPublicAccessToken(db, { ...actor, tokenId: grant!.form_grant_id });
+    assert.match(cookieFrom(await resume(revoked)), /=-\./);
+    assert.equal((await upload(revoked, revokedUpload)).status, 404);
+    t.diagnostic("Foreign and revoked form grants denied with valid same-submission status credentials and CSRF.");
+
+    const hiddenField = uploadForm(html);
+    hiddenField.set("field", "junior_letter");
+    assert.equal((await upload(first, hiddenField)).status, 404);
+    const rejectedUpload = uploadForm(html, Buffer.from("%PDF-1.7\nOther content."));
+    rejectedUpload.set("uploadOperation", "scanner-reject");
+    const rejected = await upload(first, rejectedUpload);
+    assert.equal(rejected.status, 400);
+    assert.match(await rejected.text(), /did not pass document inspection/);
+    const failureUpload = uploadForm(html, Buffer.from("%PDF-1.7\nSynthetic scanner failure."));
+    failureUpload.set("uploadOperation", "scanner-error");
+    const failed = await upload(first, failureUpload);
+    assert.equal(failed.status, 503);
+    assert.match(await failed.text(), /Document upload unavailable/);
+    assert.equal(await countBlobs(), 0);
+    t.diagnostic("Scanner rejection returned 400; scanner process failure returned 503; both stored zero blobs.");
+
+    assert.equal((await upload(first, firstUpload)).status, 303);
+    assert.equal((await upload(first, firstUpload)).status, 303);
+    assert.equal(await countBlobs(), 1);
+    const readDraft = () => recoverNeoFormDraft(db, { ...first, token: first.formToken });
+    const original = (await readDraft()).answers.student_details as Record<string, unknown>;
+    const requestRow = await db.queryOne<{ id: string }>(
+      "SELECT id FROM neo_document_requests WHERE workspace_id = $1 AND submission_id = $2", [actor.workspaceId, first.submissionId],
+    );
+    const review = { ...first, requestId: requestRow!.id, documentId: original.school_letter as string,
+      expectedStatus: "awaiting_review" as const, expectedReviewSequence: 0 };
+    assert.equal(typeof original.school_letter, "string");
+    assert.match(await second.view(), /School letter<\/legend><p>Missing/);
+    const firstSubmission = postForm(await first.view(), "submit");
+    assert.equal((await request(first.path, first.cookie, firstSubmission)).status, 303);
+    assert.equal((await request(first.path, first.cookie, firstSubmission)).status, 303);
+    await reviewNeoDocument(db, actor.actorUserId, { ...review, decision: "replacement_requested" });
+    assert.match(await first.view(), /Registration status[\s\S]*Replacement requested/);
+    assert.equal((await upload(first, firstUpload)).status, 403);
+    assert.doesNotMatch(await first.view(), uploadControls);
+
+    await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: first.submissionId, to: "changes_requested" });
+    assert.doesNotMatch(await (await request(first.path, statusCookie)).text(), uploadControls);
+    await db.execute("UPDATE neo_document_revisions SET valid_until = $1 WHERE workspace_id = $2 AND id = $3",
+      [new Date().toISOString(), actor.workspaceId, review.documentId]);
+    const renewed = cookieFrom(await resume(first));
+    assert.equal(renewed, first.cookie);
+    const replacementPage = await first.view();
+    assert.match(replacementPage, /Replace requested documents[\s\S]*School letter<\/legend><p>Replacement requested/);
+    assert.equal(replacementPage.match(/enctype="multipart\/form-data"/g)?.length, 1);
+    assert.doesNotMatch(replacementPage, /Save draft|Submit replacement|Ada Bello/);
+    const otherField = uploadForm(replacementPage, syntheticReplacement);
+    otherField.set("field", "supporting_letter");
+    otherField.delete("currentDocument");
+    assert.equal((await upload(first, otherField)).status, 404);
+    const stale = uploadForm(replacementPage, syntheticReplacement);
+    stale.delete("currentDocument");
+    assert.equal((await upload(first, stale)).status, 409);
+    const expiredStatusPage = await (await request(first.path, statusCookie)).text();
+    assert.match(expiredStatusPage, /Registration status[\s\S]*School letter<\/legend><p>Replacement requested/);
+    assert.doesNotMatch(expiredStatusPage, uploadControls);
+    assert.equal((await upload(first, scopedUpload(first.path, statusCookie, uploadForm(replacementPage)), statusCookie)).status, 403);
+    const rejectedReplacement = uploadForm(replacementPage, Buffer.from("%PDF-1.7\nRejected replacement."));
+    rejectedReplacement.set("uploadOperation", "scanner-reject-replacement");
+    assert.equal((await upload(first, rejectedReplacement)).status, 400);
+    assert.equal(await countBlobs(), 1);
+    assert.match(await first.view(), /School letter<\/legend><p>Replacement requested/);
+    const replacement = uploadForm(replacementPage, syntheticReplacement);
+    await transitionProgrammeInstanceStatus(db, { ...programme, to: "paused" });
+    assert.equal((await upload(first, replacement)).status, 403);
+    await transitionProgrammeInstanceStatus(db, { ...programme, to: "open" });
+    assert.equal((await upload(first, replacement)).status, 303);
+    assert.equal((await upload(first, replacement)).status, 303);
+    const current = (await readDraft()).answers.student_details as Record<string, unknown>;
+    assert.equal(current.student_name, "Ada Bello");
+    assert.equal(typeof current.school_letter, "string");
+    assert.notEqual(current.school_letter, original.school_letter);
+    assert.equal(await countBlobs(), 2);
+    const updated = await first.view();
+    assert.doesNotMatch(updated, uploadControls);
+    assert.equal((await request(first.path, first.cookie, postForm(updated, "save"))).status, 404);
+    const resubmit = postForm(updated, "submit");
+    await reviewNeoDocument(db, actor.actorUserId, { ...review, documentId: current.school_letter as string, decision: "accepted" });
+    assert.equal((await request(first.path, first.cookie, resubmit)).status, 303);
+    assert.equal((await request(first.path, first.cookie, resubmit)).status, 303);
+    const status = await first.view();
+    assert.match(status, /Registration status[\s\S]*School letter<\/legend><p>Accepted/);
+    assert.match(status, /Supporting letter<\/legend><p>Missing/);
+    assert.doesNotMatch(status, /Ada Bello|school-letter\.pdf|Upload document|Replace document/);
+    assert.equal((await upload(first, replacement)).status, 403);
+    t.diagnostic("Single expired correction stayed scoped, survived scanner refusal and pause, and resubmitted on the same registration.");
+
+    await reviewNeoDocument(db, actor.actorUserId, {
+      ...review, documentId: current.school_letter as string, expectedStatus: "accepted", expectedReviewSequence: 1,
+      decision: "replacement_requested",
+    });
+    await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: first.submissionId, to: "changes_requested" });
+    const nextReplacement = uploadForm(await first.view(), syntheticReplacement);
+    const expiredAt = new Date().toISOString();
+    await db.execute("UPDATE neo_document_revisions SET valid_until = $1 WHERE workspace_id = $2 AND id = $3",
+      [expiredAt, actor.workspaceId, current.school_letter]);
+    await db.execute(`UPDATE neo_public_access_tokens SET expires_at = $1 WHERE workspace_id = $2 AND id = (
+      SELECT form_grant_id FROM neo_public_registration_starts WHERE workspace_id = $2 AND submission_id = $3)`,
+      [expiredAt, actor.workspaceId, first.submissionId]);
+    assert.match(cookieFrom(await resume(first)), /=-\./);
+    assert.doesNotMatch(await first.view(), uploadControls);
+    assert.equal((await upload(first, nextReplacement)).status, 404);
+    assert.equal((await request(first.path, first.cookie, resubmit)).status, 404);
+    assert.equal(await countBlobs(), 2);
+    t.diagnostic("Expired original form grant stayed read-only and could neither upload nor replay a submission.");
+
+    const multiple = await applicant(5, true);
+    const fields = ["school_letter", "supporting_letter"];
+    const priors = new Map<string, string>();
+    for (const field of fields) {
+      assert.equal((await upload(multiple, uploadForm(await multiple.view(), syntheticPdf, field))).status, 303);
+      priors.set(field, String(uploadForm(await multiple.view(), syntheticPdf, field).get("currentDocument")));
+    }
+    assert.equal((await request(multiple.path, multiple.cookie, postForm(await multiple.view(), "submit"))).status, 303);
+    const multiRequest = await db.queryOne<{ id: string }>(
+      "SELECT id FROM neo_document_requests WHERE workspace_id = $1 AND submission_id = $2", [actor.workspaceId, multiple.submissionId],
+    );
+    for (const documentId of priors.values()) {
+      await reviewNeoDocument(db, actor.actorUserId, { ...multiple, requestId: multiRequest!.id, documentId,
+        expectedStatus: "awaiting_review", expectedReviewSequence: 0, decision: "replacement_requested" });
+    }
+    await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: multiple.submissionId, to: "changes_requested" });
+    assert.equal((await upload(multiple, uploadForm(await multiple.view(), syntheticReplacement))).status, 303);
+    const schoolPrior = await expireRetention(priors.get("school_letter")!);
+    const supportingPrior = await expireRetention(priors.get("supporting_letter")!);
+    assert.deepEqual(await purgeExpiredNeoDocuments(db, {
+      ...localStorage,
+      async remove(key) {
+        if (key === supportingPrior.key) throw new Error("Synthetic temporary deletion failure.");
+        await localStorage.remove(key);
+      },
+    }, { workspaceId: actor.workspaceId, now: supportingPrior.now }), { removed: 1, retry: 1 });
+    assert.deepEqual(await localStorage.get(supportingPrior.key), syntheticPdf);
+    const inspectRetention = () => db.query(
+      `SELECT id, status, storage_key, display_name, content_type, size_bytes, content_hash,
+          operation_key, uploaded_by_token_id FROM neo_document_revisions WHERE id IN ($1, $2) ORDER BY status`,
+      [priors.get("supporting_letter"), priors.get("school_letter")],
+    );
+    const [pending, purged] = await inspectRetention();
+    assert.equal(pending?.status, "purge_pending");
+    const redacted = (id: string) => ({
+      id, status: "purged", storage_key: null, display_name: null, content_type: null, size_bytes: null,
+      content_hash: null, operation_key: null, uploaded_by_token_id: null,
+    });
+    assert.deepEqual(purged, redacted(priors.get("school_letter")!));
+    await assert.rejects(localStorage.get(schoolPrior.key), { code: "ENOENT" });
+
+    const pendingPage = await multiple.view();
+    const checkOutstanding = (html: string) => {
+      assert.match(html, /Supporting letter<\/legend><p>Replacement requested/, "retained correction before replacement");
+      assert.equal(html.match(/enctype="multipart\/form-data"/g)?.length, 1);
+      assert.doesNotMatch(html, /Submit replacement|Save draft|school-letter\.pdf|storage_key|content_hash/);
+    };
+    checkOutstanding(pendingPage);
+    const pendingUpload = uploadForm(pendingPage, syntheticReplacement, "supporting_letter");
+    const correctionRetry = new Date(Date.parse(supportingPrior.now) + 60_000).toISOString();
+    assert.deepEqual(await purgeExpiredNeoDocuments(db, localStorage, {
+      workspaceId: actor.workspaceId, now: correctionRetry,
+    }), { removed: 1, retry: 0 });
+    await assert.rejects(localStorage.get(supportingPrior.key), { code: "ENOENT" });
+    assert.deepEqual((await inspectRetention()).map((row) => row.id).sort(), [...priors.values()].sort());
+    for (const row of await inspectRetention()) assert.deepEqual(row, redacted(String(row.id)));
+    const outstanding = await multiple.view();
+    checkOutstanding(outstanding);
+    assert.equal(cookieFrom(await resume(multiple)), multiple.cookie);
+    const multiStatusCookie = multiple.cookie.replace(/=.*/, `=-.${multiple.statusToken}`);
+    assert.doesNotMatch(await (await request(multiple.path, multiStatusCookie)).text(), uploadControls);
+    assert.equal((await upload(multiple, scopedUpload(multiple.path, multiStatusCookie,
+      uploadForm(outstanding, syntheticReplacement, "supporting_letter")), multiStatusCookie)).status, 403);
+    assert.equal((await upload(multiple, scopedUpload(multiple.path, second.cookie,
+      uploadForm(outstanding, syntheticReplacement, "supporting_letter")), second.cookie)).status, 404);
+    const unrelated = uploadForm(outstanding, syntheticReplacement, "supporting_letter");
+    unrelated.set("field", "junior_letter");
+    unrelated.delete("currentDocument");
+    assert.equal((await upload(multiple, unrelated)).status, 404);
+    const multiDraft = await recoverNeoFormDraft(db, { ...multiple, token: multiple.formToken });
+    const multiGrant = await db.queryOne<{ id: string; expires_at: string }>(
+      `SELECT token.id, token.expires_at FROM neo_public_access_tokens token
+       JOIN neo_public_registration_starts start ON start.workspace_id = token.workspace_id AND start.form_grant_id = token.id
+       WHERE start.workspace_id = $1 AND start.submission_id = $2`, [actor.workspaceId, multiple.submissionId],
+    );
+    assert.ok(multiGrant);
+    await db.execute("UPDATE neo_public_access_tokens SET expires_at = $1 WHERE workspace_id = $2 AND id = $3",
+      [supportingPrior.now, actor.workspaceId, multiGrant.id]);
+    assert.match(cookieFrom(await resume(multiple)), /=-\./);
+    assert.equal((await upload(multiple, uploadForm(outstanding, syntheticReplacement, "supporting_letter"))).status, 404);
+    await db.execute("UPDATE neo_public_access_tokens SET expires_at = $1 WHERE workspace_id = $2 AND id = $3",
+      [multiGrant.expires_at, actor.workspaceId, multiGrant.id]);
+    assert.equal((await request(multiple.path, multiple.cookie, new URLSearchParams({
+      csrf: csrfFor(multiple.path, multiple.cookie), revision: String(multiDraft.revision), action: "submit",
+    }))).status, 404);
+    const duplicate = uploadForm(outstanding, syntheticReplacement, "supporting_letter");
+    assert.equal((await upload(multiple, pendingUpload)).status, 303);
+    assert.equal((await upload(multiple, pendingUpload)).status, 303);
+    assert.equal((await upload(multiple, duplicate)).status, 409);
+    const multiSubmit = await multiple.view();
+    assert.match(multiSubmit, /Submit replacement/);
+    assert.equal((await request(multiple.path, multiple.cookie, postForm(multiSubmit, "submit"))).status, 303);
+    assert.match(await multiple.view(), /Registration status[\s\S]*Supporting letter<\/legend><p>Awaiting review/);
+    const replacements = await db.query<{ id: string; field_key: string; replaces_revision_id: string }>(
+      `SELECT id, field_key, replaces_revision_id FROM neo_document_revisions
+       WHERE workspace_id = $1 AND request_id = $2 AND replaced_at IS NULL AND status = 'awaiting_review'`,
+      [actor.workspaceId, multiRequest!.id],
+    );
+    assert.deepEqual(new Map(replacements.map((row) => [row.field_key, row.replaces_revision_id])), priors);
+    const receipts = await db.query<{ revision: number }>(
+      "SELECT revision FROM neo_form_submission_receipts WHERE workspace_id = $1 AND submission_id = $2",
+      [actor.workspaceId, multiple.submissionId],
+    );
+    assert.equal(receipts.length, 2);
+    assert.equal(new Set(receipts.map(({ revision }) => revision)).size, 2);
+    t.diagnostic("Retention cleanup preserved and fulfilled the outstanding replacements.");
+
+    const next = replacements.find(({ field_key }) => field_key === "supporting_letter")!;
+    const decision = { ...multiple, requestId: multiRequest!.id, documentId: next.id,
+      expectedStatus: "awaiting_review" as const, expectedReviewSequence: 0 };
+    await reviewNeoDocument(db, actor.actorUserId, { ...decision, decision: "replacement_requested" });
+    await reviewNeoDocument(db, actor.actorUserId, { ...decision, expectedStatus: "replacement_requested",
+      expectedReviewSequence: 1, decision: "accepted" });
+    await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: multiple.submissionId, to: "changes_requested" });
+    const cancelledAt = new Date().toISOString();
+    await db.execute("UPDATE neo_document_revisions SET valid_until = $1, retain_until = $1 WHERE id = $2", [cancelledAt, next.id]);
+    assert.deepEqual(await purgeExpiredNeoDocuments(db, localStorage, {
+      workspaceId: actor.workspaceId, now: cancelledAt,
+    }), { removed: 1, retry: 0 });
+    // Simulate predecessors left unlinked by an older upload after cleanup.
+    await db.execute(
+      "UPDATE neo_document_revisions SET replaced_at = NULL WHERE workspace_id = $1 AND id IN ($2, $3)",
+      [actor.workspaceId, priors.get("school_letter"), priors.get("supporting_letter")],
+    );
+    assert.match(await multiple.view(), /Registration status[\s\S]*Supporting letter<\/legend><p>Missing/);
+    assert.doesNotMatch(await multiple.view(), uploadControls);
+    assert.match(cookieFrom(await resume(multiple)), /=-\./);
+    assert.equal((await upload(multiple, duplicate)).status, 404);
+    assert.equal((await request(multiple.path, multiple.cookie, new URLSearchParams({
+      csrf: csrfFor(multiple.path, multiple.cookie), revision: hidden(multiSubmit, "revision"), action: "submit",
+    }))).status, 303); // The already submitted receipt is idempotent.
+    assert.equal((await request(multiple.path, multiple.cookie, new URLSearchParams({
+      csrf: csrfFor(multiple.path, multiple.cookie), revision: String(Number(hidden(multiSubmit, "revision")) + 1), action: "submit",
+    }))).status, 404);
+    t.diagnostic("Retention correction negative checks passed.");
+
+    await transitionProgrammeInstanceStatus(db, { ...programme, to: "paused" });
+    assert.equal((await upload(second, secondUpload)).status, 403);
+    await transitionProgrammeInstanceStatus(db, { ...programme, to: "open" });
+    assert.equal((await upload(second, secondUpload)).status, 303);
+    assert.equal(await countBlobs(), 4);
+    t.diagnostic("Identical valid upload denied while paused and accepted when the programme reopened.");
+  } finally {
+    await stop();
+  }
+
+  const stopWithoutScanner = await startSyntheticDocumentServer(schema, storage);
+  try {
+    const html = await second.view();
+    assert.match(html, /Document upload is temporarily unavailable/);
+    assert.doesNotMatch(html, uploadControls);
+    assert.equal((await upload(second, secondUpload)).status, 503);
+    assert.equal(await countBlobs(), 4);
+    t.diagnostic("Normal entry without scanner returned 503 and put no additional blob.");
+  } finally {
+    await stopWithoutScanner();
+  }
+});
