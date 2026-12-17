@@ -216,6 +216,34 @@ test("transient failures back off while ambiguous provider outcomes require reco
   }
 });
 
+test("provider status codes trigger retries but digits inside a case ID do not", async () => {
+  const db = await queueDb();
+  try {
+    const now = "2026-07-14T10:00:00.000Z";
+    const queued = await enqueueOutboxCommand(db, {
+      commandType: "payout_transfer", aggregateType: "payout", aggregateId: "payout-1", payload: {},
+      idempotencyKey: "payout-1:transfer", orderingSequence: 0, provider: "mock", now,
+    });
+    const retry = await runDurableWorkerOnce(db, {
+      inbox: () => undefined,
+      outbox: () => { throw new Error("Provider returned HTTP 503"); },
+    }, { now });
+    assert.equal(retry.outbox?.id, queued.command.id);
+    assert.equal(retry.outbox?.status, "retry");
+
+    const message = "Payout execution is blocked by unresolved financial reconciliation divergence 429a503b-6a92-4cc5-925c-ed4b2473fef3.";
+    await runDurableWorkerOnce(db, {
+      inbox: () => undefined,
+      outbox: () => { throw new Error(message); },
+    }, { now: retry.outbox.nextAttemptAt });
+    const blocked = await getOutboxCommand(db, queued.command.id);
+    assert.equal(blocked.status, "dead_letter");
+    assert.equal(blocked.errorMessage, message);
+  } finally {
+    await db.close();
+  }
+});
+
 test("an aborted provider request is retried instead of dead-lettered on its first attempt", async () => {
   const db = await queueDb();
   try {
