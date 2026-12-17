@@ -21,7 +21,8 @@ export function abujaFootballCompetitionDefinition(): NeoApplicationDefinition {
   const form = definition.forms[0]!;
   form.title = definition.identity.name;
   form.description = definition.identity.description;
-  form.duplicateFields = ["team_name", "manager_phone"];
+  form.duplicateFields = ["team_name"];
+  form.duplicateParticipantField = "player_identifier";
   team.fields.push({
     key: "eligibility_letter", label: "Team eligibility letter", type: "file_upload",
     required: true, allowedMimeTypes: ["application/pdf"], maxFileSizeBytes: 2_000_000,

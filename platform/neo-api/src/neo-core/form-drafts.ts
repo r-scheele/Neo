@@ -260,22 +260,35 @@ async function prepareFormSubmission(tx: AppDatabase, input: DraftSubmission, dr
   if (limit && (players.length < limit.minPerRecord || players.length > limit.maxPerRecord)) {
     throw new NeoFormDraftError("invalid_input", "The roster does not meet the programme participant limit.");
   }
+  const { duplicateFields, duplicateParticipantField } = compiled.definition.forms.find((candidate) => candidate.key === draft.form_key)!;
+  let participantIds: string[] = [];
   for (const field of repeating[0]?.fields ?? []) {
     if (field.type !== "identifier") continue;
     const ids = players.flatMap((row) => typeof row[field.key] === "string" ? [String(row[field.key]).toLowerCase()] : []);
     if (ids.length !== new Set(ids).size) throw new NeoFormDraftError("invalid_input", "The roster contains duplicate participant identifiers.");
+    if (field.key === duplicateParticipantField) participantIds = ids;
   }
-  const duplicateFields = compiled.definition.forms.find((candidate) => candidate.key === draft.form_key)?.duplicateFields;
   const duplicateKey = duplicateFields && formDuplicateKey(form, answers, duplicateFields);
-  if (duplicateKey) {
-    const duplicate = await tx.queryOne<{ submission_id: string }>(
-      `SELECT f.submission_id FROM neo_form_drafts f
-       JOIN neo_programme_submissions s ON s.workspace_id = f.workspace_id AND s.instance_id = f.instance_id AND s.id = f.submission_id
-       WHERE f.workspace_id = $1 AND f.instance_id = $2 AND f.form_key = $3 AND f.duplicate_key = $4
-         AND f.submission_id <> $5 AND s.status IN ('submitted', 'under_review', 'changes_requested', 'approved') LIMIT 1`,
-      [input.workspaceId, input.instanceId, draft.form_key, duplicateKey, input.submissionId],
-    );
-    if (duplicate) throw new NeoFormDraftError("conflict", "A matching registration already exists.");
+  const scope = [input.workspaceId, input.instanceId, input.submissionId];
+  const activeApplications = `s.workspace_id = $1 AND s.instance_id = $2 AND s.id <> $3
+    AND s.status IN ('submitted', 'under_review', 'changes_requested', 'approved')`;
+  const duplicateRegistration = duplicateKey && await tx.queryOne(
+    `SELECT 1 FROM neo_form_drafts f
+     JOIN neo_programme_submissions s ON s.workspace_id = f.workspace_id AND s.instance_id = f.instance_id AND s.id = f.submission_id
+     WHERE ${activeApplications} AND f.form_key = $4 AND f.duplicate_key = $5 LIMIT 1`,
+    [...scope, draft.form_key, duplicateKey],
+  );
+  // Use the committed roster while an active team's correction is still a draft.
+  const duplicateParticipant = !duplicateRegistration && participantIds.length > 0 && await tx.queryOne(
+    `SELECT 1 FROM neo_programme_submissions p
+     JOIN neo_programme_submissions s ON s.workspace_id = p.workspace_id AND s.instance_id = p.instance_id AND s.id = p.parent_submission_id
+     WHERE ${activeApplications} AND s.record_key = $4
+       AND p.kind = 'participant' AND p.status NOT IN ('withdrawn', 'rejected')
+       AND lower((p.answers_json::jsonb ->> $5::text) COLLATE "C") = ANY($6::text[]) LIMIT 1`,
+    [...scope, form.recordKey, duplicateParticipantField, participantIds],
+  );
+  if (duplicateRegistration || duplicateParticipant) {
+    throw new NeoFormDraftError("conflict", "A matching registration already exists.");
   }
   await tx.execute(
     "UPDATE neo_form_drafts SET ready_to_submit = TRUE, duplicate_key = $4 WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",

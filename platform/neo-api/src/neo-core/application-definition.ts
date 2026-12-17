@@ -86,7 +86,7 @@ export type NeoFormSectionDefinition = {
 };
 export type NeoFormDefinition = {
   key: string; title: string; description?: string; accentColor?: string; recordKey: string;
-  duplicateFields?: string[]; sections: NeoFormSectionDefinition[];
+  duplicateFields?: string[]; duplicateParticipantField?: string; sections: NeoFormSectionDefinition[];
 };
 export type NeoRoleDefinition = { key: string; name: string; permissions: string[] };
 export type NeoWorkflowTransitionDefinition = { key: string; to: string; label?: string; requiresApproval?: boolean; permission?: string };
@@ -198,10 +198,10 @@ function compileDefinition(input: unknown, strictDraft: boolean): CompiledNeoApp
   const records = sortByKey(parseRecords(root.records));
   const recordMap = new Map<string, NeoRecordDefinition>(records.map((record) => [record.key, record]));
   validateRecordReferencesAndConditions(records, recordMap, strictDraft);
-  const forms = sortByKey(parseForms(root.forms, recordMap, strictDraft));
+  const capacity = parseCapacity(root.capacity, recordMap);
+  const forms = sortByKey(parseForms(root.forms, recordMap, strictDraft, capacity));
   const roles = sortByKey(parseRoles(root.roles));
   const rolePermissions = new Set(roles.flatMap((role) => role.permissions));
-  const capacity = parseCapacity(root.capacity, recordMap);
   const workflow = parseWorkflow(root.workflow, rolePermissions, recordMap, new Set(roles.map((role) => role.key)));
   if (workflow.approvals?.some((policy) => policy.recordKey !== capacity.recordKey)) {
     throw new NeoApplicationDefinitionError("dead_reference", "$.workflow.approvals", "Approval policies must target the programme application record.");
@@ -413,13 +413,15 @@ function parseCondition(value: unknown, path: string): NeoFieldCondition {
   return { field, op, value: scalarValue(condition.value, `${path}.value`) };
 }
 
-function parseForms(value: unknown, recordMap: Map<string, NeoRecordDefinition>, validateNewVisibility: boolean): NeoFormDefinition[] {
+function parseForms(
+  value: unknown, recordMap: Map<string, NeoRecordDefinition>, validateNewVisibility: boolean, capacity: NeoCapacityDefinition,
+): NeoFormDefinition[] {
   const values = array(value, "$.forms", 1, NEO_APPLICATION_DEFINITION_LIMITS.maxForms);
   const forms: NeoFormDefinition[] = [];
   const formKeys = new Set<string>();
   values.forEach((item, index) => {
     const path = `$.forms[${index}]`;
-    const form = expectRecord(item, path, new Set(["key", "title", "description", "accentColor", "recordKey", "duplicateFields", "sections"]));
+    const form = expectRecord(item, path, new Set(["key", "title", "description", "accentColor", "recordKey", "duplicateFields", "duplicateParticipantField", "sections"]));
     const key = keyValue(form.key, `${path}.key`);
     if (formKeys.has(key)) throw new NeoApplicationDefinitionError("duplicate_key", `${path}.key`, `Duplicate form key: ${key}.`);
     formKeys.add(key);
@@ -462,10 +464,23 @@ function parseForms(value: unknown, recordMap: Map<string, NeoRecordDefinition>,
         }
       }
     }
+    let duplicateParticipantField: string | undefined;
+    if (form.duplicateParticipantField !== undefined) {
+      const duplicatePath = `${path}.duplicateParticipantField`;
+      duplicateParticipantField = keyValue(form.duplicateParticipantField, duplicatePath);
+      const repeating = sections.filter((section) => section.repeatable);
+      const field = fields.get(duplicateParticipantField);
+      if (!capacity.participantLimits.some((limit) => limit.recordKey === recordKey)
+        || repeating.length !== 1 || !repeating[0]!.fields.includes(duplicateParticipantField)
+        || field?.type !== "identifier" || !field.required || field.visibleWhen) {
+        throw new NeoApplicationDefinitionError("invalid_value", duplicatePath, "Choose a required, always visible identifier in the form's single programme roster.");
+      }
+    }
     const accentColor = form.accentColor === undefined ? undefined : text(form.accentColor, `${path}.accentColor`, 7, 7, /^#[0-9a-fA-F]{6}$/).toLowerCase();
     forms.push({
       key, title, ...(description ? { description } : {}), ...(accentColor ? { accentColor } : {}),
-      ...(duplicateFields ? { duplicateFields } : {}), recordKey, sections,
+      ...(duplicateFields ? { duplicateFields } : {}),
+      ...(duplicateParticipantField ? { duplicateParticipantField } : {}), recordKey, sections,
     });
   });
   return forms;

@@ -30,8 +30,8 @@ existing teams or their status access.
   organiser with application scope and open the instance.
 - Create a programme registration grant for the `registration` page and
   `team_registration` form. The public page saves a draft and accepts exactly
-  18 roster entries. It denies a matching team name and manager phone or repeated
-  player identifiers within a roster. Submission reserves a place.
+  18 roster entries. Submission reserves a place and applies the duplicate
+  policy below.
 - On the frozen base, an authorised operator opens the document request, issues a
   request-scoped upload grant and links the uploaded document to the draft
   through the document and form services. The public page can display an
@@ -54,13 +54,28 @@ existing teams or their status access.
   the approval queue, deadline and verified financial totals. The payment
   export gives a per-submission ledger and maximum fees.
 
+## Duplicate policy
+
+- Each active registration in the competition has a unique team name. Names
+  are compared without leading or trailing spaces and without regard to case.
+  The manager phone does not affect the match.
+- Player IDs are case-insensitive and unique within a roster and across active
+  team rosters in the same programme instance. Separate instances can reuse
+  names and IDs.
+- Submitted, under-review, changes-requested and approved teams keep their last
+  submitted names and roster places. A successful correction can retain or
+  replace its own entries. Draft, withdrawn and rejected teams do not reserve
+  names or IDs. A conflict does not reveal the other registration or roster.
+- This policy applies to instances created from the version that sets
+  `duplicateFields` to the team name and `duplicateParticipantField` to the player
+  ID. Existing instances keep their published definition.
+
 ## Integration gaps at d9b4f1e
 
 | Requirement | Remaining connection |
 | --- | --- |
 | Organiser self-service | Workspace, role, programme, publication, link issuance and approval decisions use services. The generated organiser page is read-only. |
 | Public upload and checkout | The public page displays the attachment state but offers no upload control or checkout action. A service issues each scoped upload grant and attaches the receipt. A payment operator starts checkout. |
-| Duplicate scope | Case-normalised team name and manager phone are checked together across active registrations. Player IDs are checked within one roster. A player can still register with another team. |
 | Team table filter and export | Search and a status summary are available. The generated table has no status filter or CSV export for team and roster records. The separate finance export covers payment rows. |
 | Notifications and correction delivery | The durable queue can hand confirmations and a delayed follow-up to an injected adapter. The supplied worker has no programme delivery adapter and it does not issue and send a fresh edit grant automatically. |
 | WhatsApp experience | The configured capability has no football registration conversation wired on this base. |

@@ -138,9 +138,9 @@ test("Abuja football registration, mock collection, organiser decisions and Post
       ...ownerScope, scopeType: "programme", scopeRef: instance.id, capabilities: ["form.submit"], expiresAt: expiry, maxUses: 64,
     });
     const startInput = { ...scope, ...FORM, token: link.token, secret: AUTH_SECRET };
-    const start = () => createPublicNeoFormDraft(db, { ...startInput, operationKey: randomUUID() });
+    const start = (target = scope, token = link.token) => createPublicNeoFormDraft(db, { ...startInput, ...target, token, operationKey: randomUUID() });
     type PublicDraft = Pick<Awaited<ReturnType<typeof start>>, "submissionId" | "formToken" | "statusToken">;
-    const formScope = (subject: PublicDraft) => ({ ...scope, submissionId: subject.submissionId, token: subject.formToken });
+    const formScope = (subject: PublicDraft, target = scope) => ({ ...target, submissionId: subject.submissionId, token: subject.formToken });
     const status = (subject: PublicDraft) => readNeoPublicRegistrationStatus(db, { ...formScope(subject), token: subject.statusToken });
     const provider = createNeoProgrammeSandboxPaystackProvider(PAYMENT_SECRET);
     const checkout = (submissionId: string, actorUserId = owner.id) => startNeoProgrammeSandboxCheckout(db, {
@@ -168,8 +168,8 @@ test("Abuja football registration, mock collection, organiser decisions and Post
       return (await previewDecision(submissionId, decision, reason))();
     }
     const services = { storage: makeStorage(), inspect: async () => "accepted" as const };
-    async function letter(subject: PublicDraft, accept = true) {
-      const bound = { ...scope, submissionId: subject.submissionId };
+    async function letter(subject: PublicDraft, accept = true, target = scope) {
+      const bound = { ...target, submissionId: subject.submissionId };
       const request = await openNeoDocumentRequest(db, owner.id, bound);
       assert.deepEqual(request.checklist.map(({ fieldKey, status }) => [fieldKey, status]), [["eligibility_letter", "missing"]]);
       const uploadGrant = await issueNeoPublicAccessToken(db, {
@@ -190,19 +190,24 @@ test("Abuja football registration, mock collection, organiser decisions and Post
       }
       return document;
     }
-    async function save(subject: PublicDraft, revision: number, team: number, documentId: string, players = answers(team).players) {
-      const supplied = answers(team);
+    async function save(subject: PublicDraft, revision: number, supplied: ReturnType<typeof answers>, documentId: string, target = scope) {
+      const bound = formScope(subject, target);
       const saved = await savePublicNeoFormDraft(db, {
-        ...formScope(subject), expectedRevision: revision,
-        answers: { team_details: { ...supplied.team_details, eligibility_letter: documentId }, players },
+        ...bound, expectedRevision: revision,
+        answers: { ...supplied, team_details: { ...supplied.team_details, eligibility_letter: documentId } },
       });
-      return { ...formScope(subject), expectedRevision: saved.revision };
+      return { ...bound, expectedRevision: saved.revision };
     }
-    async function prepare(team: number) {
-      const subject = await start();
-      const { documentId } = await letter(subject);
-      return { subject, submit: await save(subject, 1, team, documentId) };
+    async function prepare(team: number | ReturnType<typeof answers>, target = scope, token = link.token) {
+      const subject = await start(target, token);
+      const { documentId } = await letter(subject, true, target);
+      const supplied = typeof team === "number" ? answers(team) : team;
+      return { subject, submit: await save(subject, 1, supplied, documentId, target) };
     }
+    const duplicateError = { code: "conflict", message: "A matching registration already exists." };
+    const withdraw = (subject: PublicDraft) => transitionProgrammeSubmissionStatus(db, {
+      ...ownerScope, submissionId: subject.submissionId, to: "withdrawn",
+    });
 
     await startServer();
     const register = `/register/${workspace.id}/${instance.id}`;
@@ -234,13 +239,13 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     }), { path: "team_details.eligibility_letter" });
     const firstDocument = await letter(first, false);
     const firstLetter = firstDocument.documentId;
-    const incomplete = await save(first, withoutLetter.revision, 1, firstLetter, answers(1).players.slice(0, 17));
+    const incomplete = await save(first, withoutLetter.revision, { ...answers(1), players: answers(1).players.slice(0, 17) }, firstLetter);
     await assert.rejects(submitPublicNeoFormDraft(db, incomplete), { path: "players" });
     const repeatedPlayers = answers(1).players;
     repeatedPlayers[1]!.player_identifier = repeatedPlayers[0]!.player_identifier;
-    const duplicatePlayer = await save(first, incomplete.expectedRevision, 1, firstLetter, repeatedPlayers);
+    const duplicatePlayer = await save(first, incomplete.expectedRevision, { ...answers(1), players: repeatedPlayers }, firstLetter);
     await assert.rejects(submitPublicNeoFormDraft(db, duplicatePlayer), /duplicate participant identifiers/);
-    const complete = await save(first, duplicatePlayer.expectedRevision, 1, firstLetter);
+    const complete = await save(first, duplicatePlayer.expectedRevision, answers(1), firstLetter);
 
     // Recreate the HTTP server and its database worker before completing the draft.
     await stopServer();
@@ -263,8 +268,24 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     await assert.rejects(checkout(first.submissionId, outsider.id), { code: "forbidden" });
     await assert.rejects(readNeoPublicRegistrationStatus(db, { ...scope, workspaceId: otherWorkspace.id, submissionId: first.submissionId, token: statusToken! }));
 
-    const duplicate = await prepare(1);
-    await assert.rejects(submitPublicNeoFormDraft(db, duplicate.submit), { code: "conflict" });
+    const sameName = answers(81);
+    sameName.team_details.team_name = "  ABUJA TEAM 1  ";
+    const duplicateName = await prepare(sameName);
+    await assert.rejects(submitPublicNeoFormDraft(db, duplicateName.submit), duplicateError);
+
+    const samePlayer = answers(82);
+    samePlayer.players[0]!.player_identifier = answers(1).players[0]!.player_identifier;
+    const duplicateRoster = await prepare(samePlayer);
+    await assert.rejects(submitPublicNeoFormDraft(db, duplicateRoster.submit), duplicateError);
+
+    const separate = await createProgrammeInstance(db, { ...application, key: "abuja-second", name: "Second competition", closesAt });
+    const separateScope = { ...scope, instanceId: separate.id };
+    await transitionProgrammeInstanceStatus(db, { ...ownerScope, instanceId: separate.id, to: "open" });
+    const separateLink = await issueNeoPublicAccessToken(db, {
+      ...ownerScope, scopeType: "programme", scopeRef: separate.id, capabilities: ["form.submit"], expiresAt: expiry, maxUses: 1,
+    });
+    const sameTeamElsewhere = await prepare(1, separateScope, separateLink.token);
+    assert.equal((await submitPublicNeoFormDraft(peer, sameTeamElsewhere.submit)).status, "submitted");
     const corrections = await decide(first.submissionId, "request_changes", "Correct the roster.");
     assert.equal(corrections.submissionStatus, "changes_requested");
     await assert.rejects(recoverNeoFormDraft(db, formScope(first)), { code: "invalid_token" });
@@ -278,6 +299,7 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const editHtml = await (await request(draftPath, editCookie)).text();
     const corrected = answers(1);
     corrected.players[0]!.player_name = "Corrected Player";
+    corrected.players[0]!.player_identifier = "NEO-FB-corrected";
     const edit = new URLSearchParams({ csrf: field(editHtml, "csrf"), revision: field(editHtml, "revision"), action: "save" });
     for (const [key, value] of Object.entries(corrected.team_details)) edit.set(`answer.team_details.0.${key}`, value);
     for (const [index, row] of corrected.players.entries()) {
@@ -286,10 +308,13 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     assert.equal((await request(draftPath, editCookie, edit)).status, 303);
     const updated = await (await request(draftPath, editCookie)).text();
     assert.match(updated, /Corrected Player/);
+    await assert.rejects(submitPublicNeoFormDraft(db, duplicateRoster.submit), duplicateError);
     assert.equal((await request(draftPath, editCookie, new URLSearchParams({
       csrf: field(updated, "csrf"), revision: field(updated, "revision"), action: "submit",
     }))).status, 303);
     assert.equal((await status(first)).status, "submitted");
+    assert.equal((await submitPublicNeoFormDraft(db, duplicateRoster.submit)).status, "submitted");
+    await withdraw(duplicateRoster.subject);
     await assert.rejects(transitionProgrammeSubmissionStatus(db, { ...ownerScope, submissionId: first.submissionId, to: "approved" }),
       { code: "invalid_transition" });
     const firstPayment = await checkout(first.submissionId);
@@ -321,6 +346,29 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     ]);
     const history = await createNeoWorkflowEngine(db).listApprovalHistory(reviewer, { ...scope, submissionId: first.submissionId });
     assert.deepEqual(history.map(({ event }) => event), ["approve", "request_changes"]);
+
+    const racingName = answers(84);
+    racingName.team_details.team_name = " ABUJA TEAM 83 ";
+    const racer = answers(85);
+    const racingPlayer = answers(86);
+    racer.players[0]!.player_identifier = "NEO-FB-Race";
+    racingPlayer.players[0]!.player_identifier = "NEO-FB-race";
+    for (const [left, right] of [[answers(83), racingName], [racer, racingPlayer]] as const) {
+      const contenders = [await prepare(left), await prepare(right)];
+      const attempts: PromiseSettledResult<Awaited<ReturnType<typeof submitPublicNeoFormDraft>>>[] = await Promise.allSettled([
+        submitPublicNeoFormDraft(db, contenders[0]!.submit), submitPublicNeoFormDraft(peer, contenders[1]!.submit),
+      ]);
+      assert.deepEqual(attempts.map(({ status }) => status).sort(), ["fulfilled", "rejected"]);
+      const loser = attempts.findIndex(({ status }) => status === "rejected");
+      const failure = attempts[loser] as PromiseRejectedResult;
+      assert.equal(failure.reason.code, duplicateError.code);
+      assert.equal(failure.reason.message, duplicateError.message);
+      assert.equal((await status(contenders[loser]!.subject)).status, "draft");
+      assert.equal((await status(contenders[1 - loser]!.subject)).status, "submitted");
+      await withdraw(contenders[1 - loser]!.subject);
+      assert.equal((await submitPublicNeoFormDraft(peer, contenders[loser]!.submit)).status, "submitted");
+      await withdraw(contenders[loser]!.subject);
+    }
 
     // A delayed signed charge on a rejected team cannot reinstate its place.
     const rejected = await prepare(80);
