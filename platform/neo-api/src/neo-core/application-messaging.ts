@@ -259,7 +259,7 @@ export async function enqueueNeoApplicationMessage(db: AppDatabase, input: Messa
 }
 
 export async function handoffNeoApplicationMessages(db: AppDatabase, input: Submission & {
-  capabilityKey: string; purpose: string; source: ReminderSource;
+  capabilityKey: string; purpose: string; source: ReminderSource; allowQueue?: () => Promise<boolean>;
 }) {
   const { source } = input;
   if (!/^[A-Za-z0-9:_-]{1,128}$/.test(source.id) || !["schedule", "document_reminder"].includes(source.kind)) {
@@ -294,7 +294,7 @@ export async function handoffNeoApplicationMessages(db: AppDatabase, input: Subm
     for (const { channel } of templates) {
       const occurrenceKey = createHash("sha256").update(JSON.stringify([input.instanceId, input.submissionId, source.kind, source.id, channel])).digest("hex");
       try {
-        const message = await reserveNeoApplicationMessage(tx, { ...input, channel, occurrenceKey }, { source });
+        const message = await reserveNeoApplicationMessage(tx, { ...input, channel, occurrenceKey }, { source, allowQueue: input.allowQueue });
         messageIds.push(message.messageId);
       } catch (error) {
         if (!(error instanceof NeoApplicationMessagingError) || error.code !== "blocked") throw error;
@@ -345,7 +345,7 @@ export async function handoffNeoCampaignMessage(db: AppDatabase, input: Submissi
 }
 
 async function reserveNeoApplicationMessage(
-  db: AppDatabase, input: MessageRequest, authority: { actorUserId: string } | { source: MessageSource },
+  db: AppDatabase, input: MessageRequest, authority: { actorUserId: string } | { source: MessageSource; allowQueue?: () => Promise<boolean> },
 ) {
   assertChannelPurpose(input.channel, input.purpose);
   if (typeof input.occurrenceKey !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(input.occurrenceKey)) {
@@ -415,6 +415,9 @@ async function reserveNeoApplicationMessage(
     );
     if ((budget?.used ?? 0) + channel.estimated_minor_units > channel.limit_minor_units) {
       throw new NeoApplicationMessagingError("blocked", "This messaging channel has reached its budget.");
+    }
+    if ("allowQueue" in authority && authority.allowQueue && !await authority.allowQueue()) {
+      throw new NeoApplicationMessagingError("blocked", "The automation limit prevents this message.");
     }
     const id = randomUUID();
     const stableKey = createHash("sha256").update(JSON.stringify([input.workspaceId, input.occurrenceKey])).digest("hex");

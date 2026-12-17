@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
@@ -52,6 +53,8 @@ export class TransientProviderError extends Error {
   constructor(message: string) { super(message); this.name = "TransientProviderError"; }
 }
 
+export class TemporaryRegistrationRejection extends TransientProviderError {}
+
 export class ProviderResponseError extends Error {
   constructor(message: string, readonly response: unknown, readonly status?: number) {
     super(message);
@@ -72,7 +75,7 @@ export class AmbiguousProviderError extends Error {
  * command returns to `pending` at `until`.
  */
 export class DeferredCommandError extends Error {
-  constructor(readonly until: string, message = "Command is not due yet.") {
+  constructor(readonly until: string, message = "Command is not due yet.", readonly response?: unknown) {
     super(message);
     this.name = "DeferredCommandError";
     if (!Number.isFinite(Date.parse(until))) throw new Error("Deferred commands need an ISO instant.");
@@ -442,15 +445,16 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
   });
 }
 
-export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand, until: string, now: string = new Date().toISOString()): Promise<OutboxCommand> {
+export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand, until: string, now: string = new Date().toISOString(), response?: unknown): Promise<OutboxCommand> {
   if (!Number.isFinite(Date.parse(until))) throw new Error("Deferred outbox commands need an ISO instant.");
   return await db.transaction(async (transaction) => {
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', next_attempt_at = $1,
        attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
-       lease_owner = NULL, lease_expires_at = NULL, error_type = NULL, error_message = NULL, updated_at = $2
+       lease_owner = NULL, lease_expires_at = NULL, error_type = NULL, error_message = NULL, updated_at = $2,
+       response_json = COALESCE($4, response_json)
        WHERE id = $3 AND status = 'processing'`,
-      [until, now, command.id],
+      [until, now, command.id, response === undefined ? null : canonicalJson(response)],
     );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimed for deferral.");
     const deferred = await getOutboxCommand(transaction, command.id);
@@ -521,10 +525,9 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
       }
     } catch (error) {
       if (error instanceof DeferredCommandError) {
-        await settleOutboxClaim(db, outbox, options.now, (transaction) => deferOutboxCommand(transaction, outbox, error.until, options.now));
+        await settleOutboxClaim(db, outbox, options.now, (transaction) => deferOutboxCommand(transaction, outbox, error.until, options.now, error.response));
       } else {
-        const failed = await settleOutboxClaim(db, outbox, options.now, async (transaction) =>
-          await failOutboxCommand(transaction, await getOutboxCommand(transaction, outbox.id), error, options.now));
+        const failed = await settleOutboxFailure(db, outbox, error, options.now);
         if (failed) await handlers.afterOutboxFailure?.(failed, error);
       }
     }
@@ -544,6 +547,27 @@ export async function lockMessageClaim(db: AppDatabase, command: OutboxCommand<u
 
 function isRegistrationDelivery(command: { domain: string; commandType: string }): boolean {
   return command.domain === "neo-registration" && command.commandType === "whatsapp_send";
+}
+
+async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, error: unknown, time?: string) {
+  const rejected = isRegistrationDelivery(command) && error instanceof TemporaryRegistrationRejection;
+  // Retry only settlement under the original lease. A rejected send has no receipt to reconcile.
+  for (let backoff = 25; ; backoff = Math.min(500, backoff * 2)) {
+    try {
+      return await settleOutboxClaim(db, command, time, async tx => {
+        if (rejected) {
+          // The claim is locked. Release the marker and schedule the retry in one transaction.
+          await tx.execute("UPDATE outbox_commands SET response_json = NULL WHERE id = $1", [command.id]);
+        }
+        return await failOutboxCommand(tx, await getOutboxCommand(tx, command.id), error, time);
+      });
+    } catch (failure) {
+      if (!rejected || !isRetryablePostgresError(failure)) throw failure;
+      const remaining = Date.parse(command.leaseExpiresAt ?? "") - Date.now();
+      if (!(remaining > 0)) throw failure;
+      await delay(Math.min(backoff, remaining));
+    }
+  }
 }
 
 async function settleOutboxClaim<T>(
@@ -581,11 +605,10 @@ async function runScheduledOutbox(
       const now = clock();
       if (!await renewScheduledClaim(transaction, command, now)) return;
       if (error instanceof DeferredCommandError) {
-        await deferOutboxCommand(transaction, command, error.until, now);
+        await deferOutboxCommand(transaction, command, error.until, now, error.response);
         return;
       }
-      const code = (error as { code?: string } | null)?.code;
-      const retryable = isTransient(error) || ["40001", "40P01", "55P03"].includes(code ?? "");
+      const retryable = isTransient(error) || isRetryablePostgresError(error);
       const failure = retryable ? new TransientProviderError("Scheduled work needs a retry.") : new Error("Scheduled work failed.");
       const failed = await failOutboxCommand(transaction, command, failure, now);
       await handler.recordFailure(transaction, failed, now);
@@ -870,6 +893,11 @@ function canonicalValue(value: unknown): unknown {
     .sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => [key, canonicalValue(item)]));
 }
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
+export function isRetryablePostgresError(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  return code === "40001" || code === "40P01" || code === "55P03";
+}
+
 function isTransient(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
