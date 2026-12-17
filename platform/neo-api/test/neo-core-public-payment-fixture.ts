@@ -14,7 +14,7 @@ import type { Observability } from "../src/shared/observability";
 import type { RuntimeEnv } from "../src/shared/env";
 
 const sessionSecret = "synthetic-public-payment-session-secret";
-const sandboxSecret = "sk_test_synthetic_public_payment_fixture";
+export const programmeSandboxSecret = "sk_test_synthetic_public_payment_fixture";
 export const sandboxUrl = "https://checkout.paystack.com/synthetic-programme-checkout";
 
 export async function seedPublicProgrammePayment(db: AppDatabase) {
@@ -60,7 +60,7 @@ export function publicProgrammePaymentServer(db: AppDatabase, env: Partial<Runti
     APP_ENV: "test", APP_URL: "http://127.0.0.1", AUTH_SESSION_SECRET: sessionSecret, PROCESS_ROLE: "web",
     RUN_LIVE_INTEGRATION_TESTS: false, MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true,
     MOCK_LOGISTICS_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
-    PAYSTACK_SECRET_KEY: sandboxSecret, ...env,
+    PAYSTACK_SECRET_KEY: programmeSandboxSecret, ...env,
   } });
 }
 
@@ -73,7 +73,7 @@ export function mockProgrammePaystack(onInitialize: (details: {
     if (url.origin === localOrigin) return await localFetch(input, init);
     assert.equal(url.href, "https://api.paystack.co/transaction/initialize");
     assert.equal(init?.method, "POST");
-    assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${sandboxSecret}`);
+    assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${programmeSandboxSecret}`);
     const details = JSON.parse(String(init.body));
     onInitialize(details);
     return Response.json({ status: true, data: { reference: details.reference, authorization_url: sandboxUrl } });
@@ -85,5 +85,5 @@ export function signedProgrammeCapture(intent: { id: string; provider_reference:
     id, reference: intent.provider_reference, status: "success", amount: intent.amount_minor_units, currency: intent.currency,
     paid_at: new Date().toISOString(), metadata: { orderId: intent.id, orderNumber: intent.provider_reference },
   } });
-  return { body, signature: createHmac("sha512", sandboxSecret).update(body).digest("hex") };
+  return { body, signature: createHmac("sha512", programmeSandboxSecret).update(body).digest("hex") };
 }

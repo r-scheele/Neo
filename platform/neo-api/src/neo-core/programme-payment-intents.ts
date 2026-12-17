@@ -5,7 +5,7 @@ import { isCurrency } from "../shared/domain";
 import { createPaystackPaymentProvider, type PaymentAdjustmentWebhookEvent, type PaymentProvider } from "../shared/payments";
 import type { NeoApplicationDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
-import { netPaymentForSlot, PROGRAMME_PAYMENT_EVENT_TOTALS_SQL, readPaymentSlotBalances } from "./programme-payment-balances";
+import { hasUnlinkedPaymentEvidence, netPaymentForSlot, PROGRAMME_PAYMENT_EVENT_TOTALS_SQL, readPaymentSlotBalances } from "./programme-payment-balances";
 import { reconcileNeoProgrammePaymentEvidence, withProgrammePaymentCollectionLock } from "./programme-runtime";
 import { resolveNeoPublicAccessToken, type NeoPublicAccessTokenRecord } from "./public-access";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
@@ -221,17 +221,6 @@ async function authorizeProgrammePayment(
     if (!(error instanceof NeoTenantIsolationError) || error.code !== "forbidden") throw error;
     return await resolveNeoCoreTenantContext(db, { workspaceId, actorUserId, permission, scope: { type: "application", ref: definitionId } });
   }
-}
-
-function hasUnlinkedPaymentEvidence(db: AppDatabase, scope: string[]) {
-  return db.queryOne(
-    `SELECT 1 FROM neo_programme_payment_events event
-     WHERE event.workspace_id = $1 AND event.instance_id = $2 AND event.submission_id = $3
-       AND event.status IN ('verified', 'refunded') AND event.amount_minor_units > 0
-       AND NOT EXISTS (SELECT 1 FROM neo_programme_payment_receipts receipt WHERE receipt.allocated_event_id = event.id)
-       AND NOT EXISTS (SELECT 1 FROM neo_programme_payment_refund_allocations refund WHERE refund.allocation_event_id = event.id)
-     LIMIT 1`, scope,
-  );
 }
 
 function resolvePublicPaymentGrant(

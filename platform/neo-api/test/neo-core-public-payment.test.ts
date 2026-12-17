@@ -287,3 +287,62 @@ test("a spent checkout grant keeps status and can recover only its reservation",
     await db.close();
   }
 });
+
+test("payment status and checkout use the registration catalog, timezone and English fallback", async (t) => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const { applicant, actor, programme } = await seedPublicProgrammePayment(db);
+  const placed = await applicant(1, true);
+  const due = "2026-01-01T02:00:00.000Z";
+  await db.execute("UPDATE neo_programme_submissions SET first_submitted_at = $1 WHERE id = $2", [due, placed.submissionId]);
+  const locale = "ar-EG";
+  const timeZone = "America/New_York";
+  const server = publicProgrammePaymentServer(db, { NEO_PUBLIC_REGISTRATION_COPY: JSON.stringify({
+    locale, timeZone, dir: "rtl", messages: {
+      "ui.programmePayments": "رسوم <البرنامج>",
+      "ui.outstandingBalance": "الرصيد المتبقي",
+      "ui.paymentDue": "موعد الدفع {date}",
+      "ui.startCheckout": "ابدأ الدفع",
+      "ui.continueCheckout": "تابع الدفع",
+      "ui.openSandbox": "افتح صفحة الدفع",
+      "ui.checkoutUnavailable": "الدفع غير متاح",
+      [`data.${actor.workspaceId}.${programme.instanceId}.payment.tuition.instalment.first`]: "القسط الأول",
+    },
+  }) });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    t.mock.method(globalThis, "fetch", mockProgrammePaystack(() => {}, origin));
+    const resume = await fetch(origin + placed.resume(), { redirect: "manual" });
+    const headers = { cookie: resume.headers.get("set-cookie")!.split(";")[0]! };
+    const status = async () => (await fetch(origin + placed.path, { headers })).text();
+    const initial = await status();
+    assert.match(initial, /lang="ar-EG" dir="rtl"/);
+    assert.match(initial, /رسوم &lt;البرنامج&gt;/);
+    assert.match(initial, /<legend>القسط الأول<\/legend>/);
+    assert.match(initial, /<span lang="en" dir="ltr">Refunds<\/span>/);
+    assert.match(initial, /الرصيد المتبقي<\/dt><dd>NGN ١٥٠٬٠٠٠٫٠٠/);
+    const localDate = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short", timeZone }).format(new Date(due));
+    assert.ok(initial.includes(`موعد الدفع <bdi>${localDate}</bdi>`));
+    assert.match(initial, /<button>ابدأ الدفع<\/button>/);
+    const checkout = () => fetch(origin + placed.path + "/checkout", { method: "POST", headers, body: checkoutFields(initial) });
+    const success = await checkout();
+    assert.equal(success.status, 200);
+    const html = await success.text();
+    assert.match(html, /<h1 lang="en" dir="ltr">Sandbox checkout<\/h1>/);
+    assert.match(html, /افتح صفحة الدفع/);
+    assert.match(html, /<span lang="en" dir="ltr">Back to registration status<\/span>/);
+    assert.match(await status(), /<button>تابع الدفع<\/button>/);
+    await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: placed.submissionId, to: "withdrawn" });
+    const error = await checkout();
+    assert.equal(error.status, 409);
+    const message = await error.text();
+    assert.match(message, /<h1>الدفع غير متاح<\/h1>/);
+    assert.match(message, /role="alert"><span lang="en" dir="ltr">Return to your registration status/);
+  } finally {
+    server.closeAllConnections();
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
+  }
+});

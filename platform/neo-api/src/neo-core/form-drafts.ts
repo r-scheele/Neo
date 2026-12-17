@@ -2,14 +2,18 @@ import { createHash } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
-import { lookupNeoFormDocuments, refreshNeoMissingDocumentReminders } from "./document-collection";
+import {
+  lookupNeoFormDocuments, openPublicRegistrationDocumentRequest, refreshNeoMissingDocumentReminders, uploadNeoRegistrationDocument,
+  type NeoDocumentInspection, type PublicNeoDocumentUpload,
+} from "./document-collection";
+import type { UploadStorage } from "../shared/uploads";
 import { projectNeoForm, validateNeoFormAnswers, type NeoVerifiedFormUpload } from "./form-validation";
 import {
   commitPreparedProgrammeForm, createProgrammeSubmission, createPublicProgrammeApplication, NEO_PROGRAMME_LIFECYCLE_ACTIONS,
   type NeoProgrammeInstanceStatus, type NeoProgrammeSubmissionStatus,
 } from "./programme-runtime";
 import { insertNeoCoreAuditLog, recordNeoWorkspaceAuditEvent } from "./workspace-audit";
-import { resolveNeoPublicAccessToken, startWithNeoPublicProgrammeAccess, submitWithNeoPublicFormAccess } from "./public-access";
+import { resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess, startWithNeoPublicProgrammeAccess, submitWithNeoPublicFormAccess } from "./public-access";
 import { resolveNeoCoreTenantContext } from "./tenant-isolation";
 
 type Programme = { workspaceId: string; instanceId: string };
@@ -53,9 +57,9 @@ export async function createNeoFormDraft(db: AppDatabase, actorUserId: string, i
 }
 
 export async function createPublicNeoFormDraft(db: AppDatabase, input: Programme & {
-  pageKey: string; formKey: string; token: string; operationKey: string; secret: string;
+  pageKey: string; formKey: string; token: string; operationKey: string; secret: string; whatsappOriginEventId?: string;
 }) {
-  return await startWithNeoPublicProgrammeAccess(db, input, async (tx) => {
+  return await startWithNeoPublicProgrammeAccess(db, input, async (tx, mayUpload) => {
     const instance = await lockOpenInstance(tx, input);
     const form = await loadPublicRegistrationForm(tx, input, instance.version_id);
     const submission = await createPublicProgrammeApplication(tx, {
@@ -65,6 +69,9 @@ export async function createPublicNeoFormDraft(db: AppDatabase, input: Programme
       "INSERT INTO neo_form_drafts (workspace_id, instance_id, submission_id, form_key) VALUES ($1,$2,$3,$4)",
       [input.workspaceId, input.instanceId, submission.id, form.formKey],
     );
+    if (mayUpload && form.sections.some(({ repeatable, fields }) => !repeatable && fields.some(({ type }) => type === "file_upload"))) {
+      await openPublicRegistrationDocumentRequest(tx, { ...input, submissionId: submission.id });
+    }
     return { submissionId: submission.id };
   });
 }
@@ -117,15 +124,13 @@ export async function recoverNeoFormDraft(
   db: AppDatabase, input: DraftRef & { token: string },
 ) {
   return await db.transaction(async (tx) => {
-    await resolveNeoPublicAccessToken(tx, {
-      token: input.token, workspaceId: input.workspaceId, scopeType: "submission", scopeRef: input.submissionId,
-      requiredCapability: "form.submit", lockForRead: true,
-    });
+    const replacement = await resolveNeoRegistrationFormAccess(tx, input);
     const draft = await readBoundDraft(tx, input);
     if (draft.status !== "draft" && draft.status !== "changes_requested") throw unavailable();
     const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
     const form = projectNeoForm(compiled.definition, draft.form_key);
     return {
+      ...(replacement && { replacement }),
       versionId: draft.version_id, revision: draft.revision, status: draft.status, form,
       answers: unpackSections(form, JSON.parse(draft.answers_json) as Record<string, unknown>),
     };
@@ -164,6 +169,35 @@ export async function savePublicNeoFormDraft(db: AppDatabase, input: DraftUpdate
       metadata: { formKey: draft.form_key, previousRevision: draft.revision, revision: saved.revision },
     });
     return saved;
+  });
+}
+
+export function uploadPublicNeoFormDocument(
+  db: AppDatabase, input: DraftRef & PublicNeoDocumentUpload & { requestId: string; formToken: string },
+  services: { storage: UploadStorage; inspect: NeoDocumentInspection },
+) {
+  return uploadNeoRegistrationDocument(db, input, services, async (tx, documentId) => {
+    const draft = await readBoundDraft(tx, input);
+    const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
+    const form = projectNeoForm(compiled.definition, draft.form_key);
+    const answers = unpackSections(form, JSON.parse(draft.answers_json));
+    const uploads = await verifiedFormUploads(tx, input);
+    for (const section of form.sections) {
+      if (section.repeatable) continue;
+      const row = answers[section.key] as Record<string, unknown>;
+      for (const field of section.fields.filter(({ type }) => type === "file_upload")) {
+        const previous = row[field.key];
+        if (field.key === input.fieldKey) row[field.key] = documentId;
+        else if (typeof previous === "string" && !uploads.has(previous)) delete row[field.key];
+      }
+    }
+    const saved = await saveFormRevision(tx, { ...input, expectedRevision: draft.revision, answers }, draft, async () => uploads);
+    await recordNeoWorkspaceAuditEvent(tx, {
+      workspaceId: input.workspaceId, actor: { type: "public_token" },
+      action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.submissionUpdated,
+      subjectType: "neo_programme_submission", subjectId: input.submissionId,
+      metadata: { formKey: draft.form_key, previousRevision: draft.revision, revision: saved.revision },
+    });
   });
 }
 
@@ -219,7 +253,9 @@ export async function submitNeoFormDraft(db: AppDatabase, actorUserId: string, i
   });
 }
 
-export async function submitPublicNeoFormDraft(db: AppDatabase, input: DraftSubmission & { token: string }, lookupUploads?: NeoFormUploadLookup) {
+export async function submitPublicNeoFormDraft(
+  db: AppDatabase, input: DraftSubmission & { token: string; allowReplacement?: boolean }, lookupUploads?: NeoFormUploadLookup,
+) {
   if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1 || input.expectedRevision > 2_147_483_647) {
     throw new NeoFormDraftError("invalid_input", "A valid draft revision is required.");
   }
