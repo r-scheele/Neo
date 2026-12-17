@@ -261,7 +261,8 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
          )
          UPDATE outbox_commands command SET status = 'processing',
            attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
-           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message') THEN $7 ELSE $3 END,
+           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message')
+             OR (command.domain = 'neo-registration' AND command.command_type = 'whatsapp_send') THEN $7 ELSE $3 END,
            lease_expires_at = $4, error_type = NULL, error_message = NULL, updated_at = $5
          FROM candidate WHERE command.id = candidate.id
            AND ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
@@ -302,7 +303,8 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
       `UPDATE outbox_commands SET status = 'processing', attempts = attempts + $7, lease_owner = $1, lease_expires_at = $2,
        error_type = NULL, error_message = NULL, updated_at = $3
        WHERE id = $4 AND ((status IN ('pending', 'retry') AND next_attempt_at <= $5) OR (status = 'processing' AND lease_expires_at <= $6))`,
-      [scheduled || row.command_type === NEO_APPLICATION_MESSAGE ? fencedLeaseOwner : workerId,
+      [scheduled || row.command_type === NEO_APPLICATION_MESSAGE
+        || isRegistrationDelivery({ domain: row.domain, commandType: row.command_type }) ? fencedLeaseOwner : workerId,
         leaseExpiresAt, now, row.id, now, now, expiredFinalClaim ? 0 : 1],
     );
     if (Number(result.changes) !== 1) return undefined;
@@ -503,9 +505,20 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
         stage: "provider",
       });
       const result = await handlers.outbox(outbox);
-      options.afterHandler?.("outbox", outbox.id);
-      await settleOutboxClaim(db, outbox, options.now, (transaction) =>
-        completeOutboxCommand(transaction, outbox.id, { ...(result ?? {}), now: options.now }));
+      try {
+        options.afterHandler?.("outbox", outbox.id);
+        await settleOutboxClaim(db, outbox, options.now, (transaction) =>
+          completeOutboxCommand(transaction, outbox.id, { ...(result ?? {}), now: options.now }));
+      } catch (error) {
+        if (isRegistrationDelivery(outbox) && result?.providerReference
+          && typeof result.response === "object" && result.response !== null
+          && "accepted" in result.response && result.response.accepted === true) {
+          throw new AmbiguousProviderError(
+            "WhatsApp registration was accepted but local completion failed.", result.providerReference, result.response,
+          );
+        }
+        throw error;
+      }
     } catch (error) {
       if (error instanceof DeferredCommandError) {
         await settleOutboxClaim(db, outbox, options.now, (transaction) => deferOutboxCommand(transaction, outbox, error.until, options.now));
@@ -519,10 +532,14 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   return { inbox: inbox ? await getInboxEvent(db, inbox.id) : undefined, outbox: outbox ? await getOutboxCommand(db, outbox.id) : undefined };
 }
 
+function isRegistrationDelivery(command: { domain: string; commandType: string }): boolean {
+  return command.domain === "neo-registration" && command.commandType === "whatsapp_send";
+}
+
 async function settleOutboxClaim<T>(
   db: AppDatabase, command: OutboxCommand, time: string | undefined, settle: (db: AppDatabase) => Promise<T>,
 ): Promise<T | undefined> {
-  if (command.commandType !== NEO_APPLICATION_MESSAGE) return await settle(db);
+  if (command.commandType !== NEO_APPLICATION_MESSAGE && !isRegistrationDelivery(command)) return await settle(db);
   return await db.transaction(async (transaction) => {
     const now = time ?? new Date().toISOString();
     const live = await transaction.queryOne(
@@ -610,6 +627,9 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
     if (before.commandType === "payment_refund") throw new Error("Payment refunds require signed provider evidence before replay.");
     if (before.commandType === NEO_APPLICATION_MESSAGE) throw new Error("Programme messages require verified provider evidence before reconciliation.");
     if (before.commandType === NEO_SCHEDULED_COMMAND) throw new Error("Scheduled actions cannot be replayed through the generic outbox.");
+    if (isRegistrationDelivery(before) && (before.status === "reconciling" || before.response)) {
+      throw new Error("WhatsApp registration delivery requires verified provider evidence and cannot be replayed.");
+    }
     if (!["dead_letter", "reconciling"].includes(before.status)) throw new Error("Only dead-letter or reconciling outbox commands can be replayed.");
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',

@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
+import { NEO_REGISTRATION_DOMAIN, registrationAcceptanceReceipts, sanitizeNeoRegistrationInbound } from "../../../../whatsapp/neo-registration/src/registration";
+
 import type { AuditActor } from "./audit";
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "../commerce/commerce-conversation-domain";
@@ -35,7 +37,7 @@ import {
 import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn } from "./platform/domain-module";
 import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
 import { ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, redactSensitiveIdentityEvent } from "./whatsapp-provider";
+import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppAcceptanceReceipts, metaWhatsAppChannelAddress, redactSensitiveIdentityEvent } from "./whatsapp-provider";
 import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-conversation-contracts";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
 import { resolveWhatsAppNumberRoute } from "./whatsapp-routing";
@@ -232,8 +234,8 @@ async function enqueueWhatsAppFlowFailureFallback(
   const fallback = command.payload.failureFallback;
   if (!(error instanceof ProviderResponseError)
     || command.status !== "dead_letter"
-    || command.payload.message.interactive?.type !== "flow"
-    || !fallback) return;
+    || !fallback
+    || command.payload.message?.interactive?.type !== "flow") return;
   const queuedMessage = command.payload.chatSessionId
     ? { chat_session_id: command.payload.chatSessionId }
     : await db.queryOne<{ chat_session_id: string }>(
@@ -355,43 +357,51 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: {
   traceId?: string;
   now?: string;
   closedBeta?: ClosedBetaPolicy;
+  registrationProgrammes?: Parameters<typeof sanitizeNeoRegistrationInbound>[1];
   prepareSensitiveEvent?: (event: WhatsAppInboundWebhookEvent) => Promise<WhatsAppInboundWebhookEvent>;
   channelRoutes?: ChannelRouteDirectory;
   environment?: AppEnv;
 }) {
   if (!input.provider.verifyWebhookSignature(input.rawBody, input.signature)) throw new WebhookReceiptError(401, "Invalid WhatsApp webhook signature.");
-  if (input.provider.name === "meta" && isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
-    const statusRoute = input.channelRoutes
-      ? resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, { channelAddress: metaWhatsAppChannelAddress(input.rawBody) })
-      : undefined;
-    const eventId = `status:${sha256(input.rawBody)}`;
-    return await receiveInboxEvent(db, {
-      tenantId: statusRoute?.tenantId,
-      domain: statusRoute?.domain,
-      eventContractVersion: statusRoute?.eventContractVersion,
-      provider: input.provider.name,
-      eventType: "whatsapp_status",
-      providerEventId: eventId,
-      conversationKey: statusRoute ? `${statusRoute.routeId}:status` : "meta:status",
-      payload: { ignored: true, kind: "non_message_waba_update", ...(statusRoute ? { channelRoute: statusRoute } : {}) },
-      payloadHashSource: input.rawBody,
-      traceId: input.traceId,
-      now: input.now,
-    });
+  if (input.provider.name === "meta") {
+    const statusEvent = await receiveRegistrationReceipts(db, input);
+    if (isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
+      if (statusEvent) return statusEvent;
+      const statusRoute = input.channelRoutes
+        ? resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, { channelAddress: metaWhatsAppChannelAddress(input.rawBody) })
+        : undefined;
+      return await receiveInboxEvent(db, {
+        tenantId: statusRoute?.tenantId,
+        domain: statusRoute?.domain,
+        eventContractVersion: statusRoute?.eventContractVersion,
+        provider: input.provider.name,
+        eventType: "whatsapp_status",
+        providerEventId: `status:${sha256(input.rawBody)}`,
+        conversationKey: statusRoute ? `${statusRoute.routeId}:status` : "meta:status",
+        payload: { ignored: true, kind: "non_message_waba_update", ...(statusRoute ? { channelRoute: statusRoute } : {}) },
+        payloadHashSource: input.rawBody,
+        traceId: input.traceId,
+        now: input.now,
+      });
+    }
   }
   let event: WhatsAppInboundWebhookEvent;
+  let route: ChannelRoute | undefined;
   try {
     event = input.provider.parseInboundWebhook(input.rawBody);
-    if (input.prepareSensitiveEvent) event = await input.prepareSensitiveEvent(event);
-    event = redactSensitiveIdentityEvent(event);
+    if (input.channelRoutes) route = resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, event);
+    if (route?.domain === NEO_REGISTRATION_DOMAIN) {
+      event = sanitizeNeoRegistrationInbound({ ...event, channelRoute: route }, input.registrationProgrammes ?? []);
+    } else {
+      if (input.prepareSensitiveEvent) event = await input.prepareSensitiveEvent(event);
+      event = redactSensitiveIdentityEvent(event);
+      if (route) event = { ...event, channelRoute: route };
+      event = prepareClosedBetaInbound(input.closedBeta, event);
+    }
   } catch (error) {
+    if (error instanceof WebhookReceiptError) throw error;
     throw new WebhookReceiptError(400, safeMalformedMessage(error, "Malformed signed WhatsApp event."));
   }
-  const route = input.channelRoutes
-    ? resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, event)
-    : undefined;
-  if (route) event = { ...event, channelRoute: route };
-  event = prepareClosedBetaInbound(input.closedBeta, event);
   return await receiveInboxEvent(db, {
     tenantId: route?.tenantId,
     domain: route?.domain,
@@ -407,6 +417,55 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: {
     traceId: input.traceId,
     now: input.now,
   });
+}
+
+async function receiveRegistrationReceipts(db: AppDatabase, input: {
+  channelRoutes?: ChannelRouteDirectory;
+  provider: WhatsAppProvider;
+  rawBody: string;
+  environment?: AppEnv;
+  traceId?: string;
+  now?: string;
+}) {
+  if (!input.channelRoutes) return;
+  const byRoute = new Map<ChannelRoute, ReturnType<typeof metaWhatsAppAcceptanceReceipts>>();
+  for (const receipt of metaWhatsAppAcceptanceReceipts(input.rawBody)) {
+    let route: ChannelRoute;
+    try {
+      route = resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, { channelAddress: receipt.address });
+    } catch {
+      // An unconfigured receiving address must not suppress another route's receipts.
+      continue;
+    }
+    if (route.domain !== NEO_REGISTRATION_DOMAIN || route.accountId !== receipt.address.businessAccountId
+      || route.addressId !== receipt.address.phoneNumberId) continue;
+    const receipts = byRoute.get(route) ?? [];
+    receipts.push(receipt);
+    byRoute.set(route, receipts);
+  }
+
+  if (!byRoute.size) return;
+  const envelopeId = `status:${sha256(input.rawBody)}`;
+  let first;
+  for (const [route, candidates] of byRoute) {
+    const receipts = registrationAcceptanceReceipts(candidates);
+    if (!receipts.length) continue;
+    const received = await receiveInboxEvent(db, {
+      tenantId: route.tenantId,
+      domain: route.domain,
+      eventContractVersion: route.eventContractVersion,
+      provider: input.provider.name,
+      eventType: "whatsapp_status",
+      providerEventId: `${envelopeId}:${route.routeId}`,
+      conversationKey: `${route.routeId}:status`,
+      payload: { channelRoute: route, receipts },
+      payloadHashSource: input.rawBody,
+      traceId: input.traceId,
+      now: input.now,
+    });
+    first ??= received;
+  }
+  return first;
 }
 
 function resolveInboundRoute(
