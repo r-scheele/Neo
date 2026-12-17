@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { isAbsolute } from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "../shared/db";
@@ -5,13 +7,14 @@ import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, com
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
-import { queueSnapshot, runDurableWorkerOnce } from "../shared/durable-queue";
+import { queueSnapshot, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
+import { buildNeoBookingOutboxHandler, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
 import { neoApplicationMessagingQueue } from "../neo-core/application-messaging";
-import { purgeExpiredNeoDocuments } from "../neo-core/document-collection";
+import { purgeExpiredNeoDocuments, type NeoDocumentInspection } from "../neo-core/document-collection";
 import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../neo-core/programme-message-sources";
 import { randomUUID } from "node:crypto";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
@@ -82,12 +85,13 @@ const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const REGISTRATION_RATE_LIMIT = { max: 60, name: "registration", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; bookingHandoff?: Parameters<typeof buildNeoBookingOutboxHandler>[0]; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
   const env = input.env ?? readEnv();
   const whatsappChannelRoutes = whatsappRouteDirectoryFromEnv(env);
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
+  const inspectNeoDocument = input.inspectNeoDocument ?? configuredDocumentScanner(env.NEO_DOCUMENT_SCANNER_PATH);
   const rawUploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
   const identityProvider = input.identityProvider ?? createIdentityProviderFromEnv(env);
   const rawNinVerificationProvider = input.ninVerificationProvider ?? createNinVerificationProviderFromEnv(env);
@@ -240,9 +244,17 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappProvidersByRouteId,
     homesMobileAuth: { env, route: homesRoute },
   });
-  const scheduledOutbox = buildNeoScheduledOutboxHandler({
+  const programmeOutbox = buildNeoScheduledOutboxHandler({
     closeProgramme: closeNeoProgrammeFromScheduledAction, handoff: handoffNeoScheduledMessage,
   });
+  const bookingOutbox = buildNeoBookingOutboxHandler(input.bookingHandoff);
+  const scheduledHandler = (command: Parameters<ScheduledOutboxHandler["execute"]>[1]) =>
+    command.commandContractVersion === NEO_BOOKING_COMMAND_CONTRACT ? bookingOutbox : programmeOutbox;
+  const scheduledOutbox: ScheduledOutboxHandler = {
+    lockScope: (db, command) => scheduledHandler(command).lockScope(db, command),
+    execute: (db, command, now) => scheduledHandler(command).execute(db, command, now),
+    recordFailure: (db, command, now) => scheduledHandler(command).recordFailure(db, command, now),
+  };
   let workerRunning = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
@@ -649,6 +661,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         cookie: headerValue(request.headers.cookie),
         contentType,
         uploadStorage,
+        inspectNeoDocument,
         identityProvider,
         payoutProvider,
         paymentProvider,
@@ -683,6 +696,22 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   }) as typeof server.close;
 
   return server;
+}
+
+function configuredDocumentScanner(executable?: string): NeoDocumentInspection | undefined {
+  if (!executable || !isAbsolute(executable)) return undefined;
+  return ({ data }) => new Promise((resolve, reject) => {
+    const child = execFile(executable, [], { timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 1024, env: {} }, (error, stdout) => {
+      const verdict = stdout.trim();
+      if (error || (verdict !== "accepted" && verdict !== "rejected")) {
+        reject(new Error("Document inspection is unavailable."));
+      } else {
+        resolve(verdict);
+      }
+    });
+    child.stdin?.on("error", reject);
+    child.stdin?.end(data);
+  });
 }
 
 function requestHostname(request: IncomingMessage): string {
