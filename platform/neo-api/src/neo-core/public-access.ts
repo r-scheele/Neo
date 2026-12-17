@@ -171,6 +171,7 @@ type PublicTokenLookup = {
 export async function resolveNeoPublicAccessToken(db: AppDatabase, input: PublicTokenLookup & {
   consume?: boolean;
   lockForRead?: boolean;
+  allowExhausted?: boolean;
   rateLimit?: { bucketKey: string; rule: RateLimitRule };
   now?: string;
 }): Promise<NeoPublicAccessTokenRecord> {
@@ -193,7 +194,7 @@ export async function resolveNeoPublicAccessToken(db: AppDatabase, input: Public
   return await db.transaction(async (transaction) => {
     const lock = input.consume ? " FOR UPDATE" : input.lockForRead === true ? " FOR SHARE" : "";
     const row = await readPublicToken(transaction, input, hash, now, lock);
-    assertPublicTokenHasUses(row);
+    if (input.consume || !input.allowExhausted) assertPublicTokenHasUses(row);
     if (input.consume) await consumePublicTokenUse(transaction, row, now);
     return mapTokenRow(row);
   });

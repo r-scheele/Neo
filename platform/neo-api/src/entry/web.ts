@@ -197,6 +197,7 @@ type WebRequestContext = {
   identityProvider?: IdentityProvider;
   payoutProvider?: PayoutProvider;
   paymentProvider?: import("../shared/payments").PaymentProvider;
+  programmeSandboxPayments?: import("../shared/payments").PaymentProvider;
   logisticsProvider?: LogisticsProvider;
   whatsappProvider?: WhatsAppProvider;
   sellerCatalogImportProvider?: SellerCatalogImportProvider;
@@ -441,7 +442,7 @@ export async function webResponseForRequest(
   const textBody = bodyText(rawBody);
   if (registration) {
     return await neoPublicRegistrationResponse(db, env, method, parts, url.searchParams, {
-      body: textBody, cookie: request?.cookie, contentType: request?.contentType,
+      body: textBody, cookie: request?.cookie, contentType: request?.contentType, programmeSandboxPayments: request?.programmeSandboxPayments,
     });
   }
   const brandHosts = neoBrandHostnames(env);

@@ -1,0 +1,289 @@
+import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import test from "node:test";
+
+import { readPublicNeoProgrammePayments } from "../src/neo-core/programme-payment-intents";
+import { issueNeoPublicAccessToken, resolveNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
+import { transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
+import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { mockProgrammePaystack, publicProgrammePaymentServer, sandboxUrl, seedPublicProgrammePayment, signedProgrammeCapture } from "./neo-core-public-payment-fixture";
+
+function checkoutFields(html: string, index = 0) {
+  const form = [...html.matchAll(/<form method="post" action="[^"]+\/checkout">([\s\S]*?)<\/form>/g)][index]?.[1];
+  assert.ok(form, "expected a checkout form");
+  return new URLSearchParams([...form.matchAll(/name="([^"]+)" value="([^"]*)"/g)].map(([, key, value]) => [key!, value!]));
+}
+
+function checkoutWithProof(cookie: string, path: string, fields: URLSearchParams) {
+  const credential = cookie.slice(cookie.indexOf("=") + 1);
+  const form = new URLSearchParams(fields);
+  form.set("csrf", createHmac("sha256", "synthetic-public-payment-session-secret").update(JSON.stringify([
+    "neo-portal-csrf", path, JSON.stringify([credential, form.get("rule"), form.get("instalment"), form.get("checkout")]),
+  ])).digest("base64url"));
+  return form;
+}
+
+test("bound public checkout verifies payment evidence and denies invalid actions on the real HTTP route", async (t) => {
+  const db = openTestDatabase();
+  const server = publicProgrammePaymentServer(db);
+  try {
+    await runMigrations(db);
+    const { applicant, actor, other, expiresAt } = await seedPublicProgrammePayment(db);
+    const placed = await applicant(1, true);
+    const unplaced = await applicant(2, false);
+    await assert.rejects(unplaced.submitDraft(), /capacity is full/i);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    let providerCalls = 0;
+    t.mock.method(globalThis, "fetch", mockProgrammePaystack((details) => {
+      providerCalls += 1;
+      assert.equal(details.amount, 5_000_000);
+      assert.equal(details.currency, "NGN");
+      assert.equal(details.metadata.orderNumber, details.reference);
+      assert.equal(details.reference, `neo-reg-${details.metadata.orderId}`);
+    }, origin));
+    const request = (path: string, cookie?: string, body?: URLSearchParams) =>
+      fetch(origin + path, { redirect: "manual", headers: cookie ? { cookie } : undefined, body, method: body ? "POST" : "GET" });
+    async function cookieFor(resume: string) {
+      const response = await request(resume);
+      assert.equal(response.status, 303);
+      return response.headers.get("set-cookie")!.split(";")[0]!;
+    }
+
+    const placedCookie = await cookieFor(placed.resume());
+    const initial = await (await request(placed.path, placedCookie)).text();
+    const fresh = await (await request(placed.path, placedCookie)).text();
+    assert.match(initial, /First instalment/);
+    assert.match(initial, /Outstanding balance<\/dt><dd>NGN 150,000\.00/);
+    assert.doesNotMatch(initial, /Tomi Ade|Ada Bello|provider_reference/);
+    const first = checkoutFields(initial);
+    assert.deepEqual(checkoutFields(fresh), first, "a refresh retains the operation and its proof");
+    const action = `${placed.path}/checkout`;
+    assert.equal((await request(action, placedCookie)).status, 404);
+    assert.equal((await request(action, placedCookie, new URLSearchParams({ checkout: first.get("checkout")! }))).status, 403);
+    const swapped = new URLSearchParams(first);
+    swapped.set("instalment", "second");
+    assert.equal((await request(action, placedCookie, swapped)).status, 403);
+    assert.equal((await request(placed.resume(placed.statusToken, placed.path.replace(placed.instanceId, other.id)))).status, 404);
+    assert.equal((await request(placed.resume(placed.statusToken, placed.path.replace(placed.workspaceId, "other-workspace")))).status, 404);
+    assert.equal((await request(unplaced.resume(placed.statusToken))).status, 404);
+    assert.equal((await request(placed.resume(placed.formToken))).status, 404);
+
+    const statusOnly = await issueNeoPublicAccessToken(db, {
+      ...actor, scopeType: "submission", scopeRef: placed.submissionId, capabilities: ["status.read_own"], expiresAt,
+    });
+    const readOnlyCookie = await cookieFor(placed.resume(statusOnly.token));
+    const readOnlyPage = await (await request(placed.path, readOnlyCookie)).text();
+    assert.match(readOnlyPage, /Outstanding balance<\/dt><dd>NGN 150,000\.00/);
+    assert.doesNotMatch(readOnlyPage, /sandbox checkout/i);
+    assert.equal((await request(action, readOnlyCookie, checkoutWithProof(readOnlyCookie, action, first))).status, 404);
+    const unplacedCookie = await cookieFor(unplaced.resume());
+    assert.doesNotMatch(await (await request(unplaced.path, unplacedCookie)).text(), /sandbox checkout|Outstanding balance/i);
+    const unavailableAction = `${unplaced.path}/checkout`;
+    assert.equal((await request(unavailableAction, unplacedCookie, checkoutWithProof(unplacedCookie, unavailableAction, first))).status, 409);
+    assert.equal(providerCalls, 0);
+    const falseClaim = new URLSearchParams(first);
+    falseClaim.set("paid", "true");
+    falseClaim.set("amount", "1");
+    falseClaim.set("currency", "USD");
+    falseClaim.set("submissionId", unplaced.submissionId);
+    const results = await Promise.all([request(action, placedCookie, first), request(action, placedCookie, falseClaim)]);
+    for (const result of results) {
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get("referrer-policy"), "no-referrer");
+      assert.match(await result.text(), new RegExp(sandboxUrl));
+    }
+    assert.equal(providerCalls, 1);
+    const intents = await db.query<{ id: string; provider_reference: string; amount_minor_units: number; currency: string; submission_id: string }>(
+      "SELECT id, provider_reference, amount_minor_units, currency, submission_id FROM neo_programme_payment_intents",
+    );
+    assert.equal(intents.length, 1);
+    const intent = intents[0]!;
+    assert.equal(intent.submission_id, placed.submissionId);
+    assert.deepEqual(await db.queryOne("SELECT actor_type, actor_user_id FROM neo_workspace_audit_events WHERE subject_id = $1", [intent.id]),
+      { actor_type: "public_token", actor_user_id: null });
+    const pending = await (await request(placed.path, placedCookie)).text();
+    assert.match(pending, /Verified payments<\/dt><dd>NGN 0\.00/);
+    assert.match(pending, /Continue sandbox checkout/);
+    assert.doesNotMatch(pending, /checkout\.paystack\.com|neo-reg-/);
+    assert.deepEqual(checkoutFields(pending), first);
+    const capture = signedProgrammeCapture(intent);
+    const postCapture = (signature: string) => fetch(origin + "/webhooks/neo-core/paystack", {
+      method: "POST", headers: { "x-paystack-signature": signature }, body: capture.body,
+    });
+    assert.equal((await postCapture("invalid")).status, 401);
+    assert.match(await (await request(placed.path, placedCookie)).text(), /NGN 150,000\.00/);
+    assert.deepEqual(await (await postCapture(capture.signature)).json(), { ok: true, duplicate: false });
+    assert.deepEqual(await (await postCapture(capture.signature)).json(), { ok: true, duplicate: true });
+    const paid = await (await request(placed.path, placedCookie)).text();
+    assert.match(paid, /Verified payments<\/dt><dd>NGN 50,000\.00/);
+    assert.match(paid, /Outstanding balance<\/dt><dd>NGN 100,000\.00/);
+    assert.match(await (await request(placed.path, readOnlyCookie)).text(), /NGN 100,000\.00/);
+    assert.equal((await request(action, placedCookie, first)).status, 303);
+    assert.equal(providerCalls, 1);
+    const second = checkoutFields(paid);
+    assert.equal(second.get("instalment"), "second");
+    assert.equal((await request(action, placedCookie, second)).status, 200);
+    await db.execute("UPDATE neo_programme_payment_intents SET created_at = $1, expires_at = $2 WHERE instalment_key = 'second'",
+      [new Date(Date.now() - 60_000).toISOString(), new Date(Date.now() - 30_000).toISOString()]);
+    const expired = await (await request(placed.path, placedCookie)).text();
+    assert.match(expired, /An earlier checkout still needs a payment update/);
+    assert.equal(checkoutFields(expired).get("instalment"), "third");
+    await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: placed.submissionId, to: "withdrawn" });
+    assert.equal((await request(action, placedCookie, second)).status, 409);
+    assert.doesNotMatch(await (await request(placed.path, placedCookie)).text(), /Start sandbox checkout|Continue sandbox checkout/);
+    assert.equal(providerCalls, 2);
+    await revokeNeoPublicAccessToken(db, { ...actor, tokenId: statusOnly.record.id });
+    assert.equal((await request(placed.path, readOnlyCookie)).status, 404);
+    await db.execute("UPDATE neo_public_access_tokens SET expires_at = created_at WHERE token_hash = $1",
+      [createHash("sha256").update(placed.statusToken).digest("hex")]);
+    assert.equal((await request(placed.path, placedCookie)).status, 404);
+  } finally {
+    server.closeAllConnections();
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
+  }
+});
+
+test("payment details stay readable when sandbox checkout is disabled", async () => {
+  const db = openTestDatabase();
+  const server = publicProgrammePaymentServer(db, { PAYSTACK_SECRET_KEY: "sk_live_synthetic_disabled" });
+  try {
+    await runMigrations(db);
+    const { applicant } = await seedPublicProgrammePayment(db);
+    const placed = await applicant(1, true);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const opened = await fetch(origin + placed.resume(), { redirect: "manual" });
+    assert.equal(opened.status, 303);
+    const cookie = opened.headers.get("set-cookie")!.split(";")[0]!;
+    const html = await (await fetch(origin + placed.path, { headers: { cookie } })).text();
+    assert.match(html, /Outstanding balance<\/dt><dd>NGN 150,000\.00/);
+    assert.doesNotMatch(html, /sandbox checkout/i);
+    assert.equal((await fetch(origin + placed.path + "/checkout", { method: "POST", headers: { cookie }, body: new URLSearchParams() })).status, 403);
+    assert.equal((await fetch(origin + "/webhooks/neo-core/paystack", { method: "POST", body: "{}" })).status, 404);
+    assert.equal((await readPublicNeoProgrammePayments(db, { ...placed, token: placed.statusToken }, false))?.outstanding, 15_000_000);
+  } finally {
+    server.closeAllConnections();
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
+  }
+});
+
+test("a spent checkout grant keeps status and can recover only its reservation", async (t) => {
+  const db = openTestDatabase();
+  const server = publicProgrammePaymentServer(db);
+  try {
+    await runMigrations(db);
+    const { applicant, actor, expiresAt } = await seedPublicProgrammePayment(db);
+    const placed = await applicant(1, true);
+    const other = await applicant(2, false);
+    const issueGrant = () => issueNeoPublicAccessToken(db, {
+      ...actor, scopeType: "submission", scopeRef: placed.submissionId,
+      capabilities: ["status.read_own", "payment.initiate"], maxUses: 1, expiresAt,
+    });
+    const grant = await issueGrant();
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const references: string[] = [];
+    let verifications = 0;
+    const paystack = mockProgrammePaystack(({ reference }) => {
+      references.push(reference);
+      if (references.length === 1) throw new Error("Synthetic initialization response lost");
+    }, origin);
+    const fetchWithRecovery: typeof fetch = async (input, init) => {
+      if (String(input) === `https://api.paystack.co/transaction/verify/${references[0]}`) {
+        verifications += 1;
+        return Response.json({ status: false }, { status: 404 });
+      }
+      return paystack(input, init);
+    };
+    t.mock.method(globalThis, "fetch", fetchWithRecovery);
+
+    const request = (path: string, cookie?: string, body?: URLSearchParams) =>
+      fetch(origin + path, { redirect: "manual", headers: cookie ? { cookie } : undefined, body, method: body ? "POST" : "GET" });
+    async function open(token: string) {
+      const resumed = await request(placed.resume(token));
+      assert.equal(resumed.status, 303);
+      return resumed.headers.get("set-cookie")!.split(";")[0]!;
+    }
+
+    const cookie = await open(grant.token);
+    const action = placed.path + "/checkout";
+    const initial = await (await request(placed.path, cookie)).text();
+    const first = checkoutFields(initial);
+    const second = checkoutFields(initial, 1);
+    assert.equal((await request(action, cookie, first)).status, 409);
+
+    const reservation = () => db.queryOne<{ id: string; provider_reference: string; status: string }>(
+      "SELECT id, provider_reference, status FROM neo_programme_payment_intents WHERE submission_id = $1", [placed.submissionId],
+    );
+    const reserved = await reservation();
+    assert.equal(reserved?.status, "review");
+    assert.equal(reserved?.provider_reference, references[0]);
+    const uses = () => db.queryOne("SELECT used_count FROM neo_public_access_tokens WHERE id = $1", [grant.record.id]);
+    assert.deepEqual(await uses(), { used_count: 1 });
+
+    const resumedCookie = await open(grant.token);
+    const resumed = await request(placed.path, resumedCookie);
+    assert.equal(resumed.status, 200);
+    const resumable = await resumed.text();
+    assert.match(resumable, /Outstanding balance<\/dt><dd>NGN 150,000\.00/);
+    assert.match(resumable, /Continue sandbox checkout/);
+    assert.doesNotMatch(resumable, /Start sandbox checkout/);
+    assert.deepEqual(checkoutFields(resumable), first);
+    assert.equal((await request(action, cookie, second)).status, 404, "a valid earlier form cannot start a second instalment");
+    const changed = new URLSearchParams(first);
+    changed.set("checkout", "public-checkout-" + "A".repeat(43));
+    assert.equal((await request(action, cookie, checkoutWithProof(cookie, action, changed))).status, 404);
+    const wrongAction = other.path + "/checkout";
+    assert.equal((await request(other.resume(grant.token))).status, 404);
+    assert.equal((await request(other.path, cookie)).status, 404);
+    assert.equal((await request(wrongAction, cookie, checkoutWithProof(cookie, wrongAction, first))).status, 404);
+
+    const otherGrant = await issueGrant();
+    const otherCookie = await open(otherGrant.token);
+    await resolveNeoPublicAccessToken(db, { token: otherGrant.token, requiredCapability: "payment.initiate", consume: true });
+    const otherStatus = await request(placed.path, otherCookie);
+    assert.equal(otherStatus.status, 200);
+    assert.doesNotMatch(await otherStatus.text(), /Continue sandbox checkout/);
+    assert.equal((await request(action, otherCookie, checkoutWithProof(otherCookie, action, first))).status, 404);
+    assert.equal(references.length, 1);
+    assert.equal(verifications, 0);
+
+    // Discard the recovered response as if the browser lost it after initialization.
+    const recovered = await request(action, resumedCookie, first);
+    assert.equal(recovered.status, 200);
+    await recovered.body?.cancel();
+    const replay = await request(action, cookie, first);
+    assert.equal(replay.status, 200);
+    assert.match(await replay.text(), new RegExp(sandboxUrl));
+    assert.deepEqual(references, [reserved?.provider_reference, reserved?.provider_reference]);
+    assert.equal(verifications, 1);
+    assert.deepEqual(await reservation(), { ...reserved, status: "pending" });
+    assert.deepEqual(await uses(), { used_count: 1 });
+    assert.deepEqual(await db.queryOne("SELECT COUNT(*) AS count FROM neo_programme_payment_intents"), { count: 1 });
+
+    await db.execute("UPDATE neo_public_access_tokens SET expires_at = created_at WHERE id = $1", [grant.record.id]);
+    for (const path of [placed.resume(grant.token), placed.path]) {
+      assert.equal((await request(path, cookie)).status, 404);
+    }
+    assert.equal((await request(action, cookie, first)).status, 404);
+    await db.execute("UPDATE neo_public_access_tokens SET expires_at = $1 WHERE id = $2", [expiresAt, grant.record.id]);
+    await revokeNeoPublicAccessToken(db, { ...actor, tokenId: grant.record.id });
+    for (const path of [placed.resume(grant.token), placed.path]) {
+      assert.equal((await request(path, cookie)).status, 404);
+    }
+    assert.equal((await request(action, cookie, first)).status, 404);
+    assert.equal(references.length, 2);
+  } finally {
+    server.closeAllConnections();
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
+  }
+});

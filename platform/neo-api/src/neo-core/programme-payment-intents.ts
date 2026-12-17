@@ -7,6 +7,7 @@ import type { NeoApplicationDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { netPaymentForSlot, PROGRAMME_PAYMENT_EVENT_TOTALS_SQL, readPaymentSlotBalances } from "./programme-payment-balances";
 import { reconcileNeoProgrammePaymentEvidence, withProgrammePaymentCollectionLock } from "./programme-runtime";
+import { resolveNeoPublicAccessToken, type NeoPublicAccessTokenRecord } from "./public-access";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
@@ -66,9 +67,9 @@ export class NeoProgrammePaymentError extends Error {
   }
 }
 
-type PaymentIdentity = {
-  actorUserId: string; workspaceId: string; instanceId: string; submissionId: string;
-};
+type PaymentScope = { workspaceId: string; instanceId: string; submissionId: string };
+type PaymentIdentity = PaymentScope & { actorUserId: string };
+type PublicPaymentIdentity = PaymentScope & { token: string };
 
 type IntentRow = {
   id: string; rule_key: string; instalment_key: string | null; provider: string; provider_reference: string;
@@ -78,11 +79,15 @@ type IntentRow = {
 type StoredIntent = IntentRow & { workspace_id: string; instance_id: string; submission_id: string; created_at: string };
 type ProgrammePaymentDisposition = "allocated" | "refund_review" | "reconcile_amount";
 
-type PaymentReservation = PaymentIdentity & {
-  ruleKey: string; instalmentKey?: string; operationKey: string; provider: PaymentProvider["name"]; now?: string;
-};
+type CheckoutSelection = { ruleKey: string; instalmentKey?: string; operationKey: string };
+type PaymentReservation = PaymentIdentity & CheckoutSelection & { provider: PaymentProvider["name"]; now?: string };
+type CheckoutReservation = (PaymentIdentity | PublicPaymentIdentity) & CheckoutSelection & { now?: string };
 
 export async function reserveNeoProgrammePayment(db: AppDatabase, input: PaymentReservation) {
+  return await reserveProgrammePayment(db, input);
+}
+
+async function reserveProgrammePayment(db: AppDatabase, input: CheckoutReservation & { provider: PaymentProvider["name"] }) {
   if (typeof input.operationKey !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(input.operationKey)) {
     throw new NeoProgrammePaymentError("invalid_input", "Supply a valid payment operation key.");
   }
@@ -92,8 +97,15 @@ export async function reserveNeoProgrammePayment(db: AppDatabase, input: Payment
   );
   if (!instance) throw new NeoProgrammePaymentError("not_found", "The programme is unavailable.");
   return await db.transaction(async (tx) => {
-    const actor = { actorUserId: input.actorUserId, workspaceId: input.workspaceId };
-    await authorizeProgrammePayment(tx, actor, instance.definition_id, "payment.manage");
+    const actor = "token" in input ? { type: "public_token" as const } : { type: "user" as const, userId: input.actorUserId };
+    let publicGrant: NeoPublicAccessTokenRecord | undefined;
+    if ("token" in input) {
+      const grant = await resolvePublicPaymentGrant(tx, input, "payment.initiate", false);
+      await tx.queryOne("SELECT id FROM neo_public_access_tokens WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [grant.workspaceId, grant.id]);
+      publicGrant = await resolvePublicPaymentGrant(tx, input, "payment.initiate", false);
+    } else {
+      await authorizeProgrammePayment(tx, input, instance.definition_id, "payment.manage");
+    }
     const programme = await tx.queryOne<{ version_id: string; status: string }>(
       "SELECT version_id, status FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE", scope.slice(0, 2),
     );
@@ -101,12 +113,22 @@ export async function reserveNeoProgrammePayment(db: AppDatabase, input: Payment
       "SELECT kind, status, payment_status FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 FOR UPDATE", scope,
     );
     if (!programme || submission?.kind !== "application") throw new NeoProgrammePaymentError("not_found", "The application is unavailable.");
-    await lockProgrammePaymentAccess(tx, actor);
-    await authorizeProgrammePayment(tx, actor, instance.definition_id, "payment.manage");
+    if ("token" in input) {
+      const workspace = await tx.queryOne(
+        "SELECT id FROM neo_workspaces WHERE id = $1 AND status = 'active' FOR SHARE", [input.workspaceId],
+      );
+      if (!workspace) throw new NeoProgrammePaymentError("not_found", "The workspace is unavailable.");
+    } else {
+      await lockProgrammePaymentAccess(tx, input);
+      await authorizeProgrammePayment(tx, input, instance.definition_id, "payment.manage");
+    }
     if (programme.status === "archived" || !PAYABLE_STATES.includes(submission.status)) {
       throw new NeoProgrammePaymentError("unavailable", "The application must have a place before payment can start.");
     }
     const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: programme.version_id });
+    if ("token" in input && !isCurrency(compiled.definition.payments.currency)) {
+      throw new NeoProgrammePaymentError("unavailable", "The published currency is unavailable for checkout.");
+    }
     const instalmentKey = input.instalmentKey ?? null;
     const slot = programmePaymentSlots(compiled.definition)
       .find((slot) => slot.ruleKey === input.ruleKey && slot.instalmentKey === instalmentKey);
@@ -118,16 +140,34 @@ export async function reserveNeoProgrammePayment(db: AppDatabase, input: Payment
       `UPDATE neo_programme_payment_intents SET status = 'expired' WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3
        AND status = 'reserved' AND expires_at <= $4`, [...scope, timestamp],
     );
+    const requirePayableBalance = async () => {
+      if (await hasUnlinkedPaymentEvidence(tx, scope)) {
+        throw new NeoProgrammePaymentError("unavailable", "Reconcile existing payments before creating another instalment checkout.");
+      }
+      const remaining = slot.amountMinorUnits - netPaymentForSlot(await readPaymentSlotBalances(tx, scope), slot);
+      if (remaining <= 0) throw new NeoProgrammePaymentError("unavailable", "The instalment has already been paid.");
+      return remaining;
+    };
+    const exhausted = publicGrant !== undefined && checkoutUsesExhausted(publicGrant);
+    // A capped grant can recover only an operation that it reserved.
+    const storedOperationKey = publicGrant?.maxUses === undefined ? input.operationKey : `${input.operationKey}:${publicGrant.id}`;
     const replay = await tx.queryOne<IntentRow>(
-      "SELECT * FROM neo_programme_payment_intents WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3 AND operation_key = $4",
-      [...scope, input.operationKey],
+      `SELECT * FROM neo_programme_payment_intents WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3
+       AND (operation_key = $4 OR (NOT $5::boolean AND operation_key = $6))
+       ORDER BY (operation_key = $4) DESC LIMIT 1`,
+      [...scope, storedOperationKey, exhausted, input.operationKey],
     );
     if (replay) {
       if (replay.rule_key !== slot.ruleKey || replay.instalment_key !== instalmentKey || replay.provider !== input.provider) {
         throw new NeoProgrammePaymentError("conflict", "This payment operation was reserved for a different instalment or provider.");
       }
+      if ("token" in input && replay.status !== "confirmed") {
+        if (submission.payment_status === "verified") throw new NeoProgrammePaymentError("unavailable", "The application has already paid.");
+        await requirePayableBalance();
+      }
       return projectIntent(replay);
     }
+    if (exhausted) throw new NeoProgrammePaymentError("not_found", "The checkout operation is unavailable.");
     if (submission.payment_status === "verified") throw new NeoProgrammePaymentError("unavailable", "The application has already paid.");
     const current = await tx.queryOne<IntentRow>(
       `SELECT * FROM neo_programme_payment_intents WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3
@@ -136,12 +176,7 @@ export async function reserveNeoProgrammePayment(db: AppDatabase, input: Payment
       [...scope, slot.ruleKey, instalmentKey],
     );
     if (current) throw new NeoProgrammePaymentError("conflict", "An existing payment operation already covers this instalment.");
-    if (await hasUnlinkedPaymentEvidence(tx, scope)) {
-      throw new NeoProgrammePaymentError("unavailable", "Reconcile existing payments before creating another instalment checkout.");
-    }
-    const balances = await readPaymentSlotBalances(tx, scope);
-    const remaining = slot.amountMinorUnits - netPaymentForSlot(balances, slot);
-    if (remaining <= 0) throw new NeoProgrammePaymentError("unavailable", "The instalment has already been paid.");
+    const remaining = await requirePayableBalance();
     const id = randomUUID();
     const row = await tx.queryOne<IntentRow>(
       `INSERT INTO neo_programme_payment_intents
@@ -149,12 +184,18 @@ export async function reserveNeoProgrammePayment(db: AppDatabase, input: Payment
         amount_minor_units, currency, status, expires_at, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'reserved', $12, $13)
        RETURNING *`,
-      [id, ...scope, slot.ruleKey, instalmentKey, input.operationKey, input.provider, `neo-reg-${id}`,
+      [id, ...scope, slot.ruleKey, instalmentKey, storedOperationKey, input.provider, `neo-reg-${id}`,
         remaining, compiled.definition.payments.currency, new Date(now.getTime() + INTENT_LIFETIME_MS).toISOString(), timestamp],
     );
     if (!row) throw new NeoProgrammePaymentError("conflict", "The payment could not be reserved.");
+    if ("token" in input && publicGrant?.maxUses !== undefined) {
+      await resolveNeoPublicAccessToken(tx, {
+        token: input.token, workspaceId: input.workspaceId, scopeType: "submission", scopeRef: input.submissionId,
+        requiredCapability: "payment.initiate", consume: true,
+      });
+    }
     await recordNeoWorkspaceAuditEvent(tx, {
-      workspaceId: input.workspaceId, actor: { type: "user", userId: input.actorUserId },
+      workspaceId: input.workspaceId, actor,
       action: "neo.programme_payment.reserved", subjectType: "neo_programme_payment_intent", subjectId: id,
       metadata: { submissionId: input.submissionId, amountMinorUnits: row.amount_minor_units, currency: row.currency }, now: timestamp,
     });
@@ -191,6 +232,95 @@ function hasUnlinkedPaymentEvidence(db: AppDatabase, scope: string[]) {
        AND NOT EXISTS (SELECT 1 FROM neo_programme_payment_refund_allocations refund WHERE refund.allocation_event_id = event.id)
      LIMIT 1`, scope,
   );
+}
+
+function resolvePublicPaymentGrant(
+  db: AppDatabase, input: PublicPaymentIdentity, requiredCapability: "status.read_own" | "payment.initiate", lockForRead = true,
+) {
+  return resolveNeoPublicAccessToken(db, {
+    token: input.token, workspaceId: input.workspaceId, scopeType: "submission", scopeRef: input.submissionId,
+    requiredCapability, lockForRead, allowExhausted: true,
+  });
+}
+
+type PublicCheckoutOperation = { key: string; continuing: boolean };
+type PublicPaymentIntent = Pick<IntentRow, "id" | "rule_key" | "instalment_key" | "status" | "expires_at" | "checkout_issued_at">
+  & { operation_key: string };
+
+function checkoutUsesExhausted(grant: NeoPublicAccessTokenRecord) {
+  return grant.maxUses !== undefined && grant.usedCount >= grant.maxUses;
+}
+
+function publicCheckoutOperation(
+  slot: PaymentSlot, intent: PublicPaymentIntent | undefined, now: string, grant: NeoPublicAccessTokenRecord,
+): PublicCheckoutOperation | undefined {
+  const exhausted = checkoutUsesExhausted(grant);
+  if (intent && (["initializing", "pending", "review"].includes(intent.status) || (intent.status === "reserved" && intent.expires_at > now))) {
+    const [key, grantId] = intent.operation_key.split(":");
+    if (!key.startsWith("public-checkout-") || (grantId ? grantId !== grant.id : exhausted)
+      || (intent.checkout_issued_at && (intent.status !== "pending" || intent.expires_at <= now))) {
+      return undefined;
+    }
+    return { key, continuing: true };
+  }
+  if (exhausted) return undefined;
+  // Two views of the same instalment produce the same next operation, including before the first reservation.
+  const key = createHash("sha256").update(JSON.stringify([slot.ruleKey, slot.instalmentKey, intent?.id])).digest("base64url");
+  return { key: `public-checkout-${key}`, continuing: false };
+}
+
+export async function readPublicNeoProgrammePayments(db: AppDatabase, input: PublicPaymentIdentity, sandboxAvailable: boolean) {
+  return await db.transaction(async (tx) => {
+    const grant = await resolvePublicPaymentGrant(tx, input, "status.read_own");
+    const scope = [grant.workspaceId, input.instanceId, grant.scopeRef];
+    const instance = await tx.queryOne<{ version_id: string; status: string }>(
+      `SELECT instance.version_id, instance.status FROM neo_programme_instances instance
+       JOIN neo_workspaces workspace ON workspace.id = instance.workspace_id AND workspace.status = 'active'
+       WHERE instance.workspace_id = $1 AND instance.id = $2 FOR SHARE OF instance`, scope.slice(0, 2),
+    );
+    const submission = await tx.queryOne<{ first_submitted_at: string | null; status: string; payment_status: string }>(
+      `SELECT first_submitted_at, status, payment_status FROM neo_programme_submissions
+       WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 AND kind = 'application' FOR SHARE`, scope,
+    );
+    if (!instance || !submission) throw new NeoProgrammePaymentError("not_found", "The application is unavailable.");
+    const { compiled: { definition } } = await loadNeoApplicationDefinitionVersion(tx, {
+      workspaceId: grant.workspaceId, versionId: instance.version_id,
+    });
+    const slots = programmePaymentSlots(definition, submission.first_submitted_at ?? undefined);
+    if (!slots.length) return undefined;
+    const totals = await tx.queryOne<{ paid: number; refunded: number }>(
+      `SELECT totals.paid::bigint, totals.refunded::bigint FROM (
+       SELECT ${PROGRAMME_PAYMENT_EVENT_TOTALS_SQL} FROM neo_programme_payment_events event
+       WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3 AND currency = $4
+       ) totals`,
+      [...scope, definition.payments.currency],
+    );
+    const hasPlace = PAYABLE_STATES.includes(submission.status);
+    const needsReview = Boolean(await hasUnlinkedPaymentEvidence(tx, scope));
+    const balances = await readPaymentSlotBalances(tx, scope);
+    const canPay = sandboxAvailable && isCurrency(definition.payments.currency) && grant.capabilities.includes("payment.initiate") && instance.status !== "archived"
+      && hasPlace && !needsReview && submission.payment_status !== "verified";
+    const intents = canPay ? await tx.query<PublicPaymentIntent>(
+      `SELECT DISTINCT ON (rule_key, instalment_key) id, rule_key, instalment_key, status, expires_at, checkout_issued_at, operation_key
+       FROM neo_programme_payment_intents WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3
+       ORDER BY rule_key, instalment_key, (status IN ('reserved', 'initializing', 'pending', 'review')) DESC, created_at DESC, id DESC`, scope,
+    ) : [];
+    const now = new Date().toISOString();
+    const paid = totals?.paid ?? 0;
+    const refunded = totals?.refunded ?? 0;
+    return {
+      currency: definition.payments.currency, paid, refunded, needsReview, hasPlace,
+      submissionStatus: submission.status, paymentStatus: submission.payment_status,
+      outstanding: Math.max(0, slots.reduce((total, slot) => total + slot.amountMinorUnits, 0) - paid + refunded),
+      slots: slots.map((slot) => {
+        const verified = netPaymentForSlot(balances, slot);
+        const outstanding = Math.max(0, slot.amountMinorUnits - verified);
+        const intent = intents.find((item) => item.rule_key === slot.ruleKey && item.instalment_key === slot.instalmentKey);
+        const checkout = canPay && outstanding > 0 ? publicCheckoutOperation(slot, intent, now, grant) : undefined;
+        return { ...slot, verified, outstanding, checkout, checkoutInReview: Boolean(intent && !checkout && outstanding > 0) };
+      }),
+    };
+  });
 }
 
 export async function getNeoProgrammePaymentPlan(db: AppDatabase, input: PaymentIdentity) {
@@ -570,17 +700,30 @@ function projectIntent(row: IntentRow, showCheckoutAt?: string) {
   };
 }
 
-export async function startNeoProgrammeSandboxCheckout(
-  db: AppDatabase, input: Omit<PaymentReservation, "provider">, adapter: { environment: string; provider: PaymentProvider },
+type SandboxAdapter = { environment: string; provider: PaymentProvider };
+
+export async function startNeoProgrammeSandboxCheckout(db: AppDatabase, input: Omit<PaymentReservation, "provider">, adapter: SandboxAdapter) {
+  return await startSandboxCheckout(db, input, adapter);
+}
+
+export async function startPublicNeoProgrammeSandboxCheckout(
+  db: AppDatabase, input: PublicPaymentIdentity & CheckoutSelection, adapter: SandboxAdapter,
 ) {
+  if (!/^public-checkout-[A-Za-z0-9_-]{43}$/.test(input.operationKey)) {
+    throw new NeoProgrammePaymentError("invalid_input", "Supply a valid public checkout operation key.");
+  }
+  return await startSandboxCheckout(db, input, adapter);
+}
+
+async function startSandboxCheckout(db: AppDatabase, input: CheckoutReservation, adapter: SandboxAdapter) {
   if (!["local", "test"].includes(adapter.environment) || !sandboxVerification.has(adapter.provider)) {
     throw new NeoProgrammePaymentError("unavailable", "Programme checkout requires the sandbox Paystack adapter.");
   }
   return await withProgrammePaymentCollectionLock(db, input, () => initializeSandboxCheckout(db, input, adapter.provider));
 }
 
-async function initializeSandboxCheckout(db: AppDatabase, input: Omit<PaymentReservation, "provider">, provider: PaymentProvider) {
-  const intent = await reserveNeoProgrammePayment(db, { ...input, provider: provider.name });
+async function initializeSandboxCheckout(db: AppDatabase, input: CheckoutReservation, provider: PaymentProvider) {
+  const intent = await reserveProgrammePayment(db, { ...input, provider: provider.name });
   return await db.withAdvisoryLock(`neo-programme-checkout:${intent.id}`, async () => {
     const key = [input.workspaceId, intent.id];
     const load = () => db.queryOne<IntentRow>(

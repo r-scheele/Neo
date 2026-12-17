@@ -8,6 +8,9 @@ import {
 } from "../neo-core/form-drafts";
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError, type NeoProgrammeSubmissionStatus } from "../neo-core/programme-runtime";
+import { NeoProgrammePaymentError, readPublicNeoProgrammePayments, startPublicNeoProgrammeSandboxCheckout } from "../neo-core/programme-payment-intents";
+import { publicCheckoutProof, renderPublicProgrammePayments } from "./neo-public-payment";
+import type { PaymentProvider } from "../shared/payments";
 import { NeoPublicAccessError } from "../neo-core/public-access";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
@@ -31,7 +34,7 @@ export function isNeoPublicRegistrationPath(pathname: string): boolean {
 
 export async function neoPublicRegistrationResponse(
   db: AppDatabase, env: RuntimeEnv, method: "GET" | "POST", parts: string[], query: URLSearchParams,
-  request: { body: string; contentType?: string; cookie?: string },
+  request: { body: string; contentType?: string; cookie?: string; programmeSandboxPayments?: PaymentProvider },
 ): Promise<WebResponse> {
   const [, workspaceId, instanceId, route, submissionId, operation] = parts;
   const secret = env.AUTH_SESSION_SECRET;
@@ -108,11 +111,30 @@ export async function neoPublicRegistrationResponse(
       const draft = await editableDraft(formToken, status.status);
       return redirect(path, `${draft ? formToken : "-"}.${statusToken}`);
     }
-    if (parts.length !== 5) return unavailable();
+    const checkoutPath = `${path}/checkout`;
+    const isCheckout = operation === "checkout" && parts.length === 6 && method === "POST";
+    if (parts.length !== 5 && !isCheckout) return unavailable();
     const credential = credentialFor(path) ?? "";
     const [formToken, statusToken, extra] = credential.split(".");
     if (!formToken || !statusToken || extra !== undefined || !TOKEN.test(statusToken) || (formToken !== "-" && !TOKEN.test(formToken))) return unavailable();
     const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: statusToken });
+    const publicPayment = { ...scope, token: statusToken };
+    if (isCheckout) {
+      const provider = request.programmeSandboxPayments;
+      const ruleKey = form.get("rule") ?? "";
+      const instalmentKey = form.get("instalment") ?? "";
+      const operationKey = form.get("checkout") ?? "";
+      if (!provider || !KEY.test(ruleKey) || (instalmentKey && !KEY.test(instalmentKey))
+        || !/^public-checkout-[A-Za-z0-9_-]{43}$/.test(operationKey)
+        || !verifiedWrite(checkoutPath, publicCheckoutProof(credential, ruleKey, instalmentKey, operationKey))) return forbidden();
+      const result = await startPublicNeoProgrammeSandboxCheckout(db, {
+        ...publicPayment, ruleKey, instalmentKey: instalmentKey || undefined, operationKey,
+      }, { environment: env.APP_ENV, provider });
+      if (!result.checkoutUrl) return redirect(path);
+      return page(200, "Sandbox checkout", `<p>This is a test checkout. No real payment is due here.</p>
+        <p><a href="${escapeHtml(result.checkoutUrl)}">Open Paystack sandbox</a></p>
+        <p><a href="${path}">Back to registration status</a></p>`);
+    }
     if (method === "POST") {
       if (formToken === "-" || !verifiedWrite(path, credential)) return forbidden();
       const expectedRevision = Number(form.get("revision"));
@@ -128,14 +150,24 @@ export async function neoPublicRegistrationResponse(
       return redirect(path);
     }
     const draft = await editableDraft(formToken, status.status);
+    const payments = await readPublicNeoProgrammePayments(db, publicPayment, Boolean(request.programmeSandboxPayments));
+    const paymentSection = renderPublicProgrammePayments(payments, checkoutPath, (slot, operationKey) => {
+      const instalmentKey = slot.instalmentKey ?? "";
+      return csrf(checkoutPath, publicCheckoutProof(credential, slot.ruleKey, instalmentKey, operationKey))
+        + hidden("rule", slot.ruleKey) + hidden("instalment", instalmentKey) + hidden("checkout", operationKey);
+    }, escapeHtml);
     if (!draft) {
-      const label = status.status.replaceAll("_", " ");
+      const label = (payments?.submissionStatus ?? status.status).replaceAll("_", " ");
       return page(200, "Registration status", `<dl><dt>Application</dt><dd>${escapeHtml(label)}</dd>
-        <dt>Payment</dt><dd>${escapeHtml(status.paymentStatus.replaceAll("_", " "))}</dd></dl>`);
+        <dt>Payment</dt><dd>${escapeHtml((payments?.paymentStatus ?? status.paymentStatus).replaceAll("_", " "))}</dd></dl>${paymentSection}`);
     }
     const guard = csrf(path, credential) + hidden("revision", String(draft.revision));
-    return page(200, draft.form.title, renderDraft(draft, path, guard));
+    return page(200, draft.form.title, renderDraft(draft, path, guard) + paymentSection);
   } catch (error) {
+    if (error instanceof NeoProgrammePaymentError) {
+      if (error.code === "not_found") return unavailable();
+      return page(409, "Sandbox checkout unavailable", "<p>Return to your registration status and check the payment details before trying again.</p>");
+    }
     if (error instanceof NeoFormValidationError) return page(400, "Check your answers", `<p role="alert">${escapeHtml(error.message)}</p>`);
     if (error instanceof NeoFormDraftError && error.code === "conflict") {
       return page(409, "Draft changed", "<p role=\"alert\">Open the latest draft and try again.</p>");

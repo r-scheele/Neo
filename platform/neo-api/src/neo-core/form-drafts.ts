@@ -100,7 +100,7 @@ export async function readNeoPublicRegistrationStatus(db: AppDatabase, input: Dr
   return await db.transaction(async (tx) => {
     await resolveNeoPublicAccessToken(tx, {
       token: input.token, workspaceId: input.workspaceId, scopeType: "submission", scopeRef: input.submissionId,
-      requiredCapability: "status.read_own", lockForRead: true,
+      requiredCapability: "status.read_own", lockForRead: true, allowExhausted: true,
     });
     const row = await tx.queryOne<{ status: NeoProgrammeSubmissionStatus; payment_status: string; submitted_at: string | null }>(
       `SELECT submission.status, submission.payment_status, submission.submitted_at FROM neo_programme_submissions submission
