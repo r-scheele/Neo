@@ -6,9 +6,9 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 
 import { openNeoDocumentRequest, purgeExpiredNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
-import { recoverNeoFormDraft } from "../src/neo-core/form-drafts";
+import { createPublicNeoFormDraft, recoverNeoFormDraft } from "../src/neo-core/form-drafts";
 import { transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
-import { revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
+import { readNeoWhatsAppRegistrationAccess, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { openDatabase, runMigrations } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
 import { createUploadStorageFromEnv } from "../src/shared/uploads";
@@ -67,11 +67,15 @@ test("normal API startup serves registration uploads and a scoped post-submissio
   const { actor, programme, join: registrationLink } = await seedPublicDocumentRegistration(db);
   const scanner = resolve("test/neo-core-public-document-scanner.sh");
   const countBlobs = async () => (await readdir(storage, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile()).length;
-  async function applicant(index: number, mayUpload: boolean) {
+  async function applicant(index: number, mayUpload: boolean, whatsappOriginEventId?: string) {
     const entry = await request(await registrationLink(mayUpload));
     assert.equal(entry.status, 303);
     const startPath = entry.headers.get("location")!;
     const startCookie = cookieFrom(entry);
+    const [token, operationKey, pageKey, formKey] = startCookie.slice(startCookie.indexOf("=") + 1).split(".") as [string, string, string, string];
+    if (whatsappOriginEventId) {
+      await createPublicNeoFormDraft(db, { ...programme, token, operationKey, pageKey, formKey, secret, whatsappOriginEventId });
+    }
     const start = await request(startPath, startCookie);
     const started = await request(startPath, startCookie, new URLSearchParams({ csrf: hidden(await start.text(), "csrf") }));
     assert.equal(started.status, 303);
@@ -87,7 +91,7 @@ test("normal API startup serves registration uploads and a scoped post-submissio
       "answer.student_details.0.programme": "senior",
     }));
     assert.equal(saved.status, 303, await saved.text());
-    return { ...programme, submissionId, path, cookie, view, formToken, statusToken };
+    return { ...programme, submissionId, path, cookie, view, formToken, statusToken, operationKey };
   }
   type Guest = Awaited<ReturnType<typeof applicant>>;
   function resume(guest: Guest, form = guest.formToken, status = guest.statusToken) {
@@ -99,7 +103,8 @@ test("normal API startup serves registration uploads and a scoped post-submissio
   let second!: Guest;
   let secondUpload!: FormData;
   try {
-    const first = await applicant(1, true);
+    const first = await applicant(1, true, randomUUID());
+    const registerAccess = () => readNeoWhatsAppRegistrationAccess(db, { ...programme, submissionId: first.submissionId, operationKey: first.operationKey, secret });
     second = await applicant(2, true);
     const limited = await applicant(3, false);
     // Give the limited applicant a request too, so the only difference is the grant capability.
@@ -176,11 +181,14 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     assert.equal((await upload(first, firstUpload)).status, 403);
     assert.doesNotMatch(await first.view(), uploadControls);
 
+    assert.equal((await registerAccess())?.formToken, null);
     await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: first.submissionId, to: "changes_requested" });
     assert.doesNotMatch(await (await request(first.path, statusCookie)).text(), uploadControls);
     await db.execute("UPDATE neo_document_revisions SET valid_until = $1 WHERE workspace_id = $2 AND id = $3",
       [new Date().toISOString(), actor.workspaceId, review.documentId]);
-    const renewed = cookieFrom(await resume(first));
+    const fresh = await registerAccess();
+    assert.ok(fresh?.formToken, "REGISTER restores the scoped replacement form");
+    const renewed = cookieFrom(await resume(first, fresh.formToken, fresh.statusToken));
     assert.equal(renewed, first.cookie);
     const replacementPage = await first.view();
     assert.match(replacementPage, /Replace requested documents[\s\S]*School letter<\/legend><p>Replacement requested/);
@@ -220,6 +228,7 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     await reviewNeoDocument(db, actor.actorUserId, { ...review, documentId: current.school_letter as string, decision: "accepted" });
     assert.equal((await request(first.path, first.cookie, resubmit)).status, 303);
     assert.equal((await request(first.path, first.cookie, resubmit)).status, 303);
+    assert.equal((await registerAccess())?.formToken, null);
     const status = await first.view();
     assert.match(status, /Registration status[\s\S]*School letter<\/legend><p>Accepted/);
     assert.match(status, /Supporting letter<\/legend><p>Missing/);
