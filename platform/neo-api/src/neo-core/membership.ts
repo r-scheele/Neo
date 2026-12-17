@@ -20,6 +20,10 @@ export const NEO_WORKSPACE_PERMISSIONS = [
   "document.review",
   "customer.read",
   "customer.message",
+  "verification.request",
+  "verification.read",
+  "verification.review",
+  "verification.erase",
 ] as const;
 export type NeoWorkspacePermission = (typeof NEO_WORKSPACE_PERMISSIONS)[number];
 

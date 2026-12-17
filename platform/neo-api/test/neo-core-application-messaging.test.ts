@@ -112,6 +112,9 @@ test("message enqueue uses the verified recipient, approved template, opt-in, bu
     assert.equal(checkedSource, true);
     assert.deepEqual(stale.outbox?.response, { outcome: "suppressed" });
 
+    const otherWorkspace = await createNeoWorkspace(db, {
+      actorUserId: owner.id, name: "Other Programme Office", environment: "test",
+    });
     const attempts = { whatsapp: 0, email: 0, sms: 0 };
     for (const channel of ["whatsapp", "email", "sms"] as const) {
       const routeKey = `sandbox_${channel}`;
@@ -153,6 +156,13 @@ test("message enqueue uses the verified recipient, approved template, opt-in, bu
         idempotencyKey: processed?.idempotencyKey,
       };
       await assert.rejects(receiveNeoMessageDeliveryEvent(db, routeKey, { ...delivered, signature: "invalid" }, adapters), /Invalid mock signature/);
+      if (channel === "sms") {
+        const otherAdapter = { ...adapters.get(routeKey)!, workspaceId: otherWorkspace.id };
+        const otherRoutes = new Map([[routeKey, otherAdapter]]);
+        await configureNeoMessageChannel(db, { ...configure, workspaceId: otherWorkspace.id, routeKey, channel }, otherRoutes);
+        await assert.rejects(receiveNeoMessageDeliveryEvent(db, routeKey, delivered, otherRoutes), { code: "not_found" });
+        assert.equal((await getOutboxCommand(db, processed!.id)).status, "reconciling");
+      }
       assert.deepEqual(await receiveNeoMessageDeliveryEvent(db, routeKey, delivered, adapters), { messageId: queued.messageId, duplicate: false });
       assert.equal((await getOutboxCommand(db, processed!.id)).status, "completed");
       assert.deepEqual(await receiveNeoMessageDeliveryEvent(db, routeKey, delivered, adapters), { messageId: queued.messageId, duplicate: true });
@@ -498,6 +508,22 @@ test("scheduled actions and document reminders send through the same consented q
     const rejection = (await listNeoInAppMessages(db, { workspaceId: workspace.id, actorUserId: applicant.id }))
       .find((message) => message.rendered_body?.includes("declined"));
     assert.equal(rejection?.rendered_body, "Your application for Spring intake was declined.");
+
+    const pending = await bindJunior();
+    const documentPreference = { workspaceId: workspace.id, actorUserId: applicant.id, channel: "in_app" as const, purpose: "document_missing" };
+    await setNeoMessagePreference(db, { ...documentPreference, consented: false });
+    const attemptedAt = Date.now();
+    const sweepPending = (elapsed: number) =>
+      sweepNeoDocumentMessages(db, { now: new Date(attemptedAt + elapsed).toISOString(), limit: 5 });
+    assert.equal(await sweepPending(0), 0);
+    await setNeoMessagePreference(db, { ...documentPreference, consented: true });
+    assert.equal(await sweepPending(30_000), 0);
+    assert.equal(await sweepPending(60_000), 1);
+    assert.equal(await sweepPending(90_000), 0);
+    assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "delivered" });
+    assert.deepEqual(await db.queryOne(
+      "SELECT status FROM neo_application_messages WHERE submission_id = $1 AND source_kind = 'document_reminder'", [pending.submissionId],
+    ), { status: "delivered" });
   } finally {
     await db.close();
   }

@@ -843,7 +843,7 @@ function isTransient(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
   const message = errorMessage(error);
-  return /abort|timeout|timed out|temporar|rate limit|429|502|503|504|ECONNRESET|ENOTFOUND|network/i.test(message);
+  return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network/i.test(message);
 }
 function retryAt(attempt: number, now: string, seed: string): string {
   const base = Math.min(60_000, 500 * (2 ** Math.max(0, attempt - 1)));

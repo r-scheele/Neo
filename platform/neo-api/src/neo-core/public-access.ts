@@ -1,6 +1,6 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 
-import { insertNeoCoreAuditLog } from "./workspace-audit";
+import { insertNeoCoreAuditLog, recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 import type { AppDatabase } from "../shared/db";
 import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
@@ -253,6 +253,74 @@ export async function readNeoPublicDocumentUploadReceipt(db: AppDatabase, input:
          AND revision.valid_until > $7`,
       [row.workspace_id, input.instanceId, input.submissionId, input.requestId, input.operationKey, row.id, new Date().toISOString()],
     );
+  });
+}
+
+export async function startWithNeoPublicProgrammeAccess(db: AppDatabase, input: {
+  workspaceId: string; instanceId: string; formKey: string; token: string; operationKey: string; secret: string;
+}, startDraft: (transaction: AppDatabase) => Promise<{ submissionId: string }>) {
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(input.operationKey) || typeof input.secret !== "string" || input.secret.length < 32) {
+    throw new NeoPublicAccessError("invalid_input", "A valid registration operation is required.");
+  }
+  const hash = publicTokenHash(input.token);
+  const operationDigest = hashToken(input.operationKey);
+  return await db.transaction(async (tx) => {
+    const now = new Date().toISOString();
+    const parent = await readPublicToken(tx, {
+      workspaceId: input.workspaceId, scopeType: "programme", scopeRef: input.instanceId, requiredCapability: "form.submit",
+    }, hash, now, " FOR UPDATE");
+    const key = [parent.workspace_id, input.instanceId, parent.id, operationDigest];
+    const workspace = await tx.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 AND status = 'active'", [parent.workspace_id]);
+    if (!workspace) throw invalidToken();
+    const tokenFor = (role: string) => createHmac("sha256", input.secret)
+      .update(JSON.stringify(["neo-registration-v1", ...key, role])).digest("base64url");
+    const formToken = tokenFor("form");
+    const statusToken = tokenFor("status");
+    const previous = await tx.queryOne<{ submission_id: string; form_key: string; form_grant_id: string; status_grant_id: string }>(
+      `SELECT receipt.submission_id, draft.form_key, receipt.form_grant_id, receipt.status_grant_id
+       FROM neo_public_registration_starts receipt JOIN neo_form_drafts draft
+         ON draft.workspace_id = receipt.workspace_id AND draft.instance_id = receipt.instance_id AND draft.submission_id = receipt.submission_id
+       WHERE receipt.workspace_id = $1 AND receipt.instance_id = $2 AND receipt.programme_grant_id = $3 AND receipt.operation_digest = $4`, key,
+    );
+    if (previous) {
+      if (previous.form_key !== input.formKey) throw invalidToken();
+      const scope = { workspaceId: parent.workspace_id, scopeType: "submission" as const, scopeRef: previous.submission_id };
+      const form = await readPublicToken(tx, { ...scope, requiredCapability: "form.submit" }, hashToken(formToken), now, " FOR SHARE");
+      const status = await readPublicToken(tx, { ...scope, requiredCapability: "status.read_own" }, hashToken(statusToken), now, " FOR SHARE");
+      if (form.id !== previous.form_grant_id || status.id !== previous.status_grant_id) throw invalidToken();
+      return { submissionId: previous.submission_id, formToken, statusToken, expiresAt: status.expires_at, duplicate: true };
+    }
+    assertPublicTokenHasUses(parent);
+    const { submissionId } = await startDraft(tx);
+    const expiresAt = new Date(Date.parse(now) + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const formGrant = randomUUID();
+    const statusGrant = randomUUID();
+    const clientCapabilities = parseCapabilities(parent.capabilities_json).filter((capability) =>
+      capability === "document.upload" || capability === "document.download_own" || capability === "payment.initiate",
+    );
+    for (const [id, token, capabilities, maxUses] of [
+      [formGrant, formToken, ["form.submit"], 1],
+      [statusGrant, statusToken, ["status.read_own", ...clientCapabilities], null],
+    ] as const) {
+      await tx.execute(
+        `INSERT INTO neo_public_access_tokens (id, workspace_id, token_hash, scope_type, scope_ref,
+          capabilities_json, status, expires_at, max_uses, used_count, created_by_user_id, created_at, updated_at)
+         VALUES ($1,$2,$3,'submission',$4,$5,'active',$6,$7,0,$8,$9,$9)`,
+        [id, parent.workspace_id, hashToken(token), submissionId, JSON.stringify(capabilities), expiresAt, maxUses, parent.created_by_user_id, now],
+      );
+    }
+    await tx.execute(
+      `INSERT INTO neo_public_registration_starts
+       (workspace_id, instance_id, programme_grant_id, operation_digest, submission_id, form_grant_id, status_grant_id, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [...key, submissionId, formGrant, statusGrant, now],
+    );
+    await recordNeoWorkspaceAuditEvent(tx, {
+      workspaceId: parent.workspace_id, actor: { type: "public_token" }, action: "neo.public_registration.started",
+      subjectType: "neo_programme_submission", subjectId: submissionId, now,
+      metadata: { instanceId: input.instanceId, formKey: input.formKey },
+    });
+    return { submissionId, formToken, statusToken, expiresAt, duplicate: false };
   });
 }
 
