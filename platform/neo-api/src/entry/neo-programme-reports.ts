@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { readNeoProgrammeInsights, type NeoInsightSelector } from "../neo-core/programme-insights";
 import {
   authorizeNeoReport, listNeoReportProgrammes, NEO_REPORT_METRICS, NeoReportError, neoReportMonth, readNeoProgrammeReport,
   shiftNeoReportMonth, type NeoProgrammeReport, type NeoReportActor, type NeoReportMetric,
@@ -23,7 +24,7 @@ const headers = {
 
 export async function neoProgrammeReportResponse(
   db: AppDatabase, method: string, parts: string[], search: URLSearchParams,
-  request: { cookie?: string; secret?: string; body?: string; contentType?: string; pdf?: NeoReportPdfRenderer },
+  request: { cookie?: string; secret?: string; body?: string; contentType?: string; pdf?: NeoReportPdfRenderer; selectInsightHighlights?: NeoInsightSelector },
 ): Promise<WebResponse> {
   const workspaceId = parts[2];
   if (!workspaceId || !/^[A-Za-z0-9_-]{1,200}$/.test(workspaceId)) return failure(404);
@@ -79,6 +80,13 @@ export async function neoProgrammeReportResponse(
     const fromMonth = search.get("from") ?? defaults;
     const throughMonth = search.get("through") ?? defaults;
     const selection = selectionFrom(search);
+    if (search.get("view") === "insights") {
+      if (format !== "html" && format !== "json") return failure(400, "Choose html or json for insights.");
+      const result = await readNeoProgrammeInsights(db, actor, { selection, fromMonth, throughMonth },
+        { selectHighlights: request.selectInsightHighlights });
+      if (format === "json") return { status: 200, headers, contentType: "application/json; charset=utf-8", body: JSON.stringify(result) };
+      return html(insightsHtml(result, path, search), "Programme insights");
+    }
     const report = selection.instanceIds.length ? await readNeoProgrammeReport(db, actor, { selection, fromMonth, throughMonth }) : undefined;
     if (format !== "html" && !report) return failure(400, "Choose programmes and report metrics.");
     if (report && format !== "html") return await formatResponse(db, actor, report, format, request.pdf);
@@ -91,7 +99,7 @@ export async function neoProgrammeReportResponse(
       <fieldset><legend>Metrics</legend>${NEO_REPORT_METRICS.filter((metric) => options.some((item) => item.metrics.includes(metric)))
         .map((metric) => `<label><input type="checkbox" name="metric" value="${metric}"${selection.metrics.includes(metric) ? " checked" : ""}> ${labels[metric]}</label>`).join("")}</fieldset>
       <label>From month <input type="month" name="from" value="${escapeHtml(fromMonth)}" required></label>
-      <label>Through month <input type="month" name="through" value="${escapeHtml(throughMonth)}" required></label><button>Run report</button></form>
+      <label>Through month <input type="month" name="through" value="${escapeHtml(throughMonth)}" required></label><button>Run report</button> <button name="view" value="insights">Show insights</button></form>
       ${report ? reportHtml(report, path, search, canManage) : ""}
       ${report && csrf && canManage ? `<form action="${path}/schedules" method="post"><input type="hidden" name="csrf" value="${csrf}">
         ${selection.instanceIds.map((id) => `<input type="hidden" name="programme" value="${escapeHtml(id)}">`).join("")}
@@ -129,6 +137,24 @@ async function mayManageReport(db: AppDatabase, actor: NeoReportActor, report: N
     if (!(error instanceof NeoTenantIsolationError) && !(error instanceof NeoReportError && error.code === "not_found")) throw error;
     return false;
   }
+}
+
+function insightsHtml(result: Awaited<ReturnType<typeof readNeoProgrammeInsights>>, path: string, search: URLSearchParams) {
+  const query = new URLSearchParams(search);
+  query.delete("view");
+  const { facts, explanation } = result;
+  const highlighted = new Set(explanation.highlights);
+  const renderFacts = (entries: typeof facts) => `<ul>${entries.map((fact) =>
+    `<li><strong>${escapeHtml(fact.programme)}</strong> · ${escapeHtml(fact.statement)}
+      <small>(${fact.id} · ${escapeHtml(fact.source)} · ${fact.sourceCount} checked ·
+      ${fact.confidence === "recorded" ? "Recorded fact" : "Review signal"})</small></li>`).join("")}</ul>`;
+  const remaining = facts.filter(({ id }) => !highlighted.has(id));
+  const byId = new Map(facts.map((fact) => [fact.id, fact]));
+  return `<h1>Programme insights</h1><p><a href="${escapeHtml(`${path}?${query}`)}">Back to programme reports</a></p>
+    <section><h2>Findings</h2><p>Snapshot at ${escapeHtml(result.asOf)} (UTC)</p>${explanation.status === "insufficient_evidence"
+      ? `<p>${escapeHtml(explanation.message)}</p>` : renderFacts(explanation.highlights.map((id) => byId.get(id)!))}
+      ${remaining.length ? `<h3>More findings</h3>${renderFacts(remaining)}` : ""}</section>
+    <section><h2>Limits</h2><ul>${result.limits.map((limit) => `<li>${escapeHtml(limit)}</li>`).join("")}</ul></section>`;
 }
 
 function reportHtml(report: NeoProgrammeReport, path: string, search: URLSearchParams, canManage: boolean) {
@@ -173,10 +199,10 @@ function reportCharts(report: NeoProgrammeReport): string {
     ? [{ name: `${row.month} · ${row.programme}`, value: BigInt(row.completion.approvedApplications) }] : [])) + revenue;
 }
 
-function html(body: string): WebResponse {
+function html(body: string, title = "Programme reports"): WebResponse {
   return { status: 200, headers, contentType: "text/html; charset=utf-8",
     body: `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>Programme reports · Neo</title><style>
+      <title>${escapeHtml(title)} · Neo</title><style>
       *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:1rem/1.5 system-ui,sans-serif}
       main{max-width:78rem;margin:auto;padding:clamp(1rem,4vw,3rem)}a{color:#006a62}h1,h2{line-height:1.15}
       form,section,details{background:white;border:1px solid #dce4e9;border-radius:.75rem;padding:1rem;margin:1rem 0}

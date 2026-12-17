@@ -1,0 +1,375 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test, { after, before, type TestContext } from "node:test";
+import { createUser } from "../src/commerce/commerce";
+import { webResponseForRequest } from "../src/entry/web";
+import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
+import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
+import { NEO_TRAINING_ACADEMY_EXAMPLE, NEO_FOOTBALL_COMPETITION_EXAMPLE } from "../src/neo-core/application-examples";
+import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
+import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, revokeNeoWorkspaceMember } from "../src/neo-core/membership";
+import { readNeoProgrammeInsights, type NeoInsightSelector } from "../src/neo-core/programme-insights";
+import { exportNeoProgrammePaymentSummary } from "../src/neo-core/programme-payment-intents";
+import type { NeoReportActor } from "../src/neo-core/programme-reporting";
+import { createProgrammeInstance } from "../src/neo-core/programme-runtime";
+import { createNeoWorkspace } from "../src/neo-core/workspaces";
+import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
+
+const JAN = "2026-01-01T00:00:00.000Z";
+const FEB = "2026-02-01T00:00:00.000Z";
+const NOW = "2026-03-10T00:00:00.000Z";
+const STALE = "2026-03-03T00:00:00.000Z";
+const RECENT = "2026-03-03T00:00:00.001Z";
+const DEADLINE = "2026-03-17T00:00:00.000Z";
+const SECRET = "sensitive@example.test";
+const KEY = "a".repeat(64);
+const env = {
+  APP_ENV: "test" as const, APP_URL: "http://127.0.0.1:9365", AUTH_SESSION_SECRET: "insight-fixture-secret-only-for-tests",
+  RUN_LIVE_INTEGRATION_TESTS: false, MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true,
+  MOCK_LOGISTICS_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
+};
+let db: AppDatabase;
+before(async () => { db = openTestDatabase(); await runMigrations(db); });
+after(async () => { await db?.close(); });
+
+async function owner(phone: string) {
+  const user = await createUser(db, { phoneNumber: phone, name: "Programme owner", roles: ["merchant_owner"] });
+  const workspace = await createNeoWorkspace(db, { actorUserId: user.id, name: "Programme office", environment: "test", now: JAN });
+  return { actorUserId: user.id, workspaceId: workspace.id };
+}
+
+async function programme(actor: NeoReportActor, key: string, name: string, academy = false) {
+  const definition = academy ? NEO_TRAINING_ACADEMY_EXAMPLE : NEO_FOOTBALL_COMPETITION_EXAMPLE;
+  const draft = await createNeoApplicationDraft(db, { ...actor, key, name, definition, now: JAN });
+  const preview = await previewNeoApplicationDefinition(db, { ...actor, definitionId: draft.id });
+  const published = await publishNeoApplicationDefinition(db, { ...actor, definitionId: draft.id, expectedDigest: preview.digestSha256, now: JAN });
+  return await createProgrammeInstance(db, { ...actor, definitionId: draft.id, versionId: published.version.id, key, name, now: JAN });
+}
+
+async function application(actor: NeoReportActor, instanceId: string, status: string, at: string, key?: string, form = "team_registration") {
+  const id = randomUUID();
+  await db.execute(`INSERT INTO neo_programme_submissions
+    (id, workspace_id, instance_id, kind, record_key, answers_json, status, submitted_at, decided_at, created_by_user_id, created_at, updated_at)
+    VALUES ($1,$2,$3,'application','team',$4,$5,$6,$7,$8,$9,$9)`,
+  [id, actor.workspaceId, instanceId, JSON.stringify({ email: SECRET }), status,
+    status === "draft" ? null : at, status === "approved" ? at : null, actor.actorUserId, at]);
+  if (key) await db.execute(`INSERT INTO neo_form_drafts (workspace_id, instance_id, submission_id, form_key, ready_to_submit, duplicate_key)
+    VALUES ($1,$2,$3,$4,TRUE,$5)`, [actor.workspaceId, instanceId, id, form, key]);
+  return id;
+}
+
+async function addRecord(actor: NeoReportActor, programmeId: string, at: string, archived = false) {
+  await db.execute(`INSERT INTO neo_records (id, workspace_id, instance_id, record_type, data_json, created_by_user_id, updated_by_user_id, created_at, updated_at, archived_at)
+    VALUES ($1,$2,$3,'team',$4,$5,$5,$6,$6,$7)`, [randomUUID(), actor.workspaceId, programmeId, JSON.stringify({ email: SECRET }),
+    actor.actorUserId, at, archived ? NOW : null]);
+}
+
+async function event(scope: string[], amount: number, status: "verified" | "refunded", at: string) {
+  const id = randomUUID();
+  await db.execute(`INSERT INTO neo_programme_payment_events
+    (id, workspace_id, instance_id, submission_id, provider_event_key, status, amount_minor_units, currency, occurred_at, recorded_at)
+    VALUES ($1,$2,$3,$4,$1,$5,$6,'NGN',$7,$7)`, [id, ...scope, status, amount, at]);
+  return id;
+}
+
+async function capture(scope: string[], amount: number, at: string, allocate = true, instalment?: string) {
+  const id = randomUUID();
+  await db.execute(`INSERT INTO neo_programme_payment_intents
+    (id, workspace_id, instance_id, submission_id, rule_key, instalment_key, operation_key, provider, provider_reference, amount_minor_units, currency, status, expires_at, created_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$1,'synthetic',$1,$7,'NGN','confirmed',$8,$9)`,
+  [id, ...scope, instalment ? "tuition" : "team_fee", instalment ?? null, amount, DEADLINE, JAN]);
+  const entry = allocate ? await event(scope, amount, "verified", at) : null;
+  await db.execute(`INSERT INTO neo_programme_payment_receipts
+    (intent_id, workspace_id, instance_id, submission_id, provider, provider_event_id, provider_transaction_id, amount_minor_units, currency,
+      disposition, allocated_event_id, confirmed_at, recorded_at)
+    VALUES ($1,$2,$3,$4,'synthetic',$1,$1,$5,'NGN',$6,$7,$8,$8)`,
+  [id, ...scope, amount, allocate ? "allocated" : "reconcile_amount", entry, at]);
+  return id;
+}
+
+async function refund(scope: string[], intent: string, amount: number) {
+  const id = randomUUID();
+  await db.execute(`INSERT INTO neo_programme_payment_refunds
+    (intent_id, workspace_id, instance_id, submission_id, provider, provider_case_reference, provider_transaction_id, matched_transaction,
+     amount_minor_units, currency, recorded_at) VALUES ($1,$2,$3,$4,'synthetic',$5,$1,TRUE,$6,'NGN',$7)`, [intent, ...scope, id, amount, FEB]);
+  const entry = await event(scope, amount, "refunded", FEB);
+  await db.execute(`INSERT INTO neo_programme_payment_refund_allocations
+    (workspace_id, instance_id, submission_id, provider, provider_case_reference, allocation_event_id)
+     VALUES ($1,$2,$3,'synthetic',$4,$5)`, [...scope, id, entry]);
+}
+
+function request(instanceIds: string[], metrics = ["revenue", "completion", "records"]) {
+  return { selection: { instanceIds, metrics }, fromMonth: "2026-01", throughMonth: "2026-03" };
+}
+
+test("matches scoped registrations, records and ledger evidence, with exact counts and current-month exclusion", async () => {
+  const actor = await owner("+2348016500001");
+  const other = await owner("+2348016500002");
+  const league = await programme(actor, "league", "North League");
+  const empty = await programme(actor, "empty", "South Academy");
+  const foreign = await programme(other, "foreign", "Foreign workspace");
+  await db.execute("UPDATE neo_programme_instances SET status = 'open', effective_max_applications = 4, closes_at = $1 WHERE id = $2", [DEADLINE, league.id]);
+
+  const first = await application(actor, league.id, "approved", JAN, KEY);
+  const second = await application(actor, league.id, "approved", FEB, KEY);
+  const candidate = await application(actor, league.id, "changes_requested", FEB, KEY, "other_form");
+  await application(actor, league.id, "submitted", FEB);
+  await application(actor, league.id, "withdrawn", FEB, KEY);
+  await application(actor, league.id, "draft", STALE, KEY);
+  await application(actor, league.id, "draft", RECENT, KEY);
+  const foreignId = await application(other, foreign.id, "approved", FEB, KEY);
+  await capture([other.workspaceId, foreign.id, foreignId], 888_888, FEB, false);
+  const firstScope = [actor.workspaceId, league.id, first];
+  const firstIntent = await capture(firstScope, 4_000_000, JAN);
+  await refund(firstScope, firstIntent, 1_000_000);
+  await capture([actor.workspaceId, league.id, second], 10_000_000, FEB);
+  await capture([actor.workspaceId, league.id, candidate], 700, FEB, false);
+  await addRecord(actor, league.id, JAN);
+  await addRecord(actor, league.id, FEB);
+  await addRecord(actor, league.id, FEB);
+  await addRecord(actor, league.id, FEB, true);
+  await addRecord(actor, league.id, NOW);
+  await addRecord(other, foreign.id, FEB);
+
+  const input = request([league.id, empty.id]);
+  const result = await readNeoProgrammeInsights(db, actor, input, { now: NOW });
+  assert.deepEqual(await readNeoProgrammeInsights(db, actor, input, { now: NOW }), result);
+  assert.deepEqual(result.facts.map(({ kind, sourceCount }) => [kind, sourceCount]), [
+    ["duplicate_registration", 3], ["stale_drafts", 7], ["changes_requested", 7], ["capacity", 8],
+    ["registration_window", 1], ["payment_evidence_gaps", 4], ["balance_coverage", 4], ["outstanding_balance", 3],
+    ["monthly_comparison", 2], ["monthly_comparison", 3], ["monthly_comparison", 3],
+  ]);
+  assert.deepEqual(result.facts.map(({ statement }) => statement), [
+    "Matching registration keys appear in 1 group covering 2 registrations. Each group is within one form.",
+    "Saved application drafts without an update for at least 7 days (1).",
+    "Applications waiting for requested changes (1).",
+    "4 of 4 application places are occupied.",
+    `The recorded registration deadline is within 7 days, at ${DEADLINE}.`,
+    "The selected period has 1 unallocated receipt, 0 unlinked refunds and 0 legacy events to review.",
+    "Excluded 1 of 4 payable applications from the balance because their payment evidence needs review.",
+    "The outstanding balance across 2 applications is 17000000 NGN minor units.",
+    "Approved applications: 1 in 2026-01 and 1 in 2026-02.",
+    "Active records created: 1 in 2026-01 and 2 in 2026-02.",
+    "Net payment movements in NGN minor units: 4000000 in 2026-01 and 9000000 in 2026-02.",
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /sensitive@example|888888|Foreign workspace|South Academy|aaaaaa/);
+  assert.equal(result.months.at(-1)?.inProgress, true);
+  assert.ok(result.facts.every((fact) => fact.instanceId === league.id && fact.source.length > 0));
+
+  const recordOnly = await readNeoProgrammeInsights(db, actor, request([league.id], ["records"]), { now: NOW });
+  assert.deepEqual(recordOnly.facts.map((fact) => fact.kind), ["monthly_comparison"]);
+  const revenueOnly = await readNeoProgrammeInsights(db, actor, request([league.id], ["revenue"]), { now: NOW });
+  assert.deepEqual(revenueOnly.facts.map((fact) => fact.kind), ["payment_evidence_gaps", "monthly_comparison"]);
+});
+
+test("does not offset one instalment with another or report unused capacity and distant deadlines", async () => {
+  const actor = await owner("+2348016500003");
+  const academy = await programme(actor, "instalments", "Academy instalments", true);
+  await db.execute("UPDATE neo_programme_instances SET status = 'open', closes_at = $1 WHERE id = $2",
+    ["2026-03-17T00:00:00.001Z", academy.id]);
+  const id = await application(actor, academy.id, "submitted", JAN);
+  await capture([actor.workspaceId, academy.id, id], 7_000_000, JAN, true, "first");
+  const input = request([academy.id], ["revenue", "completion"]);
+  const result = await readNeoProgrammeInsights(db, actor, input, { now: NOW });
+  assert.deepEqual(result.facts.map(({ kind, sourceCount, statement }) => [kind, sourceCount, statement]), [
+    ["outstanding_balance", 1, "The outstanding balance across 1 application is 10000000 NGN minor units."],
+  ]);
+});
+
+test("checkout review excludes each payable application once and matches payment export", async () => {
+  const actor = await owner("+2348016500009");
+  const league = await programme(actor, "checkout-review", "Checkout review league");
+  const future = "2099-01-01T00:00:00.000Z";
+  const addCheckout = async (applicationId: string, status: string, issued: boolean, expiresAt = future, providerState?: string) => {
+    const id = randomUUID();
+    await db.execute(`INSERT INTO neo_programme_payment_intents
+      (id, workspace_id, instance_id, submission_id, rule_key, operation_key, provider, provider_reference,
+       amount_minor_units, currency, status, checkout_issued_at, expires_at, created_at, provider_state)
+      VALUES ($1,$2,$3,$4,'team_fee',$1,'synthetic',$1,10000000,'NGN',$5,$6,$7,$8,$9)`,
+    [id, actor.workspaceId, league.id, applicationId, status, issued ? JAN : null, expiresAt, JAN, providerState ?? null]);
+  };
+
+  const reviewed = await application(actor, league.id, "submitted", JAN);
+  await addCheckout(reviewed, "review", true, future, "verification_unavailable");
+  await addCheckout(reviewed, "cancelled", true);
+  const expectedExportCounts = new Map([[reviewed, 2]]);
+  for (const [status, issued, expiresAt, providerState, pending] of [
+    ["initializing", false, future, null, 1],
+    ["pending", true, NOW, null, 1],
+    ["cancelled", true, future, null, 1],
+    ["pending", true, future, null, 0],
+    ["cancelled", true, future, "fully_refunded", 0],
+    ["cancelled", false, future, null, 0],
+  ] as const) {
+    const id = await application(actor, league.id, "submitted", JAN);
+    await addCheckout(id, status, issued, expiresAt, providerState ?? undefined);
+    expectedExportCounts.set(id, pending);
+  }
+  const withdrawn = await application(actor, league.id, "withdrawn", JAN);
+  await addCheckout(withdrawn, "review", true);
+  expectedExportCounts.set(withdrawn, 1);
+
+  const summary = await exportNeoProgrammePaymentSummary(db, { ...actor, instanceId: league.id });
+  assert.deepEqual(new Map(summary.rows.map(({ submissionId, pendingReconciliation }) => [submissionId, pendingReconciliation])),
+    expectedExportCounts);
+  const result = await readNeoProgrammeInsights(db, actor, request([league.id], ["completion", "revenue"]), { now: NOW });
+  assert.deepEqual(result.facts.map(({ kind, sourceCount, statement }) => [kind, sourceCount, statement]), [
+    ["balance_coverage", 7, "Excluded 4 of 7 payable applications from the balance because their payment evidence needs review."],
+    ["outstanding_balance", 3, "The outstanding balance across 3 applications is 30000000 NGN minor units."],
+  ]);
+});
+
+function changeBeforeReportLock(t: TestContext, table: string, change: () => Promise<unknown>) {
+  const query = db.query.bind(db);
+  const activity = { locks: 0, conflicts: 0 };
+  t.mock.method(db, "query", async (sql: string, params?: unknown[]) => {
+    if (!sql.includes(`FROM ${table} `) || !sql.endsWith("FOR SHARE")) return query(sql, params);
+    if (++activity.locks === 1) {
+      // Fix the read snapshot before the other connection commits its change.
+      await query("SELECT id FROM neo_workspaces WHERE id = $1", [params?.[0]]);
+      await change();
+    }
+    try {
+      return await query(sql, params);
+    } catch (error) {
+      if ((error as { code?: string }).code === "40001") activity.conflicts++;
+      throw error;
+    }
+  });
+  return activity;
+}
+
+test("concurrent report and access changes retry from a fresh PostgreSQL snapshot", async (t) => {
+  const actor = await owner("+2348016500010");
+  const league = await programme(actor, "concurrency", "Old League name");
+  await application(actor, league.id, "changes_requested", FEB);
+  const phone = "+2348016500011";
+  const reviewer = await createUser(db, { phoneNumber: phone, name: "Reviewer", roles: ["buyer"] });
+  const invitation = await createNeoWorkspaceInvitation(db, {
+    ...actor, invitedPhoneNumber: phone, roleKey: "reviewer", scopes: [{ type: "application", ref: league.definitionId }],
+    expiresAt: "2026-01-15T00:00:00.000Z", now: JAN,
+  });
+  const { member } = await acceptNeoWorkspaceInvitation(db, { actorUserId: reviewer.id, token: invitation.token, now: JAN });
+  const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: phone });
+  const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phone, platform: "web" });
+  const cookie = homesMobileSessionCookie(session.token).split(";")[0];
+  const path = `/workspace/reports/${actor.workspaceId}?view=insights&from=2026-01&through=2026-02&programme=${league.id}&metric=completion`;
+  let selectorCalls = 0;
+  const selectInsightHighlights: NeoInsightSelector = async () => { selectorCalls++; return ["F1"]; };
+  const readPage = () => webResponseForRequest(db, env, "GET", path, undefined, { cookie, selectInsightHighlights });
+  const current = await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema");
+  assert.ok(current);
+  assert.match(current.schema, /^neo_test_/);
+  const writer = openDatabase(testPostgresDatabaseUrl(), { schema: current.schema, dropSchemaOnClose: false });
+  try {
+    await t.test("concurrent programme update returns the new name", async (t) => {
+      const activity = changeBeforeReportLock(t, "neo_programme_instances", () =>
+        writer.execute("UPDATE neo_programme_instances SET name = $1 WHERE workspace_id = $2 AND id = $3",
+          ["Renamed League", actor.workspaceId, league.id]));
+      const response = await readPage();
+      assert.equal(response?.status, 200);
+      assert.match(String(response?.body), /Renamed League/);
+      assert.doesNotMatch(String(response?.body), /Old League name/);
+      assert.deepEqual(activity, { locks: 2, conflicts: 1 });
+      assert.equal(selectorCalls, 1);
+    });
+    await t.test("concurrent membership revocation refuses the signed request before explanation", async (t) => {
+      const activity = changeBeforeReportLock(t, "neo_workspace_members", () =>
+        revokeNeoWorkspaceMember(writer, { ...actor, memberId: member.id, now: NOW }));
+      const response = await readPage();
+      assert.equal(response?.status, 404);
+      assert.doesNotMatch(String(response?.body), /Renamed League|waiting for requested changes/);
+      assert.deepEqual(activity, { locks: 2, conflicts: 1 });
+      assert.equal(selectorCalls, 1);
+    });
+  } finally {
+    await writer.close();
+  }
+});
+
+test("allows cited AI highlights and falls back on invented content, malformed results or provider failure", async () => {
+  const actor = await owner("+2348016500004");
+  const league = await programme(actor, "insights", "<North> League");
+  await application(actor, league.id, "draft", STALE);
+  await application(actor, league.id, "changes_requested", FEB);
+  const input = request([league.id], ["completion"]);
+  const selection = await readNeoProgrammeInsights(db, actor, input, { now: NOW, selectHighlights: async (facts) => {
+    assert.deepEqual(facts, [
+      { id: "F1", kind: "stale_drafts", confidence: "review_signal", sourceCount: 2 },
+      { id: "F2", kind: "changes_requested", confidence: "recorded", sourceCount: 2 },
+    ]);
+    return ["F2", "F1"];
+  } });
+  assert.deepEqual(selection.explanation, { status: "grounded", method: "ai_selected", highlights: ["F2", "F1"] });
+  for (const selectHighlights of [
+    async () => ["F1", "F99"],
+    async () => ["F1", "F1"],
+    async () => Array(1),
+    async () => ({ ids: ["F1"], story: "<script>prediction()</script>" }),
+    async () => { throw new Error("provider failure"); },
+  ]) {
+    const fallback = await readNeoProgrammeInsights(db, actor, input, { now: NOW, selectHighlights });
+    assert.deepEqual(fallback.explanation, { status: "grounded", method: "recorded_facts", highlights: ["F1", "F2"] });
+    assert.deepEqual(fallback.facts, selection.facts);
+  }
+});
+
+test("refuses insufficient or unauthorized selections before the selector and checks signed web results", async () => {
+  const actor = await owner("+2348016500005");
+  const privateActor = await owner("+2348016500006");
+  const phone = "+2348016500007";
+  const reviewer = await createUser(db, { phoneNumber: phone, name: "Reviewer", roles: ["buyer"] });
+  const league = await programme(actor, "review", "<North> League");
+  const second = await programme(actor, "second", "Private programme");
+  const foreign = await programme(privateActor, "private", "Foreign workspace");
+  const invitation = await createNeoWorkspaceInvitation(db, { ...actor, invitedPhoneNumber: phone, roleKey: "reviewer",
+    scopes: [{ type: "application", ref: league.definitionId }], expiresAt: "2026-01-15T00:00:00.000Z", now: JAN });
+  await acceptNeoWorkspaceInvitation(db, { actorUserId: reviewer.id, token: invitation.token, now: JAN });
+  const limited = { ...actor, actorUserId: reviewer.id };
+  const branchPhone = "+2348016500008";
+  const branchUser = await createUser(db, { phoneNumber: branchPhone, name: "Branch reviewer", roles: ["buyer"] });
+  const branchInvite = await createNeoWorkspaceInvitation(db, { ...actor, invitedPhoneNumber: branchPhone, roleKey: "branch_manager",
+    scopes: [{ type: "branch", ref: "north" }], expiresAt: "2026-01-15T00:00:00.000Z", now: JAN });
+  await acceptNeoWorkspaceInvitation(db, { actorUserId: branchUser.id, token: branchInvite.token, now: JAN });
+  let selectorCalls = 0;
+  const selectHighlights: NeoInsightSelector = async () => { selectorCalls++; return ["F1"]; };
+  const options = { now: NOW, selectHighlights };
+  const empty = await readNeoProgrammeInsights(db, limited, request([league.id], ["completion"]), options);
+  assert.equal(empty.explanation.status, "insufficient_evidence");
+  assert.deepEqual(empty.facts, []);
+  await assert.rejects(readNeoProgrammeInsights(db, limited, request([second.id], ["completion"]), options), { code: "forbidden" });
+  await assert.rejects(readNeoProgrammeInsights(db, limited, request([league.id], ["revenue"]), options), { code: "forbidden" });
+  await assert.rejects(readNeoProgrammeInsights(db, limited, request([league.id], ["records"]), options), { code: "forbidden" });
+  await assert.rejects(readNeoProgrammeInsights(db, actor, request([league.id, foreign.id], ["completion"]), options), { code: "not_found" });
+  await assert.rejects(readNeoProgrammeInsights(db, { ...actor, actorUserId: branchUser.id },
+    request([league.id], ["completion"]), options), { code: "forbidden" });
+  assert.equal(selectorCalls, 0);
+
+  await application(actor, league.id, "changes_requested", FEB);
+  await application(actor, second.id, "changes_requested", FEB);
+  const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: phone });
+  const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phone, platform: "web" });
+  const cookie = homesMobileSessionCookie(session.token).split(";")[0];
+  const endpoint = `/workspace/reports/${actor.workspaceId}?view=insights&from=2026-01&through=2026-02&programme=`;
+  const scoped = `${endpoint}${league.id}&metric=completion`;
+  const webRequest = { cookie, selectInsightHighlights: selectHighlights };
+  assert.equal((await webResponseForRequest(db, env, "GET", scoped))?.status, 401);
+  for (const path of [`${endpoint}${second.id}&metric=completion`, `${endpoint}${foreign.id}&metric=completion`, `${scoped}&metric=revenue`]) {
+    const denied = await webResponseForRequest(db, env, "GET", path, undefined, webRequest);
+    assert.equal(denied?.status, 404);
+    assert.doesNotMatch(String(denied?.body), /Private programme|Foreign workspace|waiting/);
+  }
+  assert.equal(selectorCalls, 0);
+  const page = await webResponseForRequest(db, env, "GET", scoped, undefined, webRequest);
+  assert.equal(page?.status, 200);
+  assert.equal(page.headers?.["Cache-Control"], "private, no-store");
+  assert.match(String(page.body), /&lt;North&gt; League/);
+  assert.match(String(page.body), /Current application submissions · 1 checked/);
+  assert.doesNotMatch(String(page.body), /Private programme|Foreign workspace|sensitive@example/);
+  const json = await webResponseForRequest(db, env, "GET", `${scoped}&format=json`, undefined, webRequest);
+  assert.equal(json?.status, 200);
+  assert.equal(JSON.parse(String(json.body)).explanation.method, "ai_selected");
+  assert.equal(selectorCalls, 2);
+  assert.equal((await webResponseForRequest(db, env, "GET", scoped.replace("2026-02", "2099-02"), undefined, webRequest))?.status, 400);
+  assert.equal(selectorCalls, 2);
+});

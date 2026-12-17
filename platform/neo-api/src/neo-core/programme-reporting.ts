@@ -148,6 +148,14 @@ export async function readNeoProgrammeReport(
 ): Promise<NeoProgrammeReport> {
   const selection = parseNeoReportSelection(input.selection);
   const asOf = new Date(now).toISOString();
+  const months = neoProgrammeReportMonths(input, asOf);
+  return await db.transaction(async (tx) => {
+    const programmes = await authorizeNeoReport(tx, actor, selection);
+    return await aggregateNeoProgrammeReport(tx, actor.workspaceId, selection, programmes, months, asOf);
+  });
+}
+
+export function neoProgrammeReportMonths(input: { fromMonth: string; throughMonth: string }, asOf: string) {
   const currentMonth = neoReportMonth(asOf);
   const through = shiftNeoReportMonth(input.throughMonth, 0);
   const from = shiftNeoReportMonth(input.fromMonth, 0);
@@ -160,13 +168,10 @@ export async function readNeoProgrammeReport(
     months.push({ month, from: `${month}-01T00:00:00.000Z`,
       before: inProgress ? asOf : `${shiftNeoReportMonth(month, 1)}-01T00:00:00.000Z`, inProgress });
   }
-  return await db.transaction(async (tx) => {
-    const programmes = await authorizeNeoReport(tx, actor, selection);
-    return await aggregateReport(tx, actor.workspaceId, selection, programmes, months, asOf);
-  });
+  return months;
 }
 
-async function aggregateReport(
+export async function aggregateNeoProgrammeReport(
   db: AppDatabase, workspaceId: string, selection: NeoReportSelection, programmes: ReportProgramme[],
   months: NeoProgrammeReport["months"], asOf: string,
 ): Promise<NeoProgrammeReport> {

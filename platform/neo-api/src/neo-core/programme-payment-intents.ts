@@ -233,6 +233,11 @@ export async function getNeoProgrammePaymentPlan(db: AppDatabase, input: Payment
   });
 }
 
+export function programmeCheckoutNeedsReviewSql(asOfParameter: `$${number}`) {
+  return `i.status IN ('initializing', 'review') OR (i.status = 'pending' AND i.expires_at <= ${asOfParameter})
+    OR (i.status = 'cancelled' AND i.checkout_issued_at IS NOT NULL AND i.provider_state IS DISTINCT FROM 'fully_refunded')`;
+}
+
 export async function exportNeoProgrammePaymentSummary(
   db: AppDatabase, input: { actorUserId: string; workspaceId: string; instanceId: string; after?: string; limit?: number },
 ) {
@@ -270,8 +275,7 @@ export async function exportNeoProgrammePaymentSummary(
          WHERE event.workspace_id = $1 AND event.instance_id = $2 GROUP BY event.submission_id
        ), checkout_review AS (
          SELECT i.submission_id, ARRAY_AGG(i.id ORDER BY i.expires_at, i.id) AS ids FROM scoped_intents i
-         WHERE i.status IN ('initializing', 'review') OR (i.status = 'pending' AND i.expires_at <= $5)
-           OR (i.status = 'cancelled' AND i.checkout_issued_at IS NOT NULL AND i.provider_state IS DISTINCT FROM 'fully_refunded')
+         WHERE ${programmeCheckoutNeedsReviewSql("$5")}
          GROUP BY i.submission_id
        ), open_cases AS (
          SELECT i.submission_id FROM scoped_intents i

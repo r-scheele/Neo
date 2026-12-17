@@ -201,6 +201,7 @@ type WebRequestContext = {
   logisticsProvider?: LogisticsProvider;
   whatsappProvider?: WhatsAppProvider;
   sellerCatalogImportProvider?: SellerCatalogImportProvider;
+  selectInsightHighlights?: import("../neo-core/programme-insights").NeoInsightSelector;
 };
 
 export type WebResponse = {
@@ -510,6 +511,7 @@ export async function webResponseForRequest(
   if ((parts[0] === "workspace" || parts[0] === "seller") && parts[1] === "reports") {
     return await neoProgrammeReportResponse(db, method, parts, url.searchParams, {
       cookie: request?.cookie, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
+      selectInsightHighlights: request?.selectInsightHighlights,
     });
   }
 
