@@ -27,6 +27,8 @@ export type RuntimeEnv = {
   CLOSED_BETA_PHONE_NUMBERS?: string[];
   CLOSED_BETA_INVITE_TOKEN?: string;
   PUBLIC_WHATSAPP_PHONE_NUMBER?: string;
+  /** The single public Neo number used by the parent landing page. Leave unset until it routes every capability (issue #87). */
+  NEO_WHATSAPP_PHONE_NUMBER?: string;
   CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED?: boolean;
   CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED?: boolean;
   CLOSED_BETA_REAL_MONEY_ENABLED?: boolean;
@@ -170,6 +172,7 @@ const OPTIONAL_STRING_FIELDS = [
   "IDENTITY_CREDENTIAL_VERSION",
   "CLOSED_BETA_INVITE_TOKEN",
   "PUBLIC_WHATSAPP_PHONE_NUMBER",
+  "NEO_WHATSAPP_PHONE_NUMBER",
   "META_APP_ID",
   "META_APP_SECRET",
   "META_BUSINESS_ID",
@@ -416,6 +419,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
 
   validateHomesEnvironment(env, issues);
 
+  if (env.NEO_WHATSAPP_PHONE_NUMBER && !/^\+?\d{8,15}$/.test(env.NEO_WHATSAPP_PHONE_NUMBER.replace(/[\s-]/g, ""))) {
+    issues.push("NEO_WHATSAPP_PHONE_NUMBER must be an international phone number with 8 to 15 digits.");
+  }
   if (appEnv === "production" && env.COMMERCE_OPEN_BETA_ENABLED && !env.PUBLIC_WHATSAPP_PHONE_NUMBER) {
     issues.push("COMMERCE_OPEN_BETA_ENABLED requires PUBLIC_WHATSAPP_PHONE_NUMBER so public testers reach the exact Commerce route.");
   }

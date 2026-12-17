@@ -1,0 +1,5 @@
+# Rive CLI project for the Neo city landing status indicator.
+# Build:  rive . --verify          (no login)
+# Ship:   rive . --publish --output-dir=..   (needs `rive login`; writes ../neo-status.riv)
+name: neo-status
+main: NeoStatus

@@ -56,6 +56,9 @@ jobs:
       - name: Check documentation
         run: npm run docs:check
 
+      - name: Test landing page logic
+        run: node --test ../../landing/tests/*.test.mjs
+
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
 
