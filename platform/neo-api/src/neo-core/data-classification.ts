@@ -389,6 +389,38 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     deletion: { method: "cascade_on_workspace_delete", note: "Deleting the draft or a referenced grant removes the receipt. Credentials are stored only as hashes in the grant store." },
     legalHold: "not_applicable",
   },
+  {
+    table: "neo_booking_schedules",
+    category: "workspace_metadata",
+    privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "Schedule rules and blackout dates follow the workspace." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades through the workspace-owned schedule. Audit and outbox history follow their own retention rules." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_bookings",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["customer_key", "payment_evidence_key"],
+    retention: { kind: "while_active", note: "Reservation history includes an opaque customer reference and a hashed payment evidence key." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades through the workspace-owned schedule. Audit and outbox history follow their own retention rules." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_booking_requests",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["result_json"],
+    retention: { kind: "while_active", note: "Replay snapshots contain booking state and opaque customer references." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades through the workspace-owned schedule. Audit and outbox history follow their own retention rules." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_booking_waitlist",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["customer_key"],
+    retention: { kind: "while_active", note: "Waitlist history records an opaque customer reference." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades through the workspace-owned schedule. Audit and outbox history follow their own retention rules." },
+    legalHold: "supported",
+  },
 ];
 
 export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {
