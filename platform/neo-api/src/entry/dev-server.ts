@@ -7,6 +7,7 @@ import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
 import { queueSnapshot, runDurableWorkerOnce } from "../shared/durable-queue";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
+import { withNeoMonthlyReportOutbox } from "../neo-core/programme-report-schedules";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
@@ -240,7 +241,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappProvidersByRouteId,
     homesMobileAuth: { env, route: homesRoute },
   });
-  const scheduledOutbox = buildNeoScheduledOutboxHandler({ closeProgramme: closeNeoProgrammeFromScheduledAction });
+  const scheduledOutbox = withNeoMonthlyReportOutbox(buildNeoScheduledOutboxHandler({ closeProgramme: closeNeoProgrammeFromScheduledAction }));
   let workerRunning = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
