@@ -16,6 +16,8 @@ import type { UploadStorage } from "../shared/uploads";
 import type { WebResponse } from "./web";
 import { interpolateRegistrationCopy, publicRegistrationCopy } from "./neo-public-registration-copy";
 
+import { enqueueNeoRegistrationConfirmation, exchangeNeoWhatsAppRegistration } from "../../../../whatsapp/neo-registration/src/registration";
+
 type Draft = Awaited<ReturnType<typeof recoverNeoFormDraft>>;
 type Documents = NonNullable<Awaited<ReturnType<typeof getNeoRegistrationDocuments>>>;
 const MAX_BROWSER_DOCUMENT_BYTES = 5_000_000;
@@ -133,6 +135,13 @@ export async function neoPublicRegistrationResponse(
         throw error;
       }
     }
+    if (operation === "whatsapp" && parts.length === 6 && method === "GET") {
+      const access = await exchangeNeoWhatsAppRegistration(db, scope, query.get("handoff") ?? "", secret);
+      if (!access) return unavailable();
+      const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: access.statusToken });
+      const draft = await editableDraft(access.formToken, status.status);
+      return redirect(path, `${draft ? access.formToken : "-"}.${access.statusToken}`);
+    }
     if (operation === "resume" && parts.length === 6 && method === "GET") {
       const formToken = query.get("form");
       const statusToken = query.get("status") ?? "";
@@ -219,7 +228,10 @@ export async function neoPublicRegistrationResponse(
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) return renderPage(400, copy.ui("registration"), returnLink(path, t("latestRevision")));
       if (form.get("action") === "submit") {
         try {
-          await submitPublicNeoFormDraft(db, { ...scope, token: formToken, expectedRevision });
+          await db.transaction(async (tx) => {
+            await submitPublicNeoFormDraft(tx, { ...scope, token: formToken, expectedRevision });
+            await enqueueNeoRegistrationConfirmation(tx, scope);
+          });
         } catch (error) {
           if (!(error instanceof NeoFormValidationError)) throw error;
           const draft = await editableDraft(formToken, status.status);
