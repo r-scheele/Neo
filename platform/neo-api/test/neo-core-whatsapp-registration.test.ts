@@ -12,6 +12,7 @@ import { createAppServer } from "../src/entry/dev-server";
 import { NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { createProgrammeInstance, transitionProgrammeInstanceStatus } from "../src/neo-core/programme-runtime";
+import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
 import { issueNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
@@ -267,8 +268,21 @@ test("signed WhatsApp registration starts, resumes, and confirms one participant
     const beforeConfirmation = sent.length;
     const submits = await Promise.all([asWeb(path, cookie, submission), asWeb(path, cookie, submission)]);
     assert.deepEqual(submits.map((response) => response.status), [303, 303]);
+    await db.execute("CREATE SEQUENCE registration_release_attempt");
+    await db.execute(`CREATE FUNCTION fail_initial_releases() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF nextval('registration_release_attempt') <= 3 THEN
+          RAISE EXCEPTION 'registration release conflict' USING ERRCODE = '40001';
+        END IF;
+        RETURN NEW;
+      END $$`);
+    await db.execute(`CREATE TRIGGER reject_release BEFORE UPDATE ON outbox_commands FOR EACH ROW
+      WHEN (OLD.domain = 'neo-registration' AND OLD.response_json IS NOT NULL AND NEW.response_json IS NULL)
+      EXECUTE FUNCTION fail_initial_releases()`);
     rejection = 429;
     await run();
+    await db.execute("DROP TRIGGER reject_release ON outbox_commands");
+    assert.deepEqual(await db.query("SELECT last_value::int AS releases FROM registration_release_attempt"), [{ releases: 4 }]);
     const retry = await confirmationFor(path);
     assert.equal(retry?.status, "retry");
     assert.equal(retry?.response_json, null);
@@ -623,6 +637,23 @@ test("signed WhatsApp registration starts, resumes, and confirms one participant
     assert.equal(freshLink.pathname, failedLink.pathname);
     assert.notEqual(freshLink.search, failedLink.search);
     assert.equal((await asWeb(freshLink)).status, 303);
+    await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
+      VALUES ('starter-v1','starter',1,'Starter','{"messages":1,"automation_runs":1}')`);
+    await createNeoWorkspaceBilling(db).change({ ...actor, operationId: "activate", transition: {
+      kind: "activate", planVersionId: "starter-v1",
+      period: { startsAt: new Date(Date.now() - 60_000).toISOString(), endsAt: new Date(Date.now() + 3_600_000).toISOString() },
+    } });
+    const beforeLimit = sent.length;
+    await receive("RESUME other");
+    await run();
+    assert.equal(sent.length, beforeLimit + 1);
+    const chargedId = sent.at(-1)!.commandContext!.commandId;
+    await receive("RESUME other");
+    await run();
+    assert.equal(sent.length, beforeLimit + 1, "a second reply must not exceed the message limit");
+    assert.deepEqual(await db.query("SELECT operation_id FROM neo_billing_usage_events WHERE source='whatsapp_outbox'"), [
+      { operation_id: chargedId },
+    ]);
     const stored = JSON.stringify(await Promise.all([
       db.query("SELECT payload_json, result_json FROM inbox_events"),
       db.query("SELECT canonical_payload_json, response_json, error_message FROM outbox_commands"),
