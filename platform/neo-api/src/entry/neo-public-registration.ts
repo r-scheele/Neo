@@ -10,6 +10,7 @@ import { getNeoRegistrationDocuments, NeoDocumentCollectionError, type NeoDocume
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError, type NeoProgrammeSubmissionStatus } from "../neo-core/programme-runtime";
 import { NeoPublicAccessError } from "../neo-core/public-access";
+import { NeoBillingEntitlementError } from "../neo-core/workspace-billing";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import type { UploadStorage } from "../shared/uploads";
@@ -268,6 +269,9 @@ export async function neoPublicRegistrationResponse(
     const path = submissionId && ID.test(submissionId) ? `${root}/draft/${submissionId}` : start;
     if (error instanceof NeoFormValidationError) return renderPage(400, copy.ui("checkAnswers"),
       `<p role="alert">${validationDetail(error)}</p>${returnLink(path)}`);
+    if (error instanceof NeoBillingEntitlementError) {
+      return renderPage(409, copy.ui("submissionUnavailable"), `<p role="alert">${t("contactOrganiser")}</p>`);
+    }
     if (error instanceof NeoFormDraftError && error.code === "conflict") {
       return renderPage(409, copy.ui("draftChanged"), `<div role="alert">${returnLink(path, t("latestDraft"))}</div>`);
     }

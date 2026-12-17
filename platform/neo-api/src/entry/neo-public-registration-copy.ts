@@ -19,6 +19,8 @@ const ENGLISH = {
   replaceDocuments: "Replace requested documents",
   submitReplacement: "Submit replacement",
   checkAnswers: "Check your answers",
+  submissionUnavailable: "Registration temporarily unavailable",
+  contactOrganiser: "Contact the programme organiser to submit your registration.",
   draftChanged: "Draft changed",
   latestDraft: "Open the latest draft and try again.",
   documents: "Documents",
