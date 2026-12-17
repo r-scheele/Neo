@@ -5,7 +5,7 @@ import { NeoFormValidationError, projectNeoForm } from "./form-validation";
 import { NEO_PAGE_COMPONENT_CONTRACT, type NeoPageComponentType } from "./page-component-contract";
 import { PROGRAMME_PAYMENT_EVENT_TOTALS_SQL } from "./programme-payment-balances";
 import { resolveNeoPublicAccessToken } from "./public-access";
-import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
+import { resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { createNeoWorkflowEngine } from "./workflow-engine";
 
 type Viewer = { actorUserId: string; workspaceId: string };
@@ -63,7 +63,7 @@ function hasRenderedBinding(component: NeoPageComponentDefinition) {
 }
 
 async function readTable(db: AppDatabase, scope: { workspaceId: string; instanceId: string }, recordKey: string, fields: NeoFieldDefinition[],
-  offset: number, search: string, searchFields: string[], readGenericRecords: boolean): Promise<TableRow[]> {
+  offset: number, search: string, searchFields: string[]): Promise<TableRow[]> {
   if (!fields.length) return [];
   const columns = fields.map(({ key, type, options }) => ({
     key, type, ...(options ? { labels: Object.fromEntries(options.map(({ value, label }) => [value, label])) } : {}),
@@ -74,7 +74,7 @@ async function readTable(db: AppDatabase, scope: { workspaceId: string; instance
        WHERE workspace_id = $1 AND instance_id = $2 AND record_key = $3 AND kind = 'application'
        UNION ALL
        SELECT id, created_at, NULL AS status, data_json::jsonb AS data FROM neo_records
-       WHERE $9::boolean AND workspace_id = $1 AND instance_id = $2 AND record_type = $3 AND archived_at IS NULL
+       WHERE workspace_id = $1 AND instance_id = $2 AND record_type = $3 AND archived_at IS NULL
      ), fields AS (
        SELECT item->>'key' AS key, item->>'type' AS kind, item->'labels' AS labels, position
        FROM jsonb_array_elements($4::jsonb) WITH ORDINALITY AS column_field(item, position)
@@ -98,7 +98,7 @@ async function readTable(db: AppDatabase, scope: { workspaceId: string; instance
      ) projected
      WHERE $5 = '' OR projected.matched
      ORDER BY created_at DESC, id LIMIT $6 OFFSET $7`,
-    [scope.workspaceId, scope.instanceId, recordKey, JSON.stringify(columns), search, PAGE_SIZE + 1, offset, searchFields, readGenericRecords],
+    [scope.workspaceId, scope.instanceId, recordKey, JSON.stringify(columns), search, PAGE_SIZE + 1, offset, searchFields],
   );
 }
 
@@ -155,14 +155,6 @@ export async function loadNeoGeneratedPage(db: AppDatabase, input: Viewer & Page
     const { authorization } = await resolveNeoCoreTenantContext(tx, {
       workspaceId, actorUserId, permission: "programme.read", scope: { type: "application", ref: instance.definition_id },
     });
-    let readGenericRecords: boolean;
-    try {
-      await resolveNeoCoreTenantContext(tx, { workspaceId, actorUserId, permission: "programme.read" });
-      readGenericRecords = true;
-    } catch (error) {
-      if (!(error instanceof NeoTenantIsolationError) || error.code !== "forbidden") throw error;
-      readGenericRecords = false;
-    }
     const { compiled: { definition } } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId, versionId: instance.version_id });
     const visible = (component: NeoPageComponentDefinition) => NEO_PAGE_COMPONENT_CONTRACT[component.type].permissions
       .every((permission) => authorization.permissions.includes(permission));
@@ -240,7 +232,7 @@ export async function loadNeoGeneratedPage(db: AppDatabase, input: Viewer & Page
           const recordKey = binding!.recordKey!;
           const searchFields = fields.filter(({ key }) => selectedSearch?.columns?.includes(key)).map(({ key }) => key);
           const search = selectedSearch?.binding?.recordKey === recordKey ? options.search : "";
-          const rows = await readTable(tx, input, recordKey, fields, options.offset, search, searchFields, readGenericRecords);
+          const rows = await readTable(tx, input, recordKey, fields, options.offset, search, searchFields);
           return projectRecords(definition, component.type, fields, rows);
         }
       }

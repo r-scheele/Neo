@@ -4,6 +4,7 @@ import { insertNeoCoreAuditLog, recordNeoWorkspaceAuditEvent } from "./workspace
 import type { AppDatabase } from "../shared/db";
 import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
+import type { NeoWorkspacePermission } from "./membership";
 import {
   NeoTenantIsolationError,
   resolveNeoCoreTenantContext,
@@ -98,6 +99,28 @@ export async function issueNeoPublicAccessToken(db: AppDatabase, input: {
           throw error;
         }
       }
+    }
+    if (scopeType !== "document_request") {
+      const permissions: Record<NeoPublicAccessCapability, NeoWorkspacePermission> = {
+        "record.read": scopeType === "programme" ? "programme.read" : "submission.read",
+        "form.submit": "programme.manage",
+        "document.upload": "document.review",
+        "document.download_own": "document.read",
+        "payment.initiate": "payment.manage",
+        "status.read_own": "submission.read",
+      };
+      if (capabilities.some((capability) => !context.authorization.permissions.includes(permissions[capability]))) {
+        throw new NeoPublicAccessError("forbidden", "Access denied.");
+      }
+    }
+    if (scopeType === "programme" || scopeType === "submission") {
+      const target = await transaction.queryOne<{ id: string }>(
+        scopeType === "programme"
+          ? "SELECT id FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR KEY SHARE"
+          : "SELECT id FROM neo_programme_submissions WHERE workspace_id = $1 AND id = $2 FOR KEY SHARE",
+        [context.workspaceId, scopeRef],
+      );
+      if (!target) throw new NeoPublicAccessError("not_found", "The token target is unavailable.");
     }
     await transaction.execute(
       `INSERT INTO neo_public_access_tokens (

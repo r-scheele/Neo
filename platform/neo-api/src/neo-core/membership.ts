@@ -255,8 +255,15 @@ export async function authorizeNeoWorkspacePermission(db: AppDatabase, input: {
       owner: true,
     };
   }
-  const member = await db.queryOne<MemberJoinRow>(
-    `SELECT m.*, r.key AS role_key, r.permissions_json
+  // Read the role and scopes from one snapshot so a concurrent membership
+  // change cannot combine the previous role with newly granted scopes.
+  const member = await db.queryOne<MemberJoinRow & { scopes: NeoWorkspaceScope[] }>(
+    `SELECT m.*, r.key AS role_key, r.permissions_json,
+            COALESCE((
+              SELECT jsonb_agg(jsonb_build_object('type', scope_type, 'ref', scope_ref)
+                               ORDER BY scope_type, scope_ref)
+              FROM neo_workspace_member_scopes WHERE member_id = m.id
+            ), '[]'::jsonb) AS scopes
      FROM neo_workspace_members m
      JOIN neo_workspace_roles r ON r.id = m.role_id AND r.workspace_id = m.workspace_id
      WHERE m.workspace_id = $1 AND m.user_id = $2`,
@@ -266,7 +273,7 @@ export async function authorizeNeoWorkspacePermission(db: AppDatabase, input: {
   if (member.role_key === "owner") throw new NeoMembershipError("forbidden", "Access denied.");
   const permissions = parsePermissions(member.permissions_json);
   if (!permissions.includes(input.permission)) throw new NeoMembershipError("forbidden", "Access denied.");
-  const scopes = await loadMemberScopes(db, member.id);
+  const scopes = member.scopes;
   const workspaceScope: NeoWorkspaceScope = { type: "workspace", ref: workspaceId };
   if (scope) {
     const allowed = scopes.some((candidate) => candidate.type === "workspace" && candidate.ref === workspaceId)
