@@ -161,6 +161,17 @@ test("campaigns pin a reviewed audience, enforce consent and cost, and recover t
 
     await changeConsent(preQueueOptOut!.id, false);
     await changeConsent(wrongPurpose!.id, true);
+    // Both sweeps must select the same target before either can advance the audience.
+    const query = db.query.bind(db);
+    let release!: () => void;
+    const bothSelected = new Promise<void>((resolve) => { release = resolve; });
+    let selected = 0;
+    t.mock.method(db, "query", async (sql: string, params?: unknown[]) => {
+      const rows = await query(sql, params);
+      if (++selected === 2) release();
+      await bothSelected;
+      return rows;
+    }, { times: 2 });
     assert.equal((await Promise.all([
       sweep(db, { now: at(0) }), sweep(db, { now: at(0) }),
     ])).reduce((a, b) => a + b), 1);
