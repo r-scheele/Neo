@@ -36,9 +36,9 @@ export function scheduledActionProblem(definition: NeoApplicationDefinition, rul
   }
   if (trigger.type === "before_due_date") {
     const payment = definition.payments.rules.find(({ key }) => key === trigger.paymentRuleKey);
-    if (definition.payments.rules.length !== 1 || payment?.schedule !== "instalments"
+    if (payment?.schedule !== "instalments"
       || !payment.instalments?.every(({ dueOffsetDays }) => dueOffsetDays !== undefined)) {
-      return "Instalment reminders require one published payment rule with a due offset for every instalment.";
+      return "Instalment reminders require a published payment rule with a due offset for every instalment.";
     }
     if (payment.instalments.some((item, index, all) => index > 0 && item.dueOffsetDays! < all[index - 1]!.dueOffsetDays!)) {
       return "Instalment due offsets must follow the payment schedule order.";

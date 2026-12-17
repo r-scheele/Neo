@@ -34,7 +34,7 @@ export type NeoProgrammeInstanceStatus = "draft" | "open" | "paused" | "closed" 
 export type NeoProgrammeSubmissionKind = "application" | "participant";
 export type NeoProgrammeSubmissionStatus = "draft" | "submitted" | "under_review" | "changes_requested" | "approved" | "rejected" | "withdrawn";
 export type NeoProgrammePaymentStatus = "not_recorded" | "pending" | "partially_paid" | "verified" | "failed" | "refund_required";
-export type NeoProgrammePaymentEventStatus = "verified" | "failed";
+export type NeoProgrammePaymentEventStatus = "verified" | "failed" | "refunded";
 export type NeoProgrammeCapacityChangeStatus = "proposed" | "approved" | "rejected";
 export type NeoProgrammePermission = "workspace.read" | "programme.read" | "programme.manage" | "submission.read" | "submission.review" | "submission.approve" | "payment.read" | "payment.manage";
 
@@ -216,7 +216,10 @@ export async function transitionProgrammeInstanceStatus(db: AppDatabase, input: 
        WHERE workspace_id = $7 AND id = $8`,
       [to, openedAt, closesAt ?? before.closesAt ?? null, closedAt, archivedAt, now, context.workspaceId, instanceId],
     );
-    if (to === "archived") await cancelPendingApprovalRuns(transaction, { workspaceId: context.workspaceId, instanceId, now });
+    if (to === "archived") {
+      await cancelPendingApprovalRuns(transaction, { workspaceId: context.workspaceId, instanceId, now });
+      await cancelUnsettledProgrammePayments(transaction, context.workspaceId, instanceId);
+    }
     const updated = mapInstanceRow(await loadInstanceRow(transaction, context.workspaceId, instanceId));
     if (to === "closed" || to === "archived") {
       await cancelNeoScheduledActions(transaction, {
@@ -573,7 +576,8 @@ async function transitionSubmission(
     const decidedAt = to === "approved" || to === "rejected" ? now : before.decidedAt ?? null;
     const withdrawnAt = to === "withdrawn" ? now : before.withdrawnAt ?? null;
     await transaction.execute(
-      `UPDATE neo_programme_submissions SET status = $1, submitted_at = $2, decided_at = $3, withdrawn_at = $4, updated_at = $5
+      `UPDATE neo_programme_submissions SET status = $1, submitted_at = $2, decided_at = $3, withdrawn_at = $4, updated_at = $5,
+         first_submitted_at = CASE WHEN submitted_at IS NULL THEN $2 ELSE first_submitted_at END
        WHERE workspace_id = $6 AND id = $7`,
       [to, submittedAt, decidedAt, withdrawnAt, now, context.workspaceId, submissionId],
     );
@@ -590,6 +594,7 @@ async function transitionSubmission(
     const rowAfter = await loadSubmissionRow(transaction, context.workspaceId, submissionId);
     let updated = mapSubmissionRow(rowAfter);
     if (to === "withdrawn" || to === "rejected") {
+      await cancelUnsettledProgrammePayments(transaction, context.workspaceId, instance.id, submissionId);
       updated = await reconcileSubmissionPaymentStatus(transaction, context.workspaceId, rowAfter, resolveRequiredTotalMinorUnits(definition!), now);
     }
     if (before.kind === "application" && definition) {
@@ -826,12 +831,21 @@ export async function decideProgrammeCapacityChange(db: AppDatabase, input: {
   });
 }
 
+export function withProgrammePaymentCollectionLock<T>(db: AppDatabase, input: {
+  workspaceId: string; instanceId: string; submissionId: string;
+}, action: () => Promise<T>): Promise<T> {
+  return db.withAdvisoryLock(`neo-programme-payment-collection:${JSON.stringify([input.workspaceId, input.instanceId, input.submissionId])}`, action);
+}
+
 export async function recordProgrammePaymentEvent(db: AppDatabase, input: {
   actorUserId: string; workspaceId: string; instanceId: string; submissionId: string; providerEventKey: string;
   status: NeoProgrammePaymentEventStatus; amountMinorUnits: number; currency: string; occurredAt?: string; now?: string;
 }): Promise<{ event: NeoProgrammePaymentEventRecord; duplicate: boolean; submission: NeoProgrammeSubmissionRecord }> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "submissionId", "providerEventKey", "status", "amountMinorUnits", "currency", "occurredAt", "now"]), "Payment event recording");
   const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "payment.manage");
+  if (context.environment !== "test") {
+    throw new NeoProgrammeRuntimeError("forbidden", "Programme payments require verified provider evidence.");
+  }
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
   const submissionId = requiredText(input.submissionId, "Submission id", 200);
   const providerEventKey = requiredText(input.providerEventKey, "Provider event key", 200);
@@ -842,7 +856,7 @@ export async function recordProgrammePaymentEvent(db: AppDatabase, input: {
   const occurredAt = validateNowValue(input.occurredAt ?? input.now ?? new Date().toISOString(), "Occurred timestamp");
   const now = validateNow(input.now);
   const id = randomUUID();
-  return await db.transaction(async (transaction) => {
+  return await withProgrammePaymentCollectionLock(db, { workspaceId: context.workspaceId, instanceId, submissionId }, () => db.transaction(async (transaction) => {
     const instance = await transaction.queryOne<InstanceRow>(
       "SELECT * FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
       [context.workspaceId, instanceId],
@@ -870,6 +884,12 @@ export async function recordProgrammePaymentEvent(db: AppDatabase, input: {
     const row = await transaction.queryOne<SubmissionRow>("SELECT * FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 FOR UPDATE", [context.workspaceId, instanceId, submissionId]);
     if (!row) throw new NeoProgrammeRuntimeError("not_found", "Submission not found.");
     if (row.kind !== "application") throw new NeoProgrammeRuntimeError("payment_mismatch", "Only application submissions accept programme payments.");
+    if (status === "verified" && await transaction.queryOne(
+      `SELECT 1 FROM neo_programme_payment_receipts WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3
+       AND disposition = 'allocated' LIMIT 1`, [context.workspaceId, instanceId, submissionId],
+    )) {
+      throw new NeoProgrammeRuntimeError("payment_mismatch", "Provider-backed payments require verified provider evidence.");
+    }
     const definition = (await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id)).compiled.definition;
     if (currency !== definition.payments.currency) throw new NeoProgrammeRuntimeError("payment_mismatch", "Payment currency does not match the application definition.");
     await transaction.execute(
@@ -878,10 +898,8 @@ export async function recordProgrammePaymentEvent(db: AppDatabase, input: {
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
       [id, context.workspaceId, instanceId, submissionId, providerEventKey, status, amountMinorUnits, currency, occurredAt, now],
     );
-    const updated = await reconcileSubmissionPaymentStatus(transaction, context.workspaceId, row, resolveRequiredTotalMinorUnits(definition), now);
-    if ((instance.status === "open" || instance.status === "paused") && row.payment_status !== "verified" && updated.paymentStatus === "verified") {
-      await recordNeoScheduleEvent(transaction, scheduleScope(instance, definition), { type: "payment_verified", submissionId, now });
-    }
+    if (status === "verified") await cancelUnsettledProgrammePayments(transaction, context.workspaceId, instanceId, submissionId);
+    const updated = await reconcileAndScheduleProgrammePayment(transaction, instance, row, definition, id, now);
     const event = mapPaymentEventRow(await loadPaymentEventRow(transaction, context.workspaceId, id));
     await insertNeoCoreAuditLog(transaction, context.workspaceId, {
       actor: { actorType: "user", actorId: context.actorUserId }, action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.paymentEventRecorded,
@@ -889,7 +907,15 @@ export async function recordProgrammePaymentEvent(db: AppDatabase, input: {
       after: { instanceId, submissionId, providerEventKey, status, amountMinorUnits, currency, paymentStatus: updated.paymentStatus },
     });
     return { event, duplicate: false, submission: updated };
-  });
+  }));
+}
+
+async function cancelUnsettledProgrammePayments(db: AppDatabase, workspaceId: string, instanceId: string, submissionId?: string) {
+  await db.execute(
+    `UPDATE neo_programme_payment_intents SET status = 'cancelled', checkout_url = NULL
+     WHERE workspace_id = $1 AND instance_id = $2 AND ($3::text IS NULL OR submission_id = $3)
+       AND status IN ('reserved', 'initializing', 'pending', 'review')`, [workspaceId, instanceId, submissionId ?? null],
+  );
 }
 
 async function requireTenantContext(db: AppDatabase, actorUserId: string, workspaceId: string, permission: NeoProgrammePermission, scope?: { type: "application"; ref: string }) {
@@ -974,12 +1000,41 @@ function derivePaymentStatus(
 
 async function loadPaymentEvidence(db: AppDatabase, workspaceId: string, submissionId: string): Promise<PaymentEvidence> {
   const row = await db.queryOne<{ cumulative: number; failed: number }>(
-    `SELECT COALESCE(SUM(amount_minor_units) FILTER (WHERE status = 'verified'), 0) AS cumulative,
+    `SELECT COALESCE(SUM(CASE status WHEN 'verified' THEN amount_minor_units WHEN 'refunded' THEN -amount_minor_units ELSE 0 END), 0)::bigint AS cumulative,
             COUNT(*) FILTER (WHERE status = 'failed') AS failed
      FROM neo_programme_payment_events WHERE workspace_id = $1 AND submission_id = $2`,
     [workspaceId, submissionId],
   );
   return { cumulativeVerifiedMinorUnits: row?.cumulative ?? 0, hasFailedEvent: (row?.failed ?? 0) > 0 };
+}
+
+export async function reconcileNeoProgrammePaymentEvidence(db: AppDatabase, input: {
+  workspaceId: string; instanceId: string; submissionId: string; evidenceEventId: string; now: string;
+}): Promise<NeoProgrammeSubmissionRecord> {
+  return await db.transaction(async (tx) => {
+    const instance = await tx.queryOne<InstanceRow>(
+      "SELECT * FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [input.workspaceId, input.instanceId],
+    );
+    const submission = await tx.queryOne<SubmissionRow>(
+      "SELECT * FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 FOR UPDATE",
+      [input.workspaceId, input.instanceId, input.submissionId],
+    );
+    if (!instance || !submission) throw new NeoProgrammeRuntimeError("not_found", "Submission not found.");
+    const { compiled } = await loadVerifiedVersion(tx, input.workspaceId, instance.version_id);
+    return await reconcileAndScheduleProgrammePayment(tx, instance, submission, compiled.definition, input.evidenceEventId, input.now);
+  });
+}
+
+async function reconcileAndScheduleProgrammePayment(
+  db: AppDatabase, instance: InstanceRow, submission: SubmissionRow, definition: NeoApplicationDefinition, evidenceEventId: string, now: string,
+) {
+  const updated = await reconcileSubmissionPaymentStatus(db, instance.workspace_id, submission, resolveRequiredTotalMinorUnits(definition), now);
+  if ((instance.status === "open" || instance.status === "paused") && submission.payment_status !== "verified" && updated.paymentStatus === "verified") {
+    await recordNeoScheduleEvent(db, scheduleScope(instance, definition), {
+      type: "payment_verified", submissionId: submission.id, transitionKey: evidenceEventId, now,
+    });
+  }
+  return updated;
 }
 
 // Reconciles a submission's stored payment_status from its evidence + status, inside the caller's
