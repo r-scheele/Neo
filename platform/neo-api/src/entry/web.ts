@@ -3,6 +3,8 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { NeoApplicationCreationPlanner } from "../neo-core/application-creation";
+import { neoApplicationCreationResponse } from "./neo-application-creation";
 import { neoProgrammePageResponse } from "./neo-programme-pages";
 import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
 import type { NeoDocumentInspection } from "../neo-core/document-collection";
@@ -202,6 +204,7 @@ type WebRequestContext = {
   logisticsProvider?: LogisticsProvider;
   whatsappProvider?: WhatsAppProvider;
   sellerCatalogImportProvider?: SellerCatalogImportProvider;
+  neoApplicationCreationPlanner?: NeoApplicationCreationPlanner;
 };
 
 export type WebResponse = {
@@ -514,6 +517,11 @@ export async function webResponseForRequest(
   }
 
   if (parts[0] === "seller") {
+    if (parts[1] === "programmes" && parts[3] === "create" && (method === "GET" ? parts.length === 4 : parts.length === 5)) {
+      return await neoApplicationCreationResponse(db, env, {
+        workspaceId: parts[2]!, method, step: parts[4], body: textBody, cookie: request?.cookie, contentType: request?.contentType,
+      }, request?.neoApplicationCreationPlanner);
+    }
     if (parts[1] === "programmes") return await neoProgrammePageResponse(db, method, parts, url.searchParams, request?.cookie, env.AUTH_SESSION_SECRET);
     return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType, request?.sellerCatalogImportProvider);
   }
