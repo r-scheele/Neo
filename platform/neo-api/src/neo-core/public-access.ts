@@ -4,6 +4,7 @@ import { insertNeoCoreAuditLog, recordNeoWorkspaceAuditEvent } from "./workspace
 import type { AppDatabase } from "../shared/db";
 import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
+import { neoDocumentReplacementRequested } from "./document-review-state";
 import {
   NeoTenantIsolationError,
   resolveNeoCoreTenantContext,
@@ -199,6 +200,37 @@ export async function resolveNeoPublicAccessToken(db: AppDatabase, input: Public
   });
 }
 
+type RegistrationFormAccess = { workspaceId: string; instanceId: string; submissionId: string; token: string };
+
+export async function resolveNeoRegistrationFormAccess(db: AppDatabase, input: RegistrationFormAccess) {
+  return await db.transaction(async (tx) => {
+    const now = new Date().toISOString();
+    const row = await readPublicToken(tx, {
+      workspaceId: input.workspaceId, scopeType: "submission", scopeRef: input.submissionId, requiredCapability: "form.submit",
+    }, publicTokenHash(input.token), now, " FOR SHARE");
+    return await readReplacementAccess(tx, input, row);
+  });
+}
+
+async function readReplacementAccess(db: AppDatabase, input: RegistrationFormAccess, row: TokenRow) {
+  if (row.max_uses === null || row.used_count < row.max_uses) return undefined;
+  // The original form grant can re-open only a staff-reopened registration with a document correction.
+  const revisions = await db.query<{ pending: boolean }>(
+    `SELECT (revision.replaced_at IS NULL) AS pending FROM neo_public_registration_starts start
+     JOIN neo_programme_submissions submission ON submission.workspace_id = start.workspace_id
+       AND submission.instance_id = start.instance_id AND submission.id = start.submission_id
+     JOIN neo_document_requests request ON request.workspace_id = start.workspace_id
+       AND request.instance_id = start.instance_id AND request.submission_id = start.submission_id
+     JOIN neo_document_revisions revision ON revision.workspace_id = request.workspace_id AND revision.request_id = request.id
+     WHERE start.workspace_id = $1 AND start.instance_id = $2 AND start.submission_id = $3 AND start.form_grant_id = $4
+       AND submission.status = 'changes_requested' AND submission.submitted_at IS NOT NULL
+       AND ${neoDocumentReplacementRequested} AND (revision.replaced_at IS NULL OR revision.replaced_at >= submission.submitted_at)`,
+    [input.workspaceId, input.instanceId, input.submissionId, row.id],
+  );
+  if (!revisions.length) throw invalidToken();
+  return { canResubmit: revisions.some(({ pending }) => !pending) && !revisions.some(({ pending }) => pending) };
+}
+
 export async function submitWithNeoPublicFormAccess(db: AppDatabase, input: {
   workspaceId: string; instanceId: string; submissionId: string; expectedRevision: number; token: string;
 }, submit: (transaction: AppDatabase) => Promise<string>) {
@@ -216,9 +248,10 @@ export async function submitWithNeoPublicFormAccess(db: AppDatabase, input: {
       key,
     );
     if (receipt) return { submissionId: input.submissionId, status: "submitted" as const, submittedAt: receipt.submitted_at };
-    assertPublicTokenHasUses(row);
+    const replacement = await readReplacementAccess(transaction, input, row);
+    if (replacement && !replacement.canResubmit) throw invalidToken();
     const submittedAt = await submit(transaction);
-    await consumePublicTokenUse(transaction, row, submittedAt);
+    if (!replacement) await consumePublicTokenUse(transaction, row, submittedAt);
     await transaction.execute(
       `INSERT INTO neo_form_submission_receipts
        (workspace_id, instance_id, submission_id, revision, public_access_token_id, submitted_at)
@@ -229,13 +262,19 @@ export async function submitWithNeoPublicFormAccess(db: AppDatabase, input: {
   });
 }
 
+export function neoDocumentUploadTokenScope(input: { requestId: string; submissionId: string; formToken?: string }) {
+  return input.formToken === undefined
+    ? { scopeType: "document_request" as const, scopeRef: input.requestId }
+    : { scopeType: "submission" as const, scopeRef: input.submissionId };
+}
+
 export async function readNeoPublicDocumentUploadReceipt(db: AppDatabase, input: {
-  token: string; workspaceId: string; instanceId: string; submissionId: string; requestId: string; operationKey: string;
+  token: string; workspaceId: string; instanceId: string; submissionId: string; requestId: string; operationKey: string; formToken?: string;
 }) {
   const hash = publicTokenHash(input.token);
   return await db.transaction(async (tx) => {
     const row = await readPublicToken(tx, {
-      workspaceId: input.workspaceId, scopeType: "document_request", scopeRef: input.requestId, requiredCapability: "document.upload",
+      workspaceId: input.workspaceId, ...neoDocumentUploadTokenScope(input), requiredCapability: "document.upload",
     }, hash, new Date().toISOString(), " FOR SHARE");
     const workspace = await tx.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 AND status = 'active' FOR SHARE", [row.workspace_id]);
     if (!workspace) throw invalidToken();
@@ -258,7 +297,7 @@ export async function readNeoPublicDocumentUploadReceipt(db: AppDatabase, input:
 
 export async function startWithNeoPublicProgrammeAccess(db: AppDatabase, input: {
   workspaceId: string; instanceId: string; formKey: string; token: string; operationKey: string; secret: string;
-}, startDraft: (transaction: AppDatabase) => Promise<{ submissionId: string }>) {
+}, startDraft: (transaction: AppDatabase, mayUpload: boolean) => Promise<{ submissionId: string }>) {
   if (!/^[A-Za-z0-9_-]{32,128}$/.test(input.operationKey) || typeof input.secret !== "string" || input.secret.length < 32) {
     throw new NeoPublicAccessError("invalid_input", "A valid registration operation is required.");
   }
@@ -291,11 +330,12 @@ export async function startWithNeoPublicProgrammeAccess(db: AppDatabase, input: 
       return { submissionId: previous.submission_id, formToken, statusToken, expiresAt: status.expires_at, duplicate: true };
     }
     assertPublicTokenHasUses(parent);
-    const { submissionId } = await startDraft(tx);
+    const capabilities = parseCapabilities(parent.capabilities_json);
+    const { submissionId } = await startDraft(tx, capabilities.includes("document.upload"));
     const expiresAt = new Date(Date.parse(now) + 7 * 24 * 60 * 60 * 1000).toISOString();
     const formGrant = randomUUID();
     const statusGrant = randomUUID();
-    const clientCapabilities = parseCapabilities(parent.capabilities_json).filter((capability) =>
+    const clientCapabilities = capabilities.filter((capability) =>
       capability === "document.upload" || capability === "document.download_own" || capability === "payment.initiate",
     );
     for (const [id, token, capabilities, maxUses] of [
