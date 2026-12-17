@@ -107,7 +107,7 @@ test("campaigns pin a reviewed audience, enforce consent and cost, and recover t
     queueAccepted("synthetic-1");
     await work(db, new Date().toISOString());
     await receive(db, {
-      eventId: "prior-bounce", providerReference: "synthetic-1", status: "bounced",
+      eventId: "prior-bounce", providerReference: "synthetic-1", idempotencyKey: sent[0]!.idempotencyKey, status: "bounced",
     });
 
     const audience = [];
@@ -187,11 +187,14 @@ test("campaigns pin a reviewed audience, enforce consent and cost, and recover t
       assert.equal(deferred.attempts, 0);
       assert.equal(deferred.nextAttemptAt, at(10));
 
+      await assert.rejects(receive(resumed, {
+        eventId: "wrong-key", providerReference: "synthetic-2", idempotencyKey: sent[0]!.idempotencyKey, status: "delivered",
+      }), { code: "not_found" });
       const accepted = await receive(resumed,
-        { eventId: "first-delivered", providerReference: "synthetic-2", status: "delivered" });
+        { eventId: "first-delivered", providerReference: "synthetic-2", idempotencyKey: sent[1]!.idempotencyKey, status: "delivered" });
       assert.equal(accepted.duplicate, false);
       assert.equal((await receive(resumed,
-        { eventId: "first-delivered", providerReference: "synthetic-2", status: "delivered" })).duplicate, true);
+        { eventId: "first-delivered", providerReference: "synthetic-2", idempotencyKey: sent[1]!.idempotencyKey, status: "delivered" })).duplicate, true);
 
       results.push({ status: "reconciling" });
       const unresolved = (await work(resumed, at(10))).outbox;
@@ -205,7 +208,7 @@ test("campaigns pin a reviewed audience, enforce consent and cost, and recover t
         idempotencyKey: ambiguous.idempotencyKey, costMinorUnits: 1,
       });
       assert.equal((await getOutboxCommand(resumed, unresolved.id)).status, "reconciling");
-      await receive(resumed, { eventId: "provider-bounced", providerReference: "resolved-3", status: "bounced" });
+      await receive(resumed, { eventId: "provider-bounced", providerReference: "resolved-3", idempotencyKey: ambiguous.idempotencyKey, status: "bounced" });
       assert.equal((await getOutboxCommand(resumed, unresolved.id)).status, "dead_letter");
       const expensive = createNeoCampaignMockAdapter({ ...workspaces, maximumCostMinorUnits: 5 });
       const overCeiling = new Map([[routeKey, expensive.adapter]]);
@@ -237,7 +240,7 @@ test("campaigns pin a reviewed audience, enforce consent and cost, and recover t
         approved: 3, pending: 0, suppressed: 2, delivered: 0, failed: 0, accepted: 1, queued: 0,
         unresolved: 0, opted_out: 0, bounced: 0, provider_opted_out: 0, recorded_cost: 5,
       });
-      const optOut = { eventId: "provider-opt-out", providerReference: "synthetic-2", status: "opted_out" as const };
+      const optOut = { eventId: "provider-opt-out", providerReference: "synthetic-2", idempotencyKey: sent[1]!.idempotencyKey, status: "opted_out" as const };
       assert.equal((await receive(resumed, optOut)).duplicate, false);
       assert.deepEqual((await readNeoCommunicationCampaign(resumed, review)).counts, {
         approved: 5, pending: 0, suppressed: 3, delivered: 1, failed: 1, accepted: 0, queued: 0,
@@ -367,7 +370,7 @@ test("campaigns pin a reviewed audience, enforce consent and cost, and recover t
       assert.equal(waiting?.status, "pending");
       assert.equal(waiting?.attempts, 0);
       assert.equal(sent.length, beforeWorker + 1);
-      const optOutCharge = { eventId: "over-ceiling-opt-out", providerReference: "worker-charge",
+      const optOutCharge = { eventId: "over-ceiling-opt-out", providerReference: "worker-charge", idempotencyKey: sent[beforeWorker]!.idempotencyKey,
         status: "opted_out" as const, costMinorUnits: 5 };
       await assert.rejects(receiveNeoMessageDeliveryEvent(resumed, routeKey, optOutCharge, adapters), { code: "blocked" });
       assert.equal((await receive(resumed, optOutCharge)).duplicate, false);
