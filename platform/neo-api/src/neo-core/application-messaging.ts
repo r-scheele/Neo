@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
-import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, NEO_APPLICATION_MESSAGE, resolveOutboxReconciliation, TransientProviderError, type OutboxCommand } from "../shared/durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, lockMessageClaim, NEO_APPLICATION_MESSAGE, resolveOutboxReconciliation, TransientProviderError, type OutboxCommand } from "../shared/durable-queue";
 import { defineDomainQueueRegistration } from "../shared/platform/domain-queue";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
@@ -453,10 +453,12 @@ export type NeoApplicationMessageAdapter = {
   workspaceId: string;
   channel: Exclude<Channel, "in_app">;
   maximumCostMinorUnits: number;
+  // Verified receipts must echo the send key even if the local acknowledgement is lost.
+  receiptCorrelation: "idempotency_key";
   // Start the provider request before yielding, and stop on signal cancellation.
   send: (message: { recipientUserId: string; body: string; idempotencyKey: string; signal: AbortSignal }) => Promise<AdapterResult>;
   verifyDeliveryEvent: (payload: unknown) => Promise<{
-    eventId: string; providerReference: string; status: "delivered" | "failed" | "bounced" | "opted_out"; idempotencyKey?: string; costMinorUnits?: number;
+    eventId: string; providerReference: string; status: "delivered" | "failed" | "bounced" | "opted_out"; idempotencyKey: string; costMinorUnits?: number;
   }>;
 };
 
@@ -471,6 +473,7 @@ export function createNeoCampaignMockAdapter(
   const receipts = new WeakSet<object>();
   const adapter: NeoApplicationMessageAdapter = Object.freeze({
     ...route,
+    receiptCorrelation: "idempotency_key" as const,
     async send(message: Parameters<NeoApplicationMessageAdapter["send"]>[0]): Promise<AdapterResult> {
       sent.push(message);
       return results.shift() ?? { status: "accepted", providerReference: message.idempotencyKey, costMinorUnits: 0 };
@@ -520,16 +523,6 @@ function renderMessage(body: string, programme: { name: string; closes_at: strin
   if (body.includes("{{registration_deadline}}") && !programme.closes_at) return undefined;
   return body.replace(/\{\{(programme_name|registration_deadline)\}\}/g, (_match, field: string) =>
     field === "programme_name" ? programme.name : programme.closes_at ?? "");
-}
-
-async function lockMessageClaim(db: AppDatabase, command: OutboxCommand<unknown, string>) {
-  if (!command.leaseOwner || !command.leaseExpiresAt) return;
-  const locked = await db.queryOne(
-    `SELECT id FROM outbox_commands WHERE id = $1 AND tenant_id = $2 AND command_type = $3 AND status = 'processing'
-       AND lease_owner = $4 AND lease_expires_at = $5 FOR UPDATE`,
-    [command.id, command.tenantId, NEO_APPLICATION_MESSAGE, command.leaseOwner, command.leaseExpiresAt],
-  );
-  if (locked) return command.leaseExpiresAt;
 }
 
 async function auditMessageOutcome(db: AppDatabase, message: MessageRow, outcome: string) {
@@ -661,7 +654,7 @@ export async function dispatchNeoApplicationMessage(
       ? getNeoCampaignMockAdapter(campaignAdapters, command.provider, message.workspace_id, message.channel)
       : adapters.get(command.provider);
     const providerAvailable = message.channel === "in_app" || (adapter?.workspaceId === message.workspace_id && adapter.channel === message.channel
-      && typeof adapter.verifyDeliveryEvent === "function" && Number.isInteger(adapter.maximumCostMinorUnits)
+      && adapter.receiptCorrelation === "idempotency_key" && typeof adapter.verifyDeliveryEvent === "function" && Number.isInteger(adapter.maximumCostMinorUnits)
       && adapter.maximumCostMinorUnits >= 0 && adapter.maximumCostMinorUnits <= 2_147_483_647);
     const ceiling = Math.max(current.estimated_minor_units, providerAvailable ? adapter?.maximumCostMinorUnits ?? 0 : 0);
     const budget = await tx.queryOne<{ used: number }>(
@@ -820,7 +813,8 @@ export async function receiveNeoMessageDeliveryEvent(
   const adapter = adapters.get(routeKey);
   if (!adapter?.verifyDeliveryEvent) throw new NeoApplicationMessagingError("blocked", "The route cannot verify delivery events.");
   const event = await adapter.verifyDeliveryEvent(payload);
-  if (!/^[A-Za-z0-9._:-]{1,200}$/.test(event.eventId) || !/^[A-Za-z0-9._:-]{1,200}$/.test(event.providerReference)
+  if (typeof event.idempotencyKey !== "string" || !/^neo-message:[a-f0-9]{64}$/.test(event.idempotencyKey)
+    || !/^[A-Za-z0-9._:-]{1,200}$/.test(event.eventId) || !/^[A-Za-z0-9._:-]{1,200}$/.test(event.providerReference)
     || !["delivered", "failed", "bounced", "opted_out"].includes(event.status)) {
     throw new NeoApplicationMessagingError("invalid_input", "The provider event is incomplete.");
   }
@@ -833,11 +827,11 @@ export async function receiveNeoMessageDeliveryEvent(
        JOIN neo_application_message_channels channel ON channel.workspace_id = message.workspace_id AND channel.channel = message.channel
        JOIN outbox_commands command ON command.id = message.outbox_id AND command.tenant_id = message.workspace_id
        WHERE message.workspace_id = $1 AND message.channel = $2 AND channel.route_key = $3
-         AND ($5::text IS NULL OR command.idempotency_key = $5)
+         AND command.idempotency_key = $5
          AND (message.provider_reference = $4 OR
-           ($5::text IS NOT NULL AND message.provider_reference IS NULL AND message.status IN ('dispatching', 'reconciling')))
+           (message.provider_reference IS NULL AND message.status IN ('dispatching', 'reconciling')))
        FOR UPDATE OF command`,
-      [adapter.workspaceId, adapter.channel, routeKey, event.providerReference, event.idempotencyKey ?? null],
+      [adapter.workspaceId, adapter.channel, routeKey, event.providerReference, event.idempotencyKey],
     );
     const message = target && await tx.queryOne<MessageRow>(
       `SELECT * FROM neo_application_messages WHERE workspace_id = $1 AND id = $2

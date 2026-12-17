@@ -535,6 +535,16 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   return { inbox: inbox ? await getInboxEvent(db, inbox.id) : undefined, outbox: outbox ? await getOutboxCommand(db, outbox.id) : undefined };
 }
 
+export async function lockMessageClaim(db: AppDatabase, command: OutboxCommand<unknown, string>) {
+  if (!command.leaseOwner || !command.leaseExpiresAt) return;
+  const locked = await db.queryOne(
+    `SELECT id FROM outbox_commands WHERE id = $1 AND tenant_id = $2 AND command_type = $3 AND status = 'processing'
+       AND lease_owner = $4 AND lease_expires_at = $5 AND domain = $6 FOR UPDATE`,
+    [command.id, command.tenantId, command.commandType, command.leaseOwner, command.leaseExpiresAt, command.domain],
+  );
+  if (locked) return command.leaseExpiresAt;
+}
+
 function isRegistrationDelivery(command: { domain: string; commandType: string }): boolean {
   return command.domain === "neo-registration" && command.commandType === "whatsapp_send";
 }
@@ -565,13 +575,8 @@ async function settleOutboxClaim<T>(
 ): Promise<T | undefined> {
   if (command.commandType !== NEO_APPLICATION_MESSAGE && !isRegistrationDelivery(command)) return await settle(db);
   return await db.transaction(async (transaction) => {
-    const now = time ?? new Date().toISOString();
-    const live = await transaction.queryOne(
-      `SELECT id FROM outbox_commands WHERE id = $1 AND tenant_id = $2 AND status = 'processing'
-       AND lease_owner = $3 AND lease_expires_at = $4 AND lease_expires_at > $5 FOR UPDATE`,
-      [command.id, command.tenantId, command.leaseOwner, command.leaseExpiresAt, now],
-    );
-    if (live) return await settle(transaction);
+    const leaseExpiresAt = await lockMessageClaim(transaction, command);
+    if (leaseExpiresAt && leaseExpiresAt > (time ?? new Date().toISOString())) return await settle(transaction);
   });
 }
 
@@ -726,7 +731,13 @@ export async function resolveOutboxReconciliation(
       );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is no longer available for reconciliation.");
     const after = await getOutboxCommand(transaction, id);
-    await insertAuditLogAsync(transaction, { actor: input.actor, action: `outbox.reconciliation_${input.outcome}`, entityType: "outbox_command", entityId: id, before, after });
+    const snapshot = (command: OutboxCommand) => command.commandType === NEO_APPLICATION_MESSAGE
+      ? { status: command.status, reconciliationStatus: command.reconciliationStatus }
+      : command;
+    await insertAuditLogAsync(transaction, {
+      actor: input.actor, action: `outbox.reconciliation_${input.outcome}`, entityType: "outbox_command", entityId: id,
+      before: snapshot(before), after: snapshot(after),
+    });
     await recordOutboxQueueLifecycle(transaction, after, {
       code: input.outcome === "succeeded" ? "queue.reconciled" : "queue.dead_letter",
       outcome: input.outcome === "succeeded" ? "completed" : "failed",
