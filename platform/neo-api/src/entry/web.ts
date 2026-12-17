@@ -5,6 +5,7 @@ import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { neoProgrammePageResponse } from "./neo-programme-pages";
 import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
+import type { NeoDocumentInspection } from "../neo-core/document-collection";
 
 import {
   adminDisputeCentrePage,
@@ -194,6 +195,7 @@ type WebRequestContext = {
   contentType?: string;
   cookie?: string;
   uploadStorage?: UploadStorage;
+  inspectNeoDocument?: NeoDocumentInspection;
   identityProvider?: IdentityProvider;
   payoutProvider?: PayoutProvider;
   paymentProvider?: import("../shared/payments").PaymentProvider;
@@ -438,12 +440,13 @@ export async function webResponseForRequest(
   }
 
   const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
-  const textBody = bodyText(rawBody);
   if (registration) {
     return await neoPublicRegistrationResponse(db, env, method, parts, url.searchParams, {
-      body: textBody, cookie: request?.cookie, contentType: request?.contentType,
+      body: rawBody, cookie: request?.cookie, contentType: request?.contentType,
+      storage: request?.uploadStorage, inspect: request?.inspectNeoDocument,
     });
   }
+  const textBody = bodyText(rawBody);
   const brandHosts = neoBrandHostnames(env);
   const requestHostname = request?.hostname ?? url.hostname;
 
@@ -506,7 +509,7 @@ export async function webResponseForRequest(
     return adminWebResponse(db, env, method, parts, url, textBody, request);
   }
 
-  if (parts[0] === "workspace" && parts[1] === "programmes") {
+  if (parts[0] === "workspace" && (parts.length === 1 || parts[1] === "programmes")) {
     return await neoProgrammePageResponse(db, method, parts, url.searchParams, request?.cookie, env.AUTH_SESSION_SECRET);
   }
 
