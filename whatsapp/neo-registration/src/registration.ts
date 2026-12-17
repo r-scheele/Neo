@@ -5,10 +5,11 @@ import { createPublicNeoFormDraft, NeoFormDraftError, readNeoPublicRegistrationS
 import { NeoProgrammeRuntimeError } from "../../../platform/neo-api/src/neo-core/programme-runtime";
 import { NeoPublicAccessError, readNeoWhatsAppRegistrationAccess } from "../../../platform/neo-api/src/neo-core/public-access";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
-import { AmbiguousProviderError, completeOutboxCommand, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, ProviderResponseError, resolveOutboxReconciliation, TransientProviderError, type InboxEvent, type OutboxCommand } from "../../../platform/neo-api/src/shared/durable-queue";
+import { AmbiguousProviderError, completeOutboxCommand, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, ProviderResponseError, TemporaryRegistrationRejection, resolveOutboxReconciliation, TransientProviderError, type InboxEvent, type OutboxCommand } from "../../../platform/neo-api/src/shared/durable-queue";
 import type { ChannelRoute } from "../../../platform/neo-api/src/shared/platform/channel-routing";
 import { defineDomainQueueRegistration } from "../../../platform/neo-api/src/shared/platform/domain-queue";
 import { ProviderCertificationRequiredError } from "../../../platform/neo-api/src/shared/provider-certification";
+import { requireWhatsAppMessageAllowance } from "../../../platform/neo-api/src/shared/whatsapp-message-allowance";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessage, WhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 
 export const NEO_REGISTRATION_DOMAIN = "neo-registration";
@@ -326,12 +327,15 @@ export function createNeoRegistrationQueue(input: {
           }
           throw error;
         }
-        const marked = await db.execute(
-          `UPDATE outbox_commands SET response_json = $1 WHERE id = $2 AND tenant_id = $3 AND status = 'processing'
-           AND lease_owner = $4 AND attempts = $5 AND lease_expires_at > $6 AND response_json IS NULL`,
-          [JSON.stringify(started), command.id, command.tenantId, command.leaseOwner, command.attempts, new Date().toISOString()],
-        );
-        if (Number(marked.changes) !== 1) throw new Error("WhatsApp registration send claim was lost.");
+        await db.transaction(async tx => {
+          await requireWhatsAppMessageAllowance(tx, command);
+          const marked = await tx.execute(
+            `UPDATE outbox_commands SET response_json = $1 WHERE id = $2 AND tenant_id = $3 AND status = 'processing'
+             AND lease_owner = $4 AND attempts = $5 AND lease_expires_at > $6 AND response_json IS NULL`,
+            [JSON.stringify(started), command.id, command.tenantId, command.leaseOwner, command.attempts, new Date().toISOString()],
+          );
+          if (Number(marked.changes) !== 1) throw new Error("WhatsApp registration send claim was lost.");
+        });
         try {
           const delivery = await send();
           if (!/^[A-Za-z0-9._:=+-]{1,512}$/.test(delivery.providerMessageId)
@@ -344,13 +348,7 @@ export function createNeoRegistrationQueue(input: {
             // A gateway failure alone cannot tell us whether Meta accepted the message.
             const explicitServerRejection = status >= 500 && status < 600 && typeof providerError?.error?.code === "number";
             if (status === 429 || explicitServerRejection) {
-              // Release this attempt's marker only after the provider explicitly rejected the send.
-              const cleared = await db.execute(
-                `UPDATE outbox_commands SET response_json = NULL WHERE id = $1 AND tenant_id = $2 AND status = 'processing'
-                 AND lease_owner = $3 AND attempts = $4 AND lease_expires_at > $5`,
-                [command.id, command.tenantId, command.leaseOwner, command.attempts, new Date().toISOString()],
-              );
-              if (Number(cleared.changes) === 1) throw new TransientProviderError("WhatsApp registration was temporarily rejected.");
+              throw new TemporaryRegistrationRejection("WhatsApp registration was temporarily rejected.");
             } else if (status >= 400 && status < 500 && status !== 408) {
               throw new ProviderResponseError("WhatsApp registration was rejected.", { rejected: true }, status);
             }
