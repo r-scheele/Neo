@@ -15,6 +15,7 @@ import { resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { NeoWorkflowError, validateApprovalAssignments } from "./workflow-store";
 
 const QUESTIONS = {
+  linkedRecord: "This form requires an existing booking or record, which blocks public registration. Should people be able to register directly?",
   process: "What should people register or apply for?",
   capacity: "How many registrations should this accept?",
   participants: "How many participants should each registration include?",
@@ -120,6 +121,7 @@ export async function previewNeoApplicationCreation(
   if (decision.kind === "needs_input") return ask(decision.missing);
 
   const { compiled } = decision;
+  if (compiled.definition.capacity.linkedRecordKey) return ask(["linkedRecord"]);
   const missing = missingApplicationTerms(description, compiled.definition, roles);
   if (missing.length) return ask(missing.slice(0, 3));
   if (compiled.definition.roles.some((role) => !roles.some((current) =>
