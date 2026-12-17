@@ -97,7 +97,7 @@ export type WhatsAppOutboundMessagePayload = {
 export type WhatsAppOutboundMessage = WhatsAppOutboundMessagePayload & {
   toPhoneNumber: string;
   channelAddress?: { businessAccountId: string; phoneNumberId: string; routeId?: string };
-  commandContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string };
+  commandContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string; statusCallbackData?: string };
   deliveryFailureFallback?: WhatsAppOutboundMessagePayload;
 };
 
@@ -119,6 +119,7 @@ export type WhatsAppProvider = {
   verifyWebhookSignature(rawBody: string, signature: string | undefined): boolean;
   parseInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent;
   sendMessage(message: WhatsAppOutboundMessage): MaybePromise<WhatsAppOutboundDelivery>;
+  prepareMessageSend?(message: WhatsAppOutboundMessage): Promise<() => MaybePromise<WhatsAppOutboundDelivery>>;
   downloadMedia?(media: NonNullable<WhatsAppInboundWebhookEvent["media"]>, options?: WhatsAppMediaDownloadOptions): Promise<WhatsAppDownloadedMedia>;
   uploadMedia?(file: { data: Buffer; contentType: string; fileName: string; toPhoneNumber?: string }): MaybePromise<WhatsAppUploadedMedia>;
 };

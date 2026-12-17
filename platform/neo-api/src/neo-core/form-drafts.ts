@@ -57,7 +57,7 @@ export async function createNeoFormDraft(db: AppDatabase, actorUserId: string, i
 }
 
 export async function createPublicNeoFormDraft(db: AppDatabase, input: Programme & {
-  pageKey: string; formKey: string; token: string; operationKey: string; secret: string;
+  pageKey: string; formKey: string; token: string; operationKey: string; secret: string; whatsappOriginEventId?: string;
 }) {
   return await startWithNeoPublicProgrammeAccess(db, input, async (tx, mayUpload) => {
     const instance = await lockOpenInstance(tx, input);

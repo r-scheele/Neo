@@ -15,6 +15,8 @@ import type { RuntimeEnv } from "../shared/env";
 import type { UploadStorage } from "../shared/uploads";
 import type { WebResponse } from "./web";
 
+import { enqueueNeoRegistrationConfirmation, exchangeNeoWhatsAppRegistration } from "../../../../whatsapp/neo-registration/src/registration";
+
 type Draft = Awaited<ReturnType<typeof recoverNeoFormDraft>>;
 type Documents = NonNullable<Awaited<ReturnType<typeof getNeoRegistrationDocuments>>>;
 const MAX_BROWSER_DOCUMENT_BYTES = 5_000_000;
@@ -106,6 +108,13 @@ export async function neoPublicRegistrationResponse(
         throw error;
       }
     }
+    if (operation === "whatsapp" && parts.length === 6 && method === "GET") {
+      const access = await exchangeNeoWhatsAppRegistration(db, scope, query.get("handoff") ?? "", secret);
+      if (!access) return unavailable();
+      const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: access.statusToken });
+      const draft = await editableDraft(access.formToken, status.status);
+      return redirect(path, `${draft ? access.formToken : "-"}.${access.statusToken}`);
+    }
     if (operation === "resume" && parts.length === 6 && method === "GET") {
       const formToken = query.get("form");
       const statusToken = query.get("status") ?? "";
@@ -176,7 +185,10 @@ export async function neoPublicRegistrationResponse(
       const expectedRevision = Number(form.get("revision"));
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) return page(400, "Registration", "<p>Open the latest revision and try again.</p>");
       if (form.get("action") === "submit") {
-        await submitPublicNeoFormDraft(db, { ...scope, token: formToken, expectedRevision });
+        await db.transaction(async (tx) => {
+          await submitPublicNeoFormDraft(tx, { ...scope, token: formToken, expectedRevision });
+          await enqueueNeoRegistrationConfirmation(tx, scope);
+        });
       } else if (form.get("action") === "save" && (status.status === "draft" || status.status === "changes_requested")) {
         const draft = await recoverNeoFormDraft(db, { ...scope, token: formToken });
         const documents = await getNeoRegistrationDocuments(db, documentScope);
