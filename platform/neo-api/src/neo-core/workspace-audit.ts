@@ -5,6 +5,7 @@ import { insertAuditLogAsync } from "../shared/audit";
 import { createSortableId } from "../shared/domain";
 import { NEO_APPLICATION_LIFECYCLE_ACTIONS } from "./application-lifecycle";
 import { NEO_MEMBERSHIP_ACTIONS, NEO_WORKSPACE_PERMISSIONS, type NeoWorkspacePermission } from "./membership";
+import { NEO_PUBLIC_ACCESS_ACTIONS, NEO_PUBLIC_ACCESS_CAPABILITIES, NEO_PUBLIC_ACCESS_SCOPE_TYPES } from "./public-access";
 import {
   NeoTenantIsolationError,
   resolveNeoCoreTenantContext,
@@ -129,6 +130,7 @@ export async function listNeoWorkspaceChangeHistory(db: AppDatabase, input: {
   }
   const actions = NEO_MEMBERSHIP_ACTIONS;
   const versionPublished = NEO_APPLICATION_LIFECYCLE_ACTIONS.versionPublished;
+  const grantActions = NEO_PUBLIC_ACCESS_ACTIONS;
   const labels: Record<string, string> = {
     [actions.roleCreated]: "Role created",
     [actions.roleUpdated]: "Role updated",
@@ -141,41 +143,110 @@ export async function listNeoWorkspaceChangeHistory(db: AppDatabase, input: {
     [actions.memberReactivated]: "Member reactivated",
     [actions.memberRevoked]: "Member access revoked",
     [versionPublished]: "Application version published",
+    [NEO_APPLICATION_LIFECYCLE_ACTIONS.definitionRetired]: "Application retired",
+    [grantActions.issued]: "Public access grant issued",
+    [grantActions.revoked]: "Public access grant revoked",
   };
-  const rows = await db.query<Pick<AuditRow, "action" | "metadata_json" | "created_at" | "sequence_number">>(
-    `SELECT action, metadata_json, created_at, sequence_number FROM neo_workspace_audit_events
-     WHERE workspace_id = $1 AND action = ANY($2::text[])
-       AND ($3::bigint IS NULL OR sequence_number < $3)
-     ORDER BY sequence_number DESC LIMIT 51`,
+  const rows = await db.query<Pick<AuditRow, "action" | "metadata_json" | "created_at" | "sequence_number" | "subject_id" | "actor_type" | "actor_user_id"> & {
+    actor_member_id: string | null;
+    actor_role_key: string | null;
+  }>(
+    `SELECT e.action, e.metadata_json, e.created_at, e.sequence_number, e.subject_id, e.actor_type, e.actor_user_id,
+            m.id AS actor_member_id, r.key AS actor_role_key
+     FROM neo_workspace_audit_events e
+     LEFT JOIN neo_workspace_members m ON m.workspace_id = e.workspace_id AND m.user_id = e.actor_user_id
+     LEFT JOIN neo_workspace_roles r ON r.workspace_id = m.workspace_id AND r.id = m.role_id
+     WHERE e.workspace_id = $1 AND e.action = ANY($2::text[])
+       AND ($3::bigint IS NULL OR e.sequence_number < $3)
+     ORDER BY e.sequence_number DESC LIMIT 51`,
     [context.workspaceId, Object.keys(labels), input.before ?? null],
   );
+  const events = rows.slice(0, 50).map((row) => {
+    const metadata = parseMetadata(row.metadata_json);
+    const before = auditSnapshot(metadata.before);
+    const after = auditSnapshot(metadata.after);
+    const isMemberChange = row.action === actions.memberRoleChanged;
+    return {
+      row, before, after, isMemberChange,
+      beforeScopes: isMemberChange ? historyScopes(before?.scopes) : undefined,
+      afterScopes: isMemberChange ? historyScopes(after?.scopes) : undefined,
+    };
+  });
+  const applicationIds = [...new Set(events.flatMap(({ beforeScopes, afterScopes }) =>
+    [...(beforeScopes ?? []), ...(afterScopes ?? [])].filter(({ type }) => type === "application").map(({ ref }) => ref),
+  ))];
+  const applications = applicationIds.length ? await db.query<{ id: string; key: string }>(
+    "SELECT id, key FROM neo_application_definitions WHERE workspace_id = $1 AND id = ANY($2::text[])",
+    [context.workspaceId, applicationIds],
+  ) : [];
+  const applicationKeys = new Map(applications.map(({ id, key }) => [id, key]));
+  const reference = (id: string) => createHash("sha256").update(canonicalJson([context.workspaceId, id])).digest("hex").slice(0, 10);
+  const describeScopes = (scopes: ReturnType<typeof historyScopes>) => {
+    if (!scopes) return "Scope unavailable";
+    if (!scopes.length) return "None";
+    return scopes.map(({ type, ref }) => {
+      if (type === "workspace") return ref === context.workspaceId ? "Whole workspace" : "Unavailable workspace";
+      if (type === "branch") return `Branch · ${reference(ref)}`;
+      const key = applicationKeys.get(ref);
+      return key ? `Application: ${key}` : "Unavailable application";
+    }).join(", ");
+  };
   return {
-    entries: rows.slice(0, 50).map((row) => {
-      const metadata = parseMetadata(row.metadata_json);
-      const before = auditSnapshot(metadata.before);
-      const after = auditSnapshot(metadata.after);
+    entries: events.map(({ row, before, after, isMemberChange, beforeScopes, afterScopes }) => {
       const isVersion = row.action === versionPublished;
       const isRoleEdit = row.action === actions.roleCreated || row.action === actions.roleUpdated;
+      const isGrant = row.action === grantActions.issued || row.action === grantActions.revoked;
       const version = after?.versionNumber;
-      const key = after?.key ?? after?.roleKey;
-      const previousRole = before?.roleKey;
+      const key = isGrant ? undefined : historyKey(after?.key ?? after?.roleKey);
+      const previousRole = isMemberChange ? historyKey(before?.roleKey) : undefined;
+      const noAccessChange = isMemberChange && previousRole !== undefined && previousRole === key
+        && beforeScopes !== undefined && afterScopes !== undefined && canonicalJson(beforeScopes) === canonicalJson(afterScopes);
+      const actorId = row.actor_member_id ?? row.actor_user_id;
       const permissions = (snapshot: Record<string, unknown> | undefined) =>
         Array.isArray(snapshot?.permissions) ? snapshot.permissions.filter((value: unknown): value is NeoWorkspacePermission =>
           typeof value === "string" && NEO_WORKSPACE_PERMISSIONS.includes(value as NeoWorkspacePermission)) : undefined;
       return {
         sequence: row.sequence_number,
         date: row.created_at,
-        label: labels[row.action]!,
-        key: typeof key === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(key) ? key : undefined,
-        previousRole: row.action === actions.memberRoleChanged && typeof previousRole === "string"
-          && /^[a-z][a-z0-9_-]{0,63}$/.test(previousRole) ? previousRole : undefined,
+        label: noAccessChange ? "No access change" : labels[row.action]!,
+        key,
+        previousRole,
         version: isVersion && typeof version === "number" && Number.isSafeInteger(version) && version > 0 ? version : undefined,
         previousPermissions: isRoleEdit ? permissions(before) : undefined,
         permissions: isRoleEdit ? permissions(after) : undefined,
+        memberChange: isMemberChange ? {
+          beforeScope: describeScopes(beforeScopes),
+          afterScope: describeScopes(afterScopes),
+          member: `${key ?? previousRole ?? "Member"} · ${reference(row.subject_id)}`,
+          actor: actorId ? `${historyKey(row.actor_role_key) ?? "User"} · ${reference(actorId)}`
+            : row.actor_type === "public_token" ? "Public access" : "System",
+        } : undefined,
+        grant: isGrant ? {
+          reference: reference(row.subject_id),
+          scope: NEO_PUBLIC_ACCESS_SCOPE_TYPES.find((scope) => scope === after?.scopeType),
+          capabilities: NEO_PUBLIC_ACCESS_CAPABILITIES.filter((capability) =>
+            Array.isArray(after?.capabilities) && after.capabilities.includes(capability)),
+        } : undefined,
       };
     }),
     olderThan: rows.length > 50 ? rows[49]!.sequence_number : undefined,
   };
+}
+
+function historyKey(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(value) ? value : undefined;
+}
+
+function historyScopes(value: unknown) {
+  if (!Array.isArray(value)) return undefined;
+  const scopes: { type: "workspace" | "branch" | "application"; ref: string }[] = [];
+  for (const entry of value) {
+    const scope = auditSnapshot(entry);
+    if (!scope || typeof scope.ref !== "string"
+      || (scope.type !== "workspace" && scope.type !== "branch" && scope.type !== "application")) return undefined;
+    scopes.push({ type: scope.type, ref: scope.ref });
+  }
+  return scopes.sort((a, b) => a.type.localeCompare(b.type) || a.ref.localeCompare(b.ref));
 }
 
 function auditSnapshot(value: unknown): Record<string, unknown> | undefined {

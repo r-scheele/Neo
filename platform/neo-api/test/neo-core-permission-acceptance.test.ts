@@ -12,12 +12,12 @@ import { webResponseForRequest } from "../src/entry/web";
 import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE, NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
-import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
+import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition, retireNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { sealNeoDocumentPolicy } from "../src/neo-core/document-collection";
-import { acceptNeoWorkspaceInvitation, changeNeoWorkspaceMemberRole, createNeoWorkspaceInvitation, NEO_WORKSPACE_ROLE_TEMPLATES } from "../src/neo-core/membership";
+import { acceptNeoWorkspaceInvitation, changeNeoWorkspaceMemberRole, createNeoWorkspaceInvitation, NEO_MEMBERSHIP_ACTIONS, NEO_WORKSPACE_ROLE_TEMPLATES } from "../src/neo-core/membership";
 import { withNeoMonthlyReportOutbox } from "../src/neo-core/programme-report-schedules";
 import { closeNeoProgrammeFromScheduledAction, createProgrammeInstance, createProgrammeSubmission, transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
-import { issueNeoPublicAccessToken } from "../src/neo-core/public-access";
+import { issueNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { buildNeoScheduledOutboxHandler } from "../src/neo-core/scheduled-actions";
 import { createNeoWorkflowEngine } from "../src/neo-core/workflow-engine";
 import { recordNeoWorkspaceAuditEvent } from "../src/neo-core/workspace-audit";
@@ -134,6 +134,7 @@ test("issue #152: one role matrix across generated surfaces and the durable work
   }
   const grant = await issueNeoPublicAccessToken(db, {
     ...actor, scopeType: "programme", scopeRef: portalProgramme.instanceId, capabilities: ["form.submit", "document.upload", "payment.initiate"], expiresAt,
+    label: "private-grant-label",
   });
   const register = `/register/${actor.workspaceId}/${portalProgramme.instanceId}`;
   const joinQuery = new URLSearchParams({ token: grant.token, page: "enrolment", form: "student_registration" });
@@ -237,23 +238,22 @@ test("issue #152: one role matrix across generated surfaces and the durable work
   for (const role of roles) await t.test(role.key, async () => {
     const { key, read, manage } = role;
     const cookies = sessions.get(key)!;
-    const claims = new URLSearchParams(forged);
     for (const surface of ["seller", "workspace"] as const) {
       const cookie = cookies[surface];
       const path = `/${surface}/programmes/${actor.workspaceId}/${programme.instanceId}/enrolment`;
-      const staffPage = await request(`${path}?${claims}`, cookie);
+      const staffPage = await request(path, cookie);
       assert.equal(staffPage.status, read ? 200 : 404, `${surface} read`);
       assert.equal((await staffPage.text()).includes(">Change history</a>"), key === "owner");
-      assert.equal((await request(`/${surface}/programmes/${workspace.id}/history?${claims}`, cookie)).status, key === "owner" ? 200 : 404);
+      assert.equal((await request(`/${surface}/programmes/${workspace.id}/history`, cookie)).status, key === "owner" ? 200 : 404);
       const wrongApplication = await request(path.replace(programme.instanceId, other.instanceId), cookie);
       assert.equal(wrongApplication.status, manage ? 200 : 404, `${surface} other application`);
       const wrongTenant = await request(path.replace(programme.instanceId, foreign.instanceId), cookie);
       assert.equal(wrongTenant.status, 404, `${surface} other tenant`);
       const report = `/${surface}/reports/${actor.workspaceId}`;
-      const response = await request(`${report}?${query(programme.instanceId)}&format=csv&${claims}`, cookie);
+      const response = await request(`${report}?${query(programme.instanceId)}&format=csv`, cookie);
       assert.equal(response.status, manage ? 200 : 404, `${surface} export`);
       if (manage) assert.match(response.headers.get("content-disposition") ?? "", /programme-report.csv/);
-      const json = await request(`${report}?${query(programme.instanceId)}&format=json&${claims}`, cookie);
+      const json = await request(`${report}?${query(programme.instanceId)}&format=json`, cookie);
       assert.equal(json.status, read ? 200 : 404, `${surface} JSON API read`);
       if (read) assert.equal(((await json.json()) as { rows: { instanceId: string }[] }).rows[0]?.instanceId, programme.instanceId);
     }
@@ -316,15 +316,15 @@ test("issue #152: one role matrix across generated surfaces and the durable work
     }
 
     const schedule = query(programme.instanceId);
-    for (const [field, value] of claims) schedule.set(field, value);
+    for (const [field, value] of Object.entries(forged)) schedule.set(field, value);
     schedule.set("csrf", createHmac("sha256", secret).update(JSON.stringify([
       "neo-report", actor.workspaceId, cookies.sessionId,
     ])).digest("base64url"));
     assert.equal((await request(`/workspace/reports/${actor.workspaceId}/schedules`, cookies.workspace, schedule)).status,
       manage ? 303 : 404, "schedule uses the authenticated caller");
 
-    const join = `${register}/join?${joinQuery}&${claims}`;
-    assert.equal((await request(`${register}/start?${claims}`, cookies.workspace)).status, 404, "role is not a portal capability");
+    const join = `${register}/join?${joinQuery}`;
+    assert.equal((await request(`${register}/start`, cookies.workspace)).status, 404, "role is not a portal capability");
     assert.equal((await request(join, cookies.workspace)).status, 303, "join grant works independently of workspace role");
     assert.equal((await request(join.replace(portalProgramme.instanceId, other.instanceId), cookies.workspace)).status, 404);
     assert.equal((await request(join.replace(actor.workspaceId, foreignWorkspace.id), cookies.workspace)).status, 404);
@@ -332,7 +332,7 @@ test("issue #152: one role matrix across generated surfaces and the durable work
     const message = await receive("REGISTER riverside", users.get(key)!.phoneNumber);
     const handoff = new URL(message.split("\n").at(-1)!);
     const exchange = handoff.pathname + handoff.search;
-    const draft = await request(`${exchange}&${claims}`);
+    const draft = await request(exchange);
     assert.equal(draft.status, 303);
     const draftPath = locationFrom(draft);
     assert.equal((await request(draftPath, cookieFrom(draft))).status, 200);
@@ -431,6 +431,21 @@ test("issue #152: one role matrix across generated surfaces and the durable work
     const ownerCookie = sessions.get("owner")!.workspace;
     const ownerLanding = await request("/workspace", ownerCookie);
     assert.match(await ownerLanding.text(), new RegExp(path));
+    const memberId = members.get("administrator")!;
+    await changeNeoWorkspaceMemberRole(db, {
+      ...actor, memberId, roleKey: "administrator", scopes: [{ type: "application", ref: other.definitionId }],
+    });
+    await retireNeoApplicationDefinition(db, { ...actor, definitionId: other.definitionId });
+    await revokeNeoPublicAccessToken(db, { ...actor, tokenId: grant.record.id });
+    // A historical scope is resolved against this workspace even if its reference exists elsewhere.
+    await recordNeoWorkspaceAuditEvent(db, {
+      workspaceId: workspace.id, actor: { type: "user", userId: owner.id }, action: NEO_MEMBERSHIP_ACTIONS.memberRoleChanged,
+      subjectType: "neo_workspace_member", subjectId: memberId,
+      metadata: {
+        before: { roleKey: "administrator", scopes: [{ type: "application", ref: foreign.definitionId }] },
+        after: { roleKey: "administrator", scopes: [{ type: "application", ref: other.definitionId }] },
+      },
+    });
     // A historical payload may carry fields from an older producer. Allow only known display data.
     for (let index = 0; index < 51; index += 1) {
       await recordNeoWorkspaceAuditEvent(db, {
@@ -452,12 +467,28 @@ test("issue #152: one role matrix across generated surfaces and the durable work
     const olderPage = await (await request(older, ownerCookie)).text();
     assert.match(olderPage, /Application version published/);
     assert.match(olderPage, /riverside-admissions · Version 1/);
-    assert.match(olderPage, /Member access changed/);
-    assert.doesNotMatch(olderPage, /foreign-private-intake|report\.exported|matrix\.invalid/);
+    const historyEntries = olderPage.split('</li>');
+    const narrowing = historyEntries.find((entry) => entry.includes("Whole workspace → Application: staff-only-intake"));
+    assert.ok(narrowing, "history shows the previous and new scope in the same entry");
+    assert.match(narrowing, /Affected member: administrator · [0-9a-f]{10}/);
+    assert.match(narrowing, /Changed by: owner · [0-9a-f]{10}/);
+    assert.match(narrowing, /Member access changed/);
+    const noChange = historyEntries.find((entry) => entry.includes("No access change"));
+    assert.match(noChange ?? "", /Application: staff-only-intake → Application: staff-only-intake/);
+    assert.match(olderPage, /Unavailable application → Application: staff-only-intake/);
+    assert.ok(historyEntries.some((entry) => entry.includes("Application retired") && entry.includes("staff-only-intake")));
+    for (const action of ["Public access grant issued", "Public access grant revoked"]) {
+      const entry = historyEntries.find((candidate) => candidate.includes(action) && candidate.includes("form.submit"));
+      assert.match(entry ?? "", /Grant scope: programme/);
+    }
+    assert.doesNotMatch(olderPage, /foreign-private-intake|report\.exported|matrix\.invalid|private-grant-label/);
+    for (const privateValue of [owner.id, memberId, users.get("administrator")!.phoneNumber, owner.phoneNumber, foreign.definitionId, grant.token, grant.record.id]) {
+      assert.ok(!olderPage.includes(privateValue), "history omits private values");
+    }
     assert.equal((await request(`${path}?before=-1`, ownerCookie)).status, 400);
     assert.equal((await request(path)).status, 401);
     for (const { key } of roles.filter(({ key }) => key !== "owner")) {
-      assert.equal((await request(`${path}?${new URLSearchParams(forged)}`, sessions.get(key)!.workspace)).status, 404, key);
+      assert.equal((await request(path, sessions.get(key)!.workspace)).status, 404, key);
     }
     assert.equal((await request(path.replace(workspace.id, foreignWorkspace.id), ownerCookie)).status, 404);
     assert.equal((await request(path.replace("/workspace", "/seller"), sessions.get("owner")!.seller)).status, 200);

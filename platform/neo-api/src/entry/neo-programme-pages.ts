@@ -91,11 +91,17 @@ async function changeHistoryResponse(
       return `<li class="panel"><h2>${event.label}</h2>
         <p><time datetime="${escapeHtml(event.date)}">${date} UTC</time> · Event ${event.sequence}</p>
         ${target ? `<p class="applicant-reference">${target}${event.version ? ` · Version ${event.version}` : ""}</p>` : ""}
+        ${event.memberChange ? `<p class="applicant-reference">Scope: ${escapeHtml(event.memberChange.beforeScope)} → ${escapeHtml(event.memberChange.afterScope)}</p>
+        <p class="applicant-reference">Affected member: ${escapeHtml(event.memberChange.member)}</p>
+        <p class="applicant-reference">Changed by: ${escapeHtml(event.memberChange.actor)}</p>` : ""}
+        ${event.grant ? `<p class="applicant-reference">Grant · ${event.grant.reference}</p>
+        ${event.grant.scope ? `<p class="applicant-reference">Grant scope: ${escapeHtml(event.grant.scope)}</p>` : ""}
+        ${event.grant.capabilities.length ? `<p class="applicant-reference">Capabilities: ${escapeHtml(event.grant.capabilities.join(", "))}</p>` : ""}` : ""}
         ${event.previousPermissions ? `<p class="applicant-reference">Previous permissions: ${escapeHtml(event.previousPermissions.join(", ") || "None")}</p>` : ""}
         ${event.permissions ? `<p class="applicant-reference">Permissions: ${escapeHtml(event.permissions.join(", ") || "None")}</p>` : ""}
       </li>`;
     }).join("");
-    return programmeHtmlResponse(200, `<header><h1>Change history</h1><p>Permissions and published application versions</p></header>
+    return programmeHtmlResponse(200, `<header><h1>Change history</h1><p>Permissions and application versions</p></header>
       ${entries ? `<ul class="history">${entries}</ul>` : '<p class="panel">No permission or version changes yet.</p>'}
       ${history.olderThan ? `<nav><a href="${href}?before=${history.olderThan}">Older changes</a></nav>` : ""}`, "Change history");
   } catch (error) {
