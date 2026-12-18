@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
@@ -14,10 +14,14 @@ import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE, NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition, retireNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { sealNeoDocumentPolicy } from "../src/neo-core/document-collection";
-import { acceptNeoWorkspaceInvitation, changeNeoWorkspaceMemberRole, createNeoWorkspaceInvitation, NEO_MEMBERSHIP_ACTIONS, NEO_WORKSPACE_ROLE_TEMPLATES } from "../src/neo-core/membership";
+import {
+  acceptNeoWorkspaceInvitation, changeNeoWorkspaceMemberRole, createNeoWorkspaceInvitation, NEO_MEMBERSHIP_ACTIONS,
+  NEO_WORKSPACE_ROLE_TEMPLATES, reactivateNeoWorkspaceMember, revokeNeoWorkspaceInvitation, revokeNeoWorkspaceMember,
+  suspendNeoWorkspaceMember,
+} from "../src/neo-core/membership";
 import { withNeoMonthlyReportOutbox } from "../src/neo-core/programme-report-schedules";
 import { closeNeoProgrammeFromScheduledAction, createProgrammeInstance, createProgrammeSubmission, transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
-import { issueNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
+import { issueNeoPublicAccessToken, NEO_PUBLIC_ACCESS_ACTIONS, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { buildNeoScheduledOutboxHandler } from "../src/neo-core/scheduled-actions";
 import { createNeoWorkflowEngine } from "../src/neo-core/workflow-engine";
 import { recordNeoWorkspaceAuditEvent } from "../src/neo-core/workspace-audit";
@@ -120,16 +124,18 @@ test("issue #152: one role matrix across generated surfaces and the durable work
   }
   const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
   const members = new Map<Role, string>();
+  const invitations = new Map<Role, string>();
   const sessions = new Map<Role, Awaited<ReturnType<typeof createSessions>>>();
   for (const { key } of roles) {
     const user = users.get(key)!;
     sessions.set(key, await createSessions(db, user));
     if (key === "owner") continue;
-    const { token } = await createNeoWorkspaceInvitation(db, {
+    const { invitation, token } = await createNeoWorkspaceInvitation(db, {
       ...actor, roleKey: key, invitedPhoneNumber: user.phoneNumber, expiresAt,
       ...(key === "reviewer" || key === "coordinator" ? { scopes: [{ type: "application", ref: programme.definitionId }] } : {}),
     });
     const { member } = await acceptNeoWorkspaceInvitation(db, { actorUserId: user.id, token });
+    invitations.set(key, invitation.id);
     members.set(key, member.id);
   }
   const grant = await issueNeoPublicAccessToken(db, {
@@ -437,6 +443,18 @@ test("issue #152: one role matrix across generated surfaces and the durable work
     });
     await retireNeoApplicationDefinition(db, { ...actor, definitionId: other.definitionId });
     await revokeNeoPublicAccessToken(db, { ...actor, tokenId: grant.record.id });
+    const coordinatorMembership = { ...actor, memberId: members.get("coordinator")! };
+    await suspendNeoWorkspaceMember(db, coordinatorMembership);
+    await reactivateNeoWorkspaceMember(db, coordinatorMembership);
+    await revokeNeoWorkspaceMember(db, coordinatorMembership);
+    const { invitation: revokedInvitation, token: revokedInvitationToken } = await createNeoWorkspaceInvitation(db, {
+      ...actor, roleKey: "reviewer", scopes: [{ type: "application", ref: programme.definitionId }],
+      invitedPhoneNumber: "+2348014520099", expiresAt,
+    });
+    await revokeNeoWorkspaceInvitation(db, { ...actor, invitationId: revokedInvitation.id });
+    await changeNeoWorkspaceMemberRole(db, {
+      ...actor, memberId: members.get("reviewer")!, roleKey: "coordinator", scopes: [{ type: "application", ref: programme.definitionId }],
+    });
     // A historical scope is resolved against this workspace even if its reference exists elsewhere.
     await recordNeoWorkspaceAuditEvent(db, {
       workspaceId: workspace.id, actor: { type: "user", userId: owner.id }, action: NEO_MEMBERSHIP_ACTIONS.memberRoleChanged,
@@ -445,6 +463,11 @@ test("issue #152: one role matrix across generated surfaces and the durable work
         before: { roleKey: "administrator", scopes: [{ type: "application", ref: foreign.definitionId }] },
         after: { roleKey: "administrator", scopes: [{ type: "application", ref: other.definitionId }] },
       },
+    });
+    await recordNeoWorkspaceAuditEvent(db, {
+      workspaceId: workspace.id, actor: { type: "user", userId: owner.id }, action: NEO_PUBLIC_ACCESS_ACTIONS.issued,
+      subjectType: "neo_public_access_token", subjectId: "foreign-grant",
+      metadata: { after: { scopeType: "programme", scopeRef: foreign.instanceId } },
     });
     // A historical payload may carry fields from an older producer. Allow only known display data.
     for (let index = 0; index < 51; index += 1) {
@@ -463,26 +486,63 @@ test("issue #152: one role matrix across generated surfaces and the durable work
     assert.match(firstPage, /Permissions: programme.read/);
     assert.doesNotMatch(firstPage, /matrix\.invalid|sensitive-free-text|opaque-subject|REDACTED|digest_sha256|actorUserId/);
     assert.equal((firstPage.match(/<li class="panel">/g) ?? []).length, 50);
-    const older = firstPage.match(/href="([^"]+\?before=\d+)">Older changes/)?.[1] ?? assert.fail("history cursor");
-    const olderPage = await (await request(older, ownerCookie)).text();
+    const olderLink = /href="([^"]+\?before=\d+)">Older changes/;
+    const olderPages: string[] = [];
+    let older = firstPage.match(olderLink)?.[1] ?? assert.fail("history cursor");
+    while (older) {
+      const response = await request(older, ownerCookie);
+      assert.equal(response.status, 200);
+      const page = await response.text();
+      olderPages.push(page);
+      older = page.match(olderLink)?.[1] ?? "";
+    }
+    const olderPage = olderPages.join("");
     assert.match(olderPage, /Application version published/);
     assert.match(olderPage, /riverside-admissions · Version 1/);
     const historyEntries = olderPage.split('</li>');
+    const ownerMember = await db.queryOne<{ id: string }>(
+      "SELECT id FROM neo_workspace_members WHERE workspace_id = $1 AND user_id = $2", [workspace.id, owner.id],
+    );
+    assert.ok(ownerMember);
+    const reference = (id: string) => createHash("sha256").update(JSON.stringify([workspace.id, id])).digest("hex").slice(0, 10);
+    const ownerChangedBy = `Changed by: User · ${reference(ownerMember.id)} (currently: owner)`;
     const narrowing = historyEntries.find((entry) => entry.includes("Whole workspace → Application: staff-only-intake"));
     assert.ok(narrowing, "history shows the previous and new scope in the same entry");
     assert.match(narrowing, /Affected member: administrator · [0-9a-f]{10}/);
-    assert.match(narrowing, /Changed by: owner · [0-9a-f]{10}/);
+    assert.ok(narrowing.includes(ownerChangedBy));
     assert.match(narrowing, /Member access changed/);
     const noChange = historyEntries.find((entry) => entry.includes("No access change"));
     assert.match(noChange ?? "", /Application: staff-only-intake → Application: staff-only-intake/);
     assert.match(olderPage, /Unavailable application → Application: staff-only-intake/);
     assert.ok(historyEntries.some((entry) => entry.includes("Application retired") && entry.includes("staff-only-intake")));
     for (const action of ["Public access grant issued", "Public access grant revoked"]) {
-      const entry = historyEntries.find((candidate) => candidate.includes(action) && candidate.includes("form.submit"));
-      assert.match(entry ?? "", /Grant scope: programme/);
+      const entry = historyEntries.find((candidate) => candidate.includes(action) && candidate.includes(`Grant · ${reference(grant.record.id)}`));
+      assert.match(entry ?? "", /Grant scope: Programme · riverside-registration/);
+      assert.match(entry ?? "", /Capabilities: .*form.submit/);
+    }
+    assert.match(olderPage, /Grant scope: Unavailable programme/);
+    const applicationScope = "Application: riverside-admissions";
+    const reviewerChangedBy = `Changed by: reviewer · ${reference(members.get("reviewer")!)}`;
+    for (const [action, affected, changedBy, scope] of [
+      ["Invitation created", `invitee: reviewer · ${reference(invitations.get("reviewer")!)}`, ownerChangedBy, applicationScope],
+      ["Invitation created", `invitee: administrator · ${reference(invitations.get("administrator")!)}`, ownerChangedBy, "Whole workspace"],
+      ["Invitation accepted", `invitee: reviewer · ${reference(invitations.get("reviewer")!)}`, reviewerChangedBy, applicationScope],
+      ["Invitation revoked", `invitee: reviewer · ${reference(revokedInvitation.id)}`, ownerChangedBy, applicationScope],
+      ["Member added", `member: reviewer · ${reference(members.get("reviewer")!)}`, reviewerChangedBy, applicationScope],
+      ...["Member suspended", "Member reactivated", "Member access revoked"].map((action) =>
+        [action, `member: coordinator · ${reference(coordinatorMembership.memberId)}`, ownerChangedBy, applicationScope]),
+    ]) {
+      const entry = historyEntries.find((candidate) => candidate.includes(`<h2>${action}</h2>`) && candidate.includes(`Affected ${affected}</p>`));
+      assert.ok(entry, `missing ${action} detail for ${affected}`);
+      assert.ok(entry.includes(`Scope: ${scope}</p>`), action);
+      assert.ok(entry.includes(`${changedBy}</p>`), action);
     }
     assert.doesNotMatch(olderPage, /foreign-private-intake|report\.exported|matrix\.invalid|private-grant-label/);
-    for (const privateValue of [owner.id, memberId, users.get("administrator")!.phoneNumber, owner.phoneNumber, foreign.definitionId, grant.token, grant.record.id]) {
+    for (const privateValue of [
+      ownerMember.id, ...members.values(), ...invitations.values(), revokedInvitation.id, revokedInvitationToken,
+      ...Array.from(users.values()).flatMap((user) => [user.id, user.phoneNumber]), "+2348014520099",
+      foreign.definitionId, foreign.instanceId, portalProgramme.instanceId, grant.token, grant.record.id,
+    ]) {
       assert.ok(!olderPage.includes(privateValue), "history omits private values");
     }
     assert.equal((await request(`${path}?before=-1`, ownerCookie)).status, 400);

@@ -131,6 +131,10 @@ export async function listNeoWorkspaceChangeHistory(db: AppDatabase, input: {
   const actions = NEO_MEMBERSHIP_ACTIONS;
   const versionPublished = NEO_APPLICATION_LIFECYCLE_ACTIONS.versionPublished;
   const grantActions = NEO_PUBLIC_ACCESS_ACTIONS;
+  const invitationActions = new Set<string>([actions.invitationCreated, actions.invitationAccepted, actions.invitationRevoked]);
+  const memberActions = new Set<string>([
+    actions.memberAdded, actions.memberRoleChanged, actions.memberSuspended, actions.memberReactivated, actions.memberRevoked,
+  ]);
   const labels: Record<string, string> = {
     [actions.roleCreated]: "Role created",
     [actions.roleUpdated]: "Role updated",
@@ -165,11 +169,16 @@ export async function listNeoWorkspaceChangeHistory(db: AppDatabase, input: {
     const metadata = parseMetadata(row.metadata_json);
     const before = auditSnapshot(metadata.before);
     const after = auditSnapshot(metadata.after);
-    const isMemberChange = row.action === actions.memberRoleChanged;
+    const isInvitation = invitationActions.has(row.action);
+    const isMemberEvent = isInvitation || memberActions.has(row.action);
+    const isRoleChange = row.action === actions.memberRoleChanged;
+    const grantScope = row.action === grantActions.issued || row.action === grantActions.revoked
+      ? NEO_PUBLIC_ACCESS_SCOPE_TYPES.find((scope) => scope === after?.scopeType) : undefined;
     return {
-      row, before, after, isMemberChange,
-      beforeScopes: isMemberChange ? historyScopes(before?.scopes) : undefined,
-      afterScopes: isMemberChange ? historyScopes(after?.scopes) : undefined,
+      row, before, after, isInvitation, isMemberEvent, isRoleChange, grantScope,
+      beforeScopes: isRoleChange ? historyScopes(before?.scopes) : undefined,
+      afterScopes: isMemberEvent ? historyScopes(after?.scopes) : undefined,
+      programmeId: grantScope === "programme" && typeof after?.scopeRef === "string" ? after.scopeRef : undefined,
     };
   });
   const applicationIds = [...new Set(events.flatMap(({ beforeScopes, afterScopes }) =>
@@ -180,6 +189,12 @@ export async function listNeoWorkspaceChangeHistory(db: AppDatabase, input: {
     [context.workspaceId, applicationIds],
   ) : [];
   const applicationKeys = new Map(applications.map(({ id, key }) => [id, key]));
+  const programmeIds = [...new Set(events.flatMap(({ programmeId }) => programmeId ? [programmeId] : []))];
+  const programmes = programmeIds.length ? await db.query<{ id: string; key: string }>(
+    "SELECT id, key FROM neo_programme_instances WHERE workspace_id = $1 AND id = ANY($2::text[])",
+    [context.workspaceId, programmeIds],
+  ) : [];
+  const programmeKeys = new Map(programmes.map(({ id, key }) => [id, key]));
   const reference = (id: string) => createHash("sha256").update(canonicalJson([context.workspaceId, id])).digest("hex").slice(0, 10);
   const describeScopes = (scopes: ReturnType<typeof historyScopes>) => {
     if (!scopes) return "Scope unavailable";
@@ -192,16 +207,22 @@ export async function listNeoWorkspaceChangeHistory(db: AppDatabase, input: {
     }).join(", ");
   };
   return {
-    entries: events.map(({ row, before, after, isMemberChange, beforeScopes, afterScopes }) => {
+    entries: events.map(({ row, before, after, isInvitation, isMemberEvent, isRoleChange, beforeScopes, afterScopes, grantScope, programmeId }) => {
       const isVersion = row.action === versionPublished;
       const isRoleEdit = row.action === actions.roleCreated || row.action === actions.roleUpdated;
       const isGrant = row.action === grantActions.issued || row.action === grantActions.revoked;
       const version = after?.versionNumber;
       const key = isGrant ? undefined : historyKey(after?.key ?? after?.roleKey);
-      const previousRole = isMemberChange ? historyKey(before?.roleKey) : undefined;
-      const noAccessChange = isMemberChange && previousRole !== undefined && previousRole === key
+      const previousRole = isRoleChange ? historyKey(before?.roleKey) : undefined;
+      const noAccessChange = isRoleChange && previousRole !== undefined && previousRole === key
         && beforeScopes !== undefined && afterScopes !== undefined && canonicalJson(beforeScopes) === canonicalJson(afterScopes);
       const actorId = row.actor_member_id ?? row.actor_user_id;
+      const actorRoleAtEvent = row.actor_user_id && (
+        (row.action === actions.invitationAccepted && after?.acceptedByUserId === row.actor_user_id)
+        || (row.action === actions.memberAdded && after?.userId === row.actor_user_id)
+      ) ? key : undefined;
+      const currentActorRole = actorRoleAtEvent ? undefined : historyKey(row.actor_role_key);
+      const programmeKey = programmeId ? programmeKeys.get(programmeId) : undefined;
       const permissions = (snapshot: Record<string, unknown> | undefined) =>
         Array.isArray(snapshot?.permissions) ? snapshot.permissions.filter((value: unknown): value is NeoWorkspacePermission =>
           typeof value === "string" && NEO_WORKSPACE_PERMISSIONS.includes(value as NeoWorkspacePermission)) : undefined;
@@ -214,16 +235,16 @@ export async function listNeoWorkspaceChangeHistory(db: AppDatabase, input: {
         version: isVersion && typeof version === "number" && Number.isSafeInteger(version) && version > 0 ? version : undefined,
         previousPermissions: isRoleEdit ? permissions(before) : undefined,
         permissions: isRoleEdit ? permissions(after) : undefined,
-        memberChange: isMemberChange ? {
-          beforeScope: describeScopes(beforeScopes),
-          afterScope: describeScopes(afterScopes),
-          member: `${key ?? previousRole ?? "Member"} · ${reference(row.subject_id)}`,
-          actor: actorId ? `${historyKey(row.actor_role_key) ?? "User"} · ${reference(actorId)}`
+        memberChange: isMemberEvent ? {
+          scope: isRoleChange ? `${describeScopes(beforeScopes)} → ${describeScopes(afterScopes)}` : describeScopes(afterScopes),
+          subjectLabel: isInvitation ? "Affected invitee" : "Affected member",
+          member: `${key ?? previousRole ?? (isInvitation ? "Invitee" : "Member")} · ${reference(row.subject_id)}`,
+          actor: actorId ? `${actorRoleAtEvent ?? "User"} · ${reference(actorId)}${currentActorRole ? ` (currently: ${currentActorRole})` : ""}`
             : row.actor_type === "public_token" ? "Public access" : "System",
         } : undefined,
         grant: isGrant ? {
           reference: reference(row.subject_id),
-          scope: NEO_PUBLIC_ACCESS_SCOPE_TYPES.find((scope) => scope === after?.scopeType),
+          scope: grantScope === "programme" ? (programmeKey ? `Programme · ${programmeKey}` : "Unavailable programme") : grantScope,
           capabilities: NEO_PUBLIC_ACCESS_CAPABILITIES.filter((capability) =>
             Array.isArray(after?.capabilities) && after.capabilities.includes(capability)),
         } : undefined,

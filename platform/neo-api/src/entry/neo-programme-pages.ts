@@ -91,8 +91,8 @@ async function changeHistoryResponse(
       return `<li class="panel"><h2>${event.label}</h2>
         <p><time datetime="${escapeHtml(event.date)}">${date} UTC</time> · Event ${event.sequence}</p>
         ${target ? `<p class="applicant-reference">${target}${event.version ? ` · Version ${event.version}` : ""}</p>` : ""}
-        ${event.memberChange ? `<p class="applicant-reference">Scope: ${escapeHtml(event.memberChange.beforeScope)} → ${escapeHtml(event.memberChange.afterScope)}</p>
-        <p class="applicant-reference">Affected member: ${escapeHtml(event.memberChange.member)}</p>
+        ${event.memberChange ? `<p class="applicant-reference">Scope: ${escapeHtml(event.memberChange.scope)}</p>
+        <p class="applicant-reference">${event.memberChange.subjectLabel}: ${escapeHtml(event.memberChange.member)}</p>
         <p class="applicant-reference">Changed by: ${escapeHtml(event.memberChange.actor)}</p>` : ""}
         ${event.grant ? `<p class="applicant-reference">Grant · ${event.grant.reference}</p>
         ${event.grant.scope ? `<p class="applicant-reference">Grant scope: ${escapeHtml(event.grant.scope)}</p>` : ""}
