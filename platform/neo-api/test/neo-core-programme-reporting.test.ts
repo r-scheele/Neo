@@ -216,7 +216,9 @@ test("compares programme months against allocated payment movements and scoped s
 
   const ownerPage = await webResponseForRequest(db, env, "GET", `${endpoint}?${query}`, undefined, { cookie: ownerCookie });
   await db.execute("UPDATE neo_workspaces SET locale = 'ha-NG' WHERE id = $1", [actor.workspaceId]);
-  const revenuePage = await webResponseForRequest(db, env, "GET", `${endpoint}?${query}&metric=revenue`, undefined, { cookie: ownerCookie });
+  const revenuePage = await webResponseForRequest(db, {
+    ...env, NEO_PUBLIC_REGISTRATION_COPY: JSON.stringify({ draftHausaWorkspaces: [actor.workspaceId] }),
+  }, "GET", `${endpoint}?${query}&metric=revenue`, undefined, { cookie: ownerCookie });
   assert.equal(revenuePage?.headers?.["Content-Language"], "ha-NG");
   assert.match(String(revenuePage?.body), /Rahotannin shiri/);
   assert.match(String(revenuePage?.body), /<span lang="en" dir="ltr">Scheduled reports<\/span>/);

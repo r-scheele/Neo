@@ -104,7 +104,9 @@ test("seller edit route protects confirmation, keeps old submissions, and report
   const review = json(await post("preview", previewRequest));
   assert.equal(review.kind, "preview");
   await db.execute("UPDATE neo_workspaces SET locale = 'ha-NG' WHERE id = $1", [target.workspaceId]);
-  const reviewPage = await webResponseForRequest(db, editTestEnv, "POST", `${base}/preview`,
+  const reviewPage = await webResponseForRequest(db, {
+    ...editTestEnv, NEO_PUBLIC_REGISTRATION_COPY: JSON.stringify({ draftHausaWorkspaces: [target.workspaceId] }),
+  }, "POST", `${base}/preview`,
     new URLSearchParams(previewRequest).toString(), { cookie, contentType: "application/x-www-form-urlencoded" });
   assert.equal(reviewPage?.status, 200);
   assert.equal(reviewPage.compress, false);
