@@ -6,6 +6,7 @@ test("review cards show lists, repeated rows and sections as readable escaped te
   const html = renderNeoReviewAnswers({
     preferred_positions: ["Goalkeeper", "Defender"],
     empty_choice: [],
+    mixed_choice: ["Other", { note: "<kit>" }, false],
     team_details: { team_name: "<Garki> Rangers", kit_colours: ["Green", "White"], under_eighteen: false },
     $form_rows: {
       players: [{ player_name: "Ada & Co", jersey_number: 7 }, { player_name: "Bola", jersey_number: null }],
@@ -13,6 +14,7 @@ test("review cards show lists, repeated rows and sections as readable escaped te
   });
   assert.match(html, /<dt>Preferred positions<\/dt><dd>Goalkeeper, Defender<\/dd>/);
   assert.match(html, /<dt>Empty choice<\/dt><dd>—<\/dd>/);
+  assert.match(html, /<dt>Mixed choice<\/dt><dd>Other, \{&quot;note&quot;:&quot;&lt;kit&gt;&quot;\}, No<\/dd>/);
   assert.match(html, /<h3>Team details<\/h3>/);
   assert.match(html, /<dt>Team name<\/dt><dd>&lt;Garki&gt; Rangers<\/dd>/);
   assert.match(html, /<dt>Kit colours<\/dt><dd>Green, White<\/dd>/);

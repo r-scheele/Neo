@@ -9,7 +9,7 @@ import { resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { createNeoWorkflowEngine } from "./workflow-engine";
 
 type Viewer = { actorUserId: string; workspaceId: string };
-type PageRequest = { pageKey: string; offset?: number; search?: string; searchRecord?: string };
+type PageRequest = { pageKey: string; offset?: number; search?: string; searchRecord?: string; status?: string };
 type Instance = { definition_id: string; version_id: string; name: string; status: string; effective_max_applications: number; closes_at: string | null };
 type SummaryItem = { label: string; value: string | number };
 type Table = { headers: string[]; rows: Array<Array<string | number>>; hasNext: boolean };
@@ -24,11 +24,13 @@ type ComponentContent =
   | { kind: "approvals"; entries: Array<{ label: string; dueAt: string | null }> }
   | { kind: "form"; form: Omit<ReturnType<typeof projectNeoForm>, "pages" | "payments">; uploadsOnly?: boolean }
   | { kind: "navigation"; pages: Array<{ key: string; title: string }> }
-  | { kind: "search"; search: string; recordKey: string };
+  | { kind: "search"; search: string; recordKey: string; statuses?: SummaryItem[] };
 
 export type NeoGeneratedPage = {
   name: string; title: string; description?: string; preview: boolean; offset: number; pageSize: number; search: string; searchRecord?: string;
   paymentReportDefinitionId?: string;
+  recordExportDefinitionSlug?: string;
+  status?: string;
   components: Array<{ key: string; type: NeoPageComponentType; title?: string; content: ComponentContent }>;
 };
 
@@ -64,7 +66,7 @@ function hasRenderedBinding(component: NeoPageComponentDefinition) {
 }
 
 async function readTable(db: AppDatabase, scope: { workspaceId: string; instanceId: string }, recordKey: string, fields: NeoFieldDefinition[],
-  offset: number, search: string, searchFields: string[]): Promise<TableRow[]> {
+  offset: number, search: string, searchFields: string[], status?: string): Promise<TableRow[]> {
   if (!fields.length) return [];
   const columns = fields.map(({ key, type, options }) => ({
     key, type, ...(options ? { labels: Object.fromEntries(options.map(({ value, label }) => [value, label])) } : {}),
@@ -97,9 +99,9 @@ async function readTable(db: AppDatabase, scope: { workspaceId: string; instance
          ELSE NULL
        END AS display) cell
      ) projected
-     WHERE $5 = '' OR projected.matched
+     WHERE ($5 = '' OR projected.matched) AND ($9::text IS NULL OR entries.status = $9)
      ORDER BY created_at DESC, id LIMIT $6 OFFSET $7`,
-    [scope.workspaceId, scope.instanceId, recordKey, JSON.stringify(columns), search, PAGE_SIZE + 1, offset, searchFields],
+    [scope.workspaceId, scope.instanceId, recordKey, JSON.stringify(columns), search, PAGE_SIZE + 1, offset, searchFields, status ?? null],
   );
 }
 
@@ -165,6 +167,10 @@ export async function loadNeoGeneratedPage(db: AppDatabase, input: Viewer & Page
     const selectedSearch = input.searchRecord
       ? searchControls.find((component) => component.binding?.recordKey === input.searchRecord)
       : searchControls.length === 1 ? searchControls[0] : undefined;
+    const status = input.status || undefined;
+    if (status && (!selectedSearch || !applicationStatuses(definition, selectedSearch.binding!.recordKey!)?.some(({ value }) => value === status))) {
+      throw new NeoGeneratedPageError("invalid_page", "The requested record status is invalid.");
+    }
     const pages = definition.pages.filter((page) => {
       const allowed = page.components.filter(visible);
       return allowed.length > 0 && allowed.every(hasRenderedBinding);
@@ -233,7 +239,8 @@ export async function loadNeoGeneratedPage(db: AppDatabase, input: Viewer & Page
           const recordKey = binding!.recordKey!;
           const searchFields = fields.filter(({ key }) => selectedSearch?.columns?.includes(key)).map(({ key }) => key);
           const search = selectedSearch?.binding?.recordKey === recordKey ? options.search : "";
-          const rows = await readTable(tx, input, recordKey, fields, options.offset, search, searchFields);
+          const rows = await readTable(tx, input, recordKey, fields, options.offset, search, searchFields,
+            selectedSearch?.binding?.recordKey === recordKey ? status : undefined);
           return projectRecords(definition, component.type, fields, rows);
         }
       }
@@ -241,8 +248,20 @@ export async function loadNeoGeneratedPage(db: AppDatabase, input: Viewer & Page
     if (authorization.permissions.includes("submission.read") && authorization.permissions.includes("payment.read")) {
       page.paymentReportDefinitionId = instance.definition_id;
     }
+    if (authorization.permissions.includes("programme.manage") && authorization.permissions.includes("submission.read")) {
+      page.recordExportDefinitionSlug = definition.identity.slug;
+    }
+    if (status) {
+      page.status = status;
+      page.searchRecord = selectedSearch!.binding!.recordKey!;
+    }
     return page;
   });
+}
+
+function applicationStatuses(definition: NeoApplicationDefinition, recordKey: string) {
+  if (!definition.forms.some((form) => form.recordKey === recordKey)) return undefined;
+  return [...new Map(definition.workflow.stages.map(({ label, kind }) => [kind, { label, value: kind }])).values()];
 }
 
 export async function previewNeoGeneratedPage(db: AppDatabase, input: Viewer & PageRequest & { definitionId: string }): Promise<NeoGeneratedPage> {
@@ -331,7 +350,11 @@ async function projectPage(
     switch (component.type) {
       case "text": content = { kind: "text" }; break;
       case "navigation": content = { kind: "navigation", pages }; break;
-      case "search_filter": content = { kind: "search", search: options.search, recordKey: component.binding!.recordKey! }; break;
+      case "search_filter": {
+        const recordKey = component.binding!.recordKey!;
+        content = { kind: "search", search: options.search, recordKey, statuses: preview ? undefined : applicationStatuses(definition, recordKey) };
+        break;
+      }
       case "form": case "registration": case "upload": content = getForm(definition, component); break;
       case "payment": {
         const rule = definition.payments.rules.find((rule) => rule.key === component.binding?.paymentRuleKey)!;

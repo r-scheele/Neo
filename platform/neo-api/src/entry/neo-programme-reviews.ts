@@ -149,8 +149,8 @@ export function renderNeoReviewAnswers(answers: Record<string, unknown>): string
     if (key === "$form_rows" && value && typeof value === "object" && !Array.isArray(value)) {
       return renderNeoReviewAnswers(value as Record<string, unknown>);
     }
-    if (Array.isArray(value) && value.some(isRow)) {
-      const rows = value.filter(isRow);
+    if (Array.isArray(value) && value.length && value.every(isRow)) {
+      const rows = value;
       const headers = [...new Set(rows.flatMap((row) => Object.keys(row)))];
       return `<h3>${escapeHtml(label(key))} · ${rows.length}</h3><div class="table-wrap"><table>
         <thead><tr>${headers.map((header) => `<th scope="col">${escapeHtml(label(header))}</th>`).join("")}</tr></thead>
@@ -202,7 +202,7 @@ function failure(error: unknown, backPath: string): WebResponse {
     if (error.code === "integrity_error") throw error;
     if (error.code === "invalid_input") return refused(400, error.message, backPath);
     if (error.code === "step_up_required") return refused(403, STEP_UP_UNAVAILABLE, backPath);
-    if (error.code === "expired") return refused(409, "This review or preview has expired. Open a fresh preview.", backPath);
+    if (error.code === "expired") return refused(409, "The review deadline has passed.", backPath);
     return refused(409, "This application changed. Open a fresh preview.", backPath);
   }
   // Confirmation store: unknown or mismatched confirmations look like a missing page; stale ones need a new preview.
@@ -211,7 +211,7 @@ function failure(error: unknown, backPath: string): WebResponse {
     if (error.code === "expired" || error.code === "not_open") return refused(409, FRESH_PREVIEW, backPath);
     throw error;
   }
-  // Approval prerequisites (verified payment, accepted documents, capacity) are enforced by the runtime.
+  // The runtime enforces verified payment and accepted documents before approval.
   if (error instanceof NeoProgrammeRuntimeError && (error.code === "invalid_transition" || error.code === "conflict")) {
     return refused(409, error.message, backPath);
   }

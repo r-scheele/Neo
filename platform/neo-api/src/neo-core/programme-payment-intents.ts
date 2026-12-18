@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import { isCurrency } from "../shared/domain";
 import { createPaystackPaymentProvider, type PaymentAdjustmentWebhookEvent, type PaymentProvider } from "../shared/payments";
+import type { NeoPaymentsDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import {
   hasUnlinkedPaymentEvidence, netPaymentForSlot, PROGRAMME_OPEN_PAYMENT_CASES_SQL, PROGRAMME_PAYABLE_STATES,
@@ -64,6 +65,11 @@ type ProgrammePaymentDisposition = "allocated" | "refund_review" | "reconcile_am
 type CheckoutSelection = { ruleKey: string; instalmentKey?: string; operationKey: string };
 type PaymentReservation = PaymentIdentity & CheckoutSelection & { provider: PaymentProvider["name"]; now?: string };
 type CheckoutReservation = (PaymentIdentity | PublicPaymentIdentity) & CheckoutSelection & { now?: string };
+type PaymentWindow = { version_id: string; status: string; closes_at: string | null };
+
+function registrationPaymentClosed(programme: PaymentWindow, payments: NeoPaymentsDefinition, now: string): boolean {
+  return Boolean(payments.closeWithRegistration && (programme.status === "closed" || (programme.closes_at && programme.closes_at <= now)));
+}
 
 export async function reserveNeoProgrammePayment(db: AppDatabase, input: PaymentReservation) {
   return await reserveProgrammePayment(db, input);
@@ -88,8 +94,8 @@ async function reserveProgrammePayment(db: AppDatabase, input: CheckoutReservati
     } else {
       await authorizeProgrammePayment(tx, input, instance.definition_id, "payment.manage");
     }
-    const programme = await tx.queryOne<{ version_id: string; status: string }>(
-      "SELECT version_id, status FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE", scope.slice(0, 2),
+    const programme = await tx.queryOne<PaymentWindow>(
+      "SELECT version_id, status, closes_at FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE", scope.slice(0, 2),
     );
     const submission = await tx.queryOne<{ kind: string; status: string; payment_status: string }>(
       "SELECT kind, status, payment_status FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 FOR UPDATE", scope,
@@ -118,6 +124,9 @@ async function reserveProgrammePayment(db: AppDatabase, input: CheckoutReservati
     const now = new Date(input.now ?? Date.now());
     if (!Number.isFinite(now.getTime())) throw new NeoProgrammePaymentError("invalid_input", "Supply a valid payment time.");
     const timestamp = now.toISOString();
+    if (registrationPaymentClosed(programme, compiled.definition.payments, timestamp)) {
+      throw new NeoProgrammePaymentError("unavailable", "Payment closed with registration.");
+    }
     await tx.execute(
       `UPDATE neo_programme_payment_intents SET status = 'expired' WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3
        AND status = 'reserved' AND expires_at <= $4`, [...scope, timestamp],
@@ -244,8 +253,8 @@ export async function readPublicNeoProgrammePayments(db: AppDatabase, input: Pub
   return await db.transaction(async (tx) => {
     const grant = await resolvePublicPaymentGrant(tx, input, "status.read_own");
     const scope = [grant.workspaceId, input.instanceId, grant.scopeRef];
-    const instance = await tx.queryOne<{ version_id: string; status: string }>(
-      `SELECT instance.version_id, instance.status FROM neo_programme_instances instance
+    const instance = await tx.queryOne<PaymentWindow>(
+      `SELECT instance.version_id, instance.status, instance.closes_at FROM neo_programme_instances instance
        JOIN neo_workspaces workspace ON workspace.id = instance.workspace_id AND workspace.status = 'active'
        WHERE instance.workspace_id = $1 AND instance.id = $2 FOR SHARE OF instance`, scope.slice(0, 2),
     );
@@ -269,14 +278,15 @@ export async function readPublicNeoProgrammePayments(db: AppDatabase, input: Pub
     const hasPlace = PROGRAMME_PAYABLE_STATES.includes(submission.status);
     const needsReview = Boolean(await hasUnlinkedPaymentEvidence(tx, scope));
     const balances = await readPaymentSlotBalances(tx, scope);
+    const now = new Date().toISOString();
     const canPay = sandboxAvailable && isCurrency(definition.payments.currency) && grant.capabilities.includes("payment.initiate") && instance.status !== "archived"
+      && !registrationPaymentClosed(instance, definition.payments, now)
       && hasPlace && !needsReview && submission.payment_status !== "verified";
     const intents = canPay ? await tx.query<PublicPaymentIntent>(
       `SELECT DISTINCT ON (rule_key, instalment_key) id, rule_key, instalment_key, status, expires_at, checkout_issued_at, operation_key
        FROM neo_programme_payment_intents WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3
        ORDER BY rule_key, instalment_key, (status IN ('reserved', 'initializing', 'pending', 'review')) DESC, created_at DESC, id DESC`, scope,
     ) : [];
-    const now = new Date().toISOString();
     const paid = totals?.paid ?? 0;
     const refunded = totals?.refunded ?? 0;
     return {
@@ -453,8 +463,8 @@ export async function receiveNeoProgrammePaymentWebhook(db: AppDatabase, provide
       throw new NeoProgrammePaymentError("not_found", "The signed callback does not match a programme payment.");
     }
     const scope = [reference.workspace_id, reference.instance_id, reference.submission_id];
-    const programme = await tx.queryOne<{ status: string }>(
-      "SELECT status FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE", scope.slice(0, 2),
+    const programme = await tx.queryOne<PaymentWindow>(
+      "SELECT version_id, status, closes_at FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE", scope.slice(0, 2),
     );
     const application = await tx.queryOne<{ status: string }>(
       "SELECT status FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 AND kind = 'application' FOR UPDATE", scope,
@@ -484,6 +494,10 @@ export async function receiveNeoProgrammePaymentWebhook(db: AppDatabase, provide
     else if (["expired", "cancelled", "confirmed", "refund_adjusted"].includes(intent.status)
       || confirmedAt < reference.created_at || confirmedAt >= intent.expires_at || programme.status === "archived"
       || workspace.status !== "active" || !PROGRAMME_PAYABLE_STATES.includes(application.status)) disposition = "refund_review";
+    if (disposition === "allocated") {
+      const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: intent.workspace_id, versionId: programme.version_id });
+      if (registrationPaymentClosed(programme, compiled.definition.payments, receivedAt)) disposition = "refund_review";
+    }
     if (disposition === "allocated" && await hasUnlinkedPaymentEvidence(tx, scope)) disposition = "refund_review";
     const earlyRefunds = await listEarlyProgrammeRefunds(tx, intent, transactionId, amount, currency);
     const allocationId = disposition === "allocated" ? randomUUID() : null;

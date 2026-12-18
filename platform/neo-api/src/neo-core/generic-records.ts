@@ -749,7 +749,7 @@ export async function exportRecordsCsv(db: AppDatabase, input: {
           break;
         }
         const data = mapRecordRow(row).data;
-        const line = encodeCsv([columns.map((field) => serializeCell(fieldValue(data, field.key), field))]);
+        const line = encodeCsv([columns.map((field) => serializeNeoRecordCsvCell(fieldValue(data, field.key), field.type))]);
         const lineBytes = Buffer.byteLength(line);
         if (bytes + lineBytes > MAX_EXPORT_BYTES) {
           truncated = true;
@@ -834,7 +834,7 @@ export function encodeCsv(rows: string[][]): string {
 }
 
 // Low-level RFC4180-style cell encoder: quoting/escaping only. Spreadsheet formula neutralization is
-// applied earlier, type-aware, by serializeCell so import can reverse it for the same field types.
+// applied earlier by serializeNeoRecordCsvCell so import can reverse it for the same field types.
 function encodeCsvCell(value: string): string {
   if (/[",\r\n]/.test(value) || /^\s|\s$/.test(value)) return `"${value.replace(/"/g, "\"\"")}"`;
   return value;
@@ -920,13 +920,13 @@ function parseCellValue(raw: string, definition: NeoApplicationDefinition, recor
 
 const TEXT_LIKE_FIELD_TYPES: ReadonlySet<NeoFieldType> = new Set(["text", "long_text", "identifier", "email", "select", "date"]);
 
-function serializeCell(value: unknown, field: NeoFieldDefinition): string {
+export function serializeNeoRecordCsvCell(value: unknown, type: NeoFieldDefinition["type"]): string {
   if (value === undefined || value === null) return "";
   let cell: string;
   if (typeof value === "string") cell = value;
   else if (typeof value === "number" || typeof value === "boolean") cell = String(value);
   else cell = JSON.stringify(value);
-  return neutralizeFormulaCell(cell, field.type, value);
+  return neutralizeFormulaCell(cell, type, value);
 }
 
 // Bijective spreadsheet formula-injection neutralization. A single predicate drives both halves so

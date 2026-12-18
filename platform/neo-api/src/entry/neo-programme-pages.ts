@@ -1,6 +1,7 @@
 import { NeoApplicationLifecycleError } from "../neo-core/application-lifecycle";
 import type { NeoFieldDefinition } from "../neo-core/application-definition";
 import { exportNeoDocumentChecklist, listNeoApplicantDocumentProgrammes, listNeoDocumentApplicants, NeoDocumentCollectionError } from "../neo-core/document-collection";
+import { ABUJA_FOOTBALL_SLUG, exportAbujaFootballRoster, FOOTBALL_DASHBOARD_PAGE } from "../neo-core/football-competition";
 import { loadNeoGeneratedPage, NeoGeneratedPageError, previewNeoGeneratedPage, type NeoGeneratedPage } from "../neo-core/generated-pages";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
@@ -45,13 +46,29 @@ export async function neoProgrammePageResponse(
   if (!isPreview && parts.slice(4, 6).join("/") === APPLICANT_DOCUMENTS_PATH) {
     return applicantDocumentsResponse(db, { ...actor, instanceId: parts[3]! }, parts, search);
   }
+  if (parts.length === 6 && parts[4] === FOOTBALL_DASHBOARD_PAGE && parts[5] === "roster" && !isPreview) {
+    try {
+      const body = await exportAbujaFootballRoster(db, { ...actor, instanceId: parts[3]! });
+      return {
+        status: 200, contentType: "text/csv; charset=utf-8", body,
+        headers: {
+          "Cache-Control": "private, no-store", "Content-Disposition": 'attachment; filename="approved-team-roster.csv"',
+          "X-Content-Type-Options": "nosniff",
+        },
+      };
+    } catch (error) {
+      if (!(error instanceof NeoTenantIsolationError)) throw error;
+      return programmeHtmlResponse(404, "<h1>Roster unavailable</h1>");
+    }
+  }
   if (parts.length !== (isPreview ? 6 : 5)) {
     return programmeHtmlResponse(404, "<h1>Programme page unavailable</h1>");
   }
   const base = "/" + parts.slice(0, -1).map(encodeURIComponent).join("/");
   const pageKey = parts.at(-1)!;
   const offset = search.has("offset") ? Number(search.get("offset")) : undefined;
-  const params = { ...actor, pageKey, offset, search: search.get("q") ?? undefined, searchRecord: search.get("record") ?? undefined };
+  const params = { ...actor, pageKey, offset, search: search.get("q") ?? undefined, searchRecord: search.get("record") ?? undefined,
+    status: search.get("status") ?? undefined };
   try {
     const page = isPreview
       ? await previewNeoGeneratedPage(db, { ...params, definitionId: parts[4]! })
@@ -144,7 +161,10 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
       case "search":
         body = `<form method="get" action="${escapeHtml(pageHref)}"><label>Search records
           <input type="search" name="q" value="${escapeHtml(content.search)}" maxlength="120"></label>
-          <input type="hidden" name="record" value="${escapeHtml(content.recordKey)}"><button>Search</button></form>`;
+          ${content.statuses ? `<label>Status <select name="status"><option value="">All statuses</option>
+          ${content.statuses.map(({ label, value }) => `<option value="${escapeHtml(String(value))}"${page.searchRecord === content.recordKey && page.status === value ? " selected" : ""}>${escapeHtml(label)}</option>`).join("")}
+          </select></label>` : ""}
+          <input type="hidden" name="record" value="${escapeHtml(content.recordKey)}"><button>${content.statuses ? "Apply filters" : "Search"}</button></form>`;
         break;
       case "summary":
         body = content.items.length
@@ -171,6 +191,7 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
           offset: String(offset),
           ...(page.search ? { q: page.search } : {}),
           ...(page.searchRecord ? { record: page.searchRecord } : {}),
+          ...(page.status ? { status: page.status } : {}),
         })}`);
         const previous = page.offset > 0 ? `<a href="${pageLink(Math.max(0, page.offset - page.pageSize))}">Previous records</a>` : "";
         const hasNext = content.kind === "board" ? content.columns.some(({ table }) => table.hasNext) : content.table.hasNext;
@@ -215,6 +236,8 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
     ? `<nav aria-label="Documents"><a href="${escapeHtml(`${base}/${APPLICANT_DOCUMENTS_PATH}`)}">Applicant documents</a></nav>` : "";
   return `<header><p>${escapeHtml(page.name)}${page.preview ? " · Preview" : ""}</p><h1>${escapeHtml(page.title)}</h1>
     ${reportHref ? `<p><a href="${escapeHtml(reportHref)}">Incomplete payments</a></p>` : ""}
+    ${key === FOOTBALL_DASHBOARD_PAGE && page.recordExportDefinitionSlug === ABUJA_FOOTBALL_SLUG
+      ? `<p><a href="${escapeHtml(pageHref)}/roster">Export approved team roster (CSV)</a></p>` : ""}
     ${page.description ? `<p>${escapeHtml(page.description)}</p>` : ""}${applicantDocuments}</header>${components}`;
 }
 

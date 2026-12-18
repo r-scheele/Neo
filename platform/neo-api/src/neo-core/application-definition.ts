@@ -131,7 +131,7 @@ export type NeoPaymentRuleDefinition = {
   instalments?: NeoPaymentInstalmentDefinition[];
   refundable?: boolean;
 };
-export type NeoPaymentsDefinition = { currency: string; rules: NeoPaymentRuleDefinition[] };
+export type NeoPaymentsDefinition = { currency: string; rules: NeoPaymentRuleDefinition[]; closeWithRegistration?: boolean };
 export type NeoCapabilityDefinition = { key: string; kind: "whatsapp" | "web" | "payment" | "upload" | "notification" | "export"; required: boolean };
 export type NeoPageComponentDefinition = {
   key: string;
@@ -746,8 +746,10 @@ function parseCapacity(value: unknown, recordMap: Map<string, NeoRecordDefinitio
 }
 
 function parsePayments(value: unknown): NeoPaymentsDefinition {
-  const payments = expectRecord(value, "$.payments", new Set(["currency", "rules"]));
+  const payments = expectRecord(value, "$.payments", new Set(["currency", "rules", "closeWithRegistration"]));
   const currency = text(payments.currency, "$.payments.currency", 3, 3, /^[A-Z]{3}$/);
+  const closeWithRegistration = payments.closeWithRegistration === undefined
+    ? undefined : booleanValue(payments.closeWithRegistration, "$.payments.closeWithRegistration");
   const ruleValues = array(payments.rules, "$.payments.rules", 1, 20);
   const ruleKeys = new Set<string>();
   const rules = ruleValues.map((item, index) => {
@@ -783,7 +785,7 @@ function parsePayments(value: unknown): NeoPaymentsDefinition {
     }
     return { key, label, schedule, amountMinorUnits, ...(instalments ? { instalments } : {}), ...(refundable !== undefined ? { refundable } : {}) };
   });
-  return { currency, rules: sortByKey(rules) };
+  return { currency, rules: sortByKey(rules), ...(closeWithRegistration !== undefined ? { closeWithRegistration } : {}) };
 }
 
 function parseCapabilities(value: unknown): NeoCapabilityDefinition[] {
