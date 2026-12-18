@@ -18,9 +18,14 @@ import {
 import {
   acceptNeoWorkspaceInvitation,
   createNeoWorkspaceInvitation,
+  changeNeoWorkspaceMemberRole,
+  type NeoWorkspaceScope,
 } from "../src/neo-core/membership";
+import { createNeoFormDraft, saveNeoFormDraft, submitNeoFormDraft } from "../src/neo-core/form-drafts";
+import { listNeoWorkspaceAuditEvents, verifyNeoWorkspaceAuditChain } from "../src/neo-core/workspace-audit";
 import {
   createProgrammeInstance,
+  getProgrammeSubmission,
   transitionProgrammeInstanceStatus,
 } from "../src/neo-core/programme-runtime";
 import {
@@ -144,14 +149,14 @@ async function openInstance(db: AppDatabase, ownerId: string, workspaceId: strin
   return await transitionProgrammeInstanceStatus(db, { actorUserId: ownerId, workspaceId, instanceId: instance.id, to: "open", now: "2026-12-15T10:00:01.000Z" });
 }
 
-async function addMember(db: AppDatabase, ownerId: string, workspaceId: string, phoneNumber: string, name: string, roleKey: string) {
+async function addMember(db: AppDatabase, ownerId: string, workspaceId: string, phoneNumber: string, name: string, roleKey: string, scopes?: NeoWorkspaceScope[]) {
   const user = await createUser(db, { phoneNumber, name, roles: ["buyer"] });
   const { token } = await createNeoWorkspaceInvitation(db, {
-    actorUserId: ownerId, workspaceId, invitedPhoneNumber: phoneNumber, roleKey,
+    actorUserId: ownerId, workspaceId, invitedPhoneNumber: phoneNumber, roleKey, scopes,
     expiresAt: "2026-12-16T10:00:00.000Z", now: NOW,
   });
-  await acceptNeoWorkspaceInvitation(db, { actorUserId: user.id, token, now: "2026-12-15T10:02:00.000Z" });
-  return user;
+  const { member } = await acceptNeoWorkspaceInvitation(db, { actorUserId: user.id, token, now: "2026-12-15T10:02:00.000Z" });
+  return { ...user, memberId: member.id };
 }
 
 test("record types, fields and relationships validate from the immutable definition without code changes", async () => {
@@ -1353,10 +1358,10 @@ test("bulk archive requires a single instance and serializes concurrent bulk/sin
       data: { team_name: "Rangers FC", manager_phone: "+2348010000099" }, now: NOW,
     });
 
-    // A mixed batch across two instances is rejected before any lock is taken.
+    // A record from another instance is unavailable to a single-instance batch.
     await assert.rejects(
       () => bulkSetRecordsArchived(dbA, { actorUserId: owner.id, workspaceId: workspace.id, recordIds: [teams[0]!.id, otherTeam.id], action: "archive" }),
-      expectsCode("invalid_input"),
+      expectsCode("not_found"),
     );
 
     // Two concurrent bulk calls over overlapping records in the same instance serialize (no 40P01).
@@ -1891,6 +1896,154 @@ test("phone duplicate keys treat a leading + as insignificant", async () => {
       () => createGenericRecord(db, { actorUserId: owner.id, workspaceId: workspace.id, instanceId: instance.id, recordType: "team", data: { team_name: "Hawks", manager_phone: "2348012345678" }, duplicateFields: ["manager_phone"] }),
       expectsCode("duplicate"),
     );
+  } finally {
+    await db.close();
+  }
+});
+
+
+test("scoped bulk archive and restore treat other applications like missing records", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { user: owner, workspace } = await ownerAndWorkspace(db, "+2348014200640", "Bulk Scope Owner");
+    const actor = { actorUserId: owner.id, workspaceId: workspace.id };
+    async function setup(key: string) {
+      const published = await publishedDefinition(db, owner.id, workspace.id, key, footballDefinition());
+      const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, key);
+      const record = await createGenericRecord(db, {
+        ...actor, instanceId: instance.id, recordType: "team",
+        data: { team_name: "Eagles FC", manager_phone: "+2348014200642" }, now: NOW,
+      });
+      return { definitionId: published.draft.id, record };
+    }
+    const left = await setup("first-bulk");
+    const right = await setup("second-bulk");
+    // Authorize the first sorted ID so the denied ID exercises the remaining lookups.
+    const [first, second] = left.record.id < right.record.id ? [left, right] : [right, left];
+    const manager = await addMember(db, owner.id, workspace.id, "+2348014200641", "Bulk Scope Manager", "administrator",
+      [{ type: "application", ref: first.definitionId }]);
+    const secondManager = await addMember(db, owner.id, workspace.id, "+2348014200644", "Other Bulk Scope Manager", "administrator",
+      [{ type: "application", ref: second.definitionId }]);
+    const allowed = first.record;
+    const denied = second.record;
+    const staff = { ...actor, actorUserId: manager.id };
+    const extra = await createGenericRecord(db, {
+      ...staff, instanceId: allowed.instanceId, recordType: "team",
+      data: { team_name: "Hawks FC", manager_phone: "+2348014200643" }, now: NOW,
+    });
+    const allowedIds = [allowed.id, extra.id];
+    const recordIds = [...allowedIds, denied.id];
+    const readRecords = () => Promise.all(recordIds.map((recordId) => getGenericRecord(db, { ...actor, recordId })));
+    const readHistory = () => Promise.all(recordIds.map((recordId) => listRecordHistory(db, { ...actor, recordId })));
+
+    for (const action of ["archive", "restore"] as const) {
+      const before = await readRecords();
+      const history = await readHistory();
+      const audit = await listNeoWorkspaceAuditEvents(db, actor);
+      for (const recordId of ["missing-record", denied.id]) {
+        await assert.rejects(bulkSetRecordsArchived(db, { ...staff, action, recordIds: [recordId, allowed.id], now: NOW }), {
+          name: "NeoGenericRecordError", code: "not_found", message: "Record not found.",
+        });
+      }
+      for (const recordId of ["!missing-record", allowed.id]) {
+        await assert.rejects(bulkSetRecordsArchived(db, {
+          ...actor, actorUserId: secondManager.id, action, recordIds: [denied.id, recordId], now: NOW,
+        }), {
+          name: "NeoGenericRecordError", code: "forbidden", message: "Access denied.",
+        });
+      }
+      assert.deepEqual(await readRecords(), before);
+      assert.deepEqual(await readHistory(), history);
+      assert.deepEqual(await listNeoWorkspaceAuditEvents(db, actor), audit);
+
+      const changed = await bulkSetRecordsArchived(db, { ...staff, action, recordIds: allowedIds, now: NOW });
+      assert.deepEqual(changed.map(({ id }) => id), [...allowedIds].sort());
+      assert.ok(changed.every(({ archivedAt }) => archivedAt === (action === "archive" ? NOW : undefined)));
+      assert.deepEqual(await getGenericRecord(db, { ...actor, recordId: denied.id }), denied);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("scoped record and form operations use the stored application and owner-visible audit", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { user: owner, workspace } = await ownerAndWorkspace(db, "+2348014200601", "Matrix Owner");
+    const auditViewer = { actorUserId: owner.id, workspaceId: workspace.id };
+    const other = await ownerAndWorkspace(db, "+2348014200602", "Other Matrix Owner");
+    const source = structuredClone(NEO_TRAINING_ACADEMY_EXAMPLE);
+    async function setup(key: string) {
+      const published = await publishedDefinition(db, owner.id, workspace.id, key, source);
+      const instance = await openInstance(db, owner.id, workspace.id, published.draft.id, published.version.id, key);
+      return { definitionId: published.draft.id, instanceId: instance.id, versionId: published.version.id };
+    }
+    const first = await setup("first-academy");
+    const second = await setup("second-academy");
+    const scope: NeoWorkspaceScope[] = [{ type: "application", ref: first.definitionId }];
+    const recordType = source.records[0]!.key;
+    const form = source.forms.find(({ recordKey }) => recordKey === recordType)!;
+    const recordRef = { workspaceId: workspace.id, instanceId: first.instanceId, recordType };
+    const manager = await addMember(db, owner.id, workspace.id, "+2348014200603", "Matrix Admin", "administrator", scope);
+    const staff = { ...recordRef, actorUserId: manager.id };
+    const name = "Ada Example";
+    const data = { student_name: name, guardian_phone: "+2348014200610", student_identifier: "NEO-ACAD-000001", programme: "junior" };
+    const create = { ...staff, data };
+    const record = await createGenericRecord(db, create);
+    await assert.rejects(createGenericRecord(db, { ...create, instanceId: second.instanceId }), { code: "forbidden" });
+    const foreign = await createGenericRecord(db, { ...create, actorUserId: owner.id, instanceId: second.instanceId });
+    const recordIdentity = { workspaceId: workspace.id, recordId: record.id };
+    await assert.rejects(updateGenericRecord(db, {
+      actorUserId: manager.id, workspaceId: workspace.id, recordId: foreign.id, data: { student_name: "Wrong application" },
+    }), { code: "forbidden" });
+    assert.equal((await updateGenericRecord(db, {
+      ...recordIdentity, actorUserId: manager.id, data: { ...data, student_name: "Ada Example Updated" },
+    })).data.student_name, "Ada Example Updated");
+    await assert.rejects(getGenericRecord(db, { ...recordIdentity, actorUserId: other.user.id }), { code: "forbidden" });
+    await assert.rejects(getGenericRecord(db, { ...recordIdentity, actorUserId: other.user.id, workspaceId: other.workspace.id }), { code: "not_found" });
+    assert.match((await exportRecordsCsv(db, staff)).csv, /Ada Example Updated/);
+    await assert.rejects(exportRecordsCsv(db, { ...staff, instanceId: second.instanceId }), { code: "forbidden" });
+
+    for (const [offset, role, expected] of [
+      [4, "reviewer", true], [5, "coordinator", true], [6, "customer", false], [7, "branch_manager", false],
+    ] as const) {
+      const user = await addMember(db, owner.id, workspace.id, `+234801420060${offset}`, role, role,
+        role === "branch_manager" ? [{ type: "branch", ref: first.definitionId }] : scope);
+      const actor = { ...recordRef, actorUserId: user.id };
+      if (expected) assert.equal((await queryGenericRecords(db, actor)).records[0]?.id, record.id);
+      else await assert.rejects(queryGenericRecords(db, actor), { code: "forbidden" });
+      await assert.rejects(queryGenericRecords(db, { ...actor, instanceId: second.instanceId }), { code: "forbidden" });
+      await assert.rejects(exportRecordsCsv(db, actor), { code: "forbidden" });
+      await assert.rejects(listNeoWorkspaceAuditEvents(db, { workspaceId: workspace.id, actorUserId: user.id }), { code: "forbidden" });
+    }
+
+    const formInput = { workspaceId: workspace.id, instanceId: first.instanceId, formKey: form.key };
+    const draft = await createNeoFormDraft(db, manager.id, formInput);
+    const save = { workspaceId: workspace.id, instanceId: first.instanceId, submissionId: draft.submissionId,
+      expectedRevision: 1, answers: { student_details: create.data } };
+    await assert.rejects(saveNeoFormDraft(db, manager.id, { ...save, instanceId: second.instanceId }), { code: "forbidden" });
+    assert.equal((await saveNeoFormDraft(db, manager.id, save)).revision, 2);
+    const submitted = await submitNeoFormDraft(db, manager.id, { ...save, expectedRevision: 2 });
+    assert.equal(submitted.status, "submitted");
+    assert.equal((await getProgrammeSubmission(db, { actorUserId: manager.id, workspaceId: workspace.id, submissionId: submitted.id })).id, submitted.id);
+
+    await changeNeoWorkspaceMemberRole(db, {
+      ...auditViewer, memberId: manager.memberId, roleKey: "administrator", scopes: [{ type: "application", ref: second.definitionId }],
+    });
+    await assert.rejects(getGenericRecord(db, { ...recordIdentity, actorUserId: manager.id }), { code: "forbidden" });
+    const events = await listNeoWorkspaceAuditEvents(db, auditViewer);
+    for (const [action, subjectId] of [
+      ["neo.application_version.published", first.versionId],
+      ["neo.workspace_member.role_changed", manager.memberId],
+      ["neo.record.updated", record.id], ["neo.record.exported", first.instanceId],
+      ["neo.programme_submission.transitioned", draft.submissionId],
+    ]) {
+      assert.ok(events.some((event) => event.action === action && event.subjectId === subjectId), action);
+    }
+    assert.doesNotMatch(JSON.stringify(events), /Ada Example|2348014200610/);
+    assert.equal((await verifyNeoWorkspaceAuditChain(db, auditViewer)).valid, true);
   } finally {
     await db.close();
   }

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { AppDatabase } from "../shared/db";
 import type { NeoApplicationDefinition, NeoFieldDefinition, NeoFieldType, NeoRecordDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion, NeoApplicationLifecycleError } from "./application-lifecycle";
-import { NeoTenantIsolationError, resolveNeoCoreTenantContext, type NeoTenantIsolationErrorCode } from "./tenant-isolation";
+import { NeoTenantIsolationError, resolveNeoProgrammeTenantContext, type NeoTenantIsolationErrorCode } from "./tenant-isolation";
 import { insertNeoCoreAuditLog } from "./workspace-audit";
 
 export const NEO_GENERIC_RECORD_ACTIONS = {
@@ -106,10 +106,12 @@ type NeoGenericRecordPermission = "programme.read" | "programme.manage";
 // Records are read through the programme-level permission (not workspace.read): a role that can
 // manage a programme instance can read/write its records, while one holding only workspace.read
 // is denied. Mutations and import additionally require programme.manage. The tenant context is
-// always resolved server-side (resolveNeoCoreTenantContext) and never trusts client-supplied
+// always resolved server-side (resolveNeoProgrammeTenantContext) and never trusts client-supplied
 // workspace/identity fields.
-function requireContext(db: AppDatabase, actorUserId: string, workspaceId: string, permission: NeoGenericRecordPermission) {
-  return resolveNeoCoreTenantContext(db, { actorUserId, workspaceId, permission }).catch((error: unknown) => {
+function requireContext(db: AppDatabase, actorUserId: string, workspaceId: string, permission: NeoGenericRecordPermission,
+  target: { instanceId: string } | { recordId: string },
+) {
+  return resolveNeoProgrammeTenantContext(db, { actorUserId, workspaceId, permission }, target).catch((error: unknown) => {
     if (error instanceof NeoTenantIsolationError) throw new NeoGenericRecordError(error.code, error.message);
     throw error;
   });
@@ -245,8 +247,8 @@ export async function createGenericRecord(db: AppDatabase, input: {
   duplicateFields?: string[]; links?: Record<string, string[]>; now?: string;
 }): Promise<NeoGenericRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "recordType", "data", "duplicateFields", "links", "now"]), "Record creation");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage", { instanceId });
   const recordType = requiredKey(input.recordType, "Record type");
   const now = validateNow(input.now);
   const id = randomUUID();
@@ -288,8 +290,8 @@ export async function updateGenericRecord(db: AppDatabase, input: {
   actorUserId: string; workspaceId: string; recordId: string; data: Record<string, unknown>; now?: string;
 }): Promise<NeoGenericRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "recordId", "data", "now"]), "Record update");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const recordId = requiredText(input.recordId, "Record id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage", { recordId });
   const now = validateNow(input.now);
   try {
     return await db.transaction(async (transaction) => {
@@ -331,8 +333,9 @@ export async function updateGenericRecord(db: AppDatabase, input: {
 
 export async function getGenericRecord(db: AppDatabase, input: { actorUserId: string; workspaceId: string; recordId: string }): Promise<NeoGenericRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "recordId"]), "Record read");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.read");
-  return mapRecordRow(await loadRecordRow(db, context.workspaceId, requiredText(input.recordId, "Record id", 200)));
+  const recordId = requiredText(input.recordId, "Record id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.read", { recordId });
+  return mapRecordRow(await loadRecordRow(db, context.workspaceId, recordId));
 }
 
 export async function archiveGenericRecord(db: AppDatabase, input: { actorUserId: string; workspaceId: string; recordId: string; now?: string }): Promise<NeoGenericRecord> {
@@ -345,8 +348,8 @@ export async function restoreGenericRecord(db: AppDatabase, input: { actorUserId
 
 async function setRecordArchived(db: AppDatabase, input: { actorUserId: string; workspaceId: string; recordId: string; now?: string }, archived: boolean): Promise<NeoGenericRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "recordId", "now"]), "Record archive state");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const recordId = requiredText(input.recordId, "Record id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage", { recordId });
   const now = validateNow(input.now);
   try {
     return await db.transaction(async (transaction) => {
@@ -366,16 +369,14 @@ export async function bulkSetRecordsArchived(db: AppDatabase, input: {
   actorUserId: string; workspaceId: string; recordIds: string[]; action: "archive" | "restore"; now?: string;
 }): Promise<NeoGenericRecord[]> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "recordIds", "action", "now"]), "Bulk record archive");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const action = enumValue(input.action, "Bulk record action", ["archive", "restore"] as const);
   if (!Array.isArray(input.recordIds) || input.recordIds.length === 0 || input.recordIds.length > MAX_BULK_IDS) throw new NeoGenericRecordError("invalid_input", `Bulk record actions require 1-${MAX_BULK_IDS} record ids.`);
   const recordIds = [...new Set(input.recordIds.map((id) => requiredText(id, "Record id", 200)))].sort();
-  const now = validateNow(input.now);
-  // Resolve every record's owning instance before taking any lock and reject a mixed batch, so a
-  // bulk call can never hold two different instance locks (which could deadlock against another
-  // bulk call locking instances in the opposite order).
-  const instanceId = await resolveSingleInstance(db, context.workspaceId, recordIds);
   try {
+    const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage", { recordId: recordIds[0]! });
+    const now = validateNow(input.now);
+    const instanceId = context.programmeInstanceId;
+    if (!instanceId) throw new NeoGenericRecordError("not_found", "Record not found.");
     return await db.transaction(async (transaction) => {
       // Global lock order: the single instance row first, then all record rows sorted by id.
       const instance = await lockInstance(transaction, context.workspaceId, instanceId);
@@ -387,6 +388,10 @@ export async function bulkSetRecordsArchived(db: AppDatabase, input: {
       return records;
     });
   } catch (error) {
+    if (error instanceof NeoGenericRecordError && error.code === "forbidden") {
+      // A missing first record and a first record outside the caller's scope must look alike.
+      throw new NeoGenericRecordError("forbidden", "Access denied.");
+    }
     if (isUniqueViolation(error) || isRetryConflict(error)) throw new NeoGenericRecordError("conflict", "Concurrent modification conflict; retry the operation.");
     throw error;
   }
@@ -424,8 +429,8 @@ function selectRecordRows(db: AppDatabase, workspaceId: string, instanceId: stri
 
 export async function queryGenericRecords(db: AppDatabase, input: NeoRecordQueryInput): Promise<NeoRecordQueryResult> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "recordType", "filters", "sort", "groupBy", "limit", "offset", "includeArchived"]), "Record query");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.read");
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.read", { instanceId });
   const recordType = requiredKey(input.recordType, "Record type");
   const instance = await loadInstanceRow(db, context.workspaceId, instanceId);
   const definition = await loadDefinition(db, context.workspaceId, instance.version_id);
@@ -457,8 +462,8 @@ export async function queryGenericRecords(db: AppDatabase, input: NeoRecordQuery
 
 export async function listRecordHistory(db: AppDatabase, input: { actorUserId: string; workspaceId: string; recordId: string }): Promise<NeoRecordHistoryEntry[]> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "recordId"]), "Record history read");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.read");
   const recordId = requiredText(input.recordId, "Record id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.read", { recordId });
   await loadRecordRow(db, context.workspaceId, recordId);
   const rows = await db.query<HistoryRow>("SELECT * FROM neo_record_history WHERE workspace_id = $1 AND record_id = $2 ORDER BY revision ASC", [context.workspaceId, recordId]);
   return rows.map(mapHistoryRow);
@@ -468,8 +473,8 @@ export async function linkRecordRelationships(db: AppDatabase, input: {
   actorUserId: string; workspaceId: string; instanceId: string; fromRecordId: string; fieldKey: string; toRecordId: string; now?: string;
 }): Promise<NeoRecordRelationship> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "fromRecordId", "fieldKey", "toRecordId", "now"]), "Record relationship link");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage", { instanceId });
   const fromRecordId = requiredText(input.fromRecordId, "From record id", 200);
   const toRecordId = requiredText(input.toRecordId, "To record id", 200);
   const fieldKey = requiredKey(input.fieldKey, "Relationship field key");
@@ -510,8 +515,8 @@ export async function unlinkRecordRelationships(db: AppDatabase, input: {
   actorUserId: string; workspaceId: string; instanceId: string; fromRecordId: string; fieldKey: string; toRecordId: string; now?: string;
 }): Promise<NeoRecordRelationship> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "fromRecordId", "fieldKey", "toRecordId", "now"]), "Record relationship unlink");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage", { instanceId });
   const fromRecordId = requiredText(input.fromRecordId, "From record id", 200);
   const toRecordId = requiredText(input.toRecordId, "To record id", 200);
   const fieldKey = requiredKey(input.fieldKey, "Relationship field key");
@@ -562,8 +567,8 @@ export async function listRelatedRecords(db: AppDatabase, input: {
   direction?: "outgoing" | "incoming"; limit?: number; includeArchived?: boolean;
 }): Promise<NeoGenericRecord[]> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "recordId", "fieldKey", "direction", "limit", "includeArchived"]), "Relationship traversal");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.read");
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.read", { instanceId });
   const recordId = requiredText(input.recordId, "Record id", 200);
   const fieldKey = requiredKey(input.fieldKey, "Relationship field key");
   const direction = input.direction === undefined ? "outgoing" : enumValue(input.direction, "Relationship direction", ["outgoing", "incoming"] as const);
@@ -590,8 +595,8 @@ export async function previewRecordCsvImport(db: AppDatabase, input: {
   csv: string; duplicateFields?: string[]; now?: string;
 }): Promise<NeoCsvImportPreview> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "recordType", "idempotencyKey", "csv", "duplicateFields", "now"]), "Record import preview");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage", { instanceId });
   const recordType = requiredKey(input.recordType, "Record type");
   const idempotencyKey = requiredText(input.idempotencyKey, "Import idempotency key", 200);
   if (typeof input.csv !== "string" || Buffer.byteLength(input.csv, "utf8") > MAX_IMPORT_BYTES) throw new NeoGenericRecordError("import_invalid", "CSV input is missing or too large.");
@@ -641,8 +646,8 @@ export async function commitRecordCsvImport(db: AppDatabase, input: {
   csv: string; duplicateFields?: string[]; now?: string;
 }): Promise<NeoCsvImportResult> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "recordType", "idempotencyKey", "csv", "duplicateFields", "now"]), "Record import commit");
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage", { instanceId });
   const recordType = requiredKey(input.recordType, "Record type");
   const idempotencyKey = requiredText(input.idempotencyKey, "Import idempotency key", 200);
   if (typeof input.csv !== "string" || Buffer.byteLength(input.csv, "utf8") > MAX_IMPORT_BYTES) throw new NeoGenericRecordError("import_invalid", "CSV input is missing or too large.");
@@ -717,8 +722,8 @@ export async function exportRecordsCsv(db: AppDatabase, input: {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "recordType", "includeArchived", "limit"]), "Record export");
   // Export can exfiltrate a whole dataset, so it requires programme.manage (not just programme.read)
   // and writes an audit event (counts/record type only, never row data) in the same transaction.
-  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage");
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
+  const context = await requireContext(db, input.actorUserId, input.workspaceId, "programme.manage", { instanceId });
   const recordType = requiredKey(input.recordType, "Record type");
   return await db.transaction(async (transaction) => {
     // Record writes take this same lock, so the batches see a stable set of rows.
@@ -1137,17 +1142,6 @@ async function loadRecordRowForUpdate(db: AppDatabase, workspaceId: string, inst
   const row = await db.queryOne<RecordRow>("SELECT * FROM neo_records WHERE workspace_id = $1 AND instance_id = $2 AND id = $3 FOR UPDATE", [workspaceId, instanceId, recordId]);
   if (!row) throw new NeoGenericRecordError("not_found", "Record not found.");
   return row;
-}
-// Reads every record's owning instance without taking a lock and rejects a batch that spans more
-// than one programme instance, so bulk actions take exactly one instance lock.
-async function resolveSingleInstance(db: AppDatabase, workspaceId: string, recordIds: string[]): Promise<string> {
-  let instanceId: string | undefined;
-  for (const recordId of recordIds) {
-    const probe = await loadRecordRow(db, workspaceId, recordId);
-    if (instanceId === undefined) instanceId = probe.instance_id;
-    else if (probe.instance_id !== instanceId) throw new NeoGenericRecordError("invalid_input", "Bulk record actions must target records within a single programme instance.");
-  }
-  return instanceId!;
 }
 // Locks multiple record rows in one globally consistent order (ascending id) after the owning
 // instance row is already locked, so no two operations can acquire record locks in opposite order.

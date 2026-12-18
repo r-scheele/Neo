@@ -19,6 +19,37 @@ function expectError(code: string, pathIncludes?: string) {
   };
 }
 
+test("a record name must bind to a required text field on the same record", () => {
+  const academy = cloneFixture(NEO_TRAINING_ACADEMY_EXAMPLE);
+  const record = academy.records[0]!;
+  for (const key of ["missing", "guardian_phone", "student_identifier"]) {
+    record.nameFieldKey = key;
+    assert.throws(() => compileNeoApplicationDefinition(academy), expectError("dead_reference", "nameFieldKey"));
+  }
+  record.nameFieldKey = "student_name";
+  record.fields[0]!.required = false;
+  assert.throws(() => compileNeoApplicationDefinition(academy), expectError("dead_reference", "nameFieldKey"));
+});
+
+for (const mode of ["conditional", "omitted", "repeating"]) {
+  test(`academy registration rejects a bound name that is ${mode}`, () => {
+    const academy = cloneFixture(NEO_TRAINING_ACADEMY_EXAMPLE);
+    const record = academy.records[0]!;
+    const section = academy.forms[0]!.sections[0]!;
+    if (mode === "conditional") {
+      record.fields[0]!.visibleWhen = { field: "programme", op: "equals", value: "junior" };
+    } else {
+      section.fields.shift();
+      if (mode === "repeating") {
+        academy.forms[0]!.sections.push({ key: "people", repeatable: { min: 1, max: 2 }, fields: [record.nameFieldKey!] });
+      }
+    }
+    assert.throws(() => compileNeoApplicationDefinition(academy), expectError("invalid_value", "nameFieldKey"));
+    delete record.nameFieldKey;
+    assert.doesNotThrow(() => compileNeoApplicationDefinition(academy));
+  });
+}
+
 function reorderKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(reorderKeys);
   if (value && typeof value === "object") {

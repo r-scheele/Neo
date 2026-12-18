@@ -11,7 +11,7 @@ import { NeoWorkflowError } from "../neo-core/workflow-store";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import { createOpenAiJsonPlannerTransport } from "../shared/whatsapp-provider";
-import { escapeHtml, programmeHtmlResponse } from "./neo-programme-pages";
+import { escapeHtml, neoApplicationDefinitionHref, programmeHtmlResponse } from "./neo-programme-pages";
 import type { WebResponse } from "./web";
 
 const APPLICATION_CREATION_BODY_BYTES = NEO_APPLICATION_DEFINITION_LIMITS.maxBytes + 4_096;
@@ -124,6 +124,7 @@ export async function neoApplicationCreationResponse(
         ? page(201, `<header><p>Application creation</p><h1>Application published</h1></header>
           <section class="panel"><h2>${escapeHtml(version.definition.identity.name)}</h2>
           <p>Version ${version.versionNumber} was published. Registration has not been opened.</p>
+          <p><a href="${neoApplicationDefinitionHref(actor.workspaceId, version.definitionId)}/edit">Edit application</a></p>
           <a href="${base}">Create another application</a></section>`, "Application published")
         : reply(201, { definitionId: version.definitionId, versionId: version.id, versionNumber: version.versionNumber });
     }

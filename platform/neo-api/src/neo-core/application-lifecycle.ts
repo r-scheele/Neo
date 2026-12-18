@@ -431,6 +431,12 @@ export function analyzeNeoApplicationDefinitionCompatibility(
     const oldFields = new Map(oldRecord.fields.map((field) => [field.key, field]));
     const newFields = new Map(newRecord.fields.map((field) => [field.key, field]));
     const recordMappings = mappings.filter((mapping) => mapping.recordKey === recordKey);
+    if (oldRecord.nameFieldKey !== newRecord.nameFieldKey) {
+      const renamed = newRecord.nameFieldKey && !oldFields.has(newRecord.nameFieldKey)
+        && recordMappings.some((mapping) => mapping.fromFieldKey === oldRecord.nameFieldKey && mapping.toFieldKey === newRecord.nameFieldKey);
+      add(`records.${recordKey}.nameFieldKey`, renamed ? "rename" : "incompatible",
+        `Printed name field changed from ${oldRecord.nameFieldKey ?? "default"} to ${newRecord.nameFieldKey ?? "default"}.`);
+    }
     const renamedFrom = new Set(recordMappings.map((mapping) => mapping.fromFieldKey));
     const renamedTo = new Set(recordMappings.map((mapping) => mapping.toFieldKey));
     for (const fieldKey of [...oldFields.keys()].sort(compareKeys)) {

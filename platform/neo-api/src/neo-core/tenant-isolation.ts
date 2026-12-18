@@ -64,6 +64,34 @@ export async function resolveNeoCoreTenantContext(db: AppDatabase, input: {
   };
 }
 
+type ProgrammeTarget = { instanceId: string } | { submissionId: string } | { recordId: string };
+
+export async function resolveNeoProgrammeTenantContext(db: AppDatabase, input: {
+  actorUserId: string;
+  workspaceId: string;
+  permission: NeoWorkspacePermission;
+}, target: ProgrammeTarget): Promise<NeoCoreTenantContext & { programmeInstanceId: string | undefined }> {
+  const workspaceId = requiredText(input.workspaceId, "Workspace id", 200);
+  const reference = "instanceId" in target ? target.instanceId : "submissionId" in target ? target.submissionId : target.recordId;
+  const id = requiredText(reference, "Programme target id", 200);
+  const source = "instanceId" in target
+    ? "i.id = $2"
+    : "submissionId" in target
+      ? "i.id = (SELECT instance_id FROM neo_programme_submissions WHERE workspace_id = $1 AND id = $2)"
+      : "i.id = (SELECT instance_id FROM neo_records WHERE workspace_id = $1 AND id = $2)";
+  const programme = await db.queryOne<{ id: string; definition_id: string }>(
+    `SELECT i.id, i.definition_id FROM neo_programme_instances i WHERE i.workspace_id = $1 AND ${source}`,
+    [workspaceId, id],
+  );
+  // An unresolved target never grants scoped access. Workspace members with the
+  // required permission keep the operation's existing not-found response.
+  const context = await resolveNeoCoreTenantContext(db, {
+    ...input, workspaceId,
+    ...(programme ? { scope: { type: "application", ref: programme.definition_id } } : {}),
+  });
+  return { ...context, programmeInstanceId: programme?.id };
+}
+
 const TENANT_KEYS = new Set(["tenantId", "tenant_id", "workspaceId", "workspace_id", "tenant", "workspace"]);
 const OWNER_KEYS = new Set(["ownerUserId", "owner_user_id", "ownerId", "owner_id"]);
 const ROLE_KEYS = new Set(["roleKey", "role_key", "roleId", "role_id"]);

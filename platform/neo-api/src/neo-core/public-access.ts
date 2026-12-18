@@ -5,13 +5,14 @@ import type { AppDatabase } from "../shared/db";
 import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
 import { neoDocumentReplacementRequested } from "./document-review-state";
+import type { NeoWorkspacePermission } from "./membership";
 import {
   NeoTenantIsolationError,
   resolveNeoCoreTenantContext,
   type NeoTenantIsolationErrorCode,
 } from "./tenant-isolation";
 
-export const NEO_PUBLIC_ACCESS_SCOPE_TYPES = ["programme", "submission", "document_request", "status_page"] as const;
+export const NEO_PUBLIC_ACCESS_SCOPE_TYPES = ["programme", "submission", "document_request", "status_page", "generated_document_version"] as const;
 export type NeoPublicAccessScopeType = (typeof NEO_PUBLIC_ACCESS_SCOPE_TYPES)[number];
 export const NEO_PUBLIC_ACCESS_CAPABILITIES = ["record.read", "form.submit", "document.upload", "document.download_own", "payment.initiate", "status.read_own"] as const;
 export type NeoPublicAccessCapability = (typeof NEO_PUBLIC_ACCESS_CAPABILITIES)[number];
@@ -99,6 +100,37 @@ export async function issueNeoPublicAccessToken(db: AppDatabase, input: {
           throw error;
         }
       }
+    }
+    if (scopeType !== "document_request") {
+      const permissions: Record<NeoPublicAccessCapability, NeoWorkspacePermission> = {
+        "record.read": scopeType === "programme" ? "programme.read" : "submission.read",
+        "form.submit": "programme.manage",
+        "document.upload": "document.review",
+        "document.download_own": "document.read",
+        "payment.initiate": "payment.manage",
+        "status.read_own": "submission.read",
+      };
+      if (capabilities.some((capability) => !context.authorization.permissions.includes(permissions[capability]))) {
+        throw new NeoPublicAccessError("forbidden", "Access denied.");
+      }
+    }
+    if (scopeType === "programme" || scopeType === "submission") {
+      const target = await transaction.queryOne<{ id: string }>(
+        scopeType === "programme"
+          ? "SELECT id FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR KEY SHARE"
+          : "SELECT id FROM neo_programme_submissions WHERE workspace_id = $1 AND id = $2 FOR KEY SHARE",
+        [context.workspaceId, scopeRef],
+      );
+      if (!target) throw new NeoPublicAccessError("not_found", "The token target is unavailable.");
+    }
+    if (scopeType === "generated_document_version") {
+      if (capabilities.length !== 1 || capabilities[0] !== "document.download_own" || maxUses !== 1) {
+        throw new NeoPublicAccessError("invalid_payload", "A generated document token permits one download.");
+      }
+      const version = await transaction.queryOne(
+        "SELECT 1 FROM neo_generated_document_versions WHERE workspace_id = $1 AND id = $2", [context.workspaceId, scopeRef],
+      );
+      if (!version) throw new NeoPublicAccessError("not_found", "The generated document is unavailable.");
     }
     await transaction.execute(
       `INSERT INTO neo_public_access_tokens (

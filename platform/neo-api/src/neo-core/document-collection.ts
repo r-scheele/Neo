@@ -2,10 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import { looksLikeContentType, type IncomingUploadFile, type UploadStorage } from "../shared/uploads";
-import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
+import { loadNeoApplicationDefinitionVersion, type NeoApplicationDefinitionVersionRecord } from "./application-lifecycle";
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
 import {
-  compileNeoDocumentPolicy, projectNeoDocumentRequirements, type NeoDocumentRule,
+  compileNeoDocumentPolicy, NeoDocumentPolicyError, projectNeoDocumentRequirements, type NeoDocumentRule,
 } from "./document-policy";
 import { neoCurrentDocument } from "./document-review-state";
 import type { NeoFormUploadLookup } from "./form-drafts";
@@ -74,6 +74,24 @@ export async function sealNeoDocumentPolicy(db: AppDatabase, input: {
     }
     return { versionId: input.versionId, sealedAt: saved.sealed_at, rules };
   });
+}
+
+export async function carryForwardNeoDocumentPolicy(
+  tx: AppDatabase, previousVersionId: string, { workspaceId, id, definition }: NeoApplicationDefinitionVersionRecord,
+) {
+  const policy = await findPolicy(tx, workspaceId, previousVersionId);
+  if (!policy) return;
+  try {
+    compileNeoDocumentPolicy(definition, JSON.parse(policy.rules_json));
+  } catch (error) {
+    if (!(error instanceof NeoDocumentPolicyError || error instanceof SyntaxError)) throw error;
+    throw new NeoDocumentPolicyError("Set up a compatible document policy before publishing this edit.");
+  }
+  await tx.execute(
+    `INSERT INTO neo_document_policies (workspace_id, version_id, rules_json, sealed_at)
+     VALUES ($1, $2, $3, $4)`,
+    [workspaceId, id, policy.rules_json, policy.sealed_at],
+  );
 }
 
 export async function openNeoDocumentRequest(db: AppDatabase, actorUserId: string, input: SubmissionRef) {
@@ -374,11 +392,15 @@ async function requireDocumentRequest(db: AppDatabase, input: RequestRef) {
   if (!request) throw unavailable();
 }
 
-async function readPolicy(db: AppDatabase, workspaceId: string, versionId: string): Promise<PolicyRow> {
-  const policy = await db.queryOne<PolicyRow>(
+function findPolicy(db: AppDatabase, workspaceId: string, versionId: string) {
+  return db.queryOne<PolicyRow>(
     "SELECT rules_json, sealed_at FROM neo_document_policies WHERE workspace_id = $1 AND version_id = $2",
     [workspaceId, versionId],
   );
+}
+
+async function readPolicy(db: AppDatabase, workspaceId: string, versionId: string): Promise<PolicyRow> {
+  const policy = await findPolicy(db, workspaceId, versionId);
   if (!policy) throw new NeoDocumentCollectionError("unavailable", "Seal a policy for the published version before collecting files.");
   return policy;
 }
