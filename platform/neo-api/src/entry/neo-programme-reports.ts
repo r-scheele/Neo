@@ -79,7 +79,9 @@ export async function neoProgrammeReportResponse(
     const selection = selectionFrom(search);
     if (search.get("view") === "insights") {
       if (format !== "html" && format !== "json") return failure(400, "Choose html or json for insights.");
-      const result = await readNeoProgrammeInsights(db, actor, { selection, fromMonth, throughMonth },
+      const summaryLength = search.get("summaryLength");
+      if (summaryLength !== null && summaryLength !== "brief" && summaryLength !== "standard") return failure(400, "Choose a brief or standard summary.");
+      const result = await readNeoProgrammeInsights(db, actor, { selection, fromMonth, throughMonth, summaryLength: summaryLength ?? undefined },
         { selectHighlights: request.selectInsightHighlights });
       if (format === "json") return { status: 200, headers, contentType: "application/json; charset=utf-8", body: JSON.stringify(result) };
       return html(insightsHtml(result, path, search), "Programme insights");
@@ -89,7 +91,8 @@ export async function neoProgrammeReportResponse(
     if (report && format !== "html") return await formatResponse(db, actor, report, format, request.pdf);
     const canManage = report ? await mayManageReport(db, actor, report) : false;
     const { options, truncated } = await listNeoReportProgrammes(db, actor);
-    return html(`<h1>Programme reports</h1><p><a href="${path}/schedules">Scheduled reports</a></p>
+    return html(`<h1>Programme reports</h1><nav><a href="${path}/schedules">Scheduled reports</a>
+      <a href="/${seller ? "seller" : "workspace"}/profile-memory/${workspaceId}">Profile memory</a></nav>
       <form action="${path}" method="get"><fieldset><legend>Programmes (choose up to ten)</legend>
       ${options.map(({ id, name }) => `<label><input type="checkbox" name="programme" value="${escapeHtml(id)}"${selection.instanceIds.includes(id) ? " checked" : ""}> ${escapeHtml(name)}</label>`).join("") || "<p>No programmes available.</p>"}
       ${truncated ? "<p>Showing the first 100 programmes.</p>" : ""}</fieldset>

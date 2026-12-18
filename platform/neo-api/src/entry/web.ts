@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { neoDocumentDownloadResponse } from "./neo-document-download";
 import { neoBookingResponse } from "./neo-bookings";
 import { neoProgrammeReportResponse } from "./neo-programme-reports";
+import { neoProfileMemoryResponse } from "./neo-profile-memory";
 import type { NeoApplicationCreationPlanner } from "../neo-core/application-creation";
 import { neoIndustryTemplateResponse } from "./neo-industry-templates";
 import { neoApplicationCreationResponse } from "./neo-application-creation";
@@ -539,6 +540,12 @@ export async function webResponseForRequest(
     return await neoProgrammeReportResponse(db, method, parts, url.searchParams, {
       resolveSession: resolveNeoSession, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
       selectInsightHighlights: request?.selectInsightHighlights,
+    });
+  }
+
+  if ((parts[0] === "workspace" || parts[0] === "seller") && parts[1] === "profile-memory") {
+    return await neoProfileMemoryResponse(db, method, parts, {
+      cookie: request?.cookie, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
     });
   }
 

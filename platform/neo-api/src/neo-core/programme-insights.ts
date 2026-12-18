@@ -10,6 +10,9 @@ import {
   aggregateNeoProgrammeReport, authorizeNeoReport, neoProgrammeReportMonths, parseNeoReportSelection,
   type NeoProgrammeReport, type NeoReportActor,
 } from "./programme-reporting";
+import {
+  profileMemoryForInsights, PROFILE_MEMORY_PURPOSE, type InsightMemoryContext, type ProfileMemoryCategory,
+} from "./profile-memory";
 
 type Fact = {
   id: string;
@@ -26,6 +29,7 @@ type Fact = {
 export type NeoInsightSelector = (
   facts: ReadonlyArray<Pick<Fact, "id" | "kind" | "confidence" | "sourceCount">>,
   signal: AbortSignal,
+  memory: Readonly<InsightMemoryContext>,
 ) => Promise<unknown>;
 
 const WEEK_MS = 7 * 86_400_000;
@@ -42,18 +46,19 @@ const selectionCaches = new WeakMap<NeoInsightSelector, SelectionCache>();
 export function createNeoInsightSelectorFromEnv(env: RuntimeEnv, log?: Observability["log"]): NeoInsightSelector | undefined {
   if (env.AI_DRAFT_PROVIDER === "disabled") return undefined;
   if (env.MOCK_AI_PROVIDER) {
-    return async (facts) => [...facts]
+    return async (facts, _signal, memory) => [...facts]
       .sort((a, b) => Number(b.confidence === "recorded") - Number(a.confidence === "recorded"))
-      .slice(0, MAX_HIGHLIGHTS).map(({ id }) => id);
+      .slice(0, highlightLimit(memory)).map(({ id }) => id);
   }
 
   const transport = createNeoJsonPlannerTransportFromEnv(env, SELECT_TIMEOUT_MS);
   if (!transport) return undefined;
-  const select: NeoInsightSelector = async (facts, signal) => {
+  // Only the highlight limit leaves the server; saved preferences are applied by the fact order.
+  const select: NeoInsightSelector = async (facts, signal, memory) => {
     const { proposedOutput } = await transport.generate((model) => ({
       model,
       input: [
-        { role: "system", content: `Select up to ${MAX_HIGHLIGHTS} highlights from these computed facts. Return only a JSON object with a highlightIds array containing distinct IDs from the input, in order of importance. Do not provide any prose or additional keys.` },
+        { role: "system", content: `Select up to ${highlightLimit(memory)} highlights from these computed facts. Return only a JSON object with a highlightIds array containing distinct IDs from the input, in order of importance. Do not provide any prose or additional keys.` },
         { role: "user", content: JSON.stringify(facts) },
       ],
       max_output_tokens: 128,
@@ -71,7 +76,7 @@ function counted(count: number, singular: string, plural = `${singular}s`) {
 
 export async function readNeoProgrammeInsights(
   db: AppDatabase, actor: NeoReportActor,
-  input: { selection: unknown; fromMonth: string; throughMonth: string },
+  input: { selection: unknown; fromMonth: string; throughMonth: string; summaryLength?: "brief" | "standard" },
   options: { now?: string; selectHighlights?: NeoInsightSelector } = {},
 ) {
   const selection = parseNeoReportSelection(input.selection);
@@ -104,9 +109,15 @@ export async function readNeoProgrammeInsights(
     // A concurrent update can invalidate a row lock. Recheck access in a fresh snapshot.
     return readFacts();
   });
+  const relevance: ProfileMemoryCategory[] = ["preference"];
+  if (selection.metrics.includes("revenue") && selection.metrics.includes("completion")) relevance.push("profile");
+  if (facts.some(({ kind }) => kind === "monthly_comparison" || kind === "stale_drafts")) relevance.push("stable_fact");
+  const context = () => profileMemoryForInsights(db, actor, {
+    purpose: PROFILE_MEMORY_PURPOSE, relevance, summaryLength: input.summaryLength,
+  });
   return {
     asOf, months, facts,
-    explanation: await explain(actor.workspaceId, facts, options.selectHighlights),
+    explanation: await explain(actor.workspaceId, facts, context, options.selectHighlights),
     limits: [
       "Registration and balance checks use current saved records. Month comparisons use recorded dates and completed months only.",
       "Duplicate keys, draft age and capacity thresholds identify cases to review. They cannot establish intent or predict outcomes.",
@@ -282,23 +293,49 @@ function comparisonFacts(months: NeoProgrammeReport["months"], rows: ReportRows,
   }
 }
 
-async function explain(workspaceId: string, facts: Fact[], select?: NeoInsightSelector) {
+function highlightPriority(fact: Fact, context: InsightMemoryContext) {
+  const finance = ["payment_evidence_gaps", "balance_coverage", "outstanding_balance"].includes(fact.kind);
+  const focus = context.reportingFocus === (finance ? "finance" : "operations");
+  const routine = (context.reportingRoutine === "weekly" && fact.kind === "stale_drafts")
+    || (context.reportingRoutine === "monthly" && fact.kind === "monthly_comparison");
+  return Number(focus) + Number(routine);
+}
+
+function highlightLimit(context: InsightMemoryContext) {
+  return context.summaryLength === "brief" ? 3 : MAX_HIGHLIGHTS;
+}
+
+async function explain(
+  workspaceId: string, facts: Fact[], context: () => Promise<InsightMemoryContext>, select?: NeoInsightSelector,
+) {
   if (!facts.length) return { status: "insufficient_evidence" as const, message: "There is not enough evidence to explain an insight for this selection.", highlights: [] };
-  const selected = select && await cachedSelection(workspaceId, facts, select);
-  if (selected) return { status: "grounded" as const, method: "ai_selected" as const, highlights: [...selected] };
-  const highlights = facts.slice(0, MAX_HIGHLIGHTS).map(({ id }) => id);
+  let memory = await context();
+  const sorted = (current: InsightMemoryContext) =>
+    [...facts].sort((a, b) => highlightPriority(b, current) - highlightPriority(a, current));
+  if (select) {
+    const selected = await cachedSelection(workspaceId, sorted(memory), memory, select);
+    // Memory can be withdrawn or changed while the selector runs; only a selection made with current memory is used.
+    const current = await context();
+    if (selected && JSON.stringify(current) === JSON.stringify(memory)) {
+      return { status: "grounded" as const, method: "ai_selected" as const, highlights: [...selected] };
+    }
+    memory = current;
+  }
+  const highlights = sorted(memory).slice(0, highlightLimit(memory)).map(({ id }) => id);
   return { status: "grounded" as const, method: "recorded_facts" as const, highlights };
 }
 
-function cachedSelection(workspaceId: string, facts: Fact[], select: NeoInsightSelector) {
+function cachedSelection(workspaceId: string, facts: Fact[], memory: InsightMemoryContext, select: NeoInsightSelector) {
   let cache = selectionCaches.get(select);
   if (!cache) {
     cache = { entries: new Map() };
     selectionCaches.set(select, cache);
   }
   const { entries, log } = cache;
-  // The selection depends on the facts, not on the record identifiers used to look them up.
-  const digest = createHash("sha256").update(JSON.stringify(facts.map(({ instanceId: _instanceId, ...fact }) => fact))).digest("hex");
+  // The selection depends on the facts and the current memory, not on the record identifiers used to look them up.
+  const digest = createHash("sha256").update(JSON.stringify({
+    facts: facts.map(({ instanceId: _instanceId, ...fact }) => fact), memory,
+  })).digest("hex");
   const key = `${workspaceId}:${digest}`;
   const existing = entries.get(key);
   if (existing) {
@@ -316,7 +353,7 @@ function cachedSelection(workspaceId: string, facts: Fact[], select: NeoInsightS
   }
 
   const entry: CacheEntry = {
-    selection: selectRecordedHighlights(facts, select, log).then((selection) => {
+    selection: selectRecordedHighlights(facts, memory, select, log).then((selection) => {
       entry.expiresAt = performance.now() + (selection ? SELECTION_TTL_MS : FALLBACK_TTL_MS);
       return selection;
     }),
@@ -325,7 +362,9 @@ function cachedSelection(workspaceId: string, facts: Fact[], select: NeoInsightS
   return entry.selection;
 }
 
-async function selectRecordedHighlights(facts: Fact[], select: NeoInsightSelector, log?: Observability["log"]) {
+async function selectRecordedHighlights(
+  facts: Fact[], memory: InsightMemoryContext, select: NeoInsightSelector, log?: Observability["log"],
+) {
   const candidates = facts.slice(0, 30).map(({ id, kind, confidence, sourceCount }) => ({ id, kind, confidence, sourceCount }));
   const allowed = new Set(candidates.map(({ id }) => id));
   const controller = new AbortController();
@@ -335,10 +374,10 @@ async function selectRecordedHighlights(facts: Fact[], select: NeoInsightSelecto
     const deadline = new Promise<undefined>((resolve) => {
       timer = setTimeout(() => { controller.abort(); resolve(undefined); }, SELECT_TIMEOUT_MS);
     });
-    const selection = await Promise.race([deadline, select(candidates, controller.signal)]);
+    const selection = await Promise.race([deadline, select(candidates, controller.signal, Object.freeze({ ...memory }))]);
     if (controller.signal.aborted) {
       reason = "timeout";
-    } else if (Array.isArray(selection) && selection.length > 0 && selection.length <= MAX_HIGHLIGHTS) {
+    } else if (Array.isArray(selection) && selection.length > 0 && selection.length <= highlightLimit(memory)) {
       const references: unknown[] = Array.from(selection);
       if (references.every((id): id is string => typeof id === "string" && allowed.has(id))
         && new Set(references).size === references.length) {
