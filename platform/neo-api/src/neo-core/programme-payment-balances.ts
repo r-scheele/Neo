@@ -1,4 +1,29 @@
 import type { AppDatabase } from "../shared/db";
+import type { NeoApplicationDefinition } from "./application-definition";
+
+const DAY_MS = 86_400_000;
+
+export type PaymentSlot = {
+  ruleKey: string;
+  instalmentKey: string | null;
+  label: string;
+  amountMinorUnits: number;
+  dueAt?: string;
+};
+
+export function programmePaymentSlots(definition: NeoApplicationDefinition, firstSubmittedAt?: string): PaymentSlot[] {
+  return definition.payments.rules.flatMap((rule): PaymentSlot[] => {
+    if (rule.schedule === "one_off") {
+      return [{ ruleKey: rule.key, instalmentKey: null, label: rule.label, amountMinorUnits: rule.amountMinorUnits }];
+    }
+    return (rule.instalments ?? []).map((instalment) => ({
+      ruleKey: rule.key, instalmentKey: instalment.key, label: instalment.label, amountMinorUnits: instalment.amountMinorUnits,
+      ...(firstSubmittedAt && instalment.dueOffsetDays !== undefined ? {
+        dueAt: new Date(Date.parse(firstSubmittedAt) + instalment.dueOffsetDays * DAY_MS).toISOString(),
+      } : {}),
+    }));
+  });
+}
 
 type SlotBalance = { rule_key: string; instalment_key: string | null; net: number };
 

@@ -128,6 +128,15 @@ test("both programmes render controlled components with session, workspace, role
         renderedContract[index]!, type);
     }
     await assert.rejects(loadNeoGeneratedPage(db, { ...programme, pageKey: "overview", actorUserId: limited.id }), { code: "forbidden" });
+    // Assigned approvals link to the review queue; an empty list or a preview offers no link.
+    const approvals = page.components.find(({ content }) => content.kind === "approvals")!;
+    const assigned = { ...page, components: [{ ...approvals, content: { kind: "approvals" as const, entries: [{ label: "Team · Review", dueAt: null }] } }] };
+    const reviewsHref = "/workspace/reviews/w%20s/p";
+    assert.match(renderNeoGeneratedPage(assigned, "/workspace/programmes/w/p", "overview", undefined, reviewsHref),
+      /<li>Team · Review<\/li><\/ul><p><a href="\/workspace\/reviews\/w%20s\/p">Review applications<\/a><\/p>/);
+    assert.doesNotMatch(renderNeoGeneratedPage(assigned, "/workspace/programmes/w/p", "overview"), /Review applications/);
+    assert.doesNotMatch(renderNeoGeneratedPage({ ...page, components: [approvals] }, "/workspace/programmes/w/p", "overview", undefined, reviewsHref),
+      /Review applications/);
     const html = renderNeoGeneratedPage(page, "/seller/programmes/workspace/instance", "overview");
     assert.match(html, /Abuja Stars/);
     assert.match(html, /Private Stars Record/);
