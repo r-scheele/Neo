@@ -8,6 +8,7 @@ import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../sh
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
 import { queueSnapshot, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
+import { createNeoApplicationVerificationRoute, NEO_APPLICATION_VERIFICATION_PATH, type NeoApplicationVerificationReaders } from "./neo-application-verification";
 import { buildNeoBookingOutboxHandler, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
 import { withNeoMonthlyReportOutbox } from "../neo-core/programme-report-schedules";
@@ -89,13 +90,14 @@ const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const REGISTRATION_RATE_LIMIT = { max: 60, name: "registration", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; bookingHandoff?: Parameters<typeof buildNeoBookingOutboxHandler>[0]; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; bookingHandoff?: Parameters<typeof buildNeoBookingOutboxHandler>[0]; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
   const env = input.env ?? readEnv();
   const whatsappChannelRoutes = whatsappRouteDirectoryFromEnv(env);
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
   const inspectNeoDocument = input.inspectNeoDocument ?? configuredDocumentScanner(env.NEO_DOCUMENT_SCANNER_PATH);
+  const applicationVerification = input.neoApplicationVerification && createNeoApplicationVerificationRoute(db, input.neoApplicationVerification, observability);
   const rawUploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
   const identityProvider = input.identityProvider ?? createIdentityProviderFromEnv(env);
   const rawNinVerificationProvider = input.ninVerificationProvider ?? createNinVerificationProviderFromEnv(env);
@@ -328,12 +330,16 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     const startedAt = Date.now();
     const url = new URL(request.url ?? "/", applicationUrl(env));
     const hostname = requestHostname(request);
-    const requestId = requestCorrelationId(headerValue(request.headers[REQUEST_ID_HEADER]));
+    const verification = NEO_APPLICATION_VERIFICATION_PATH.exec(url.pathname);
+    const requestId = requestCorrelationId(verification ? undefined : headerValue(request.headers[REQUEST_ID_HEADER]));
+    const logPath = verification
+      ? `/${verification[1]}/programmes/:instanceId/applications/:submissionId/verification${verification[4] ? "/:requestId" : ""}`
+      : url.pathname;
     const send = (status: number, contentType: string, body: string | Buffer, headers: Record<string, string> = {}) => {
       observability.recordHttpRequest({
         durationMs: Date.now() - startedAt,
         method: request.method ?? "UNKNOWN",
-        path: url.pathname,
+        path: logPath,
         requestId,
         status,
       });
@@ -357,6 +363,28 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           status: 429,
         });
         send(429, "application/json", JSON.stringify({ ok: false, error: "Too many requests." }), { "Retry-After": String(rateLimit.retryAfterSeconds) });
+        return;
+      }
+
+      if (verification) {
+        if (!applicationVerification) {
+          send(404, "application/json", JSON.stringify({ error: "Verification unavailable." }), { "Cache-Control": "private, no-store" });
+          return;
+        }
+        const result = await applicationVerification({
+          seller: verification[1] === "seller", instanceId: verification[2]!, submissionId: verification[3]!,
+          requestId: verification[4], method: request.method, cookie: headerValue(request.headers.cookie),
+          secret: env.AUTH_SESSION_SECRET, contentType: headerValue(request.headers["content-type"]), traceId: requestId,
+          readBody: async () => {
+            try {
+              return (await readBodyBuffer(request, 8192)).toString("utf8");
+            } catch (error) {
+              if (error instanceof RequestBodyTooLargeError) return undefined;
+              throw error;
+            }
+          },
+        });
+        send(result.status, result.contentType, result.body, result.headers);
         return;
       }
 
@@ -823,7 +851,7 @@ function readWebBody(request: IncomingMessage, contentType: string | undefined):
   return contentType?.toLowerCase().startsWith("multipart/form-data") ? readBodyBuffer(request) : readBody(request);
 }
 
-function readBodyBuffer(request: IncomingMessage): Promise<Buffer> {
+function readBodyBuffer(request: IncomingMessage, maxBytes = MAX_REQUEST_BODY_BYTES): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -833,7 +861,7 @@ function readBodyBuffer(request: IncomingMessage): Promise<Buffer> {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       // ponytail: server-mediated uploads stay small; switch to direct-to-object uploads when larger media matters.
       bytes += buffer.byteLength;
-      if (bytes > MAX_REQUEST_BODY_BYTES) {
+      if (bytes > maxBytes) {
         tooLarge = true;
         return;
       }
