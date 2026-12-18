@@ -79,14 +79,17 @@ export async function createDomainConfirmation<TDomain extends string, TAction e
   const now = input.now ?? new Date().toISOString();
   const id = randomUUID();
   const canonicalPayload = canonicalJson(input.payload);
+  const subjectType = input.subjectType ?? "domain_subject";
   const payloadDigest = digest([registration.domain, input.actionType, input.actorId, input.subjectId, input.sessionId, canonicalPayload].join("\n"));
   try {
     await db.transaction(async (transaction) => {
       await transaction.execute(
         `UPDATE platform_pending_confirmations SET status = 'cancelled', updated_at = $1
          WHERE tenant_id = $2 AND domain = $3 AND session_id = $4 AND action_type = $5 AND status = 'awaiting_confirmation'
-           AND ($6::text IS NULL OR subject_id = $6)`,
-        [now, input.tenantId, registration.domain, input.sessionId, input.actionType, input.supersedeScope === "subject_action" ? input.subjectId : null],
+           AND ($6::text IS NULL OR subject_id = $6)
+           AND (subject_type = 'neo_procedure_run') = ($7::text = 'neo_procedure_run')`,
+        [now, input.tenantId, registration.domain, input.sessionId, input.actionType,
+          input.supersedeScope === "subject_action" ? input.subjectId : null, subjectType],
       );
       await transaction.execute(
         `INSERT INTO platform_pending_confirmations (
@@ -94,7 +97,7 @@ export async function createDomainConfirmation<TDomain extends string, TAction e
            session_id, canonical_payload_json, payload_digest, displayed_summary, status, expires_at, idempotency_key, created_at, updated_at
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'awaiting_confirmation', $14, $15, $16, $17)`,
         [id, input.tenantId, registration.domain, input.actionType, registration.actionContractVersion, codec.payloadSchemaVersion,
-          input.actorId, input.subjectType ?? "domain_subject", input.subjectId, input.sessionId, canonicalPayload, payloadDigest, input.displayedSummary, input.expiresAt,
+          input.actorId, subjectType, input.subjectId, input.sessionId, canonicalPayload, payloadDigest, input.displayedSummary, input.expiresAt,
           input.idempotencyKey, now, now],
       );
     });
