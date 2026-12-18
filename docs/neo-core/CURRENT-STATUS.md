@@ -1,60 +1,50 @@
 # Neo Core Current Status
 
+Updated 2026-12-18 (round 05). Programme master: [#128](https://github.com/r-scheele/Neo/issues/128).
+Integration branch `programme/neo-core` at `daca5e2`.
+
 ## CURRENT MILESTONE
 
-Milestone 3, Application and Process Engine.
-Programme master: [#128](https://github.com/r-scheele/Neo/issues/128).
+Milestones 4–5: the first commercial product (football competition and training academy
+reuse), together with the remaining shared capabilities and the M2 runtime gaps.
 
-## ACTIVE ISSUE
+## ACTIVE WORK
 
-[#143](https://github.com/r-scheele/Neo/issues/143) implements the generic workflow and approval engine.
+- [#224](https://github.com/r-scheele/Neo/pull/224) for [#153](https://github.com/r-scheele/Neo/issues/153):
+  awaiting CI and the final review gate.
+- Ten parallel agents, one per item: #154, the #153 follow-ups, #167, #170, #171, #174,
+  #175, #176, #177, and an acceptance audit. Branches, bases, migrations and databases
+  are in [HANDOFF.md](HANDOFF.md).
 
-Active branch `ab/feat-0143-workflow-engine` in
-`/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0143-workflow-engine`,
-based on `a9b83fd6a764a04deee6245f562df123a4ce003a` on `programme/neo-core`.
+## COMPLETED (merged into programme/neo-core)
 
-## COMPLETED
-
-- Milestone 0 (#172/#173 PR #178), workspace foundation #134 (PR #179), membership/RBAC #135
-  (PR #180), tenant isolation #136, public tokens #137, workspace audit #138, definition
-  compiler #139 (PR #184), definition lifecycle #140 (PR #185) and programme runtime #141
-  (PR #186) are implemented and reviewed.
-- #141 implementation commit `1dfcb0170e27af920bf10daa768fc397350ceb82`; merged into
-  `programme/neo-core` as `756746ff23370a2b33e1e073fe68119187463e08`.
-- #142 merged in [#187](https://github.com/r-scheele/Neo/pull/187) at
-  `a9b83fd6a764a04deee6245f562df123a4ce003a`.
+- Foundations and engine: #129, #134–#146, #172, #173.
+- Implementation PRs merged, issues still open pending the acceptance audit:
+  - #147 (PRs #198, #210, #211, #215)
+  - #148 (#193), #149 (#196), #150 (#216), #151 (#220), #152 (#222)
+  - #155 (#208), #156 (#217)
+  - #158 (#205), #159 (#207), #160 (#218), #161 (#221), #162 (#213), #163 (#195, #206),
+    #164 (#212), #165 (#223), #166 (#197, #209)
+  - Partial: #167 (#190, #204) and #170 (#214)
 
 ## VERIFIED
 
-- GitHub checks passed for the merged definition compiler, definition versions and
-  programme runtime in [#184](https://github.com/r-scheele/Neo/pull/184),
-  [#185](https://github.com/r-scheele/Neo/pull/185) and [#186](https://github.com/r-scheele/Neo/pull/186).
-- All 45 #142 records tests passed locally. GitHub Verify, the full PostgreSQL suite, and
-  WhatsApp Lab browser regression passed on `7f8a442debecb8de901acf4fcdd32b1e47159093`.
-  [GitHub CI](https://github.com/r-scheele/Neo/actions/runs/49792993334).
-
-## REVIEW FINDINGS
-
-- The records service now checks duplicate keys at import, edit and restore, protects
-  archived records and checks permissions before exporting. Required links are saved
-  in the same transaction as the record.
-- Follow-up checks cover empty single-column rows, malformed quotes, impossible dates
-  and blank numbers. CSV import excludes types with required relationship fields.
-- Export rejects a type containing only relationships. Previously it returned blank lines and counted the rows as exported.
-- Only an explicit boolean can opt into archived rows. Custom fields named
-  `constructor` and `created_at` now export and sort using the record values.
-- Database constraints bind relationships and history to one programme instance. CSV export
-  counts complete rows within its byte limit. Date validation rejects oversized values, and
-  single and bulk archive share the same mutation and audit logic.
-- Relationship changes only lock records in the programme being changed.
+- Every merged PR passed GitHub Verify and the full PostgreSQL suite at its merge head.
+- #224 local evidence:
+  - TypeScript passes.
+  - The focused set passes 22/22.
+  - Screenshots show 0 px overflow at 390px and 1280px.
+  - The full local suite was still running at handoff.
 
 ## BLOCKERS
 
-No internal engineering blocker. External gates remain production deployment, real
-money/messages, live provider certification, physical Android qualification, paid
-infrastructure and customer commercial validation. Port `5432` is occupied by an unrelated
-project; Neo tests use isolated port `5549` and per-issue databases (`neo_test_0143` for this issue).
+No internal engineering blocker. External gates remain: production deployment, real money
+and messages, live provider certification, physical Android qualification, paid
+infrastructure and customer commercial validation (#157).
 
 ## NEXT ACTION
 
-Implement and verify [#143](https://github.com/r-scheele/Neo/issues/143).
+1. Integrate #224.
+2. Review and integrate the round-05 PRs in dependency order.
+3. Close the issues the audit confirms complete, and schedule its gaps.
+4. Then start #168, #169 and #157.
