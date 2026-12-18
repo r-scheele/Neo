@@ -164,7 +164,9 @@ test("the signed-in canonical participant can manage choices through the private
     { cookie, contentType: "application/x-www-form-urlencoded" });
   async function form(action: string) {
     const response = await get();
-    assert.equal(response?.headers?.["Cache-Control"], "private, no-store");
+    // Signed memory forms are confirmation tokens: never transformed or compressed.
+    assert.equal(response?.headers?.["Cache-Control"], "private, no-store, no-transform");
+    assert.equal(response?.compress, false);
     const html = String(response?.body);
     const matches = [...html.matchAll(/<form\b[\s\S]*?<\/form>/g)];
     const source = matches.find(([text]) => text.includes('name="category" value="preference"') && text.includes(`name="action" value="${action}"`));

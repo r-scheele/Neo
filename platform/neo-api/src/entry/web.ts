@@ -202,6 +202,7 @@ type BuyerOrderContinuation = {
 };
 
 type WebRequestContext = {
+  acceptLanguage?: string;
   hostname?: string;
   authorization?: string;
   contentType?: string;
@@ -225,6 +226,7 @@ export type WebResponse = {
   status: number;
   contentType: string;
   body: string | Buffer;
+  compress?: boolean;
   headers?: Record<string, string>;
   operationError?: Error;
 };
@@ -470,7 +472,7 @@ export async function webResponseForRequest(
   const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
   if (registration) {
     return await neoPublicRegistrationResponse(db, env, method, parts, url.searchParams, {
-      body: rawBody, cookie: request?.cookie, contentType: request?.contentType,
+      body: rawBody, cookie: request?.cookie, contentType: request?.contentType, acceptLanguage: request?.acceptLanguage,
       storage: request?.uploadStorage, inspect: request?.inspectNeoDocument,
       programmeSandboxPayments: request?.programmeSandboxPayments, linkSubmission: request?.linkNeoSubmission,
     });
@@ -541,7 +543,7 @@ export async function webResponseForRequest(
   if ((parts[0] === "workspace" || parts[0] === "seller") && parts[1] === "reports") {
     return await neoProgrammeReportResponse(db, method, parts, url.searchParams, {
       resolveSession: resolveNeoSession, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
-      selectInsightHighlights: request?.selectInsightHighlights,
+      selectInsightHighlights: request?.selectInsightHighlights, copyConfig: env.NEO_PUBLIC_REGISTRATION_COPY,
     });
   }
 
@@ -560,11 +562,12 @@ export async function webResponseForRequest(
   if ((parts[0] === "workspace" || parts[0] === "seller") && parts[1] === "reviews") {
     return await neoProgrammeReviewResponse(db, method, parts, url.searchParams, {
       resolveSession: resolveNeoSession, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
+      copyConfig: env.NEO_PUBLIC_REGISTRATION_COPY,
     });
   }
 
   if (parts[0] === "workspace" && (parts.length === 1 || parts[1] === "programmes")) {
-    return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS);
+    return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS, env.NEO_PUBLIC_REGISTRATION_COPY);
   }
 
   if (parts[0] === "seller") {
@@ -584,11 +587,13 @@ export async function webResponseForRequest(
     )) {
       return await neoApplicationEditingResponse(db, env.AUTH_SESSION_SECRET, {
         workspaceId: parts[2]!, definitionId: parts[4]!, method, step: parts[6], versionId: url.searchParams.get("version") ?? undefined,
-        report: parts[5] === "payments", offset: url.searchParams.get("offset") ?? undefined,
+        report: parts[5] === "payments", copyConfig: env.NEO_PUBLIC_REGISTRATION_COPY, offset: url.searchParams.get("offset") ?? undefined,
         body: textBody, resolveSession: resolveNeoSession, contentType: request?.contentType,
       });
     }
-    if (parts[1] === "programmes") return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS);
+    if (parts[1] === "programmes") {
+      return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS, env.NEO_PUBLIC_REGISTRATION_COPY);
+    }
     return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType, request?.sellerCatalogImportProvider);
   }
 

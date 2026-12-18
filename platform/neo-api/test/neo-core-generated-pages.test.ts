@@ -5,6 +5,8 @@ import test from "node:test";
 import { createAddress, createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { renderNeoGeneratedPage } from "../src/entry/neo-programme-pages";
+import { workspaceWebCopy } from "../src/entry/neo-public-registration-copy";
+import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
 import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie, revokeHomesMobileSession } from "../src/homes/homes-mobile-auth";
 import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
@@ -20,6 +22,7 @@ import { issueNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/ne
 import { createNeoWorkflowEngine } from "../src/neo-core/workflow-engine";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { assertNeoPageBudget, assertNeoWireBudget } from "./neo-core-web-budget-fixture";
 
 async function createTestProgramme(db: AppDatabase, actor: { actorUserId: string; workspaceId: string },
   key: string, definition: NeoApplicationDefinition) {
@@ -134,6 +137,14 @@ test("both programmes render controlled components with session, workspace, role
     const reviewsHref = "/workspace/reviews/w%20s/p";
     assert.match(renderNeoGeneratedPage(assigned, "/workspace/programmes/w/p", "overview", undefined, reviewsHref),
       /<li>Team · Review<\/li><\/ul><p><a href="\/workspace\/reviews\/w%20s\/p">Review applications<\/a><\/p>/);
+    const dueAt = "2026-12-18T14:00:00.000Z";
+    const copy = workspaceWebCopy(undefined, { locale: "ha-NG", timezone: "America/New_York" });
+    const dated = { ...assigned, components: [{ ...assigned.components[0]!,
+      content: { kind: "approvals" as const, entries: [{ label: "Team · Review", dueAt }] } }] };
+    const localisedApprovals = renderNeoGeneratedPage(dated, "/workspace/programmes/w/p", "overview", undefined, reviewsHref, copy);
+    assert.match(localisedApprovals, /<span lang="en" dir="ltr">Due<\/span>/);
+    assert.match(localisedApprovals, /<a href="\/workspace\/reviews\/w%20s\/p"><span lang="en" dir="ltr">Review applications<\/span><\/a>/);
+    assert.ok(localisedApprovals.includes(`<time datetime="${dueAt}">${copy.date(dueAt)}</time>`));
     assert.doesNotMatch(renderNeoGeneratedPage(assigned, "/workspace/programmes/w/p", "overview"), /Review applications/);
     assert.doesNotMatch(renderNeoGeneratedPage({ ...page, components: [approvals] }, "/workspace/programmes/w/p", "overview", undefined, reviewsHref),
       /Review applications/);
@@ -258,7 +269,41 @@ test("both programmes render controlled components with session, workspace, role
     assert.equal((await readAsStaff(staffParts, "")).status, 401);
     const staffPage = await readAsStaff(staffParts);
     assert.equal(staffPage.status, 200);
+    assertNeoPageBudget(String(staffPage.body), 22_000, 5_000);
     assert.match(String(staffPage.body), /Abuja Stars/);
+    assert.equal(staffPage.compress, true);
+    await assertNeoWireBudget(createAppServer({ db, env: { ...env, PROCESS_ROLE: "web" } }),
+      `/${staffParts.join("/")}?q=Stars&record=team`, staffCookie!, 5_000, /Abuja Stars/);
+    const localised = async () => (await webResponseForRequest(db, { ...env, NEO_PUBLIC_REGISTRATION_COPY: JSON.stringify({
+      locale: "ar-NG", dir: "rtl", timeZone: "Pacific/Honolulu",
+      messages: { "web.Programme reports": "تقارير", [`data.${workspace.id}.${programme.instanceId}.page.overview.title`]: "Competition <overview>" },
+    }) }, "GET", `/${staffParts.join("/")}`, undefined, { cookie: staffCookie }))!;
+    await db.execute("UPDATE neo_workspaces SET locale = 'ha-NG', timezone = 'America/New_York' WHERE id = $1", [workspace.id]);
+    const hausa = await localised();
+    assert.equal(hausa.headers?.["Content-Language"], "ha-NG");
+    assert.match(String(hausa.body), /Competition &lt;overview&gt;/);
+    assert.match(String(hausa.body), /<html lang="ha-NG" dir="ltr">/);
+    assert.match(String(hausa.body), /Rahotannin shiri/);
+    assert.match(String(hausa.body), /<span lang="en" dir="ltr">Search records<\/span>/);
+    assert.match(String(hausa.body), /aria-label="Programme pages"/);
+    assert.doesNotMatch(String(hausa.body), /aria-label="<span|تقارير/);
+    const closesAt = "2035-01-01T00:00:00.000Z";
+    assert.ok(String(hausa.body).includes(new Intl.DateTimeFormat("ha-NG", {
+      dateStyle: "medium", timeStyle: "short", timeZone: "America/New_York",
+    }).format(new Date(closesAt))));
+    await db.execute("UPDATE neo_workspaces SET timezone = 'Mars/Base' WHERE id = $1", [workspace.id]);
+    const invalidZone = await localised();
+    assert.equal(invalidZone.headers?.["Content-Language"], "ha-NG");
+    assert.match(String(invalidZone.body), /The configured timezone is unavailable/);
+    assert.doesNotMatch(String(invalidZone.body), /The configured language is unavailable/);
+    assert.ok(String(invalidZone.body).includes(new Intl.DateTimeFormat("ha-NG", {
+      dateStyle: "medium", timeStyle: "short", timeZone: "Africa/Lagos",
+    }).format(new Date(closesAt))));
+    await db.execute("UPDATE neo_workspaces SET locale = 'zz-ZZ', timezone = 'Africa/Lagos' WHERE id = $1", [workspace.id]);
+    const fallback = await localised();
+    assert.equal(fallback.headers?.["Content-Language"], "en-NG");
+    assert.match(String(fallback.body), /The configured language is unavailable/);
+    await db.execute("UPDATE neo_workspaces SET locale = 'en-NG', timezone = 'Africa/Lagos' WHERE id = $1", [workspace.id]);
     assert.doesNotMatch(String(staffPage.body), /Verified payments|Refunds|Net received|NGN 100,000/);
     assert.equal((await readAsStaff(["workspace", "programmes", workspace.id, academyInstance.instanceId, "overview"])).status, 404);
     await revokeHomesMobileSession(db, { sessionId: staff.session.sessionId, participantId: participant.id });
