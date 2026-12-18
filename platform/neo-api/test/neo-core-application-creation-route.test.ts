@@ -6,6 +6,7 @@ import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallen
 import { webResponseForRequest } from "../src/entry/web";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE } from "../src/neo-core/application-examples";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, createNeoWorkspaceRole } from "../src/neo-core/membership";
+import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 
@@ -16,6 +17,11 @@ test("seller application routes use the JSON planner transport and require an ex
     RUN_LIVE_INTEGRATION_TESTS: false, MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true,
     MOCK_LOGISTICS_PROVIDER: true, MOCK_AI_PROVIDER: false, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
     OPENAI_API_KEY: "mock-planner-key",
+    NEO_MODEL_BUDGET: JSON.stringify({
+      version: "neo-model-budget-v1", softPercent: 100,
+      turn: { tokens: 40_000, costNanos: 100_000 }, goal: { tokens: 40_000, costNanos: 100_000 },
+      primary: { model: "mock-model", maximumInputTokens: 32_000, maximumOutputTokens: 1_000, inputNanosPerToken: 1, outputNanosPerToken: 2 },
+    }),
   };
   const description = "Create a football competition in Abuja for 32 teams, 18 players, ₦100,000, organiser approval.";
   const definition = structuredClone(NEO_FOOTBALL_COMPETITION_EXAMPLE);
@@ -25,13 +31,16 @@ test("seller application routes use the JSON planner transport and require an ex
     assert.equal(url, "https://api.openai.com/v1/responses");
     const request = JSON.parse(String(init?.body));
     assert.equal(request.text.format.type, "json_object");
+    assert.equal(request.model, "mock-model");
+    assert.equal(request.max_output_tokens, 1_000);
     const turn = JSON.parse(request.input[1].content);
     assert.equal(turn.description, description);
     definition.roles = [turn.roles.find((role: { key: string }) => role.key === "owner")];
     definition.workflow.approvals = [{
       recordKey: "team", steps: [{ key: "organiser_review", label: "Organiser review", reviewers: [{ roleKey: "owner" }], requiredApprovals: 1 }],
     }];
-    return Response.json({ output_text: JSON.stringify({ kind: "draft", definition }) });
+    return Response.json({ output_text: JSON.stringify({ kind: "draft", definition }),
+      usage: { input_tokens: 80, output_tokens: 50, total_tokens: 130 } });
   });
   try {
     await runMigrations(db);
@@ -64,6 +73,18 @@ test("seller application routes use the JSON planner transport and require an ex
     assert.equal((await post("preview", { description }, ""))?.status, 401);
     assert.equal((await post("preview", { description }, cookie, "text/plain"))?.status, 415);
     assert.equal(transport.mock.callCount(), 0);
+    assert.equal(JSON.parse(String((await post("preview", { description: "help" }))?.body)).kind, "needs_input");
+    assert.equal(JSON.parse(String((await post("preview", { description: "Create a registration" }))?.body)).kind, "needs_input");
+    assert.equal(JSON.parse(String((await post("preview", { description }))?.body)).kind, "budget_unavailable");
+    assert.equal(transport.mock.callCount(), 0);
+    const now = Date.now();
+    await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
+      VALUES ('planner-v1','planner',1,'Planner', '{"ai_units":50000}')`);
+    const billing = createNeoWorkspaceBilling(db);
+    await billing.change({ workspaceId: workspace.id, actorUserId: owner.id, operationId: "test-plan", transition: {
+      kind: "activate", planVersionId: "planner-v1",
+      period: { startsAt: new Date(now - 60_000).toISOString(), endsAt: new Date(now + 60_000).toISOString() },
+    } });
     const preview = await post("preview", { description });
     assert.equal(preview?.status, 200);
     assert.equal(preview.headers?.["Cache-Control"], "private, no-store");
@@ -71,6 +92,8 @@ test("seller application routes use the JSON planner transport and require an ex
     assert.equal(result.kind, "preview");
     assert.equal(result.preview.summary.maxRegistrations, 32);
     assert.equal(transport.mock.callCount(), 1);
+    assert.equal(JSON.parse(String((await post("preview", { description }))?.body)).kind, "replay");
+    assert.equal((await billing.check(workspace.id, "ai_units")).used, 130);
     assert.equal(await db.queryOne("SELECT id FROM neo_application_definitions"), undefined);
 
     const reviewed = { ...result.publish, definition: result.preview.definition };

@@ -359,10 +359,11 @@ function openAiOutputText(payload: unknown): string {
 function openAiPlannerUsage(payload: unknown): ConversationPlan["providerUsage"] {
   const usage = recordValue(recordValue(payload)?.usage);
   if (!usage) return undefined;
-  const inputTokens = positiveInteger(numberValue(usage.input_tokens));
-  const cachedInputTokens = positiveInteger(numberValue(recordValue(usage.input_tokens_details)?.cached_tokens));
-  const outputTokens = positiveInteger(numberValue(usage.output_tokens));
-  const totalTokens = positiveInteger(numberValue(usage.total_tokens));
+  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const inputTokens = count(usage.input_tokens);
+  const cachedInputTokens = count(recordValue(usage.input_tokens_details)?.cached_tokens);
+  const outputTokens = count(usage.output_tokens);
+  const totalTokens = count(usage.total_tokens);
   if (inputTokens === undefined && cachedInputTokens === undefined && outputTokens === undefined && totalTokens === undefined) return undefined;
   return { inputTokens, cachedInputTokens, outputTokens, totalTokens };
 }

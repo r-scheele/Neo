@@ -22,6 +22,14 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_context_compactions",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["owner_user_id", "chat_session_id", "through_message_id", "snapshot_json", "result_json"],
+    retention: { kind: "while_active", note: "Keeps minimized replay evidence while the workspace, owner, conversation and anchor message exist." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with workspace, owner, conversation or anchor deletion, including conversation privacy fulfilment." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_report_schedules",
     category: "workspace_metadata",
     privacySensitiveFields: ["recipient_user_id", "selection_json"],
@@ -417,7 +425,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     category: "audit",
     privacySensitiveFields: [],
     retention: { kind: "legal_hold", note: "Retains accepted usage totals and allowance decisions for reconciliation." },
-    deletion: { method: "immutable_audit_minimize", note: "Uses service-generated operation identifiers. Usage events carry no message, document or prompt content." },
+    deletion: { method: "immutable_audit_minimize", note: "Uses service-generated operation identifiers. Model goal and turn keys are keyed HMAC digests of the session and request text, never the text itself. Usage events carry no message, document or prompt content." },
     legalHold: "supported",
   },
   {

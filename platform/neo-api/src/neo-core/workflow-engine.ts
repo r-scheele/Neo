@@ -322,7 +322,7 @@ async function instanceAccess(
 
 function taskSummary(task: TaskContext) {
   return {
-    taskId: task.id, runId: task.run_id, submissionId: task.submission_id, step: task.step_keys[task.step - 1],
+    taskId: task.id, runId: task.run_id, instanceId: task.instance_id, submissionId: task.submission_id, step: task.step_keys[task.step - 1],
     revision: task.revision, state: task.state, dueAt: task.due_at, updatedAt: task.updated_at,
   };
 }

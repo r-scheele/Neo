@@ -91,3 +91,31 @@ Then refresh the checkout screen in the app and tap Activate.
   `neo_homes_mobile_dev`.
 - For concurrent worktrees (unique `NEO_TEST_POSTGRES_URL`, HTTP `PORT`, and Expo Metro `--port`),
   follow [the engineering workflow](ENGINEERING_WORKFLOW.md).
+
+## Neo Core application planner budget
+
+Set `NEO_MODEL_BUDGET` to a JSON object to enable model calls for workspace
+application previews. The workspace also needs an active plan with an
+`ai_units` allowance. Each AI unit is one input or output token. An absent or
+invalid policy, an inactive plan, or mock mode leaves deterministic help and
+refusal available.
+
+- `version` is a versioned name such as `neo-model-budget-v1`.
+- `turn` and `goal` each have integer `tokens` and `costNanos` ceilings.
+  One US dollar equals 1,000,000,000 nanos.
+- `softPercent` is the percent of the two ceilings available to the primary
+  model. The cheaper configured route may use the remaining hard allowance.
+- `primary` and optional `fallback` each specify a qualified Responses model
+  using `model`, `maximumInputTokens`, `maximumOutputTokens`,
+  `inputNanosPerToken`, `outputNanosPerToken`, and optional
+  `cachedInputNanosPerToken`. Set rates from the provider's current terms.
+  Fallback requires a lower estimated cost for the same input.
+
+Application creation uses the signed-in workspace session as the goal and the
+normalized description as the turn. A replay reports that the turn was already
+attempted. Neo does not store the description or model output for replay.
+The immutable workspace usage ledger keeps the reservation and settles against
+reported usage in the original plan period. A timeout, unknown usage, or a
+crash before settlement keeps the estimate charged against the budget. If a
+provider reports usage above the reserved bounds, Neo records that usage,
+discards the draft, and uses the resulting balance for future checks.
