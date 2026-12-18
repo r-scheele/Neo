@@ -235,6 +235,9 @@ export function meterNeoSandboxOperation(db: AppDatabase, input: UsageInput, clo
 
 async function recordUsage(db: AppDatabase, input: UsageInput, clock: () => Date, sandboxOnly = false): Promise<BillingAccess | undefined> {
   validateUsage(input.metric, input.delta);
+  if (input.source === MODEL_RESERVATION || input.source === MODEL_SETTLEMENT) {
+    throw new NeoBillingError("invalid_input", "Use the model budget to record model usage.");
+  }
   if (!SOURCE.test(input.source) || !KEY.test(input.operationId)) throw new NeoBillingError("invalid_input", "Supply a stable meter source and operation.");
   return await billingTransaction(db, input.workspaceId, async (tx) => {
     const workspace = sandboxOnly
@@ -395,7 +398,7 @@ function requireActiveBillingWorkspace(workspace: BillingWorkspace) {
   if (workspace.status !== "active") throw new NeoBillingError("forbidden", "The billing workspace is unavailable.");
 }
 
-function billingTransaction<T>(db: AppDatabase, workspaceId: string, action: (transaction: AppDatabase) => Promise<T>) {
+function billingTransaction<T>(db: AppDatabase, workspaceId: string, action: (transaction: AppDatabase) => Promise<T>, options?: { requireTopLevel?: boolean }) {
   return db.transaction(async (tx) => {
     let queue = billingQueues.get(tx);
     if (!queue) {
@@ -413,7 +416,7 @@ function billingTransaction<T>(db: AppDatabase, workspaceId: string, action: (tr
       release();
       if (queue.get(workspaceId) === turn) queue.delete(workspaceId);
     }
-  });
+  }, options);
 }
 
 function readSubscription(db: AppDatabase, workspaceId: string) {
@@ -468,11 +471,7 @@ function isCapacity(metric: Metric) {
 }
 
 async function evaluate(db: AppDatabase, workspaceId: string, subscription: Subscription | undefined, metric: Metric, delta: number, at: Date): Promise<BillingAccess> {
-  const { used } = (await db.queryOne<{ used: number }>(
-    `SELECT COALESCE(SUM(delta),0)::bigint AS used FROM neo_billing_usage_events
-     WHERE workspace_id = $1 AND metric = $2 AND ($3::boolean OR period_starts_at = $4)`,
-    [workspaceId, metric, isCapacity(metric), subscription?.period_starts_at ?? null],
-  ))!;
+  const used = await workspaceUsage(db, workspaceId, metric, subscription?.period_starts_at ?? null);
   const plan = subscription ? await db.queryOne<{ limits: Partial<Record<Metric, number>> }>(
     "SELECT limits FROM neo_billing_plan_versions WHERE id = $1", [subscription.plan_version_id],
   ) : undefined;
@@ -490,4 +489,129 @@ async function evaluate(db: AppDatabase, workspaceId: string, subscription: Subs
     access = delta <= limit - used ? { allowed: true, used, limit } : { allowed: false, reason: "limit_reached", used, limit };
   }
   return access;
+}
+
+function workspaceUsage(db: AppDatabase, workspaceId: string, metric: Metric, period: Date | string | null) {
+  return db.queryOne<{ used: number }>(
+    `SELECT COALESCE(SUM(delta),0)::bigint AS used FROM neo_billing_usage_events
+     WHERE workspace_id = $1 AND metric = $2 AND ($3::boolean OR period_starts_at = $4)`,
+    [workspaceId, metric, isCapacity(metric), period],
+  ).then((row) => row!.used);
+}
+
+const MODEL_RESERVATION = "neo_model_reservation";
+const MODEL_SETTLEMENT = "neo_model_settlement";
+const MODEL_KEY = /^[a-f0-9]{64}$/;
+export type ModelUnits = { tokens: number; costNanos: number };
+export type ModelQuote = ModelUnits & { provider: string; model: string; route: string };
+type ModelScope = BillingActor & { goalKey: string; turnKey: string; operationId: string; operation: string };
+type ModelRow = {
+  delta: number; model_cost_delta_nanos: number; model_goal_key: string; model_turn_key: string;
+  allowance: number; plan_version_id: string; period_starts_at: string | Date;
+};
+
+export function recordNeoModelDecision(db: AppDatabase, scope: ModelScope, policy: string, decision: string,
+  facts: Record<string, unknown> = {}, now = new Date()) {
+  return recordNeoWorkspaceAuditEvent(db, {
+    workspaceId: scope.workspaceId, actor: { type: "system" }, action: "neo.model_budget.decision",
+    subjectType: "neo_model_goal", subjectId: scope.goalKey, correlationId: scope.turnKey,
+    now: now.toISOString(), metadata: { policy, operation: scope.operation, operationId: scope.operationId, decision, ...facts },
+  });
+}
+
+export function reserveNeoModelUsage(db: AppDatabase, scope: ModelScope, policy: {
+  version: string; goal: ModelUnits; turn: ModelUnits; softPercent: number;
+}, quotes: readonly ModelQuote[], clock: () => Date) {
+  if (![scope.goalKey, scope.turnKey, scope.operationId].every((key) => MODEL_KEY.test(key))) {
+    throw new NeoBillingError("invalid_input", "Model budget identifiers must be service-generated keys.");
+  }
+  return billingTransaction(db, scope.workspaceId, async (tx) => {
+    await lockBillingWorkspace(tx, scope.workspaceId);
+    await resolveNeoCoreTenantContext(tx, { workspaceId: scope.workspaceId, actorUserId: scope.actorUserId, permission: "programme.manage" });
+    if (await readModelReservation(tx, scope)) return { kind: "replay" } as const;
+    const now = clock();
+    const subscription = await readSubscription(tx, scope.workspaceId);
+    const used = (await tx.queryOne<{ goal_tokens: number; goal_cost: number; turn_tokens: number; turn_cost: number }>(
+      `SELECT COALESCE(SUM(delta), 0)::bigint AS goal_tokens,
+         COALESCE(SUM(model_cost_delta_nanos), 0)::bigint AS goal_cost,
+         COALESCE(SUM(delta) FILTER (WHERE model_turn_key = $3), 0)::bigint AS turn_tokens,
+         COALESCE(SUM(model_cost_delta_nanos) FILTER (WHERE model_turn_key = $3), 0)::bigint AS turn_cost
+       FROM neo_billing_usage_events WHERE workspace_id = $1 AND model_goal_key = $2`,
+      [scope.workspaceId, scope.goalKey, scope.turnKey],
+    ))!;
+    const evidence = (decision: string, facts: Record<string, unknown>) =>
+      recordNeoModelDecision(tx, scope, policy.version, decision, facts, now);
+    for (const quote of quotes) {
+      const facts = { provider: quote.provider, model: quote.model, route: quote.route, estimatedUnits: quote.tokens, estimatedCostNanos: quote.costNanos };
+      const percent = quote.route === "primary" ? policy.softPercent : 100;
+      const fits = quote.tokens <= Math.floor(policy.goal.tokens * percent / 100) - used.goal_tokens
+        && quote.tokens <= Math.floor(policy.turn.tokens * percent / 100) - used.turn_tokens
+        && quote.costNanos <= Math.floor(policy.goal.costNanos * percent / 100) - used.goal_cost
+        && quote.costNanos <= Math.floor(policy.turn.costNanos * percent / 100) - used.turn_cost;
+      if (!fits) {
+        await evidence("scope_limit", { ...facts, percent });
+        continue;
+      }
+      const access = await evaluate(tx, scope.workspaceId, subscription, "ai_units", quote.tokens, now);
+      if (!access.allowed) {
+        await evidence(access.reason, facts);
+        continue;
+      }
+      await insertModelUsage(tx, scope, MODEL_RESERVATION, quote, {
+        usedAfter: access.used + quote.tokens, allowance: access.limit,
+        planVersion: subscription!.plan_version_id, period: subscription!.period_starts_at,
+      }, now);
+      await evidence("reserved", facts);
+      return { kind: "reserved", quote } as const;
+    }
+    return { kind: "budget_unavailable" } as const;
+  }, { requireTopLevel: true });
+}
+
+export function settleNeoModelUsage(db: AppDatabase, scope: ModelScope, policy: string, quote: ModelQuote,
+  outcome: "actual" | "provider_failed" | "usage_missing" | "provider_overrun", actual: ModelUnits, now: Date) {
+  return billingTransaction(db, scope.workspaceId, async (tx) => {
+    // A committed reservation stays chargeable after renewal, cancellation or archival.
+    await tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", [`neo-workspace-audit:${scope.workspaceId}`]);
+    const reserved = await readModelReservation(tx, scope);
+    if (!reserved || reserved.model_goal_key !== scope.goalKey || reserved.model_turn_key !== scope.turnKey) {
+      throw new NeoBillingError("conflict", "Model usage has no matching reservation.");
+    }
+    const settled = await tx.queryOne(
+      "SELECT 1 FROM neo_billing_usage_events WHERE workspace_id = $1 AND source = $2 AND operation_id = $3",
+      [scope.workspaceId, MODEL_SETTLEMENT, scope.operationId],
+    );
+    if (settled) return;
+    const delta = { tokens: actual.tokens - reserved.delta, costNanos: actual.costNanos - reserved.model_cost_delta_nanos };
+    const usedAfter = await workspaceUsage(tx, scope.workspaceId, "ai_units", reserved.period_starts_at) + delta.tokens;
+    await insertModelUsage(tx, scope, MODEL_SETTLEMENT, delta, {
+      usedAfter, allowance: reserved.allowance, planVersion: reserved.plan_version_id, period: reserved.period_starts_at,
+    }, now);
+    await recordNeoModelDecision(tx, scope, policy, outcome, {
+      provider: quote.provider, model: quote.model, route: quote.route,
+      estimatedUnits: quote.tokens, estimatedCostNanos: quote.costNanos,
+      usageKnown: outcome === "actual" || outcome === "provider_overrun",
+      settledUnits: actual.tokens, settledCostNanos: actual.costNanos,
+    }, now);
+  });
+}
+
+function readModelReservation(db: AppDatabase, scope: ModelScope) {
+  return db.queryOne<ModelRow>(
+    `SELECT delta, model_cost_delta_nanos, model_goal_key, model_turn_key, allowance, plan_version_id, period_starts_at
+     FROM neo_billing_usage_events WHERE workspace_id = $1 AND source = $2 AND operation_id = $3`,
+    [scope.workspaceId, MODEL_RESERVATION, scope.operationId],
+  );
+}
+
+async function insertModelUsage(db: AppDatabase, scope: ModelScope, source: string, delta: ModelUnits,
+  plan: { usedAfter: number; allowance: number; planVersion: string; period: Date | string }, now: Date) {
+  await db.execute(
+    `INSERT INTO neo_billing_usage_events
+       (workspace_id, source, operation_id, metric, delta, used_after, allowance, plan_version_id, period_starts_at,
+        recorded_at, model_goal_key, model_turn_key, model_cost_delta_nanos)
+     VALUES ($1,$2,$3,'ai_units',$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+    [scope.workspaceId, source, scope.operationId, delta.tokens, plan.usedAfter, plan.allowance, plan.planVersion,
+      plan.period, now.toISOString(), scope.goalKey, scope.turnKey, delta.costNanos],
+  );
 }

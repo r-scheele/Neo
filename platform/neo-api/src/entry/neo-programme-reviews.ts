@@ -5,7 +5,7 @@ import { NeoWorkflowError } from "../neo-core/workflow-store";
 import type { AppDatabase } from "../shared/db";
 import { PlatformDomainConfirmationError } from "../shared/platform/domain-confirmation";
 import { escapeHtml, neoProgrammeReviewsHref, programmeHtmlResponse } from "./neo-programme-pages";
-import { neoProgrammeFormToken, readNeoProgrammeForm, resolveNeoProgrammeSession } from "./neo-programme-session";
+import { neoProgrammeFormToken, readNeoProgrammeForm, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 const ID = /^[A-Za-z0-9_-]{1,200}$/;
@@ -16,7 +16,7 @@ const FRESH_PREVIEW = "This preview is no longer valid. Open a fresh preview.";
 type Decision = keyof typeof DECISIONS;
 type Engine = ReturnType<typeof createNeoWorkflowEngine>;
 type Reviewer = { userId: string; sessionId: string };
-type ReviewRequest = { cookie?: string; secret?: string; body?: string; contentType?: string };
+type ReviewRequest = { resolveSession: NeoProgrammeSessionResolver; secret?: string; body?: string; contentType?: string };
 
 /**
  * Organiser review pages: queue, approval card, decision preview and confirmation.
@@ -33,7 +33,7 @@ export async function neoProgrammeReviewResponse(
     || (step !== undefined && step !== "preview" && step !== "confirm")) return unavailable();
   if (!request.secret) return programmeHtmlResponse(503, "<h1>Reviews are unavailable until the server session secret is configured</h1>", "Reviews");
   const seller = area === "seller";
-  const session = await resolveNeoProgrammeSession(db, seller, request.cookie, request.secret);
+  const session = await request.resolveSession(seller);
   if (!session) return programmeHtmlResponse(401, "<h1>Sign in to review applications</h1>", "Reviews");
   const reviewer = { userId: session.actorUserId, sessionId: session.sessionId };
   const queuePath = neoProgrammeReviewsHref(seller ? "seller" : "workspace", workspaceId, instanceId);

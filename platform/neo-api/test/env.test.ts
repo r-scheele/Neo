@@ -371,8 +371,28 @@ test("requires production app url and database url", () => {
       error instanceof EnvError &&
       error.message.includes("APP_URL is required when APP_ENV=production.") &&
       error.message.includes("DATABASE_URL is required and must point to Postgres.") &&
-      error.message.includes("AUTH_SESSION_SECRET is required when APP_ENV=production."),
+      error.message.includes("AUTH_SESSION_SECRET must be at least 32 characters when APP_ENV=production."),
   );
+});
+
+test("production and Coolify staging require a session secret of at least 32 characters", () => {
+  for (const deployment of ["production-lagos-1", "staging-lagos-1"]) {
+    const source = { ...productionEnv(), PROVIDER_CERTIFICATION_ENVIRONMENT: deployment };
+    assert.throws(
+      () => readEnv({ ...source, AUTH_SESSION_SECRET: "x".repeat(31) }),
+      (error) => error instanceof EnvError && error.message.includes("AUTH_SESSION_SECRET must be at least 32 characters"),
+    );
+    assert.equal(readEnv({ ...source, AUTH_SESSION_SECRET: "x".repeat(32) }).AUTH_SESSION_SECRET?.length, 32);
+  }
+});
+
+test("trusted proxy hops default to disabled and require a non-negative integer", () => {
+  assert.equal(readEnv().TRUSTED_PROXY_HOPS, 0);
+  assert.equal(readEnv({ TRUSTED_PROXY_HOPS: "2" }).TRUSTED_PROXY_HOPS, 2);
+  for (const value of ["-1", "1.5", "1e2", "true", "9007199254740992"]) {
+    assert.throws(() => readEnv({ TRUSTED_PROXY_HOPS: value }),
+      (error) => error instanceof EnvError && error.message.includes("TRUSTED_PROXY_HOPS must be a non-negative integer."));
+  }
 });
 
 test("requires Postgres for every runtime and rejects SQLite", () => {
@@ -566,7 +586,7 @@ test("accepts production config when mock providers are disabled", () => {
     MOCK_AI_PROVIDER: "false",
     MOCK_IDENTITY_PROVIDER: "false",
     MOCK_UPLOAD_PROVIDER: "false",
-    AUTH_SESSION_SECRET: "production-session-secret",
+    AUTH_SESSION_SECRET: "production-session-fixture-secret",
     META_APP_SECRET: "meta-app-secret",
     META_WHATSAPP_ACCESS_TOKEN: "meta-token",
     META_WHATSAPP_BUSINESS_ACCOUNT_ID: "business-account",
@@ -673,7 +693,7 @@ function productionEnv(): Record<string, string> {
     MOCK_AI_PROVIDER: "false",
     MOCK_IDENTITY_PROVIDER: "false",
     MOCK_UPLOAD_PROVIDER: "false",
-    AUTH_SESSION_SECRET: "production-session-secret",
+    AUTH_SESSION_SECRET: "production-session-fixture-secret",
     META_APP_SECRET: "meta-app-secret",
     META_WHATSAPP_ACCESS_TOKEN: "meta-token",
     META_WHATSAPP_BUSINESS_ACCOUNT_ID: "business-account",

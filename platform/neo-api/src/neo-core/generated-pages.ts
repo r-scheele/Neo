@@ -31,6 +31,7 @@ export type NeoGeneratedPage = {
   paymentReportDefinitionId?: string;
   recordExportDefinitionSlug?: string;
   status?: string;
+  canViewChangeHistory?: boolean;
   components: Array<{ key: string; type: NeoPageComponentType; title?: string; content: ComponentContent }>;
 };
 
@@ -255,6 +256,7 @@ export async function loadNeoGeneratedPage(db: AppDatabase, input: Viewer & Page
       page.status = status;
       page.searchRecord = selectedSearch!.binding!.recordKey!;
     }
+    if (authorization.owner) page.canViewChangeHistory = true;
     return page;
   });
 }
