@@ -28,11 +28,17 @@ The academy required **zero academy-specific runtime additions** and
 uses definition and document policy data. Forms, approvals, payments,
 reminders and reporting use the same services as football.
 
-1. The form service now fills missing required scalar identifiers configured
-   with a prefix and padding. The existing intake lock keeps concurrent
-   allocations separate. Previously submitted values stay reserved through
-   corrections, even when an older row has no first-submission timestamp.
-   Valid supplied values and repeating football roster IDs remain supported.
+1. The server assigns required scalar identifiers configured with a prefix
+   and padding, such as the academy Student ID. The field is not shown on the
+   public or WhatsApp form. Values sent by applicants or staff are ignored.
+   Each application definition has one sequence per workspace, shared by all
+   of its intakes. A definition-scoped transaction lock, taken after the
+   intake lock, keeps concurrent submissions apart. Issued values stay
+   reserved through corrections and rejection. Identifiers are unique within a
+   definition, not across a workspace, so give each academy definition its own
+   prefix: two definitions with the same prefix issue the same identifiers.
+   Repeating roster identifiers, such as football squad entries, remain
+   participant-supplied.
 2. The identity card template now uses the published name field and a single
    identifier field for any programme with an unambiguous binding. Older
    academy definitions retain their historical name binding. The regression
