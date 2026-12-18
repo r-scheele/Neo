@@ -107,6 +107,10 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
     assert.equal(events.at(-1)?.errorClass, "DatabaseError");
     assert.equal(events.at(-1)?.errorCode, "P0001");
     assert.doesNotMatch(JSON.stringify(events), /synthetic-private|another-workspace|neo_programme_payment_intents/);
+
+    const workspaceTemplate = await request(`/workspace/programmes/${marker}/templates/preview`, "POST");
+    await workspaceTemplate.arrayBuffer();
+    assert.equal(events.at(-1)?.operation, "application_review");
   } finally {
     await close(server);
     await db.close();

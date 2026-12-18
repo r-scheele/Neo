@@ -9,7 +9,10 @@ scenario validation. Commercial validation is tracked separately in [#157](https
 ## Set up a template
 
 Use the existing seller session and send JSON to
-`/seller/programmes/{workspaceId}/templates`.
+`/seller/programmes/{workspaceId}/templates`. The route returns 401 if
+`AUTH_SESSION_SECRET` is missing or there is no valid seller session. Seller
+template requests log as `application_definition` and share the application
+review rate limit.
 
 1. **Choose.** GET the catalogue. Use the ID and version of a template marked
    `validated`. Its currency and ordered payment items describe which amounts to
@@ -52,6 +55,9 @@ Use the existing workspace role and invitation flows to assign reviewers.
 The corresponding football, academy, education consultant and travel scenario
 tests cover the downstream capabilities. The industry template test exercises all
 four onboarding paths and verifies the stored versions and document policies on PostgreSQL 17.
+It also sends preview and confirmation requests through the HTTP server to verify
+that the workspace owner can create a draft and that anonymous and other-workspace
+callers are denied.
 
 ## Contracts and isolation
 
