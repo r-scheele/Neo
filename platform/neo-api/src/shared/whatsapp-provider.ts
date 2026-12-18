@@ -402,13 +402,16 @@ export function metaWhatsAppChannelAddress(rawBody: string): WhatsAppInboundWebh
   return firstMetaChannelAddress(payload);
 }
 
-export function metaWhatsAppAcceptanceReceipts(rawBody: string) {
-  const receipts: {
-    address: NonNullable<WhatsAppInboundWebhookEvent["channelAddress"]>;
-    providerReference: string;
-    recipient: string;
-    callbackData: string;
-  }[] = [];
+export type MetaWhatsAppStatusReceipt = {
+  address: NonNullable<WhatsAppInboundWebhookEvent["channelAddress"]>;
+  providerReference: string;
+  recipient: string;
+  callbackData: string;
+  status: "sent" | "delivered" | "read" | "failed";
+};
+
+export function metaWhatsAppStatusReceipts(rawBody: string) {
+  const receipts: MetaWhatsAppStatusReceipt[] = [];
   let payload: Record<string, unknown> | undefined;
   try {
     payload = recordValue(JSON.parse(rawBody) as unknown);
@@ -429,8 +432,8 @@ export function metaWhatsAppAcceptanceReceipts(rawBody: string) {
         const callbackData = stringValue(status?.biz_opaque_callback_data);
         if (providerReference && /^[A-Za-z0-9._:=+-]{1,512}$/.test(providerReference)
           && recipient && /^[1-9]\d{7,14}$/.test(recipient) && callbackData
-          && (status?.status === "sent" || status?.status === "delivered" || status?.status === "read")) {
-          receipts.push({ address, providerReference, recipient, callbackData });
+          && (status?.status === "sent" || status?.status === "delivered" || status?.status === "read" || status?.status === "failed")) {
+          receipts.push({ address, providerReference, recipient, callbackData, status: status.status });
         }
       }
     }
