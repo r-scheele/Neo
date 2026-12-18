@@ -1,4 +1,3 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
 import { readNeoProgrammeInsights, type NeoInsightSelector } from "../neo-core/programme-insights";
 import {
   authorizeNeoReport, listNeoReportProgrammes, NEO_REPORT_METRICS, NeoReportError, neoReportMonth, readNeoProgrammeReport,
@@ -8,7 +7,7 @@ import { exportNeoProgrammeReport, neoReportTable, summarizeNeoReport, type NeoR
 import { cancelNeoMonthlyReport, listNeoReportDeliveries, readNeoReportDelivery, scheduleNeoMonthlyReport } from "../neo-core/programme-report-schedules";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
-import { resolveNeoProgrammeSession } from "./neo-programme-session";
+import { neoProgrammeFormToken, readNeoProgrammeForm, resolveNeoProgrammeSession } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 const labels: Record<NeoReportMetric, string> = {
@@ -32,18 +31,16 @@ export async function neoProgrammeReportResponse(
   const session = await resolveNeoProgrammeSession(db, seller, request.cookie, request.secret);
   if (!session) return failure(401, "Sign in to view programme reports.");
   const path = `/${seller ? "seller" : "workspace"}/reports/${encodeURIComponent(workspaceId)}`;
-  const csrf = request.secret ? createHmac("sha256", request.secret).update(JSON.stringify(["neo-report", workspaceId, session.sessionId])).digest("base64url") : "";
+  const csrf = neoProgrammeFormToken(request.secret, ["neo-report", workspaceId, session.sessionId]);
   const actor = { actorUserId: session.actorUserId, workspaceId };
   const route = parts[3];
   const format = search.get("format") ?? "html";
   try {
     if (method === "POST") {
       if (route !== "schedules" || parts.length !== 4) return failure(404);
-      if (!csrf || !request.contentType?.toLowerCase().startsWith("application/x-www-form-urlencoded")
-        || Buffer.byteLength(request.body ?? "") > 8192) return failure(400, "Invalid schedule request.");
-      const form = new URLSearchParams(request.body);
-      const token = Buffer.from(form.get("csrf") ?? "");
-      if (token.length !== csrf.length || !timingSafeEqual(token, Buffer.from(csrf))) return failure(403, "Refresh the report page and try again.");
+      const read = readNeoProgrammeForm(request, csrf);
+      if ("error" in read) return read.error === "invalid" ? failure(400, "Invalid schedule request.") : failure(403, "Refresh the report page and try again.");
+      const { form } = read;
       const cancel = form.get("cancel");
       if (cancel) await cancelNeoMonthlyReport(db, actor, cancel);
       else await scheduleNeoMonthlyReport(db, actor, selectionFrom(form));

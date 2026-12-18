@@ -9,6 +9,7 @@ import {
   NEO_FOOTBALL_COMPETITION_EXAMPLE,
   NEO_TRAINING_ACADEMY_EXAMPLE,
 } from "../src/neo-core/application-examples";
+import { analyzeNeoApplicationDefinitionCompatibility } from "../src/neo-core/application-lifecycle";
 
 function expectError(code: string, pathIncludes?: string) {
   return (error: unknown) => {
@@ -96,6 +97,30 @@ test("built-in football and academy definitions compile deterministically with g
   underscoreKeys.records.reverse();
   const reversed = compileNeoApplicationDefinition(underscoreKeys);
   assert.equal(reversed.digestSha256, forward.digestSha256);
+});
+
+test("participant duplicate policy requires a visible identifier in a programme roster", () => {
+  const previous = compileNeoApplicationDefinition(NEO_FOOTBALL_COMPETITION_EXAMPLE);
+  const input = cloneFixture(NEO_FOOTBALL_COMPETITION_EXAMPLE);
+  const form = input.forms[0]!;
+  const invalid = expectError("invalid_value", "$.forms[0].duplicateParticipantField");
+  for (const key of ["missing", "team_name", "player_name"]) {
+    form.duplicateParticipantField = key;
+    assert.throws(() => compileNeoApplicationDefinition(input), invalid);
+  }
+  form.duplicateParticipantField = "player_identifier";
+  const compiled = compileNeoApplicationDefinition(input);
+  assert.equal(previous.definition.forms[0]?.duplicateParticipantField, undefined);
+  assert.equal(compiled.definition.forms[0]?.duplicateParticipantField, "player_identifier");
+  assert.deepEqual(analyzeNeoApplicationDefinitionCompatibility(previous.definition, compiled.definition).incompatiblePaths,
+    ["forms.team_registration.duplicateParticipantField"]);
+
+  const playerId = input.records[0]!.fields.find(({ key }) => key === "player_identifier")!;
+  playerId.required = false;
+  assert.throws(() => compileNeoApplicationDefinition(input), invalid);
+  playerId.required = true;
+  input.capacity.participantLimits = [];
+  assert.throws(() => compileNeoApplicationDefinition(input), invalid);
 });
 
 test("compiler rejects unknown keys, unsafe expressions, invalid types and dead references", () => {
