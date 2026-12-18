@@ -24,6 +24,7 @@ test("seller application routes use the JSON planner transport and require an ex
     }),
   };
   const description = "Create a football competition in Abuja for 32 teams, 18 players, ₦100,000, organiser approval.";
+  const reviewDescription = `${description} Review in the browser.`;
   const definition = structuredClone(NEO_FOOTBALL_COMPETITION_EXAMPLE);
   definition.identity.description = "Football competition in Abuja";
   definition.scheduledActions = [];
@@ -34,7 +35,7 @@ test("seller application routes use the JSON planner transport and require an ex
     assert.equal(request.model, "mock-model");
     assert.equal(request.max_output_tokens, 1_000);
     const turn = JSON.parse(request.input[1].content);
-    assert.equal(turn.description, description);
+    assert.ok([description, reviewDescription].includes(turn.description));
     definition.roles = [turn.roles.find((role: { key: string }) => role.key === "owner")];
     definition.workflow.approvals = [{
       recordKey: "team", steps: [{ key: "organiser_review", label: "Organiser review", reviewers: [{ roleKey: "owner" }], requiredApprovals: 1 }],
@@ -97,7 +98,8 @@ test("seller application routes use the JSON planner transport and require an ex
     assert.equal(await db.queryOne("SELECT id FROM neo_application_definitions"), undefined);
 
     const reviewPage = await webResponseForRequest(db, env, "POST", `/seller/programmes/${workspace.id}/create/preview`,
-      new URLSearchParams({ description }).toString(), { cookie, contentType: "application/x-www-form-urlencoded" });
+      // A repeated turn in the same session is refused by the model budget, so the HTML review uses its own description.
+      new URLSearchParams({ description: reviewDescription }).toString(), { cookie, contentType: "application/x-www-form-urlencoded" });
     assert.equal(reviewPage?.status, 200);
     assert.match(String(reviewPage.body), /name="token"/);
     assert.equal(reviewPage.compress, false);
