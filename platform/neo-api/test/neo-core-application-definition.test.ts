@@ -99,6 +99,25 @@ test("built-in football and academy definitions compile deterministically with g
   assert.equal(reversed.digestSha256, forward.digestSha256);
 });
 
+test("payment closure compiles only when explicitly configured as a boolean", () => {
+  const definition = cloneFixture(NEO_FOOTBALL_COMPETITION_EXAMPLE);
+  const previous = compileNeoApplicationDefinition(definition);
+  assert.ok(!Object.hasOwn(previous.definition.payments, "closeWithRegistration"));
+  for (const closeWithRegistration of [true, false]) {
+    definition.payments.closeWithRegistration = closeWithRegistration;
+    const configured = compileNeoApplicationDefinition(definition);
+    assert.equal(configured.definition.payments.closeWithRegistration, closeWithRegistration);
+    assert.notEqual(configured.digestSha256, previous.digestSha256);
+  }
+  assert.throws(() => compileNeoApplicationDefinition({
+    ...definition, payments: { ...definition.payments, closeWithRegistration: "true" },
+  }), expectError("invalid_type", "payments.closeWithRegistration"));
+  delete definition.payments.closeWithRegistration;
+  const omitted = compileNeoApplicationDefinition(definition);
+  assert.equal(omitted.canonicalJson, previous.canonicalJson);
+  assert.equal(omitted.digestSha256, previous.digestSha256);
+});
+
 test("participant duplicate policy requires a visible identifier in a programme roster", () => {
   const previous = compileNeoApplicationDefinition(NEO_FOOTBALL_COMPETITION_EXAMPLE);
   const input = cloneFixture(NEO_FOOTBALL_COMPETITION_EXAMPLE);

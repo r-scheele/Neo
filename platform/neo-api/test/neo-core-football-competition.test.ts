@@ -158,7 +158,10 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     await sealNeoDocumentPolicy(db, { ...ownerScope, versionId: published.version.id, rules: ABUJA_FOOTBALL_DOCUMENT_RULES });
 
     const now = Date.now();
-    const closesAt = new Date(now + 3 * DAY).toISOString();
+    const closingDay = new Date(now + 3 * DAY);
+    closingDay.setUTCHours(12, 0, 0, 0);
+    const closesAt = closingDay.toISOString();
+    const closingTime = (offset: number) => new Date(closingDay.getTime() + offset).toISOString();
     const expiry = new Date(now + 4 * DAY).toISOString();
     const instance = await createProgrammeInstance(db, { ...application, key: "abuja", name: definition.identity.name, closesAt });
     const scope = { workspaceId: workspace.id, instanceId: instance.id };
@@ -179,14 +182,14 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const formScope = (subject: PublicDraft, target = scope) => ({ ...target, submissionId: subject.submissionId, token: subject.formToken });
     const status = (subject: PublicDraft) => readNeoPublicRegistrationStatus(db, { ...formScope(subject), token: subject.statusToken });
     const provider = createNeoProgrammeSandboxPaystackProvider(PAYMENT_SECRET);
-    const checkout = (submissionId: string, actorUserId = owner.id, target = scope) => startNeoProgrammeSandboxCheckout(db, {
-      ...target, actorUserId, submissionId, ruleKey: "team_fee", operationKey: "team-fee",
+    const checkout = (submissionId: string, actorUserId = owner.id, target = scope, now?: string) => startNeoProgrammeSandboxCheckout(db, {
+      ...target, actorUserId, submissionId, ruleKey: "team_fee", operationKey: "team-fee", now,
     }, { environment: "test", provider });
     type Payment = Awaited<ReturnType<typeof checkout>>;
-    function receipt(payment: Payment, id: number, orderId = payment.id) {
+    function receipt(payment: Payment, id: number, orderId = payment.id, confirmedAt = new Date().toISOString()) {
       const rawBody = JSON.stringify({ event: "charge.success", data: {
         id, reference: payment.providerReference, status: "success", amount: payment.amountMinorUnits,
-        currency: payment.currency, paid_at: new Date().toISOString(),
+        currency: payment.currency, paid_at: confirmedAt,
         metadata: { orderId, orderNumber: payment.providerReference },
       } });
       return { rawBody, signature: createHmac("sha512", PAYMENT_SECRET).update(rawBody).digest("hex") };
@@ -318,22 +321,29 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const separateScope = { ...scope, instanceId: separate.id };
     await transitionProgrammeInstanceStatus(db, { ...ownerScope, instanceId: separate.id, to: "open" });
     const separateLink = await issueNeoPublicAccessToken(db, {
-      ...ownerScope, scopeType: "programme", scopeRef: separate.id, capabilities: ["form.submit"], expiresAt: expiry, maxUses: 1,
+      ...ownerScope, scopeType: "programme", scopeRef: separate.id, capabilities: ["form.submit"], expiresAt: expiry, maxUses: 2,
     });
     const sameTeamElsewhere = await prepare(1, separateScope, separateLink.token);
     assert.equal((await submitPublicNeoFormDraft(peer, sameTeamElsewhere.submit)).status, "submitted");
-    const closingCheckout = await checkout(sameTeamElsewhere.subject.submissionId, owner.id, separateScope);
-    const closingReceipt = receipt(closingCheckout, 153091);
+    const otherTeam = await prepare(2, separateScope, separateLink.token);
+    assert.equal((await submitPublicNeoFormDraft(peer, otherTeam.submit)).status, "submitted");
+    const closingCheckout = await checkout(sameTeamElsewhere.subject.submissionId, owner.id, separateScope, closingTime(-20 * 60_000));
+    const onTimeCheckout = await checkout(otherTeam.subject.submissionId, owner.id, separateScope, closingTime(-20 * 60_000));
+    const closingReceipt = receipt(closingCheckout, 153091, closingCheckout.id, closingTime(-9 * 60_000));
+    const onTimeReceipt = receipt(onTimeCheckout, 153092, onTimeCheckout.id, closingTime(-11 * 60_000));
+    const manualDelivery = new Date(closingTime(-8 * 60_000));
     const separateProgramme = { ...ownerScope, instanceId: separate.id };
-    await transitionProgrammeInstanceStatus(db, { ...separateProgramme, to: "closed" });
+    await transitionProgrammeInstanceStatus(db, { ...separateProgramme, to: "closed", now: closingTime(-10 * 60_000) });
+    assert.deepEqual(await receiveNeoProgrammePaymentWebhook(db, provider, onTimeReceipt, manualDelivery),
+      { intentId: onTimeCheckout.id, disposition: "allocated", duplicate: false });
     const beforeLateClosure = await getProgrammeCapacitySummary(db, separateProgramme);
-    assert.equal(beforeLateClosure.occupiedApplications, 1);
+    assert.equal(beforeLateClosure.occupiedApplications, 2);
     const checkoutCallsAtClosure = checkoutCalls;
-    await assert.rejects(checkout(sameTeamElsewhere.subject.submissionId, owner.id, separateScope), { code: "unavailable" });
+    await assert.rejects(checkout(sameTeamElsewhere.subject.submissionId, owner.id, separateScope, manualDelivery.toISOString()), { code: "unavailable" });
     assert.equal(checkoutCalls, checkoutCallsAtClosure);
-    assert.deepEqual(await receiveNeoProgrammePaymentWebhook(db, provider, closingReceipt),
+    assert.deepEqual(await receiveNeoProgrammePaymentWebhook(db, provider, closingReceipt, manualDelivery),
       { intentId: closingCheckout.id, disposition: "refund_review", duplicate: false });
-    assert.deepEqual(await receiveNeoProgrammePaymentWebhook(peer, provider, closingReceipt),
+    assert.deepEqual(await receiveNeoProgrammePaymentWebhook(peer, provider, closingReceipt, manualDelivery),
       { intentId: closingCheckout.id, disposition: "refund_review", duplicate: true });
     assert.deepEqual(await getProgrammeCapacitySummary(db, separateProgramme), beforeLateClosure);
     const closedTeam = (await exportNeoProgrammePaymentSummary(db, separateProgramme)).rows
@@ -606,8 +616,13 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     await assert.rejects(checkout(denied.submissionId), { code: "unavailable" });
     assert.equal(checkoutCalls, callsBeforeDenied);
     assert.equal((await status(denied)).status, "draft");
-    const finalPayment = await checkout(permitted.submissionId);
-    const finalReceipt = receipt(finalPayment, 153032);
+    await assert.rejects(checkout(permitted.submissionId, owner.id, scope, closingTime(-30_000)), {
+      code: "unavailable", message: "There is not enough time to start checkout before registration closes.",
+    });
+    assert.equal(checkoutCalls, callsBeforeDenied);
+    const finalPayment = await checkout(permitted.submissionId, owner.id, scope, closingTime(-15 * 60_000));
+    assert.equal(finalPayment.expiresAt, closesAt);
+    const finalReceipt = receipt(finalPayment, 153032, finalPayment.id, closingTime(-30_000));
 
     // The released place is already filled when the rejected team's receipt arrives.
     const delayedReceipt = await receiveNeoProgrammePaymentWebhook(db, provider, delayed);
@@ -661,8 +676,6 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     await drain(new Date(now + DAY + 60_000).toISOString());
     assert.equal(handoffs.filter((rule) => rule === "registration_follow_up").length, 1);
     assert.notEqual((await status(permitted)).paymentStatus, "verified");
-    assert.equal((await receiveNeoProgrammePaymentWebhook(peer, provider, finalReceipt)).disposition, "allocated");
-    assert.equal((await status(permitted)).paymentStatus, "verified");
     await drain(closesAt);
     assert.equal((await getProgrammeInstance(db, programme)).status, "closed");
     const closedTotals = await getProgrammeCapacitySummary(db, programme);
@@ -670,7 +683,10 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     assert.equal(closedTotals.occupiedApplications, 1);
     assert.equal(closedTotals.acceptedApplications, 31);
     assert.equal(closedTotals.availableApplications, 0);
-    assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, finalReceipt)).duplicate, true);
+    const finalDelivery = new Date(closingTime(20_000));
+    assert.equal((await receiveNeoProgrammePaymentWebhook(peer, provider, finalReceipt, finalDelivery)).disposition, "allocated");
+    assert.equal((await status(permitted)).paymentStatus, "verified");
+    assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, finalReceipt, finalDelivery)).duplicate, true);
     assert.equal((await decide(permitted.submissionId, "approve")).submissionStatus, "approved");
 
     const totals = await getProgrammeCapacitySummary(db, programme);

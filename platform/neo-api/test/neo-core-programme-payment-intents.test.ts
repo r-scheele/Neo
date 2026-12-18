@@ -286,10 +286,10 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
     fetchMock.mock.restore();
     assert.equal(globalThis.fetch, networkFetch);
     const paidAt = "2030-03-09T17:31:00.000Z";
-    const signed = (intent: typeof payment, id: number | undefined, amount: number, orderId = intent.id, confirmedAt = paidAt) => {
+    const signed = (intent: typeof payment, id: number | undefined, amount: number, orderId = intent.id, confirmedAt: string | null = paidAt) => {
       const rawBody = JSON.stringify({
         event: "charge.success", data: {
-          id, reference: intent.providerReference, status: "success", amount, currency: intent.currency, paid_at: confirmedAt,
+          id, reference: intent.providerReference, status: "success", amount, currency: intent.currency, paid_at: confirmedAt ?? undefined,
           metadata: { orderId, orderNumber: intent.providerReference },
         },
       });
@@ -299,6 +299,13 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
     const correct = signed(retry, 102, 5_000_000);
     await assert.rejects(receiveNeoProgrammePaymentWebhook(db, provider, { ...correct, signature: "wrong" }, receivedAt), /Invalid Paystack webhook signature/);
     await assert.rejects(receiveNeoProgrammePaymentWebhook(db, provider, signed(retry, undefined, 5_000_000), receivedAt), { code: "invalid_input" });
+    for (const unusableTime of [null, "2030-03-09", "2030-02-30T17:31:00Z", "2030-03-09T17:32:01Z"]) {
+      await assert.rejects(
+        receiveNeoProgrammePaymentWebhook(db, provider, signed(retry, 102, 5_000_000, retry.id, unusableTime), receivedAt),
+        { code: "invalid_input" },
+      );
+    }
+    assert.deepEqual(await db.queryOne("SELECT COUNT(*) AS count FROM neo_programme_payment_receipts WHERE intent_id = $1", [retry.id]), { count: 0 });
     await assert.rejects(receiveNeoProgrammePaymentWebhook(db, provider, signed(retry, 101, 5_000_000, "other-intent"), receivedAt), { code: "not_found" });
     assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, signed(retry, 101, 6_000_000), receivedAt)).disposition, "reconcile_amount");
     assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, signed(payment, 103, 5_000_000), receivedAt)).disposition, "refund_review");
@@ -326,6 +333,7 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
     });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
+    t.mock.timers.enable({ apis: ["Date"], now: receivedAt });
     try {
       const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/webhooks/neo-core/paystack`;
       const submit = (signature: string) => fetch(url, {
@@ -336,6 +344,7 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
       assert.equal(replay.status, 200);
       assert.deepEqual(await replay.json(), { ok: true, duplicate: true });
     } finally {
+      t.mock.timers.reset();
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     }
     const refundBody = (amount: number, caseId: string | undefined, transactionId = 102, reference = retry.providerReference) => {
@@ -527,6 +536,23 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
         instalmentKey === "second")?.outstandingMinorUnits, 5_000_000);
     }
     assert.deepEqual(balances, [2_000_000, 2_000_000]);
+    assert.equal(definition.payments.closeWithRegistration, undefined);
+    const closing = await createProgrammeInstance(db, {
+      ...application, key: "closing-intake", name: "Closing intake", closesAt: "2030-03-09T17:30:30Z",
+    });
+    const closingProgramme = { ...actor, instanceId: closing.id };
+    await transitionProgrammeInstanceStatus(db, { ...closingProgramme, to: "open", now: reserve.now });
+    const closingApplication = await createProgrammeSubmission(db, { ...closingProgramme, kind: "application" });
+    await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: closingApplication.id, to: "submitted", now: reserve.now });
+    const legacyPayment = await reserveNeoProgrammePayment(db, {
+      ...reserve, ...closingProgramme, submissionId: closingApplication.id, now: payment.expiresAt,
+    });
+    assert.equal(legacyPayment.expiresAt, "2030-03-09T18:00:00.000Z");
+    await transitionProgrammeInstanceStatus(db, { ...closingProgramme, to: "closed", now: closing.closesAt });
+    assert.deepEqual(await receiveNeoProgrammePaymentWebhook(db, provider, signed(legacyPayment, 114, 5_000_000), receivedAt),
+      { intentId: legacyPayment.id, disposition: "allocated", duplicate: false });
+    assert.deepEqual(await db.queryOne("SELECT payment_status FROM neo_programme_submissions WHERE id = $1", [closingApplication.id]),
+      { payment_status: "partially_paid" });
     const local = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Local programme", environment: "local" });
     await assert.rejects(recordProgrammePaymentEvent(db, {
       ...programme, workspaceId: local.id, submissionId: submission.id, providerEventKey: "unverified-claim",
