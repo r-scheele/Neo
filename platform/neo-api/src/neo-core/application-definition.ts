@@ -86,7 +86,7 @@ export type NeoFormSectionDefinition = {
 };
 export type NeoFormDefinition = {
   key: string; title: string; description?: string; accentColor?: string; recordKey: string;
-  duplicateFields?: string[]; sections: NeoFormSectionDefinition[];
+  duplicateFields?: string[]; duplicateParticipantField?: string; sections: NeoFormSectionDefinition[];
 };
 export type NeoRoleDefinition = { key: string; name: string; permissions: string[] };
 export type NeoWorkflowTransitionDefinition = { key: string; to: string; label?: string; requiresApproval?: boolean; permission?: string };
@@ -102,7 +102,12 @@ export type NeoApprovalStep = {
   allowDelegation?: boolean;
   requireStepUp?: boolean;
 };
-export type NeoApprovalPolicy = { recordKey: string; steps: NeoApprovalStep[] };
+export type NeoApprovalPolicy = {
+  recordKey: string;
+  steps: NeoApprovalStep[];
+  requiresVerifiedPayment?: boolean;
+  requiredReviewedDocumentFields?: string[];
+};
 export type NeoWorkflowDefinition = {
   initialStage: string;
   stages: NeoWorkflowStageDefinition[];
@@ -110,6 +115,7 @@ export type NeoWorkflowDefinition = {
 };
 export type NeoCapacityDefinition = {
   maxRecords: number;
+  enforceMaxRecords?: boolean;
   recordKey: string;
   linkedRecordKey?: string;
   maxAmountMinorUnits?: number;
@@ -194,15 +200,18 @@ function compileDefinition(input: unknown, strictDraft: boolean): CompiledNeoApp
   const records = sortByKey(parseRecords(root.records));
   const recordMap = new Map<string, NeoRecordDefinition>(records.map((record) => [record.key, record]));
   validateRecordReferencesAndConditions(records, recordMap, strictDraft);
-  const forms = sortByKey(parseForms(root.forms, recordMap, strictDraft));
+  const capacity = parseCapacity(root.capacity, recordMap);
+  const forms = sortByKey(parseForms(root.forms, recordMap, strictDraft, capacity));
   const roles = sortByKey(parseRoles(root.roles));
   const rolePermissions = new Set(roles.flatMap((role) => role.permissions));
-  const capacity = parseCapacity(root.capacity, recordMap);
   const workflow = parseWorkflow(root.workflow, rolePermissions, recordMap, new Set(roles.map((role) => role.key)));
   if (workflow.approvals?.some((policy) => policy.recordKey !== capacity.recordKey)) {
     throw new NeoApplicationDefinitionError("dead_reference", "$.workflow.approvals", "Approval policies must target the programme application record.");
   }
   const payments = parsePayments(root.payments);
+  if (!payments.rules.length && workflow.approvals?.some((policy) => policy.requiresVerifiedPayment)) {
+    throw new NeoApplicationDefinitionError("dead_reference", "$.workflow.approvals", "Payment before approval requires a programme payment rule.");
+  }
   const capabilities = sortByKey(root.capabilities === undefined ? [] : parseCapabilities(root.capabilities));
   const capabilityKeys = new Set(capabilities.map((capability) => capability.key));
   const formMap = new Map(forms.map((form) => [form.key, form]));
@@ -410,13 +419,15 @@ function parseCondition(value: unknown, path: string): NeoFieldCondition {
   return { field, op, value: scalarValue(condition.value, `${path}.value`) };
 }
 
-function parseForms(value: unknown, recordMap: Map<string, NeoRecordDefinition>, validateNewVisibility: boolean): NeoFormDefinition[] {
+function parseForms(
+  value: unknown, recordMap: Map<string, NeoRecordDefinition>, validateNewVisibility: boolean, capacity: NeoCapacityDefinition,
+): NeoFormDefinition[] {
   const values = array(value, "$.forms", 1, NEO_APPLICATION_DEFINITION_LIMITS.maxForms);
   const forms: NeoFormDefinition[] = [];
   const formKeys = new Set<string>();
   values.forEach((item, index) => {
     const path = `$.forms[${index}]`;
-    const form = expectRecord(item, path, new Set(["key", "title", "description", "accentColor", "recordKey", "duplicateFields", "sections"]));
+    const form = expectRecord(item, path, new Set(["key", "title", "description", "accentColor", "recordKey", "duplicateFields", "duplicateParticipantField", "sections"]));
     const key = keyValue(form.key, `${path}.key`);
     if (formKeys.has(key)) throw new NeoApplicationDefinitionError("duplicate_key", `${path}.key`, `Duplicate form key: ${key}.`);
     formKeys.add(key);
@@ -463,10 +474,23 @@ function parseForms(value: unknown, recordMap: Map<string, NeoRecordDefinition>,
         }
       }
     }
+    let duplicateParticipantField: string | undefined;
+    if (form.duplicateParticipantField !== undefined) {
+      const duplicatePath = `${path}.duplicateParticipantField`;
+      duplicateParticipantField = keyValue(form.duplicateParticipantField, duplicatePath);
+      const repeating = sections.filter((section) => section.repeatable);
+      const field = fields.get(duplicateParticipantField);
+      if (!capacity.participantLimits.some((limit) => limit.recordKey === recordKey)
+        || repeating.length !== 1 || !repeating[0]!.fields.includes(duplicateParticipantField)
+        || field?.type !== "identifier" || !field.required || field.visibleWhen) {
+        throw new NeoApplicationDefinitionError("invalid_value", duplicatePath, "Choose a required, always visible identifier in the form's single programme roster.");
+      }
+    }
     const accentColor = form.accentColor === undefined ? undefined : text(form.accentColor, `${path}.accentColor`, 7, 7, /^#[0-9a-fA-F]{6}$/).toLowerCase();
     forms.push({
       key, title, ...(description ? { description } : {}), ...(accentColor ? { accentColor } : {}),
-      ...(duplicateFields ? { duplicateFields } : {}), recordKey, sections,
+      ...(duplicateFields ? { duplicateFields } : {}),
+      ...(duplicateParticipantField ? { duplicateParticipantField } : {}), recordKey, sections,
     });
   });
   return forms;
@@ -590,7 +614,7 @@ function parseApprovalPolicies(
   };
   return policies.map((value, index) => {
     const path = `$.workflow.approvals[${index}]`;
-    const policy = expectRecord(value, path, new Set(["recordKey", "steps"]));
+    const policy = expectRecord(value, path, new Set(["recordKey", "steps", "requiresVerifiedPayment", "requiredReviewedDocumentFields"]));
     const recordKey = keyValue(policy.recordKey, `${path}.recordKey`);
     const record = records.get(recordKey);
     if (!record) throw new NeoApplicationDefinitionError("dead_reference", `${path}.recordKey`, "Unknown approval record type.");
@@ -652,13 +676,33 @@ function parseApprovalPolicies(
       };
     });
     if (steps.every((step) => step.when)) throw new NeoApplicationDefinitionError("invalid_value", `${path}.steps`, "At least one approval step must always run.");
-    return { recordKey, steps };
+    const requiresVerifiedPayment = policy.requiresVerifiedPayment === undefined ? undefined
+      : booleanValue(policy.requiresVerifiedPayment, `${path}.requiresVerifiedPayment`);
+    const documentPath = `${path}.requiredReviewedDocumentFields`;
+    const requiredReviewedDocumentFields = policy.requiredReviewedDocumentFields === undefined ? undefined
+      : array(policy.requiredReviewedDocumentFields, documentPath, 1, record.fields.length).map((value, index) => {
+        const field = keyValue(value, `${documentPath}[${index}]`);
+        if (!record.fields.some((candidate) => candidate.key === field && candidate.type === "file_upload")) {
+          throw new NeoApplicationDefinitionError("dead_reference", `${documentPath}[${index}]`, "Reviewed documents must reference an upload field.");
+        }
+        return field;
+      }).sort();
+    if (requiredReviewedDocumentFields && new Set(requiredReviewedDocumentFields).size !== requiredReviewedDocumentFields.length) {
+      throw new NeoApplicationDefinitionError("duplicate_key", documentPath, "Reviewed document fields must be unique.");
+    }
+    return {
+      recordKey, steps,
+      ...(requiresVerifiedPayment === undefined ? {} : { requiresVerifiedPayment }),
+      ...(requiredReviewedDocumentFields === undefined ? {} : { requiredReviewedDocumentFields }),
+    };
   }).sort((left, right) => left.recordKey < right.recordKey ? -1 : left.recordKey > right.recordKey ? 1 : 0);
 }
 
 function parseCapacity(value: unknown, recordMap: Map<string, NeoRecordDefinition>): NeoCapacityDefinition {
-  const capacity = expectRecord(value, "$.capacity", new Set(["maxRecords", "recordKey", "linkedRecordKey", "maxAmountMinorUnits", "registrationClosesAt", "participantLimits"]));
+  const capacity = expectRecord(value, "$.capacity", new Set(["maxRecords", "enforceMaxRecords", "recordKey", "linkedRecordKey", "maxAmountMinorUnits", "registrationClosesAt", "participantLimits"]));
   const maxRecords = integerValue(capacity.maxRecords, "$.capacity.maxRecords", 1, 100_000);
+  const enforceMaxRecords = capacity.enforceMaxRecords === undefined ? undefined
+    : booleanValue(capacity.enforceMaxRecords, "$.capacity.enforceMaxRecords");
   const recordKey = keyValue(capacity.recordKey, "$.capacity.recordKey");
   if (!recordMap.has(recordKey)) throw new NeoApplicationDefinitionError("dead_reference", "$.capacity.recordKey", `Capacity references unknown record: ${recordKey}.`);
   const linkedRecordKey = capacity.linkedRecordKey === undefined ? undefined : keyValue(capacity.linkedRecordKey, "$.capacity.linkedRecordKey");
@@ -694,6 +738,7 @@ function parseCapacity(value: unknown, recordMap: Map<string, NeoRecordDefinitio
   });
   return {
     maxRecords, recordKey,
+    ...(enforceMaxRecords === undefined ? {} : { enforceMaxRecords }),
     ...(linkedRecordKey ? { linkedRecordKey } : {}),
     ...(maxAmountMinorUnits !== undefined ? { maxAmountMinorUnits } : {}),
     ...(registrationClosesAt ? { registrationClosesAt } : {}),
