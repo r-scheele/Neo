@@ -687,6 +687,24 @@ test("insight provider calls settle once, respect model and plan limits, and iso
   const wideRequest = JSON.parse(String((provider.mock.calls.at(-1)!.arguments[1] as RequestInit).body));
   assert.equal(wideRequest.max_output_tokens, 128);
 
+  // The cap also applies to the fallback route, and a smaller configured ceiling is kept.
+  const fallbackScope = await scenario("+2348016500120");
+  const fallbackPolicy = { ...modelBudget,
+    primary: { ...modelBudget.primary, maximumInputTokens: 10, inputNanosPerToken: 2, outputNanosPerToken: 2 },
+    fallback: { ...modelBudget.primary, model: "test-insight-fallback", maximumOutputTokens: 4_000 } };
+  const fallbackSelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(fallbackPolicy) });
+  assert.deepEqual((await read(fallbackScope, fallbackSelector)).explanation, ai);
+  assert.equal((await modelUsage(fallbackScope.actor)).find(({ source }) => source === "neo_model_reservation")?.delta, usage[0]!.delta);
+  const fallbackRequest = JSON.parse(String((provider.mock.calls.at(-1)!.arguments[1] as RequestInit).body));
+  assert.equal(fallbackRequest.model, "test-insight-fallback");
+  assert.equal(fallbackRequest.max_output_tokens, 128);
+  const smallScope = await scenario("+2348016500121");
+  const smallPolicy = { ...modelBudget, primary: { ...modelBudget.primary, maximumOutputTokens: 64 } };
+  const smallSelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(smallPolicy) });
+  assert.deepEqual((await read(smallScope, smallSelector)).explanation, ai);
+  assert.equal((await modelUsage(smallScope.actor)).find(({ source }) => source === "neo_model_reservation")?.delta, usage[0]!.delta - 64);
+  assert.equal(JSON.parse(String((provider.mock.calls.at(-1)!.arguments[1] as RequestInit).body)).max_output_tokens, 64);
+
   // A report reader without workspace-wide programme management keeps the recorded highlights.
   // Permission is checked before any plan or budget, so this workspace needs no AI plan.
   const readerOwner = await owner("+2348016500119");
@@ -706,7 +724,7 @@ test("insight provider calls settle once, respect model and plan limits, and iso
   assert.equal(readerView.explanation.method, "recorded_facts");
   assert.deepEqual(readerReasons, ["not_permitted"]);
   assert.deepEqual(await modelUsage(readerOwner), []);
-  assert.equal(provider.mock.callCount(), 4);
+  assert.equal(provider.mock.callCount(), 6);
 });
 
 test("standard HTTP server selects only recorded insight references and falls back without a planner or on invented output", async (t) => {
