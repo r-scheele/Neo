@@ -36,6 +36,14 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "supported",
   },
   {
+    table: "neo_context_compactions",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["owner_user_id", "chat_session_id", "through_message_id", "snapshot_json", "result_json"],
+    retention: { kind: "while_active", note: "Keeps minimized replay evidence while the workspace, owner, conversation and anchor message exist." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with workspace, owner, conversation or anchor deletion, including conversation privacy fulfilment." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_report_schedules",
     category: "workspace_metadata",
     privacySensitiveFields: ["recipient_user_id", "selection_json"],
