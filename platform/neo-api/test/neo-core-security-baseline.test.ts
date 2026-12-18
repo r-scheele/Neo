@@ -54,6 +54,11 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
     const buckets = await db.query<{ bucket_key: string }>("SELECT bucket_key FROM rate_limit_buckets");
     assert.equal(buckets.length, routes.length);
     for (const { bucket_key } of buckets) assert.match(bucket_key, /^[a-z-]+:[a-f0-9]{64}:(?:GET|POST):\/neo-core$/);
+    // Template onboarding creates definitions: it shares the review bucket but reports its own operation.
+    const template = await request(`/seller/programmes/${marker}/templates/preview`, "POST");
+    assert.equal(template.status, 429);
+    await template.arrayBuffer();
+    assert.deepEqual([events.at(-1)?.operation, events.at(-1)?.status], ["application_definition", 429]);
 
     await db.execute("ALTER TABLE neo_programme_payment_intents RENAME TO neo_private_fixture_intents");
     const capture = signedProgrammeCapture({
@@ -80,7 +85,7 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
     const failed = await request(routes[0]!.path(marker), "POST");
     assert.equal(failed.status, 500);
     assert.deepEqual(await failed.json(), { ok: false, error: "Request failed." });
-    assert.equal(events.length, routes.length * 2 + 2);
+    assert.equal(events.length, routes.length * 2 + 3);
     for (const event of events) {
       assert.equal(event.event, "neo_core.operation");
       assert.equal(event.level, Number(event.status) >= 500 ? "error" : event.status === 429 ? "warn" : "info");

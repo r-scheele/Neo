@@ -553,8 +553,8 @@ export async function webResponseForRequest(
 
   if (parts[0] === "seller") {
     if (parts[1] === "programmes" && parts[3] === "templates" && (method === "GET" ? parts.length === 4 : parts.length === 5)) {
-      return await neoIndustryTemplateResponse(db, env.AUTH_SESSION_SECRET, {
-        workspaceId: parts[2]!, method, step: parts[4], body: textBody, cookie: request?.cookie, contentType: request?.contentType,
+      return await neoIndustryTemplateResponse(db, {
+        workspaceId: parts[2]!, method, step: parts[4], body: textBody, resolveSession: resolveNeoSession, contentType: request?.contentType,
       });
     }
     if (parts[1] === "programmes" && parts[3] === "create" && (method === "GET" ? parts.length === 4 : parts.length === 5)) {

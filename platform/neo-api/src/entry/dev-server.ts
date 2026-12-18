@@ -952,7 +952,7 @@ function neoCoreHttpOperation(method: string | undefined, pathname: string): Neo
   }
   if (parts[0] !== "workspace" && parts[0] !== "seller") return undefined;
   if (parts[1] === "documents") return "document_download";
-  if (parts[1] === "programmes" && (parts[3] === "create" || parts[3] === "definitions")) {
+  if (parts[1] === "programmes" && (parts[3] === "create" || parts[3] === "definitions" || parts[3] === "templates")) {
     return "application_definition";
   }
   if (parts[1] === "reports" || parts[1] === "programmes" || parts[1] === "reviews" || (parts[0] === "workspace" && parts.length === 1)) {
