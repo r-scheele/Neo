@@ -425,7 +425,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     category: "audit",
     privacySensitiveFields: [],
     retention: { kind: "legal_hold", note: "Retains accepted usage totals and allowance decisions for reconciliation." },
-    deletion: { method: "immutable_audit_minimize", note: "Uses service-generated operation identifiers. Usage events carry no message, document or prompt content." },
+    deletion: { method: "immutable_audit_minimize", note: "Uses service-generated operation identifiers. Model goal and turn keys are keyed HMAC digests of the session and request text, never the text itself. Usage events carry no message, document or prompt content." },
     legalHold: "supported",
   },
   {
