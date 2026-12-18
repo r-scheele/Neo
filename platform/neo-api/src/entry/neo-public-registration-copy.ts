@@ -110,7 +110,16 @@ export function interpolateRegistrationCopy(template: string, values: Values): s
   return template.replace(/\{([a-zA-Z]+)\}/g, (match, name: string) => Object.hasOwn(values, name) ? values[name]! : match);
 }
 
-export function publicRegistrationCopy(raw?: string, preference?: LocalePreference, acceptLanguage?: string) {
+export function workspaceWebCopy(raw?: string, preference?: LocalePreference) {
+  return registrationCopy(raw, preference, { staff: true });
+}
+
+export function publicRegistrationCopy(raw?: string, preference?: LocalePreference, acceptLanguage?: string, workspaceId?: string) {
+  return registrationCopy(raw, preference, { acceptLanguage, workspaceId });
+}
+
+function registrationCopy(raw?: string, preference?: LocalePreference,
+  { staff, acceptLanguage, workspaceId }: { staff?: boolean; acceptLanguage?: string; workspaceId?: string } = {}) {
   const defaultLocale = "en-NG";
   const defaultTimeZone = "Africa/Lagos";
   let locale = defaultLocale;
@@ -118,35 +127,54 @@ export function publicRegistrationCopy(raw?: string, preference?: LocalePreferen
   let direction = "ltr";
   let messages: Record<string, unknown> = {};
   let fallback = false;
-  let unsupportedBrowserLanguage = false;
   let placeholder = false;
+  let config;
   try {
     if (raw && raw.length > 65_536) throw new Error("Registration copy is too large.");
-    const config = raw ? JSON.parse(raw) : {};
+    config = raw ? JSON.parse(raw) : {};
     if (!config || typeof config !== "object" || Array.isArray(config)
-      || (config.locale !== undefined && typeof config.locale !== "string")
-      || (config.timeZone !== undefined && typeof config.timeZone !== "string")) {
+      || (config.locale !== undefined && typeof config.locale !== "string")) {
       throw new Error("Invalid registration copy.");
     }
-    const browser = config.locale === undefined ? applicantLocale(acceptLanguage) : undefined;
-    unsupportedBrowserLanguage = browser?.unsupported ?? false;
-    const requested = Intl.getCanonicalLocales(config.locale ?? browser?.locale ?? preference?.locale ?? defaultLocale)[0];
-    const catalog = config.messages;
-    if (catalog && typeof catalog === "object" && !Array.isArray(catalog)) messages = catalog;
+  } catch {
+    config = {};
+    fallback = !staff;
+  }
+
+  const allowHausa = Boolean(staff) || (workspaceId !== undefined && Array.isArray(config.draftHausaWorkspaces)
+    && config.draftHausaWorkspaces.includes(workspaceId));
+  const configuredLocale = staff ? undefined : config.locale;
+  const browser = configuredLocale === undefined ? applicantLocale(acceptLanguage, allowHausa) : undefined;
+  if (!fallback) try {
+    const requested = Intl.getCanonicalLocales(configuredLocale ?? browser?.locale ?? preference?.locale ?? defaultLocale)[0];
     const language = requested?.split("-")[0];
+    const catalog = config.messages;
+    if (catalog && typeof catalog === "object" && !Array.isArray(catalog)) {
+      messages = staff && config.locale && config.locale.toLowerCase() !== requested?.toLowerCase()
+        ? Object.fromEntries(Object.entries(catalog).filter(([key]) => key.startsWith("data."))) : catalog;
+    }
     const hasCustomCopy = Object.entries(messages).some(([key, value]) =>
       ((key.startsWith("ui.") && Object.hasOwn(ENGLISH, key.slice(3))) || key.startsWith("web.")) && typeof value === "string" && value.trim());
     if (!requested || !Intl.DateTimeFormat.supportedLocalesOf([requested]).length
-      || (language !== "en" && language !== "ha" && !hasCustomCopy)) throw new Error("Unsupported registration language.");
-    const requestedZone = config.timeZone ?? preference?.timezone ?? defaultTimeZone;
-    new Intl.DateTimeFormat(requested, { timeZone: requestedZone });
-    timeZone = requestedZone;
+      || (language === "ha" ? !allowHausa : language !== "en" && !hasCustomCopy)) throw new Error("Unsupported registration language.");
     locale = requested;
     placeholder = language === "ha";
-    if (config.dir === "rtl") direction = "rtl";
+    if (staff) {
+      const localeInfo = new Intl.Locale(locale) as Intl.Locale & { textInfo?: { direction: string } };
+      direction = localeInfo.textInfo?.direction === "rtl" ? "rtl" : "ltr";
+    } else if (config.dir === "rtl") direction = "rtl";
   } catch {
     messages = {};
     fallback = true;
+  }
+
+  let timezoneFallback = false;
+  const requestedZone = (staff ? undefined : config.timeZone) ?? preference?.timezone ?? defaultTimeZone;
+  try {
+    if (typeof requestedZone !== "string") throw new Error("Invalid time zone.");
+    timeZone = new Intl.DateTimeFormat(locale, { timeZone: requestedZone }).resolvedOptions().timeZone;
+  } catch {
+    timezoneFallback = true;
   }
 
   function localized(key: string, defaultText: string) {
@@ -167,16 +195,22 @@ export function publicRegistrationCopy(raw?: string, preference?: LocalePreferen
   const dates = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short", timeZone });
   const numbers = new Intl.NumberFormat(locale);
 
+  const english = locale.split("-")[0] !== "en" ? "en" : undefined;
+  const mixedLanguage = localized("ui.mixedLanguage", ENGLISH.mixedLanguage);
+  const notices = [
+    browser?.unsupported ? { value: "The requested language is unavailable. This page uses the programme language.", lang: english } : undefined,
+    fallback ? { value: ENGLISH.languageFallback, lang: english } : undefined,
+    ...(placeholder ? [
+      { value: "Fassarorin Hausa na gwaji ne. Wasu rubutu na iya bayyana a harshensu na asali.", lang: "ha" },
+      { value: "Hausa translations are draft placeholders. Some text may appear in its original language.", lang: "en" },
+    ] : english ? [{ value: mixedLanguage.value, lang: mixedLanguage.englishFallback ? "en" : undefined }] : []),
+    timezoneFallback ? { value: "The configured timezone is unavailable. Dates and times use Africa/Lagos.", lang: english } : undefined,
+  ].filter((notice) => notice !== undefined);
+
   return {
-    locale, direction, text, ui, localized,
+    locale, direction, text, ui, localized, notices,
     localizedUi: (key: CopyKey) => localized(`ui.${key}`, ENGLISH[key]),
     web: (label: string, values?: Values) => text(`web.${label}`, label, values),
-    disclosure: [
-      unsupportedBrowserLanguage ? "The requested language is unavailable. This page uses the programme language." : "",
-      fallback ? ENGLISH.languageFallback
-        : placeholder ? "Hausa translations are draft placeholders. Some text may appear in its original language."
-        : locale.split("-")[0] !== "en" ? ui("mixedLanguage") : "",
-    ].filter(Boolean).join(" "),
     date: (value: string) => {
       const date = new Date(value);
       return Number.isNaN(date.valueOf()) ? value : dates.format(date);
@@ -189,13 +223,14 @@ export function publicRegistrationCopy(raw?: string, preference?: LocalePreferen
 }
 
 
-function applicantLocale(header?: string) {
+function applicantLocale(header: string | undefined, allowHausa: boolean) {
   const preferences = header?.slice(0, 512).split(",").map((part) => {
     const [tag, ...parameters] = part.trim().split(";");
     const weight = parameters.length ? /^q=(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$/.exec(parameters[0]!.trim())?.[1] : "1";
     return { tag: tag?.toLowerCase(), weight: Number(weight) };
   }).filter(({ weight }) => weight > 0) ?? [];
-  const locale = preferences.filter(({ tag }) => /^(en|ha)(?:-[a-z]{2})?$/.test(tag ?? ""))
+  const locale = preferences.filter(({ tag }) => /^en(?:-[a-z]{2})?$/.test(tag ?? "")
+    || (allowHausa && /^ha(?:-[a-z]{2})?$/.test(tag ?? "")))
     .sort((left, right) => right.weight - left.weight)[0]?.tag;
   return { locale, unsupported: !locale && preferences.some(({ tag }) => /^[a-z]{2,8}(?:-[a-z0-9]{2,8})*$/.test(tag ?? "")) };
 }

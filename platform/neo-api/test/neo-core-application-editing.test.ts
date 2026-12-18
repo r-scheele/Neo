@@ -107,6 +107,7 @@ test("seller edit route protects confirmation, keeps old submissions, and report
   const reviewPage = await webResponseForRequest(db, editTestEnv, "POST", `${base}/preview`,
     new URLSearchParams(previewRequest).toString(), { cookie, contentType: "application/x-www-form-urlencoded" });
   assert.equal(reviewPage?.status, 200);
+  assert.equal(reviewPage.compress, false);
   assert.equal(reviewPage?.headers?.["Content-Language"], "ha-NG");
   assert.match(reviewPage?.headers?.["Cache-Control"] ?? "", /no-store, no-transform/);
   assert.match(String(reviewPage?.body), /Duba canjin aikace-aikace/);

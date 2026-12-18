@@ -5,10 +5,10 @@ import { loadNeoGeneratedPage, NeoGeneratedPageError, previewNeoGeneratedPage, t
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
 import { resolveNeoProgrammeSession } from "./neo-programme-session";
-import { publicRegistrationCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
+import { interpolateRegistrationCopy, workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
 import type { WebResponse } from "./web";
 
-export type NeoWebCopy = ReturnType<typeof publicRegistrationCopy>;
+export type NeoWebCopy = ReturnType<typeof workspaceWebCopy>;
 
 const APPLICANT_DOCUMENTS_PATH = "document-checklists/applicants";
 
@@ -58,7 +58,7 @@ export async function neoProgrammePageResponse(
     const reportHref = seller && page.paymentReportDefinitionId
       ? `${neoApplicationDefinitionHref(actor.workspaceId, page.paymentReportDefinitionId)}/payments`
       : undefined;
-    const copy = publicRegistrationCopy(copyConfig, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
+    const copy = workspaceWebCopy(copyConfig, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
     const dataKey = `data.${actor.workspaceId}.${parts[isPreview ? 4 : 3]}.page`;
     const reporting = isPreview ? "" : `<nav><a href="/${parts[0]}/reports/${encodeURIComponent(actor.workspaceId)}">${webText(copy)("Programme reports")}</a></nav>`;
     return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey, reportHref, copy, dataKey) + reporting,
@@ -98,7 +98,7 @@ async function applicantDocumentsResponse(
     const { items, nextCursor } = await listNeoDocumentApplicants(db, actorUserId, {
       ...scope, completion, limit, after: search.get("after") ?? undefined,
     });
-    const copy = publicRegistrationCopy(copyConfig, await readNeoWorkspaceLocale(db, scope.workspaceId) ?? undefined);
+    const copy = workspaceWebCopy(copyConfig, await readNeoWorkspaceLocale(db, scope.workspaceId) ?? undefined);
     const t = webText(copy);
     const path = "/" + parts.map(encodeURIComponent).join("/");
     const rows = items.map(({ submissionId, requestId, completion: status }) =>
@@ -111,17 +111,17 @@ async function applicantDocumentsResponse(
     if (nextCursor) query.set("after", nextCursor);
     return programmeHtmlResponse(200, `<header><h1>${t("Applicant documents")}</h1></header><section class="panel">
       <form action="${path}" method="get"><label>${t("Completion status")}
-        <select name="completion"><option value="">${t("All applicants")}</option>
-          <option value="complete"${completion === "complete" ? " selected" : ""}>${t("Complete")}</option>
-          <option value="incomplete"${completion === "incomplete" ? " selected" : ""}>${t("Incomplete")}</option>
-        </select></label>
+        <select name="completion">${([["", "All applicants"], ["complete", "Complete"], ["incomplete", "Incomplete"]] as const).map(([value, label]) => {
+          const message = copy.localized(`web.${label}`, label);
+          return `<option value="${value}"${value === completion ? " selected" : ""}${englishFallbackAttributes(message)}>${escapeHtml(message.value)}</option>`;
+        }).join("")}</select></label>
         ${limit === undefined ? "" : `<input type="hidden" name="limit" value="${limit}">`}<button>${t("Apply filter")}</button>
       </form>
       ${rows ? `<div class="table-wrap"><table><thead><tr><th scope="col">${t("Applicant reference")}</th>
         <th scope="col">${t("Completion")}</th><th scope="col">${t("Checklist")}</th></tr></thead><tbody>${rows}</tbody></table></div>`
       : `<p>${t(nextCursor ? "No matches on this page. More applicants are available." : "No matching applicants on this page.")}</p>`}
-      ${nextCursor ? `<nav aria-label="${t("Applicant pages")}"><a href="${path}?${escapeHtml(query.toString())}">${t("Next page")}</a></nav>` : ""}
-      </section>`, copy.web("Applicant documents"), copy);
+      ${nextCursor ? `<nav aria-label="${escapeHtml(copy.web("Applicant pages"))}"><a href="${path}?${escapeHtml(query.toString())}">${t("Next page")}</a></nav>` : ""}
+      </section>`, copy.localized("web.Applicant documents", "Applicant documents"), copy);
   } catch (error) {
     if (error instanceof NeoDocumentCollectionError) {
       if (error.code === "conflict") return programmeHtmlResponse(400, "<h1>Invalid applicant filter or page</h1>");
@@ -133,7 +133,7 @@ async function applicantDocumentsResponse(
 }
 
 export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key: string, reportHref?: string,
-  copy = publicRegistrationCopy(), dataKey = "page"): string {
+  copy = workspaceWebCopy(), dataKey = "page"): string {
   const t = webText(copy);
   const data = (suffix: string, label: string) => escapeHtml(copy.text(`${dataKey}.${suffix}`, label));
   const pageData = (suffix: string, label: string) => data(`${key}.${suffix}`, label);
@@ -146,7 +146,7 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
         body = content.text ? `<p>${componentData("text", content.text)}</p>` : "";
         break;
       case "navigation":
-        return `<nav aria-label="${t("Programme pages")}">${content.pages.map(({ key: itemKey, title: label }) =>
+        return `<nav aria-label="${escapeHtml(copy.web("Programme pages"))}">${content.pages.map(({ key: itemKey, title: label }) =>
           `<a href="${escapeHtml(`${base}/${encodeURIComponent(itemKey)}`)}"${key === itemKey ? ' aria-current="page"' : ""}>${data(`${itemKey}.title`, label)}</a>`,
         ).join("")}</nav>`;
       case "search":
@@ -168,7 +168,7 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
         break;
       case "timeline":
         body = content.entries.length ? `<ol>${content.entries.map(({ label, at }) =>
-          `<li>${escapeHtml(copy.web(label.replaceAll("_", " ")))} <time datetime="${escapeHtml(at)}">${escapeHtml(copy.date(at))}</time></li>`,
+          `<li>${t(label.replaceAll("_", " "))} <time datetime="${escapeHtml(at)}">${escapeHtml(copy.date(at))}</time></li>`,
         ).join("")}</ol>` : `<p>${t("No workflow events yet.")}</p>`;
         break;
       case "approvals":
@@ -199,7 +199,7 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
             : `<tr><td colspan="${table.headers.length}">${t("No matching records.")}</td></tr>`}</tbody>
           </table></div>` : `<p>${t("No display columns configured.")}</p>`;
         }
-        if (previous || next) body += `<nav aria-label="${t("Record pages")}">${previous}${next}</nav>`;
+        if (previous || next) body += `<nav aria-label="${escapeHtml(copy.web("Record pages"))}">${previous}${next}</nav>`;
         break;
       }
       case "form": {
@@ -222,7 +222,7 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
     return `<section class="panel">${title ? `<h2>${componentData("title", title)}</h2>` : ""}${body}</section>`;
   }).join("");
   const applicantDocuments = !page.preview && page.components.some(({ type }) => type === "upload")
-    ? `<nav aria-label="${t("Documents")}"><a href="${escapeHtml(`${base}/${APPLICANT_DOCUMENTS_PATH}`)}">${t("Applicant documents")}</a></nav>` : "";
+    ? `<nav aria-label="${escapeHtml(copy.web("Documents"))}"><a href="${escapeHtml(`${base}/${APPLICANT_DOCUMENTS_PATH}`)}">${t("Applicant documents")}</a></nav>` : "";
   return `<header><p>${escapeHtml(page.name)}${page.preview ? ` · ${t("Preview")}` : ""}</p><h1>${pageData("title", page.title)}</h1>
     ${reportHref ? `<p><a href="${escapeHtml(reportHref)}">${t("Incomplete payments")}</a></p>` : ""}
     ${page.description ? `<p>${pageData("description", page.description)}</p>` : ""}${applicantDocuments}</header>${components}`;
@@ -262,7 +262,9 @@ function renderFieldControl(field: NeoFieldDefinition, labels: Map<string, strin
   return `<label>${label}<input type="${type}"${required}></label>`;
 }
 
-export function programmeHtmlResponse(status: number, body: string, title = "Programme", copy = publicRegistrationCopy()): WebResponse {
+export function programmeHtmlResponse(status: number, body: string, title: string | ReturnType<NeoWebCopy["localized"]> = "Programme",
+  copy = workspaceWebCopy()): WebResponse {
+  const titleMessage = typeof title === "string" ? { value: title, englishFallback: false } : title;
   const hasConfirmationToken = body.includes('name="token"');
   return {
     compress: status === 200 && !hasConfirmationToken,
@@ -276,7 +278,7 @@ export function programmeHtmlResponse(status: number, body: string, title = "Pro
       "X-Robots-Tag": "noindex",
     },
     body: `<!doctype html><html lang="${escapeHtml(copy.locale)}" dir="${copy.direction}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>${escapeHtml(title)} · Neo</title><style>
+      <title${englishFallbackAttributes(titleMessage)}>${escapeHtml(titleMessage.value)} · Neo</title><style>
       *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:1rem/1.55 system-ui,sans-serif}
       main{max-inline-size:72rem;margin-inline:auto;min-inline-size:0;overflow-wrap:anywhere;padding:clamp(1rem,4vw,3rem)}header{margin-bottom:1.5rem}header>p:first-child{color:#49626e;margin:0}
       h1,h2,p,dl{margin:.25rem 0 1rem}h1{font-size:clamp(1.85rem,4vw,2.75rem);line-height:1.15}h2{font-size:1.22rem}
@@ -291,7 +293,7 @@ export function programmeHtmlResponse(status: number, body: string, title = "Pro
       label{display:block;margin:.35rem 0}input:not([type=checkbox]),select,textarea{display:block;max-width:100%;padding:.5rem;border:1px solid #a9bbc4;border-radius:.3rem;font:inherit}
       .application-description{width:min(100%,42rem)}.application-description textarea{width:100%}details{margin-top:1rem}pre{overflow:auto}
       button{padding:.55rem .9rem;background:#006a62;color:white;border:0;border-radius:.3rem;font:inherit}
-      </style><main>${copy.disclosure ? `<p>${escapeHtml(copy.disclosure)}</p>` : ""}${body}</main></html>`,
+      </style><main>${renderNeoCopyNotice(copy)}${body}</main></html>`,
   };
 }
 
@@ -301,5 +303,20 @@ export function escapeHtml(value: string): string {
 
 
 export function webText(copy: NeoWebCopy) {
-  return (...args: Parameters<NeoWebCopy["web"]>) => escapeHtml(copy.web(...args));
+  return (label: string, values: Record<string, string> = {}) => {
+    const message = copy.localized(`web.${label}`, label);
+    const text = escapeHtml(interpolateRegistrationCopy(message.value, values));
+    return message.englishFallback ? `<span${englishFallbackAttributes(message)}>${text}</span>` : text;
+  };
+}
+
+export function englishFallbackAttributes(message: { englishFallback: boolean }) {
+  return message.englishFallback ? ' lang="en" dir="ltr"' : "";
+}
+
+export function renderNeoCopyNotice(copy: NeoWebCopy) {
+  if (!copy.notices.length) return "";
+  return `<p>${copy.notices.map(({ value, lang }) =>
+    lang ? `<span lang="${escapeHtml(lang)}" dir="ltr">${escapeHtml(value)}</span>` : escapeHtml(value),
+  ).join(" ")}</p>`;
 }

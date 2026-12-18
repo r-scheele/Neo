@@ -10,7 +10,7 @@ import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import { NeoWorkflowError } from "../neo-core/workflow-store";
 import type { AppDatabase } from "../shared/db";
 import { escapeHtml as escape, neoApplicationDefinitionHref, programmeHtmlResponse, webText, type NeoWebCopy } from "./neo-programme-pages";
-import { publicRegistrationCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
+import { workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
 import type { WebResponse } from "./web";
 
 export async function neoApplicationEditingResponse(db: AppDatabase, secret: string | undefined, input: {
@@ -32,7 +32,7 @@ export async function neoApplicationEditingResponse(db: AppDatabase, secret: str
   const actor = {
     workspaceId: input.workspaceId, definitionId: input.definitionId, actorUserId: session.user.id, sessionId: session.session.id,
   };
-  const loadCopy = async () => publicRegistrationCopy(input.copyConfig, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
+  const loadCopy = async () => workspaceWebCopy(input.copyConfig, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
   try {
     if (input.method === "GET") {
       if (input.report) {
@@ -41,16 +41,16 @@ export async function neoApplicationEditingResponse(db: AppDatabase, secret: str
           const copy = await loadCopy();
           const t = webText(copy);
           return programmeHtmlResponse(200, `<h1>${t("Incomplete payments")}</h1><section class="panel">
-            <a href="${reportHref}?offset=0">${t("View incomplete payments")}</a></section>`, copy.web("Incomplete payments"), copy);
+            <a href="${reportHref}?offset=0">${t("View incomplete payments")}</a></section>`, copy.localized("web.Incomplete payments", "Incomplete payments"), copy);
         }
         const offset = /^\d{1,5}$/.test(input.offset) ? Number(input.offset) : NaN;
         const report = await reportUnpaidRegistrations(db, actor, offset);
         const copy = await loadCopy();
-        return programmeHtmlResponse(200, renderReport(reportHref, report, copy), copy.web("Incomplete payments"), copy);
+        return programmeHtmlResponse(200, renderReport(reportHref, report, copy), copy.localized("web.Incomplete payments", "Incomplete payments"), copy);
       }
       const editor = await loadNeoApplicationEditor(db, actor, input.versionId);
       const copy = await loadCopy();
-      return programmeHtmlResponse(200, renderEditor(base, editor, copy), copy.web("Edit application"), copy);
+      return programmeHtmlResponse(200, renderEditor(base, editor, copy), copy.localized("web.Edit application", "Edit application"), copy);
     }
     if (!html && contentType !== "application/json") return errorReply(415, "Use the editing form or send JSON.");
     if (Buffer.byteLength(input.body) > 8_192) return errorReply(413, "The request is too large.");
@@ -77,9 +77,10 @@ export async function neoApplicationEditingResponse(db: AppDatabase, secret: str
       const result = await previewNeoApplicationEdit(db, actor, { ...edit, offset }, secret);
       if (!html) return json(200, result);
       const copy = await loadCopy();
+      const title = result.kind === "report" ? "Incomplete payments" : "Review application change";
       return programmeHtmlResponse(200, result.kind === "report"
         ? renderReport(reportHref, result, copy)
-        : renderReview(base, edit, result, copy), copy.web(result.kind === "report" ? "Incomplete payments" : "Review application change"), copy);
+        : renderReview(base, edit, result, copy), copy.localized(`web.${title}`, title), copy);
     }
     if (input.step === "publish" && Object.keys(data).length === 4 && Object.hasOwn(data, "token") && Object.hasOwn(data, "action")) {
       const { version } = await confirmNeoApplicationEdit(db, actor, { ...edit, token: data.token, action: data.action }, secret);

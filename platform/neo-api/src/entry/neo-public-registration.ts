@@ -18,6 +18,7 @@ import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import type { UploadStorage } from "../shared/uploads";
 import type { WebResponse } from "./web";
+import { renderNeoCopyNotice } from "./neo-programme-pages";
 import { maskNeoWebCsrf, verifyNeoWebCsrf } from "./neo-web-csrf";
 import { interpolateRegistrationCopy, publicRegistrationCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
 
@@ -50,7 +51,7 @@ export async function neoPublicRegistrationResponse(
   const t: ReturnType<typeof escapedUi> = (...args) => escapedUi(copy)(...args);
   async function setProgrammeLocale(authorizedWorkspaceId: string) {
     const preference = await readNeoWorkspaceLocale(db, authorizedWorkspaceId);
-    copy = publicRegistrationCopy(env.NEO_PUBLIC_REGISTRATION_COPY, preference ?? undefined, request.acceptLanguage);
+    copy = publicRegistrationCopy(env.NEO_PUBLIC_REGISTRATION_COPY, preference ?? undefined, request.acceptLanguage, authorizedWorkspaceId);
   }
   const paymentText = (message: ReturnType<Copy["localized"]>, values: Record<string, string> = {}) => {
     const text = interpolateRegistrationCopy(escapeHtml(message.value), values);
@@ -492,7 +493,7 @@ function page(copy: Copy, status: number, title: string | ReturnType<Copy["local
       a{display:inline-flex;align-items:center;min-block-size:44px;color:#005f55}
       :focus-visible{outline:3px solid #087a69;outline-offset:3px}
       dd{margin-inline-start:1rem}[role=alert]{border-inline-start:.25rem solid #a12622;padding-inline-start:.75rem}
-      </style></head><body><main><h1${titleLanguage}>${titleText}</h1>${copy.disclosure ? `<p>${escapeHtml(copy.disclosure)}</p>` : ""}
+      </style></head><body><main><h1${titleLanguage}>${titleText}</h1>${renderNeoCopyNotice(copy)}
       ${status === 200 ? `<p><small>${t("lowData")}</small></p>` : ""}${content}</main></body></html>`,
   };
 }

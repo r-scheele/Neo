@@ -736,7 +736,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         if (webResponse.compress && request.method === "GET") {
           const vary = [headers?.Vary, "Accept-Encoding", "Sec-Fetch-Site"].filter(Boolean).join(", ");
           const fetchSite = headerValue(request.headers["sec-fetch-site"]);
-          if (fetchSite !== "cross-site" && fetchSite !== "same-site"
+          if ((fetchSite === "same-origin" || fetchSite === "none")
             && Buffer.byteLength(body) >= 512 && acceptsGzip(headerValue(request.headers["accept-encoding"]))) {
             const compressed = await gzipBody(body);
             if (compressed.length < Buffer.byteLength(body)) {

@@ -12,7 +12,7 @@ import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import { createOpenAiJsonPlannerTransport } from "../shared/whatsapp-provider";
 import { escapeHtml, neoApplicationDefinitionHref, programmeHtmlResponse, webText, type NeoWebCopy } from "./neo-programme-pages";
-import { publicRegistrationCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
+import { workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
 import type { WebResponse } from "./web";
 
 const APPLICATION_CREATION_BODY_BYTES = NEO_APPLICATION_DEFINITION_LIMITS.maxBytes + 4_096;
@@ -71,8 +71,8 @@ export async function neoApplicationCreationResponse(
 ): Promise<WebResponse> {
   const contentType = input.contentType?.split(";")[0]?.trim().toLowerCase();
   const html = input.method === "GET" || contentType === "application/x-www-form-urlencoded";
-  const page = (status: number, body: string, title?: string, copy = publicRegistrationCopy()) =>
-    programmeHtmlResponse(status, body, title ? copy.web(title) : copy.web("Programme"), copy);
+  const page = (status: number, body: string, title?: string, copy = workspaceWebCopy()) =>
+    programmeHtmlResponse(status, body, copy.localized(`web.${title ?? "Programme"}`, title ?? "Programme"), copy);
   const errorReply = (status: number, message: string) => html
     ? page(status, `<h1>${escapeHtml(message)}</h1><a href="${status === 401 ? "/seller" : base}">${status === 401 ? "Sign in" : "Back to application creation"}</a>`)
     : reply(status, { message });
@@ -81,7 +81,7 @@ export async function neoApplicationCreationResponse(
   const session = secret ? await sellerSessionContext(db, input.cookie, secret) : undefined;
   if (!session || !secret) return errorReply(401, "Sign in to create an application.");
   const actor = { actorUserId: session.user.id, sessionId: session.session.id, workspaceId: input.workspaceId };
-  const loadCopy = async () => publicRegistrationCopy(env.NEO_PUBLIC_REGISTRATION_COPY, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
+  const loadCopy = async () => workspaceWebCopy(env.NEO_PUBLIC_REGISTRATION_COPY, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
   try {
     if (input.method === "GET" && !input.step) {
       await resolveNeoCoreTenantContext(db, { workspaceId: actor.workspaceId, actorUserId: actor.actorUserId, permission: "programme.manage" });
@@ -157,8 +157,8 @@ function renderDescriptionForm(base: string, copy: NeoWebCopy, description: stri
 
 function renderDescription(base: string, copy: NeoWebCopy, description = "", message = "") {
   const t = webText(copy);
-  return `<header><p>Programmes</p><h1>${t("Create an application")}</h1>
-    <p>Include the number of registrations, the fee and who needs to approve.</p></header>${message}
+  return `<header><p>${t("Programmes")}</p><h1>${t("Create an application")}</h1>
+    <p>${t("Include the number of registrations, the fee and who needs to approve.")}</p></header>${message}
     <section class="panel">${renderDescriptionForm(base, copy, description)}</section>`;
 }
 

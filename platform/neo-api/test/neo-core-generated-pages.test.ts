@@ -5,6 +5,7 @@ import test from "node:test";
 import { createAddress, createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { renderNeoGeneratedPage } from "../src/entry/neo-programme-pages";
+import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
 import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie, revokeHomesMobileSession } from "../src/homes/homes-mobile-auth";
 import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
@@ -20,7 +21,7 @@ import { issueNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/ne
 import { createNeoWorkflowEngine } from "../src/neo-core/workflow-engine";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
-import { assertNeoPageBudget } from "./neo-core-web-budget-fixture";
+import { assertNeoPageBudget, assertNeoWireBudget } from "./neo-core-web-budget-fixture";
 
 async function createTestProgramme(db: AppDatabase, actor: { actorUserId: string; workspaceId: string },
   key: string, definition: NeoApplicationDefinition) {
@@ -252,19 +253,35 @@ test("both programmes render controlled components with session, workspace, role
     assert.equal(staffPage.status, 200);
     assertNeoPageBudget(String(staffPage.body), 22_000, 5_000);
     assert.match(String(staffPage.body), /Abuja Stars/);
+    assert.equal(staffPage.compress, true);
+    await assertNeoWireBudget(createAppServer({ db, env: { ...env, PROCESS_ROLE: "web" } }),
+      `/${staffParts.join("/")}?q=Stars&record=team`, staffCookie!, 5_000, /Abuja Stars/);
     const localised = async () => (await webResponseForRequest(db, { ...env, NEO_PUBLIC_REGISTRATION_COPY: JSON.stringify({
-      messages: { [`data.${workspace.id}.${programme.instanceId}.page.overview.title`]: "Competition <overview>" },
+      locale: "ar-NG", dir: "rtl", timeZone: "Pacific/Honolulu",
+      messages: { "web.Programme reports": "تقارير", [`data.${workspace.id}.${programme.instanceId}.page.overview.title`]: "Competition <overview>" },
     }) }, "GET", `/${staffParts.join("/")}`, undefined, { cookie: staffCookie }))!;
     await db.execute("UPDATE neo_workspaces SET locale = 'ha-NG', timezone = 'America/New_York' WHERE id = $1", [workspace.id]);
     const hausa = await localised();
     assert.equal(hausa.headers?.["Content-Language"], "ha-NG");
     assert.match(String(hausa.body), /Competition &lt;overview&gt;/);
+    assert.match(String(hausa.body), /<html lang="ha-NG" dir="ltr">/);
     assert.match(String(hausa.body), /Rahotannin shiri/);
+    assert.match(String(hausa.body), /<span lang="en" dir="ltr">Search records<\/span>/);
+    assert.match(String(hausa.body), /aria-label="Programme pages"/);
+    assert.doesNotMatch(String(hausa.body), /aria-label="<span|تقارير/);
     const closesAt = "2035-01-01T00:00:00.000Z";
     assert.ok(String(hausa.body).includes(new Intl.DateTimeFormat("ha-NG", {
       dateStyle: "medium", timeStyle: "short", timeZone: "America/New_York",
     }).format(new Date(closesAt))));
-    await db.execute("UPDATE neo_workspaces SET locale = 'zz-ZZ' WHERE id = $1", [workspace.id]);
+    await db.execute("UPDATE neo_workspaces SET timezone = 'Mars/Base' WHERE id = $1", [workspace.id]);
+    const invalidZone = await localised();
+    assert.equal(invalidZone.headers?.["Content-Language"], "ha-NG");
+    assert.match(String(invalidZone.body), /The configured timezone is unavailable/);
+    assert.doesNotMatch(String(invalidZone.body), /The configured language is unavailable/);
+    assert.ok(String(invalidZone.body).includes(new Intl.DateTimeFormat("ha-NG", {
+      dateStyle: "medium", timeStyle: "short", timeZone: "Africa/Lagos",
+    }).format(new Date(closesAt))));
+    await db.execute("UPDATE neo_workspaces SET locale = 'zz-ZZ', timezone = 'Africa/Lagos' WHERE id = $1", [workspace.id]);
     const fallback = await localised();
     assert.equal(fallback.headers?.["Content-Language"], "en-NG");
     assert.match(String(fallback.body), /The configured language is unavailable/);

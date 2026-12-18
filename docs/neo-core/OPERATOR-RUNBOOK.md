@@ -84,25 +84,33 @@ The saved drill verifies synthetic PostgreSQL recovery at the pinned revision. T
 ## Generated web pages on slow connections
 
 Staff programme pages, review pages and reports use the authorised workspace's
-locale and timezone. Registration and status pages first check the applicant's
-supported browser languages and then use the workspace preference. The
-built-in catalogue includes English and draft Hausa. Hausa pages disclose
-that the translations are placeholders. Unsupported workspace or configured
-languages fall back to English with a notice.
+locale and timezone, with direction derived from the locale. Registration and
+status pages first check the applicant's supported browser languages and then
+use the workspace preference. Unsupported languages fall back to English with
+a notice. An invalid timezone falls back to Africa/Lagos with a separate notice.
 
 Use `NEO_PUBLIC_REGISTRATION_COPY` for copy overrides. Its JSON accepts
-`locale`, `timeZone`, `dir` and a `messages` object. Explicit locale and
-timezone values take precedence over preferences. Existing `ui.*`,
-`validation.*`, `status.*` and registration data keys still work. Staff
-interface keys use `web.<English label>`, for example `web.Programme reports`.
-Generated titles can use `data.<workspace ID>.<instance ID>.page.<page key>.title`.
+`locale`, `timeZone`, `dir` and a `messages` object. These three settings
+override preferences on public registration only. To let a workspace's
+applicants receive draft Hausa, add its workspace ID to the
+`draftHausaWorkspaces` array. If the array is absent or the workspace is
+missing from it, the public pages skip draft Hausa even if the requested or
+workspace locale is Hausa. Hausa pages label the draft in Hausa and English.
+
+Existing `ui.*`, `validation.*`, `status.*` and registration data keys still
+work. Staff interface keys use `web.<English label>`, for example
+`web.Programme reports`. Staff pages use those overrides when the public
+copy config has no locale or its locale matches the workspace's. Generated
+titles can use `data.<workspace ID>.<instance ID>.page.<page key>.title`.
 Use the definition ID in place of the instance ID for a programme preview.
 Leave template placeholders such as `{date}` and `{number}` intact. The server
 escapes configured text and formats NGN minor units without rounding away kobo.
 
 Pages work with standard links and forms. Eligible GET responses support
-gzip and all grant- or session-bound pages use `private, no-store`. Pages
-containing publish confirmation tokens are served without gzip. The pages
+gzip for same-origin and direct navigations (`Sec-Fetch-Site: same-origin`
+or `none`). Requests without this header receive plain HTML. Grant- and
+session-bound pages use `private, no-store`. Pages containing publish
+confirmation tokens are served without gzip. The pages
 load no image assets. Browser document uploads use the smaller of the
 configured field limit and 5 MB. Save a draft before uploading. If the
 connection drops, reopen the page to check for the file or retry the same

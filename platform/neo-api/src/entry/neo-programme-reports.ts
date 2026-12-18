@@ -9,9 +9,9 @@ import { cancelNeoMonthlyReport, listNeoReportDeliveries, readNeoReportDelivery,
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
 import { resolveNeoProgrammeSession } from "./neo-programme-session";
-import { escapeHtml, webText, type NeoWebCopy } from "./neo-programme-pages";
+import { englishFallbackAttributes, escapeHtml, renderNeoCopyNotice, webText, type NeoWebCopy } from "./neo-programme-pages";
 import { maskNeoWebCsrf, verifyNeoWebCsrf } from "./neo-web-csrf";
-import { publicRegistrationCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
+import { workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
 import type { WebResponse } from "./web";
 
 const labels: Record<NeoReportMetric, string> = {
@@ -37,7 +37,7 @@ export async function neoProgrammeReportResponse(
   const path = `/${seller ? "seller" : "workspace"}/reports/${encodeURIComponent(workspaceId)}`;
   const csrf = request.secret ? createHmac("sha256", request.secret).update(JSON.stringify(["neo-report", workspaceId, session.sessionId])).digest() : undefined;
   const actor = { actorUserId: session.actorUserId, workspaceId };
-  const loadCopy = async () => publicRegistrationCopy(request.copyConfig, await readNeoWorkspaceLocale(db, workspaceId) ?? undefined);
+  const loadCopy = async () => workspaceWebCopy(request.copyConfig, await readNeoWorkspaceLocale(db, workspaceId) ?? undefined);
   const route = parts[3];
   const format = search.get("format") ?? "html";
   try {
@@ -55,7 +55,7 @@ export async function neoProgrammeReportResponse(
     if (method !== "GET") return failure(405);
     if (route === "schedules" && parts.length === 4) {
       const deliveries = await listNeoReportDeliveries(db, actor);
-      const copy = deliveries.length ? await loadCopy() : publicRegistrationCopy(request.copyConfig);
+      const copy = deliveries.length ? await loadCopy() : workspaceWebCopy();
       const t = webText(copy);
       const rows = deliveries.map(({ schedule_id, month, status, processed_at, programmes, metrics }) => {
         const reportUrl = `${path}/deliveries/${encodeURIComponent(schedule_id)}/${encodeURIComponent(month)}`;
@@ -64,7 +64,7 @@ export async function neoProgrammeReportResponse(
           : status === "pending" && csrf ? `<form class="stop-schedule" action="${path}/schedules" method="post">
             <input type="hidden" name="csrf" value="${maskNeoWebCsrf(csrf)}"><button name="cancel" value="${escapeHtml(schedule_id)}">${t("Stop schedule")}</button></form>` : "";
         return `<tr role="row"><td role="cell">${escapeHtml(copy.month(month))}</td><td role="cell">${escapeHtml(programmes.join(", "))}
-          <small>${escapeHtml(metrics.map((metric) => copy.web(labels[metric])).join(", "))}</small></td><td role="cell">${t(name)}</td>
+          <small>${metrics.map((metric) => t(labels[metric])).join(", ")}</small></td><td role="cell">${t(name)}</td>
           <td role="cell">${escapeHtml(processed_at ? copy.date(processed_at) : "")}</td><td role="cell">${action}</td></tr>`;
       }).join("");
       return html(`<h1>${t("Scheduled reports")}</h1><p><a href="${path}">${t("Back to reports")}</a></p>
@@ -100,7 +100,7 @@ export async function neoProgrammeReportResponse(
     if (report && format !== "html") return await formatResponse(db, actor, report, format, request.pdf);
     const canManage = report ? await mayManageReport(db, actor, report) : false;
     const { options, truncated } = await listNeoReportProgrammes(db, actor);
-    const copy = report || options.length ? await loadCopy() : publicRegistrationCopy(request.copyConfig);
+    const copy = report || options.length ? await loadCopy() : workspaceWebCopy();
     const t = webText(copy);
     return html(`<h1>${t("Programme reports")}</h1><p><a href="${path}/schedules">${t("Scheduled reports")}</a></p>
       <form action="${path}" method="get"><fieldset><legend>${t("Programmes (choose up to ten)")}</legend>
@@ -163,9 +163,9 @@ function insightsHtml(result: Awaited<ReturnType<typeof readNeoProgrammeInsights
   const byId = new Map(facts.map((fact) => [fact.id, fact]));
   return `<h1>${t("Programme insights")}</h1><p><a href="${escapeHtml(`${path}?${query}`)}">${t("Back to programme reports")}</a></p>
     <section><h2>${t("Findings")}</h2><p>${t("Snapshot at {date}", { date: copy.date(result.asOf) })}</p>${explanation.status === "insufficient_evidence"
-      ? `<p>${escapeHtml(explanation.message)}</p>` : renderFacts(explanation.highlights.map((id) => byId.get(id)!))}
+      ? `<p>${t(explanation.message)}</p>` : renderFacts(explanation.highlights.map((id) => byId.get(id)!))}
       ${remaining.length ? `<h3>${t("More findings")}</h3>${renderFacts(remaining)}` : ""}</section>
-    <section><h2>${t("Limits")}</h2><ul>${result.limits.map((limit) => `<li>${escapeHtml(limit)}</li>`).join("")}</ul></section>`;
+    <section><h2>${t("Limits")}</h2><ul>${result.limits.map((limit) => `<li>${t(limit)}</li>`).join("")}</ul></section>`;
 }
 
 function reportHtml(report: NeoProgrammeReport, path: string, search: URLSearchParams, canManage: boolean, copy: NeoWebCopy) {
@@ -178,46 +178,49 @@ function reportHtml(report: NeoProgrammeReport, path: string, search: URLSearchP
   };
   return `<section><h2>${t("Report results")}</h2><p>${t("Snapshot at {date}", { date: copy.date(report.asOf) })}</p>
     <nav><a href="${link("text")}">${t("Text summary")}</a>${canManage ? `<a href="${link("csv")}">${t("Download CSV")}</a>` : ""}</nav>
-    <div class="table" tabindex="0" aria-label="${t("Report data")}"><table role="table"><thead><tr>
+    <div class="table" tabindex="0" aria-label="${escapeHtml(copy.web("Report data"))}"><table role="table"><thead><tr>
     <th scope="col">${t("Month (UTC)")}</th><th scope="col">${t("Programme")}</th><th scope="col">${t("Metric")}</th><th scope="col">${t("Result")}</th></tr></thead>
     <tbody role="rowgroup">${rows.map((row) => {
       const [month, programme, , metric, currency, type, count, gross, refunded, net] = row;
-      const detail = [10, 11, 12, 13, 14].flatMap((index) => row[index] === null ? [] : [`${copy.web(columns[index]!)} ${row[index]}`]);
-      const result = currency && net !== null && gross !== null && refunded !== null
-        ? copy.web("{net} net (gross {gross}, refunded {refunded})", {
-          net: copy.money(net, String(currency)), gross: copy.money(gross, String(currency)), refunded: copy.money(refunded, String(currency)),
-        }) : typeof count === "number" ? copy.number(count) : row[18];
-      if (row[18] && row[18] !== result) detail.push(String(row[18]));
-      return `<tr role="row"><td role="cell">${escapeHtml(month ? `${copy.month(String(month))}${row[17] === "Yes" ? ` (${copy.web("in progress")})` : ""}` : copy.web("Undated"))}</td>
-        <td role="cell">${escapeHtml(String(programme))}</td><td role="cell">${escapeHtml(`${copy.web(String(metric))}${type ? ` · ${type}` : ""}`)}</td>
-        <td role="cell">${escapeHtml(String(result ?? ""))}${detail.length ? `<small>${escapeHtml(detail.join(" · "))}</small>` : ""}</td></tr>`;
+      const detail = [10, 11, 12, 13, 14].flatMap((index) => row[index] === null ? [] : [`${t(columns[index]!)} ${escapeHtml(String(row[index]))}`]);
+      const money = currency && net !== null && gross !== null && refunded !== null ? {
+        net: copy.money(net, String(currency)), gross: copy.money(gross, String(currency)), refunded: copy.money(refunded, String(currency)),
+      } : undefined;
+      const moneyLabel = "{net} net (gross {gross}, refunded {refunded})";
+      const result = money ? t(moneyLabel, money) : typeof count === "number" ? copy.number(count) : t(String(row[18] ?? ""));
+      if (row[18] && (money ? row[18] !== copy.web(moneyLabel, money) : typeof count === "number")) detail.push(t(String(row[18])));
+      return `<tr role="row"><td role="cell">${month ? `${escapeHtml(copy.month(String(month)))}${row[17] === "Yes" ? ` (${t("in progress")})` : ""}` : t("Undated")}</td>
+        <td role="cell">${escapeHtml(String(programme))}</td><td role="cell">${t(String(metric))}${type ? ` · ${escapeHtml(String(type))}` : ""}</td>
+        <td role="cell">${result}${detail.length ? `<small>${detail.join(" · ")}</small>` : ""}</td></tr>`;
     }).join("")}</tbody></table></div>
     ${reportCharts(report, copy)}
-    <ul>${report.notes.map((note) => `<li>${escapeHtml(note)}</li>`).join("")}</ul></section>`;
+    <ul>${report.notes.map((note) => `<li>${t(note)}</li>`).join("")}</ul></section>`;
 }
 
 function reportCharts(report: NeoProgrammeReport, copy: NeoWebCopy): string {
+  const t = webText(copy);
   const chart = (title: string, values: { name: string; value: bigint }[], currency?: string) => {
     if (!values.length) return "";
     const abs = (value: bigint) => value < 0n ? -value : value;
     const max = values.reduce((largest, entry) => abs(entry.value) > largest ? abs(entry.value) : largest, 1n);
-    return `<details open><summary>${escapeHtml(title)}</summary><ul class="chart">${values.map(({ name, value }) =>
+    return `<details open><summary>${title}</summary><ul class="chart">${values.map(({ name, value }) =>
       `<li><span>${escapeHtml(name)} · ${escapeHtml(currency ? copy.money(value, currency) : copy.number(Number(value)))}</span><meter aria-label="${escapeHtml(copy.web("{name} magnitude", { name }))}" min="0" max="1000" value="${abs(value) * 1000n / max}"></meter></li>`,
     ).join("")}</ul></details>`;
   };
   const currencies = new Set(report.rows.flatMap((row) => (row.revenue ?? []).map((money) => money.currency)));
-  const revenue = [...currencies].map((currency) => chart(copy.web("Net payment movement magnitude ({currency})", { currency }), report.rows.flatMap((row) => {
+  const revenue = [...currencies].map((currency) => chart(t("Net payment movement magnitude ({currency})", { currency }), report.rows.flatMap((row) => {
     const money = row.revenue?.find((entry) => entry.currency === currency);
     return money?.netMinor != null ? [{ name: `${row.month ? copy.month(row.month) : copy.web("Undated")} · ${row.programme}`, value: BigInt(money.netMinor) }] : [];
   }), currency)).join("");
-  return chart(copy.web("Approved applications"), report.rows.flatMap((row) => row.completion
+  return chart(t("Approved applications"), report.rows.flatMap((row) => row.completion
     ? [{ name: `${row.month ? copy.month(row.month) : copy.web("Undated")} · ${row.programme}`, value: BigInt(row.completion.approvedApplications) }] : [])) + revenue;
 }
 
 function html(body: string, copy: NeoWebCopy, title = "Programme reports"): WebResponse {
+  const titleMessage = copy.localized(`web.${title}`, title);
   return { status: 200, compress: true, headers: { ...headers, "Content-Language": copy.locale }, contentType: "text/html; charset=utf-8",
     body: `<!doctype html><html lang="${escapeHtml(copy.locale)}" dir="${copy.direction}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>${escapeHtml(copy.web(title))} · Neo</title><style>
+      <title${englishFallbackAttributes(titleMessage)}>${escapeHtml(titleMessage.value)} · Neo</title><style>
       *{box-sizing:border-box}body{overflow-wrap:anywhere;margin:0;background:#f4f6f8;color:#182730;font:1rem/1.5 system-ui,sans-serif}
       main{max-width:78rem;margin:auto;padding:clamp(1rem,4vw,3rem)}a{color:#006a62}h1,h2{line-height:1.15}
       form,section,details{background:white;border:1px solid #dce4e9;border-radius:.75rem;padding:1rem;margin:1rem 0}
@@ -232,7 +235,7 @@ function html(body: string, copy: NeoWebCopy, title = "Programme reports"): WebR
         .table tbody tr{display:grid;grid-template-columns:6.5rem 1fr;gap:.2rem;border-bottom:1px solid #dce4e9;padding:.65rem 0}
         .table td{border:0;padding:0 .25rem;overflow-wrap:anywhere}.table td:nth-child(n+3){grid-column:1/-1}.table td:nth-child(3){font-weight:650}
       }
-      </style><main>${copy.disclosure ? `<p>${escapeHtml(copy.disclosure)}</p>` : ""}${body}</main></html>` };
+      </style><main>${renderNeoCopyNotice(copy)}${body}</main></html>` };
 }
 
 function failure(status: number, message = "Programme report unavailable."): WebResponse {

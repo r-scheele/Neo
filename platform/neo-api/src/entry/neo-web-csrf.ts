@@ -10,7 +10,7 @@ export function maskNeoWebCsrf(proof: Buffer): string {
 export function verifyNeoWebCsrf(proof: Buffer, field: unknown): boolean {
   if (typeof field !== "string" || !/^(?:[A-Za-z0-9_-]{43}|[A-Za-z0-9_-]{86})$/.test(field)) return false;
   const decoded = Buffer.from(field, "base64url");
-  // Forms opened before the rollout still contain the original proof.
+  // Remove unmasked proof support on 2027-02-01, after allowing pre-rollout forms time to expire.
   const supplied = decoded.length === proof.length * 2
     ? decoded.subarray(0, proof.length).map((byte, index) => byte ^ decoded[index + proof.length]!)
     : decoded;

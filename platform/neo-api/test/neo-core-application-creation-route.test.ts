@@ -73,13 +73,20 @@ test("seller application routes use the JSON planner transport and require an ex
     assert.equal(transport.mock.callCount(), 1);
     assert.equal(await db.queryOne("SELECT id FROM neo_application_definitions"), undefined);
 
+    const reviewPage = await webResponseForRequest(db, env, "POST", `/seller/programmes/${workspace.id}/create/preview`,
+      new URLSearchParams({ description }).toString(), { cookie, contentType: "application/x-www-form-urlencoded" });
+    assert.equal(reviewPage?.status, 200);
+    assert.match(String(reviewPage.body), /name="token"/);
+    assert.equal(reviewPage.compress, false);
+    assert.equal(reviewPage.headers?.["Cache-Control"], "private, no-store, no-transform");
+
     const reviewed = { ...result.publish, definition: result.preview.definition };
     assert.equal((await post("publish", { ...reviewed, action: "yes" }))?.status, 409);
     const published = await post("publish", reviewed);
     assert.equal(published?.status, 201);
     assert.equal(JSON.parse(String(published.body)).versionNumber, 1);
     assert.equal((await post("publish", reviewed))?.status, 409);
-    assert.equal(transport.mock.callCount(), 1);
+    assert.equal(transport.mock.callCount(), 2);
   } finally {
     await db.close();
   }
