@@ -1,5 +1,5 @@
-import type { NeoApplicationDefinition } from "../src/neo-core/application-definition";
-import { NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
+import type { NeoApplicationDefinition } from "./application-definition";
+import { NEO_TRAINING_ACADEMY_EXAMPLE } from "./application-examples";
 
 export const educationChecklist = [
   ["academic_transcript", "Academic transcript"],
@@ -48,8 +48,7 @@ export const educationConsultantDefinition: NeoApplicationDefinition = {
   ],
   workflow: NEO_TRAINING_ACADEMY_EXAMPLE.workflow,
   capacity: { maxRecords: 500, recordKey: educationForm.recordKey, participantLimits: [] },
-  // The definition contract requires a payment rule. This fixture exposes no payment component.
-  payments: { currency: "NGN", rules: [{ key: "fixture_fee", label: "Fixture fee", schedule: "one_off", amountMinorUnits: 1 }] },
+  payments: { currency: "NGN", rules: [] },
   capabilities: [
     { key: "web_portal", kind: "web", required: true },
     { key: "uploads", kind: "upload", required: true },
