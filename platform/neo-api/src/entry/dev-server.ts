@@ -604,6 +604,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         const signature = headerValue(request.headers["x-paystack-signature"]);
         try {
           const result = await receiveNeoProgrammePaymentWebhook(db, programmeSandboxPayments, { rawBody, signature });
+          if ("paymentTimeReview" in result && result.paymentTimeReview) {
+            observability.log({ event: "programme.payment_time_review", level: "warn", ...result.paymentTimeReview });
+          }
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate }));
         } catch (error) {
           const status = error instanceof NeoProgrammePaymentError ? error.code === "invalid_signature" ? 401 : 400 : 503;

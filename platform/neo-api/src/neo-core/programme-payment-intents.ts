@@ -5,6 +5,7 @@ import { isCurrency } from "../shared/domain";
 import { createPaystackPaymentProvider, type PaymentAdjustmentWebhookEvent, type PaymentProvider } from "../shared/payments";
 import type { NeoPaymentsDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
+import { parseProgrammeIsoInstant } from "./programme-iso-instant";
 import {
   hasUnlinkedPaymentEvidence, netPaymentForSlot, PROGRAMME_OPEN_PAYMENT_CASES_SQL, PROGRAMME_PAYABLE_STATES,
   PROGRAMME_PAYMENT_EVENT_TOTALS_SQL, PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL, programmePaymentSlots, readPaymentSlotBalances,
@@ -18,6 +19,7 @@ import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 const DAY_MS = 86_400_000;
 const INTENT_LIFETIME_MS = 30 * 60_000;
 const MIN_CHECKOUT_WINDOW_MS = 60_000;
+const PAYSTACK_CLOCK_SKEW_MS = 5 * 60_000;
 const sandboxVerification = new WeakMap<PaymentProvider, (reference: string) => Promise<string>>();
 
 export function createNeoProgrammeSandboxPaystackProvider(secretKey: string): PaymentProvider {
@@ -464,11 +466,12 @@ export async function receiveNeoProgrammePaymentWebhook(db: AppDatabase, provide
     || event.amount <= 0) {
     throw new NeoProgrammePaymentError("invalid_input", "The signed callback lacks payment evidence.");
   }
-  const confirmedAt = signedPaymentTime(event.confirmedAt, now);
+  const { signedAt, issue: paymentTimeIssue } = signedPaymentTime(event.confirmedAt, now);
   const currency = event.currency;
   const amount = event.amount;
   const transactionId = event.providerTransactionId;
   const receivedAt = now.toISOString();
+  const confirmedAt = signedAt && !paymentTimeIssue && signedAt <= receivedAt ? signedAt : receivedAt;
   return await db.transaction(async (tx) => {
     await tx.queryOne("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`neo-programme-capture:${provider.name}:${transactionId}`]);
     const reference = await tx.queryOne<StoredIntent>(
@@ -492,21 +495,28 @@ export async function receiveNeoProgrammePaymentWebhook(db: AppDatabase, provide
     if (!programme || !application || !workspace || !intent) throw new NeoProgrammePaymentError("not_found", "The programme payment is unavailable.");
     const duplicate = await tx.queryOne<{
       intent_id: string; provider_transaction_id: string; amount_minor_units: number; currency: string;
-      confirmed_at: string; disposition: ProgrammePaymentDisposition;
+      confirmed_at: string; signed_confirmed_at: string | null; payment_time_issue: string | null;
+      disposition: ProgrammePaymentDisposition;
     }>(
-      `SELECT intent_id, provider_transaction_id, amount_minor_units, currency, confirmed_at, disposition FROM neo_programme_payment_receipts
-       WHERE provider = $1 AND (provider_transaction_id = $2 OR provider_event_id = $3)`,
-      [provider.name, transactionId, event.eventId],
+      `SELECT intent_id, provider_transaction_id, amount_minor_units, currency, confirmed_at, signed_confirmed_at, payment_time_issue, disposition
+       FROM neo_programme_payment_receipts
+       WHERE provider = $1 AND (provider_transaction_id = $2 OR provider_event_id = $3
+         OR (intent_id = $4 AND payment_time_issue IS NOT NULL))
+       ORDER BY (provider_transaction_id = $2) DESC LIMIT 1`,
+      [provider.name, transactionId, event.eventId, intent.id],
     );
     if (duplicate) {
+      const previousSignedAt = duplicate.signed_confirmed_at ?? (duplicate.payment_time_issue ? null : duplicate.confirmed_at);
       if (duplicate.intent_id !== intent.id || duplicate.provider_transaction_id !== transactionId
-        || duplicate.amount_minor_units !== amount || duplicate.currency !== currency || duplicate.confirmed_at !== confirmedAt) {
+        || duplicate.amount_minor_units !== amount || duplicate.currency !== currency
+        || (previousSignedAt && signedAt && previousSignedAt !== signedAt)) {
         throw new NeoProgrammePaymentError("conflict", "This transaction was recorded with different payment evidence.");
       }
       return { intentId: intent.id, disposition: duplicate.disposition, duplicate: true } as const;
     }
     let disposition: ProgrammePaymentDisposition = "allocated";
-    if (amount !== intent.amount_minor_units || currency !== intent.currency) disposition = "reconcile_amount";
+    if (paymentTimeIssue) disposition = "refund_review";
+    else if (amount !== intent.amount_minor_units || currency !== intent.currency) disposition = "reconcile_amount";
     else if (["expired", "cancelled", "confirmed", "refund_adjusted"].includes(intent.status)
       || confirmedAt < reference.created_at || confirmedAt >= intent.expires_at || programme.status === "archived"
       || workspace.status !== "active" || !PROGRAMME_PAYABLE_STATES.includes(application.status)) disposition = "refund_review";
@@ -529,9 +539,10 @@ export async function receiveNeoProgrammePaymentWebhook(db: AppDatabase, provide
     await tx.execute(
       `INSERT INTO neo_programme_payment_receipts
        (intent_id, workspace_id, instance_id, submission_id, provider, provider_event_id, provider_transaction_id, amount_minor_units,
-        currency, disposition, allocated_event_id, confirmed_at, recorded_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-      [intent.id, ...scope, provider.name, event.eventId, transactionId, amount, currency, disposition, allocationId, confirmedAt, receivedAt],
+        currency, disposition, allocated_event_id, confirmed_at, recorded_at, signed_confirmed_at, payment_time_issue)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+      [intent.id, ...scope, provider.name, event.eventId, transactionId, amount, currency, disposition, allocationId, confirmedAt, receivedAt,
+        signedAt !== confirmedAt ? signedAt : null, paymentTimeIssue],
     );
     for (const refund of earlyRefunds) await settleProgrammeRefund(tx, intent, refund, receivedAt, Boolean(allocationId));
     if (allocationId) {
@@ -546,23 +557,20 @@ export async function receiveNeoProgrammePaymentWebhook(db: AppDatabase, provide
     await recordNeoWorkspaceAuditEvent(tx, {
       workspaceId: intent.workspace_id, actor: { type: "system" }, action: "neo.programme_payment.receipt_recorded",
       subjectType: "neo_programme_payment_intent", subjectId: intent.id,
-      metadata: { submissionId: intent.submission_id, amountMinorUnits: amount, currency, disposition }, now: receivedAt,
+      metadata: { submissionId: intent.submission_id, amountMinorUnits: amount, currency, disposition,
+        ...(paymentTimeIssue ? { paymentTimeIssue } : {}) }, now: receivedAt,
     });
-    return { intentId: intent.id, disposition, duplicate: false } as const;
+    return { intentId: intent.id, disposition, duplicate: false,
+      ...(paymentTimeIssue ? { paymentTimeReview: { reason: paymentTimeIssue, reference: intent.provider_reference } } : {}) } as const;
   });
 }
 
-function signedPaymentTime(value: unknown, receivedAt: Date): string {
-  // Reject unusable evidence before writing anything; a later delivery can retry.
-  if (typeof value === "string"
-    && /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
-    const timestamp = Date.parse(value);
-    const day = new Date(`${value.slice(0, 10)}T00:00:00Z`);
-    if (Number.isFinite(timestamp) && timestamp <= receivedAt.getTime() && day.toISOString().startsWith(value.slice(0, 10))) {
-      return new Date(timestamp).toISOString();
-    }
-  }
-  throw new NeoProgrammePaymentError("invalid_input", "The signed callback has a missing, invalid or future payment time.");
+function signedPaymentTime(value: unknown, receivedAt: Date) {
+  if (value == null || value === "") return { signedAt: null, issue: "missing" } as const;
+  const parsed = parseProgrammeIsoInstant(value, true);
+  if (parsed.error) return { signedAt: null, issue: "invalid" } as const;
+  const signedAt = new Date(parsed.timestamp).toISOString();
+  return { signedAt, issue: parsed.timestamp - receivedAt.getTime() > PAYSTACK_CLOCK_SKEW_MS ? "future" : null } as const;
 }
 
 function signedData(payload: unknown): Record<string, unknown> {

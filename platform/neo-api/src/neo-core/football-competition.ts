@@ -11,6 +11,16 @@ export const ABUJA_FOOTBALL_SLUG = "abuja-football-competition";
 export const FOOTBALL_DASHBOARD_PAGE = "organiser_dashboard";
 const ROSTER_FIELDS = ["team_name", "player_name", "player_age", "player_identifier"];
 
+export const abujaFootballRosterExport = {
+  definitionSlug: ABUJA_FOOTBALL_SLUG,
+  pageKey: FOOTBALL_DASHBOARD_PAGE,
+  path: "roster",
+  label: "Export approved team roster (CSV)",
+  filename: "approved-team-roster.csv",
+  unavailable: "Roster unavailable",
+  download: exportAbujaFootballRoster,
+};
+
 function rosterFields(definition: NeoApplicationDefinition) {
   if (definition.identity.slug !== ABUJA_FOOTBALL_SLUG) return undefined;
   const team = definition.records.find(({ key }) => key === definition.capacity.recordKey);

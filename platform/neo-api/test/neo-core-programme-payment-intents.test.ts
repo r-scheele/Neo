@@ -299,12 +299,6 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
     const correct = signed(retry, 102, 5_000_000);
     await assert.rejects(receiveNeoProgrammePaymentWebhook(db, provider, { ...correct, signature: "wrong" }, receivedAt), /Invalid Paystack webhook signature/);
     await assert.rejects(receiveNeoProgrammePaymentWebhook(db, provider, signed(retry, undefined, 5_000_000), receivedAt), { code: "invalid_input" });
-    for (const unusableTime of [null, "2030-03-09", "2030-02-30T17:31:00Z", "2030-03-09T17:32:01Z"]) {
-      await assert.rejects(
-        receiveNeoProgrammePaymentWebhook(db, provider, signed(retry, 102, 5_000_000, retry.id, unusableTime), receivedAt),
-        { code: "invalid_input" },
-      );
-    }
     assert.deepEqual(await db.queryOne("SELECT COUNT(*) AS count FROM neo_programme_payment_receipts WHERE intent_id = $1", [retry.id]), { count: 0 });
     await assert.rejects(receiveNeoProgrammePaymentWebhook(db, provider, signed(retry, 101, 5_000_000, "other-intent"), receivedAt), { code: "not_found" });
     assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, signed(retry, 101, 6_000_000), receivedAt)).disposition, "reconcile_amount");
@@ -558,6 +552,27 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
       ...programme, workspaceId: local.id, submissionId: submission.id, providerEventKey: "unverified-claim",
       status: "verified", amountMinorUnits: 5_000_000, currency: "NGN",
     }), { code: "forbidden" });
+    const timeCases = [
+      ["2030-03-09T17:31:00Z", "2030-03-09T17:31:00.000Z"],
+      ["2030-03-09T17:31:00.123456789Z", "2030-03-09T17:31:00.123Z"],
+      ["2030-03-09T17:31:00.1+00:00", "2030-03-09T17:31:00.100Z"],
+      ["2030-03-09T17:31:00+0000", "2030-03-09T17:31:00.000Z"],
+      ["2030-03-09 17:31:00+0000", "2030-03-09T17:31:00.000Z"],
+      ["2030-03-09T17:37:00Z", receivedAt.toISOString()],
+    ] as const;
+    for (const [index, [providerTime, expectedTime]] of timeCases.entries()) {
+      const applicant = await createProgrammeSubmission(db, { ...programme, kind: "application" });
+      await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: applicant.id, to: "submitted", now: reserve.now });
+      const intent = await reserveNeoProgrammePayment(db, { ...reserve, submissionId: applicant.id, now: payment.expiresAt });
+      const capture = signed(intent, 200 + index, intent.amountMinorUnits, intent.id, providerTime);
+      const recorded = await receiveNeoProgrammePaymentWebhook(db, provider, capture, receivedAt);
+      assert.equal(recorded.disposition, "allocated", providerTime);
+      assert.deepEqual(await db.queryOne(
+        "SELECT occurred_at FROM neo_programme_payment_events WHERE submission_id = $1", [applicant.id],
+      ), { occurred_at: expectedTime });
+      const replayed = await receiveNeoProgrammePaymentWebhook(db, provider, capture, new Date("2030-03-09T17:38:00Z"));
+      assert.deepEqual(replayed, { ...recorded, duplicate: true });
+    }
   } finally {
     await db.close();
   }

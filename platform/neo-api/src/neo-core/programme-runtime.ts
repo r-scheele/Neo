@@ -15,6 +15,7 @@ import {
 } from "./tenant-isolation";
 import { resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess } from "./public-access";
 import { hasCurrentReviewedNeoDocuments, refreshNeoMissingDocumentReminders } from "./document-collection";
+import { parseProgrammeIsoInstant } from "./programme-iso-instant";
 import { netPaymentForSlot, programmePaymentSlots, readPaymentSlotBalances } from "./programme-payment-balances";
 import { scheduledActionProblem } from "./scheduled-action-rules";
 import { auditUnsupportedNeoScheduleRules, cancelNeoScheduledActions, countOccupiedRegistrations, recordNeoScheduleEvent } from "./scheduled-actions";
@@ -1238,15 +1239,15 @@ function validateProgrammeTimeZone(value: unknown): string {
 }
 
 function validateProgrammeDeadline(value: unknown, timeZone: string): string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
+  const parsed = parseProgrammeIsoInstant(value);
+  if (typeof value !== "string" || parsed.error === "format") {
     throw new NeoProgrammeRuntimeError("invalid_input", "Close timestamp must include UTC or an explicit timezone offset.");
   }
-  const calendarDay = value.slice(0, 10);
-  const day = new Date(`${calendarDay}T00:00:00Z`);
-  if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== calendarDay) {
+  if (parsed.error === "date") {
     throw new NeoProgrammeRuntimeError("invalid_input", "Close timestamp must use a valid calendar date.");
   }
-  const instant = validateNowValue(value, "Close timestamp");
+  if (parsed.error === "time") throw new NeoProgrammeRuntimeError("invalid_input", "Close timestamp must be an ISO date string.");
+  const instant = new Date(parsed.timestamp).toISOString();
   if (value.endsWith("Z")) return instant;
   const format = new Intl.DateTimeFormat("en-GB", {
     timeZone, calendar: "iso8601", numberingSystem: "latn", hourCycle: "h23",
