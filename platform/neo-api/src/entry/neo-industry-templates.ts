@@ -23,7 +23,7 @@ export async function neoIndustryTemplateResponse(db: AppDatabase, secret: strin
     if (Buffer.byteLength(input.body) > 4_096) return reply(413, { message: "The request is too large." });
     const body: unknown = JSON.parse(input.body);
     if (body && typeof body === "object" && !Array.isArray(body)) {
-      if (input.step === "preview" && exactFields(body, ["templateId", "version", "key"])) {
+      if (input.step === "preview" && exactFields(body, ["templateId", "version", "key", "paymentAmounts"])) {
         return reply(200, await previewIndustryTemplate(db, actor, body));
       }
       if (input.step === "confirm" && exactFields(body, ["templateId", "token"])) {

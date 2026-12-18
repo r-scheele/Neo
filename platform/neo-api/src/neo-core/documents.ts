@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
-import { isNeoDocumentKind, legacyStudentNameField, NEO_DOCUMENT_TEMPLATE_VERSION, NeoDocumentError, renderNeoDocument, type NeoDocumentKind, type NeoDocumentLine } from "./document-templates";
+import { isNeoDocumentKind, NEO_DOCUMENT_TEMPLATE_VERSION, NeoDocumentError, renderNeoDocument, type NeoDocumentKind, type NeoDocumentLine } from "./document-templates";
 import type { NeoWorkspacePermission } from "./membership";
 import { getNeoProgrammePaymentPlan } from "./programme-payment-intents";
 import { issueNeoPublicAccessToken, resolveNeoPublicAccessToken } from "./public-access";
@@ -193,8 +193,9 @@ async function programmeBindings(db: AppDatabase, actor: Actor, source: Exclude<
       throw new NeoDocumentError("conflict", "This registration has no unambiguous student ID definition.");
     }
     const idField = identifiers[0]!;
-    const nameKey = record.nameFieldKey ?? legacyStudentNameField(definition.identity.type);
-    const nameField = record.fields.find(({ key, type }) => key === nameKey && type === "text");
+    // Earlier definitions used the record key followed by "_name".
+    const nameKey = record.nameFieldKey ?? `${record.key}_name`;
+    const nameField = record.fields.find(({ key, type, required }) => key === nameKey && type === "text" && required);
     if (!nameField) throw new NeoDocumentError("conflict", "This registration has no student name field.");
     const identity = await db.queryOne<{ student_id: unknown; student_name: unknown }>(
       `SELECT answers_json::jsonb -> $4::text AS student_id, answers_json::jsonb -> $5::text AS student_name

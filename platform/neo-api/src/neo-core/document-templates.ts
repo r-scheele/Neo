@@ -1,5 +1,3 @@
-import type { NeoApplicationDefinition } from "./application-definition";
-
 const TITLES = {
   receipt: "Payment receipt",
   invoice: "Billing invoice",
@@ -23,15 +21,6 @@ export class NeoDocumentError extends Error {
 
 export function isNeoDocumentKind(kind: unknown): kind is NeoDocumentKind {
   return typeof kind === "string" && Object.hasOwn(TITLES, kind);
-}
-
-// Published definitions can predate the explicit record name binding.
-const LEGACY_STUDENT_NAME_FIELDS: Partial<Record<NeoApplicationDefinition["identity"]["type"], string>> = {
-  academy: "student_name",
-};
-
-export function legacyStudentNameField(type: NeoApplicationDefinition["identity"]["type"]): string | undefined {
-  return LEGACY_STUDENT_NAME_FIELDS[type];
 }
 
 export type NeoDocumentLine = readonly [label: string, value: string];

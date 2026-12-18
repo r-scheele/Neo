@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 
 import { createAddress, createMerchant, createUser } from "../src/commerce/commerce";
@@ -28,6 +28,9 @@ test("template and extension contracts reject unknown versions and invalid refer
   assert.throws(() => compileIndustryExtension(educationConsultantDefinition, {
     contractVersion: 1, documentRules: [{ recordKey: "applicant", fieldKey: "unknown", validityDays: 1, retentionDays: 1 }],
   }), /upload question/);
+  assert.throws(() => compileIndustryExtension(educationConsultantDefinition, {
+    contractVersion: 1, roles: [{ key: "reviewer", name: "Document reviewer", permissions: ["document.read"] }],
+  }), /must match the application definition/);
   assert.equal(compileIndustryExtension(educationConsultantDefinition), undefined);
   assert.deepEqual(compileNeoApplicationDraft(educationConsultantDefinition).definition.payments.rules, []);
   assert.throws(() => compileNeoApplicationDraft({
@@ -46,13 +49,29 @@ test("generic application engine cannot import or branch on industry templates",
     return source.split("\n").map((line) => line.trim()).filter((line) =>
       templateTerms.test(line) && !(allowIdentityContract && identityContractLines.has(line)));
   }
-  assert.notEqual(violations('if (definition.identity.type === "academy") throw new Error();').length, 0);
+  const domainModules = new Map([
+    ["application-creation-terms.ts", "Natural-language intake recognises example wording before building a definition."],
+    ["application-examples.ts", "Declarative scenario definitions."],
+    ["education-consultant.ts", "Education intake definition and document policy."],
+    ["football-competition.ts", "Football definition and document policy."],
+    ["group-travel.ts", "Travel definition, roles and document policy."],
+    ["training-academy.ts", "Academy definition and document policy."],
+    ["industry-template-catalogue.ts", "Template package and extension registration."],
+    ["industry-template-onboarding.ts", "Template selection and setup before entering the generic engine."],
+  ]);
+  const root = new URL("../src/neo-core/", import.meta.url);
+  const files = readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isFile() && entry.name.endsWith(".ts"));
+  assert.ok(files.some(({ name }) => name === "document-templates.ts"));
+  for (const [name] of domainModules) assert.ok(files.some((file) => file.name === name), name);
+
+  const seededBranch = '\nif (definition.identity.type === "academy") throw new Error();';
   assert.notEqual(violations('import { travel } from "./group-travel";').length, 0);
-  for (const module of ["application-definition", "application-lifecycle", "programme-runtime", "form-drafts",
-    "form-validation", "workflow-engine", "workflow-store", "generic-records", "document-collection", "document-policy", "documents",
-    "scheduled-action-rules", "scheduled-actions", "programme-payment-intents"]) {
-    const source = readFileSync(new URL(`../src/neo-core/${module}.ts`, import.meta.url), "utf8");
-    assert.deepEqual(violations(source, module === "application-definition"), [], module);
+  for (const { name } of files) {
+    if (domainModules.has(name)) continue;
+    const source = readFileSync(new URL(name, root), "utf8");
+    const allowIdentityContract = name === "application-definition.ts";
+    assert.deepEqual(violations(source, allowIdentityContract), [], name);
+    assert.deepEqual(violations(source + seededBranch, allowIdentityContract), [seededBranch.trim()], name);
   }
 });
 
@@ -104,21 +123,50 @@ test("four industry templates onboard through the authenticated PostgreSQL appli
     assert.equal(response?.headers?.["Cache-Control"], "private, no-store");
     return JSON.parse(String(response?.body));
   };
-  const preview = (templateId: string, key: string, session = cookie) => request(200, {
-    step: "preview", session, body: { templateId, version: 1, key },
+  const paymentAmounts = {
+    "football-competition": [1_250_000],
+    "training-academy": [2_000_000, 3_000_000, 4_000_000],
+    "education-document-collection": [],
+    "group-travel": [700_000, 900_000],
+  } as const;
+  const previewBody = (templateId: keyof typeof paymentAmounts, key: string) => ({
+    templateId, version: 1, key, paymentAmounts: paymentAmounts[templateId],
   });
+  const preview = (templateId: keyof typeof paymentAmounts, key: string, session = cookie) => request(200, {
+    step: "preview", session, body: previewBody(templateId, key),
+  });
+  const previewRows = (workspaceId: string, actorUserId: string) => db.query(
+    "SELECT id FROM platform_pending_confirmations WHERE tenant_id = $1 AND actor_id = $2 AND domain = 'neo-industry-template' ORDER BY id",
+    [workspaceId, actorUserId],
+  );
 
   await request(401, { session: "" });
   await request(403, { session: alternateCookie, workspaceId: foreign.id });
+  await t.test("preview denies a foreign workspace without recording a confirmation", async () => {
+    await request(403, { step: "preview", workspaceId: foreign.id, session: alternateCookie, body: previewBody("football-competition", "foreign") });
+    assert.deepEqual(await previewRows(foreign.id, alternate.user.id), []);
+  });
   const catalogue = await request(200);
   assert.deepEqual(catalogue, industryTemplateCatalogue());
   for (const id of ["solar-aftercare", "unknown"]) {
-    await request(404, { step: "preview", body: { templateId: id, version: 1, key: "unavailable" } });
+    await request(404, { step: "preview", body: { ...previewBody("football-competition", "unavailable"), templateId: id } });
   }
-  await request(404, { step: "preview", body: { templateId: "football-competition", version: 2, key: "wrong-version" } });
-  await request(400, { step: "preview", body: { templateId: "football-competition", version: 1, key: "invalid/key" } });
-  await request(400, { step: "preview", body: { templateId: "football-competition", version: 1, key: "spoof", workspaceId: foreign.id } });
+  await request(404, { step: "preview", body: { ...previewBody("football-competition", "wrong-version"), version: 2 } });
+  await request(400, { step: "preview", body: previewBody("football-competition", "invalid/key") });
+  await request(400, { step: "preview", body: { ...previewBody("football-competition", "spoof"), workspaceId: foreign.id } });
   await request(415, { step: "preview", contentType: "text/plain", body: {} });
+
+  for (const amounts of [undefined, [], [0], [-1], [12.5], [1_000_000_000_000], [1, 2]]) {
+    await request(400, { step: "preview", body: { ...previewBody("football-competition", "invalid-price"), paymentAmounts: amounts } });
+  }
+  await request(400, { step: "preview", body: { ...previewBody("education-document-collection", "unexpected-fee"), paymentAmounts: [1] } });
+
+  const stale = await preview("training-academy", "stale");
+  await db.execute(`UPDATE platform_pending_confirmations
+    SET canonical_payload_json = jsonb_set(canonical_payload_json::jsonb, '{packageDigest}', to_jsonb($2::text))::text
+    WHERE tenant_id = $1 AND domain = 'neo-industry-template' AND status = 'awaiting_confirmation'`, [workspace.id, "0".repeat(64)]);
+  assert.equal((await request(409, { step: "confirm", body: stale.confirm })).message, "The template changed. Review it again.");
+  assert.equal(await db.queryOne("SELECT id FROM neo_application_definitions"), undefined);
 
   const expired = await preview("football-competition", "expired");
   await db.execute("UPDATE platform_pending_confirmations SET expires_at = $1 WHERE tenant_id = $2 AND domain = 'neo-industry-template'",
@@ -144,6 +192,11 @@ test("four industry templates onboard through the authenticated PostgreSQL appli
   const suspended = await preview("training-academy", "suspended", alternateCookie);
   await suspendNeoWorkspaceMember(db, { ...scope, memberId: member.id });
   await request(403, { step: "confirm", body: suspended.confirm, session: alternateCookie });
+  await t.test("preview denies a suspended member without recording a confirmation", async () => {
+    const before = await previewRows(workspace.id, alternate.user.id);
+    await request(403, { step: "preview", session: alternateCookie, body: previewBody("training-academy", "suspended-new") });
+    assert.deepEqual(await previewRows(workspace.id, alternate.user.id), before);
+  });
 
   const cases = [
     ["football-competition", "league", "Abuja Football Competition", "team_registration", 32, 1],
@@ -158,6 +211,15 @@ test("four industry templates onboard through the authenticated PostgreSQL appli
       assert.equal(review.preview.programmeStatus, "draft");
       assert.ok(review.preview.onboarding.length);
       assert.equal(review.preview.extension.contractVersion, 1);
+      const reviewedFees = review.preview.definition.payments.rules.flatMap(
+        (rule: { amountMinorUnits: number; instalments?: { amountMinorUnits: number }[] }) =>
+          (rule.instalments ?? [rule]).map(({ amountMinorUnits }) => amountMinorUnits),
+      );
+      assert.deepEqual(reviewedFees, paymentAmounts[id]);
+      if (id === "football-competition" || id === "training-academy") {
+        assert.equal(review.preview.definition.capacity.maxAmountMinorUnits,
+          capacity * paymentAmounts[id].reduce<number>((total, amount) => total + amount, 0));
+      }
       const created = await request(201, { step: "confirm", body: review.confirm });
       const instance = await getProgrammeInstance(db, { ...scope, instanceId: created.instanceId });
       assert.deepEqual([instance.key, instance.name, instance.status, instance.effectiveMaxApplications], [key, name, "draft", capacity]);

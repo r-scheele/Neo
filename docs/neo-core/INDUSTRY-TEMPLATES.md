@@ -12,15 +12,21 @@ Use the existing seller session and send JSON to
 `/seller/programmes/{workspaceId}/templates`.
 
 1. **Choose.** GET the catalogue. Use the ID and version of a template marked
-   `validated`.
+   `validated`. Its currency and ordered payment items describe which amounts to
+   enter.
 2. **Review.** POST to `/preview` with `templateId`, `version` and a new lowercase
-   application key in `key`. Use the response to review wording, form questions,
-   capacity, fees, approval steps, any role and document policy setup, and the
+   application key in `key`. Supply `paymentAmounts` as positive integer minor
+   units in the listed item order, with one amount for each fee or instalment.
+   Use an empty array for education document collection. The seller sets all
+   amounts. Use the response to review wording, form questions, capacity, payment
+   terms, approval steps, any role and document policy setup, and the
    template's onboarding steps. Review writes only a pending confirmation.
 3. **Confirm.** POST the returned `confirm` object to `/confirm` before it expires.
    It contains `templateId` and a single-use token bound to the reviewed package,
    application key, actor, session and workspace. A new preview replaces the
-   session's previous pending review.
+   session's previous pending review. A completed confirmation returns a conflict
+   on replay. If its response was lost, find the draft programme in that workspace
+   by the key you entered during review.
 4. **Prepare registration.** The response includes the application definition,
    published version and draft programme IDs. Complete the steps below before
    opening the programme using the existing lifecycle.
@@ -62,7 +68,10 @@ support before accepting it. Confirmation reviews bind to the compiled definitio
 digest and full package, including extension settings. Published definitions keep
 their own immutable version and do not depend on later catalogue revisions.
 The generic engine works on the application definition and existing shared
-capabilities. The catalogue composes extensions outside the engine.
+capabilities. The catalogue composes extensions outside the engine. Student ID
+generation uses the definition's name field. Earlier definitions without that
+binding can still use a required text field named after the record key with a
+`_name` suffix. This convention applies across application types.
 
 ## Planned templates
 

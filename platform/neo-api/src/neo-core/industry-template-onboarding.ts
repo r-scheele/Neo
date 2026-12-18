@@ -5,6 +5,7 @@ import {
   claimDomainConfirmation, completeDomainConfirmation, createDomainConfirmation,
   defineDomainConfirmationRegistration, DOMAIN_CONFIRMATION_REGISTRATION_VERSION,
 } from "../shared/platform/domain-confirmation";
+import { compileNeoApplicationDraft } from "./application-definition";
 import { createNeoApplicationDraft, publishNeoApplicationDefinition } from "./application-lifecycle";
 import { sealNeoDocumentPolicy } from "./document-collection";
 import { INDUSTRY_TEMPLATE_CONTRACT_VERSION, industryTemplateCatalogue, resolveIndustryTemplate } from "./industry-template-catalogue";
@@ -14,7 +15,7 @@ import { resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { insertNeoCoreAuditLog } from "./workspace-audit";
 
 type Actor = { workspaceId: string; actorUserId: string; sessionId: string };
-type Facts = { key: string; version: number; packageDigest: string };
+type Facts = { key: string; version: number; packageDigest: string; paymentAmounts: number[] };
 type ResolvedTemplate = NonNullable<ReturnType<typeof resolveIndustryTemplate>>;
 
 export class IndustryTemplateError extends Error {
@@ -31,9 +32,9 @@ const registration = defineDomainConfirmationRegistration<"neo-industry-template
   actionContractVersion: "neo-industry-template-onboarding-v1",
   codecs: {
     instantiate: {
-      payloadSchemaVersion: "neo-industry-template-review-v1",
-      validate({ key, version, packageDigest }) {
-        if (!validKey(key) || !validVersion(version) || !/^[a-f0-9]{64}$/.test(packageDigest)) {
+      payloadSchemaVersion: "neo-industry-template-review-v2",
+      validate({ key, version, packageDigest, paymentAmounts }) {
+        if (!validKey(key) || !validVersion(version) || !/^[a-f0-9]{64}$/.test(packageDigest) || !validPaymentAmounts(paymentAmounts)) {
           throw new IndustryTemplateError("invalid_input", "Invalid template review.");
         }
       },
@@ -47,23 +48,29 @@ export async function listIndustryTemplates(db: AppDatabase, actor: Actor) {
 }
 
 export async function previewIndustryTemplate(
-  db: AppDatabase, actor: Actor, { templateId, version, key }: { templateId: unknown; version: unknown; key: unknown },
+  db: AppDatabase, actor: Actor, { templateId, version, key, paymentAmounts }: {
+    templateId: unknown; version: unknown; key: unknown; paymentAmounts: unknown;
+  },
 ) {
   const workspace = await onboardingWorkspace(db, actor);
   if (!validKey(templateId) || !validVersion(version) || !validKey(key)) {
     throw new IndustryTemplateError("invalid_input", "Choose a template ID, version and lowercase application key.");
   }
   const template = requireTemplate(templateId, version);
+  if (!validPaymentAmounts(paymentAmounts)) {
+    throw new IndustryTemplateError("invalid_input", "Enter the payment amounts in minor units for this template.");
+  }
+  const compiled = configurePayments(template, paymentAmounts);
   const preview = {
     contractVersion: INDUSTRY_TEMPLATE_CONTRACT_VERSION, templateId, version, key, name: template.name,
-    description: template.description, onboarding: template.onboarding, definition: template.compiled.definition,
+    description: template.description, onboarding: template.onboarding, definition: compiled.definition,
     extension: template.extension, programmeStatus: "draft" as const,
   };
   const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
   const { token } = await createDomainConfirmation(db, registration, {
     tenantId: workspace.workspaceId, actorId: workspace.actorUserId, sessionId: actor.sessionId,
     actionType: "instantiate", subjectType: "neo_industry_template", subjectId: templateId,
-    payload: { key, version, packageDigest: packageDigest(template) },
+    payload: { key, version, paymentAmounts, packageDigest: packageDigest(template, compiled.digestSha256) },
     displayedSummary: `Publish ${template.name} (template version ${version}) and create draft programme ${key}.`,
     expiresAt, idempotencyKey: randomUUID(),
   });
@@ -83,12 +90,13 @@ export async function instantiateIndustryTemplate(
       token, subjectId: templateId, confirmationEventId: randomUUID(),
     });
     const template = requireTemplate(templateId, confirmation.payload.version);
-    if (packageDigest(template) !== confirmation.payload.packageDigest) {
+    const { key, version, paymentAmounts } = confirmation.payload;
+    const compiled = configurePayments(template, paymentAmounts);
+    if (packageDigest(template, compiled.digestSha256) !== confirmation.payload.packageDigest) {
       throw new IndustryTemplateError("stale_preview", "The template changed. Review it again.");
     }
 
-    const { key, version } = confirmation.payload;
-    const { compiled, name, extension } = template;
+    const { name, extension } = template;
     const draft = await createNeoApplicationDraft(tx, { ...scope, key, name, definition: compiled.definition });
     if (extension?.roles.length) {
       const roles = await listNeoProgrammeRoles(tx, scope);
@@ -130,10 +138,45 @@ function requireTemplate(templateId: string, version: number) {
   return template;
 }
 
-function packageDigest({ compiled, ...template }: ResolvedTemplate) {
+function packageDigest({ compiled, ...template }: ResolvedTemplate, definitionDigest: string) {
   return createHash("sha256").update(JSON.stringify([
-    INDUSTRY_TEMPLATE_CONTRACT_VERSION, compiled.digestSha256, template,
+    INDUSTRY_TEMPLATE_CONTRACT_VERSION, compiled.digestSha256, definitionDigest, template,
   ])).digest("hex");
+}
+
+
+const MAX_PAYMENT_MINOR_UNITS = 1_000_000_000_000;
+
+function validPaymentAmounts(value: unknown): value is number[] {
+  return Array.isArray(value) && value.length <= 400 && value.every((amount) =>
+    Number.isSafeInteger(amount) && amount > 0 && amount <= MAX_PAYMENT_MINOR_UNITS);
+}
+
+function configurePayments(template: ResolvedTemplate, amounts: readonly number[]) {
+  const definition = structuredClone(template.compiled.definition);
+  const { capacity, payments } = definition;
+  const required = payments.rules.reduce((count, rule) => count + (rule.instalments?.length ?? 1), 0);
+  if (amounts.length !== required) {
+    throw new IndustryTemplateError("invalid_input", "Enter one amount for each listed payment item.");
+  }
+
+  let next = 0;
+  let total = 0;
+  for (const rule of payments.rules) {
+    if (rule.instalments) {
+      for (const item of rule.instalments) item.amountMinorUnits = amounts[next++]!;
+      rule.amountMinorUnits = rule.instalments.reduce((sum, item) => sum + item.amountMinorUnits, 0);
+    } else {
+      rule.amountMinorUnits = amounts[next++]!;
+    }
+    total += rule.amountMinorUnits;
+  }
+  if (capacity.maxAmountMinorUnits !== undefined) capacity.maxAmountMinorUnits = total * capacity.maxRecords;
+  if (payments.rules.some(({ amountMinorUnits }) => amountMinorUnits > MAX_PAYMENT_MINOR_UNITS)
+    || (capacity.maxAmountMinorUnits ?? 0) > MAX_PAYMENT_MINOR_UNITS) {
+    throw new IndustryTemplateError("invalid_input", "The payment amounts exceed the supported limit.");
+  }
+  return compileNeoApplicationDraft(definition);
 }
 
 function validKey(value: unknown): value is string {

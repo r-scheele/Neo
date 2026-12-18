@@ -27,6 +27,8 @@ type Template = Listing & {
 };
 
 const football = abujaFootballCompetitionDefinition();
+football.identity.description = "Abuja team registration. Register 18 players and provide an eligibility letter for organiser review.";
+football.forms[0]!.description = football.identity.description;
 const academy = trainingAcademyTemplateDefinition();
 const validated: readonly Template[] = [
   {
@@ -79,7 +81,12 @@ export function industryTemplateCatalogue() {
   return {
     contractVersion: INDUSTRY_TEMPLATE_CONTRACT_VERSION,
     templates: [
-      ...validated.map(({ id, version, name, description }) => ({ id, version, name, description, status: "validated" as const })),
+      ...validated.map(({ id, version, name, description, definition: { payments } }) => ({
+        id, version, name, description, status: "validated" as const,
+        currency: payments.currency,
+        paymentItems: [...payments.rules].sort((left, right) => left.key < right.key ? -1 : left.key > right.key ? 1 : 0).flatMap((rule) =>
+          (rule.instalments ?? [rule]).map(({ key, label }) => ({ ruleKey: rule.key, key, label }))),
+      })),
       ...planned.map((listing) => ({ ...listing, status: "planned" as const })),
     ],
   };
