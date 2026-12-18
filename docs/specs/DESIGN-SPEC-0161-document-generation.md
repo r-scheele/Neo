@@ -8,7 +8,7 @@ The document service issues printable HTML from existing programme registrations
 | Payment statement | Published programme instalments and #149 payment balances, with unlinked ledger entries rejected |
 | Billing invoice | Immutable #166 invoice and matching verified billing receipt in the same workspace |
 | Confirmation, approval letter and certificate | Approved programme application and its decision date |
-| Student ID | Approved academy application with its stored student name and the value of the single identifier field in the published record definition. The issuance serial is printed as the document number |
+| Student ID | Approved programme application with a stored name and identifier. The published record must bind a text field as its name and define exactly one identifier field. Older academy definitions without a name binding fall back to `student_name`. The issuance serial is printed as the document number |
 | Completion checklist | Approved application and its validated published form |
 
 A generated document has one serial for its workspace, kind and source. A database sequence supplies unique numbers and may leave gaps after a rollback. Each version captures the exact HTML, digest, template version, actor and generation time. A regeneration names the current revision and adds a new immutable version with the same serial. A retry of the same operation returns the original version. A stale regeneration or a reused key with different revision intent fails. Generation and its workspace audit event commit together.
