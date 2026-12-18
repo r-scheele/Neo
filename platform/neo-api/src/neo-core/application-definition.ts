@@ -212,6 +212,9 @@ function compileDefinition(input: unknown, strictDraft: boolean): CompiledNeoApp
     throw new NeoApplicationDefinitionError("dead_reference", "$.workflow.approvals", "Payment before approval requires a programme payment rule.");
   }
   const capabilities = sortByKey(root.capabilities === undefined ? [] : parseCapabilities(root.capabilities));
+  if (!payments.rules.length && capabilities.some(({ kind }) => kind === "payment")) {
+    throw new NeoApplicationDefinitionError("dead_reference", "$.payments.rules", "A payment capability requires a programme payment rule.");
+  }
   const capabilityKeys = new Set(capabilities.map((capability) => capability.key));
   const formMap = new Map(forms.map((form) => [form.key, form]));
   const capabilityKinds = new Map(capabilities.map((capability) => [capability.key, capability.kind]));
@@ -748,7 +751,7 @@ function parseCapacity(value: unknown, recordMap: Map<string, NeoRecordDefinitio
 function parsePayments(value: unknown): NeoPaymentsDefinition {
   const payments = expectRecord(value, "$.payments", new Set(["currency", "rules"]));
   const currency = text(payments.currency, "$.payments.currency", 3, 3, /^[A-Z]{3}$/);
-  const ruleValues = array(payments.rules, "$.payments.rules", 1, 20);
+  const ruleValues = array(payments.rules, "$.payments.rules", 0, 20);
   const ruleKeys = new Set<string>();
   const rules = ruleValues.map((item, index) => {
     const path = `$.payments.rules[${index}]`;
@@ -1087,7 +1090,7 @@ function sortByKey<T extends { key: string }>(values: T[]): T[] {
   return [...values].sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
 }
 
-function canonicalJsonString(value: unknown): string {
+export function canonicalJsonString(value: unknown): string {
   if (value === null) return "null";
   if (typeof value === "boolean" || typeof value === "number") return JSON.stringify(value);
   if (typeof value === "string") return JSON.stringify(value);
