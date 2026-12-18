@@ -305,10 +305,10 @@ test("generated documents on PostgreSQL", async (t) => {
       const secondDownload = await requestDocument(actor.workspaceId, secondId.versionId, { cookie: owner.cookie });
       assert.equal(firstDownload?.status, 200);
       assert.equal(secondDownload?.status, 200);
-      assert.match(String(firstDownload.body), /<dt>Student name<\/dt><dd>Nora David<\/dd><dt>Student ID<\/dt><dd>NEO-ACAD-001001<\/dd>/);
-      assert.match(String(secondDownload.body), /<dt>Student name<\/dt><dd>Osas Alex<\/dd><dt>Student ID<\/dt><dd>NEO-ACAD-001002<\/dd>/);
+      assert.match(String(firstDownload.body), /<dt>Student name<\/dt><dd>Nora David<\/dd><dt>Student ID<\/dt><dd>NEO-ACAD-000001<\/dd>/);
+      assert.match(String(secondDownload.body), /<dt>Student name<\/dt><dd>Osas Alex<\/dd><dt>Student ID<\/dt><dd>NEO-ACAD-000002<\/dd>/);
       assert.ok(String(firstDownload.body).includes(`<dt>Document number</dt><dd>${id.serial}</dd>`));
-      assert.doesNotMatch(String(firstDownload.body), /2348016100004|NEO-ACAD-001002|Private previous name/);
+      assert.doesNotMatch(String(firstDownload.body), /2348016100004|NEO-ACAD-000002|NEO-ACAD-001001|Private previous name/);
       if (process.env.NEO_TEST_DOCUMENT_EVIDENCE_FILE) {
         await writeFile(process.env.NEO_TEST_DOCUMENT_EVIDENCE_FILE, String(firstDownload.body));
       }

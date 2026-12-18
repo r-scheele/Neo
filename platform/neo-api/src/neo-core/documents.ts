@@ -189,12 +189,12 @@ async function programmeBindings(db: AppDatabase, actor: Actor, source: Exclude<
   if (!record) unavailable();
   if (source.kind === "student_id") {
     const identifiers = record.fields.filter(({ type }) => type === "identifier");
-    if (definition.identity.type !== "academy" || identifiers.length !== 1) {
+    if (identifiers.length !== 1) {
       throw new NeoDocumentError("conflict", "This registration has no unambiguous student ID definition.");
     }
     const idField = identifiers[0]!;
     // Published academy versions predating name bindings used the original student_name key.
-    const nameKey = record.nameFieldKey ?? "student_name";
+    const nameKey = record.nameFieldKey ?? (definition.identity.type === "academy" ? "student_name" : undefined);
     const nameField = record.fields.find(({ key, type }) => key === nameKey && type === "text");
     if (!nameField) throw new NeoDocumentError("conflict", "This registration has no student name field.");
     const identity = await db.queryOne<{ student_id: unknown; student_name: unknown }>(
