@@ -1,4 +1,6 @@
 import type { AppDatabase } from "../shared/db";
+import type { RuntimeEnv } from "../shared/env";
+import { createOpenAiJsonPlannerTransport } from "../shared/whatsapp-provider";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { PROGRAMME_OPEN_PAYMENT_CASES_SQL, PROGRAMME_PAYABLE_STATES, PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL } from "./programme-payment-balances";
 import { programmeCheckoutNeedsReviewSql, programmePaymentSlots } from "./programme-payment-intents";
@@ -25,6 +27,36 @@ export type NeoInsightSelector = (
 ) => Promise<unknown>;
 
 const WEEK_MS = 7 * 86_400_000;
+const MAX_HIGHLIGHTS = 5;
+const SELECT_TIMEOUT_MS = 1500;
+
+export function createNeoInsightSelectorFromEnv(env: RuntimeEnv): NeoInsightSelector | undefined {
+  if (env.AI_DRAFT_PROVIDER === "disabled") return undefined;
+  if (env.MOCK_AI_PROVIDER) {
+    return async (facts) => [...facts]
+      .sort((a, b) => Number(b.confidence === "recorded") - Number(a.confidence === "recorded"))
+      .slice(0, MAX_HIGHLIGHTS).map(({ id }) => id);
+  }
+
+  const apiKey = env.OPENAI_API_KEY ?? env.AI_DRAFT_API_KEY ?? env.DEEPSEEK_API_KEY;
+  if (!apiKey) return undefined;
+  const transport = createOpenAiJsonPlannerTransport({
+    apiKey, model: env.AI_DRAFT_MODEL, baseUrl: env.AI_DRAFT_BASE_URL,
+    maximumAttempts: 1, requestTimeoutMs: SELECT_TIMEOUT_MS,
+  });
+  return async (facts, signal) => {
+    const { proposedOutput } = await transport.generate((model) => ({
+      model,
+      input: [
+        { role: "system", content: `Select up to ${MAX_HIGHLIGHTS} highlights from these computed facts. Return only a JSON object with a highlightIds array containing distinct IDs from the input, in order of importance. Do not provide any prose or additional keys.` },
+        { role: "user", content: JSON.stringify(facts) },
+      ],
+      max_output_tokens: 128,
+      text: { format: { type: "json_object" } },
+    }), signal);
+    return Object.keys(proposedOutput).length === 1 ? proposedOutput.highlightIds : undefined;
+  };
+}
 
 function counted(count: number, singular: string, plural = `${singular}s`) {
   return `${count} ${count === 1 ? singular : plural}`;
@@ -245,7 +277,7 @@ function comparisonFacts(months: NeoProgrammeReport["months"], rows: ReportRows,
 
 async function explain(facts: Fact[], select?: NeoInsightSelector) {
   if (!facts.length) return { status: "insufficient_evidence" as const, message: "There is not enough evidence to explain an insight for this selection.", highlights: [] };
-  const highlights = facts.slice(0, 5).map(({ id }) => id);
+  const highlights = facts.slice(0, MAX_HIGHLIGHTS).map(({ id }) => id);
   if (select) {
     const candidates = facts.slice(0, 30).map(({ id, kind, confidence, sourceCount }) => ({ id, kind, confidence, sourceCount }));
     const allowed = new Set(candidates.map(({ id }) => id));
@@ -254,9 +286,9 @@ async function explain(facts: Fact[], select?: NeoInsightSelector) {
     try {
       const selection = await Promise.race([
         select(candidates, controller.signal),
-        new Promise<undefined>((resolve) => { timer = setTimeout(() => { controller.abort(); resolve(undefined); }, 1500); }),
+        new Promise<undefined>((resolve) => { timer = setTimeout(() => { controller.abort(); resolve(undefined); }, SELECT_TIMEOUT_MS); }),
       ]);
-      if (Array.isArray(selection) && selection.length > 0 && selection.length <= 5) {
+      if (Array.isArray(selection) && selection.length > 0 && selection.length <= MAX_HIGHLIGHTS) {
         const references: unknown[] = Array.from(selection);
         if (references.every((id): id is string => typeof id === "string" && allowed.has(id))
           && new Set(references).size === references.length) {

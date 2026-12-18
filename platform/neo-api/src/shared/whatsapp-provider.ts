@@ -197,7 +197,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
     throw new Error("OpenAI conversation planner maximum attempts must be an integer from 1 to 3.");
   }
 
-  const generate = async (buildPayload: (model: string) => unknown) => {
+  const generate = async (buildPayload: (model: string) => unknown, signal?: AbortSignal) => {
     for (let attempt = 0; attempt < maximumAttempts; attempt += 1) {
       const response = await fetchWithTimeout(
         `${baseUrl}/responses`,
@@ -208,6 +208,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
             "content-type": "application/json",
           },
           body: JSON.stringify(buildPayload(model)),
+          signal,
         },
         requestTimeoutMs,
       );
@@ -828,7 +829,8 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: numbe
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
+    return await fetch(url, { ...init, signal });
   } finally {
     clearTimeout(timeout);
   }

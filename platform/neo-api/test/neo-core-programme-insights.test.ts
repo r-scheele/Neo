@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import test, { after, before, type TestContext } from "node:test";
 import { createUser } from "../src/commerce/commerce";
+import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
 import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
@@ -14,6 +16,7 @@ import type { NeoReportActor } from "../src/neo-core/programme-reporting";
 import { createProgrammeInstance } from "../src/neo-core/programme-runtime";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
+import type { RuntimeEnv } from "../src/shared/env";
 
 const JAN = "2026-01-01T00:00:00.000Z";
 const FEB = "2026-02-01T00:00:00.000Z";
@@ -390,4 +393,105 @@ test("refuses insufficient or unauthorized selections before the selector and ch
   assert.equal(selectorCalls, 2);
   assert.equal((await webResponseForRequest(db, env, "GET", scoped.replace("2026-02", "2099-02"), undefined, webRequest))?.status, 400);
   assert.equal(selectorCalls, 2);
+});
+
+test("standard HTTP server selects only recorded insight references and falls back without a planner or on invented output", async (t) => {
+  const phone = "+2348016500101";
+  const actor = await owner(phone);
+  const outsider = await owner("+2348016500102");
+  const league = await programme(actor, "startup-insights", "Startup League");
+  const foreign = await programme(outsider, "startup-foreign", "Foreign Startup League");
+  await application(actor, league.id, "draft", JAN);
+  await application(actor, league.id, "changes_requested", FEB);
+  await application(outsider, foreign.id, "changes_requested", FEB);
+  const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: phone });
+  const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phone, platform: "web" });
+  const cookie = homesMobileSessionCookie(session.token).split(";")[0]!;
+  const endpoint = `/workspace/reports/${actor.workspaceId}?view=insights&format=json&from=2026-01&through=2026-02&metric=completion`;
+
+  async function start(subtest: TestContext, overrides: Partial<RuntimeEnv> = {}) {
+    const server = createAppServer({ db, env: { ...env, PROCESS_ROLE: "web", ...overrides } });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    subtest.after(() => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    return `http://127.0.0.1:${address.port}${endpoint}`;
+  }
+
+  for (const [name, overrides, method, highlights] of [
+    ["configured mock", {}, "ai_selected", ["F2", "F1"]],
+    ["no provider", { AI_DRAFT_PROVIDER: "disabled" }, "recorded_facts", ["F1", "F2"]],
+  ] as const) {
+    await t.test(name, async (subtest) => {
+      const url = await start(subtest, overrides);
+      const response = await fetch(`${url}&programme=${league.id}`, { headers: { cookie } });
+      assert.equal(response.status, 200);
+      const body = JSON.parse(await response.text());
+      assert.deepEqual(body.explanation, { status: "grounded", method, highlights });
+      assert.deepEqual(body.facts.map(({ id, source, sourceCount }: { id: string; source: string; sourceCount: number }) =>
+        [id, source, sourceCount]), [["F1", "Current application submissions", 2], ["F2", "Current application submissions", 2]]);
+      const replay = await fetch(`${url}&programme=${league.id}`, { headers: { cookie } });
+      assert.deepEqual(JSON.parse(await replay.text()).explanation, body.explanation);
+    });
+  }
+
+  await t.test("mock Responses transport verifies its inputs, refusals and invalid output", async (subtest) => {
+    const localFetch = globalThis.fetch;
+    const providerUrl = "https://planner.example.test/responses";
+    let output: unknown = { highlightIds: ["F2"] };
+    let hang = false;
+    let aborted = false;
+    const planner = subtest.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      assert.equal(url, providerUrl);
+      const signal = init?.signal;
+      assert.ok(signal);
+      const payload = JSON.parse(String(init?.body));
+      assert.equal(payload.model, "test-insight-model");
+      assert.deepEqual(JSON.parse(payload.input[1].content), [
+        { id: "F1", kind: "stale_drafts", confidence: "review_signal", sourceCount: 2 },
+        { id: "F2", kind: "changes_requested", confidence: "recorded", sourceCount: 2 },
+      ]);
+      if (hang) {
+        return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => {
+          aborted = true;
+          reject(signal.reason);
+        }, { once: true }));
+      }
+      return Response.json({ output_text: JSON.stringify(output) });
+    });
+    const url = await start(subtest, {
+      MOCK_AI_PROVIDER: false, OPENAI_API_KEY: "mock-insights-key", AI_DRAFT_BASE_URL: "https://planner.example.test",
+      AI_DRAFT_MODEL: "test-insight-model",
+    });
+    const allowed = `${url}&programme=${league.id}`;
+    assert.equal((await localFetch(allowed)).status, 401);
+    for (const [path, status] of [[`${url}&programme=${foreign.id}`, 404], [`${allowed}&metric=unknown`, 400]] as const) {
+      const response = await localFetch(path, { headers: { cookie } });
+      assert.equal(response.status, status);
+      assert.doesNotMatch(await response.text(), /Foreign Startup League|waiting for requested changes/);
+    }
+    const empty = await localFetch(url.replace("metric=completion", "metric=records") + `&programme=${league.id}`, { headers: { cookie } });
+    assert.equal(empty.status, 200);
+    assert.equal(JSON.parse(await empty.text()).explanation.status, "insufficient_evidence");
+    assert.equal(planner.mock.callCount(), 0);
+
+    const valid = await localFetch(allowed, { headers: { cookie } });
+    assert.equal(valid.status, 200);
+    assert.deepEqual(JSON.parse(await valid.text()).explanation, { status: "grounded", method: "ai_selected", highlights: ["F2"] });
+    for (const invalidOutput of [{ highlightIds: ["F99"] }, { highlightIds: ["F2"], story: "Invented insight" }]) {
+      output = invalidOutput;
+      const fallback = await localFetch(allowed, { headers: { cookie } });
+      assert.equal(fallback.status, 200);
+      const text = await fallback.text();
+      assert.doesNotMatch(text, /F99|Invented insight/);
+      assert.deepEqual(JSON.parse(text).explanation, { status: "grounded", method: "recorded_facts", highlights: ["F1", "F2"] });
+    }
+    hang = true;
+    const timedOut = await localFetch(allowed, { headers: { cookie } });
+    assert.equal(timedOut.status, 200);
+    assert.equal(JSON.parse(await timedOut.text()).explanation.method, "recorded_facts");
+    assert.equal(aborted, true);
+    assert.equal(planner.mock.callCount(), 4);
+  });
 });

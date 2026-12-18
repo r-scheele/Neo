@@ -11,6 +11,7 @@ import { queueSnapshot, runDurableWorkerOnce, type ScheduledOutboxHandler } from
 import { buildNeoBookingOutboxHandler, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
 import { withNeoMonthlyReportOutbox } from "../neo-core/programme-report-schedules";
+import { createNeoInsightSelectorFromEnv } from "../neo-core/programme-insights";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
@@ -95,6 +96,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
+  const selectInsightHighlights = createNeoInsightSelectorFromEnv(env);
   const inspectNeoDocument = input.inspectNeoDocument ?? configuredDocumentScanner(env.NEO_DOCUMENT_SCANNER_PATH);
   const rawUploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
   const identityProvider = input.identityProvider ?? createIdentityProviderFromEnv(env);
@@ -707,6 +709,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         cookie: headerValue(request.headers.cookie),
         contentType,
         programmeSandboxPayments,
+        selectInsightHighlights,
         uploadStorage,
         inspectNeoDocument,
         identityProvider,
