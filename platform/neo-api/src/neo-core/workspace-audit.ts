@@ -4,7 +4,7 @@ import type { AppDatabase } from "../shared/db";
 import { insertAuditLogAsync } from "../shared/audit";
 import { createSortableId } from "../shared/domain";
 import { NEO_APPLICATION_LIFECYCLE_ACTIONS } from "./application-lifecycle";
-import { NEO_MEMBERSHIP_ACTIONS, NEO_WORKSPACE_PERMISSIONS, type NeoWorkspacePermission } from "./membership";
+import { NEO_MEMBERSHIP_ACTIONS, NEO_WORKSPACE_PERMISSIONS, type NeoWorkspaceMemberStatus, type NeoWorkspacePermission } from "./membership";
 import { NEO_PUBLIC_ACCESS_ACTIONS, NEO_PUBLIC_ACCESS_CAPABILITIES, NEO_PUBLIC_ACCESS_SCOPE_TYPES } from "./public-access";
 import {
   NeoTenantIsolationError,
@@ -153,10 +153,11 @@ export async function listNeoWorkspaceChangeHistory(db: AppDatabase, input: {
   };
   const rows = await db.query<Pick<AuditRow, "action" | "metadata_json" | "created_at" | "sequence_number" | "subject_id" | "actor_type" | "actor_user_id"> & {
     actor_member_id: string | null;
+    actor_member_status: NeoWorkspaceMemberStatus | null;
     actor_role_key: string | null;
   }>(
     `SELECT e.action, e.metadata_json, e.created_at, e.sequence_number, e.subject_id, e.actor_type, e.actor_user_id,
-            m.id AS actor_member_id, r.key AS actor_role_key
+            m.id AS actor_member_id, m.status AS actor_member_status, r.key AS actor_role_key
      FROM neo_workspace_audit_events e
      LEFT JOIN neo_workspace_members m ON m.workspace_id = e.workspace_id AND m.user_id = e.actor_user_id
      LEFT JOIN neo_workspace_roles r ON r.workspace_id = m.workspace_id AND r.id = m.role_id
@@ -221,7 +222,9 @@ export async function listNeoWorkspaceChangeHistory(db: AppDatabase, input: {
         (row.action === actions.invitationAccepted && after?.acceptedByUserId === row.actor_user_id)
         || (row.action === actions.memberAdded && after?.userId === row.actor_user_id)
       ) ? key : undefined;
-      const currentActorRole = actorRoleAtEvent ? undefined : historyKey(row.actor_role_key);
+      const currentActorLabel = row.actor_member_status === "active"
+        ? (actorRoleAtEvent ? undefined : historyKey(row.actor_role_key))
+        : row.actor_member_status;
       const programmeKey = programmeId ? programmeKeys.get(programmeId) : undefined;
       const permissions = (snapshot: Record<string, unknown> | undefined) =>
         Array.isArray(snapshot?.permissions) ? snapshot.permissions.filter((value: unknown): value is NeoWorkspacePermission =>
@@ -239,7 +242,7 @@ export async function listNeoWorkspaceChangeHistory(db: AppDatabase, input: {
           scope: isRoleChange ? `${describeScopes(beforeScopes)} → ${describeScopes(afterScopes)}` : describeScopes(afterScopes),
           subjectLabel: isInvitation ? "Affected invitee" : "Affected member",
           member: `${key ?? previousRole ?? (isInvitation ? "Invitee" : "Member")} · ${reference(row.subject_id)}`,
-          actor: actorId ? `${actorRoleAtEvent ?? "User"} · ${reference(actorId)}${currentActorRole ? ` (currently: ${currentActorRole})` : ""}`
+          actor: actorId ? `${actorRoleAtEvent ?? "User"} · ${reference(actorId)}${currentActorLabel ? ` (currently: ${currentActorLabel})` : ""}`
             : row.actor_type === "public_token" ? "Public access" : "System",
         } : undefined,
         grant: isGrant ? {

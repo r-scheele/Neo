@@ -89,6 +89,13 @@ validation gate; **gap** means no adequate implementation exists yet.
 | Education-consultant documents | Checklists, uploads, review, reminders, replacements, completion checklist | [#155](https://github.com/r-scheele/Neo/issues/155) |
 | Group travel | Travellers, documents, payments, approvals, itineraries, accommodation | [#156](https://github.com/r-scheele/Neo/issues/156) |
 
+For the [#152 permissions matrix](../../platform/neo-api/test/neo-core-permission-acceptance.test.ts),
+the [football competition test](../../platform/neo-api/test/neo-core-football-competition.test.ts)
+also covers the [organiser approval-decision HTTP routes](../../platform/neo-api/src/entry/neo-programme-reviews.ts)
+from [#224](https://github.com/r-scheele/Neo/pull/224). It posts to
+`/workspace/reviews/{workspaceId}/{instanceId}/{taskId}/preview` and `/confirm`,
+and verifies that an organiser can confirm a decision and an outside user cannot open the task.
+
 ## Maintenance rule
 
 When an issue is completed or materially re-scoped, update the manifest, issue index,
