@@ -80,3 +80,56 @@ The 2026-12-16 drill on PostgreSQL 17.10 restored an 885,586-byte archive in 3.8
 See [Migration runner](../../platform/neo-api/src/shared/db.ts), [startup](../../platform/neo-api/src/entry/dev-server.ts), and the #167 baseline and restore evidence.
 
 The saved drill verifies synthetic PostgreSQL recovery at the pinned revision. The live restart, rollback and sandbox procedures above were checked against source. Managed backups, restore of files outside PostgreSQL, external delivery, production recovery time and acceptable data loss remain unverified. Track the remaining #167 security, privacy and observability checks separately.
+
+## Local browser fixture execution (#171)
+
+The browser control plane is opt-in. A local or test workspace owner can start
+one fixed synthetic form workflow through the server service
+`createNeoBrowserFixtureRuntime`. Its optional `browserStep` handler uses the
+durable worker. The existing server and worker do not enable it by default.
+The service accepts one configured fixture origin on IPv4 loopback
+(ports 9481–9489) and one opaque fixture vault reference. The fixture adapter
+must validate each request and resolve its own scoped synthetic credential.
+The test adapter is the only browser implementation.
+
+The service checkpoints inspection, waits for the existing actor- and
+session-bound confirmation, submits once and then verifies the receipt
+independently. Polling the service returns the receipt ID and bounded counts.
+The adapter returns a yes/no result, without page text, network bodies,
+credentials or screenshots crossing into durable state or audit. The local
+test captures screenshots of the synthetic receipt alone. No model or native
+desktop receives browser input or credentials.
+
+Inspection and receipt checks each cost one local execution unit and submit
+costs two. Units represent fixture work, with no external billing. Each attempt
+is charged before the adapter runs, including a recovered attempt. A run needs
+enough budget for both submission and verification before it can submit.
+There is a run deadline and a maximum four-second adapter window per attempt.
+The adapter stops browser requests on cancellation, deadline or disable.
+
+Takeover pauses work at the next bounded checkpoint and invalidates queued
+worker claims for that run. The same authenticated owner can inspect progress,
+hand back to the worker or stop. Handback resumes from that checkpoint in a
+fresh isolated browser context. No browser profile, half-filled form or
+interactive desktop is transferred. After a submit reservation is committed,
+a replacement worker only checks the receipt. An unavailable or absent receipt
+leaves a blocked run and requires investigation before starting another run.
+
+To reproduce the fixture check from `platform/neo-api`, install the pinned
+Playwright Chromium headless shell and set `NEO_TEST_POSTGRES_URL` to a
+disposable PostgreSQL 17 database. Set `NEO_BROWSER_FIXTURE_EVIDENCE` to an
+existing writable folder to also exercise the local Chromium fixture on ports
+9481–9482 and save screenshots at 390 and 1280 px.
+
+```sh
+npx --no-install playwright install chromium --only-shell
+node --test --test-concurrency=1 --import tsx test/neo-core-browser-runtime.test.ts
+```
+
+Local headless Chromium uses the existing development dependency and only runs
+during the optional fixture check. A hosted persistent desktop would require
+reviewing measured usage, recovery and idle cost before selecting a provider.
+Production requires separate target authorization and legal approval, a
+production credential boundary, an independently reviewed isolation and
+redaction mechanism, and a separately approved deployment. No production
+provider, operator UI, or persistent paid infrastructure is configured here.

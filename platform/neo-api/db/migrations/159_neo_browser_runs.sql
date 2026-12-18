@@ -1,0 +1,22 @@
+CREATE TABLE neo_browser_runs (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES neo_workspaces(id) ON DELETE CASCADE,
+  actor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL,
+  request_digest TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  credential_ref TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'awaiting_confirmation', 'human_control', 'verified', 'blocked', 'stopped')),
+  phase TEXT NOT NULL CHECK (phase IN ('inspect', 'submit', 'verify')),
+  revision INTEGER NOT NULL CHECK (revision > 0),
+  confirmation_id TEXT,
+  steps_used INTEGER NOT NULL DEFAULT 0,
+  cost_used INTEGER NOT NULL DEFAULT 0,
+  step_limit INTEGER NOT NULL CHECK (step_limit BETWEEN 1 AND 12),
+  cost_limit INTEGER NOT NULL CHECK (cost_limit BETWEEN 1 AND 24),
+  deadline TEXT NOT NULL,
+  failure TEXT,
+  CHECK (steps_used BETWEEN 0 AND step_limit),
+  CHECK (cost_used BETWEEN 0 AND cost_limit),
+  UNIQUE (workspace_id, actor_user_id, request_id)
+);
