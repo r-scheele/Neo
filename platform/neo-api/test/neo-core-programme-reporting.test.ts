@@ -20,6 +20,7 @@ import { buildNeoScheduledOutboxHandler } from "../src/neo-core/scheduled-action
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { claimNextOutboxCommand, enqueueOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { assertNeoPageBudget } from "./neo-core-web-budget-fixture";
 
 const JAN = "2026-01-01T00:00:00.000Z";
 const JAN_END = "2026-01-31T23:59:59.999Z";
@@ -183,6 +184,7 @@ test("compares programme months against allocated payment movements and scoped s
   assert.equal(page?.status, 200);
   assert.equal(page.headers?.["Cache-Control"], "private, no-store");
   assert.match(String(page.body), /League &lt;North&gt; &quot;A&quot;/);
+  assertNeoPageBudget(String(page.body), 10_000, 3_500);
   assert.match(String(page.body), /<meter/);
   assert.doesNotMatch(String(page.body), /Community Academy|redaction-fixture|Download CSV|Schedule monthly report/);
   assert.equal((await webResponseForRequest(db, env, "GET", `${endpoint}?${query}&format=csv`, undefined, { cookie }))?.status, 404);
@@ -209,6 +211,13 @@ test("compares programme months against allocated payment movements and scoped s
   }
 
   const ownerPage = await webResponseForRequest(db, env, "GET", `${endpoint}?${query}`, undefined, { cookie: ownerCookie });
+  await db.execute("UPDATE neo_workspaces SET locale = 'ha-NG' WHERE id = $1", [actor.workspaceId]);
+  const revenuePage = await webResponseForRequest(db, env, "GET", `${endpoint}?${query}&metric=revenue`, undefined, { cookie: ownerCookie });
+  assert.equal(revenuePage?.headers?.["Content-Language"], "ha-NG");
+  assert.match(String(revenuePage?.body), /Rahotannin shiri/);
+  assert.match(String(revenuePage?.body), /NGN\s+100\.00/);
+  assert.doesNotMatch(String(revenuePage?.body), /10000 net minor units/);
+  await db.execute("UPDATE neo_workspaces SET locale = 'en-NG' WHERE id = $1", [actor.workspaceId]);
   const csrf = String(ownerPage?.body).match(/name="csrf" value="([A-Za-z0-9_-]+)"/)?.[1];
   assert.ok(csrf);
   const sellerEndpoint = `/seller/reports/${actor.workspaceId}`;

@@ -5,7 +5,10 @@ import { loadNeoGeneratedPage, NeoGeneratedPageError, previewNeoGeneratedPage, t
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
 import { resolveNeoProgrammeSession } from "./neo-programme-session";
+import { publicRegistrationCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
 import type { WebResponse } from "./web";
+
+export type NeoWebCopy = ReturnType<typeof publicRegistrationCopy>;
 
 const APPLICANT_DOCUMENTS_PATH = "document-checklists/applicants";
 
@@ -14,7 +17,7 @@ export function neoApplicationDefinitionHref(workspaceId: string, definitionId: 
 }
 
 export async function neoProgrammePageResponse(
-  db: AppDatabase, method: string, parts: string[], search: URLSearchParams, cookie: string | undefined, secret: string | undefined,
+  db: AppDatabase, method: string, parts: string[], search: URLSearchParams, cookie: string | undefined, secret: string | undefined, copyConfig?: string,
 ): Promise<WebResponse> {
   if (method !== "GET") return programmeHtmlResponse(405, "<h1>This page is read-only</h1>");
   const seller = parts[0] === "seller";
@@ -39,7 +42,7 @@ export async function neoProgrammePageResponse(
     return programmeHtmlResponse(404, "<h1>Programme page unavailable</h1>");
   }
   if (!isPreview && parts.slice(4, 6).join("/") === APPLICANT_DOCUMENTS_PATH) {
-    return applicantDocumentsResponse(db, { ...actor, instanceId: parts[3]! }, parts, search);
+    return applicantDocumentsResponse(db, { ...actor, instanceId: parts[3]! }, parts, search, copyConfig);
   }
   if (parts.length !== (isPreview ? 6 : 5)) {
     return programmeHtmlResponse(404, "<h1>Programme page unavailable</h1>");
@@ -55,8 +58,11 @@ export async function neoProgrammePageResponse(
     const reportHref = seller && page.paymentReportDefinitionId
       ? `${neoApplicationDefinitionHref(actor.workspaceId, page.paymentReportDefinitionId)}/payments`
       : undefined;
-    const reporting = isPreview ? "" : `<nav><a href="/${parts[0]}/reports/${encodeURIComponent(actor.workspaceId)}">Programme reports</a></nav>`;
-    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey, reportHref) + reporting, page.title);
+    const copy = publicRegistrationCopy(copyConfig, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
+    const dataKey = `data.${actor.workspaceId}.${parts[isPreview ? 4 : 3]}.page`;
+    const reporting = isPreview ? "" : `<nav><a href="/${parts[0]}/reports/${encodeURIComponent(actor.workspaceId)}">${webText(copy)("Programme reports")}</a></nav>`;
+    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey, reportHref, copy, dataKey) + reporting,
+      copy.text(`${dataKey}.${pageKey}.title`, page.title), copy);
   } catch (error) {
     const expected = error instanceof NeoGeneratedPageError || error instanceof NeoApplicationLifecycleError || error instanceof NeoTenantIsolationError;
     if (!expected) throw error;
@@ -66,7 +72,7 @@ export async function neoProgrammePageResponse(
 
 async function applicantDocumentsResponse(
   db: AppDatabase, { actorUserId, ...scope }: { actorUserId: string; workspaceId: string; instanceId: string },
-  parts: string[], search: URLSearchParams,
+  parts: string[], search: URLSearchParams, copyConfig?: string,
 ): Promise<WebResponse> {
   const unavailable = () => programmeHtmlResponse(404, "<h1>Applicant documents unavailable</h1>");
   try {
@@ -92,28 +98,30 @@ async function applicantDocumentsResponse(
     const { items, nextCursor } = await listNeoDocumentApplicants(db, actorUserId, {
       ...scope, completion, limit, after: search.get("after") ?? undefined,
     });
+    const copy = publicRegistrationCopy(copyConfig, await readNeoWorkspaceLocale(db, scope.workspaceId) ?? undefined);
+    const t = webText(copy);
     const path = "/" + parts.map(encodeURIComponent).join("/");
     const rows = items.map(({ submissionId, requestId, completion: status }) =>
-      `<tr><td class="applicant-reference">${escapeHtml(submissionId)}</td><td>${status === "complete" ? "Complete" : "Incomplete"}</td>
-      <td><a href="${path}/${encodeURIComponent(submissionId)}/${encodeURIComponent(requestId)}">Export checklist</a></td></tr>`,
+      `<tr><td class="applicant-reference">${escapeHtml(submissionId)}</td><td>${t(status === "complete" ? "Complete" : "Incomplete")}</td>
+      <td><a href="${path}/${encodeURIComponent(submissionId)}/${encodeURIComponent(requestId)}">${t("Export checklist")}</a></td></tr>`,
     ).join("");
     const query = new URLSearchParams();
     if (completion) query.set("completion", completion);
     if (limit !== undefined) query.set("limit", String(limit));
     if (nextCursor) query.set("after", nextCursor);
-    return programmeHtmlResponse(200, `<header><h1>Applicant documents</h1></header><section class="panel">
-      <form action="${path}" method="get"><label>Completion status
-        <select name="completion"><option value="">All applicants</option>
-          <option value="complete"${completion === "complete" ? " selected" : ""}>Complete</option>
-          <option value="incomplete"${completion === "incomplete" ? " selected" : ""}>Incomplete</option>
+    return programmeHtmlResponse(200, `<header><h1>${t("Applicant documents")}</h1></header><section class="panel">
+      <form action="${path}" method="get"><label>${t("Completion status")}
+        <select name="completion"><option value="">${t("All applicants")}</option>
+          <option value="complete"${completion === "complete" ? " selected" : ""}>${t("Complete")}</option>
+          <option value="incomplete"${completion === "incomplete" ? " selected" : ""}>${t("Incomplete")}</option>
         </select></label>
-        ${limit === undefined ? "" : `<input type="hidden" name="limit" value="${limit}">`}<button>Apply filter</button>
+        ${limit === undefined ? "" : `<input type="hidden" name="limit" value="${limit}">`}<button>${t("Apply filter")}</button>
       </form>
-      ${rows ? `<div class="table-wrap"><table><thead><tr><th scope="col">Applicant reference</th>
-        <th scope="col">Completion</th><th scope="col">Checklist</th></tr></thead><tbody>${rows}</tbody></table></div>`
-      : `<p>${nextCursor ? "No matches on this page. More applicants are available." : "No matching applicants on this page."}</p>`}
-      ${nextCursor ? `<nav aria-label="Applicant pages"><a href="${path}?${escapeHtml(query.toString())}">Next page</a></nav>` : ""}
-      </section>`, "Applicant documents");
+      ${rows ? `<div class="table-wrap"><table><thead><tr><th scope="col">${t("Applicant reference")}</th>
+        <th scope="col">${t("Completion")}</th><th scope="col">${t("Checklist")}</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      : `<p>${t(nextCursor ? "No matches on this page. More applicants are available." : "No matching applicants on this page.")}</p>`}
+      ${nextCursor ? `<nav aria-label="${t("Applicant pages")}"><a href="${path}?${escapeHtml(query.toString())}">${t("Next page")}</a></nav>` : ""}
+      </section>`, copy.web("Applicant documents"), copy);
   } catch (error) {
     if (error instanceof NeoDocumentCollectionError) {
       if (error.code === "conflict") return programmeHtmlResponse(400, "<h1>Invalid applicant filter or page</h1>");
@@ -124,42 +132,49 @@ async function applicantDocumentsResponse(
   }
 }
 
-export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key: string, reportHref?: string): string {
+export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key: string, reportHref?: string,
+  copy = publicRegistrationCopy(), dataKey = "page"): string {
+  const t = webText(copy);
+  const data = (suffix: string, label: string) => escapeHtml(copy.text(`${dataKey}.${suffix}`, label));
+  const pageData = (suffix: string, label: string) => data(`${key}.${suffix}`, label);
   const pageHref = `${base}/${encodeURIComponent(key)}`;
-  const components = page.components.map(({ title, type, content }) => {
+  const components = page.components.map(({ key: componentKey, title, type, content }) => {
+    const componentData = (suffix: string, label: string) => pageData(`component.${componentKey}.${suffix}`, label);
     let body: string;
     switch (content.kind) {
       case "text":
-        body = content.text ? `<p>${escapeHtml(content.text)}</p>` : "";
+        body = content.text ? `<p>${componentData("text", content.text)}</p>` : "";
         break;
       case "navigation":
-        return `<nav aria-label="Programme pages">${content.pages.map(({ key: itemKey, title: label }) =>
-          `<a href="${escapeHtml(`${base}/${encodeURIComponent(itemKey)}`)}"${key === itemKey ? ' aria-current="page"' : ""}>${escapeHtml(label)}</a>`,
+        return `<nav aria-label="${t("Programme pages")}">${content.pages.map(({ key: itemKey, title: label }) =>
+          `<a href="${escapeHtml(`${base}/${encodeURIComponent(itemKey)}`)}"${key === itemKey ? ' aria-current="page"' : ""}>${data(`${itemKey}.title`, label)}</a>`,
         ).join("")}</nav>`;
       case "search":
-        body = `<form method="get" action="${escapeHtml(pageHref)}"><label>Search records
+        body = `<form method="get" action="${escapeHtml(pageHref)}"><label>${t("Search records")}
           <input type="search" name="q" value="${escapeHtml(content.search)}" maxlength="120"></label>
-          <input type="hidden" name="record" value="${escapeHtml(content.recordKey)}"><button>Search</button></form>`;
+          <input type="hidden" name="record" value="${escapeHtml(content.recordKey)}"><button>${t("Search")}</button></form>`;
         break;
       case "summary":
         body = content.items.length
-          ? `<dl class="${type === "kanban_board" ? "board" : "metrics"}">${content.items.map(({ label, value }) =>
-            `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(String(value))}${
+          ? `<dl class="${type === "kanban_board" ? "board" : "metrics"}">${content.items.map(({ label, value, date, money }) =>
+            `<div><dt>${componentData(`summary.${label}`, copy.web(label))}</dt><dd>${date
+              ? `<time datetime="${escapeHtml(date)}">${escapeHtml(copy.date(date))}</time>` : money
+                ? escapeHtml(copy.money(money.minorUnits, money.currency)) : typeof value === "number" ? copy.number(value) : escapeHtml(value)}${
               type === "chart" && typeof value === "number"
                 ? `<meter min="0" max="${Math.max(1, ...content.items.map((item) => Number(item.value) || 0))}" value="${value}"></meter>` : ""
             }</dd></div>`,
           ).join("")}</dl>`
-          : "<p>No data to display yet.</p>";
+          : `<p>${t("No data to display yet.")}</p>`;
         break;
       case "timeline":
         body = content.entries.length ? `<ol>${content.entries.map(({ label, at }) =>
-          `<li>${escapeHtml(label.replaceAll("_", " "))} <time datetime="${escapeHtml(at)}">${escapeHtml(at)}</time></li>`,
-        ).join("")}</ol>` : "<p>No workflow events yet.</p>";
+          `<li>${escapeHtml(copy.web(label.replaceAll("_", " ")))} <time datetime="${escapeHtml(at)}">${escapeHtml(copy.date(at))}</time></li>`,
+        ).join("")}</ol>` : `<p>${t("No workflow events yet.")}</p>`;
         break;
       case "approvals":
         body = content.entries.length ? `<ul>${content.entries.map(({ label, dueAt }) =>
-          `<li>${escapeHtml(label)}${dueAt ? ` · Due <time datetime="${escapeHtml(dueAt)}">${escapeHtml(dueAt)}</time>` : ""}</li>`,
-        ).join("")}</ul>` : "<p>No approvals assigned to you at this stage.</p>";
+          `<li>${escapeHtml(label)}${dueAt ? ` · ${t("Due")} <time datetime="${escapeHtml(dueAt)}">${escapeHtml(copy.date(dueAt))}</time>` : ""}</li>`,
+        ).join("")}</ul>` : `<p>${t("No approvals assigned to you at this stage.")}</p>`;
         break;
       case "board": case "profiles": case "table": {
         const pageLink = (offset: number) => escapeHtml(`${pageHref}?${new URLSearchParams({
@@ -167,24 +182,24 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
           ...(page.search ? { q: page.search } : {}),
           ...(page.searchRecord ? { record: page.searchRecord } : {}),
         })}`);
-        const previous = page.offset > 0 ? `<a href="${pageLink(Math.max(0, page.offset - page.pageSize))}">Previous records</a>` : "";
+        const previous = page.offset > 0 ? `<a href="${pageLink(Math.max(0, page.offset - page.pageSize))}">${t("Previous records")}</a>` : "";
         const hasNext = content.kind === "board" ? content.columns.some(({ table }) => table.hasNext) : content.table.hasNext;
-        const next = hasNext && page.offset + page.pageSize <= 10_000 ? `<a href="${pageLink(page.offset + page.pageSize)}">Next records</a>` : "";
+        const next = hasNext && page.offset + page.pageSize <= 10_000 ? `<a href="${pageLink(page.offset + page.pageSize)}">${t("Next records")}</a>` : "";
         if (content.kind === "board") {
           body = `<div class="board">${content.columns.map(({ label, table }) =>
-            `<div><h3>${escapeHtml(label)}</h3>${renderProfiles(table, "No records at this stage.")}</div>`,
+            `<div><h3>${escapeHtml(label)}</h3>${renderProfiles(table, t("No records at this stage."))}</div>`,
           ).join("")}</div>`;
         } else if (content.kind === "profiles") {
-          body = renderProfiles(content.table, "No matching profiles.");
+          body = renderProfiles(content.table, t("No matching profiles."));
         } else {
         const { table } = content;
         body = table.headers.length ? `<div class="table-wrap"><table>
           <thead><tr>${table.headers.map((header) => `<th scope="col">${escapeHtml(header)}</th>`).join("")}</tr></thead>
           <tbody>${table.rows.length ? table.rows.map((row) => `<tr>${row.map((value) => `<td>${escapeHtml(String(value))}</td>`).join("")}</tr>`).join("")
-            : `<tr><td colspan="${table.headers.length}">No matching records.</td></tr>`}</tbody>
-          </table></div>` : "<p>No display columns configured.</p>";
+            : `<tr><td colspan="${table.headers.length}">${t("No matching records.")}</td></tr>`}</tbody>
+          </table></div>` : `<p>${t("No display columns configured.")}</p>`;
         }
-        if (previous || next) body += `<nav aria-label="Record pages">${previous}${next}</nav>`;
+        if (previous || next) body += `<nav aria-label="${t("Record pages")}">${previous}${next}</nav>`;
         break;
       }
       case "form": {
@@ -192,25 +207,25 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
           ...section, fields: content.uploadsOnly ? section.fields.filter((field) => field.type === "file_upload") : section.fields,
         })).filter((section) => section.fields.length);
         const labels = new Map(content.form.sections.flatMap(({ fields }) => fields.map(({ key, label }) => [key, label] as const)));
-        body = sections.length ? `${content.form.description ? `<p>${escapeHtml(content.form.description)}</p>` : ""}
+        body = sections.length ? `${content.form.description ? `<p>${componentData("description", content.form.description)}</p>` : ""}
           ${[...content.form.steps].sort((a, b) => a.step - b.step).map(({ step }) => {
             const current = sections.filter((section) => section.step === step);
             if (!current.length) return "";
-            return `${content.form.steps.length > 1 ? `<h3>Step ${step}</h3>` : ""}
-            ${current.map((section) => `<fieldset disabled><legend>${escapeHtml(section.title ?? content.form.title)}</legend>
-            ${section.repeatable ? `<p>${section.repeatable.min} to ${section.repeatable.max} entries</p>` : ""}
-            ${section.fields.map((field) => renderField(field, labels)).join("")}</fieldset>`).join("")}`;
-          }).join("")}` : "<p>No documents configured.</p>";
+            return `${content.form.steps.length > 1 ? `<h3>${t("Step {number}", { number: copy.number(step) })}</h3>` : ""}
+            ${current.map((section) => `<fieldset disabled><legend>${componentData(`section.${section.key}`, section.title ?? content.form.title)}</legend>
+            ${section.repeatable ? `<p>${t("{min} to {max} entries", { min: copy.number(section.repeatable.min), max: copy.number(section.repeatable.max) })}</p>` : ""}
+            ${section.fields.map((field) => renderField(field, labels, copy, componentData)).join("")}</fieldset>`).join("")}`;
+          }).join("")}` : `<p>${t("No documents configured.")}</p>`;
         break;
       }
     }
-    return `<section class="panel">${title ? `<h2>${escapeHtml(title)}</h2>` : ""}${body}</section>`;
+    return `<section class="panel">${title ? `<h2>${componentData("title", title)}</h2>` : ""}${body}</section>`;
   }).join("");
   const applicantDocuments = !page.preview && page.components.some(({ type }) => type === "upload")
-    ? `<nav aria-label="Documents"><a href="${escapeHtml(`${base}/${APPLICANT_DOCUMENTS_PATH}`)}">Applicant documents</a></nav>` : "";
-  return `<header><p>${escapeHtml(page.name)}${page.preview ? " · Preview" : ""}</p><h1>${escapeHtml(page.title)}</h1>
-    ${reportHref ? `<p><a href="${escapeHtml(reportHref)}">Incomplete payments</a></p>` : ""}
-    ${page.description ? `<p>${escapeHtml(page.description)}</p>` : ""}${applicantDocuments}</header>${components}`;
+    ? `<nav aria-label="${t("Documents")}"><a href="${escapeHtml(`${base}/${APPLICANT_DOCUMENTS_PATH}`)}">${t("Applicant documents")}</a></nav>` : "";
+  return `<header><p>${escapeHtml(page.name)}${page.preview ? ` · ${t("Preview")}` : ""}</p><h1>${pageData("title", page.title)}</h1>
+    ${reportHref ? `<p><a href="${escapeHtml(reportHref)}">${t("Incomplete payments")}</a></p>` : ""}
+    ${page.description ? `<p>${pageData("description", page.description)}</p>` : ""}${applicantDocuments}</header>${components}`;
 }
 
 function renderProfiles(table: { headers: string[]; rows: Array<Array<string | number>> }, empty: string): string {
@@ -219,60 +234,72 @@ function renderProfiles(table: { headers: string[]; rows: Array<Array<string | n
   ).join("")}</dl>`).join("") : `<p>${empty}</p>`;
 }
 
-function renderField(field: NeoFieldDefinition, labels: Map<string, string>): string {
+function renderField(field: NeoFieldDefinition, labels: Map<string, string>, copy: NeoWebCopy,
+  data: (key: string, label: string) => string): string {
+  const t = webText(copy);
   const condition = field.visibleWhen;
   const operator = { equals: "is", not_equals: "is not", in: "is one of", not_in: "is none of", exists: "has an answer", gt: "is greater than", lt: "is less than" };
-  const visibility = condition ? `<small>Shown when ${escapeHtml(labels.get(condition.field) ?? condition.field)}
-    ${operator[condition.op]}${condition.value === undefined ? "" : ` ${escapeHtml(String(condition.value))}`}</small>` : "";
-  return `${renderFieldControl(field, labels)}${visibility}`;
+  const visibility = condition ? `<small>${t("Shown when")} ${data(`field.${condition.field}`, labels.get(condition.field) ?? condition.field)}
+    ${t(operator[condition.op])}${condition.value === undefined ? "" : ` ${escapeHtml(String(condition.value))}`}</small>` : "";
+  return `${renderFieldControl(field, labels, copy, data)}${visibility}`;
 }
 
-function renderFieldControl(field: NeoFieldDefinition, labels: Map<string, string>): string {
-  const label = escapeHtml(field.label);
+function renderFieldControl(field: NeoFieldDefinition, labels: Map<string, string>, copy: NeoWebCopy,
+  data: (key: string, label: string) => string): string {
+  const t = webText(copy);
+  const label = data(`field.${field.key}`, field.label);
   const required = field.required ? " required" : "";
-  if (field.calculateSumOf) return `<p>${label}<br><small>Calculated from ${escapeHtml(field.calculateSumOf.map((key) => labels.get(key) ?? key).join(", "))}</small></p>`;
+  if (field.calculateSumOf) return `<p>${label}<br><small>${t("Calculated from {fields}", { fields: field.calculateSumOf.map((key) => labels.get(key) ?? key).join(", ") })}</small></p>`;
   if (field.type === "file_upload") return `<label>${label}<input type="file"${required}
     ${field.allowedMimeTypes?.length ? `accept="${escapeHtml(field.allowedMimeTypes.join(","))}"` : ""}>
-    ${field.maxFileSizeBytes ? `<small>Maximum file size ${field.maxFileSizeBytes.toLocaleString("en-GB")} bytes</small>` : ""}</label>`;
+    ${field.maxFileSizeBytes ? `<small>${t("Maximum file size {bytes} bytes", { bytes: copy.number(field.maxFileSizeBytes) })}</small>` : ""}</label>`;
   if (field.type === "boolean") return `<label><input type="checkbox"${required}> ${label}</label>`;
   if (field.type === "select" || field.type === "multi_select") return `<label>${label}<select${field.type === "multi_select" ? " multiple" : ""}${required}>
-    ${(field.options ?? []).map((option) => `<option>${escapeHtml(option.label)}</option>`).join("")}</select></label>`;
+    ${(field.options ?? []).map((option) => `<option>${data(`field.${field.key}.option.${option.value}`, option.label)}</option>`).join("")}</select></label>`;
   if (field.type === "long_text") return `<label>${label}<textarea${required}></textarea></label>`;
   const inputTypes = { email: "email", phone: "tel", date: "date", number: "number", file_upload: "file" } as const;
   const type = Object.hasOwn(inputTypes, field.type) ? inputTypes[field.type as keyof typeof inputTypes] : "text";
   return `<label>${label}<input type="${type}"${required}></label>`;
 }
 
-export function programmeHtmlResponse(status: number, body: string, title = "Programme"): WebResponse {
+export function programmeHtmlResponse(status: number, body: string, title = "Programme", copy = publicRegistrationCopy()): WebResponse {
+  const hasConfirmationToken = body.includes('name="token"');
   return {
+    compress: status === 200 && !hasConfirmationToken,
     status, contentType: "text/html; charset=utf-8",
     headers: {
-      "Cache-Control": "private, no-store",
+      "Cache-Control": hasConfirmationToken ? "private, no-store, no-transform" : "private, no-store",
+      "Content-Language": copy.locale,
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
       "X-Robots-Tag": "noindex",
     },
-    body: `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    body: `<!doctype html><html lang="${escapeHtml(copy.locale)}" dir="${copy.direction}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <title>${escapeHtml(title)} · Neo</title><style>
       *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:1rem/1.55 system-ui,sans-serif}
-      main{max-width:72rem;margin:auto;padding:clamp(1rem,4vw,3rem)}header{margin-bottom:1.5rem}header>p:first-child{color:#49626e;margin:0}
+      main{max-inline-size:72rem;margin-inline:auto;min-inline-size:0;overflow-wrap:anywhere;padding:clamp(1rem,4vw,3rem)}header{margin-bottom:1.5rem}header>p:first-child{color:#49626e;margin:0}
       h1,h2,p,dl{margin:.25rem 0 1rem}h1{font-size:clamp(1.85rem,4vw,2.75rem);line-height:1.15}h2{font-size:1.22rem}
       .panel{background:#fff;border:1px solid #dce4e9;border-radius:.75rem;margin:1rem 0;padding:clamp(.9rem,2vw,1.4rem)}
       .metrics,.board{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr));gap:1rem;margin-bottom:0}
-      .metrics>div,.board>div{border-left:3px solid #087a69;padding-left:.75rem}dt{color:#49626e}dd{font-size:1.25rem;font-weight:650;margin:0}
+      .metrics>div,.board>div{border-inline-start:3px solid #087a69;padding-inline-start:.75rem}dt{color:#49626e}dd{font-size:1.25rem;font-weight:650;margin:0}
       meter{display:block;width:100%;height:1rem}nav,form{display:flex;gap:1rem;flex-wrap:wrap;align-items:end}a{color:#006a62}
       a[aria-current]{font-weight:650}a:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #11858a;outline-offset:3px}
-      .table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:.65rem;border-bottom:1px solid #dce4e9}
+      .table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;text-align:start}td,th{padding:.65rem;border-bottom:1px solid #dce4e9}
       .applicant-reference{overflow-wrap:anywhere}
-      .table-wrap+nav{margin-top:1rem}fieldset{margin:.75rem 0;border:1px solid #dce4e9;border-radius:.4rem}legend{font-weight:650}
+      .table-wrap+nav{margin-top:1rem}fieldset{min-inline-size:0;margin:.75rem 0;border:1px solid #dce4e9;border-radius:.4rem}legend{font-weight:650}
       label{display:block;margin:.35rem 0}input:not([type=checkbox]),select,textarea{display:block;max-width:100%;padding:.5rem;border:1px solid #a9bbc4;border-radius:.3rem;font:inherit}
       .application-description{width:min(100%,42rem)}.application-description textarea{width:100%}details{margin-top:1rem}pre{overflow:auto}
       button{padding:.55rem .9rem;background:#006a62;color:white;border:0;border-radius:.3rem;font:inherit}
-      </style><main>${body}</main></html>`,
+      </style><main>${copy.disclosure ? `<p>${escapeHtml(copy.disclosure)}</p>` : ""}${body}</main></html>`,
   };
 }
 
 export function escapeHtml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
+
+export function webText(copy: NeoWebCopy) {
+  return (...args: Parameters<NeoWebCopy["web"]>) => escapeHtml(copy.web(...args));
 }

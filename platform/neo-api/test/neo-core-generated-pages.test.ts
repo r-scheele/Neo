@@ -20,6 +20,7 @@ import { issueNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/ne
 import { createNeoWorkflowEngine } from "../src/neo-core/workflow-engine";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { assertNeoPageBudget } from "./neo-core-web-budget-fixture";
 
 async function createTestProgramme(db: AppDatabase, actor: { actorUserId: string; workspaceId: string },
   key: string, definition: NeoApplicationDefinition) {
@@ -249,7 +250,25 @@ test("both programmes render controlled components with session, workspace, role
     assert.equal((await readAsStaff(staffParts, "")).status, 401);
     const staffPage = await readAsStaff(staffParts);
     assert.equal(staffPage.status, 200);
+    assertNeoPageBudget(String(staffPage.body), 22_000, 5_000);
     assert.match(String(staffPage.body), /Abuja Stars/);
+    const localised = async () => (await webResponseForRequest(db, { ...env, NEO_PUBLIC_REGISTRATION_COPY: JSON.stringify({
+      messages: { [`data.${workspace.id}.${programme.instanceId}.page.overview.title`]: "Competition <overview>" },
+    }) }, "GET", `/${staffParts.join("/")}`, undefined, { cookie: staffCookie }))!;
+    await db.execute("UPDATE neo_workspaces SET locale = 'ha-NG', timezone = 'America/New_York' WHERE id = $1", [workspace.id]);
+    const hausa = await localised();
+    assert.equal(hausa.headers?.["Content-Language"], "ha-NG");
+    assert.match(String(hausa.body), /Competition &lt;overview&gt;/);
+    assert.match(String(hausa.body), /Rahotannin shiri/);
+    const closesAt = "2035-01-01T00:00:00.000Z";
+    assert.ok(String(hausa.body).includes(new Intl.DateTimeFormat("ha-NG", {
+      dateStyle: "medium", timeStyle: "short", timeZone: "America/New_York",
+    }).format(new Date(closesAt))));
+    await db.execute("UPDATE neo_workspaces SET locale = 'zz-ZZ' WHERE id = $1", [workspace.id]);
+    const fallback = await localised();
+    assert.equal(fallback.headers?.["Content-Language"], "en-NG");
+    assert.match(String(fallback.body), /The configured language is unavailable/);
+    await db.execute("UPDATE neo_workspaces SET locale = 'en-NG', timezone = 'Africa/Lagos' WHERE id = $1", [workspace.id]);
     assert.doesNotMatch(String(staffPage.body), /Verified payments|Refunds|Net received|NGN 100,000/);
     assert.equal((await readAsStaff(["workspace", "programmes", workspace.id, academyInstance.instanceId, "overview"])).status, 404);
     await revokeHomesMobileSession(db, { sessionId: staff.session.sessionId, participantId: participant.id });

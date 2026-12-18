@@ -1,3 +1,5 @@
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
@@ -83,6 +85,17 @@ import { resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget
 import { channelRoutesById, type ChannelRouteDirectory } from "../shared/platform/channel-routing";
 import { REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
+
+const gzipBody = promisify(gzip);
+
+function acceptsGzip(header?: string): boolean {
+  const codings = new Map(header?.split(",").map((coding) => {
+    const [name, weight] = coding.trim().toLowerCase().split(";");
+    const quality = weight === undefined ? 1 : Number(/^q=(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$/.exec(weight.trim())?.[1]);
+    return [name?.trim(), quality] as const;
+  }));
+  return (codings.get("gzip") ?? codings.get("*") ?? 0) > 0;
+}
 
 const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
@@ -705,6 +718,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         hostname,
         authorization: headerValue(request.headers.authorization),
         cookie: headerValue(request.headers.cookie),
+        acceptLanguage: headerValue(request.headers["accept-language"]),
         contentType,
         programmeSandboxPayments,
         uploadStorage,
@@ -718,7 +732,22 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       });
 
       if (webResponse) {
-        send(webResponse.status, webResponse.contentType, webResponse.body, webResponse.headers);
+        const { status, contentType, body, headers } = webResponse;
+        if (webResponse.compress && request.method === "GET") {
+          const vary = [headers?.Vary, "Accept-Encoding", "Sec-Fetch-Site"].filter(Boolean).join(", ");
+          const fetchSite = headerValue(request.headers["sec-fetch-site"]);
+          if (fetchSite !== "cross-site" && fetchSite !== "same-site"
+            && Buffer.byteLength(body) >= 512 && acceptsGzip(headerValue(request.headers["accept-encoding"]))) {
+            const compressed = await gzipBody(body);
+            if (compressed.length < Buffer.byteLength(body)) {
+              send(status, contentType, compressed, { ...headers, Vary: vary, "Content-Encoding": "gzip" });
+              return;
+            }
+          }
+          send(status, contentType, body, { ...headers, Vary: vary });
+        } else {
+          send(status, contentType, body, headers);
+        }
         return;
       }
 

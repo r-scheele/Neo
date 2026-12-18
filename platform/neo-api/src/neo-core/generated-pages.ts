@@ -11,7 +11,7 @@ import { createNeoWorkflowEngine } from "./workflow-engine";
 type Viewer = { actorUserId: string; workspaceId: string };
 type PageRequest = { pageKey: string; offset?: number; search?: string; searchRecord?: string };
 type Instance = { definition_id: string; version_id: string; name: string; status: string; effective_max_applications: number; closes_at: string | null };
-type SummaryItem = { label: string; value: string | number };
+type SummaryItem = { label: string; value: string | number; money?: { minorUnits: string; currency: string }; date?: string };
 type Table = { headers: string[]; rows: Array<Array<string | number>>; hasNext: boolean };
 type TableRow = { values: string[]; status: string | null };
 type ComponentContent =
@@ -174,7 +174,7 @@ export async function loadNeoGeneratedPage(db: AppDatabase, input: Viewer & Page
       switch (component.type) {
         case "calendar":
           return { kind: "summary", items: instance.closes_at ? [{
-            label: "Registration closes",
+            label: "Registration closes", date: instance.closes_at,
             value: new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" })
               .format(new Date(instance.closes_at)) + " UTC",
           }] : [] };
@@ -190,9 +190,9 @@ export async function loadNeoGeneratedPage(db: AppDatabase, input: Viewer & Page
             [workspaceId, instanceId, currency],
           );
           return { kind: "summary", items: [
-            { label: "Verified payments", value: displayAmount(totals?.paid ?? "0", currency) },
-            { label: "Refunds", value: displayAmount(totals?.refunded ?? "0", currency) },
-            { label: "Net received", value: displayAmount(totals?.net ?? "0", currency) },
+            amountItem("Verified payments", totals?.paid ?? "0", currency),
+            amountItem("Refunds", totals?.refunded ?? "0", currency),
+            amountItem("Net received", totals?.net ?? "0", currency),
           ] };
         }
         case "approval_card": {
@@ -335,9 +335,7 @@ async function projectPage(
       case "form": case "registration": case "upload": content = getForm(definition, component); break;
       case "payment": {
         const rule = definition.payments.rules.find((rule) => rule.key === component.binding?.paymentRuleKey)!;
-        content = { kind: "summary", items: (rule.instalments ?? [rule]).map(({ label, amountMinorUnits }) => ({
-          label, value: displayAmount(String(amountMinorUnits), definition.payments.currency),
-        })) };
+        content = { kind: "summary", items: (rule.instalments ?? [rule]).map(({ label, amountMinorUnits }) => amountItem(label, String(amountMinorUnits), definition.payments.currency)) };
         break;
       }
       default: content = await readComponent(component);
@@ -348,9 +346,10 @@ async function projectPage(
   return { name, title: page.title, description: page.description, preview, ...options, pageSize: PAGE_SIZE, components };
 }
 
-function displayAmount(minorUnits: string, currency: string): string {
+function amountItem(label: string, minorUnits: string, currency: string): SummaryItem {
   const amount = BigInt(minorUnits);
   const absolute = amount < 0n ? -amount : amount;
   const sign = amount < 0n ? "-" : "";
-  return `${currency} ${sign}${(absolute / 100n).toLocaleString("en")}.${(absolute % 100n).toString().padStart(2, "0")}`;
+  const value = `${currency} ${sign}${(absolute / 100n).toLocaleString("en")}.${(absolute % 100n).toString().padStart(2, "0")}`;
+  return { label, value, money: { minorUnits, currency } };
 }

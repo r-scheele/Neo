@@ -1,3 +1,5 @@
+import type { AppDatabase } from "../shared/db";
+
 const ENGLISH = {
   start: "Start registration",
   unavailable: "Registration unavailable",
@@ -62,8 +64,44 @@ const ENGLISH = {
   uploadError: "{detail}",
   languageFallback: "The configured language is unavailable. This page uses English.",
   saveBeforeUpload: "Save any changes to your answers before uploading a file.",
+  retryUpload: "If your connection drops, reopen this page to check whether your file arrived before you upload it again.",
   mixedLanguage: "Some text may appear in its original language.",
 } as const;
+
+// Draft Hausa UI copy for evaluation. Programme content can be configured separately.
+const HAUSA: Record<string, string> = {
+  "ui.start": "Fara rajista",
+  "ui.status": "Halin rajista",
+  "ui.registration": "Rajista",
+  "ui.application": "Aikace-aikace",
+  "ui.payment": "Biya",
+  "ui.documents": "Takardu",
+  "ui.chooseDocument": "Zaɓi takarda",
+  "ui.uploadDocument": "Loda takarda",
+  "ui.saveDraft": "Ajiye daftari",
+  "ui.submitSavedDraft": "Aika daftarin da aka ajiye",
+  "ui.required": "Ana buƙata",
+  "ui.yes": "Eh",
+  "ui.no": "A'a",
+  "ui.choose": "Zaɓi",
+  "ui.returnToRegistration": "Koma zuwa rajista",
+  "web.Programme": "Shiri",
+  "web.Programme reports": "Rahotannin shiri",
+  "web.Review application change": "Duba canjin aikace-aikace",
+  "web.Review application": "Duba aikace-aikace",
+  "web.Search": "Nema",
+  "web.Documents": "Takardu",
+  "web.Applicant documents": "Takardun masu nema",
+  "web.Report results": "Sakamakon rahoto",
+  "web.Run report": "Nuna rahoto",
+  "web.Status": "Hali",
+};
+
+type LocalePreference = { locale: string; timezone: string };
+
+export function readNeoWorkspaceLocale(db: AppDatabase, workspaceId: string) {
+  return db.queryOne<LocalePreference>("SELECT locale, timezone FROM neo_workspaces WHERE id = $1", [workspaceId]);
+}
 
 type CopyKey = keyof typeof ENGLISH;
 type Values = Record<string, string>;
@@ -72,7 +110,7 @@ export function interpolateRegistrationCopy(template: string, values: Values): s
   return template.replace(/\{([a-zA-Z]+)\}/g, (match, name: string) => Object.hasOwn(values, name) ? values[name]! : match);
 }
 
-export function publicRegistrationCopy(raw?: string) {
+export function publicRegistrationCopy(raw?: string, preference?: LocalePreference, acceptLanguage?: string) {
   const defaultLocale = "en-NG";
   const defaultTimeZone = "Africa/Lagos";
   let locale = defaultLocale;
@@ -80,37 +118,41 @@ export function publicRegistrationCopy(raw?: string) {
   let direction = "ltr";
   let messages: Record<string, unknown> = {};
   let fallback = false;
-
-  if (raw) {
-    try {
-      if (raw.length > 65_536) throw new Error("Registration copy is too large.");
-      const config = JSON.parse(raw);
-      if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Invalid registration copy.");
-      if ((config.locale !== undefined && typeof config.locale !== "string")
-        || (config.timeZone !== undefined && typeof config.timeZone !== "string")) throw new Error("Invalid registration locale or timezone.");
-      const requested = Intl.getCanonicalLocales(config.locale ?? defaultLocale)[0];
-      const catalog = config.messages;
-      if (catalog && typeof catalog === "object" && !Array.isArray(catalog)) messages = catalog;
-      if (!requested || !Intl.DateTimeFormat.supportedLocalesOf([requested]).length
-        || (!requested.toLowerCase().startsWith("en-") && requested !== "en"
-          && !Object.keys(ENGLISH).some((key) => {
-            const entry = messages[`ui.${key}`];
-            return typeof entry === "string" && entry.trim();
-          }))) {
-        throw new Error("Unsupported registration language.");
-      }
-      new Intl.DateTimeFormat(requested, { timeZone: config.timeZone ?? defaultTimeZone });
-      if (config.timeZone) timeZone = config.timeZone;
-      locale = requested;
-      if (config.dir === "rtl") direction = "rtl";
-    } catch {
-      messages = {};
-      fallback = true;
+  let unsupportedBrowserLanguage = false;
+  let placeholder = false;
+  try {
+    if (raw && raw.length > 65_536) throw new Error("Registration copy is too large.");
+    const config = raw ? JSON.parse(raw) : {};
+    if (!config || typeof config !== "object" || Array.isArray(config)
+      || (config.locale !== undefined && typeof config.locale !== "string")
+      || (config.timeZone !== undefined && typeof config.timeZone !== "string")) {
+      throw new Error("Invalid registration copy.");
     }
+    const browser = config.locale === undefined ? applicantLocale(acceptLanguage) : undefined;
+    unsupportedBrowserLanguage = browser?.unsupported ?? false;
+    const requested = Intl.getCanonicalLocales(config.locale ?? browser?.locale ?? preference?.locale ?? defaultLocale)[0];
+    const catalog = config.messages;
+    if (catalog && typeof catalog === "object" && !Array.isArray(catalog)) messages = catalog;
+    const language = requested?.split("-")[0];
+    const hasCustomCopy = Object.entries(messages).some(([key, value]) =>
+      ((key.startsWith("ui.") && Object.hasOwn(ENGLISH, key.slice(3))) || key.startsWith("web.")) && typeof value === "string" && value.trim());
+    if (!requested || !Intl.DateTimeFormat.supportedLocalesOf([requested]).length
+      || (language !== "en" && language !== "ha" && !hasCustomCopy)) throw new Error("Unsupported registration language.");
+    const requestedZone = config.timeZone ?? preference?.timezone ?? defaultTimeZone;
+    new Intl.DateTimeFormat(requested, { timeZone: requestedZone });
+    timeZone = requestedZone;
+    locale = requested;
+    placeholder = language === "ha";
+    if (config.dir === "rtl") direction = "rtl";
+  } catch {
+    messages = {};
+    fallback = true;
   }
 
   function localized(key: string, defaultText: string) {
-    const message = Object.hasOwn(messages, key) ? messages[key] : undefined;
+    const custom = Object.hasOwn(messages, key) ? messages[key] : undefined;
+    const message = typeof custom === "string" && custom.trim() ? custom
+      : placeholder && Object.hasOwn(HAUSA, key) ? HAUSA[key] : undefined;
     const translated = typeof message === "string" && Boolean(message.trim());
     const template = translated ? message : defaultText;
     return {
@@ -128,8 +170,46 @@ export function publicRegistrationCopy(raw?: string) {
   return {
     locale, direction, text, ui, localized,
     localizedUi: (key: CopyKey) => localized(`ui.${key}`, ENGLISH[key]),
-    disclosure: fallback ? ENGLISH.languageFallback : locale.split("-")[0] !== "en" ? ui("mixedLanguage") : undefined,
-    date: (value: string) => dates.format(new Date(value)),
+    web: (label: string, values?: Values) => text(`web.${label}`, label, values),
+    disclosure: [
+      unsupportedBrowserLanguage ? "The requested language is unavailable. This page uses the programme language." : "",
+      fallback ? ENGLISH.languageFallback
+        : placeholder ? "Hausa translations are draft placeholders. Some text may appear in its original language."
+        : locale.split("-")[0] !== "en" ? ui("mixedLanguage") : "",
+    ].filter(Boolean).join(" "),
+    date: (value: string) => {
+      const date = new Date(value);
+      return Number.isNaN(date.valueOf()) ? value : dates.format(date);
+    },
+    month: (value: string) => new Intl.DateTimeFormat(locale, { month: "short", year: "numeric", timeZone: "UTC" })
+      .format(new Date(`${value}-01T00:00:00Z`)),
+    money: (value: string | number | bigint, currency: string) => formatNeoMinorUnits(value, currency, locale),
     number: (value: number) => numbers.format(value),
   };
+}
+
+
+function applicantLocale(header?: string) {
+  const preferences = header?.slice(0, 512).split(",").map((part) => {
+    const [tag, ...parameters] = part.trim().split(";");
+    const weight = parameters.length ? /^q=(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$/.exec(parameters[0]!.trim())?.[1] : "1";
+    return { tag: tag?.toLowerCase(), weight: Number(weight) };
+  }).filter(({ weight }) => weight > 0) ?? [];
+  const locale = preferences.filter(({ tag }) => /^(en|ha)(?:-[a-z]{2})?$/.test(tag ?? ""))
+    .sort((left, right) => right.weight - left.weight)[0]?.tag;
+  return { locale, unsupported: !locale && preferences.some(({ tag }) => /^[a-z]{2,8}(?:-[a-z0-9]{2,8})*$/.test(tag ?? "")) };
+}
+
+// Use the exact integer for the whole part and localise the two minor-unit digits separately.
+function formatNeoMinorUnits(value: string | number | bigint, currency: string, locale = "en-NG") {
+  const units = BigInt(value);
+  const whole = units / 100n;
+  const cents = units % 100n;
+  const format = new Intl.NumberFormat(locale, {
+    minimumFractionDigits: 2, maximumFractionDigits: 2,
+  });
+  const fraction = new Intl.NumberFormat(locale, { minimumIntegerDigits: 2, useGrouping: false }).format(cents < 0n ? -cents : cents);
+  const amount = format.formatToParts(whole === 0n && units < 0n ? -0 : whole)
+    .map(({ type, value }) => type === "fraction" ? fraction : value).join("");
+  return `${currency} ${amount}`;
 }

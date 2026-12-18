@@ -10,7 +10,8 @@ import { issueNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { type AppDatabase, testPostgresDatabaseUrl } from "../src/shared/db";
 
-export const documentOrigin = "http://127.0.0.1:9447";
+const documentPort = process.env.NEO_TEST_DOCUMENT_PORT ?? "9447";
+export const documentOrigin = `http://127.0.0.1:${documentPort}`;
 export const documentDatabase = testPostgresDatabaseUrl();
 export const syntheticPdf = Buffer.from("%PDF-1.7\nSynthetic school letter for Neo tests.\n%%EOF\n");
 export const syntheticReplacement = Buffer.from("%PDF-1.7\nSynthetic replacement school letter.\n%%EOF\n");
@@ -23,7 +24,7 @@ export async function startSyntheticDocumentServer(schema: string, privateUpload
   const child = spawn(process.execPath, ["--import", "tsx", "src/entry/dev-server.ts"], {
     env: {
       APP_ENV: "test", APP_URL: documentOrigin, AUTH_SESSION_SECRET: secret, PROCESS_ROLE: "web",
-      HOST: "127.0.0.1", PORT: "9447", DATABASE_URL: databaseUrl.toString(),
+      HOST: "127.0.0.1", PORT: documentPort, DATABASE_URL: databaseUrl.toString(),
       PRIVATE_UPLOAD_DIR: privateUploads, MOCK_WHATSAPP_PROVIDER: "true", MOCK_PAYMENT_PROVIDER: "true",
       MOCK_LOGISTICS_PROVIDER: "true", MOCK_AI_PROVIDER: "true", MOCK_IDENTITY_PROVIDER: "true",
       MOCK_NIN_PROVIDER: "true", MOCK_UPLOAD_PROVIDER: "true",

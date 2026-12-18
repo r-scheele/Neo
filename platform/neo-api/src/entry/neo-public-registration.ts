@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 
 import type { NeoFieldDefinition } from "../neo-core/application-definition";
 import { NeoApplicationLifecycleError } from "../neo-core/application-lifecycle";
@@ -18,7 +18,8 @@ import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import type { UploadStorage } from "../shared/uploads";
 import type { WebResponse } from "./web";
-import { interpolateRegistrationCopy, publicRegistrationCopy } from "./neo-public-registration-copy";
+import { maskNeoWebCsrf, verifyNeoWebCsrf } from "./neo-web-csrf";
+import { interpolateRegistrationCopy, publicRegistrationCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
 
 import { enqueueNeoRegistrationConfirmation, exchangeNeoWhatsAppRegistration } from "../../../../whatsapp/neo-registration/src/registration";
 
@@ -42,11 +43,15 @@ export function isNeoPublicRegistrationPath(pathname: string): boolean {
 
 export async function neoPublicRegistrationResponse(
   db: AppDatabase, env: RuntimeEnv, method: "GET" | "POST", parts: string[], query: URLSearchParams,
-  request: { body?: string | Buffer; contentType?: string; cookie?: string; storage?: UploadStorage; inspect?: NeoDocumentInspection; programmeSandboxPayments?: PaymentProvider },
+  request: { body?: string | Buffer; contentType?: string; cookie?: string; acceptLanguage?: string; storage?: UploadStorage; inspect?: NeoDocumentInspection; programmeSandboxPayments?: PaymentProvider },
 ): Promise<WebResponse> {
   const [, workspaceId, instanceId, route, submissionId, operation] = parts;
-  const copy = publicRegistrationCopy(env.NEO_PUBLIC_REGISTRATION_COPY);
-  const t = escapedUi(copy);
+  let copy = publicRegistrationCopy(env.NEO_PUBLIC_REGISTRATION_COPY);
+  const t: ReturnType<typeof escapedUi> = (...args) => escapedUi(copy)(...args);
+  async function setProgrammeLocale(authorizedWorkspaceId: string) {
+    const preference = await readNeoWorkspaceLocale(db, authorizedWorkspaceId);
+    copy = publicRegistrationCopy(env.NEO_PUBLIC_REGISTRATION_COPY, preference ?? undefined, request.acceptLanguage);
+  }
   const paymentText = (message: ReturnType<Copy["localized"]>, values: Record<string, string> = {}) => {
     const text = interpolateRegistrationCopy(escapeHtml(message.value), values);
     return message.englishFallback ? `<span lang="en" dir="ltr">${text}</span>` : text;
@@ -69,7 +74,7 @@ export async function neoPublicRegistrationResponse(
     const text = interpolateRegistrationCopy(escapeHtml(message.value), { ...substitutions, label });
     return message.englishFallback ? `<span lang="en" dir="ltr">${text}</span>` : text;
   }
-  const renderPage = (status: number, title: string | ReturnType<Copy["localized"]>, content: string) => page(copy, status, title, content);
+  const renderPage = (status: number, title: string | ReturnType<Copy["localized"]>, content: string) => page(copy, status, title, content, method === "GET");
   const returnLink = (path: string, label = t("returnToRegistration")) => `<p><a href="${path}">${label}</a></p>`;
   const unavailable = () => renderPage(404, copy.ui("unavailable"), `<p>${t("checkLink")}</p>`);
   const forbidden = () => renderPage(403, copy.ui("forbidden"), `<p>${t("refresh")}</p>`);
@@ -95,13 +100,11 @@ export async function neoPublicRegistrationResponse(
   });
   const mediaType = request.contentType?.split(";")[0]?.trim().toLowerCase();
   const form = new URLSearchParams(typeof request.body === "string" ? request.body : undefined);
-  function verifiedCsrf(path: string, credential: string, supplied: unknown) {
-    return typeof supplied === "string" && TOKEN.test(supplied)
-      && timingSafeEqual(Buffer.from(supplied, "base64url"), stamp(path, credential));
-  }
+  const verifiedCsrf = (path: string, credential: string, supplied: unknown) =>
+    verifyNeoWebCsrf(stamp(path, credential), supplied);
   const verifiedWrite = (path: string, credential: string) =>
     mediaType === "application/x-www-form-urlencoded" && verifiedCsrf(path, credential, form.get("csrf"));
-  const csrf = (path: string, credential: string) => hidden("csrf", stamp(path, credential).toString("base64url"));
+  const csrf = (path: string, credential: string) => hidden("csrf", maskNeoWebCsrf(stamp(path, credential)));
 
   try {
     if (route === "join" && parts.length === 4 && method === "GET") {
@@ -121,6 +124,7 @@ export async function neoPublicRegistrationResponse(
       const scope = { ...programme, token, pageKey, formKey };
       if (method === "GET") {
         const preview = await readNeoPublicRegistrationForm(db, scope);
+        await setProgrammeLocale(workspaceId);
         const formText = (key: string, fallback: string) => data(`form.${formKey}.${key}`, fallback);
         const description = formText("description", preview.description ?? "");
         return renderPage(200, formText("title", preview.title), `${description ? `<p>${escapeHtml(description)}</p>` : ""}
@@ -190,6 +194,7 @@ export async function neoPublicRegistrationResponse(
     // Form operations check their own grant, including receipts for an already submitted revision.
     if (statusOnly && method === "POST" && (isCheckout || formToken === "-")) return forbidden();
     const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: statusToken });
+    await setProgrammeLocale(workspaceId);
     const documentScope = { ...scope, token: statusToken };
     if (isUpload) {
       if (formToken === "-" || status.status !== "draft" && status.status !== "changes_requested") return forbidden();
@@ -234,7 +239,7 @@ export async function neoPublicRegistrationResponse(
         if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") return uploadUnavailable(path);
         if (error instanceof NeoDocumentCollectionError && (error.code === "invalid_file" || error.code === "conflict")) {
           return renderPage(error.code === "conflict" ? 409 : 400, copy.ui("uploadFailed"),
-            `<p role="alert">${t("uploadError", { detail: error.message })}</p>${returnLink(path)}`);
+            `<p role="alert">${t("uploadError", { detail: copy.web(error.message) })}</p>${returnLink(path)}`);
         }
         throw error;
       }
@@ -392,6 +397,7 @@ function renderDocuments(copy: Copy, data: DataCopy, documents?: Documents,
   const t = escapedUi(copy);
   return `<section aria-labelledby="documents-heading"><h2 id="documents-heading">${t("documents")}</h2>
     ${temporarilyUnavailable ? `<p>${t("uploadTemporarilyUnavailable")}</p>` : ""}
+    ${upload ? `<p>${t("retryUpload")}</p>` : ""}
     ${upload && !upload.replacementOnly ? `<p>${t("saveBeforeUpload")}</p>` : ""}
     ${documents.items.map((item, index) => {
       const rawLabel = data(documentLabelKey(item.fieldKey), item.label);
@@ -465,12 +471,14 @@ function hidden(name: string, value: string) {
   return `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`;
 }
 
-function page(copy: Copy, status: number, title: string | ReturnType<Copy["localized"]>, content: string): WebResponse {
+function page(copy: Copy, status: number, title: string | ReturnType<Copy["localized"]>, content: string, read: boolean): WebResponse {
   const t = escapedUi(copy);
   const titleText = escapeHtml(typeof title === "string" ? title : title.value);
   const titleLanguage = typeof title !== "string" && title.englishFallback ? ' lang="en" dir="ltr"' : "";
   return {
-    status, contentType: "text/html; charset=utf-8", headers: { ...HEADERS, "Content-Language": copy.locale },
+    status, contentType: "text/html; charset=utf-8", headers: { ...HEADERS, ...(!read && { "Cache-Control": "private, no-store, no-transform" }),
+      "Content-Language": copy.locale, Vary: "Accept-Language" },
+    compress: read && status === 200,
     body: `<!doctype html><html lang="${escapeHtml(copy.locale)}" dir="${copy.direction}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <title${titleLanguage}>${titleText} · Neo</title><style>
       *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:1rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}

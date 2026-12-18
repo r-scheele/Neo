@@ -14,8 +14,7 @@ export function renderPublicProgrammePayments(
   copy: Copy, t: Copy["ui"], label: (key: string, fallback: string) => string, escapeHtml: (value: string) => string,
 ) {
   if (!payments) return "";
-  const amounts = new Intl.NumberFormat(copy.locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const money = (amount: number) => escapeHtml(`${payments.currency} ${amounts.format(amount / 100)}`);
+  const money = (amount: number) => escapeHtml(copy.money(amount, payments.currency));
   const amount = (value: number) => `<bdi>${money(value)}</bdi>`;
   return `<section aria-labelledby="programme-payments"><h2 id="programme-payments">${t("programmePayments")}</h2>
     <dl><dt>${t("verifiedPayments")}</dt><dd>${money(payments.paid)}</dd>
