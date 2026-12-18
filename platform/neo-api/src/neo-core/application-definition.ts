@@ -124,6 +124,7 @@ export type NeoPaymentRuleDefinition = {
   amountMinorUnits: number;
   instalments?: NeoPaymentInstalmentDefinition[];
   refundable?: boolean;
+  purpose?: "booking";
 };
 export type NeoPaymentsDefinition = { currency: string; rules: NeoPaymentRuleDefinition[] };
 export type NeoCapabilityDefinition = { key: string; kind: "whatsapp" | "web" | "payment" | "upload" | "notification" | "export"; required: boolean };
@@ -707,7 +708,7 @@ function parsePayments(value: unknown): NeoPaymentsDefinition {
   const ruleKeys = new Set<string>();
   const rules = ruleValues.map((item, index) => {
     const path = `$.payments.rules[${index}]`;
-    const rule = expectRecord(item, path, new Set(["key", "label", "schedule", "amountMinorUnits", "instalments", "refundable"]));
+    const rule = expectRecord(item, path, new Set(["key", "label", "schedule", "amountMinorUnits", "instalments", "refundable", "purpose"]));
     const key = keyValue(rule.key, `${path}.key`);
     if (ruleKeys.has(key)) throw new NeoApplicationDefinitionError("duplicate_key", `${path}.key`, `Duplicate payment rule key: ${key}.`);
     ruleKeys.add(key);
@@ -715,6 +716,10 @@ function parsePayments(value: unknown): NeoPaymentsDefinition {
     const schedule = enumValue(rule.schedule, `${path}.schedule`, ["one_off", "instalments"] as const);
     const amountMinorUnits = integerValue(rule.amountMinorUnits, `${path}.amountMinorUnits`, 1, 1_000_000_000_000);
     const refundable = rule.refundable === undefined ? undefined : booleanValue(rule.refundable, `${path}.refundable`);
+    const purpose = rule.purpose === undefined ? undefined : enumValue(rule.purpose, `${path}.purpose`, ["booking"] as const);
+    if (purpose === "booking" && schedule !== "one_off") {
+      throw new NeoApplicationDefinitionError("invalid_value", `${path}.schedule`, "Booking payment rules must be one-off.");
+    }
     let instalments: NeoPaymentInstalmentDefinition[] | undefined;
     if (schedule === "one_off") {
       if (rule.instalments !== undefined) throw new NeoApplicationDefinitionError("invalid_value", `${path}.instalments`, "One-off payment rules cannot define instalments.");
@@ -736,7 +741,10 @@ function parsePayments(value: unknown): NeoPaymentsDefinition {
       const total = instalments.reduce((sum, instalment) => sum + instalment.amountMinorUnits, 0);
       if (total !== amountMinorUnits) throw new NeoApplicationDefinitionError("invalid_value", `${path}.instalments`, "Instalment amounts must sum to the payment rule amount.");
     }
-    return { key, label, schedule, amountMinorUnits, ...(instalments ? { instalments } : {}), ...(refundable !== undefined ? { refundable } : {}) };
+    return {
+      key, label, schedule, amountMinorUnits, ...(instalments ? { instalments } : {}),
+      ...(refundable !== undefined ? { refundable } : {}), ...(purpose ? { purpose } : {}),
+    };
   });
   return { currency, rules: sortByKey(rules) };
 }

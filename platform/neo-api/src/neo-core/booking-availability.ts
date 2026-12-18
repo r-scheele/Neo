@@ -13,7 +13,10 @@ export type NeoBookingRules = {
   capacity: number;
   windows: { day: number; opens: string; closes: string }[];
   blackoutDates: string[];
-  payment?: { amountMinorUnits: number; currency: string; holdMinutes: number };
+  payment?: {
+    amountMinorUnits: number; currency: string; holdMinutes: number;
+    programmeRule?: { instanceId: string; ruleKey: string };
+  };
   reminderMinutes?: number;
 };
 
@@ -87,14 +90,23 @@ export function bookingRules(input: NeoBookingRules): NeoBookingRules {
     throw new NeoBookingError("invalid_input", "Opening windows cannot overlap.");
   }
   const payment = input.payment;
+  const programmeRule = payment?.programmeRule;
   if (payment !== undefined && (!payment || !integer(payment.amountMinorUnits, 1, 2_147_483_647)
     || !/^[A-Z]{3}$/.test(payment.currency) || !integer(payment.holdMinutes, 1, 1440))) {
     throw new NeoBookingError("invalid_input", "Invalid booking payment terms.");
   }
+  if (programmeRule !== undefined && (!programmeRule
+    || typeof programmeRule.instanceId !== "string" || !/^[A-Za-z0-9_-]{1,160}$/.test(programmeRule.instanceId)
+    || typeof programmeRule.ruleKey !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(programmeRule.ruleKey))) {
+    throw new NeoBookingError("invalid_input", "Invalid booking payment rule.");
+  }
   return {
     timeZone, durationMinutes: input.durationMinutes, bufferBeforeMinutes: input.bufferBeforeMinutes,
     bufferAfterMinutes: input.bufferAfterMinutes, capacity: input.capacity, windows, blackoutDates,
-    ...(payment && { payment: { amountMinorUnits: payment.amountMinorUnits, currency: payment.currency, holdMinutes: payment.holdMinutes } }),
+    ...(payment && { payment: {
+      amountMinorUnits: payment.amountMinorUnits, currency: payment.currency, holdMinutes: payment.holdMinutes,
+      ...(programmeRule && { programmeRule: { instanceId: programmeRule.instanceId, ruleKey: programmeRule.ruleKey } }),
+    } }),
     ...(input.reminderMinutes !== undefined && { reminderMinutes: input.reminderMinutes }),
   };
 }

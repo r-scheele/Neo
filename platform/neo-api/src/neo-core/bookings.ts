@@ -88,8 +88,9 @@ async function lockWorkspace(db: AppDatabase, workspaceId: string) {
 }
 
 async function loadSchedule(db: AppDatabase, { workspaceId, scheduleId }: Scope, lock = false): Promise<Schedule | undefined> {
+  // Serialize slot changes while allowing payment refunds to append a notice referencing the schedule.
   const row = await db.queryOne<{ rules_json: NeoBookingRules }>(
-    `SELECT rules_json FROM neo_booking_schedules WHERE workspace_id = $1 AND id = $2${lock ? " FOR UPDATE" : ""}`,
+    `SELECT rules_json FROM neo_booking_schedules WHERE workspace_id = $1 AND id = $2${lock ? " FOR NO KEY UPDATE" : ""}`,
     [workspaceId, scheduleId],
   );
   return row && { workspaceId, scheduleId, rules: row.rules_json };
@@ -278,15 +279,19 @@ export async function confirmNeoBookingPayment(db: AppDatabase, input: Operator 
     if (!row || !payment) throw new NeoBookingError("not_found", "Payable booking is unavailable.");
     const before = bookingResult(row);
     const evidenceKey = digest(intentId);
-    if (before.status === "confirmed" && row.payment_evidence_key === evidenceKey) return before;
-    if (before.status !== "held" || !isActive(before, now)) throw new NeoBookingError("conflict", "The payment hold is no longer active.");
-    const receipt = await readNeoProgrammeBookingReceipt(tx, {
+    const replay = before.status === "confirmed" && row.payment_evidence_key === evidenceKey;
+    if (!replay && (before.status !== "held" || !isActive(before, now))) {
+      throw new NeoBookingError("conflict", "The payment hold is no longer active.");
+    }
+    const receipt = payment.programmeRule && await readNeoProgrammeBookingReceipt(tx, {
       workspaceId: schedule.workspaceId, submissionId: before.customerKey, intentId,
       amountMinorUnits: payment.amountMinorUnits, currency: payment.currency, now,
+      instanceId: payment.programmeRule.instanceId, ruleKey: payment.programmeRule.ruleKey,
     });
     if (!receipt) {
       throw new NeoBookingError("payment_unverified", "Verified payment for this booking is required.");
     }
+    if (replay) return before;
     const verifiedAt = input.now ? now : new Date().toISOString();
     if (!isActive(before, verifiedAt)) throw new NeoBookingError("conflict", "The payment hold is no longer active.");
     const confirmed = await tx.queryOne<BookingRow>(
@@ -464,7 +469,7 @@ export async function handoffNeoBookingNotice(db: AppDatabase, event: BookingHan
 
 export async function listNeoBookingNotices(db: AppDatabase, input: Operator) {
   await resolveNeoCoreTenantContext(db, { actorUserId: input.actorUserId, workspaceId: input.workspaceId, permission: "programme.read" });
-  return await db.query<{ id: string; subject_id: string; customer_key: string; kind: BookingHandoff["kind"]; starts_at: Date; revision: number; delivered_at: Date }>(
+  return await db.query<{ id: string; subject_id: string; customer_key: string; kind: BookingHandoff["kind"] | "payment_refunded"; starts_at: Date; revision: number; delivered_at: Date }>(
     `SELECT id, subject_id, customer_key, kind, starts_at, revision, delivered_at FROM neo_booking_notices
      WHERE workspace_id = $1 AND schedule_id = $2 ORDER BY delivered_at DESC, id DESC LIMIT 100`,
     [input.workspaceId, input.scheduleId],

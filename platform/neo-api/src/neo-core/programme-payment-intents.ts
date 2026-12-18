@@ -86,10 +86,10 @@ type PaymentReservation = PaymentIdentity & CheckoutSelection & { provider: Paym
 type CheckoutReservation = (PaymentIdentity | PublicPaymentIdentity) & CheckoutSelection & { now?: string };
 
 /** A programme checkout has at most one allocated receipt. Lock the intent against refunds while applying it. */
-export async function readNeoProgrammeBookingReceipt(db: AppDatabase, input: {
-  workspaceId: string; submissionId: string; intentId: string; amountMinorUnits: number; currency: string; now: string;
+export async function readNeoProgrammeBookingReceipt(db: AppDatabase, input: PaymentScope & {
+  intentId: string; ruleKey: string; amountMinorUnits: number; currency: string; now: string;
 }) {
-  return await db.queryOne<{ id: string }>(
+  const receipt = await db.queryOne<{ id: string }>(
     `SELECT intent.id FROM neo_programme_payment_intents intent
      JOIN neo_programme_payment_receipts receipt
        ON (receipt.workspace_id, receipt.instance_id, receipt.submission_id, receipt.intent_id)
@@ -98,14 +98,26 @@ export async function readNeoProgrammeBookingReceipt(db: AppDatabase, input: {
        ON (evidence.workspace_id, evidence.instance_id, evidence.submission_id, evidence.id)
         = (receipt.workspace_id, receipt.instance_id, receipt.submission_id, receipt.allocated_event_id)
      WHERE intent.workspace_id = $1 AND intent.submission_id = $2 AND intent.id = $3
+       AND intent.instance_id = $7 AND intent.rule_key = $8 AND intent.instalment_key IS NULL
        AND intent.amount_minor_units = $4 AND intent.currency = $5 AND intent.status = 'confirmed'
        AND receipt.disposition = 'allocated' AND receipt.provider = intent.provider
        AND receipt.amount_minor_units = $4 AND receipt.currency = $5
        AND receipt.confirmed_at >= intent.created_at AND receipt.confirmed_at < intent.expires_at AND receipt.confirmed_at <= $6
        AND evidence.status = 'verified' AND evidence.amount_minor_units = $4 AND evidence.currency = $5
      FOR SHARE OF intent`,
-    [input.workspaceId, input.submissionId, input.intentId, input.amountMinorUnits, input.currency, input.now],
+    [input.workspaceId, input.submissionId, input.intentId, input.amountMinorUnits, input.currency, input.now, input.instanceId, input.ruleKey],
   );
+  if (!receipt) return;
+  const instance = await db.queryOne<{ version_id: string }>(
+    "SELECT version_id FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2", [input.workspaceId, input.instanceId],
+  );
+  if (!instance) return;
+  const { compiled: { definition } } = await loadNeoApplicationDefinitionVersion(db, {
+    workspaceId: input.workspaceId, versionId: instance.version_id,
+  });
+  if (definition.payments.currency === input.currency && definition.payments.rules.some((rule) =>
+    rule.key === input.ruleKey && rule.purpose === "booking" && rule.amountMinorUnits === input.amountMinorUnits,
+  )) return receipt;
 }
 
 export async function reserveNeoProgrammePayment(db: AppDatabase, input: PaymentReservation) {
@@ -685,6 +697,22 @@ async function receiveProgrammeRefund(
       await reconcileNeoProgrammePaymentEvidence(tx, {
         workspaceId: reference.workspace_id, instanceId: reference.instance_id, submissionId: reference.submission_id, evidenceEventId: allocationId!, now,
       });
+      const evidenceKey = createHash("sha256").update(JSON.stringify(reference.id)).digest("hex");
+      const booking = await tx.queryOne<{ schedule_id: string; subject_id: string }>(
+        `INSERT INTO neo_booking_notices
+           (workspace_id, schedule_id, id, subject_id, customer_key, kind, starts_at, revision, delivered_at)
+         SELECT workspace_id, schedule_id, $3, id, customer_key, 'payment_refunded', starts_at, revision, $4
+         FROM neo_bookings WHERE workspace_id = $1 AND payment_evidence_key = $2 AND status = 'confirmed'
+         RETURNING schedule_id, subject_id`,
+        [reference.workspace_id, evidenceKey, `neo-booking-refund:${allocationId}`, now],
+      );
+      if (booking) {
+        await recordNeoWorkspaceAuditEvent(tx, {
+          workspaceId: reference.workspace_id, actor: { type: "system" }, action: "neo.booking.payment_refunded",
+          subjectType: "neo_booking", subjectId: booking.subject_id,
+          metadata: { scheduleId: booking.schedule_id, amountMinorUnits: refund.amount, currency: refund.currency }, now,
+        });
+      }
     }
     if (matched && !allocation) await releaseFullyRefundedCheckout(tx, reference);
     const disposition = allocation ? "refunded" : matched ? "refund_reconciled" : "refund_review";
