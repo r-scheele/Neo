@@ -22,6 +22,20 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_procedure_versions", category: "workspace_metadata",
+    privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "Keep published contracts for historical runs, including after deprecation." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Versions cascade with the workspace." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_procedure_runs", category: "workspace_metadata",
+    privacySensitiveFields: ["actor_user_id", "session_id", "request_key", "inputs_json", "evidence_json", "confirmation_id"],
+    retention: { kind: "while_active", note: "Runs and allowlisted evidence follow the workspace and initiating participant." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Runs cascade with the workspace version or participant. Queue and confirmation records follow their own retention rules." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_context_compactions",
     category: "workspace_metadata",
     privacySensitiveFields: ["owner_user_id", "chat_session_id", "through_message_id", "snapshot_json", "result_json"],

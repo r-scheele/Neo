@@ -4,7 +4,7 @@ import { exportNeoDocumentChecklist, listNeoApplicantDocumentProgrammes, listNeo
 import { loadNeoGeneratedPage, NeoGeneratedPageError, previewNeoGeneratedPage, type NeoGeneratedPage } from "../neo-core/generated-pages";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
-import { resolveNeoProgrammeSession } from "./neo-programme-session";
+import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 const APPLICANT_DOCUMENTS_PATH = "document-checklists/applicants";
@@ -18,11 +18,11 @@ export function neoProgrammeReviewsHref(area: "seller" | "workspace", workspaceI
 }
 
 export async function neoProgrammePageResponse(
-  db: AppDatabase, method: string, parts: string[], search: URLSearchParams, cookie: string | undefined, secret: string | undefined,
+  db: AppDatabase, method: string, parts: string[], search: URLSearchParams, resolveSession: NeoProgrammeSessionResolver,
 ): Promise<WebResponse> {
   if (method !== "GET") return programmeHtmlResponse(405, "<h1>This page is read-only</h1>");
   const seller = parts[0] === "seller";
-  const session = await resolveNeoProgrammeSession(db, seller, cookie, secret);
+  const session = await resolveSession(seller);
   if (!session) return programmeHtmlResponse(401, seller
     ? '<h1>Sign in to view this programme</h1><a href="/seller">Sign in</a>'
     : "<h1>Sign in with your WhatsApp number to view this programme</h1>");
