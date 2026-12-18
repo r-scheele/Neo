@@ -192,9 +192,12 @@ test("application verification keeps evidence out of server logs, telemetry and 
       assert.equal(response.headers.get("cache-control"), "private, no-store");
       const requestId = response.headers.get("x-request-id");
       assert.ok(requestId?.startsWith("req_"), "verification must generate its own request ID");
-      assert.ok(telemetry.some((entry) => (entry as { requestId?: string }).requestId === requestId));
-      assert.ok(logs.some((entry) => (entry as { event?: string; requestId?: string }).event === "http.request"
-        && (entry as { requestId?: string }).requestId === requestId));
+      // Verification routes are Neo Core operations: one bounded operation event per request, no path or client ID.
+      assert.ok(logs.some((entry) => {
+        const event = entry as { event?: string; operation?: string; requestId?: string; path?: unknown };
+        return event.event === "neo_core.operation" && event.operation === "application_review"
+          && event.requestId === requestId && !("path" in event);
+      }));
       const payload = await response.json() as {
         csrf: string; policyVersion: string; requestId: string; status: string; attempts: number; confirmation: string; error?: string;
       };
