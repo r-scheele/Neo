@@ -185,8 +185,12 @@ test("both programmes render controlled components with session, workspace, role
     assert(reviewer.components.every(({ type }) => type !== "payment" && type !== "financial_summary"));
     const reviewerTable = await loadNeoGeneratedPage(db, { ...entry, actorUserId: reader.id, search: "Stars" });
     assert.match(JSON.stringify(reviewerTable), /Abuja Stars/);
-    assert.doesNotMatch(JSON.stringify(reviewerTable), /Private Stars Record/);
-    await assert.rejects(queryGenericRecords(db, { ...programme, actorUserId: reader.id, recordType: "team" }), { code: "forbidden" });
+    assert.match(JSON.stringify(reviewerTable), /Private Stars Record/);
+    const reviewerRecords = await queryGenericRecords(db, { ...programme, actorUserId: reader.id, recordType: "team" });
+    assert.equal(reviewerRecords.total, 1);
+    await assert.rejects(queryGenericRecords(db, {
+      ...programme, instanceId: legacyInstance.id, actorUserId: reader.id, recordType: "team",
+    }), { code: "forbidden" });
     const visitorRole = await createNeoWorkspaceRole(db, { ...actor, key: "page_visitor", name: "Programme visitor", permissions: ["programme.read"] });
     const visitor = await createNeoWorkspaceInvitation(db, {
       ...actor, invitedPhoneNumber: limited.phoneNumber, roleKey: "page_visitor",

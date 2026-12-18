@@ -30,6 +30,21 @@ import { createOrderFromVariant } from "../src/commerce/orders";
 import { mockLogisticsProvider } from "../src/shared/shipments";
 import { initiatePayment, processPaymentWebhook } from "../src/shared/payments";
 
+test("replay keeps numeric support references intact without exposing account numbers", () => {
+  const reference = "NEO-SUP-1234567890";
+  assert.deepEqual(redactConversationReplayEvidence({
+    supportReference: reference,
+    resultReference: reference,
+    message: reference,
+    unrelated: { resultReference: "1234567890" },
+  }), {
+    supportReference: reference,
+    resultReference: reference,
+    message: "NEO-SUP-[redacted-account]",
+    unrelated: { resultReference: "[redacted-account]" },
+  });
+});
+
 test("replay redaction preserves opaque action and order keys that resemble phone numbers", () => {
   const actionKey = "seller-follow-up:12345678-1234-1234-1234-080123456789:buyer-id:payment_reminder";
   const orderNumber = "NEO-20260718-08012345";

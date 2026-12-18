@@ -393,9 +393,9 @@ test("approval cards cannot combine an old role with a newly granted scope", asy
             return <T>(action: (transaction: AppDatabase) => Promise<T> | T) =>
               targetDb.transaction((transaction) => action(interleave(transaction)));
           }
-          if (key === "query") {
+          if (key === "queryOne") {
             return async (sql: string, params?: unknown[]) => {
-              if (!hitScopeRead && sql.includes("FROM neo_workspace_member_scopes") && params?.[0] === person.memberId) {
+              if (!hitScopeRead && sql.includes("FROM neo_workspace_member_scopes") && params?.[1] === person.userId) {
                 hitScopeRead = true;
                 mutation = changeNeoWorkspaceMemberRole(writing, {
                   ...f.manager, memberId: person.memberId, roleKey: "coordinator",
@@ -413,7 +413,7 @@ test("approval cards cannot combine an old role with a newly granted scope", asy
                 }
                 assert.ok(committed || lockWait, "The membership writer reached the role/scope change.");
               }
-              return await targetDb.query(sql, params);
+              return await targetDb.queryOne(sql, params);
             };
           }
           const value = Reflect.get(targetDb, key, receiver);

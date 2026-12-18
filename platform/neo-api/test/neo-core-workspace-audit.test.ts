@@ -6,6 +6,9 @@ import test from "node:test";
 import { createUser } from "../src/commerce/commerce";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
+import { NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
+import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
+import { createProgrammeInstance } from "../src/neo-core/programme-runtime";
 import {
   assertNeoCoreDataClassificationCovers,
   NEO_CORE_DATA_CLASSIFICATION,
@@ -226,8 +229,16 @@ test("integrated workspace, membership and public-token mutations append immutab
       roleKey: "reviewer", expiresAt: "2026-12-16T10:00:00.000Z", now: NOW,
     });
     await acceptNeoWorkspaceInvitation(db, { actorUserId: invited.id, token: inviteToken, now: "2026-12-15T10:02:00.000Z" });
+    const actor = { actorUserId: owner.id, workspaceId: workspace.id };
+    const draft = await createNeoApplicationDraft(db, {
+      ...actor, key: "audit", name: "Audit Programme", definition: NEO_TRAINING_ACADEMY_EXAMPLE, now: NOW,
+    });
+    const application = { ...actor, definitionId: draft.id };
+    const preview = await previewNeoApplicationDefinition(db, application);
+    await publishNeoApplicationDefinition(db, { ...application, expectedDigest: preview.digestSha256, now: NOW });
+    const instance = await createProgrammeInstance(db, { ...application, key: "audit", name: "Audit Programme", now: NOW });
     const { record: publicToken, token: rawPublicToken } = await issueNeoPublicAccessToken(db, {
-      actorUserId: owner.id, workspaceId: workspace.id, scopeType: "programme", scopeRef: "programme-audit",
+      ...actor, scopeType: "programme", scopeRef: instance.id,
       capabilities: ["record.read"], label: "Audit link", expiresAt: "2026-12-16T10:00:00.000Z", now: NOW,
     });
     await revokeNeoPublicAccessToken(db, { actorUserId: owner.id, workspaceId: workspace.id, tokenId: publicToken.id, now: "2026-12-15T10:03:00.000Z" });

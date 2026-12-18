@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { isAbsolute } from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "../shared/db";
@@ -5,13 +7,18 @@ import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, com
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
-import { queueSnapshot, runDurableWorkerOnce } from "../shared/durable-queue";
+import { queueSnapshot, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
+import { buildNeoBookingOutboxHandler, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
+import { withNeoMonthlyReportOutbox } from "../neo-core/programme-report-schedules";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
-import { purgeExpiredNeoDocuments } from "../neo-core/document-collection";
+import { neoApplicationMessagingQueue, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
+import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campaigns";
+import { purgeExpiredNeoDocuments, type NeoDocumentInspection } from "../neo-core/document-collection";
 import { createNeoProgrammeSandboxPaystackProvider, NeoProgrammePaymentError, receiveNeoProgrammePaymentWebhook } from "../neo-core/programme-payment-intents";
+import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../neo-core/programme-message-sources";
 import { randomUUID } from "node:crypto";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
 import { createHomesSearchAgentHandler } from "../homes/mobile-search-agent/index";
@@ -57,6 +64,7 @@ import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCa
 import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
 import { webResponseForRequest } from "./web";
+import { createNeoRegistrationQueue, NEO_REGISTRATION_DOMAIN, parseNeoRegistrationProgrammes } from "../../../../whatsapp/neo-registration/src/registration";
 import { isNeoPublicRegistrationPath } from "./neo-public-registration";
 import { processBuyerCheckoutFlowRequest, BuyerCheckoutFlowError } from "../../../../whatsapp/neo-commerce/src/buyer-checkout-flow";
 import {
@@ -81,12 +89,13 @@ const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const REGISTRATION_RATE_LIMIT = { max: 60, name: "registration", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; bookingHandoff?: Parameters<typeof buildNeoBookingOutboxHandler>[0]; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
   const env = input.env ?? readEnv();
   const whatsappChannelRoutes = whatsappRouteDirectoryFromEnv(env);
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
+  const inspectNeoDocument = input.inspectNeoDocument ?? configuredDocumentScanner(env.NEO_DOCUMENT_SCANNER_PATH);
   const rawUploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
   const identityProvider = input.identityProvider ?? createIdentityProviderFromEnv(env);
   const rawNinVerificationProvider = input.ninVerificationProvider ?? createNinVerificationProviderFromEnv(env);
@@ -145,6 +154,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       ),
     ];
   }));
+  const registrationProgrammes = parseNeoRegistrationProgrammes(env.NEO_WHATSAPP_REGISTRATION);
+  const registrationRoutes = [...whatsappRoutesById.values()].filter((route) => route.enabled && route.domain === NEO_REGISTRATION_DOMAIN);
+  if (registrationProgrammes.some((programme) => !registrationRoutes.some((route) => route.routeId === programme.routeId))) {
+    throw new Error("WhatsApp registration programme needs an enabled registration route.");
+  }
+  const registrationQueue = registrationRoutes.length ? createNeoRegistrationQueue({
+    programmes: registrationProgrammes, routes: whatsappRoutesById, providers: whatsappProvidersByRouteId,
+    secret: env.AUTH_SESSION_SECRET ?? "", origin: applicationUrl(env),
+  }) : undefined;
   const homesRoute = whatsappRoutesById.get(HOMES_MOBILE_DEFAULT_ROUTE_ID);
   const homesWhatsAppProvider = homesRoute?.enabled && homesRoute.domain === "homes"
     && homesRoute.tenantId === HOMES_MOBILE_DEFAULT_TENANT_ID && homesRoute.environment === env.APP_ENV
@@ -191,7 +209,13 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     refund: providerCertificationGate(env, certificationTargets.refund),
   }, betaPolicy);
   const ninVerificationProvider = createCertifiedNinProvider(db, rawNinVerificationProvider, providerCertificationGate(env, certificationTargets.identity), betaPolicy);
+  const campaignAdapters = env.APP_ENV === "local" || env.APP_ENV === "test"
+    ? new Map(input.neoCampaignMockAdapters) : undefined;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
+    domainQueueRegistrations: [
+      neoApplicationMessagingQueue(undefined, isNeoProgrammeMessageSourceEligible, campaignAdapters),
+      ...(registrationQueue ? [registrationQueue] : []),
+    ],
     whatsappProvider,
     paymentProvider,
     logisticsProvider,
@@ -240,11 +264,22 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappProvidersByRouteId,
     homesMobileAuth: { env, route: homesRoute },
   });
-  const scheduledOutbox = buildNeoScheduledOutboxHandler({ closeProgramme: closeNeoProgrammeFromScheduledAction });
+  const programmeOutbox = withNeoMonthlyReportOutbox(buildNeoScheduledOutboxHandler({
+    closeProgramme: closeNeoProgrammeFromScheduledAction, handoff: handoffNeoScheduledMessage,
+  }));
+  const bookingOutbox = buildNeoBookingOutboxHandler(input.bookingHandoff);
+  const scheduledHandler = (command: Parameters<ScheduledOutboxHandler["execute"]>[1]) =>
+    command.commandContractVersion === NEO_BOOKING_COMMAND_CONTRACT ? bookingOutbox : programmeOutbox;
+  const scheduledOutbox: ScheduledOutboxHandler = {
+    lockScope: (db, command) => scheduledHandler(command).lockScope(db, command),
+    execute: (db, command, now) => scheduledHandler(command).execute(db, command, now),
+    recordFailure: (db, command, now) => scheduledHandler(command).recordFailure(db, command, now),
+  };
   let workerRunning = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
   let lastNeoDocumentCleanup = 0;
+  let lastNeoCampaignSweep = 0;
   let lastWorkflowDeadlineSweep = 0;
   const runWorker = async () => {
     if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
@@ -260,11 +295,20 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5 }).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", error instanceof Error ? error.name : "UnknownError");
         });
+        await sweepNeoDocumentMessages(db, { now: new Date().toISOString(), limit: 5 }).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo document reminder sweep failed", error instanceof Error ? error.name : "UnknownError");
+        });
       }
       if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {
         lastWorkflowDeadlineSweep = Date.now();
         await sweepNeoWorkflowDeadlines(db).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo workflow deadline sweep failed", error instanceof Error ? error.name : "UnknownError");
+        });
+      }
+      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoCampaignSweep >= 1_000) {
+        lastNeoCampaignSweep = Date.now();
+        await sweepNeoCommunicationCampaigns(db, { now: new Date().toISOString() }, campaignAdapters).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", error instanceof Error ? error.name : "UnknownError");
         });
       }
       for (let index = 0; index < 50 && !shuttingDown; index += 1) {
@@ -456,6 +500,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             signature,
             traceId: requestId,
             channelRoutes: whatsappChannelRoutes,
+            registrationProgrammes,
             environment: env.APP_ENV,
             closedBeta: betaPolicy,
             prepareSensitiveEvent: async (event) => {
@@ -658,9 +703,12 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       const webBody = request.method === "POST" ? await readWebBody(request, contentType) : undefined;
       const webResponse = await webResponseForRequest(db, env, request.method, request.url, webBody, {
         hostname,
+        authorization: headerValue(request.headers.authorization),
         cookie: headerValue(request.headers.cookie),
         contentType,
+        programmeSandboxPayments,
         uploadStorage,
+        inspectNeoDocument,
         identityProvider,
         payoutProvider,
         paymentProvider,
@@ -695,6 +743,22 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   }) as typeof server.close;
 
   return server;
+}
+
+function configuredDocumentScanner(executable?: string): NeoDocumentInspection | undefined {
+  if (!executable || !isAbsolute(executable)) return undefined;
+  return ({ data }) => new Promise((resolve, reject) => {
+    const child = execFile(executable, [], { timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 1024, env: {} }, (error, stdout) => {
+      const verdict = stdout.trim();
+      if (error || (verdict !== "accepted" && verdict !== "rejected")) {
+        reject(new Error("Document inspection is unavailable."));
+      } else {
+        resolve(verdict);
+      }
+    });
+    child.stdin?.on("error", reject);
+    child.stdin?.end(data);
+  });
 }
 
 function requestHostname(request: IncomingMessage): string {

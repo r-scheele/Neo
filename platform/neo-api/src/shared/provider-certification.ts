@@ -8,7 +8,7 @@ import type { PaymentProvider } from "./payments";
 import type { PayoutProvider } from "./payout-provider";
 import type { LogisticsProvider } from "./shipments";
 import type { UploadStorage } from "./uploads";
-import type { WhatsAppProvider } from "./whatsapp-contracts";
+import type { WhatsAppOutboundMessage, WhatsAppProvider } from "./whatsapp-contracts";
 import type { NinVerificationProvider } from "./nin-verification";
 
 export const PROVIDER_CAPABILITIES = ["whatsapp", "meta_catalogue", "payment", "refund", "logistics", "object_storage", "identity", "payout"] as const;
@@ -245,11 +245,13 @@ export async function validProviderCertification(
   return row ? await getProviderCertificationRun(db, row.id) : undefined;
 }
 
+export class ProviderCertificationRequiredError extends Error {}
+
 export async function assertProviderCertification(db: AppDatabase, gate: ProviderCertificationGate): Promise<void> {
   if (!gate.required) return;
   if (!await validProviderCertification(db, gate.target)) {
     const target = normalizeTarget(gate.target);
-    throw new Error(`Provider capability ${target.capability}/${target.provider} is disabled because its exact environment, adapter, credential, and callback certification is missing, failed, expired, or revoked.`);
+    throw new ProviderCertificationRequiredError(`Provider capability ${target.capability}/${target.provider} is disabled because its exact environment, adapter, credential, and callback certification is missing, failed, expired, or revoked.`);
   }
 }
 
@@ -330,6 +332,10 @@ export function assertProviderCertificationEvidenceTarget(
 }
 
 export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: WhatsAppProvider, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy): WhatsAppProvider {
+  const prepareMessageSend = async (message: WhatsAppOutboundMessage) => {
+    if (!await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber)) await assertProviderCertification(db, gate);
+    return provider.prepareMessageSend ? await provider.prepareMessageSend(message) : () => provider.sendMessage(message);
+  };
   return {
     name: provider.name,
     verifyWebhookSignature: (rawBody, signature) => provider.verifyWebhookSignature(rawBody, signature),
@@ -339,9 +345,9 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
       if (!file.toPhoneNumber || !await isClosedBetaPhoneAuthorized(db, closedBeta, file.toPhoneNumber)) await assertProviderCertification(db, gate);
       return await provider.uploadMedia!(file);
     } : undefined,
+    prepareMessageSend,
     async sendMessage(message) {
-      if (!await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber)) await assertProviderCertification(db, gate);
-      return await provider.sendMessage(message);
+      return await (await prepareMessageSend(message))();
     },
   };
 }

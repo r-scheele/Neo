@@ -10,9 +10,10 @@ import {
 import {
   NeoTenantIsolationError,
   resolveNeoCoreTenantContext,
+  resolveNeoProgrammeTenantContext,
   type NeoTenantIsolationErrorCode,
 } from "./tenant-isolation";
-import { resolveNeoPublicAccessToken } from "./public-access";
+import { resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess } from "./public-access";
 import { hasCurrentReviewedNeoDocuments, refreshNeoMissingDocumentReminders } from "./document-collection";
 import { netPaymentForSlot, programmePaymentSlots, readPaymentSlotBalances } from "./programme-payment-balances";
 import { scheduledActionProblem } from "./scheduled-action-rules";
@@ -167,7 +168,7 @@ export async function createProgrammeInstance(db: AppDatabase, input: {
 
 export async function getProgrammeInstance(db: AppDatabase, input: { actorUserId: string; workspaceId: string; instanceId: string }): Promise<NeoProgrammeInstanceRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId"]), "Programme instance read");
-  const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.read");
+  const context = await requireProgrammeContext(db, input, "programme.read", { instanceId: input.instanceId });
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
   return mapInstanceRow(await loadInstanceRow(db, context.workspaceId, instanceId));
 }
@@ -183,7 +184,7 @@ export async function transitionProgrammeInstanceStatus(db: AppDatabase, input: 
   actorUserId: string; workspaceId: string; instanceId: string; to: NeoProgrammeInstanceStatus; closesAt?: string; now?: string;
 }): Promise<NeoProgrammeInstanceRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "to", "closesAt", "now"]), "Programme instance status change");
-  const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
+  const context = await requireProgrammeContext(db, input, "programme.manage", { instanceId: input.instanceId });
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
   const to = enumValue(input.to, "Instance status", ["draft", "open", "paused", "closed", "archived"] as const);
   const now = validateNow(input.now);
@@ -317,8 +318,17 @@ export async function createProgrammeSubmission(db: AppDatabase, input: CreatePr
   actorUserId: string; workspaceId: string;
 }): Promise<NeoProgrammeSubmissionRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "kind", "parentSubmissionId", "recordKey", "participantIndex", "answers", "now"]), "Programme submission creation");
-  const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
+  const context = await requireProgrammeContext(db, input, "programme.manage", { instanceId: input.instanceId });
   return await createSubmission(db, context, input);
+}
+
+export async function createStaffProgrammeFormApplication(db: AppDatabase, input: {
+  actorUserId: string; workspaceId: string; instanceId: string; formKey: string; recordKey: string; linkedRecordId?: string;
+}) {
+  const context = await requireProgrammeContext(db, input, "programme.manage", { instanceId: input.instanceId });
+  return await createSubmission(db, context, {
+    instanceId: input.instanceId, kind: "application", recordKey: input.recordKey,
+  }, randomUUID(), { key: input.formKey, linkedRecordId: input.linkedRecordId });
 }
 
 export async function createPublicProgrammeApplication(db: AppDatabase, input: {
@@ -337,7 +347,8 @@ export async function createPublicProgrammeApplication(db: AppDatabase, input: {
 }
 
 async function createSubmission(
-  db: AppDatabase, context: ProgrammeSubmissionActor, input: CreateProgrammeSubmission, id = randomUUID(),
+  db: AppDatabase, context: ProgrammeSubmissionActor, input: CreateProgrammeSubmission, generatedId: string = randomUUID(),
+  staffForm?: { key: string; linkedRecordId?: string },
 ): Promise<NeoProgrammeSubmissionRecord> {
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
   const kind = enumValue(input.kind, "Submission kind", ["application", "participant"] as const);
@@ -362,11 +373,24 @@ async function createSubmission(
         }
       }
       const definition = (await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id)).compiled.definition;
+      let id = generatedId;
       let recordKey: string;
       let participantIndex: number | undefined;
       if (kind === "application") {
         recordKey = input.recordKey === undefined ? definition.capacity.recordKey : requiredKey(input.recordKey, "Submission record key");
         if (recordKey !== definition.capacity.recordKey) throw new NeoProgrammeRuntimeError("invalid_input", "Application submission record key does not match the programme capacity record.");
+        const linkedRecordKey = definition.capacity.linkedRecordKey;
+        if (linkedRecordKey) {
+          if (!staffForm?.linkedRecordId) throw new NeoProgrammeRuntimeError("invalid_input", "Select an existing record for this application.");
+          id = requiredText(staffForm.linkedRecordId, "Linked record id", 200);
+          await requireActiveLinkedRecord(transaction, context.workspaceId, instanceId, linkedRecordKey, id);
+          // Sharing the source record's ID makes its application unique through the existing primary key.
+        } else if (staffForm?.linkedRecordId !== undefined) {
+          throw new NeoProgrammeRuntimeError("invalid_input", "This programme does not link applications to records.");
+        }
+        if (staffForm && !definition.forms.some((form) => form.key === staffForm.key && form.recordKey === recordKey)) {
+          throw new NeoProgrammeRuntimeError("not_found", "Programme form not found.");
+        }
       } else {
         const parent = await transaction.queryOne<SubmissionRow>("SELECT * FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND id = $3", [context.workspaceId, instanceId, parentSubmissionId!]);
         if (!parent || parent.kind !== "application") throw new NeoProgrammeRuntimeError("not_found", "Parent application submission not found.");
@@ -406,6 +430,12 @@ async function createSubmission(
         [id, context.workspaceId, instanceId, kind, parentSubmissionId ?? null, recordKey, participantIndex ?? null, answersJson,
           context.actorUserId ?? null, context.publicFormSubmissionId ? "public_token" : "user", now],
       );
+      if (staffForm) {
+        await transaction.execute(
+          "INSERT INTO neo_form_drafts (workspace_id, instance_id, submission_id, form_key) VALUES ($1, $2, $3, $4)",
+          [context.workspaceId, instanceId, id, staffForm.key],
+        );
+      }
       const record = mapSubmissionRow(await loadSubmissionRow(transaction, context.workspaceId, id));
       await auditSubmission(transaction, context, {
         action: NEO_PROGRAMME_LIFECYCLE_ACTIONS.submissionCreated,
@@ -421,11 +451,19 @@ async function createSubmission(
   }
 }
 
+async function requireActiveLinkedRecord(db: AppDatabase, workspaceId: string, instanceId: string, recordKey: string, recordId: string) {
+  const record = await db.queryOne(
+    "SELECT id FROM neo_records WHERE workspace_id = $1 AND instance_id = $2 AND record_type = $3 AND id = $4 AND archived_at IS NULL",
+    [workspaceId, instanceId, recordKey, recordId],
+  );
+  if (!record) throw new NeoProgrammeRuntimeError("not_found", "Linked record not found.");
+}
+
 export async function updateProgrammeSubmissionDraft(db: AppDatabase, input: {
   actorUserId: string; workspaceId: string; submissionId: string; answers: Record<string, unknown>; now?: string;
 }): Promise<NeoProgrammeSubmissionRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "submissionId", "answers", "now"]), "Submission draft update");
-  const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
+  const context = await requireProgrammeContext(db, input, "programme.manage", { submissionId: input.submissionId });
   return await updateSubmissionDraft(db, context, input);
 }
 
@@ -560,6 +598,8 @@ async function transitionSubmission(
       if (instance.status !== "open") throw new NeoProgrammeRuntimeError("instance_closed", "Programme instance is not open for submissions.");
       assertRegistrationWindowOpen(instance, now);
       if (before.kind === "application") {
+        const linkedRecordKey = definition?.capacity.linkedRecordKey;
+        if (linkedRecordKey) await requireActiveLinkedRecord(transaction, context.workspaceId, instanceId, linkedRecordKey, submissionId);
         const form = await transaction.queryOne<{ ready_to_submit: boolean }>(
           "SELECT ready_to_submit FROM neo_form_drafts WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
           [context.workspaceId, instance.id, submissionId],
@@ -644,14 +684,10 @@ export async function commitPreparedProgrammeForm(db: AppDatabase, input: {
   workspaceId: string; instanceId: string; submissionId: string; roster: ReadonlyArray<Record<string, unknown>>;
 } & ({ actorUserId: string } | { token: string })): Promise<NeoProgrammeSubmissionRecord> {
   return await db.transaction(async (transaction) => {
-    const publicAccess = "token" in input
-      ? await resolveNeoPublicAccessToken(transaction, {
-        token: input.token, workspaceId: input.workspaceId, scopeType: "submission", scopeRef: input.submissionId,
-        requiredCapability: "form.submit", lockForRead: true,
-      })
-      : undefined;
+    const publicAccess = "token" in input;
+    const replacement = publicAccess ? await resolveNeoRegistrationFormAccess(transaction, input) : undefined;
     const member = "actorUserId" in input
-      ? await requireTenantContext(transaction, input.actorUserId, input.workspaceId, "programme.manage")
+      ? await requireProgrammeContext(transaction, { actorUserId: input.actorUserId, workspaceId: input.workspaceId }, "programme.manage", { instanceId: input.instanceId })
       : undefined;
     if (!publicAccess && !member) throw new NeoProgrammeRuntimeError("not_found", "Programme form not found.");
     const workspaceId = input.workspaceId;
@@ -662,6 +698,9 @@ export async function commitPreparedProgrammeForm(db: AppDatabase, input: {
       [workspaceId, input.instanceId, input.submissionId],
     );
     if (!instance) throw new NeoProgrammeRuntimeError("not_found", "Programme instance not found.");
+    if (publicAccess && replacement && !(await resolveNeoRegistrationFormAccess(transaction, input))?.canResubmit) {
+      throw new NeoProgrammeRuntimeError("invalid_transition", "Replace the requested documents before submitting.");
+    }
     const application = await transaction.queryOne<{ ready_to_submit: boolean; created_by_user_id: string; status: NeoProgrammeSubmissionStatus }>(
       `SELECT f.ready_to_submit, s.created_by_user_id, s.status FROM neo_form_drafts f
        JOIN neo_programme_submissions s ON s.workspace_id = f.workspace_id AND s.instance_id = f.instance_id AND s.id = f.submission_id
@@ -721,14 +760,14 @@ async function auditSubmission(db: AppDatabase, context: ProgrammeSubmissionActo
 
 export async function getProgrammeSubmission(db: AppDatabase, input: { actorUserId: string; workspaceId: string; submissionId: string }): Promise<NeoProgrammeSubmissionRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "submissionId"]), "Submission read");
-  const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "submission.read");
+  const context = await requireProgrammeContext(db, input, "submission.read", { submissionId: input.submissionId });
   const submissionId = requiredText(input.submissionId, "Submission id", 200);
   return mapSubmissionRow(await loadSubmissionRow(db, context.workspaceId, submissionId));
 }
 
 export async function getProgrammeCapacitySummary(db: AppDatabase, input: { actorUserId: string; workspaceId: string; instanceId: string }): Promise<NeoProgrammeCapacitySummary> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId"]), "Programme capacity summary");
-  const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.read");
+  const context = await requireProgrammeContext(db, input, "programme.read", { instanceId: input.instanceId });
   if (!context.authorization.permissions.includes("payment.read")) {
     throw new NeoProgrammeRuntimeError("forbidden", "Access denied.");
   }
@@ -785,7 +824,7 @@ export async function proposeProgrammeCapacityChange(db: AppDatabase, input: {
   actorUserId: string; workspaceId: string; instanceId: string; proposedMaxApplications: number; now?: string;
 }): Promise<NeoProgrammeCapacityChangeRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "proposedMaxApplications", "now"]), "Capacity change proposal");
-  const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
+  const context = await requireProgrammeContext(db, input, "programme.manage", { instanceId: input.instanceId });
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
   const proposed = integerValue(input.proposedMaxApplications, "Proposed max applications", 1, 100_000);
   const now = validateNow(input.now);
@@ -817,7 +856,7 @@ export async function decideProgrammeCapacityChange(db: AppDatabase, input: {
   actorUserId: string; workspaceId: string; instanceId: string; changeId: string; decision: "approved" | "rejected"; now?: string;
 }): Promise<NeoProgrammeCapacityChangeRecord> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "changeId", "decision", "now"]), "Capacity change decision");
-  const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "programme.manage");
+  const context = await requireProgrammeContext(db, input, "programme.manage", { instanceId: input.instanceId });
   const instanceId = requiredText(input.instanceId, "Instance id", 200);
   const changeId = requiredText(input.changeId, "Capacity change id", 200);
   const decision = enumValue(input.decision, "Capacity change decision", ["approved", "rejected"] as const);
@@ -867,7 +906,7 @@ export async function recordProgrammePaymentEvent(db: AppDatabase, input: {
   status: NeoProgrammePaymentEventStatus; amountMinorUnits: number; currency: string; occurredAt?: string; now?: string;
 }): Promise<{ event: NeoProgrammePaymentEventRecord; duplicate: boolean; submission: NeoProgrammeSubmissionRecord }> {
   assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "instanceId", "submissionId", "providerEventKey", "status", "amountMinorUnits", "currency", "occurredAt", "now"]), "Payment event recording");
-  const context = await requireTenantContext(db, input.actorUserId, input.workspaceId, "payment.manage");
+  const context = await requireProgrammeContext(db, input, "payment.manage", { instanceId: input.instanceId });
   if (context.environment !== "test") {
     throw new NeoProgrammeRuntimeError("forbidden", "Programme payments require verified provider evidence.");
   }
@@ -941,6 +980,18 @@ async function cancelUnsettledProgrammePayments(db: AppDatabase, workspaceId: st
      WHERE workspace_id = $1 AND instance_id = $2 AND ($3::text IS NULL OR submission_id = $3)
        AND status IN ('reserved', 'initializing', 'pending', 'review')`, [workspaceId, instanceId, submissionId ?? null],
   );
+}
+
+async function requireProgrammeContext(
+  db: AppDatabase, { actorUserId, workspaceId }: { actorUserId: string; workspaceId: string },
+  permission: NeoProgrammePermission, target: Parameters<typeof resolveNeoProgrammeTenantContext>[2],
+) {
+  try {
+    return await resolveNeoProgrammeTenantContext(db, { actorUserId, workspaceId, permission }, target);
+  } catch (error) {
+    if (error instanceof NeoTenantIsolationError) throw new NeoProgrammeRuntimeError(error.code, error.message);
+    throw error;
+  }
 }
 
 async function requireTenantContext(db: AppDatabase, actorUserId: string, workspaceId: string, permission: NeoProgrammePermission, scope?: { type: "application"; ref: string }) {

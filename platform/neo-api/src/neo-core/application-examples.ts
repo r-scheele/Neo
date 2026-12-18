@@ -99,6 +99,7 @@ export const NEO_TRAINING_ACADEMY_EXAMPLE: NeoApplicationDefinition = {
     {
       key: "student",
       label: "Student",
+      nameFieldKey: "student_name",
       fields: [
         { key: "student_name", label: "Student name", type: "text", required: true, minLength: 2, maxLength: 120 },
         { key: "guardian_phone", label: "Guardian phone", type: "phone", required: true },

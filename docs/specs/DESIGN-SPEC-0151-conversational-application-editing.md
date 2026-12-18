@@ -1,0 +1,11 @@
+# Conversational application editing
+
+An authenticated seller opens an existing application through the Edit application link on the #150 publish result or `/seller/programmes/{workspaceId}/definitions/{definitionId}/edit`. The seller selects a form and describes one change. Supported requests add an optional question, make a question optional, remove a question from the selected form, set a question's visibility from a recorded select option, set a registration deadline, or increase capacity. Neo resolves field labels, options and record types against the selected published version. Ambiguous and compound edits require a narrower request.
+
+The review uses the existing form edit compiler and application compatibility report. It shows the changed question or registration term, affected pages, and any paths that need a migration. Relative registration deadlines are resolved in the workspace time zone and previewed as exact UTC instants. “Next Friday” means the next Friday strictly after the current local date. Publishing always requires the exact review action and a short-lived confirmation bound to the seller session, selected definition, published version, current draft and proposed digest. A changed published version or an independent draft invalidates confirmation.
+
+Publish through the existing lifecycle. Safe definition changes create an immutable new version for future programme runs. A capacity increase requires explicit confirmation and keeps any independent maximum payment amount intact. Existing instances keep their version, limits and answers. Field removals and visibility changes requiring data migration stay blocked. Historical versions can be inspected from the editor.
+
+Requests to show registrations with incomplete payment run a scoped read-only report with submission and payment permissions. Payment state comes from the top-level registration. The report uses references for submitted, active registrations with incomplete payment, along with programme names and existing payment statuses. It never issues a publish confirmation.
+
+Sellers with submission and payment read permissions can open **Incomplete payments** from a generated seller programme page. The report has a separate entry and uses the same permissions as the conversational report.

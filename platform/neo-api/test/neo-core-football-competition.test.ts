@@ -230,7 +230,6 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     assert.equal((await request(draftPath)).status, 404);
     const formHtml = await (await request(draftPath, draftCookie)).text();
     assert.equal([...formHtml.matchAll(/name="answer\.players\.\d+\.player_name"/g)].length, 18);
-    assert.match(formHtml, /Team eligibility letter/);
     const withoutLetter = await savePublicNeoFormDraft(db, {
       ...formScope(first), expectedRevision: 1, answers: answers(1),
     });
@@ -257,7 +256,8 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     assert.equal(recovered.revision, complete.expectedRevision);
     const resumed = await (await request(draftPath, draftCookie)).text();
     assert.match(resumed, /Abuja Team 1/);
-    assert.match(resumed, /Upload saved/);
+    // The letter appears with its review state once the document request exists.
+    assert.match(resumed, /<legend>Team eligibility letter<\/legend><p>Awaiting review · Required/);
     assert.equal(checkoutCalls, 0);
     await assert.rejects(checkout(first.submissionId), { code: "unavailable" });
     const submitted = await request(draftPath, draftCookie, new URLSearchParams({

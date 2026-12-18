@@ -6,9 +6,10 @@ import {
 } from "../shared/durable-queue";
 import type { NeoApplicationDefinition, NeoScheduledActionDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
-import { netPaymentForSlot, readPaymentSlotBalances } from "./programme-payment-balances";
+import { hasUnlinkedPaymentEvidence, netPaymentForSlot, readPaymentSlotBalances } from "./programme-payment-balances";
 import { scheduledActionProblem } from "./scheduled-action-rules";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
+import { meterNeoSandboxOperation } from "./workspace-billing";
 
 const SCHEDULED_DOMAIN = "neo_core";
 const SCHEDULED_CONTRACT = "neo-scheduled-action-v1";
@@ -46,11 +47,16 @@ export async function recordNeoScheduleEvent(db: AppDatabase, scope: SchedulePro
     if (!matchesEvent(scope.definition, rule, event) || scheduledActionProblem(scope.definition, rule)) continue;
     for (const occurrence of matchingOccurrences(scope.definition, rule, event)) {
       if (event.type === "payment_verified") {
+        // Repeat a handoff only if every linked message was suppressed before delivery.
         const history = await db.queryOne<{ count: number; hasHandoffOrPending: boolean }>(
           `SELECT COUNT(*) AS count,
-             COALESCE(BOOL_OR(schedule.handed_off_at IS NOT NULL OR command.status IN ('pending','retry','processing')), FALSE) AS "hasHandoffOrPending"
+             COALESCE(BOOL_OR(command.status IN ('pending','retry','processing')
+               OR (schedule.handed_off_at IS NOT NULL AND message.status IS DISTINCT FROM 'suppressed')), FALSE) AS "hasHandoffOrPending"
            FROM neo_scheduled_actions schedule
            JOIN outbox_commands command ON command.id = schedule.outbox_id AND command.tenant_id = schedule.workspace_id
+           LEFT JOIN neo_application_messages message ON message.workspace_id = schedule.workspace_id
+             AND message.instance_id = schedule.instance_id AND message.submission_id = schedule.submission_id
+             AND message.source_kind = 'schedule' AND message.source_id = schedule.id
            WHERE schedule.workspace_id = $1 AND schedule.instance_id = $2 AND schedule.version_id = $3
              AND schedule.submission_id = $4 AND schedule.rule_key = $5`,
           [scope.workspaceId, scope.instanceId, scope.versionId, event.submissionId, rule.key],
@@ -172,12 +178,12 @@ type ScheduleRow = {
 };
 type InstanceFacts = { status: string; closes_at: string | null; effective_max_applications: number };
 type SubmissionFacts = { status: string; payment_status: string; answers_json: string; form_key: string | null };
-type HandoffInput = ScheduleIdentity & {
-  submissionId: string; capabilityKey: string; ruleKey: string; idempotencyKey: string; now: string;
+export type NeoScheduledMessageHandoff = ScheduleIdentity & {
+  submissionId: string; actionId: string; versionId: string; capabilityKey: string; ruleKey: string; idempotencyKey: string; now: string;
 };
 type ScheduledHandlerDependencies = {
   closeProgramme: (db: AppDatabase, input: ScheduleIdentity & { actionId: string; command: OutboxCommand; now: string }) => Promise<boolean>;
-  handoff?: (db: AppDatabase, input: HandoffInput) => Promise<void>;
+  handoff?: (db: AppDatabase, input: NeoScheduledMessageHandoff, allowQueue: () => Promise<boolean>) => Promise<void | boolean>;
 };
 
 export function buildNeoScheduledOutboxHandler(dependencies: ScheduledHandlerDependencies): ScheduledOutboxHandler {
@@ -246,6 +252,8 @@ async function executeScheduledAction(
       ? instance.closes_at === action.anchor_at && instance.closes_at <= now
       : await countOccupiedRegistrations(db, action.workspace_id, action.instance_id) >= instance.effective_max_applications;
     if (!matches) return "condition_false";
+    const denial = await scheduledEntitlementDenial(db, action, now);
+    if (denial) return denial;
     const closed = await dependencies.closeProgramme(db, {
       workspaceId: action.workspace_id, instanceId: action.instance_id, actionId: action.id, command, now,
     });
@@ -258,12 +266,7 @@ async function executeScheduledAction(
     throw new DeferredCommandError(new Date(Math.min(Date.parse(now) + HANDOFF_WINDOW_MS, expiresAt)).toISOString());
   }
   if (!action.submission_id || !rule.action.capability) return "rule_unavailable";
-  const submission = await db.queryOne<SubmissionFacts>(
-    `SELECT s.status, s.payment_status, s.answers_json, f.form_key FROM neo_programme_submissions s
-     LEFT JOIN neo_form_drafts f ON f.workspace_id = s.workspace_id AND f.instance_id = s.instance_id AND f.submission_id = s.id
-     WHERE s.workspace_id = $1 AND s.instance_id = $2 AND s.id = $3 AND s.kind = 'application'`,
-    [action.workspace_id, action.instance_id, action.submission_id],
-  );
+  const submission = await loadScheduledSubmission(db, action);
   if (!submission) return "submission_unavailable";
   if (!notificationMatches(definition, rule, submission)) return "condition_false";
   if (rule.trigger.type === "before_due_date") {
@@ -283,12 +286,61 @@ async function executeScheduledAction(
   if (rate?.first && rate.count >= HANDOFFS_PER_WINDOW) {
     throw new DeferredCommandError(new Date(Date.parse(rate.first) + HANDOFF_WINDOW_MS).toISOString());
   }
-  await handoff(db, {
+  // Take the audit lock only after messaging locks its channels and finds an eligible recipient.
+  let entitlement: Promise<string | undefined> | undefined;
+  const handedOff = await handoff(db, {
     workspaceId: action.workspace_id, instanceId: action.instance_id, submissionId: action.submission_id,
-    capabilityKey: rule.action.capability, ruleKey: rule.key, idempotencyKey: command.idempotencyKey, now,
+    actionId: action.id, versionId: action.version_id, capabilityKey: rule.action.capability,
+    ruleKey: rule.key, idempotencyKey: command.idempotencyKey, now,
+  }, async () => {
+    entitlement ??= scheduledEntitlementDenial(db, action, now);
+    return !(await entitlement);
   });
+  const denial = await entitlement;
+  if (denial) return denial;
+  if (handedOff === false) return "delivery_unavailable";
   await db.execute("UPDATE neo_scheduled_actions SET handed_off_at = $1 WHERE workspace_id = $2 AND id = $3", [now, action.workspace_id, action.id]);
   return "handed_off";
+}
+
+async function scheduledEntitlementDenial(db: AppDatabase, action: ScheduleRow, now: string) {
+  const entitlement = await meterNeoSandboxOperation(db, {
+    workspaceId: action.workspace_id, source: "scheduled_action",
+    operationId: action.id, metric: "automation_runs", delta: 1,
+  }, () => new Date(now));
+  return entitlement?.allowed === false ? `billing_${entitlement.reason}` : undefined;
+}
+
+export async function isNeoScheduledMessageEligible(db: AppDatabase, input: ScheduleIdentity & {
+  actionId: string; submissionId: string; now: string;
+}) {
+  const action = await db.queryOne<ScheduleRow>(
+    `SELECT action.* FROM neo_scheduled_actions action
+     JOIN neo_programme_instances instance ON instance.workspace_id = action.workspace_id
+       AND instance.id = action.instance_id AND instance.version_id = action.version_id
+     JOIN outbox_commands command ON command.id = action.outbox_id AND command.tenant_id = action.workspace_id
+       AND command.command_type = $6 AND command.status = 'completed'
+     WHERE action.workspace_id = $1 AND action.instance_id = $2 AND action.submission_id = $3 AND action.id = $4
+       AND action.due_at <= $5 AND action.handed_off_at IS NOT NULL
+       AND instance.status = 'open' AND (instance.closes_at IS NULL OR instance.closes_at > $5)`,
+    [input.workspaceId, input.instanceId, input.submissionId, input.actionId, input.now, NEO_SCHEDULED_COMMAND],
+  );
+  if (!action || Date.parse(input.now) - Date.parse(action.due_at) >= HANDOFF_MAX_AGE_MS) return false;
+  const { compiled: { definition } } = await loadNeoApplicationDefinitionVersion(db, { workspaceId: input.workspaceId, versionId: action.version_id });
+  const rule = definition.scheduledActions.find(({ key }) => key === action.rule_key);
+  if (!rule || rule.action.type === "close_registration" || scheduledActionProblem(definition, rule)) return false;
+  const submission = await loadScheduledSubmission(db, action);
+  return Boolean(submission && notificationMatches(definition, rule, submission)
+    && (rule.trigger.type !== "before_due_date" || !await instalmentReminderBlock(db, definition, rule, action)));
+}
+
+function loadScheduledSubmission(db: AppDatabase, action: ScheduleRow) {
+  return db.queryOne<SubmissionFacts>(
+    `SELECT s.status, s.payment_status, s.answers_json, f.form_key FROM neo_programme_submissions s
+     LEFT JOIN neo_form_drafts f ON f.workspace_id = s.workspace_id AND f.instance_id = s.instance_id AND f.submission_id = s.id
+     WHERE s.workspace_id = $1 AND s.instance_id = $2 AND s.id = $3 AND s.kind = 'application'`,
+    [action.workspace_id, action.instance_id, action.submission_id],
+  );
 }
 
 function notificationMatches(definition: NeoApplicationDefinition, rule: NeoScheduledActionDefinition, submission: SubmissionFacts): boolean {
@@ -319,23 +371,12 @@ function ownProperty(source: unknown, key: string): unknown {
 
 async function instalmentReminderBlock(db: AppDatabase, definition: NeoApplicationDefinition, rule: NeoScheduledActionDefinition, action: ScheduleRow) {
   const ruleKey = rule.trigger.paymentRuleKey!;
-  const instalments = scheduledInstalments(definition, ruleKey);
-  const position = instalments.findIndex(({ key }) => key === action.instalment_key);
-  if (position < 0) throw new Error("Scheduled instalment is unavailable.");
-  const balances = await readPaymentSlotBalances(db, [action.workspace_id, action.instance_id, action.submission_id!]);
-  if (balances.length) {
-    const instalment = instalments[position]!;
-    return netPaymentForSlot(balances, { ruleKey, instalmentKey: instalment.key }) >= instalment.amountMinorUnits ? "instalment_paid" : undefined;
-  }
-  const totalDue = instalments.slice(0, position + 1).reduce((total, instalment) => total + instalment.amountMinorUnits, 0);
-  const evidence = await db.queryOne<{ total: number }>(
-    `SELECT COALESCE(SUM(amount_minor_units), 0) AS total FROM neo_programme_payment_events
-     WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3 AND status = 'verified' AND currency = $4`,
-    [action.workspace_id, action.instance_id, action.submission_id, definition.payments.currency],
-  );
-  const unlinked = evidence?.total ?? 0;
-  if (unlinked > 0 && definition.payments.rules.length > 1) return "payment_reconciliation_required";
-  return unlinked >= totalDue ? "instalment_paid" : undefined;
+  const instalment = scheduledInstalments(definition, ruleKey).find(({ key }) => key === action.instalment_key);
+  if (!instalment) throw new Error("Scheduled instalment is unavailable.");
+  const scope = [action.workspace_id, action.instance_id, action.submission_id!];
+  if (await hasUnlinkedPaymentEvidence(db, scope)) return "payment_reconciliation_required";
+  const balances = await readPaymentSlotBalances(db, scope);
+  return netPaymentForSlot(balances, { ruleKey, instalmentKey: instalment.key }) >= instalment.amountMinorUnits ? "instalment_paid" : undefined;
 }
 
 function scheduledInstalments(definition: NeoApplicationDefinition, ruleKey: string | undefined) {

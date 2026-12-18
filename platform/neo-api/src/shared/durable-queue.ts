@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
@@ -7,8 +8,10 @@ import { safeRequestId } from "./request-correlation";
 
 export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
 export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "dead_letter";
+export const NEO_APPLICATION_MESSAGE = "neo_application_message" as const;
 export const NEO_SCHEDULED_COMMAND = "neo_scheduled_action" as const;
-export type OutboxCommandType = typeof NEO_SCHEDULED_COMMAND | "whatsapp_send" | "domain_notification" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
+export type OutboxCommandType = typeof NEO_APPLICATION_MESSAGE | typeof NEO_SCHEDULED_COMMAND
+  | "whatsapp_send" | "domain_notification" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
 export type OutboxStatus = "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled";
 export type DeliveryMode = "direct" | "outbox";
 
@@ -50,6 +53,8 @@ export class TransientProviderError extends Error {
   constructor(message: string) { super(message); this.name = "TransientProviderError"; }
 }
 
+export class TemporaryRegistrationRejection extends TransientProviderError {}
+
 export class ProviderResponseError extends Error {
   constructor(message: string, readonly response: unknown, readonly status?: number) {
     super(message);
@@ -70,7 +75,7 @@ export class AmbiguousProviderError extends Error {
  * command returns to `pending` at `until`.
  */
 export class DeferredCommandError extends Error {
-  constructor(readonly until: string, message = "Command is not due yet.") {
+  constructor(readonly until: string, message = "Command is not due yet.", readonly response?: unknown) {
     super(message);
     this.name = "DeferredCommandError";
     if (!Number.isFinite(Date.parse(until))) throw new Error("Deferred commands need an ISO instant.");
@@ -233,7 +238,7 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
 
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: { now?: string; leaseMs?: number; includeScheduledActions?: boolean } = {}): Promise<OutboxCommand | undefined> {
   const now = options.now ?? new Date().toISOString();
-  const scheduledLeaseOwner = `${workerId}:${randomUUID()}`;
+  const fencedLeaseOwner = `${workerId}:${randomUUID()}`;
   const leaseExpiresAt = new Date(Date.parse(now) + (options.leaseMs ?? 30_000)).toISOString();
   return await db.transaction(async (transaction) => {
     if (transaction.dialect === "postgres") {
@@ -259,12 +264,14 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
          )
          UPDATE outbox_commands command SET status = 'processing',
            attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
-           lease_owner = CASE WHEN command.command_type = 'neo_scheduled_action' THEN $7 ELSE $3 END, lease_expires_at = $4, error_type = NULL, error_message = NULL, updated_at = $5
+           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message')
+             OR (command.domain = 'neo-registration' AND command.command_type = 'whatsapp_send') THEN $7 ELSE $3 END,
+           lease_expires_at = $4, error_type = NULL, error_message = NULL, updated_at = $5
          FROM candidate WHERE command.id = candidate.id
            AND ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
              OR (command.status = 'processing' AND command.lease_expires_at <= $2))
          RETURNING command.*, candidate.lease_exhausted`,
-        [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, scheduledLeaseOwner],
+        [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, fencedLeaseOwner],
       );
       if (!claimed) return undefined;
       const command = mapOutbox(claimed);
@@ -299,7 +306,9 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
       `UPDATE outbox_commands SET status = 'processing', attempts = attempts + $7, lease_owner = $1, lease_expires_at = $2,
        error_type = NULL, error_message = NULL, updated_at = $3
        WHERE id = $4 AND ((status IN ('pending', 'retry') AND next_attempt_at <= $5) OR (status = 'processing' AND lease_expires_at <= $6))`,
-      [scheduled ? scheduledLeaseOwner : workerId, leaseExpiresAt, now, row.id, now, now, expiredFinalClaim ? 0 : 1],
+      [scheduled || row.command_type === NEO_APPLICATION_MESSAGE
+        || isRegistrationDelivery({ domain: row.domain, commandType: row.command_type }) ? fencedLeaseOwner : workerId,
+        leaseExpiresAt, now, row.id, now, now, expiredFinalClaim ? 0 : 1],
     );
     if (Number(result.changes) !== 1) return undefined;
     const command = await getOutboxCommand(transaction, row.id);
@@ -390,6 +399,18 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
         occurredAt: now,
         errorType: error.name,
       });
+      if (command.commandType === NEO_APPLICATION_MESSAGE) {
+        const receipt = await transaction.queryOne<{ provider_reference: string; status: "delivered" | "failed" }>(
+          `SELECT provider_reference, status FROM neo_application_messages
+           WHERE workspace_id = $1 AND outbox_id = $2 AND id = $3
+             AND provider_reference IS NOT NULL AND status IN ('delivered', 'failed')`,
+          [command.tenantId, command.id, command.actionId],
+        );
+        if (receipt) return await resolveOutboxReconciliation(transaction, command.id, {
+          outcome: receipt.status === "delivered" ? "succeeded" : "failed", providerReference: receipt.provider_reference,
+          actor: { actorType: "system", actorId: "neo-application-messaging" }, note: "Verified programme message receipt", now,
+        });
+      }
       return failed;
     });
   }
@@ -397,6 +418,15 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
   const status: OutboxStatus = terminal ? "dead_letter" : "retry";
   const providerResponse = error instanceof ProviderResponseError ? canonicalJson(error.response) : null;
   return await db.transaction(async (transaction) => {
+    if (command.commandType === NEO_APPLICATION_MESSAGE) {
+      const delivery = await transaction.queryOne<{ provider_reference: string }>(
+        `SELECT provider_reference FROM neo_application_messages WHERE workspace_id = $1 AND outbox_id = $2 AND id = $3
+         AND provider_reference IS NOT NULL AND status = 'delivered'`, [command.tenantId, command.id, command.actionId],
+      );
+      if (delivery) return await completeOutboxCommand(transaction, command.id, {
+        providerReference: delivery.provider_reference, response: { outcome: "delivered" }, now,
+      });
+    }
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = $1, next_attempt_at = $2, lease_owner = NULL, lease_expires_at = NULL,
        error_type = $3, error_message = $4, response_json = COALESCE($5, response_json), updated_at = $6
@@ -415,15 +445,16 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
   });
 }
 
-export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand, until: string, now: string = new Date().toISOString()): Promise<OutboxCommand> {
+export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand, until: string, now: string = new Date().toISOString(), response?: unknown): Promise<OutboxCommand> {
   if (!Number.isFinite(Date.parse(until))) throw new Error("Deferred outbox commands need an ISO instant.");
   return await db.transaction(async (transaction) => {
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', next_attempt_at = $1,
        attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
-       lease_owner = NULL, lease_expires_at = NULL, error_type = NULL, error_message = NULL, updated_at = $2
+       lease_owner = NULL, lease_expires_at = NULL, error_type = NULL, error_message = NULL, updated_at = $2,
+       response_json = COALESCE($4, response_json)
        WHERE id = $3 AND status = 'processing'`,
-      [until, now, command.id],
+      [until, now, command.id, response === undefined ? null : canonicalJson(response)],
     );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimed for deferral.");
     const deferred = await getOutboxCommand(transaction, command.id);
@@ -478,18 +509,75 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
         stage: "provider",
       });
       const result = await handlers.outbox(outbox);
-      options.afterHandler?.("outbox", outbox.id);
-      await completeOutboxCommand(db, outbox.id, { ...(result ?? {}), now: options.now });
+      try {
+        options.afterHandler?.("outbox", outbox.id);
+        await settleOutboxClaim(db, outbox, options.now, (transaction) =>
+          completeOutboxCommand(transaction, outbox.id, { ...(result ?? {}), now: options.now }));
+      } catch (error) {
+        if (isRegistrationDelivery(outbox) && result?.providerReference
+          && typeof result.response === "object" && result.response !== null
+          && "accepted" in result.response && result.response.accepted === true) {
+          throw new AmbiguousProviderError(
+            "WhatsApp registration was accepted but local completion failed.", result.providerReference, result.response,
+          );
+        }
+        throw error;
+      }
     } catch (error) {
       if (error instanceof DeferredCommandError) {
-        await deferOutboxCommand(db, outbox, error.until, options.now);
+        await settleOutboxClaim(db, outbox, options.now, (transaction) => deferOutboxCommand(transaction, outbox, error.until, options.now, error.response));
       } else {
-        const failed = await failOutboxCommand(db, await getOutboxCommand(db, outbox.id), error, options.now);
-        await handlers.afterOutboxFailure?.(failed, error);
+        const failed = await settleOutboxFailure(db, outbox, error, options.now);
+        if (failed) await handlers.afterOutboxFailure?.(failed, error);
       }
     }
   }
   return { inbox: inbox ? await getInboxEvent(db, inbox.id) : undefined, outbox: outbox ? await getOutboxCommand(db, outbox.id) : undefined };
+}
+
+export async function lockMessageClaim(db: AppDatabase, command: OutboxCommand<unknown, string>) {
+  if (!command.leaseOwner || !command.leaseExpiresAt) return;
+  const locked = await db.queryOne(
+    `SELECT id FROM outbox_commands WHERE id = $1 AND tenant_id = $2 AND command_type = $3 AND status = 'processing'
+       AND lease_owner = $4 AND lease_expires_at = $5 AND domain = $6 FOR UPDATE`,
+    [command.id, command.tenantId, command.commandType, command.leaseOwner, command.leaseExpiresAt, command.domain],
+  );
+  if (locked) return command.leaseExpiresAt;
+}
+
+function isRegistrationDelivery(command: { domain: string; commandType: string }): boolean {
+  return command.domain === "neo-registration" && command.commandType === "whatsapp_send";
+}
+
+async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, error: unknown, time?: string) {
+  const rejected = isRegistrationDelivery(command) && error instanceof TemporaryRegistrationRejection;
+  // Retry only settlement under the original lease. A rejected send has no receipt to reconcile.
+  for (let backoff = 25; ; backoff = Math.min(500, backoff * 2)) {
+    try {
+      return await settleOutboxClaim(db, command, time, async tx => {
+        if (rejected) {
+          // The claim is locked. Release the marker and schedule the retry in one transaction.
+          await tx.execute("UPDATE outbox_commands SET response_json = NULL WHERE id = $1", [command.id]);
+        }
+        return await failOutboxCommand(tx, await getOutboxCommand(tx, command.id), error, time);
+      });
+    } catch (failure) {
+      if (!rejected || !isRetryablePostgresError(failure)) throw failure;
+      const remaining = Date.parse(command.leaseExpiresAt ?? "") - Date.now();
+      if (!(remaining > 0)) throw failure;
+      await delay(Math.min(backoff, remaining));
+    }
+  }
+}
+
+async function settleOutboxClaim<T>(
+  db: AppDatabase, command: OutboxCommand, time: string | undefined, settle: (db: AppDatabase) => Promise<T>,
+): Promise<T | undefined> {
+  if (command.commandType !== NEO_APPLICATION_MESSAGE && !isRegistrationDelivery(command)) return await settle(db);
+  return await db.transaction(async (transaction) => {
+    const leaseExpiresAt = await lockMessageClaim(transaction, command);
+    if (leaseExpiresAt && leaseExpiresAt > (time ?? new Date().toISOString())) return await settle(transaction);
+  });
 }
 
 async function runScheduledOutbox(
@@ -517,11 +605,10 @@ async function runScheduledOutbox(
       const now = clock();
       if (!await renewScheduledClaim(transaction, command, now)) return;
       if (error instanceof DeferredCommandError) {
-        await deferOutboxCommand(transaction, command, error.until, now);
+        await deferOutboxCommand(transaction, command, error.until, now, error.response);
         return;
       }
-      const code = (error as { code?: string } | null)?.code;
-      const retryable = isTransient(error) || ["40001", "40P01", "55P03"].includes(code ?? "");
+      const retryable = isTransient(error) || isRetryablePostgresError(error);
       const failure = retryable ? new TransientProviderError("Scheduled work needs a retry.") : new Error("Scheduled work failed.");
       const failed = await failOutboxCommand(transaction, command, failure, now);
       await handler.recordFailure(transaction, failed, now);
@@ -566,7 +653,11 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
     const before = await getOutboxCommand(transaction, id);
     if (before.commandType === "payout_transfer") throw new Error("Payout transfers require a fresh provider not-found check before replay.");
     if (before.commandType === "payment_refund") throw new Error("Payment refunds require signed provider evidence before replay.");
+    if (before.commandType === NEO_APPLICATION_MESSAGE) throw new Error("Programme messages require verified provider evidence before reconciliation.");
     if (before.commandType === NEO_SCHEDULED_COMMAND) throw new Error("Scheduled actions cannot be replayed through the generic outbox.");
+    if (isRegistrationDelivery(before) && (before.status === "reconciling" || before.response)) {
+      throw new Error("WhatsApp registration delivery requires verified provider evidence and cannot be replayed.");
+    }
     if (!["dead_letter", "reconciling"].includes(before.status)) throw new Error("Only dead-letter or reconciling outbox commands can be replayed.");
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',
@@ -601,25 +692,37 @@ export async function resolveOutboxReconciliation(
   const before = await getOutboxCommand(db, id);
   if (before.commandType === "payout_transfer") throw new Error("Payout transfers require the evidence-backed payout reconciliation flow.");
   if (before.commandType === "payment_refund") throw new Error("Payment refunds require the evidence-backed adjustment flow.");
-  if (before.status !== "reconciling") throw new Error("Only reconciling outbox commands can be resolved.");
+  const lateMessageDelivery = input.outcome === "succeeded" && before.commandType === NEO_APPLICATION_MESSAGE && before.status === "dead_letter";
+  if (before.status !== "reconciling" && !lateMessageDelivery) throw new Error("Only reconciling outbox commands can be resolved.");
   const note = required(input.note, "Reconciliation note");
   const now = input.now ?? new Date().toISOString();
   let providerReference: string | undefined;
   if (input.outcome === "succeeded") {
     providerReference = input.providerReference ?? before.providerReference;
-    const registeredEvidence = Boolean(input.evidence?.verified
+    const registeredEvidence = Boolean(before.commandType !== NEO_APPLICATION_MESSAGE && input.evidence?.verified
       && input.evidence.providerReference === providerReference
       && input.evidence.contractVersion === before.commandContractVersion);
     if (!providerReference || (!registeredEvidence && !await hasLocalProviderEvidence(db, before, providerReference))) {
       throw new Error("Cannot mark reconciliation succeeded without matching local payment, shipment, or message evidence.");
     }
   }
+  if (before.commandType === NEO_APPLICATION_MESSAGE && input.outcome === "failed") {
+    const reportedReference = input.providerReference ?? before.providerReference;
+    if (!reportedReference || !await db.queryOne(
+      `SELECT 1 FROM neo_application_messages message
+       JOIN neo_application_message_delivery_events delivery ON delivery.workspace_id = message.workspace_id AND delivery.message_id = message.id
+       WHERE message.workspace_id = $1 AND message.outbox_id = $2 AND message.id = $3 AND message.status = 'failed'
+         AND message.provider_reference = $4 AND delivery.provider_reference = $4 AND delivery.route_key = $5 AND delivery.status IN ('failed', 'bounced')`,
+      [before.tenantId, before.id, before.actionId, reportedReference, before.provider],
+    )) throw new Error("Programme message failure requires a verified delivery receipt.");
+  }
   return await db.transaction(async (transaction) => {
     const changed = input.outcome === "succeeded"
       ? await transaction.execute(
         `UPDATE outbox_commands SET status = 'completed', reconciliation_status = 'succeeded', provider_reference = $1,
-         error_type = NULL, error_message = $2, completed_at = $3, updated_at = $4 WHERE id = $5 AND status = 'reconciling'`,
-        [providerReference, note, now, now, id],
+         error_type = NULL, error_message = $2, completed_at = $3, updated_at = $4 WHERE id = $5
+           AND (status = 'reconciling' OR ($6 AND status = 'dead_letter'))`,
+        [providerReference, note, now, now, id, lateMessageDelivery],
       )
       : await transaction.execute(
         `UPDATE outbox_commands SET status = 'dead_letter', reconciliation_status = 'failed', error_type = 'ReconciliationFailed',
@@ -628,7 +731,13 @@ export async function resolveOutboxReconciliation(
       );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is no longer available for reconciliation.");
     const after = await getOutboxCommand(transaction, id);
-    await insertAuditLogAsync(transaction, { actor: input.actor, action: `outbox.reconciliation_${input.outcome}`, entityType: "outbox_command", entityId: id, before, after });
+    const snapshot = (command: OutboxCommand) => command.commandType === NEO_APPLICATION_MESSAGE
+      ? { status: command.status, reconciliationStatus: command.reconciliationStatus }
+      : command;
+    await insertAuditLogAsync(transaction, {
+      actor: input.actor, action: `outbox.reconciliation_${input.outcome}`, entityType: "outbox_command", entityId: id,
+      before: snapshot(before), after: snapshot(after),
+    });
     await recordOutboxQueueLifecycle(transaction, after, {
       code: input.outcome === "succeeded" ? "queue.reconciled" : "queue.dead_letter",
       outcome: input.outcome === "succeeded" ? "completed" : "failed",
@@ -784,6 +893,11 @@ function canonicalValue(value: unknown): unknown {
     .sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => [key, canonicalValue(item)]));
 }
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
+export function isRetryablePostgresError(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  return code === "40001" || code === "40P01" || code === "55P03";
+}
+
 function isTransient(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
@@ -804,6 +918,18 @@ function isUniqueViolation(error: unknown): boolean {
 }
 
 async function hasLocalProviderEvidence(db: AppDatabase, command: OutboxCommand, providerReference: string): Promise<boolean> {
+  if (command.commandType === NEO_APPLICATION_MESSAGE) {
+    return Boolean(await db.queryOne(
+      `SELECT 1 FROM neo_application_messages message WHERE workspace_id = $1 AND outbox_id = $2 AND id = $3
+       AND provider_reference = $4 AND status IN ('accepted', 'delivered')
+       AND (NOT $5 OR (message.status = 'delivered' AND EXISTS (
+         SELECT 1 FROM neo_application_message_delivery_events receipt
+         WHERE receipt.workspace_id = message.workspace_id AND receipt.message_id = message.id
+           AND receipt.provider_reference = $4 AND receipt.route_key = $6 AND receipt.status = 'delivered'
+       )))`,
+      [command.tenantId, command.id, command.actionId, providerReference, command.status === "dead_letter", command.provider],
+    ));
+  }
   if (command.commandType === "payment_initialize") {
     const paymentId = (command.payload as { paymentId?: string }).paymentId;
     return Boolean(paymentId && await db.queryOne("SELECT id FROM payments WHERE id = $1 AND provider_reference = $2", [paymentId, providerReference]));
