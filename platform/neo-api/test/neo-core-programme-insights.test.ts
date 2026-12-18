@@ -15,10 +15,12 @@ import { changeProfileMemory, PROFILE_MEMORY_FORM_MS, PROFILE_MEMORY_PURPOSE } f
 import { exportNeoProgrammePaymentSummary } from "../src/neo-core/programme-payment-intents";
 import type { NeoReportActor } from "../src/neo-core/programme-reporting";
 import { createProgrammeInstance } from "../src/neo-core/programme-runtime";
+import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import type { RuntimeEnv } from "../src/shared/env";
 import { createObservability } from "../src/shared/observability";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 
 const JAN = "2026-01-01T00:00:00.000Z";
 const FEB = "2026-02-01T00:00:00.000Z";
@@ -28,10 +30,18 @@ const RECENT = "2026-03-03T00:00:00.001Z";
 const DEADLINE = "2026-03-17T00:00:00.000Z";
 const SECRET = "sensitive@example.test";
 const KEY = "a".repeat(64);
+const modelBudget = {
+  version: "neo-model-budget-v1", softPercent: 100,
+  turn: { tokens: 10_000, costNanos: 10_000 }, goal: { tokens: 100_000, costNanos: 100_000 },
+  primary: { model: "test-insight-model", maximumInputTokens: 5_000, maximumOutputTokens: 128,
+    inputNanosPerToken: 1, outputNanosPerToken: 1 },
+};
+const providerUsage = { input_tokens: 30, output_tokens: 12, total_tokens: 42 };
 const env = {
   APP_ENV: "test" as const, APP_URL: "http://127.0.0.1:9365", AUTH_SESSION_SECRET: "insight-fixture-secret-only-for-tests",
   RUN_LIVE_INTEGRATION_TESTS: false, MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true,
   MOCK_LOGISTICS_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
+  NEO_MODEL_BUDGET: JSON.stringify(modelBudget),
 };
 let db: AppDatabase;
 before(async () => { db = openTestDatabase(); await runMigrations(db); });
@@ -41,6 +51,23 @@ async function owner(phone: string) {
   const user = await createUser(db, { phoneNumber: phone, name: "Programme owner", roles: ["merchant_owner"] });
   const workspace = await createNeoWorkspace(db, { actorUserId: user.id, name: "Programme office", environment: "test", now: JAN });
   return { actorUserId: user.id, workspaceId: workspace.id };
+}
+
+async function activateAiPlan(actor: NeoReportActor, aiUnits = 100_000) {
+  const planVersionId = `test-${randomUUID()}`;
+  await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
+    VALUES ($1,$1,1,'Test AI plan',$2)`, [planVersionId, JSON.stringify({ ai_units: aiUnits })]);
+  const now = Date.now();
+  await confirmTestBillingChange(createNeoWorkspaceBilling(db), {
+    ...actor, operationId: "activate", transition: { kind: "activate", planVersionId, period: {
+      startsAt: new Date(now - 86_400_000).toISOString(), endsAt: new Date(now + 86_400_000).toISOString(),
+    } },
+  });
+}
+
+function modelUsage(actor: NeoReportActor) {
+  return db.query<{ source: string; delta: number }>(`SELECT source, delta FROM neo_billing_usage_events
+    WHERE workspace_id = $1 AND metric = 'ai_units' ORDER BY source`, [actor.workspaceId]);
 }
 
 async function programme(actor: NeoReportActor, key: string, name: string, academy = false) {
@@ -162,13 +189,16 @@ test("cached insight selections are keyed by current memory and respect the brie
 
   const mock = createNeoInsightSelectorFromEnv({ ...env, MOCK_AI_PROVIDER: true } as RuntimeEnv);
   assert.ok(mock);
+  await activateAiPlan(actor);
   const facts = ["F1", "F2", "F3", "F4", "F5"].map((id) => ({ id, kind: "stale_drafts", confidence: "recorded" as const, sourceCount: 1 }));
-  assert.equal((await mock(facts, new AbortController().signal, { summaryLength: "brief" }) as string[]).length, 3);
-  assert.equal((await mock(facts, new AbortController().signal, { summaryLength: "standard" }) as string[]).length, 5);
+  const context = { db, actor, goalRef: "test-summary-length" };
+  assert.equal((await mock(facts, new AbortController().signal, { summaryLength: "brief" }, context) as string[]).length, 3);
+  assert.equal((await mock(facts, new AbortController().signal, { summaryLength: "standard" }, context) as string[]).length, 5);
 });
 
 test("provider insight selection orders by memory, sends only the limit and keeps withdrawal current", async (t) => {
   const actor = await owner("+2348010177013");
+  await activateAiPlan(actor);
   const league = await programme(actor, "memory-provider-league", "Provider League");
   for (let index = 0; index < 3; index++) await application(actor, league.id, "draft", STALE);
   const approved = await application(actor, league.id, "approved", FEB);
@@ -191,7 +221,7 @@ test("provider insight selection orders by memory, sends only the limit and keep
   const bodies: string[] = [];
   t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
     bodies.push(String(init?.body));
-    return Response.json({ output_text: JSON.stringify(reply) });
+    return Response.json({ output_text: JSON.stringify(reply), usage: providerUsage });
   });
   const providerEnv = {
     ...env, PROCESS_ROLE: "web", MOCK_AI_PROVIDER: false, OPENAI_API_KEY: "mock-insights-key",
@@ -566,9 +596,10 @@ test("reuses a selection only for the same workspace and unchanged facts, includ
 
 test("a failing log sink still returns the recorded-facts fallback", async (t) => {
   const actor = await owner("+2348016500113");
+  await activateAiPlan(actor);
   const league = await programme(actor, "log-sink-insights", "Log Sink League");
   await application(actor, league.id, "changes_requested", FEB);
-  t.mock.method(globalThis, "fetch", async () => Response.json({ output_text: JSON.stringify({ highlightIds: ["F99"] }) }));
+  t.mock.method(globalThis, "fetch", async () => Response.json({ output_text: JSON.stringify({ highlightIds: ["F99"] }), usage: providerUsage }));
   let logged = 0;
   const selectHighlights = createNeoInsightSelectorFromEnv({
     ...env, PROCESS_ROLE: "web", MOCK_AI_PROVIDER: false, OPENAI_API_KEY: "mock-insights-key",
@@ -580,9 +611,126 @@ test("a failing log sink still returns the recorded-facts fallback", async (t) =
   assert.equal(logged, 1);
 });
 
+test("insight provider calls settle once, respect model and plan limits, and isolate workspaces", async (t) => {
+  async function scenario(phone: string, allowance?: number) {
+    const actor = await owner(phone);
+    await activateAiPlan(actor, allowance);
+    const league = await programme(actor, "metered-insights", "Metered League");
+    await application(actor, league.id, "draft", STALE);
+    await application(actor, league.id, "changes_requested", FEB);
+    const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: phone });
+    const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phone, platform: "web" });
+    return { actor, league, input: request([league.id], ["completion"]), cookie: homesMobileSessionCookie(session.token).split(";")[0] };
+  }
+  const first = await scenario("+2348016500114");
+  const other = await scenario("+2348016500115");
+  const limited = await scenario("+2348016500116", 1);
+  const wide = await scenario("+2348016500117");
+  const provider = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ output_text: JSON.stringify({ highlightIds: ["F2"] }), usage: providerUsage }));
+  const providerEnv = { ...env, MOCK_AI_PROVIDER: false, OPENAI_API_KEY: "mock-insights-key",
+    AI_DRAFT_BASE_URL: "https://planner.example.test" } as RuntimeEnv;
+  const read = (scope: typeof first, selectHighlights: NeoInsightSelector | undefined) =>
+    readNeoProgrammeInsights(db, scope.actor, scope.input, { now: NOW, selectHighlights });
+  const selector = createNeoInsightSelectorFromEnv(providerEnv);
+  const ai = { status: "grounded", method: "ai_selected", highlights: ["F2"] };
+  const fallback = { status: "grounded", method: "recorded_facts", highlights: ["F1", "F2"] };
+  assert.deepEqual((await read(first, selector)).explanation, ai);
+  const usage = await modelUsage(first.actor);
+  assert.deepEqual(usage.map(({ source }) => source), ["neo_model_reservation", "neo_model_settlement"]);
+  assert.equal(usage.reduce((total, { delta }) => total + delta, 0), 42);
+  assert.deepEqual((await read(first, selector)).explanation, ai);
+  assert.deepEqual(await modelUsage(first.actor), usage);
+  assert.equal(provider.mock.callCount(), 1);
+
+  const tightPolicy = { ...modelBudget, goal: { ...modelBudget.goal, tokens: usage[0]!.delta } };
+  const refusals: unknown[] = [];
+  const tightSelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(tightPolicy) },
+    (event) => refusals.push(event.reason));
+  assert.deepEqual((await read(first, tightSelector)).explanation, fallback);
+  assert.deepEqual(await modelUsage(first.actor), usage);
+  assert.deepEqual((await read(limited, tightSelector)).explanation, fallback);
+  assert.deepEqual(await modelUsage(limited.actor), []);
+  const page = await webResponseForRequest(db, providerEnv, "GET",
+    `/workspace/reports/${limited.actor.workspaceId}?view=insights&from=2026-01&through=2026-02&metric=completion&programme=${limited.input.selection.instanceIds[0]}`,
+    undefined, { cookie: limited.cookie, selectInsightHighlights: tightSelector });
+  assert.equal(page?.status, 200);
+  assert.match(String(page.body), /waiting for requested changes/);
+  assert.equal(provider.mock.callCount(), 1);
+
+  assert.deepEqual((await read(other, tightSelector)).explanation, ai);
+  assert.deepEqual(await modelUsage(other.actor), usage);
+  assert.equal(provider.mock.callCount(), 2);
+  // The page read reuses the short-lived fallback for the same facts, so it logs no new refusal.
+  assert.deepEqual(refusals, ["budget_unavailable", "plan_limit"]);
+
+  // Later the same day the goal is still exhausted, including for a report that covers the current month.
+  const laterSelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(tightPolicy) });
+  const later = await readNeoProgrammeInsights(db, first.actor, first.input, { now: "2026-03-10T15:00:00.000Z", selectHighlights: laterSelector });
+  assert.equal(later.explanation.method, "recorded_facts");
+  assert.equal(provider.mock.callCount(), 2);
+  // The goal allowance resets on the next UTC day.
+  const nextDaySelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(tightPolicy) });
+  const nextDay = await readNeoProgrammeInsights(db, first.actor, first.input, { now: "2026-03-11T00:00:00.000Z", selectHighlights: nextDaySelector });
+  assert.deepEqual(nextDay.explanation, ai);
+  assert.equal((await modelUsage(first.actor)).length, usage.length * 2);
+  const goals = await db.query<{ goal: string }>(`SELECT DISTINCT model_goal_key AS goal FROM neo_billing_usage_events
+    WHERE workspace_id = $1 AND metric = 'ai_units'`, [first.actor.workspaceId]);
+  assert.equal(goals.length, 2);
+  assert.equal(provider.mock.callCount(), 3);
+
+  // A wider shared output ceiling still reserves only the 128 output tokens this request can use.
+  const widePolicy = { ...modelBudget, primary: { ...modelBudget.primary, maximumOutputTokens: 4_000 } };
+  const wideSelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(widePolicy) });
+  assert.deepEqual((await read(wide, wideSelector)).explanation, ai);
+  assert.deepEqual((await modelUsage(wide.actor)).map(({ delta }) => delta), usage.map(({ delta }) => delta));
+  const wideRequest = JSON.parse(String((provider.mock.calls.at(-1)!.arguments[1] as RequestInit).body));
+  assert.equal(wideRequest.max_output_tokens, 128);
+
+  // The cap also applies to the fallback route, and a smaller configured ceiling is kept.
+  const fallbackScope = await scenario("+2348016500120");
+  const fallbackPolicy = { ...modelBudget,
+    primary: { ...modelBudget.primary, maximumInputTokens: 10, inputNanosPerToken: 2, outputNanosPerToken: 2 },
+    fallback: { ...modelBudget.primary, model: "test-insight-fallback", maximumOutputTokens: 4_000 } };
+  const fallbackSelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(fallbackPolicy) });
+  assert.deepEqual((await read(fallbackScope, fallbackSelector)).explanation, ai);
+  assert.equal((await modelUsage(fallbackScope.actor)).find(({ source }) => source === "neo_model_reservation")?.delta, usage[0]!.delta);
+  const fallbackRequest = JSON.parse(String((provider.mock.calls.at(-1)!.arguments[1] as RequestInit).body));
+  assert.equal(fallbackRequest.model, "test-insight-fallback");
+  assert.equal(fallbackRequest.max_output_tokens, 128);
+  const smallScope = await scenario("+2348016500121");
+  const smallPolicy = { ...modelBudget, primary: { ...modelBudget.primary, maximumOutputTokens: 64 } };
+  const smallSelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(smallPolicy) });
+  assert.deepEqual((await read(smallScope, smallSelector)).explanation, ai);
+  assert.equal((await modelUsage(smallScope.actor)).find(({ source }) => source === "neo_model_reservation")?.delta, usage[0]!.delta - 64);
+  assert.equal(JSON.parse(String((provider.mock.calls.at(-1)!.arguments[1] as RequestInit).body)).max_output_tokens, 64);
+
+  // A report reader without workspace-wide programme management keeps the recorded highlights.
+  // Permission is checked before any plan or budget, so this workspace needs no AI plan.
+  const readerOwner = await owner("+2348016500119");
+  const readerLeague = await programme(readerOwner, "reader-insights", "Reader League");
+  await application(readerOwner, readerLeague.id, "changes_requested", FEB);
+  const readerPhone = "+2348016500118";
+  const reader = await createUser(db, { phoneNumber: readerPhone, name: "Report reader", roles: ["buyer"] });
+  const invitation = await createNeoWorkspaceInvitation(db, {
+    ...readerOwner, invitedPhoneNumber: readerPhone, roleKey: "reviewer", scopes: [{ type: "application", ref: readerLeague.definitionId }],
+    expiresAt: "2026-01-15T00:00:00.000Z", now: JAN,
+  });
+  await acceptNeoWorkspaceInvitation(db, { actorUserId: reader.id, token: invitation.token, now: JAN });
+  const readerReasons: unknown[] = [];
+  const readerSelector = createNeoInsightSelectorFromEnv(providerEnv, (event) => readerReasons.push(event.reason));
+  const readerView = await readNeoProgrammeInsights(db, { workspaceId: readerOwner.workspaceId, actorUserId: reader.id },
+    request([readerLeague.id], ["completion"]), { now: NOW, selectHighlights: readerSelector });
+  assert.equal(readerView.explanation.method, "recorded_facts");
+  assert.deepEqual(readerReasons, ["not_permitted"]);
+  assert.deepEqual(await modelUsage(readerOwner), []);
+  assert.equal(provider.mock.callCount(), 6);
+});
+
 test("standard HTTP server selects only recorded insight references and falls back without a planner or on invented output", async (t) => {
   const phone = "+2348016500101";
   const actor = await owner(phone);
+  await activateAiPlan(actor);
   const outsider = await owner("+2348016500102");
   const league = await programme(actor, "startup-insights", "Startup League");
   const foreign = await programme(outsider, "startup-foreign", "Foreign Startup League");
@@ -615,21 +763,25 @@ test("standard HTTP server selects only recorded insight references and falls ba
   ] as const) {
     await t.test(name, async (subtest) => {
       const url = await start(subtest, overrides);
+      const usageBefore = await modelUsage(actor);
       const response = await fetch(`${url}&programme=${league.id}`, { headers: { cookie } });
       assert.equal(response.status, 200);
       const body = JSON.parse(await response.text());
       assert.deepEqual(body.explanation, { status: "grounded", method, highlights });
       assert.deepEqual(body.facts.map(({ id, source, sourceCount }: { id: string; source: string; sourceCount: number }) =>
         [id, source, sourceCount]), [["F1", "Current application submissions", 2], ["F2", "Current application submissions", 2]]);
+      const usageAfter = await modelUsage(actor);
+      assert.equal(usageAfter.length, usageBefore.length + (method === "ai_selected" ? 2 : 0));
       const replay = await fetch(`${url}&programme=${league.id}`, { headers: { cookie } });
       assert.deepEqual(JSON.parse(await replay.text()).explanation, body.explanation);
+      assert.deepEqual(await modelUsage(actor), usageAfter);
     });
   }
 
   await t.test("mock Responses transport verifies its inputs, refusals and redacted fallbacks", async (subtest) => {
     const localFetch = globalThis.fetch;
     const providerUrl = "https://planner.example.test/responses";
-    const reply = (output: unknown) => Response.json({ output_text: JSON.stringify(output) });
+    const reply = (output: unknown) => Response.json({ output_text: JSON.stringify(output), usage: providerUsage });
     let providerResponse = (_signal: AbortSignal) => reply({ highlightIds: ["F2"] });
     const providerDetails = "private-provider-error mock-insights-key";
     let aborted = false;
@@ -644,7 +796,7 @@ test("standard HTTP server selects only recorded insight references and falls ba
     });
     const url = await start(subtest, {
       MOCK_AI_PROVIDER: false, OPENAI_API_KEY: "mock-insights-key", AI_DRAFT_BASE_URL: "https://planner.example.test",
-      AI_DRAFT_MODEL: "test-insight-model",
+      AI_DRAFT_MODEL: "older-unmetered-model",
     });
     const allowed = `${url}&programme=${league.id}`;
     assert.equal((await localFetch(allowed)).status, 401);

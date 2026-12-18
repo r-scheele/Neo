@@ -1,9 +1,11 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import type { Observability } from "../shared/observability";
 import { createNeoJsonPlannerTransportFromEnv, OpenAiJsonPlannerError } from "../shared/whatsapp-provider";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
+import { parseNeoModelBudget, runNeoModelBudget } from "./model-budget";
+import { NeoTenantIsolationError } from "./tenant-isolation";
 import { PROGRAMME_OPEN_PAYMENT_CASES_SQL, PROGRAMME_PAYABLE_STATES, PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL } from "./programme-payment-balances";
 import { programmeCheckoutNeedsReviewSql, programmePaymentSlots } from "./programme-payment-intents";
 import {
@@ -25,11 +27,13 @@ type Fact = {
   statement: string;
 };
 
-// The selector receives no names, raw records, payment references or free-form user input.
+type InsightSelectionRequest = { db: AppDatabase; actor: NeoReportActor; goalRef: string };
+// Only aggregate candidate fields and the highlight limit are sent to the provider.
 export type NeoInsightSelector = (
   facts: ReadonlyArray<Pick<Fact, "id" | "kind" | "confidence" | "sourceCount">>,
   signal: AbortSignal,
   memory: Readonly<InsightMemoryContext>,
+  request: InsightSelectionRequest,
 ) => Promise<unknown>;
 
 const WEEK_MS = 7 * 86_400_000;
@@ -38,33 +42,64 @@ const SELECT_TIMEOUT_MS = 1500;
 const SELECTION_TTL_MS = 10 * 60_000;
 const FALLBACK_TTL_MS = 5_000;
 const MAX_CACHE_ENTRIES = 256;
+const MAX_OUTPUT_TOKENS = 128;
+type SelectionRefusal = "budget_unavailable" | "plan_limit" | "replay";
+class NoModelSelection {
+  constructor(readonly reason: SelectionRefusal) {}
+}
 
 type CacheEntry = { selection: Promise<string[] | undefined>; expiresAt?: number };
 type SelectionCache = { entries: Map<string, CacheEntry>; log?: Observability["log"] };
 const selectionCaches = new WeakMap<NeoInsightSelector, SelectionCache>();
 
 export function createNeoInsightSelectorFromEnv(env: RuntimeEnv, log?: Observability["log"]): NeoInsightSelector | undefined {
-  if (env.AI_DRAFT_PROVIDER === "disabled") return undefined;
-  if (env.MOCK_AI_PROVIDER) {
-    return async (facts, _signal, memory) => [...facts]
-      .sort((a, b) => Number(b.confidence === "recorded") - Number(a.confidence === "recorded"))
-      .slice(0, highlightLimit(memory)).map(({ id }) => id);
-  }
+  const secret = env.AUTH_SESSION_SECRET;
+  if (env.AI_DRAFT_PROVIDER === "disabled" || !secret) return undefined;
 
-  const transport = createNeoJsonPlannerTransportFromEnv(env, SELECT_TIMEOUT_MS);
-  if (!transport) return undefined;
+  const transport = env.MOCK_AI_PROVIDER ? undefined : createNeoJsonPlannerTransportFromEnv(env, SELECT_TIMEOUT_MS);
+  if (!transport && !env.MOCK_AI_PROVIDER) return undefined;
+  const configured = parseNeoModelBudget(env.NEO_MODEL_BUDGET);
+  // Reserve against the output this request can actually use, not the shared policy ceiling.
+  const capped = <M extends { maximumOutputTokens: number }>(model: M) =>
+    ({ ...model, maximumOutputTokens: Math.min(MAX_OUTPUT_TOKENS, model.maximumOutputTokens) });
+  const policy = configured && {
+    ...configured, primary: capped(configured.primary), ...(configured.fallback ? { fallback: capped(configured.fallback) } : {}),
+  };
   // Only the highlight limit leaves the server; saved preferences are applied by the fact order.
-  const select: NeoInsightSelector = async (facts, signal, memory) => {
-    const { proposedOutput } = await transport.generate((model) => ({
-      model,
-      input: [
-        { role: "system", content: `Select up to ${highlightLimit(memory)} highlights from these computed facts. Return only a JSON object with a highlightIds array containing distinct IDs from the input, in order of importance. Do not provide any prose or additional keys.` },
-        { role: "user", content: JSON.stringify(facts) },
-      ],
-      max_output_tokens: 128,
-      text: { format: { type: "json_object" } },
-    }), signal);
-    return Object.keys(proposedOutput).length === 1 ? proposedOutput.highlightIds : undefined;
+  const select: NeoInsightSelector = async (facts, signal, memory, { db, actor, goalRef }) => {
+    const input = [
+      { role: "system", content: `Select up to ${highlightLimit(memory)} highlights from these computed facts. Return only a JSON object with a highlightIds array containing distinct IDs from the input, in order of importance. Do not provide any prose or additional keys.` },
+      { role: "user", content: JSON.stringify(facts) },
+    ];
+    const inputTokens = Buffer.byteLength(JSON.stringify(input)) + 256;
+    let failure: { error: unknown } | undefined;
+    const result = await runNeoModelBudget<unknown>(db, {
+      ...actor, secret, goalRef, turnRef: randomUUID(), operation: "programme_insights",
+      policy, inputTokens, promptVersion: "neo-programme-insights-prompt-v1",
+      schemaVersion: "neo-programme-insights-response-v1", toolRegistryVersion: "neo-programme-insights-v1",
+      deterministic: () => undefined,
+      async call(model) {
+        try {
+          signal.throwIfAborted();
+          if (!transport) {
+            const value = [...facts]
+              .sort((a, b) => Number(b.confidence === "recorded") - Number(a.confidence === "recorded"))
+              .slice(0, highlightLimit(memory)).map(({ id }) => id);
+            return { value, usage: { inputTokens, outputTokens: 16 } };
+          }
+          const { proposedOutput, providerUsage } = await transport.generate(() => ({
+            model: model.model, input, max_output_tokens: model.maximumOutputTokens,
+            text: { format: { type: "json_object" } },
+          }), signal);
+          return { value: Object.keys(proposedOutput).length === 1 ? proposedOutput.highlightIds : undefined, usage: providerUsage };
+        } catch (error) {
+          failure = { error };
+          throw error;
+        }
+      },
+    });
+    if (failure) throw failure.error;
+    return "value" in result ? result.value : new NoModelSelection(result.kind);
   };
   selectionCaches.set(select, { entries: new Map(), log });
   return select;
@@ -115,9 +150,14 @@ export async function readNeoProgrammeInsights(
   const context = () => profileMemoryForInsights(db, actor, {
     purpose: PROFILE_MEMORY_PURPOSE, relevance, summaryLength: input.summaryLength,
   });
+  // The goal is one report per UTC day. Month names, not the in-progress month boundary (which moves with asOf),
+  // keep repeated views on the same day in one goal, and the daily key lets a regularly viewed report recover.
+  const goalRef = JSON.stringify([
+    "programme_insights", asOf.slice(0, 10), [...selection.instanceIds].sort(), [...selection.metrics].sort(), months.map(({ month }) => month),
+  ]);
   return {
     asOf, months, facts,
-    explanation: await explain(actor.workspaceId, facts, context, options.selectHighlights),
+    explanation: await explain({ db, actor, goalRef }, facts, context, options.selectHighlights),
     limits: [
       "Registration and balance checks use current saved records. Month comparisons use recorded dates and completed months only.",
       "Duplicate keys, draft age and capacity thresholds identify cases to review. They cannot establish intent or predict outcomes.",
@@ -306,14 +346,14 @@ function highlightLimit(context: InsightMemoryContext) {
 }
 
 async function explain(
-  workspaceId: string, facts: Fact[], context: () => Promise<InsightMemoryContext>, select?: NeoInsightSelector,
+  request: InsightSelectionRequest, facts: Fact[], context: () => Promise<InsightMemoryContext>, select?: NeoInsightSelector,
 ) {
   if (!facts.length) return { status: "insufficient_evidence" as const, message: "There is not enough evidence to explain an insight for this selection.", highlights: [] };
   let memory = await context();
   const sorted = (current: InsightMemoryContext) =>
     [...facts].sort((a, b) => highlightPriority(b, current) - highlightPriority(a, current));
   if (select) {
-    const selected = await cachedSelection(workspaceId, sorted(memory), memory, select);
+    const selected = await cachedSelection(request, sorted(memory), memory, select);
     // Memory can be withdrawn or changed while the selector runs; only a selection made with current memory is used.
     const current = await context();
     if (selected && JSON.stringify(current) === JSON.stringify(memory)) {
@@ -325,7 +365,7 @@ async function explain(
   return { status: "grounded" as const, method: "recorded_facts" as const, highlights };
 }
 
-function cachedSelection(workspaceId: string, facts: Fact[], memory: InsightMemoryContext, select: NeoInsightSelector) {
+function cachedSelection(request: InsightSelectionRequest, facts: Fact[], memory: InsightMemoryContext, select: NeoInsightSelector) {
   let cache = selectionCaches.get(select);
   if (!cache) {
     cache = { entries: new Map() };
@@ -336,7 +376,7 @@ function cachedSelection(workspaceId: string, facts: Fact[], memory: InsightMemo
   const digest = createHash("sha256").update(JSON.stringify({
     facts: facts.map(({ instanceId: _instanceId, ...fact }) => fact), memory,
   })).digest("hex");
-  const key = `${workspaceId}:${digest}`;
+  const key = `${request.actor.workspaceId}:${digest}`;
   const existing = entries.get(key);
   if (existing) {
     entries.delete(key);
@@ -353,7 +393,7 @@ function cachedSelection(workspaceId: string, facts: Fact[], memory: InsightMemo
   }
 
   const entry: CacheEntry = {
-    selection: selectRecordedHighlights(facts, memory, select, log).then((selection) => {
+    selection: selectRecordedHighlights(request, facts, memory, select, log).then((selection) => {
       entry.expiresAt = performance.now() + (selection ? SELECTION_TTL_MS : FALLBACK_TTL_MS);
       return selection;
     }),
@@ -363,20 +403,22 @@ function cachedSelection(workspaceId: string, facts: Fact[], memory: InsightMemo
 }
 
 async function selectRecordedHighlights(
-  facts: Fact[], memory: InsightMemoryContext, select: NeoInsightSelector, log?: Observability["log"],
+  request: InsightSelectionRequest, facts: Fact[], memory: InsightMemoryContext, select: NeoInsightSelector, log?: Observability["log"],
 ) {
   const candidates = facts.slice(0, 30).map(({ id, kind, confidence, sourceCount }) => ({ id, kind, confidence, sourceCount }));
   const allowed = new Set(candidates.map(({ id }) => id));
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let reason: "timeout" | "http_error" | "invalid_output" | "network" = "invalid_output";
+  let reason: "timeout" | "http_error" | "invalid_output" | "network" | "not_permitted" | SelectionRefusal = "invalid_output";
   try {
     const deadline = new Promise<undefined>((resolve) => {
       timer = setTimeout(() => { controller.abort(); resolve(undefined); }, SELECT_TIMEOUT_MS);
     });
-    const selection = await Promise.race([deadline, select(candidates, controller.signal, Object.freeze({ ...memory }))]);
+    const selection = await Promise.race([deadline, select(candidates, controller.signal, Object.freeze({ ...memory }), request)]);
     if (controller.signal.aborted) {
       reason = "timeout";
+    } else if (selection instanceof NoModelSelection) {
+      reason = selection.reason;
     } else if (Array.isArray(selection) && selection.length > 0 && selection.length <= highlightLimit(memory)) {
       const references: unknown[] = Array.from(selection);
       if (references.every((id): id is string => typeof id === "string" && allowed.has(id))
@@ -386,7 +428,8 @@ async function selectRecordedHighlights(
     }
   } catch (error) {
     if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) reason = "timeout";
-    else reason = error instanceof OpenAiJsonPlannerError ? error.reason : "network";
+    else if (error instanceof OpenAiJsonPlannerError) reason = error.reason;
+    else reason = error instanceof NeoTenantIsolationError ? "not_permitted" : "network";
   } finally {
     clearTimeout(timer);
   }
