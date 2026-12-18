@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { relative } from "node:path";
+import { join, relative } from "node:path";
 import { run } from "node:test";
 import { Client } from "pg";
 
 import { neoCoreScenarios } from "../benchmarks/neo-core/v1/scenarios";
+import { withNeoCoreEvaluationDigest } from "./neo-core-eval-digest";
 
 const artifact = "artifacts/neo-core-eval-v1.json";
 rmSync(artifact, { force: true });
@@ -53,9 +53,11 @@ const scenarios = neoCoreScenarios.map(({ id, tests }) => ({
   tests: tests.map(([file, name]) => ({ file, name, status: results.get(testKey(file, name)) ?? "missing" })),
 }));
 const passed = scenarios.filter(({ tests }) => tests.every(({ status }) => status === "passed")).length;
-const report = { schemaVersion: 1, postgresMajor: 17, success: successfulRun && passed === scenarios.length, counts, scenarios };
-const digest = createHash("sha256").update(JSON.stringify(report)).digest("hex");
+const report = withNeoCoreEvaluationDigest(
+  { schemaVersion: 1, postgresMajor: 17, success: successfulRun && passed === scenarios.length, counts, scenarios },
+  join(import.meta.dirname, "../benchmarks/neo-core/v1"),
+);
 mkdirSync("artifacts", { recursive: true });
-writeFileSync(artifact, `${JSON.stringify({ ...report, digest }, null, 2)}\n`);
-console.log(`Neo Core evaluation: ${passed}/${scenarios.length} scenarios passed. SHA-256 ${digest} (${artifact})`);
+writeFileSync(artifact, `${JSON.stringify(report, null, 2)}\n`);
+console.log(`Neo Core evaluation: ${passed}/${scenarios.length} scenarios passed. SHA-256 ${report.digest} (${artifact})`);
 if (!report.success) process.exitCode = 1;

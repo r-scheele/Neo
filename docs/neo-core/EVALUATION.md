@@ -10,11 +10,13 @@ NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test \
 ```
 
 The evaluation uses the existing PostgreSQL test runner and mock providers. It
-runs the mapped tests sequentially. Save
-`platform/neo-api/artifacts/neo-core-eval-v1.json` as the CI artifact. It contains the
-owning test names, outcomes, test counts and a SHA-256 of those results. The
-digest excludes timings, generated IDs, request bodies and credentials. A
-failed test or a missing or skipped owner fails the command. For details on a
+runs the mapped tests sequentially. On pull requests targeting `programme/neo-core`,
+the PostgreSQL CI job runs the evaluation and uploads
+`platform/neo-api/artifacts/neo-core-eval-v1.json` as `neo-core-eval-v1`. The report
+digest covers the owning test names, outcomes, counts and a SHA-256 of the sorted
+fixture paths and file contents. It excludes timings, generated IDs, runtime
+request bodies and credentials. A failed test or a missing or skipped owner
+fails the command. For details on a
 failure, rerun its owning file from `platform/neo-api` with
 `node --test --import tsx --test-concurrency=1 <test-file>` and the same test
 database setting.
@@ -42,7 +44,8 @@ shown as repository paths.
 | Homes regression | `whatsapp/neo-homes/test/homes-conversation.test.ts` | Existing entry, draft review and private media cases remain green. |
 
 Planner inputs are [versioned fixtures](../../platform/neo-api/benchmarks/neo-core/v1/planner-cases.ts)
-or come from the existing owning tests. The creation injection case supplies a
-canned planner result to exercise the application boundary. The evaluation
+or come from the existing owning tests. For the injected publish request, the
+mock planner returns a valid draft. The case checks that it produces only a
+preview and that PostgreSQL allows no writes. The evaluation
 does not measure a hosted model's response quality or certify live provider
 delivery.
