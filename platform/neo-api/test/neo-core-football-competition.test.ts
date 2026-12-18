@@ -4,8 +4,11 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 
-import { createUser } from "../src/commerce/commerce";
+import { createMerchant, createUser } from "../src/commerce/commerce";
+import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { createAppServer } from "../src/entry/dev-server";
+import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
+import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
 import { ABUJA_FOOTBALL_DOCUMENT_RULES, abujaFootballCompetitionDefinition } from "../src/neo-core/football-competition";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { openNeoDocumentRequest, reviewNeoDocument, sealNeoDocumentPolicy, uploadPublicNeoDocument } from "../src/neo-core/document-collection";
@@ -318,8 +321,60 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     await assert.rejects(transitionProgrammeSubmissionStatus(db, { ...ownerScope, submissionId: first.submissionId, to: "approved" }),
       { code: "invalid_transition" });
     const firstPayment = await checkout(first.submissionId);
-    const confirmFirst = await previewDecision(first.submissionId, "approve");
-    await assert.rejects(confirmFirst(), /Complete verified payment/);
+    // The invited organiser decides over HTTP with their WhatsApp workspace session.
+    async function workspaceCookie(phoneNumber: string) {
+      const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber });
+      const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phoneNumber, platform: "web" });
+      return homesMobileSessionCookie(session.token).split(";")[0]!;
+    }
+    const organiserCookie = await workspaceCookie(organiser.phoneNumber);
+    const outsiderCookie = await workspaceCookie(outsider.phoneNumber);
+    await createMerchant(db, { ownerUserId: owner.id, businessName: "Abuja Football Office", category: "Sports", whatsappNumber: owner.phoneNumber });
+    const sellerCookie = sellerSessionCookie(await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, owner.phoneNumber)).token), AUTH_SECRET).split(";")[0]!;
+    const reviews = `/workspace/reviews/${workspace.id}/${instance.id}`;
+    assert.equal((await request(reviews)).status, 401);
+    assert.equal((await request(reviews, outsiderCookie)).status, 404);
+    const queue = await (await request(reviews, organiserCookie)).text();
+    const taskPath = queue.match(new RegExp(`${first.submissionId}</td>[\\s\\S]*?href="([^"]+)">Review`))?.[1]
+      ?? assert.fail("the first team must appear in the organiser review queue");
+    assert.equal((await request(taskPath, outsiderCookie)).status, 404);
+    const card = await (await request(taskPath, organiserCookie)).text();
+    assert.match(card, /Abuja Team 1/);
+    assert.match(card, /Players · 18/);
+    assert.equal((await request(`${taskPath}/preview`, organiserCookie, new URLSearchParams({ csrf: "forged", decision: "approve" }))).status, 403);
+    const previewed = await request(`${taskPath}/preview`, organiserCookie, new URLSearchParams({ csrf: field(card, "csrf"), decision: "approve" }));
+    assert.equal(previewed.status, 200);
+    let previewHtml = await previewed.text();
+    const previewFirst = async () => (await request(`${taskPath}/preview`, organiserCookie, new URLSearchParams({ csrf: field(card, "csrf"), decision: "approve" }))).text();
+    const confirmWith = (html: string, overrides: Record<string, string> = {}) => request(`${taskPath}/confirm`, organiserCookie, new URLSearchParams({
+      csrf: field(html, "csrf"), confirmation: field(html, "confirmation"), token: field(html, "token"), ...overrides,
+    }));
+    const confirmFirst = () => confirmWith(previewHtml);
+    assert.equal((await confirmWith(previewHtml, { token: "A".repeat(43) })).status, 404);
+    assert.equal((await confirmWith(previewHtml, { confirmation: randomUUID() })).status, 404);
+    // A newer preview replaces the older one, and an expired preview cannot be confirmed.
+    const replacement = await previewFirst();
+    const replaced = await confirmWith(previewHtml);
+    assert.equal(replaced.status, 409);
+    assert.match(await replaced.text(), /This preview is no longer valid/);
+    await db.execute("UPDATE platform_pending_confirmations SET expires_at = $1 WHERE id = $2",
+      [new Date(Date.now() - 1000).toISOString(), field(replacement, "confirmation")]);
+    const expired = await confirmWith(replacement);
+    assert.equal(expired.status, 409);
+    assert.match(await expired.text(), /This preview is no longer valid/);
+    previewHtml = await previewFirst();
+    // Sessions and URLs from another area or programme never reach the task.
+    assert.equal((await request(taskPath, sellerCookie)).status, 401);
+    assert.equal((await request(taskPath.replace(instance.id, separate.id), organiserCookie)).status, 404);
+    const submittedOnly = await request(`${reviews}?stage=submitted`, organiserCookie);
+    assert.equal(submittedOnly.status, 200);
+    assert.match(await submittedOnly.text(), new RegExp(first.submissionId));
+    assert.doesNotMatch(await (await request(`${reviews}?stage=under_review`, organiserCookie)).text(), new RegExp(first.submissionId));
+    assert.equal((await request(`${reviews}?stage=bogus`, organiserCookie)).status, 400);
+    assert.equal((await request(`${reviews}?offset=-1`, organiserCookie)).status, 400);
+    const unpaid = await confirmFirst();
+    assert.equal(unpaid.status, 409);
+    assert.match(await unpaid.text(), /Complete verified payment/);
     assert.equal((await status(first)).status, "submitted");
     assert.equal(firstPayment.amountMinorUnits, TEAM_FEE);
     const confirmation = receipt(firstPayment, 153001);
@@ -333,17 +388,24 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     assert.deepEqual(await paymentCallback.json(), { ok: true, duplicate: false });
     assert.equal((await receiveNeoProgrammePaymentWebhook(peer, provider, confirmation)).duplicate, true);
     assert.equal((await status(first)).paymentStatus, "verified");
-    await assert.rejects(confirmFirst(peer), /Accept the current submitted documents/);
+    const unreviewed = await confirmFirst();
+    assert.equal(unreviewed.status, 409);
+    assert.match(await unreviewed.text(), /Accept the current submitted documents/);
     assert.equal((await status(first)).status, "submitted");
     const reviewedLetter = await reviewNeoDocument(db, owner.id, {
       ...firstDocument, expectedStatus: "awaiting_review", expectedReviewSequence: 0, decision: "accepted",
     });
     assert.equal(reviewedLetter.status, "accepted");
-    const approvalResults = await Promise.all([confirmFirst(), confirmFirst(peer)]);
-    assert.deepEqual(approvalResults, [
-      { runStatus: "approved", submissionStatus: "approved" },
-      { runStatus: "approved", submissionStatus: "approved" },
-    ]);
+    // A double submit of the same confirmation records one decision and shows the same result.
+    for (const approval of await Promise.all([confirmFirst(), confirmFirst()])) {
+      assert.equal(approval.status, 200);
+      assert.match(await approval.text(), /Decision recorded[\s\S]*<dd>Approved<\/dd>[\s\S]*<dd>Approved<\/dd>/);
+    }
+    // Seller sessions reach the same pages; the owner holds no organiser review task.
+    const sellerQueue = await request(`/seller/reviews/${workspace.id}/${instance.id}`, sellerCookie);
+    assert.equal(sellerQueue.status, 200);
+    assert.match(await sellerQueue.text(), /No applications are waiting for your review/);
+    assert.equal((await request(`/seller/reviews/${workspace.id}/${instance.id}`, organiserCookie)).status, 401);
     const history = await createNeoWorkflowEngine(db).listApprovalHistory(reviewer, { ...scope, submissionId: first.submissionId });
     assert.deepEqual(history.map(({ event }) => event), ["approve", "request_changes"]);
 
@@ -374,7 +436,24 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const rejected = await prepare(80);
     await submitPublicNeoFormDraft(db, rejected.submit);
     const pending = await checkout(rejected.subject.submissionId);
-    assert.equal((await decide(rejected.subject.submissionId, "reject", "Registration rejected.")).submissionStatus, "rejected");
+    const rejectQueue = await (await request(reviews, organiserCookie)).text();
+    const rejectPath = rejectQueue.match(new RegExp(`${rejected.subject.submissionId}</td>[\\s\\S]*?href="([^"]+)">Review`))?.[1]
+      ?? assert.fail("the rejected team must appear in the organiser review queue");
+    const rejectCard = await (await request(rejectPath, organiserCookie)).text();
+    const rejectPreview = await request(`${rejectPath}/preview`, organiserCookie, new URLSearchParams({
+      csrf: field(rejectCard, "csrf"), decision: "reject", reason: "  Registration\n rejected <late>.  ",
+    }));
+    assert.equal(rejectPreview.status, 200);
+    const rejectPreviewHtml = await rejectPreview.text();
+    assert.match(rejectPreviewHtml, /<dd>Reject<\/dd>[\s\S]*<dd>Registration rejected &lt;late&gt;\.<\/dd>/);
+    const rejectResult = await request(`${rejectPath}/confirm`, organiserCookie, new URLSearchParams({
+      csrf: field(rejectPreviewHtml, "csrf"), confirmation: field(rejectPreviewHtml, "confirmation"), token: field(rejectPreviewHtml, "token"),
+    }));
+    assert.equal(rejectResult.status, 200);
+    assert.match(await rejectResult.text(), /Decision recorded[\s\S]*<dd>Rejected<\/dd>/);
+    assert.equal((await status(rejected.subject)).status, "rejected");
+    const rejectHistory = await createNeoWorkflowEngine(db).listApprovalHistory(reviewer, { ...scope, submissionId: rejected.subject.submissionId });
+    assert.deepEqual(rejectHistory.map(({ event, reason }) => [event, reason]), [["reject", "Registration rejected <late>."]]);
     const delayed = receipt(pending, 153080);
 
     async function payAndApprove(subject: PublicDraft, number: number) {
