@@ -155,6 +155,13 @@ test("a submission token recovers the bound version and draft revision after rec
     );
     assert.deepEqual(duplicate, { ready_to_submit: false, duplicate_key: null });
 
+    // Existing forms keep their own duplicate policy, including reuse across rosters.
+    await saveNeoFormDraft(db, owner.id, {
+      ...repeatedRef, expectedRevision: 2,
+      answers: { ...answers, team_details: { ...answers.team_details, team_name: "Kano Stars" }, players: completeRoster },
+    });
+    assert.equal((await submitNeoFormDraft(db, owner.id, { ...repeatedRef, expectedRevision: 3 })).status, "submitted");
+
     await transitionProgrammeInstanceStatus(db, { ...manager, instanceId: instance.id, to: "closed" });
     assert.deepEqual(await submitPublicNeoFormDraft(reconnected, { ...submission, token: submissionToken.token }), submitted[0]);
     assert.deepEqual(await useCount(), { used_count: 1 });
