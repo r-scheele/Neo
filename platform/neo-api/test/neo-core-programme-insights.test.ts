@@ -10,7 +10,7 @@ import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
 import { NEO_TRAINING_ACADEMY_EXAMPLE, NEO_FOOTBALL_COMPETITION_EXAMPLE } from "../src/neo-core/application-examples";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, revokeNeoWorkspaceMember } from "../src/neo-core/membership";
-import { readNeoProgrammeInsights, type NeoInsightSelector } from "../src/neo-core/programme-insights";
+import { createNeoInsightSelectorFromEnv, readNeoProgrammeInsights, type NeoInsightSelector } from "../src/neo-core/programme-insights";
 import { exportNeoProgrammePaymentSummary } from "../src/neo-core/programme-payment-intents";
 import type { NeoReportActor } from "../src/neo-core/programme-reporting";
 import { createProgrammeInstance } from "../src/neo-core/programme-runtime";
@@ -447,6 +447,22 @@ test("reuses a selection only for the same workspace and unchanged facts, includ
   assert.notDeepEqual(changed.facts, first.facts);
   assert.equal(changed.explanation.method, "ai_selected");
   assert.equal(calls, 3);
+});
+
+test("a failing log sink still returns the recorded-facts fallback", async (t) => {
+  const actor = await owner("+2348016500113");
+  const league = await programme(actor, "log-sink-insights", "Log Sink League");
+  await application(actor, league.id, "changes_requested", FEB);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ output_text: JSON.stringify({ highlightIds: ["F99"] }) }));
+  let logged = 0;
+  const selectHighlights = createNeoInsightSelectorFromEnv({
+    ...env, PROCESS_ROLE: "web", MOCK_AI_PROVIDER: false, OPENAI_API_KEY: "mock-insights-key",
+    AI_DRAFT_BASE_URL: "https://planner.example.test", AI_DRAFT_MODEL: "test-insight-model",
+  } as RuntimeEnv, () => { logged++; throw new Error("log sink unavailable"); });
+  assert.ok(selectHighlights);
+  const result = await readNeoProgrammeInsights(db, actor, request([league.id], ["completion"]), { now: NOW, selectHighlights });
+  assert.equal(result.explanation.method, "recorded_facts");
+  assert.equal(logged, 1);
 });
 
 test("standard HTTP server selects only recorded insight references and falls back without a planner or on invented output", async (t) => {

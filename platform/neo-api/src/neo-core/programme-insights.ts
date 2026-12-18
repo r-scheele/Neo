@@ -351,6 +351,10 @@ async function selectRecordedHighlights(facts: Fact[], select: NeoInsightSelecto
   } finally {
     clearTimeout(timer);
   }
-  log?.({ event: "insight_planner.fallback", level: "warn", reason });
+  try {
+    log?.({ event: "insight_planner.fallback", level: "warn", reason });
+  } catch {
+    // A failing log sink must not reject the selection and strand its cache entry.
+  }
   return undefined;
 }
