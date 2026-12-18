@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import { looksLikeContentType, type IncomingUploadFile, type UploadStorage } from "../shared/uploads";
+import type { NeoApplicationDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion, type NeoApplicationDefinitionVersionRecord } from "./application-lifecycle";
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
 import {
@@ -415,8 +416,8 @@ async function loadDocumentPolicyDefinition(db: AppDatabase, workspaceId: string
   return { definition: compiled.definition, rules: JSON.parse(policy.rules_json) as NeoDocumentRule[] };
 }
 
-function projectDocumentRequirements(
-  { definition, rules }: Awaited<ReturnType<typeof loadDocumentPolicyDefinition>>,
+function projectDocumentRequirements<Rule extends Pick<NeoDocumentRule, "recordKey" | "fieldKey">>(
+  { definition, rules }: { definition: NeoApplicationDefinition; rules: readonly Rule[] },
   facts: Pick<SubmissionDocumentFacts, "record_key" | "answers_json" | "form_key">,
 ) {
   if (!facts.form_key) return projectNeoDocumentRequirements(definition, rules, facts.record_key, JSON.parse(facts.answers_json));
@@ -819,6 +820,28 @@ export const lookupNeoFormDocuments: NeoFormUploadLookup = async (db, scope) => 
     name: row.display_name, mimeType: row.content_type, sizeBytes: row.size_bytes, fieldKey: row.field_key,
   }]));
 };
+
+// Called with the programme and submission locked, as in review and replacement.
+export async function hasCurrentReviewedNeoDocuments(
+  db: AppDatabase, scope: SubmissionRef, definition: NeoApplicationDefinition, fields: readonly string[], now: string,
+): Promise<boolean> {
+  const facts = await loadSubmissionFacts(db, scope, false);
+  const rules = fields.map((fieldKey) => ({ recordKey: facts.record_key, fieldKey }));
+  const applicableFields = projectDocumentRequirements({ definition, rules }, facts)
+    .filter(({ applicable }) => applicable).map(({ fieldKey }) => fieldKey);
+  if (!applicableFields.length) return true;
+  const answers = JSON.parse(facts.answers_json) as Record<string, unknown>;
+  const reviewed = await db.query<{ id: string; field_key: string }>(
+    `SELECT revision.id, revision.field_key
+     FROM neo_document_requests request
+     JOIN neo_document_revisions revision ON revision.workspace_id = request.workspace_id AND revision.request_id = request.id
+     WHERE request.workspace_id = $1 AND request.instance_id = $2 AND request.submission_id = $3
+       AND revision.field_key = ANY($4::text[]) AND revision.status = 'accepted' AND revision.replaced_at IS NULL
+       AND revision.valid_until > $5 FOR SHARE OF revision`,
+    [scope.workspaceId, scope.instanceId, scope.submissionId, applicableFields, now],
+  );
+  return applicableFields.every((field) => reviewed.some((file) => file.field_key === field && file.id === answers[field]));
+}
 
 export async function purgeExpiredNeoDocuments(
   db: AppDatabase, storage: UploadStorage, input: { workspaceId?: string; limit?: number; now?: string } = {},
