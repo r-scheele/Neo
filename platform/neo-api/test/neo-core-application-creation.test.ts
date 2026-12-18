@@ -108,6 +108,16 @@ test("mock football, academy and group travel previews are deterministic and wri
   assert.equal(trip.preview.definition.identity.type, "group_travel");
   assert.equal(trip.preview.summary.maxRegistrations, 24);
   assert.equal(trip.preview.summary.approvalRequired, false);
+
+  const linked = structuredClone(travel);
+  linked.records.push({ key: "booking", label: "Booking", fields: [
+    { key: "reference", label: "Reference", type: "text", required: true },
+  ] });
+  linked.capacity.linkedRecordKey = "booking";
+  const restricted = await previewNeoApplicationCreation(db, actor, TRAVEL, mock({ kind: "draft", definition: linked }), SECRET);
+  assert.equal(restricted.kind, "needs_input");
+  assert.match(restricted.questions.join(" "), /existing booking/);
+  assert.ok(!("preview" in restricted));
   assert.deepEqual(await counts(db), before);
 });
 

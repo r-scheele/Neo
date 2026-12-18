@@ -9,7 +9,7 @@ import {
 import type { UploadStorage } from "../shared/uploads";
 import { projectNeoForm, validateNeoFormAnswers, type NeoVerifiedFormUpload } from "./form-validation";
 import {
-  commitPreparedProgrammeForm, createProgrammeSubmission, createPublicProgrammeApplication, NEO_PROGRAMME_LIFECYCLE_ACTIONS,
+  commitPreparedProgrammeForm, createStaffProgrammeFormApplication, createPublicProgrammeApplication, NEO_PROGRAMME_LIFECYCLE_ACTIONS,
   type NeoProgrammeInstanceStatus, type NeoProgrammeSubmissionStatus,
 } from "./programme-runtime";
 import { insertNeoCoreAuditLog, recordNeoWorkspaceAuditEvent } from "./workspace-audit";
@@ -38,7 +38,7 @@ export class NeoFormDraftError extends Error {
   }
 }
 
-export async function createNeoFormDraft(db: AppDatabase, actorUserId: string, input: Programme & { formKey: string }) {
+export async function createNeoFormDraft(db: AppDatabase, actorUserId: string, input: Programme & { formKey: string; linkedRecordId?: string }) {
   return await db.transaction(async (tx) => {
     const context = await resolveNeoProgrammeTenantContext(tx, {
       actorUserId, workspaceId: input.workspaceId, permission: "programme.manage",
@@ -46,14 +46,10 @@ export async function createNeoFormDraft(db: AppDatabase, actorUserId: string, i
     const instance = await lockOpenInstance(tx, input);
     const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: context.workspaceId, versionId: instance.version_id });
     const form = projectNeoForm(compiled.definition, input.formKey);
-    const submission = await createProgrammeSubmission(tx, {
+    const submission = await createStaffProgrammeFormApplication(tx, {
       actorUserId: context.actorUserId, workspaceId: context.workspaceId, instanceId: input.instanceId,
-      kind: "application", recordKey: form.recordKey,
+      formKey: form.formKey, recordKey: form.recordKey, linkedRecordId: input.linkedRecordId,
     });
-    await tx.execute(
-      "INSERT INTO neo_form_drafts (workspace_id, instance_id, submission_id, form_key) VALUES ($1, $2, $3, $4)",
-      [context.workspaceId, input.instanceId, submission.id, form.formKey],
-    );
     return { submissionId: submission.id, versionId: instance.version_id, form, revision: 1, status: submission.status };
   });
 }
@@ -100,7 +96,7 @@ export async function readNeoPublicRegistrationForm(db: AppDatabase, input: Prog
 async function loadPublicRegistrationForm(db: AppDatabase, input: Programme & { pageKey: string; formKey: string }, versionId: string) {
   const { compiled } = await loadNeoApplicationDefinitionVersion(db, { workspaceId: input.workspaceId, versionId });
   const page = compiled.definition.pages.find(({ key }) => key === input.pageKey);
-  if (!page || !page.components.every(({ type }) => PUBLIC_FORM_COMPONENTS.has(type))
+  if (compiled.definition.capacity.linkedRecordKey || !page || !page.components.every(({ type }) => PUBLIC_FORM_COMPONENTS.has(type))
     || !page.components.some(({ type, binding }) => ["form", "registration"].includes(type) && binding?.formKey === input.formKey)) throw unavailable();
   return projectNeoForm(compiled.definition, input.formKey);
 }
