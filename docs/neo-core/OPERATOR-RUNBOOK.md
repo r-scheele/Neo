@@ -98,8 +98,9 @@ Hausa pages label the draft in Hausa and English.
 
 Existing `ui.*`, `validation.*`, `status.*` and registration data keys still
 work. Staff interface keys use `web.<English label>`, for example
-`web.Programme reports`. Overrides without a locale apply only to English
-pages. For other languages, set an explicit locale. Staff interface overrides
+`web.Programme reports`. Interface overrides without a locale apply only to English
+pages. For other languages, set an explicit locale. Workspace-scoped `data.*` keys
+apply in every language. Staff interface overrides
 with an explicit locale apply when it matches the workspace locale. Generated
 titles can use `data.<workspace ID>.<instance ID>.page.<page key>.title`.
 Use the definition ID in place of the instance ID for a programme preview.

@@ -27,10 +27,15 @@ import { assertNeoPageBudget, assertNeoWireBudget } from "./neo-core-web-budget-
 
 test("staff direction falls back when Intl.Locale has no textInfo", (t) => {
   if (Object.hasOwn(Intl.Locale.prototype, "textInfo")) t.mock.getter(Intl.Locale.prototype, "textInfo", () => undefined);
-  const copy = workspaceWebCopy(JSON.stringify({ locale: "ar-NG", messages: { "web.Programme": "برنامج" } }),
-    { locale: "ar-NG", timezone: "Africa/Lagos" });
+  if (Object.hasOwn(Intl.Locale.prototype, "getTextInfo")) t.mock.method(Intl.Locale.prototype, "getTextInfo", () => undefined);
+  const staffCopy = (locale: string) => workspaceWebCopy(JSON.stringify({ locale, messages: { "web.Programme": "Programme" } }),
+    { locale, timezone: "Africa/Lagos" });
+  const copy = staffCopy("ar-NG");
   assert.equal(copy.locale, "ar-NG");
   assert.equal(copy.direction, "rtl");
+  // The script decides when the runtime reports no direction.
+  assert.equal(staffCopy("pa-Arab").direction, "rtl");
+  assert.equal(staffCopy("sd-Deva").direction, "ltr");
   assert.equal(workspaceWebCopy().direction, "ltr");
 });
 
@@ -44,6 +49,20 @@ test("copy overrides without a locale apply only to English pages", () => {
   assert.equal(publicRegistrationCopy(raw, english, undefined, workspaceId).ui("start"), "Begin registration");
   assert.equal(workspaceWebCopy(raw, hausa, workspaceId).web("Programme"), "Shiri");
   assert.equal(publicRegistrationCopy(raw, hausa, undefined, workspaceId).ui("start"), "Fara rajista");
+});
+
+test("workspace data copy without a locale still applies on opted-in Hausa pages", () => {
+  const workspaceId = "copy-workspace";
+  const key = `data.${workspaceId}.instance.page.overview.title`;
+  const raw = JSON.stringify({ draftHausaWorkspaces: [workspaceId], messages: { [key]: "Gasar Abuja", "web.Programme": "English programme" } });
+  const hausa = { locale: "ha-NG", timezone: "Africa/Lagos" };
+  const staff = workspaceWebCopy(raw, hausa, workspaceId);
+  assert.equal(staff.locale, "ha-NG");
+  assert.equal(staff.text(key, "Overview"), "Gasar Abuja");
+  assert.equal(staff.web("Programme"), "Shiri");
+  const applicant = publicRegistrationCopy(raw, hausa, undefined, workspaceId);
+  assert.equal(applicant.locale, "ha-NG");
+  assert.equal(applicant.text(key, "Overview"), "Gasar Abuja");
 });
 
 async function createTestProgramme(db: AppDatabase, actor: { actorUserId: string; workspaceId: string },

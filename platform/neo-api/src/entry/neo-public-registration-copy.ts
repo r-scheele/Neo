@@ -106,7 +106,8 @@ export function readNeoWorkspaceLocale(db: AppDatabase, workspaceId: string) {
 
 type CopyKey = keyof typeof ENGLISH;
 type Values = Record<string, string>;
-const RTL_LANGUAGES = new Set(["ar", "fa", "he", "ur", "ps", "sd", "ug", "yi", "dv", "ckb"]);
+// Used only when the runtime reports no text direction; the likely script decides, so ha-Arab is RTL and sd-Deva is not.
+const RTL_SCRIPTS = new Set(["Arab", "Hebr", "Thaa", "Syrc", "Nkoo", "Adlm", "Rohg", "Mand", "Samr", "Yezi"]);
 
 export function interpolateRegistrationCopy(template: string, values: Values): string {
   return template.replace(/\{([a-zA-Z]+)\}/g, (match, name: string) => Object.hasOwn(values, name) ? values[name]! : match);
@@ -155,9 +156,11 @@ function registrationCopy(raw?: string, preference?: LocalePreference,
     const requested = Intl.getCanonicalLocales(configuredLocale ?? browser?.locale ?? preference?.locale ?? defaultLocale)[0];
     const language = requested?.split("-")[0];
     const catalog = config.messages;
-    if ((config.locale || language === "en") && catalog && typeof catalog === "object" && !Array.isArray(catalog)) {
-      messages = staff && config.locale && config.locale.toLowerCase() !== requested?.toLowerCase()
-        ? Object.fromEntries(Object.entries(catalog).filter(([key]) => key.startsWith("data."))) : catalog;
+    if (catalog && typeof catalog === "object" && !Array.isArray(catalog)) {
+      // Workspace-scoped data.* keys always apply. Deployment-wide interface copy applies on English pages
+      // without a locale, or when an explicit locale matches the page.
+      const dataOnly = config.locale ? staff && config.locale.toLowerCase() !== requested?.toLowerCase() : language !== "en";
+      messages = dataOnly ? Object.fromEntries(Object.entries(catalog).filter(([key]) => key.startsWith("data."))) : catalog;
     }
     const hasCustomCopy = Object.entries(messages).some(([key, value]) =>
       ((key.startsWith("ui.") && Object.hasOwn(ENGLISH, key.slice(3))) || key.startsWith("web.")) && typeof value === "string" && value.trim());
@@ -166,8 +169,11 @@ function registrationCopy(raw?: string, preference?: LocalePreference,
     locale = requested;
     placeholder = language === "ha";
     if (staff) {
-      const localeInfo = new Intl.Locale(locale) as Intl.Locale & { textInfo?: { direction: string } };
-      direction = (localeInfo.textInfo?.direction ?? (RTL_LANGUAGES.has(language) ? "rtl" : "ltr")) === "rtl" ? "rtl" : "ltr";
+      const localeInfo = new Intl.Locale(locale) as Intl.Locale & {
+        getTextInfo?: () => { direction?: string } | undefined; textInfo?: { direction?: string };
+      };
+      const reported = localeInfo.getTextInfo?.()?.direction ?? localeInfo.textInfo?.direction;
+      direction = (reported ?? (RTL_SCRIPTS.has(localeInfo.maximize().script ?? "") ? "rtl" : "ltr")) === "rtl" ? "rtl" : "ltr";
     } else if (config.dir === "rtl") direction = "rtl";
   } catch {
     messages = {};
