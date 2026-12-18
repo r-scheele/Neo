@@ -41,6 +41,10 @@ reminder. A document reminder has one approved notification capability across
 its templates. Both sources recheck current eligibility before delivery.
 
 The channel adapter registration requires an approved sender route and a
-verified receipt parser. Local verification uses injected adapters. The default
-worker delivers in-app messages. External adapters require separate route
-enablement.
+verified receipt parser. `createAppServer` uses the same registered application
+WhatsApp adapter for the worker and for receipts sent to `/webhooks/whatsapp`.
+The adapter must send the message's idempotency key as WhatsApp callback data.
+The signed delivery and failure statuses go to the adapter with their send key,
+provider reference, status and recipient. Neo matches them to the configured
+route and workspace before recording the outcome. The default worker delivers
+in-app messages. Local verification supplies an explicit mock adapter.
