@@ -145,11 +145,13 @@ export async function getPublicNeoDocumentChecklist(db: AppDatabase, input: Requ
   });
 }
 
-export async function getNeoRegistrationDocuments(db: AppDatabase, input: SubmissionRef & { token: string }) {
+export async function getNeoRegistrationDocuments(
+  db: AppDatabase, input: SubmissionRef & { token: string; allowExhausted?: boolean },
+) {
   return await db.transaction(async (tx) => {
     const access = await resolveNeoPublicAccessToken(tx, {
       token: input.token, workspaceId: input.workspaceId, scopeType: "submission", scopeRef: input.submissionId,
-      requiredCapability: "status.read_own", lockForRead: true,
+      requiredCapability: "status.read_own", lockForRead: true, allowExhausted: input.allowExhausted,
     });
     const facts = await loadSubmissionFacts(tx, input, false);
     const request = await tx.queryOne<{ id: string }>(
@@ -157,9 +159,10 @@ export async function getNeoRegistrationDocuments(db: AppDatabase, input: Submis
       [input.workspaceId, input.instanceId, input.submissionId],
     );
     const now = new Date().toISOString();
+    const hasUses = access.maxUses === undefined || access.usedCount < access.maxUses;
     return request && {
       requestId: request.id,
-      canUpload: access.capabilities.includes("document.upload") && registrationAcceptsDocuments(facts, now),
+      canUpload: hasUses && access.capabilities.includes("document.upload") && registrationAcceptsDocuments(facts, now),
       items: await checklist(tx, { ...input, requestId: request.id }, await readRequirements(tx, input.workspaceId, facts), now),
     };
   });

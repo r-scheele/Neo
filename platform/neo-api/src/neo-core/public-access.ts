@@ -172,6 +172,7 @@ type PublicTokenLookup = {
 export async function resolveNeoPublicAccessToken(db: AppDatabase, input: PublicTokenLookup & {
   consume?: boolean;
   lockForRead?: boolean;
+  allowExhausted?: boolean;
   rateLimit?: { bucketKey: string; rule: RateLimitRule };
   now?: string;
 }): Promise<NeoPublicAccessTokenRecord> {
@@ -194,7 +195,7 @@ export async function resolveNeoPublicAccessToken(db: AppDatabase, input: Public
   return await db.transaction(async (transaction) => {
     const lock = input.consume ? " FOR UPDATE" : input.lockForRead === true ? " FOR SHARE" : "";
     const row = await readPublicToken(transaction, input, hash, now, lock);
-    assertPublicTokenHasUses(row);
+    if (input.consume || !input.allowExhausted) assertPublicTokenHasUses(row);
     if (input.consume) await consumePublicTokenUse(transaction, row, now);
     return mapTokenRow(row);
   });
@@ -232,7 +233,7 @@ async function readReplacementAccess(db: AppDatabase, input: RegistrationFormAcc
 }
 
 export async function submitWithNeoPublicFormAccess(db: AppDatabase, input: {
-  workspaceId: string; instanceId: string; submissionId: string; expectedRevision: number; token: string;
+  workspaceId: string; instanceId: string; submissionId: string; expectedRevision: number; token: string; allowReplacement?: boolean;
 }, submit: (transaction: AppDatabase) => Promise<string>) {
   const hash = publicTokenHash(input.token);
   return await db.transaction(async (transaction) => {
@@ -249,7 +250,7 @@ export async function submitWithNeoPublicFormAccess(db: AppDatabase, input: {
     );
     if (receipt) return { submissionId: input.submissionId, status: "submitted" as const, submittedAt: receipt.submitted_at };
     const replacement = await readReplacementAccess(transaction, input, row);
-    if (replacement && !replacement.canResubmit) throw invalidToken();
+    if (replacement && (!input.allowReplacement || !replacement.canResubmit)) throw invalidToken();
     const submittedAt = await submit(transaction);
     if (!replacement) await consumePublicTokenUse(transaction, row, submittedAt);
     await transaction.execute(
@@ -365,6 +366,22 @@ function registrationTokens(secret: string, key: string[]) {
   const tokenFor = (role: string) => createHmac("sha256", secret)
     .update(JSON.stringify(["neo-registration-v1", ...key, role])).digest("base64url");
   return { formToken: tokenFor("form"), statusToken: tokenFor("status") };
+}
+
+// Legacy WhatsApp STATUS cookies shared the registration's status token. Only the
+// paired form secret distinguishes a REGISTER session from a copied status token.
+export async function isNeoWhatsAppStatusOnly(db: AppDatabase, input: RegistrationFormAccess, formToken: string) {
+  return Boolean(await db.queryOne(
+    `SELECT start.submission_id FROM neo_public_registration_starts start
+     JOIN neo_public_access_tokens status ON status.workspace_id = start.workspace_id AND status.id = start.status_grant_id
+     WHERE start.workspace_id = $1 AND start.instance_id = $2 AND start.submission_id = $3
+       AND start.whatsapp_origin_event_id IS NOT NULL AND status.token_hash = $4
+       AND NOT EXISTS (
+         SELECT 1 FROM neo_public_access_tokens form WHERE form.workspace_id = start.workspace_id
+           AND form.id = start.form_grant_id AND form.token_hash = $5 AND form.status = 'active' AND form.expires_at > $6
+       )`,
+    [input.workspaceId, input.instanceId, input.submissionId, hashToken(input.token), hashToken(formToken), new Date().toISOString()],
+  ));
 }
 
 export async function readNeoWhatsAppRegistrationAccess(db: AppDatabase, input: {

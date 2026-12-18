@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,13 +10,14 @@ import test from "node:test";
 import { openNeoDocumentRequest, purgeExpiredNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
 import { createPublicNeoFormDraft, recoverNeoFormDraft } from "../src/neo-core/form-drafts";
 import { transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
-import { readNeoWhatsAppRegistrationAccess, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
+import { issueNeoPublicAccessToken, readNeoWhatsAppRegistrationAccess, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { openDatabase, runMigrations } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
 import { createUploadStorageFromEnv } from "../src/shared/uploads";
 import {
   documentDatabase, documentOrigin, secret, seedPublicDocumentRegistration, startSyntheticDocumentServer, syntheticPdf, syntheticReplacement,
 } from "./neo-core-public-document-fixture";
+import { mockProgrammePaystack, publicProgrammePaymentServer } from "./neo-core-public-payment-fixture";
 
 const hidden = (html: string, name: string) => html.match(new RegExp(`name="${name}" value="([^"]+)"`))?.[1] ?? assert.fail(name);
 const uploadControls = /enctype="multipart\/form-data"/;
@@ -225,6 +228,45 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     assert.doesNotMatch(updated, uploadControls);
     assert.equal((await request(first.path, first.cookie, postForm(updated, "save"))).status, 404);
     const resubmit = postForm(updated, "submit");
+    const combined = await issueNeoPublicAccessToken(db, {
+      ...actor, scopeType: "submission", scopeRef: first.submissionId,
+      capabilities: ["status.read_own", "document.upload", "payment.initiate"],
+      maxUses: 1, expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    });
+    const paymentServer = publicProgrammePaymentServer(db, { AUTH_SESSION_SECRET: secret });
+    paymentServer.listen(0, "127.0.0.1");
+    await once(paymentServer, "listening");
+    const paymentOrigin = `http://127.0.0.1:${(paymentServer.address() as AddressInfo).port}`;
+    let paymentCalls = 0;
+    t.mock.method(globalThis, "fetch", mockProgrammePaystack(() => { paymentCalls += 1; }, paymentOrigin));
+    try {
+      const resumePath = `${first.path}/resume?${new URLSearchParams({ form: first.formToken, status: combined.token })}`;
+      const paymentRequest = (path: string, cookie?: string, body?: URLSearchParams) => fetch(paymentOrigin + path, {
+        method: body ? "POST" : "GET", redirect: "manual", headers: cookie ? { cookie } : undefined, body,
+      });
+      const correctionCookie = cookieFrom(await paymentRequest(resumePath));
+      const beforeCheckout = await (await paymentRequest(first.path, correctionCookie)).text();
+      assert.match(beforeCheckout, /Submit replacement/);
+      const checkoutForm = beforeCheckout.match(/<form method="post" action="[^"]+\/checkout">([\s\S]*?)<\/form>/)?.[1];
+      assert.ok(checkoutForm);
+      const checkout = new URLSearchParams(["csrf", "rule", "instalment", "checkout"].map((name) => [name, hidden(checkoutForm, name)]));
+      const openCorrection = postForm(beforeCheckout, "submit");
+      assert.equal((await paymentRequest(`${first.path}/checkout`, correctionCookie, checkout)).status, 200);
+      const spent = await (await paymentRequest(first.path, correctionCookie)).text();
+      assert.doesNotMatch(spent, /Submit replacement|Start sandbox checkout/);
+      assert.match(spent, /Continue sandbox checkout/);
+      assert.equal((await paymentRequest(first.path, correctionCookie, openCorrection)).status, 404);
+      assert.deepEqual(await db.queryOne("SELECT status FROM neo_programme_submissions WHERE id = $1", [first.submissionId]), { status: "changes_requested" });
+      assert.equal((await paymentRequest(`${first.path}/checkout`, correctionCookie, checkout)).status, 200);
+      assert.equal(paymentCalls, 1);
+      assert.deepEqual(await db.queryOne("SELECT used_count FROM neo_public_access_tokens WHERE id = $1", [combined.record.id]), { used_count: 1 });
+      t.diagnostic("147-L209-02: Checkout spends the final use, hides correction submit, and denies the already open correction. Checkout retry reuses the reservation.");
+    } finally {
+      t.mock.restoreAll();
+      paymentServer.closeAllConnections();
+      await new Promise<void>((resolve) => paymentServer.close(() => resolve()));
+    }
+
     await reviewNeoDocument(db, actor.actorUserId, { ...review, documentId: current.school_letter as string, decision: "accepted" });
     assert.equal((await request(first.path, first.cookie, resubmit)).status, 303);
     assert.equal((await request(first.path, first.cookie, resubmit)).status, 303);

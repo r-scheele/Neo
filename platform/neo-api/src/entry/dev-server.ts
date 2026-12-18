@@ -705,6 +705,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         hostname,
         cookie: headerValue(request.headers.cookie),
         contentType,
+        programmeSandboxPayments,
         uploadStorage,
         inspectNeoDocument,
         identityProvider,

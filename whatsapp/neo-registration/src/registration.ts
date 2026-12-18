@@ -162,7 +162,9 @@ export async function exchangeNeoWhatsAppRegistration(db: AppDatabase, scope: Sc
   const source = await findSource(db, command.payload.sourceId);
   if (!source || source.event.tenantId !== scope.workspaceId || source.event.provider !== command.provider) return undefined;
   const access = await readNeoWhatsAppRegistrationAccess(db, { ...scope, secret, operationKey: participantKey(secret, source.event, source.route) });
-  return access && command.payload.statusOnly ? { ...access, formToken: null } : access;
+  if (!access) return undefined;
+  const statusOnly = command.payload.statusOnly === true;
+  return { ...access, statusOnly, formToken: statusOnly ? null : access.formToken };
 }
 
 export function createNeoRegistrationQueue(input: {
