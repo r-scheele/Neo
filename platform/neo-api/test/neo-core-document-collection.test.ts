@@ -552,8 +552,10 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
       },
     }), { code: "invalid_token" });
     assert.equal((await getNeoDocumentChecklist(db, owner.id, request)).checklist[0]?.documentId, firstDocument.documentId);
-    await db.execute("UPDATE neo_document_revisions SET created_at = $1 WHERE request_id = $2 AND operation_key = 'revoked-replacement'",
+    const abandoned = await db.queryOne<{ id: string }>(
+      "UPDATE neo_document_revisions SET created_at = $1 WHERE request_id = $2 AND operation_key = 'revoked-replacement' RETURNING id",
       [new Date(Date.now() - 16 * 60_000).toISOString(), request.requestId]);
+    assert.ok(abandoned);
     const cleanupWorker = createAppServer({
       db, uploadStorage: storage, env: {
         APP_ENV: "test", APP_URL: "http://localhost", PROCESS_ROLE: "worker", RUN_LIVE_INTEGRATION_TESTS: false,
@@ -565,10 +567,12 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
     await once(cleanupWorker, "listening");
     try {
       const deadline = performance.now() + 8_000;
-      while (files.size !== 1) {
-        assert.ok(performance.now() < deadline, "The worker removes the abandoned replacement blob.");
+      // Authorization can stop the blob write while leaving a staging revision to purge.
+      while (!await db.queryOne("SELECT id FROM neo_document_revisions WHERE id = $1 AND status = 'purged'", [abandoned.id])) {
+        assert.ok(performance.now() < deadline, "The worker purges the abandoned replacement revision.");
         await delay(25);
       }
+      assert.equal(files.size, 1);
     } finally {
       await new Promise<void>((resolve, reject) => cleanupWorker.close((error) => error ? reject(error) : resolve()));
     }

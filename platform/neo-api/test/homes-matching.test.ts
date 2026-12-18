@@ -29,6 +29,7 @@ import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/comm
 import { createUser } from "../src/commerce/commerce";
 import { recordDispatch, signedUrl } from "../src/homes/homes-native-media";
 import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { mockPaymentProvider } from "../src/shared/payments";
 import { createOutboxWhatsAppProvider, createRuntimeWorkerHandlers } from "../src/shared/provider-runtime";
@@ -142,7 +143,7 @@ test("Homes worker checks notification and media quota after suppression and kee
     await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
       VALUES ('homes-v1', 'homes', 1, 'Homes', '{"messages":1}')`);
     const billing = createNeoWorkspaceBilling(db);
-    await billing.change({ ...billingActor, operationId: "activate", transition: { kind: "activate", planVersionId: "homes-v1", period } });
+    await confirmTestBillingChange(billing, { ...billingActor, operationId: "activate", transition: { kind: "activate", planVersionId: "homes-v1", period } });
 
     const listing = await seedListing(db, "+2348016600041", "Gwarinpa", 9.0765, 7.3986, {}, [], tenantId);
     const channelAddress = { businessAccountId: "waba-homes", phoneNumberId: "phone-homes", routeId: "homes-primary" };
@@ -168,7 +169,7 @@ test("Homes worker checks notification and media quota after suppression and kee
       logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false, homesEnabled: true, homesMatchingEnabled: true,
       identityHashSecret: secret,
     });
-    const usage = () => db.query("SELECT operation_id, period_starts_at FROM neo_billing_usage_events WHERE workspace_id=$1", [tenantId]);
+    const usage = () => db.query("SELECT operation_id, period_starts_at FROM neo_billing_usage_events WHERE workspace_id=$1 AND metric='messages'", [tenantId]);
 
     const optedOut = await queueMatch("+2348016600042");
     await updateHomesNotificationPreference(db, { tenantId, participantId: optedOut.seekerParticipantId, kind: "match_alert", enabled: false });
@@ -215,7 +216,7 @@ test("Homes worker checks notification and media quota after suppression and kee
     assert.deepEqual(attempts, [first.id]);
 
     context.mock.timers.setTime(Date.parse(period.endsAt));
-    await billing.change({ ...billingActor, operationId: "renew", transition: { kind: "renew",
+    await confirmTestBillingChange(billing, { ...billingActor, operationId: "renew", transition: { kind: "renew",
       period: { startsAt: period.endsAt, endsAt: "2026-09-03T12:00:02.000Z" } } });
     const retry = (await runDurableWorkerOnce(db, handlers)).outbox;
     assert.equal(retry?.id, first.id);
@@ -265,7 +266,7 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
     const billing = createNeoWorkspaceBilling(db);
     await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
       VALUES ('homes-r6', 'homes', 1, 'Homes', '{"messages":1}')`);
-    await billing.change({ ...billingActor, operationId: "activate", transition: { kind: "activate", planVersionId: "homes-r6", period } });
+    await confirmTestBillingChange(billing, { ...billingActor, operationId: "activate", transition: { kind: "activate", planVersionId: "homes-r6", period } });
     assert.equal((await billing.meter({ workspaceId: tenantId, source: "fixture", operationId: "fill-period", metric: "messages", delta: 1 })).allowed, true);
 
     const listing = await seedListing(db, "+2348016600061", "Gwarinpa", 9.0765, 7.3986, {}, [], tenantId);
@@ -356,7 +357,7 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
     }
 
     context.mock.timers.setTime(Date.parse(period.endsAt));
-    await billing.change({ ...billingActor, operationId: "renew", transition: { kind: "renew",
+    await confirmTestBillingChange(billing, { ...billingActor, operationId: "renew", transition: { kind: "renew",
       period: { startsAt: period.endsAt, endsAt: renewedPeriodEndsAt } } });
     if (interruption === "before suppression" || interruption === "during deferral") {
       assert.equal((await runDurableWorkerOnce(db, makeHandlers(), { workerId: "reclaimer" })).outbox, undefined);
@@ -405,7 +406,7 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
       // A genuine provider failure on the final attempt still uses the normal attempt limit.
       const startsAt = renewedPeriodEndsAt;
       context.mock.timers.setTime(Date.parse(startsAt));
-      await billing.change({ ...billingActor, operationId: "renew-again", transition: { kind: "renew",
+      await confirmTestBillingChange(billing, { ...billingActor, operationId: "renew-again", transition: { kind: "renew",
         period: { startsAt, endsAt: "2026-10-03T12:00:02.000Z" } } });
       const nextSearch = await seedSearch(db, "+2348016600063", "Gwarinpa", 400_000_000, true, "legacy", "Two-bedroom flat", "", tenantId);
       assert.equal((await evaluateHomesListingMatches(db, { ...input, subscriptionId: nextSearch.id })).queuedAlerts, 1);

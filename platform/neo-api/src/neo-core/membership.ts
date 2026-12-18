@@ -1,12 +1,14 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import { insertNeoCoreAuditLog } from "./workspace-audit";
+import { meterNeoSandboxOperation, NeoBillingEntitlementError } from "./workspace-billing";
 import type { AppDatabase } from "../shared/db";
 
 export const NEO_WORKSPACE_PERMISSIONS = [
   "workspace.read",
   "workspace.manage_members",
   "workspace.manage_roles",
+  "workspace.manage_billing",
   "workspace.view_audit",
   "programme.read",
   "programme.manage",
@@ -41,7 +43,7 @@ export const NEO_WORKSPACE_ROLE_TEMPLATES: ReadonlyArray<{
     key: "administrator",
     name: "Administrator",
     permissions: [
-      "workspace.read", "workspace.manage_members", "workspace.manage_roles", "workspace.view_audit",
+      "workspace.read", "workspace.manage_members", "workspace.manage_roles", "workspace.manage_billing", "workspace.view_audit",
       "programme.read", "programme.manage", "submission.read", "submission.review", "submission.approve",
       "payment.read", "document.read", "document.review", "customer.read", "customer.message",
     ],
@@ -141,6 +143,7 @@ type RoleRow = {
 type MemberRow = {
   id: string; workspace_id: string; user_id: string; role_id: string; status: NeoWorkspaceMemberStatus;
   invited_by_user_id: string | null; joined_at: string; updated_at: string;
+  seat_revision: number;
 };
 type MemberJoinRow = MemberRow & { role_key: string; permissions_json: string };
 type InvitationRow = {
@@ -459,6 +462,11 @@ export async function acceptNeoWorkspaceInvitation(db: AppDatabase, input: {
     );
     if (existing) throw new NeoMembershipError("conflict", "User is already a workspace member.");
     const scopes = parseStoredScopes(invitation.scopes_json, invitation.workspace_id);
+    const quota = await meterNeoSandboxOperation(transaction, {
+      workspaceId: invitation.workspace_id, source: "neo_member_invitation", operationId: invitation.id,
+      metric: "team_seats", delta: 1,
+    }, () => new Date(now));
+    if (quota && !quota.allowed) throw new NeoBillingEntitlementError(quota.reason);
     const memberId = randomUUID();
     await transaction.execute(
       `INSERT INTO neo_workspace_members (
@@ -570,7 +578,7 @@ export async function changeNeoWorkspaceMemberRole(db: AppDatabase, input: {
        FROM neo_workspace_members m
        JOIN neo_workspace_roles r ON r.id = m.role_id AND r.workspace_id = m.workspace_id
        JOIN neo_workspaces w ON w.id = m.workspace_id
-       WHERE m.workspace_id = $1 AND m.id = $2 FOR UPDATE`,
+       WHERE m.workspace_id = $1 AND m.id = $2 FOR UPDATE OF m`,
       [actor.workspaceId, memberId],
     );
     if (!target) throw new NeoMembershipError("not_found", "Member not found.");
@@ -641,7 +649,7 @@ async function setMemberStatus(db: AppDatabase, input: { actorUserId: string; wo
        FROM neo_workspace_members m
        JOIN neo_workspace_roles r ON r.id = m.role_id AND r.workspace_id = m.workspace_id
        JOIN neo_workspaces w ON w.id = m.workspace_id
-       WHERE m.workspace_id = $1 AND m.id = $2 FOR UPDATE`,
+       WHERE m.workspace_id = $1 AND m.id = $2 FOR UPDATE OF m`,
       [actor.workspaceId, memberId],
     );
     if (!target) throw new NeoMembershipError("not_found", "Member not found.");
@@ -654,9 +662,18 @@ async function setMemberStatus(db: AppDatabase, input: { actorUserId: string; wo
     if (target.status === "revoked") {
       throw new NeoMembershipError("conflict", "Revoked memberships cannot be reactivated or changed; invite the user again with a fresh membership.");
     }
+    const delta = Number(status === "active") - Number(target.status === "active");
+    const seatRevision = target.seat_revision + Math.abs(delta);
+    if (delta) {
+      const quota = await meterNeoSandboxOperation(transaction, {
+        workspaceId: actor.workspaceId, source: "neo_member_status", operationId: `${memberId}_${seatRevision}`,
+        metric: "team_seats", delta,
+      }, () => new Date(now));
+      if (quota && !quota.allowed) throw new NeoBillingEntitlementError(quota.reason);
+    }
     await transaction.execute(
-      "UPDATE neo_workspace_members SET status = $1, updated_at = $2 WHERE workspace_id = $3 AND id = $4",
-      [status, now, actor.workspaceId, memberId],
+      "UPDATE neo_workspace_members SET status = $1, updated_at = $2, seat_revision = $3 WHERE workspace_id = $4 AND id = $5",
+      [status, now, seatRevision, actor.workspaceId, memberId],
     );
     const updatedRow = await transaction.queryOne<MemberJoinRow>(
       `SELECT m.*, r.key AS role_key, r.permissions_json

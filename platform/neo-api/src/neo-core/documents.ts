@@ -7,6 +7,7 @@ import type { NeoWorkspacePermission } from "./membership";
 import { getNeoProgrammePaymentPlan } from "./programme-payment-intents";
 import { issueNeoPublicAccessToken, resolveNeoPublicAccessToken } from "./public-access";
 import { resolveNeoCoreTenantContext } from "./tenant-isolation";
+import { meterNeoSandboxOperation, NeoBillingEntitlementError } from "./workspace-billing";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
 type Actor = { workspaceId: string; actorUserId: string };
@@ -296,11 +297,16 @@ export async function generateNeoDocument(db: AppDatabase, actor: Actor,
     const generatedAt = new Date().toISOString();
     const revision = (regenerateFrom ?? 0) + 1;
     const html = renderNeoDocument({ kind: source.kind, brand: workspace.name, serial: document.serial, generatedAt, lines });
+    const versionId = randomUUID();
+    const quota = await meterNeoSandboxOperation(tx, {
+      workspaceId, source: "neo_generated_document", operationId: versionId, metric: "storage_bytes", delta: Buffer.byteLength(html),
+    }, () => new Date(generatedAt));
+    if (quota && !quota.allowed) throw new NeoBillingEntitlementError(quota.reason);
     const version = (await tx.queryOne<Version>(
       `INSERT INTO neo_generated_document_versions
        (id, workspace_id, document_id, revision, template_version, operation_key, html, sha256, generated_by_user_id, generated_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING ${VERSION_FIELDS}`,
-      [randomUUID(), workspaceId, document.id, revision, NEO_DOCUMENT_TEMPLATE_VERSION, operationKey, html, digest(html), actor.actorUserId, generatedAt],
+      [versionId, workspaceId, document.id, revision, NEO_DOCUMENT_TEMPLATE_VERSION, operationKey, html, digest(html), actor.actorUserId, generatedAt],
     ))!;
     await recordNeoWorkspaceAuditEvent(tx, {
       workspaceId, actor: { type: "user", userId: actor.actorUserId },

@@ -20,6 +20,7 @@ import { createNeoProgrammeSandboxPaystackProvider, receiveNeoProgrammePaymentWe
 import { createProgrammeInstance, createProgrammeSubmission, recordProgrammePaymentEvent, transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
 import { issueNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { createNeoWorkspaceBilling, type NeoSandboxBillingAdapter } from "../src/neo-core/workspace-billing";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
@@ -411,20 +412,29 @@ test("generated documents on PostgreSQL", async (t) => {
     });
     await t.test("billing documents use immutable invoice terms and matched receipt evidence", async () => {
       const actor = await workspace(db, "+2348016100006", "Billed workspace");
+      const reviewer = await inviteReviewer(db, actor, "+2348016100005");
       const billing = createNeoWorkspaceBilling(db, {
-        clock: () => new Date("2030-02-01T12:00:00.000Z"),
         sandbox: { provider: "fixture", async verifyReceipt(payload) {
           return payload as Awaited<ReturnType<NeoSandboxBillingAdapter["verifyReceipt"]>>;
         } },
       });
       await db.execute(`INSERT INTO neo_billing_plan_versions
         (id, plan_key, version, display_name, limits, amount_minor_units, currency)
-        VALUES ('doc-plan','docs',1,'Registration plan','{}',200000,'NGN')`);
-      await billing.change({ ...actor, operationId: "activate-billing", transition: { kind: "activate", planVersionId: "doc-plan",
-        period: { startsAt: "2030-02-01T00:00:00.000Z", endsAt: "2030-03-01T00:00:00.000Z" } } });
+        VALUES ('doc-plan','docs',1,'Registration plan','{"storage_bytes":0}',200000,'NGN'),
+               ('doc-plan-v2','docs',2,'Registration plan','{"storage_bytes":10000}',250000,'NGN')`);
+      const now = Date.now();
+      await confirmTestBillingChange(billing, { ...actor, operationId: "activate-billing", transition: { kind: "activate", planVersionId: "doc-plan",
+        period: { startsAt: new Date(now - 60_000).toISOString(), endsAt: new Date(now + 3_600_000).toISOString() } } });
       const invoice = await billing.issueSandboxInvoice(actor);
       const source = { kind: "invoice" as const, invoiceId: invoice.id };
+      await assert.rejects(generateNeoDocument(db, actor, { source, operationKey: "invoice-before" }), {
+        name: "NeoBillingEntitlementError", reason: "limit_reached",
+      });
+      assert.equal(await db.queryOne("SELECT id FROM neo_generated_documents WHERE workspace_id = $1", [actor.workspaceId]), undefined);
+      await confirmTestBillingChange(billing, { ...actor, operationId: "expand-storage",
+        transition: { kind: "change_plan", planVersionId: "doc-plan-v2" } });
       const prior = await generateNeoDocument(db, actor, { source, operationKey: "invoice-before" });
+      assert.deepEqual(await generateNeoDocument(db, actor, { source, operationKey: "invoice-before" }), prior);
       const receipt = { invoiceId: invoice.id, currency: "NGN", environment: "sandbox" };
       const mismatch = await billing.reconcileSandboxReceipt({ ...actor, invoiceId: invoice.id,
         payload: { ...receipt, eventId: "wrong-amount", amountMinorUnits: 1 } });
@@ -442,7 +452,10 @@ test("generated documents on PostgreSQL", async (t) => {
       assert.match((await read(afterMismatch.versionId)).body, unpaid);
       assert.match((await read(paid.versionId)).body, /<dd>Paid<\/dd>/);
       assert.match((await read(paid.versionId)).body, /200000 NGN/);
-      const reviewer = await inviteReviewer(db, actor, "+2348016100005");
+      const versions = await Promise.all([prior, afterMismatch, paid].map(({ versionId }) => read(versionId)));
+      const bytes = versions.reduce((total, version) => total + Buffer.byteLength(version.body), 0);
+      assert.deepEqual((await billing.readStatement(actor.workspaceId, actor.actorUserId))?.usage.find(({ metric }) => metric === "storage_bytes"),
+        { metric: "storage_bytes", units: String(bytes), evidenceCount: 3 });
       const owner = await homesSession(db, "+2348016100006");
       assert.equal((await requestDocument(actor.workspaceId, paid.versionId, { cookie: owner.cookie }))?.status, 200);
       await assert.rejects(downloadNeoDocument(db, { workspaceId: actor.workspaceId, actorUserId: reviewer.userId,

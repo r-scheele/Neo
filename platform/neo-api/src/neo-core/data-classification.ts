@@ -438,7 +438,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     category: "audit",
     privacySensitiveFields: [],
     retention: { kind: "legal_hold", note: "Retains plan, billing period and state for reconciliation." },
-    deletion: { method: "immutable_audit_minimize", note: "Retains scope and a command digest without payment credentials." },
+    deletion: { method: "immutable_audit_minimize", note: "Retains scope, command and review digests without payment credentials." },
     legalHold: "supported",
   },
   {
@@ -495,6 +495,14 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     privacySensitiveFields: ["grant_id", "version_id"],
     retention: { kind: "while_active", note: "Scope link for a one-use public download grant." },
     deletion: { method: "cascade_on_workspace_delete", note: "Deletion of the public grant removes its download scope link." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_booking_notices",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["customer_key", "subject_id", "starts_at"],
+    retention: { kind: "while_active", note: "In-app booking notices follow the workspace-owned schedule." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades through the workspace-owned schedule." },
     legalHold: "not_applicable",
   },
   {

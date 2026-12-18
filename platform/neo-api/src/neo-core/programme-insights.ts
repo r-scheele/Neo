@@ -1,4 +1,8 @@
+import { createHash } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
+import type { RuntimeEnv } from "../shared/env";
+import type { Observability } from "../shared/observability";
+import { createNeoJsonPlannerTransportFromEnv, OpenAiJsonPlannerError } from "../shared/whatsapp-provider";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { PROGRAMME_OPEN_PAYMENT_CASES_SQL, PROGRAMME_PAYABLE_STATES, PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL } from "./programme-payment-balances";
 import { programmeCheckoutNeedsReviewSql, programmePaymentSlots } from "./programme-payment-intents";
@@ -25,6 +29,41 @@ export type NeoInsightSelector = (
 ) => Promise<unknown>;
 
 const WEEK_MS = 7 * 86_400_000;
+const MAX_HIGHLIGHTS = 5;
+const SELECT_TIMEOUT_MS = 1500;
+const SELECTION_TTL_MS = 10 * 60_000;
+const FALLBACK_TTL_MS = 5_000;
+const MAX_CACHE_ENTRIES = 256;
+
+type CacheEntry = { selection: Promise<string[] | undefined>; expiresAt?: number };
+type SelectionCache = { entries: Map<string, CacheEntry>; log?: Observability["log"] };
+const selectionCaches = new WeakMap<NeoInsightSelector, SelectionCache>();
+
+export function createNeoInsightSelectorFromEnv(env: RuntimeEnv, log?: Observability["log"]): NeoInsightSelector | undefined {
+  if (env.AI_DRAFT_PROVIDER === "disabled") return undefined;
+  if (env.MOCK_AI_PROVIDER) {
+    return async (facts) => [...facts]
+      .sort((a, b) => Number(b.confidence === "recorded") - Number(a.confidence === "recorded"))
+      .slice(0, MAX_HIGHLIGHTS).map(({ id }) => id);
+  }
+
+  const transport = createNeoJsonPlannerTransportFromEnv(env, SELECT_TIMEOUT_MS);
+  if (!transport) return undefined;
+  const select: NeoInsightSelector = async (facts, signal) => {
+    const { proposedOutput } = await transport.generate((model) => ({
+      model,
+      input: [
+        { role: "system", content: `Select up to ${MAX_HIGHLIGHTS} highlights from these computed facts. Return only a JSON object with a highlightIds array containing distinct IDs from the input, in order of importance. Do not provide any prose or additional keys.` },
+        { role: "user", content: JSON.stringify(facts) },
+      ],
+      max_output_tokens: 128,
+      text: { format: { type: "json_object" } },
+    }), signal);
+    return Object.keys(proposedOutput).length === 1 ? proposedOutput.highlightIds : undefined;
+  };
+  selectionCaches.set(select, { entries: new Map(), log });
+  return select;
+}
 
 function counted(count: number, singular: string, plural = `${singular}s`) {
   return `${count} ${count === 1 ? singular : plural}`;
@@ -67,7 +106,7 @@ export async function readNeoProgrammeInsights(
   });
   return {
     asOf, months, facts,
-    explanation: await explain(facts, options.selectHighlights),
+    explanation: await explain(actor.workspaceId, facts, options.selectHighlights),
     limits: [
       "Registration and balance checks use current saved records. Month comparisons use recorded dates and completed months only.",
       "Duplicate keys, draft age and capacity thresholds identify cases to review. They cannot establish intent or predict outcomes.",
@@ -243,31 +282,79 @@ function comparisonFacts(months: NeoProgrammeReport["months"], rows: ReportRows,
   }
 }
 
-async function explain(facts: Fact[], select?: NeoInsightSelector) {
+async function explain(workspaceId: string, facts: Fact[], select?: NeoInsightSelector) {
   if (!facts.length) return { status: "insufficient_evidence" as const, message: "There is not enough evidence to explain an insight for this selection.", highlights: [] };
-  const highlights = facts.slice(0, 5).map(({ id }) => id);
-  if (select) {
-    const candidates = facts.slice(0, 30).map(({ id, kind, confidence, sourceCount }) => ({ id, kind, confidence, sourceCount }));
-    const allowed = new Set(candidates.map(({ id }) => id));
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const selection = await Promise.race([
-        select(candidates, controller.signal),
-        new Promise<undefined>((resolve) => { timer = setTimeout(() => { controller.abort(); resolve(undefined); }, 1500); }),
-      ]);
-      if (Array.isArray(selection) && selection.length > 0 && selection.length <= 5) {
-        const references: unknown[] = Array.from(selection);
-        if (references.every((id): id is string => typeof id === "string" && allowed.has(id))
-          && new Set(references).size === references.length) {
-          return { status: "grounded" as const, method: "ai_selected" as const, highlights: references };
-        }
-      }
-    } catch {
-      // The computed facts and their fixed wording remain available if selection fails.
-    } finally {
-      clearTimeout(timer);
+  const selected = select && await cachedSelection(workspaceId, facts, select);
+  if (selected) return { status: "grounded" as const, method: "ai_selected" as const, highlights: [...selected] };
+  const highlights = facts.slice(0, MAX_HIGHLIGHTS).map(({ id }) => id);
+  return { status: "grounded" as const, method: "recorded_facts" as const, highlights };
+}
+
+function cachedSelection(workspaceId: string, facts: Fact[], select: NeoInsightSelector) {
+  let cache = selectionCaches.get(select);
+  if (!cache) {
+    cache = { entries: new Map() };
+    selectionCaches.set(select, cache);
+  }
+  const { entries, log } = cache;
+  // The selection depends on the facts, not on the record identifiers used to look them up.
+  const digest = createHash("sha256").update(JSON.stringify(facts.map(({ instanceId: _instanceId, ...fact }) => fact))).digest("hex");
+  const key = `${workspaceId}:${digest}`;
+  const existing = entries.get(key);
+  if (existing) {
+    entries.delete(key);
+    if (existing.expiresAt === undefined || existing.expiresAt > performance.now()) {
+      entries.set(key, existing);
+      return existing.selection;
     }
   }
-  return { status: "grounded" as const, method: "recorded_facts" as const, highlights };
+  if (entries.size >= MAX_CACHE_ENTRIES) {
+    // Keep pending entries available to their matching requests.
+    const oldestSettled = [...entries].find(([, entry]) => entry.expiresAt !== undefined);
+    if (!oldestSettled) return undefined;
+    entries.delete(oldestSettled[0]);
+  }
+
+  const entry: CacheEntry = {
+    selection: selectRecordedHighlights(facts, select, log).then((selection) => {
+      entry.expiresAt = performance.now() + (selection ? SELECTION_TTL_MS : FALLBACK_TTL_MS);
+      return selection;
+    }),
+  };
+  entries.set(key, entry);
+  return entry.selection;
+}
+
+async function selectRecordedHighlights(facts: Fact[], select: NeoInsightSelector, log?: Observability["log"]) {
+  const candidates = facts.slice(0, 30).map(({ id, kind, confidence, sourceCount }) => ({ id, kind, confidence, sourceCount }));
+  const allowed = new Set(candidates.map(({ id }) => id));
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let reason: "timeout" | "http_error" | "invalid_output" | "network" = "invalid_output";
+  try {
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => { controller.abort(); resolve(undefined); }, SELECT_TIMEOUT_MS);
+    });
+    const selection = await Promise.race([deadline, select(candidates, controller.signal)]);
+    if (controller.signal.aborted) {
+      reason = "timeout";
+    } else if (Array.isArray(selection) && selection.length > 0 && selection.length <= MAX_HIGHLIGHTS) {
+      const references: unknown[] = Array.from(selection);
+      if (references.every((id): id is string => typeof id === "string" && allowed.has(id))
+        && new Set(references).size === references.length) {
+        return references;
+      }
+    }
+  } catch (error) {
+    if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) reason = "timeout";
+    else reason = error instanceof OpenAiJsonPlannerError ? error.reason : "network";
+  } finally {
+    clearTimeout(timer);
+  }
+  try {
+    log?.({ event: "insight_planner.fallback", level: "warn", reason });
+  } catch {
+    // A failing log sink must not reject the selection and strand its cache entry.
+  }
+  return undefined;
 }
