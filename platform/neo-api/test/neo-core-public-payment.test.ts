@@ -225,6 +225,25 @@ test("the Paystack webhook records unusable signed payment times once for refund
         event: "programme.payment_time_review", level: "warn", reason, reference: intent.providerReference,
       });
     }
+    // A different charge on an intent that already holds an unusable-time receipt is still recorded.
+    const repeat = intents[1]!;
+    const second = JSON.stringify({ event: "charge.success", data: {
+      id: 14900, reference: repeat.providerReference, status: "success", amount: repeat.amountMinorUnits,
+      currency: repeat.currency, metadata: { orderId: repeat.id, orderNumber: repeat.providerReference },
+    } });
+    const secondDelivery = await fetch(url, {
+      method: "POST", headers: { "x-paystack-signature": createHmac("sha512", programmeSandboxSecret).update(second).digest("hex") }, body: second,
+    });
+    assert.equal(secondDelivery.status, 200);
+    assert.deepEqual(await secondDelivery.json(), { ok: true, duplicate: false });
+    assert.deepEqual(await db.query(
+      `SELECT provider_transaction_id, disposition, payment_time_issue FROM neo_programme_payment_receipts
+       WHERE intent_id = $1 ORDER BY provider_transaction_id`, [repeat.id],
+    ), [
+      { provider_transaction_id: "14801", disposition: "refund_review", payment_time_issue: "missing" },
+      { provider_transaction_id: "14900", disposition: "refund_review", payment_time_issue: "missing" },
+    ]);
+    assert.equal(warnings.length, cases.length + 1);
     assert.deepEqual(await db.query("SELECT id FROM neo_programme_payment_events WHERE submission_id = $1", [placed.submissionId]), []);
   } finally {
     t.mock.timers.reset();

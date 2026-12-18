@@ -500,10 +500,9 @@ export async function receiveNeoProgrammePaymentWebhook(db: AppDatabase, provide
     }>(
       `SELECT intent_id, provider_transaction_id, amount_minor_units, currency, confirmed_at, signed_confirmed_at, payment_time_issue, disposition
        FROM neo_programme_payment_receipts
-       WHERE provider = $1 AND (provider_transaction_id = $2 OR provider_event_id = $3
-         OR (intent_id = $4 AND payment_time_issue IS NOT NULL))
+       WHERE provider = $1 AND (provider_transaction_id = $2 OR provider_event_id = $3)
        ORDER BY (provider_transaction_id = $2) DESC LIMIT 1`,
-      [provider.name, transactionId, event.eventId, intent.id],
+      [provider.name, transactionId, event.eventId],
     );
     if (duplicate) {
       const previousSignedAt = duplicate.signed_confirmed_at ?? (duplicate.payment_time_issue ? null : duplicate.confirmed_at);
