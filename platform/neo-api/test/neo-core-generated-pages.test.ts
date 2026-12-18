@@ -5,6 +5,7 @@ import test from "node:test";
 import { createAddress, createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { renderNeoGeneratedPage } from "../src/entry/neo-programme-pages";
+import { workspaceWebCopy } from "../src/entry/neo-public-registration-copy";
 import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
 import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie, revokeHomesMobileSession } from "../src/homes/homes-mobile-auth";
@@ -130,6 +131,23 @@ test("both programmes render controlled components with session, workspace, role
         renderedContract[index]!, type);
     }
     await assert.rejects(loadNeoGeneratedPage(db, { ...programme, pageKey: "overview", actorUserId: limited.id }), { code: "forbidden" });
+    // Assigned approvals link to the review queue; an empty list or a preview offers no link.
+    const approvals = page.components.find(({ content }) => content.kind === "approvals")!;
+    const assigned = { ...page, components: [{ ...approvals, content: { kind: "approvals" as const, entries: [{ label: "Team · Review", dueAt: null }] } }] };
+    const reviewsHref = "/workspace/reviews/w%20s/p";
+    assert.match(renderNeoGeneratedPage(assigned, "/workspace/programmes/w/p", "overview", undefined, reviewsHref),
+      /<li>Team · Review<\/li><\/ul><p><a href="\/workspace\/reviews\/w%20s\/p">Review applications<\/a><\/p>/);
+    const dueAt = "2026-12-18T14:00:00.000Z";
+    const copy = workspaceWebCopy(undefined, { locale: "ha-NG", timezone: "America/New_York" });
+    const dated = { ...assigned, components: [{ ...assigned.components[0]!,
+      content: { kind: "approvals" as const, entries: [{ label: "Team · Review", dueAt }] } }] };
+    const localisedApprovals = renderNeoGeneratedPage(dated, "/workspace/programmes/w/p", "overview", undefined, reviewsHref, copy);
+    assert.match(localisedApprovals, /<span lang="en" dir="ltr">Due<\/span>/);
+    assert.match(localisedApprovals, /<a href="\/workspace\/reviews\/w%20s\/p"><span lang="en" dir="ltr">Review applications<\/span><\/a>/);
+    assert.ok(localisedApprovals.includes(`<time datetime="${dueAt}">${copy.date(dueAt)}</time>`));
+    assert.doesNotMatch(renderNeoGeneratedPage(assigned, "/workspace/programmes/w/p", "overview"), /Review applications/);
+    assert.doesNotMatch(renderNeoGeneratedPage({ ...page, components: [approvals] }, "/workspace/programmes/w/p", "overview", undefined, reviewsHref),
+      /Review applications/);
     const html = renderNeoGeneratedPage(page, "/seller/programmes/workspace/instance", "overview");
     assert.match(html, /Abuja Stars/);
     assert.match(html, /Private Stars Record/);

@@ -1,4 +1,3 @@
-import { createHmac } from "node:crypto";
 import { readNeoProgrammeInsights, type NeoInsightSelector } from "../neo-core/programme-insights";
 import {
   authorizeNeoReport, listNeoReportProgrammes, NEO_REPORT_METRICS, NeoReportError, neoReportMonth, readNeoProgrammeReport,
@@ -8,9 +7,9 @@ import { exportNeoProgrammeReport, neoReportTable, summarizeNeoReport, type NeoR
 import { cancelNeoMonthlyReport, listNeoReportDeliveries, readNeoReportDelivery, scheduleNeoMonthlyReport } from "../neo-core/programme-report-schedules";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
-import { resolveNeoProgrammeSession } from "./neo-programme-session";
+import { neoProgrammeFormProof, readNeoProgrammeForm, resolveNeoProgrammeSession } from "./neo-programme-session";
 import { englishFallbackAttributes, escapeHtml, renderNeoCopyNotice, webText, type NeoWebCopy } from "./neo-programme-pages";
-import { maskNeoWebCsrf, verifyNeoWebCsrf } from "./neo-web-csrf";
+import { maskNeoWebCsrf } from "./neo-web-csrf";
 import { workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
 import type { WebResponse } from "./web";
 
@@ -35,7 +34,7 @@ export async function neoProgrammeReportResponse(
   const session = await resolveNeoProgrammeSession(db, seller, request.cookie, request.secret);
   if (!session) return failure(401, "Sign in to view programme reports.");
   const path = `/${seller ? "seller" : "workspace"}/reports/${encodeURIComponent(workspaceId)}`;
-  const csrf = request.secret ? createHmac("sha256", request.secret).update(JSON.stringify(["neo-report", workspaceId, session.sessionId])).digest() : undefined;
+  const csrf = request.secret ? neoProgrammeFormProof(request.secret, ["neo-report", workspaceId, session.sessionId]) : undefined;
   const actor = { actorUserId: session.actorUserId, workspaceId };
   const loadCopy = async () => workspaceWebCopy(request.copyConfig, await readNeoWorkspaceLocale(db, workspaceId) ?? undefined);
   const route = parts[3];
@@ -43,10 +42,9 @@ export async function neoProgrammeReportResponse(
   try {
     if (method === "POST") {
       if (route !== "schedules" || parts.length !== 4) return failure(404);
-      if (!csrf || !request.contentType?.toLowerCase().startsWith("application/x-www-form-urlencoded")
-        || Buffer.byteLength(request.body ?? "") > 8192) return failure(400, "Invalid schedule request.");
-      const form = new URLSearchParams(request.body);
-      if (!verifyNeoWebCsrf(csrf, form.get("csrf"))) return failure(403, "Refresh the report page and try again.");
+      const read = readNeoProgrammeForm(request, csrf);
+      if ("error" in read) return read.error === "invalid" ? failure(400, "Invalid schedule request.") : failure(403, "Refresh the report page and try again.");
+      const { form } = read;
       const cancel = form.get("cancel");
       if (cancel) await cancelNeoMonthlyReport(db, actor, cancel);
       else await scheduleNeoMonthlyReport(db, actor, selectionFrom(form));

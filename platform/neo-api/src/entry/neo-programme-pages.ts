@@ -16,6 +16,10 @@ export function neoApplicationDefinitionHref(workspaceId: string, definitionId: 
   return `/seller/programmes/${encodeURIComponent(workspaceId)}/definitions/${encodeURIComponent(definitionId)}`;
 }
 
+export function neoProgrammeReviewsHref(area: "seller" | "workspace", workspaceId: string, instanceId: string) {
+  return `/${area}/reviews/${encodeURIComponent(workspaceId)}/${encodeURIComponent(instanceId)}`;
+}
+
 export async function neoProgrammePageResponse(
   db: AppDatabase, method: string, parts: string[], search: URLSearchParams, cookie: string | undefined, secret: string | undefined, copyConfig?: string,
 ): Promise<WebResponse> {
@@ -58,10 +62,11 @@ export async function neoProgrammePageResponse(
     const reportHref = seller && page.paymentReportDefinitionId
       ? `${neoApplicationDefinitionHref(actor.workspaceId, page.paymentReportDefinitionId)}/payments`
       : undefined;
+    const reviewsHref = isPreview ? undefined : neoProgrammeReviewsHref(seller ? "seller" : "workspace", actor.workspaceId, parts[3]!);
     const copy = workspaceWebCopy(copyConfig, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
     const dataKey = `data.${actor.workspaceId}.${parts[isPreview ? 4 : 3]}.page`;
     const reporting = isPreview ? "" : `<nav><a href="/${parts[0]}/reports/${encodeURIComponent(actor.workspaceId)}">${webText(copy)("Programme reports")}</a></nav>`;
-    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey, reportHref, copy, dataKey) + reporting,
+    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey, reportHref, reviewsHref, copy, dataKey) + reporting,
       copy.text(`${dataKey}.${pageKey}.title`, page.title), copy);
   } catch (error) {
     const expected = error instanceof NeoGeneratedPageError || error instanceof NeoApplicationLifecycleError || error instanceof NeoTenantIsolationError;
@@ -133,7 +138,7 @@ async function applicantDocumentsResponse(
 }
 
 export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key: string, reportHref?: string,
-  copy = workspaceWebCopy(), dataKey = "page"): string {
+  reviewsHref?: string, copy = workspaceWebCopy(), dataKey = "page"): string {
   const t = webText(copy);
   const data = (suffix: string, label: string) => escapeHtml(copy.text(`${dataKey}.${suffix}`, label));
   const pageData = (suffix: string, label: string) => data(`${key}.${suffix}`, label);
@@ -174,7 +179,8 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
       case "approvals":
         body = content.entries.length ? `<ul>${content.entries.map(({ label, dueAt }) =>
           `<li>${escapeHtml(label)}${dueAt ? ` · ${t("Due")} <time datetime="${escapeHtml(dueAt)}">${escapeHtml(copy.date(dueAt))}</time>` : ""}</li>`,
-        ).join("")}</ul>` : `<p>${t("No approvals assigned to you at this stage.")}</p>`;
+        ).join("")}</ul>${reviewsHref ? `<p><a href="${escapeHtml(reviewsHref)}">${t("Review applications")}</a></p>` : ""}`
+          : `<p>${t("No approvals assigned to you at this stage.")}</p>`;
         break;
       case "board": case "profiles": case "table": {
         const pageLink = (offset: number) => escapeHtml(`${pageHref}?${new URLSearchParams({
