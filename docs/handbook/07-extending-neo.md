@@ -91,6 +91,22 @@ If the feature is reachable through conversation:
 
 Do not call a domain service from a new WhatsApp branch while skipping the registry.
 
+### Reusable procedures
+
+Compose the [procedure registry](../../platform/neo-api/src/neo-core/procedure-registry.ts)
+with server-owned domain tool, policy, confirmation and handler registrations. Pass its
+queue registration to the existing worker's `domainQueueRegistrations`. Use the
+authenticated actor and session when calling the registry. Domains choose which
+workspace permissions, tools and evidence fields they expose.
+
+Published procedure versions are pinned to each run. Keep historical domain
+registrations available for runs that need them. The first registration for a domain
+applies its current permissions and policies. Tool handlers use the supplied
+transaction and stage provider work through the owning domain's outbox. A retry
+can then recover the checkpoint without repeating a committed action. Replay reads
+recorded evidence without invoking tools. Consumers explicitly register procedures
+for their domains before using them.
+
 ## Step 5: Choose the surface from the interaction
 
 Use the smallest surface that completes the next step:
