@@ -974,13 +974,13 @@ async function readEligibleDocumentReminder(db: AppDatabase, input: DocumentRemi
     );
     if ((latestFile?.id ?? null) !== reminder.revision_id) return undefined;
   }
-  if (reminder.purpose !== "missing" && field.documentId !== reminder.revision_id) return undefined;
   if (reminder.purpose === "replacement_requested") {
-    if (field.status !== "replacement_requested" || !field.documentId) return undefined;
-    const revision = await loadDocumentRevision(db, scope, field.documentId);
-    if (revision.review_sequence !== reminder.review_sequence || revision.status !== field.status) return undefined;
+    if (field.status !== "replacement_requested" || !field.currentRevisionId || field.currentRevisionId !== reminder.revision_id) return undefined;
+    const revision = await loadDocumentRevision(db, scope, field.currentRevisionId);
+    if (revision.review_sequence !== reminder.review_sequence) return undefined;
   }
-  if (reminder.purpose === "expires_soon" && !["awaiting_review", "accepted"].includes(field.status)) return undefined;
+  if (reminder.purpose === "expires_soon"
+    && (field.documentId !== reminder.revision_id || !["awaiting_review", "accepted"].includes(field.status))) return undefined;
   return { ...scope, reminderId: input.reminderId, versionId: facts.version_id, fieldKey: reminder.field_key, purpose: reminder.purpose, dueAt: reminder.due_at };
 }
 
