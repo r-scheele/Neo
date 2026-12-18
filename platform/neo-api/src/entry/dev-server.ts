@@ -1,3 +1,5 @@
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
@@ -88,6 +90,17 @@ import { resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget
 import { channelRoutesById, type ChannelRouteDirectory } from "../shared/platform/channel-routing";
 import { REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
+
+const gzipBody = promisify(gzip);
+
+function acceptsGzip(header?: string): boolean {
+  const codings = new Map(header?.split(",").map((coding) => {
+    const [name, weight] = coding.trim().toLowerCase().split(";");
+    const quality = weight === undefined ? 1 : Number(/^q=(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$/.exec(weight.trim())?.[1]);
+    return [name?.trim(), quality] as const;
+  }));
+  return (codings.get("gzip") ?? codings.get("*") ?? 0) > 0;
+}
 
 const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
@@ -809,6 +822,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         authorization,
         cookie,
         resolveNeoSession,
+        acceptLanguage: headerValue(request.headers["accept-language"]),
         contentType,
         programmeSandboxPayments,
         linkNeoSubmission: neoRequest?.linkSubmission,
@@ -825,7 +839,22 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
 
       if (webResponse) {
         if (webResponse.operationError) neoRequest?.recordFailure(webResponse.operationError);
-        send(webResponse.status, webResponse.contentType, webResponse.body, webResponse.headers);
+        const { status, contentType, body, headers } = webResponse;
+        if (webResponse.compress && request.method === "GET") {
+          const vary = [headers?.Vary, "Accept-Encoding", "Sec-Fetch-Site"].filter(Boolean).join(", ");
+          const fetchSite = headerValue(request.headers["sec-fetch-site"]);
+          if ((fetchSite === "same-origin" || fetchSite === "none")
+            && Buffer.byteLength(body) >= 512 && acceptsGzip(headerValue(request.headers["accept-encoding"]))) {
+            const compressed = await gzipBody(body);
+            if (compressed.length < Buffer.byteLength(body)) {
+              send(status, contentType, compressed, { ...headers, Vary: vary, "Content-Encoding": "gzip" });
+              return;
+            }
+          }
+          send(status, contentType, body, { ...headers, Vary: vary });
+        } else {
+          send(status, contentType, body, headers);
+        }
         return;
       }
 
@@ -1019,6 +1048,8 @@ function neoCoreHttpOperation(method: string | undefined, pathname: string): Neo
   }
   if (parts[0] !== "workspace" && parts[0] !== "seller") return undefined;
   if (parts[1] === "documents") return "document_download";
+  if (parts[1] === "profile-memory") return "profile_memory";
+  if (parts[0] === "seller" && parts[1] === "bookings") return "booking";
   if (parts[1] === "programmes" && (parts[3] === "create" || parts[3] === "definitions" || parts[3] === "templates")) {
     return "application_definition";
   }
@@ -1031,7 +1062,8 @@ function neoCoreHttpOperation(method: string | undefined, pathname: string): Neo
 function rateLimitRule(method: string | undefined, pathname: string, neoOperation?: NeoCoreHttpOperation): RateLimitRule | undefined {
   if (neoOperation === "document_upload") return NEO_UPLOAD_RATE_LIMIT;
   if (neoOperation === "document_download") return NEO_DOWNLOAD_RATE_LIMIT;
-  if (neoOperation === "application_review" || neoOperation === "application_definition") return NEO_REVIEW_RATE_LIMIT;
+  if (neoOperation === "application_review" || neoOperation === "application_definition"
+    || neoOperation === "profile_memory" || neoOperation === "booking") return NEO_REVIEW_RATE_LIMIT;
   if (isNeoPublicRegistrationPath(pathname)) return REGISTRATION_RATE_LIMIT;
   if (method === "POST" && (pathname === "/api/homes/auth/challenge" || pathname === "/api/homes/auth/verify")) return AUTH_RATE_LIMIT;
   if ((method === "POST" && (pathname === "/seller/claim" || pathname === "/admin/claim")) || (method === "GET" && (pathname === "/seller/verify" || pathname === "/admin/verify"))) {

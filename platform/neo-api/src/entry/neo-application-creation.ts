@@ -12,7 +12,8 @@ import { NeoWorkflowError } from "../neo-core/workflow-store";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import { createOpenAiJsonPlannerTransport } from "../shared/whatsapp-provider";
-import { escapeHtml, neoApplicationDefinitionHref, programmeHtmlResponse } from "./neo-programme-pages";
+import { escapeHtml, neoApplicationDefinitionHref, programmeHtmlResponse, webText, type NeoWebCopy } from "./neo-programme-pages";
+import { workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
 import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
@@ -88,7 +89,8 @@ export async function neoApplicationCreationResponse(
 ): Promise<WebResponse> {
   const contentType = input.contentType?.split(";")[0]?.trim().toLowerCase();
   const html = input.method === "GET" || contentType === "application/x-www-form-urlencoded";
-  const page = (status: number, body: string, title?: string) => programmeHtmlResponse(status, body, title);
+  const page = (status: number, body: string, title?: string, copy = workspaceWebCopy()) =>
+    programmeHtmlResponse(status, body, copy.localized(`web.${title ?? "Programme"}`, title ?? "Programme"), copy);
   const errorReply = (status: number, message: string) => html
     ? page(status, `<h1>${escapeHtml(message)}</h1><a href="${status === 401 ? "/seller" : base}">${status === 401 ? "Sign in" : "Back to application creation"}</a>`)
     : reply(status, { message });
@@ -97,10 +99,12 @@ export async function neoApplicationCreationResponse(
   const session = secret ? await input.resolveSession(true) : undefined;
   if (!session || !secret) return errorReply(401, "Sign in to create an application.");
   const actor = { ...session, workspaceId: input.workspaceId };
+  const loadCopy = async () => workspaceWebCopy(env.NEO_PUBLIC_REGISTRATION_COPY, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
   try {
     if (input.method === "GET" && !input.step) {
       await resolveNeoCoreTenantContext(db, { workspaceId: actor.workspaceId, actorUserId: actor.actorUserId, permission: "programme.manage" });
-      return page(200, renderDescription(base), "Create an application");
+      const copy = await loadCopy();
+      return page(200, renderDescription(base, copy), "Create an application", copy);
     }
     if (input.method !== "POST" || (contentType !== "application/json" && !html)) {
       return errorReply(415, "Send a JSON request or use the application creation form.");
@@ -125,11 +129,12 @@ export async function neoApplicationCreationResponse(
     if (input.step === "preview" && Object.keys(data).length === 1 && typeof data.description === "string") {
       const result = await previewNeoApplicationCreation(db, actor, data.description, planner ?? createPlanner(db, env, actor, secret), secret);
       if (!html) return reply(200, result);
-      if (result.kind === "preview") return page(200, renderReview(base, data.description, result), "Review application");
+      const copy = await loadCopy();
+      if (result.kind === "preview") return page(200, renderReview(base, data.description, result, copy), "Review application", copy);
       const message = result.kind === "needs_input"
         ? `<section class="panel" role="status"><h2>A few details are needed</h2><ul>${result.questions.map((question) => `<li>${escapeHtml(question)}</li>`).join("")}</ul></section>`
         : `<p role="status">${escapeHtml(result.message)}</p>`;
-      return page(200, renderDescription(base, data.description, message), "Create an application");
+      return page(200, renderDescription(base, copy, data.description, message), "Create an application", copy);
     }
     if (input.step === "publish" && Object.keys(data).length === 3
       && Object.hasOwn(data, "action") && Object.hasOwn(data, "token") && Object.hasOwn(data, "definition")) {
@@ -160,32 +165,36 @@ export async function neoApplicationCreationResponse(
   }
 }
 
-function renderDescriptionForm(base: string, description: string) {
-  return `<form method="post" action="${base}/preview"><label class="application-description">Describe the application
+function renderDescriptionForm(base: string, copy: NeoWebCopy, description: string) {
+  const t = webText(copy);
+  return `<form method="post" action="${base}/preview"><label class="application-description">${t("Describe the application")}
     <textarea name="description" rows="5" maxlength="4000" required>${escapeHtml(description)}</textarea></label>
-    <button type="submit">Preview application</button></form>`;
+    <button type="submit">${t("Preview application")}</button></form>`;
 }
 
-function renderDescription(base: string, description = "", message = "") {
-  return `<header><p>Programmes</p><h1>Create an application</h1>
-    <p>Include the number of registrations, the fee and who needs to approve.</p></header>${message}
-    <section class="panel">${renderDescriptionForm(base, description)}</section>`;
+function renderDescription(base: string, copy: NeoWebCopy, description = "", message = "") {
+  const t = webText(copy);
+  return `<header><p>${t("Programmes")}</p><h1>${t("Create an application")}</h1>
+    <p>${t("Include the number of registrations, the fee and who needs to approve.")}</p></header>${message}
+    <section class="panel">${renderDescriptionForm(base, copy, description)}</section>`;
 }
 
 type Review = Extract<Awaited<ReturnType<typeof previewNeoApplicationCreation>>, { kind: "preview" }>;
 
-function renderReview(base: string, description: string, { preview, publish }: Review) {
+function renderReview(base: string, description: string, { preview, publish }: Review, copy: NeoWebCopy) {
+  const t = webText(copy);
   const { definition } = preview;
   const { identity, capacity, payments, records, forms, workflow, pages, scheduledActions } = definition;
   const escape = escapeHtml;
-  const money = (amount: number) => `${escape(payments.currency)} ${(amount / 100).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const money = (amount: number) => escape(copy.money(amount, payments.currency));
   const record = records.find(({ key }) => key === capacity.recordKey)!;
   const roleNames = new Map(definition.roles.map(({ key, name }) => [key, name]));
   const approvers = workflow.approvals?.flatMap(({ steps }) => steps.map(({ reviewers }) =>
     reviewers.map(({ roleKey }) => roleNames.get(roleKey) ?? roleKey).join(", "))).join(", ");
   const fees = payments.rules.map((rule) => `<p>${escape(rule.label)}: <strong>${money(rule.amountMinorUnits)}</strong> per ${escape(record.label.toLowerCase())} ·
-    ${rule.refundable ? "Refundable" : "Non-refundable"}</p>${rule.instalments?.length
-      ? `<ul>${rule.instalments.map((item) => `<li>${escape(item.label)} · ${money(item.amountMinorUnits)} · day ${item.dueOffsetDays}</li>`).join("")}</ul>` : ""}`).join("");
+    ${t(rule.refundable ? "Refundable" : "Non-refundable")}</p>${rule.instalments?.length
+      ? `<ul>${rule.instalments.map((item) => `<li>${escape(item.label)} · ${money(item.amountMinorUnits)}${item.dueOffsetDays === undefined
+        ? "" : ` · ${t("day {number}", { number: copy.number(item.dueOffsetDays) })}`}</li>`).join("")}</ul>` : ""}`).join("");
   const formDetails = forms.map((form) => {
     const fields = new Map(records.find(({ key }) => key === form.recordKey)?.fields.map((field) => [field.key, field]));
     return `<h3>${escape(form.title)}</h3><ul>${form.sections.map((section) => {
@@ -194,30 +203,30 @@ function renderReview(base: string, description: string, { preview, publish }: R
         : repeat.min === repeat.max ? repeat.min : `${repeat.min} to ${repeat.max}`} entries per ${escape(record.label.toLowerCase())}` : "";
       return `<li><strong>${escape(section.title ?? form.title)}${entries}</strong><ul>${section.fields.map((key) => {
         const field = fields.get(key);
-        return `<li>${escape(field?.label ?? key)}${field?.required ? " (required)" : ""}</li>`;
+        return `<li>${escape(field?.label ?? key)}${field?.required ? ` (${t("required")})` : ""}</li>`;
       }).join("")}</ul></li>`;
     }).join("")}</ul>`;
   }).join("");
-  return `<header><p>Application preview</p><h1>${escape(identity.name)}</h1>
+  return `<header><p>${t("Application preview")}</p><h1>${escape(identity.name)}</h1>
     ${identity.description ? `<p>${escape(identity.description)}</p>` : ""}</header>
-    <section class="panel"><h2>Registration terms</h2>
-      <dl class="metrics"><div><dt>Registration capacity</dt><dd>${capacity.maxRecords}</dd><span>Record: ${escape(record.label)}</span></div>
-      <div><dt>Approval</dt><dd>${approvers ? escape(approvers) : "No approval required"}</dd></div></dl>
-      ${capacity.registrationClosesAt ? `<p>Registration closes <time datetime="${escape(capacity.registrationClosesAt)}">${escape(capacity.registrationClosesAt)}</time></p>` : ""}
-      ${scheduledActions.length ? "<p>Registration closes when capacity is reached.</p>" : ""}
-      <h3>Fees</h3>${fees}${capacity.maxAmountMinorUnits === undefined ? "" : `<p>Total payment limit: ${money(capacity.maxAmountMinorUnits)}</p>`}
+    <section class="panel"><h2>${t("Registration terms")}</h2>
+      <dl class="metrics"><div><dt>${t("Registration capacity")}</dt><dd>${copy.number(capacity.maxRecords)}</dd><span>Record: ${escape(record.label)}</span></div>
+      <div><dt>${t("Approval")}</dt><dd>${approvers ? escape(approvers) : t("No approval required")}</dd></div></dl>
+      ${capacity.registrationClosesAt ? `<p>${t("Registration closes")} <time datetime="${escape(capacity.registrationClosesAt)}">${escape(copy.date(capacity.registrationClosesAt))}</time></p>` : ""}
+      ${scheduledActions.length ? `<p>${t("Registration closes when capacity is reached.")}</p>` : ""}
+      <h3>${t("Fees")}</h3>${fees}${capacity.maxAmountMinorUnits === undefined ? "" : `<p>Total payment limit: ${money(capacity.maxAmountMinorUnits)}</p>`}
       <form method="post" action="${base}/publish">
         <input type="hidden" name="action" value="${publish.action}">
         <input type="hidden" name="token" value="${escape(publish.token)}">
         <input type="hidden" name="definition" value="${escape(JSON.stringify(definition))}">
-        <button type="submit">Publish</button>
+        <button type="submit">${t("Publish")}</button>
       </form>
     </section>
-    <section class="panel"><h2>Registration forms</h2>${formDetails}
-      <h2>Applicant pages</h2><ul>${pages.map(({ title }) => `<li>${escape(title)}</li>`).join("")}</ul>
-      <details><summary>Full application configuration</summary><pre>${escape(JSON.stringify(definition, null, 2))}</pre></details>
+    <section class="panel"><h2>${t("Registration forms")}</h2>${formDetails}
+      <h2>${t("Applicant pages")}</h2><ul>${pages.map(({ title }) => `<li>${escape(title)}</li>`).join("")}</ul>
+      <details><summary>${t("Full application configuration")}</summary><pre>${escape(JSON.stringify(definition, null, 2))}</pre></details>
     </section>
-    <section class="panel"><h2>Revise the request</h2>${renderDescriptionForm(base, description)}</section>`;
+    <section class="panel"><h2>${t("Revise the request")}</h2>${renderDescriptionForm(base, copy, description)}</section>`;
 }
 
 function reply(status: number, body: unknown): WebResponse {

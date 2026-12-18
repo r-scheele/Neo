@@ -16,6 +16,8 @@ import { createProgrammeInstance, getProgrammeInstance, getProgrammeSubmission, 
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { editionFixture, editTestEnv, seedApplicationEditor, seedApplicationFinance, syntheticSeller } from "./fixtures/neo-application-editing";
 
+import { assertNeoPageBudget } from "./neo-core-web-budget-fixture";
+
 test("structured edits derive their targets and warnings from the published definition", () => {
   const definition = editionFixture();
   const { digestSha256: digest } = compileNeoApplicationDefinition(definition);
@@ -101,6 +103,16 @@ test("seller edit route protects confirmation, keeps old submissions, and report
   assert.equal((await post("preview", previewRequest, readerCookie))?.status, 403);
   const review = json(await post("preview", previewRequest));
   assert.equal(review.kind, "preview");
+  await db.execute("UPDATE neo_workspaces SET locale = 'ha-NG' WHERE id = $1", [target.workspaceId]);
+  const reviewPage = await webResponseForRequest(db, editTestEnv, "POST", `${base}/preview`,
+    new URLSearchParams(previewRequest).toString(), { cookie, contentType: "application/x-www-form-urlencoded" });
+  assert.equal(reviewPage?.status, 200);
+  assert.equal(reviewPage.compress, false);
+  assert.equal(reviewPage?.headers?.["Content-Language"], "ha-NG");
+  assert.match(reviewPage?.headers?.["Cache-Control"] ?? "", /no-store, no-transform/);
+  assert.match(String(reviewPage?.body), /Duba canjin aikace-aikace/);
+  assertNeoPageBudget(String(reviewPage?.body), 4_500, 2_000);
+  await db.execute("UPDATE neo_workspaces SET locale = 'en-NG' WHERE id = $1", [target.workspaceId]);
   const publish = { ...previewRequest, ...review.publish };
   assert.equal((await post("publish", publish, readerCookie))?.status, 403);
   assert.equal((await post("publish", { ...publish, action: "decline" }))?.status, 409);

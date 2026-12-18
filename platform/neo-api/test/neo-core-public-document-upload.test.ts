@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
+import { neoPublicRegistrationResponse } from "../src/entry/neo-public-registration";
 import { openNeoDocumentRequest, purgeExpiredNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
 import { createPublicNeoFormDraft, recoverNeoFormDraft } from "../src/neo-core/form-drafts";
 import { transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
@@ -18,6 +19,7 @@ import {
   documentDatabase, documentOrigin, secret, seedPublicDocumentRegistration, startSyntheticDocumentServer, syntheticPdf, syntheticReplacement,
 } from "./neo-core-public-document-fixture";
 import { mockProgrammePaystack, publicProgrammePaymentServer } from "./neo-core-public-payment-fixture";
+import { assertNeoPageBudget } from "./neo-core-web-budget-fixture";
 
 const hidden = (html: string, name: string) => html.match(new RegExp(`name="${name}" value="([^"]+)"`))?.[1] ?? assert.fail(name);
 const uploadControls = /enctype="multipart\/form-data"/;
@@ -113,6 +115,8 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     // Give the limited applicant a request too, so the only difference is the grant capability.
     await openNeoDocumentRequest(db, actor.actorUserId, limited);
     const html = await first.view();
+    assertNeoPageBudget(html, 7_500, 2_500);
+    assert.match(html, /reopen this page to check whether your file arrived/);
     assert.match(html, /School letter<\/legend><p>Missing/);
     assert.match(html, /Supporting letter<\/legend><p>Missing/);
     assert.doesNotMatch(html, /Junior letter|storage_key|content_hash|review_sequence/);
@@ -164,8 +168,21 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     assert.equal(await countBlobs(), 0);
     t.diagnostic("Scanner rejection returned 400; scanner process failure returned 503; both stored zero blobs.");
 
+    async function submitMultipart(body: FormData) {
+      const url = new URL(first.path + "/upload", documentOrigin);
+      const request = new Request(url, { method: "POST", body });
+      return neoPublicRegistrationResponse(db, readEnv({
+        APP_ENV: "test", DATABASE_URL: documentDatabase, AUTH_SESSION_SECRET: secret,
+      }), "POST", url.pathname.split("/").filter(Boolean), url.searchParams, {
+        cookie: first.cookie, body: Buffer.from(await request.arrayBuffer()), contentType: request.headers.get("content-type")!,
+        storage: localStorage, inspect: async () => assert.fail("Invalid uploads must stop before scanning"),
+      });
+    }
+    assert.equal((await submitMultipart(uploadForm(html, Buffer.alloc(5_000_001)))).status, 400);
+    assert.equal(await countBlobs(), 0);
     assert.equal((await upload(first, firstUpload)).status, 303);
     assert.equal((await upload(first, firstUpload)).status, 303);
+    assert.equal((await submitMultipart(uploadForm(html, syntheticReplacement))).status, 409);
     assert.equal(await countBlobs(), 1);
     const readDraft = () => recoverNeoFormDraft(db, { ...first, token: first.formToken });
     const original = (await readDraft()).answers.student_details as Record<string, unknown>;
