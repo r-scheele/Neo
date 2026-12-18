@@ -1,11 +1,13 @@
 import { sellerSessionContext } from "../commerce/seller-auth";
 import { NEO_APPLICATION_DEFINITION_CONTRACT_VERSION, NEO_APPLICATION_DEFINITION_LIMITS } from "../neo-core/application-definition";
 import {
-  confirmNeoApplicationCreation, NeoApplicationCreationError, previewNeoApplicationCreation, type NeoApplicationCreationPlanner,
+  confirmNeoApplicationCreation, NEO_APPLICATION_PLANNER_STATUS, NeoApplicationCreationError,
+  previewNeoApplicationCreation, type NeoApplicationCreationPlanner, type NeoApplicationPreviewActor,
 } from "../neo-core/application-creation";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE } from "../neo-core/application-examples";
 import { NeoApplicationLifecycleError } from "../neo-core/application-lifecycle";
 import { NeoMembershipError } from "../neo-core/membership";
+import { parseNeoModelBudget, runNeoModelBudget } from "../neo-core/model-budget";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "../neo-core/tenant-isolation";
 import { NeoWorkflowError } from "../neo-core/workflow-store";
 import type { AppDatabase } from "../shared/db";
@@ -45,21 +47,37 @@ Return unsupported for requests requiring free registration, arbitrary UI, unsup
 The example below shows the compiler's definition shape. Do not copy its terms, optional fields, roles, or scheduled actions.
 ${JSON.stringify(NEO_FOOTBALL_COMPETITION_EXAMPLE)}`;
 
-function createPlanner(env: RuntimeEnv): NeoApplicationCreationPlanner {
-  const transport = createOpenAiJsonPlannerTransport({
-    apiKey: env.OPENAI_API_KEY ?? env.AI_DRAFT_API_KEY ?? env.DEEPSEEK_API_KEY ?? "",
-    model: env.AI_DRAFT_MODEL, baseUrl: env.AI_DRAFT_BASE_URL, maximumAttempts: 1,
-  });
+function createPlanner(db: AppDatabase, env: RuntimeEnv, actor: NeoApplicationPreviewActor, secret: string): NeoApplicationCreationPlanner {
+  const apiKey = env.OPENAI_API_KEY ?? env.AI_DRAFT_API_KEY ?? env.DEEPSEEK_API_KEY;
+  const policy = apiKey && !env.MOCK_AI_PROVIDER ? parseNeoModelBudget(env.NEO_MODEL_BUDGET) : undefined;
   return {
     name: "openai",
     async execute(turn) {
-      const result = await transport.generate((model) => ({
-        model,
-        input: [{ role: "system", content: PLANNER_INSTRUCTIONS }, { role: "user", content: JSON.stringify(turn) }],
-        max_output_tokens: 6_000,
-        text: { format: { type: "json_object" } },
-      }));
-      return result.proposedOutput;
+      const input = [{ role: "system", content: PLANNER_INSTRUCTIONS }, { role: "user", content: JSON.stringify(turn) }];
+      // UTF-8 byte length bounds byte-pair tokenisation, with room for the Responses message framing.
+      const inputTokens = Buffer.byteLength(JSON.stringify(input)) + 256;
+      const result = await runNeoModelBudget<unknown>(db, {
+        workspaceId: actor.workspaceId, actorUserId: actor.actorUserId, secret,
+        goalRef: actor.sessionId, turnRef: turn.description, operation: "application_creation",
+        policy, inputTokens, promptVersion: "neo-application-creation-prompt-v1",
+        schemaVersion: "neo-application-creation-response-v1", toolRegistryVersion: "neo-application-creation-v1",
+        deterministic(phase) {
+          if (/^(?:help|what details (?:do you|does neo) need)[?.!]?$/i.test(turn.description)
+            || (phase === "fallback" && /^(?:create|set up) (?:an? )?(?:registration|application)[.!]?$/i.test(turn.description))) {
+            return { kind: "needs_input", missing: ["capacity", "fee", "approval"] };
+          }
+        },
+        async call(model) {
+          const transport = createOpenAiJsonPlannerTransport({
+            apiKey: apiKey!, model: model.model, baseUrl: env.AI_DRAFT_BASE_URL, maximumAttempts: 1,
+          });
+          const response = await transport.generate((selectedModel) => ({
+            model: selectedModel, input, max_output_tokens: model.maximumOutputTokens, text: { format: { type: "json_object" } },
+          }));
+          return { value: response.proposedOutput, usage: response.providerUsage };
+        },
+      });
+      return "value" in result ? result.value : NEO_APPLICATION_PLANNER_STATUS[result.kind];
     },
   };
 }
@@ -109,8 +127,7 @@ export async function neoApplicationCreationResponse(
       return errorReply(400, "Send a valid application creation request.");
     }
     if (input.step === "preview" && Object.keys(data).length === 1 && typeof data.description === "string") {
-      if (!planner && env.MOCK_AI_PROVIDER) return errorReply(503, "Application planning is unavailable.");
-      const result = await previewNeoApplicationCreation(db, actor, data.description, planner ?? createPlanner(env), secret);
+      const result = await previewNeoApplicationCreation(db, actor, data.description, planner ?? createPlanner(db, env, actor, secret), secret);
       if (!html) return reply(200, result);
       const copy = await loadCopy();
       if (result.kind === "preview") return page(200, renderReview(base, data.description, result, copy), "Review application", copy);
