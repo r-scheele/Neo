@@ -12,6 +12,7 @@ import { NEO_SCHEDULED_COMMAND, queueSnapshot, runDurableWorkerOnce, type Schedu
 import { buildNeoBookingOutboxHandler, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
 import { withNeoMonthlyReportOutbox } from "../neo-core/programme-report-schedules";
+import { createNeoInsightSelectorFromEnv } from "../neo-core/programme-insights";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { createNeoCoreTelemetry, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
@@ -103,6 +104,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const neoCoreTelemetry = createNeoCoreTelemetry(observability, env.AUTH_SESSION_SECRET);
   const neoRateLimitSecret = env.AUTH_SESSION_SECRET && env.AUTH_SESSION_SECRET.length >= 32
     ? env.AUTH_SESSION_SECRET : randomBytes(32);
+  const selectInsightHighlights = createNeoInsightSelectorFromEnv(env, observability.log);
   const inspectNeoDocument = input.inspectNeoDocument ?? configuredDocumentScanner(env.NEO_DOCUMENT_SCANNER_PATH);
   const rawUploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
   const identityProvider = input.identityProvider ?? createIdentityProviderFromEnv(env);
@@ -756,6 +758,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         contentType,
         programmeSandboxPayments,
         linkNeoSubmission: neoRequest?.linkSubmission,
+        selectInsightHighlights,
         uploadStorage,
         inspectNeoDocument,
         identityProvider,
