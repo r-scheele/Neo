@@ -111,12 +111,17 @@ worker commits the reservation with the queue lease before calling the adapter,
 then checks the lease, run and confirmation again before saving a result.
 Each adapter attempt gets an abort signal and at most four seconds, bounded by
 the run deadline and the lease. The adapter must stop requests and close its
-session on abort. An aborted submit is audited as uncertain and blocks the run.
-Any late result is discarded and audited. Untrusted adapters must run in a
-killable process with network access restricted to the runtime transport.
+session on abort. An aborted submit is audited as `submit_uncertain` and blocks
+the run if the adapter was already running. Any late result is discarded and
+audited. A killable process with network access restricted to the runtime
+transport must be in place and tested before enabling any real adapter.
 
 Takeover or stop can invalidate the worker's claim while the adapter is still
-running. The same authenticated owner can inspect progress,
+running. A stop in another process can commit after the transport re-check
+and before the request leaves. The site can receive that submit after Stop is
+acknowledged. Stop, Takeover and final settlement refusals record
+`submit_uncertain` when that request may have gone out, with no receipt until
+an independent check verifies one. The same authenticated owner can inspect progress,
 hand back to the worker or stop. Handback resumes from that checkpoint in a
 fresh isolated browser context. No browser profile, half-filled form or
 interactive desktop is transferred. After a submit reservation is committed,

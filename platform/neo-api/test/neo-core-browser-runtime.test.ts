@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -346,11 +347,25 @@ test("browser fixture controls, durable checkpoints and verification", async (t)
     }
   });
 
+  await t.test("current refuses an expired lease before another worker claims it", async () => {
+    const run = await begin("expired-unreclaimed-lease");
+    const command = await claim("expired-worker");
+    assert.ok(command?.leaseExpiresAt);
+    assert.equal(command.aggregateId, run.id);
+    time = Date.parse(command.leaseExpiresAt);
+    await service.browserStep.execute(command);
+    assert.equal((await service.get(actor, run.id)).stepsUsed, 0);
+    assert.equal(await auditAction(run.id, "inspect_reserved"), undefined);
+    await service.stop(actor, run.id);
+    await tick();
+  });
+
   for (const { origin, path, method } of [
     { origin: "http://127.0.0.1:9482", path: "form", method: "GET" },
     { origin: "file:///private", path: "form", method: "GET" },
     { origin: "http://user@127.0.0.1:9481", path: "form", method: "GET" },
     { origin: fixture.origin, path: "submit", method: "POST" },
+    { origin: fixture.origin, path: "receipt", method: "GET" },
   ]) {
     await t.test(`runtime denies ${method} ${origin}/${path} even if the adapter reports success`, async () => {
       const unsafe = createNeoBrowserFixtureRuntime(db, { ...cfg, adapter: {
@@ -365,6 +380,263 @@ test("browser fixture controls, durable checkpoints and verification", async (t)
       assert.ok(await auditAction(run.id, "navigation_blocked"));
     });
   }
+
+  async function assertUncertain(id: string, status: "blocked" | "stopped" | "human_control") {
+    const run = await service.get(actor, id);
+    assert.equal(run.status, status);
+    assert.equal(run.failure, "submit_uncertain");
+    assert.equal(run.checkpoint, "verify");
+    assert.equal(run.receipt, null);
+    const events = await db.query<{ metadata_json: string }>(
+      "SELECT metadata_json FROM neo_workspace_audit_events WHERE subject_id = $1 AND action = 'neo.browser.submit_uncertain'",
+      [id],
+    );
+    assert.equal(events.length, 1);
+    assert.equal(JSON.parse(events[0]!.metadata_json).attemptedPhase, "submit");
+    const review = await db.queryOne<{ status: string; result_json: string }>(
+      "SELECT status, result_json FROM platform_pending_confirmations WHERE tenant_id = $1 AND subject_id = $2",
+      [workspace.id, id],
+    );
+    assert.equal(review?.status, status === "human_control" ? "executing" : "completed");
+    if (status !== "human_control") {
+      assert.deepEqual(JSON.parse(review!.result_json), { status, receipt: null, failure: "submit_uncertain" });
+    }
+  }
+
+  await t.test("a submit whose adapter window has closed never starts or records uncertainty", async () => {
+    const id = await readyToSubmit("closed-before-start", 1_000);
+    let reserved = false;
+    const closingDb = new Proxy(db, {
+      get(target, property) {
+        if (property !== "transaction") return Reflect.get(target, property);
+        return async (fn: Parameters<typeof db.transaction>[0]) => {
+          const result = await target.transaction(fn);
+          if (!reserved) {
+            reserved = true;
+            time += 1_000;
+          }
+          return result;
+        };
+      },
+    });
+    const before = calls.length;
+    await tick(createNeoBrowserFixtureRuntime(closingDb, cfg));
+    assert.equal(calls.length, before);
+    assert.equal((await service.get(actor, id)).failure, "unavailable");
+    assert.equal(await auditAction(id, "submit_uncertain"), undefined);
+  });
+
+  await t.test("submit transport and settlement with a loopback fixture", async (t) => {
+    const operatorDb = openDatabase(url, { schema, dropSchemaOnClose: false });
+    const operator = createNeoBrowserFixtureRuntime(operatorDb, cfg);
+    t.after(() => operatorDb.close());
+    const hits: string[] = [];
+    const server = createServer((incoming, response) => {
+      hits.push(`${incoming.method} ${new URL(incoming.url!, fixture.origin).pathname}`);
+      if (incoming.headers.accept === "application/x-test") {
+        response.setHeader("x-observed-headers", JSON.stringify(incoming.headers));
+      }
+      response.end(incoming.headers.accept === "application/x-large" ? "x".repeat(64 * 1024 + 1) : "ok");
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(9481, "127.0.0.1", resolve);
+    });
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+    const workerWith = (execute: NeoBrowserFixtureAdapter["execute"], connection = db) =>
+      createNeoBrowserFixtureRuntime(connection, { ...cfg, adapter: { execute } });
+    const submit = ({ request, runId }: Parameters<NeoBrowserFixtureAdapter["execute"]>[0]) =>
+      request(`${fixture.origin}/submit?run=${runId}`, { method: "POST", body: "fixture" });
+
+    await t.test("takeover on a second connection refuses the adapter's later POST", async () => {
+      const id = await readyToSubmit("takeover-before-post");
+      const entered = deferred<AbortSignal>();
+      const release = deferred<void>();
+      let refused = false;
+      const worker = workerWith(async (input) => {
+        entered.resolve(input.signal);
+        await release.promise;
+        refused = await submit(input).then(() => false, (error) => error.code === "blocked");
+        return true;
+      });
+      const before = hits.length;
+      const working = tick(worker);
+      try {
+        const signal = await Promise.race([entered.promise, delay(1_500)]);
+        assert.ok(signal);
+        assert.equal((await operator.takeover(actor, id)).status, "human_control");
+        assert.equal(signal.aborted, false);
+      } finally {
+        release.resolve();
+        await working;
+      }
+      assert.equal(refused, true);
+      assert.deepEqual(hits.slice(before), []);
+      assert.equal(await auditAction(id, "submit_uncertain"), undefined);
+      assert.ok(await auditAction(id, "adapter_result_discarded"));
+      await operator.stop(actor, id);
+    });
+
+    for (const action of ["stop", "takeover"] as const) {
+      await t.test(`${action} after a POST preserves uncertainty without submitting again`, async () => {
+        const id = await readyToSubmit(`${action}-after-post`);
+        const posted = deferred<void>();
+        const release = deferred<void>();
+        const worker = workerWith(async (input) => {
+          await submit(input);
+          posted.resolve();
+          await release.promise;
+          return true;
+        });
+        const before = hits.length;
+        const working = tick(worker);
+        try {
+          assert.equal(await Promise.race([posted.promise.then(() => true), delay(1_500)]), true);
+          const result = await operator[action](actor, id);
+          assert.equal(result.failure, "submit_uncertain");
+          assert.equal(result.receipt, null);
+          await assertUncertain(id, action === "stop" ? "stopped" : "human_control");
+        } finally {
+          release.resolve();
+          await working;
+        }
+        assert.ok(await auditAction(id, "adapter_result_discarded"));
+        if (action === "takeover") {
+          await operator.handback(actor, id);
+          await tick(workerWith(async ({ request, runId, phase }) => {
+            assert.equal(phase, "verify");
+            return (await request(`${fixture.origin}/receipt?run=${runId}`)).ok;
+          }));
+          const verified = await service.get(actor, id);
+          assert.equal(verified.receipt, id);
+          assert.equal(verified.failure, null);
+        } else {
+          assert.equal((await tick(worker)).outbox, undefined);
+        }
+        assert.deepEqual(hits.slice(before), action === "stop" ? ["POST /submit"] : ["POST /submit", "GET /receipt"]);
+      });
+    }
+
+    await t.test("Stop commits after the transport re-check and before the POST", async () => {
+      const id = await readyToSubmit("stop-after-recheck");
+      let transactions = 0;
+      const racingDb = new Proxy(db, {
+        get(target, property) {
+          if (property !== "transaction") return Reflect.get(target, property);
+          return async (fn: Parameters<typeof db.transaction>[0]) => {
+            const result = await target.transaction(fn);
+            if (++transactions === 2) await operator.stop(actor, id);
+            return result;
+          };
+        },
+      });
+      const before = hits.length;
+      await tick(workerWith(async (input) => (await submit(input)).ok, racingDb));
+      assert.deepEqual(hits.slice(before), ["POST /submit"]);
+      await assertUncertain(id, "stopped");
+      assert.ok(await auditAction(id, "adapter_result_discarded"));
+    });
+
+    await t.test("discard after a submit lease expires preserves uncertainty until receipt recovery", async () => {
+      const id = await readyToSubmit("submit-lease-expires");
+      const command = await claim("expiring-submit");
+      assert.ok(command?.leaseExpiresAt);
+      const before = hits.length;
+      const worker = workerWith(async (input) => {
+        await submit(input);
+        time = Date.parse(command.leaseExpiresAt!);
+        return true;
+      });
+      await worker.browserStep.execute(command);
+      const discarded = await service.get(actor, id);
+      assert.equal(discarded.status, "queued");
+      assert.equal(discarded.failure, "submit_uncertain");
+      assert.equal(discarded.receipt, null);
+      assert.ok(await auditAction(id, "adapter_result_discarded"));
+      time++;
+      const recovery = await tick(workerWith(async ({ request, runId }) =>
+        (await request(`${fixture.origin}/receipt?run=${runId}`)).ok));
+      assert.equal(recovery.outbox?.aggregateId, id);
+      assert.equal((await service.get(actor, id)).receipt, id);
+      assert.deepEqual(hits.slice(before), ["POST /submit", "GET /receipt"]);
+    });
+
+    await t.test("one reservation cannot send a second submit request", async () => {
+      const id = await readyToSubmit("repeated-post");
+      const before = hits.length;
+      let refused = false;
+      await tick(workerWith(async (input) => {
+        await submit(input);
+        refused = await submit(input).then(() => false, (error) => error.code === "blocked");
+        return true;
+      }));
+      assert.equal(refused, true);
+      assert.deepEqual(hits.slice(before), ["POST /submit"]);
+      await service.stop(actor, id);
+      await tick();
+    });
+
+    for (const reason of ["approval expiry", "kill switch"] as const) {
+      await t.test(`successful POST is uncertain when final settlement sees ${reason}`, async () => {
+        const id = await readyToSubmit(`final-refusal-${reason.replace(" ", "-")}`);
+        const before = hits.length;
+        const worker = workerWith(async (input) => {
+          await submit(input);
+          if (reason === "kill switch") enabled = false;
+          else await operatorDb.execute("UPDATE platform_pending_confirmations SET expires_at = $1 WHERE subject_id = $2",
+            [now().toISOString(), id]);
+          return true;
+        });
+        try {
+          await tick(worker);
+          await assertUncertain(id, "blocked");
+          assert.equal(await auditAction(id, "submit_reported"), undefined);
+          assert.equal((await tick(worker)).outbox, undefined);
+          assert.deepEqual(hits.slice(before), ["POST /submit"]);
+        } finally {
+          enabled = true;
+        }
+      });
+    }
+
+    await t.test("late adapter requests after timeout never reach the fixture", async () => {
+      const id = await readyToSubmit("late-post", 1_000);
+      time += 750;
+      const release = deferred<void>();
+      const late = deferred<boolean>();
+      const worker = workerWith(async (input) => {
+        await release.promise;
+        late.resolve(await submit(input).then(() => false, () => true));
+        return true;
+      });
+      const before = hits.length;
+      await tick(worker);
+      release.resolve();
+      assert.equal(await late.promise, true);
+      assert.deepEqual(hits.slice(before), []);
+      await assertUncertain(id, "blocked");
+    });
+
+    await t.test("transport forwards only fixture headers and caps the response body", async () => {
+      const run = await begin("transport-limits");
+      let observed: Record<string, string> | undefined;
+      let rejected = false;
+      await tick(workerWith(async ({ request, runId }) => {
+        const url = `${fixture.origin}/form?run=${runId}`;
+        const response = await request(url, { headers: { Accept: "application/x-test", Cookie: "private=value",
+          "X-Fixture-Authorization": "synthetic", "X-Untrusted": "blocked" } });
+        observed = JSON.parse(response.headers.get("x-observed-headers")!);
+        rejected = await request(url, { headers: { Accept: "application/x-large" } }).then(() => false, () => true);
+        return true;
+      }));
+      assert.equal(observed?.["x-fixture-authorization"], "synthetic");
+      assert.equal(observed?.cookie, undefined);
+      assert.equal(observed?.["x-untrusted"], undefined);
+      assert.equal(rejected, true);
+      await service.stop(actor, run.id);
+    });
+  });
 
   await t.test("a timed-out submit stays uncertain and a late success can only be audited", async () => {
     const id = await readyToSubmit("late-submit", 1_000);
@@ -382,6 +654,7 @@ test("browser fixture controls, durable checkpoints and verification", async (t)
     await tick(worker);
     assert.equal(aborted, true);
     assert.equal((await service.get(actor, id)).status, "blocked");
+    assert.equal((await service.get(actor, id)).failure, "submit_uncertain");
     assert.equal((await service.get(actor, id)).checkpoint, "verify");
     assert.ok(await auditAction(id, "adapter_aborted"));
     assert.ok(await auditAction(id, "submit_uncertain"));
