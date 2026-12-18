@@ -858,7 +858,8 @@ export async function hasCurrentReviewedNeoDocuments(
 }
 
 export async function purgeExpiredNeoDocuments(
-  db: AppDatabase, storage: UploadStorage, input: { workspaceId?: string; limit?: number; now?: string } = {},
+  db: AppDatabase, storage: UploadStorage,
+  input: { workspaceId?: string; limit?: number; now?: string; onRetry?: (error: unknown) => void } = {},
 ) {
   const now = input.now === undefined ? new Date() : new Date(input.now);
   const limit = input.limit ?? 20;
@@ -888,34 +889,39 @@ export async function purgeExpiredNeoDocuments(
         [workspaceId, id, expires, abandoned],
       );
       if (!work) return false;
-      const key = assertNeoCoreTenantStorageKey({ tenantId: workspaceId }, work.storage_key);
       try {
+        const key = assertNeoCoreTenantStorageKey({ tenantId: workspaceId }, work.storage_key);
         await storage.remove(key);
-      } catch {
-        await db.execute(
-          "UPDATE neo_document_revisions SET cleanup_not_before = $1 WHERE workspace_id = $2 AND id = $3 AND status = 'purge_pending'",
-          [retryAt, workspaceId, id],
-        );
+        await db.transaction(async (tx) => {
+          await tx.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [workspaceId]);
+          if (work.capacity_reserved) {
+            const quota = await meterNeoSandboxOperation(tx, {
+              workspaceId, source: "neo_document_purge", operationId: id, metric: "storage_bytes", delta: -work.size_bytes,
+            }, () => now);
+            if (quota && !quota.allowed) throw new NeoBillingEntitlementError(quota.reason);
+          }
+          await tx.execute(
+            `UPDATE neo_document_revisions SET status = 'purged', purged_at = $1, storage_key = NULL,
+               display_name = NULL, content_type = NULL, size_bytes = NULL, content_hash = NULL, cleanup_not_before = NULL,
+               operation_key = NULL, uploaded_by_token_id = NULL, capacity_reserved = FALSE
+             WHERE workspace_id = $2 AND id = $3 AND status = 'purge_pending'`,
+            [expires, workspaceId, id],
+          );
+          await auditDocument(tx, workspaceId, { type: "system" }, "neo.document.purged", id, { requestId: work.request_id });
+        });
+      } catch (error) {
+        input.onRetry?.(error);
+        try {
+          await db.execute(
+            "UPDATE neo_document_revisions SET cleanup_not_before = $1 WHERE workspace_id = $2 AND id = $3 AND status = 'purge_pending'",
+            [retryAt, workspaceId, id],
+          );
+        } catch (deferError) {
+          input.onRetry?.(deferError);
+        }
         retry += 1;
         return false;
       }
-      await db.transaction(async (tx) => {
-        await tx.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [workspaceId]);
-        if (work.capacity_reserved) {
-          const quota = await meterNeoSandboxOperation(tx, {
-            workspaceId, source: "neo_document_purge", operationId: id, metric: "storage_bytes", delta: -work.size_bytes,
-          }, () => now);
-          if (quota && !quota.allowed) throw new NeoBillingEntitlementError(quota.reason);
-        }
-        await tx.execute(
-          `UPDATE neo_document_revisions SET status = 'purged', purged_at = $1, storage_key = NULL,
-             display_name = NULL, content_type = NULL, size_bytes = NULL, content_hash = NULL, cleanup_not_before = NULL,
-             operation_key = NULL, uploaded_by_token_id = NULL, capacity_reserved = FALSE
-           WHERE workspace_id = $2 AND id = $3 AND status = 'purge_pending'`,
-          [expires, workspaceId, id],
-        );
-        await auditDocument(tx, workspaceId, { type: "system" }, "neo.document.purged", id, { requestId: work.request_id });
-      });
       return true;
     });
     if (cleaned) removed += 1;

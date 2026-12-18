@@ -27,8 +27,11 @@ RETURNS void LANGUAGE sql AS $$
     SELECT 'team_seats' AS metric, COUNT(*) AS units
     FROM neo_workspace_members m WHERE m.workspace_id = s.workspace_id AND m.status = 'active'
     UNION ALL
-    SELECT 'storage_bytes', COALESCE(SUM(d.size_bytes), 0)
-    FROM neo_document_revisions d WHERE d.workspace_id = s.workspace_id AND d.capacity_reserved AND d.status <> 'purged'
+    SELECT 'storage_bytes',
+      COALESCE((SELECT SUM(d.size_bytes) FROM neo_document_revisions d
+        WHERE d.workspace_id = s.workspace_id AND d.capacity_reserved AND d.status <> 'purged'), 0)
+      + COALESCE((SELECT SUM(octet_length(v.html)) FROM neo_generated_document_versions v
+        WHERE v.workspace_id = s.workspace_id), 0)
   ) capacity
   LEFT JOIN LATERAL (
     SELECT SUM(e.delta) AS units FROM neo_billing_usage_events e

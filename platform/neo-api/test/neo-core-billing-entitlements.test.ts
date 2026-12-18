@@ -15,7 +15,7 @@ import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
 import { confirmTestBillingChange } from "./helpers/neo-billing";
 import { purgeExpiredNeoDocuments } from "../src/neo-core/document-collection";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
-import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { runDurableWorkerOnce, TransientProviderError } from "../src/shared/durable-queue";
 import { mockPaymentProvider } from "../src/shared/payments";
 import { CHANNEL_ROUTE_SCHEMA_VERSION, createChannelRouteDirectory, type ChannelRoute } from "../src/shared/platform/channel-routing";
@@ -50,11 +50,14 @@ async function activatePlan(db: AppDatabase, actor: Awaited<ReturnType<typeof cr
   return billing;
 }
 
-test("a public upload retries without reserving twice and cleanup releases bytes only after removal", async () => {
+test("public uploads race for the last bytes, replay adopted reservations, and isolate cleanup retries", async () => {
   const db = openTestDatabase();
+  let peer: AppDatabase | undefined;
   try {
     await runMigrations(db);
-    const { actor, programme, join } = await seedPublicDocumentRegistration(db);
+    const fixture = await seedPublicDocumentRegistration(db);
+    const { actor } = fixture;
+    const isolated = await seedPublicDocumentRegistration(db, "+2348014700166");
     const blobs = new Map<string, Buffer>();
     let removable = false;
     let writable = true;
@@ -74,7 +77,7 @@ test("a public upload retries without reserving twice and cleanup releases bytes
         blobs.delete(key);
       },
     };
-    async function prepareUpload() {
+    async function prepareUpload({ actor, programme, join } = fixture, connection = db) {
       const link = new URL(await join(true), env.APP_URL);
       const draft = await createPublicNeoFormDraft(db, {
         ...programme, pageKey: "enrolment", formKey: "student_registration", token: link.searchParams.get("token")!,
@@ -94,13 +97,15 @@ test("a public upload retries without reserving twice and cleanup releases bytes
         .update(JSON.stringify(["neo-portal-csrf", `${path}/upload`, cookie.slice(cookie.indexOf("=") + 1)])).digest("base64url"));
       const request = new Request(new URL(`${path}/upload`, env.APP_URL), { method: "POST", body: form });
       const body = Buffer.from(await request.arrayBuffer());
-      return () => webResponseForRequest(db, env, "POST", `${path}/upload`, body, {
+      return () => webResponseForRequest(connection, env, "POST", `${path}/upload`, body, {
         cookie, contentType: request.headers.get("content-type")!, uploadStorage,
         async inspectNeoDocument() { inspections++; return "accepted"; },
       });
     }
     const first = await prepareUpload();
-    assert.equal((await first())?.status, 303);
+    writable = false;
+    await assert.rejects(first(), /Fixture store outage/);
+    assert.equal(blobs.size, 0);
     const now = new Date();
     await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
       VALUES ('storage-v1', 'storage', 1, 'Storage fixture', $1)`, [JSON.stringify({ storage_bytes: syntheticPdf.length })]);
@@ -110,12 +115,15 @@ test("a public upload retries without reserving twice and cleanup releases bytes
         startsAt: new Date(now.getTime() - 60_000).toISOString(), endsAt: new Date(now.getTime() + 3_600_000).toISOString(),
       },
     } });
+    assert.equal((await billing.check(actor.workspaceId, "storage_bytes")).used, syntheticPdf.length);
+    writable = true;
+    assert.equal((await first())?.status, 303);
     assert.equal((await first())?.status, 303);
     const second = await prepareUpload();
     const denied = await second();
     assert.equal(denied?.status, 409);
     assert.match(String(denied.body), /Contact the programme organiser to upload your document/);
-    assert.equal(inspections, 2);
+    assert.equal(inspections, 3);
     assert.equal(blobs.size, 1);
     const cutoff = new Date(now.getTime() + 1_000);
     await db.execute("UPDATE neo_document_revisions SET retain_until = $1, valid_until = $1 WHERE workspace_id = $2 AND capacity_reserved",
@@ -124,22 +132,44 @@ test("a public upload retries without reserving twice and cleanup releases bytes
     assert.equal((await billing.check(actor.workspaceId, "storage_bytes")).used, syntheticPdf.length);
     assert.equal((await second())?.status, 409);
     removable = true;
+    const other = await prepareUpload(isolated);
+    assert.equal((await other())?.status, 303);
+    await db.execute("UPDATE neo_document_revisions SET retain_until = $1, valid_until = $1 WHERE workspace_id = $2",
+      [cutoff.toISOString(), isolated.actor.workspaceId]);
+    await db.execute(`CREATE FUNCTION reject_fixture_release() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.source = 'neo_document_purge' THEN RAISE EXCEPTION 'Fixture ledger outage'; END IF;
+        RETURN NEW;
+      END; $$;
+      CREATE TRIGGER reject_fixture_release BEFORE INSERT ON neo_billing_usage_events FOR EACH ROW EXECUTE FUNCTION reject_fixture_release()`);
     const later = new Date(cutoff.getTime() + 120_000).toISOString();
-    assert.deepEqual(await purgeExpiredNeoDocuments(db, uploadStorage, { ...actor, now: later }), { removed: 1, retry: 0 });
-    assert.deepEqual(await purgeExpiredNeoDocuments(db, uploadStorage, { ...actor, now: later }), { removed: 0, retry: 0 });
-    assert.equal((await billing.check(actor.workspaceId, "storage_bytes")).used, 0);
-    writable = false;
-    await assert.rejects(second(), /Fixture store outage/);
+    const observed: string[] = [];
+    assert.deepEqual(await purgeExpiredNeoDocuments(db, uploadStorage, { now: later, onRetry: (error) => {
+      observed.push((error as Error).message);
+    } }), { removed: 1, retry: 1 });
+    assert.match(observed.join(), /Fixture ledger outage/);
+    assert.equal(blobs.size, 0);
     assert.equal((await billing.check(actor.workspaceId, "storage_bytes")).used, syntheticPdf.length);
-    writable = true;
-    assert.equal((await second())?.status, 303);
-    assert.equal((await second())?.status, 303);
+    await db.execute("DROP TRIGGER reject_fixture_release ON neo_billing_usage_events");
+    assert.deepEqual(await purgeExpiredNeoDocuments(db, uploadStorage, { ...actor, now: later }), { removed: 0, retry: 0 });
+    const retryAt = new Date(Date.parse(later) + 120_000).toISOString();
+    assert.deepEqual(await purgeExpiredNeoDocuments(db, uploadStorage, { ...actor, now: retryAt }), { removed: 1, retry: 0 });
+    assert.equal((await billing.check(actor.workspaceId, "storage_bytes")).used, 0);
+    const schema = (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name;
+    peer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    const third = await prepareUpload(fixture, peer);
+    const raced = await Promise.all([second(), third()]);
+    assert.deepEqual(raced.map((response) => response?.status).sort(), [303, 409]);
+    assert.equal((await billing.check(actor.workspaceId, "storage_bytes")).used, syntheticPdf.length);
+    const replay = raced[0]?.status === 303 ? second : third;
+    assert.equal((await replay())?.status, 303);
     assert.equal(blobs.size, 1);
     const usage = (await billing.readStatement(actor.workspaceId, actor.actorUserId))?.usage;
     assert.deepEqual(usage?.find(({ metric }) => metric === "storage_bytes"), {
       metric: "storage_bytes", units: String(syntheticPdf.length), evidenceCount: 3,
     });
   } finally {
+    await peer?.close();
     await db.close();
   }
 });
