@@ -106,13 +106,19 @@ export function readNeoWorkspaceLocale(db: AppDatabase, workspaceId: string) {
 
 type CopyKey = keyof typeof ENGLISH;
 type Values = Record<string, string>;
+// Used only when the runtime reports no text direction; the likely script decides, so ha-Arab is RTL and sd-Deva is not.
+const RTL_SCRIPTS = new Set(["Arab", "Hebr", "Thaa", "Syrc", "Nkoo", "Adlm", "Rohg", "Mand", "Samr", "Yezi"]);
 
 export function interpolateRegistrationCopy(template: string, values: Values): string {
   return template.replace(/\{([a-zA-Z]+)\}/g, (match, name: string) => Object.hasOwn(values, name) ? values[name]! : match);
 }
 
-export function workspaceWebCopy(raw?: string, preference?: LocalePreference) {
-  return registrationCopy(raw, preference, { staff: true });
+export function workspaceWebCopy(raw?: string, preference?: LocalePreference, workspaceId?: string) {
+  return registrationCopy(raw, preference, { staff: true, workspaceId });
+}
+
+export async function loadNeoWorkspaceWebCopy(db: AppDatabase, workspaceId: string, raw?: string) {
+  return workspaceWebCopy(raw, await readNeoWorkspaceLocale(db, workspaceId) ?? undefined, workspaceId);
 }
 
 export function publicRegistrationCopy(raw?: string, preference?: LocalePreference, acceptLanguage?: string, workspaceId?: string) {
@@ -142,8 +148,8 @@ function registrationCopy(raw?: string, preference?: LocalePreference,
     fallback = !staff;
   }
 
-  const allowHausa = Boolean(staff) || (workspaceId !== undefined && Array.isArray(config.draftHausaWorkspaces)
-    && config.draftHausaWorkspaces.includes(workspaceId));
+  const allowHausa = workspaceId !== undefined && Array.isArray(config.draftHausaWorkspaces)
+    && config.draftHausaWorkspaces.includes(workspaceId);
   const configuredLocale = staff ? undefined : config.locale;
   const browser = configuredLocale === undefined ? applicantLocale(acceptLanguage, allowHausa) : undefined;
   if (!fallback) try {
@@ -151,18 +157,23 @@ function registrationCopy(raw?: string, preference?: LocalePreference,
     const language = requested?.split("-")[0];
     const catalog = config.messages;
     if (catalog && typeof catalog === "object" && !Array.isArray(catalog)) {
-      messages = staff && config.locale && config.locale.toLowerCase() !== requested?.toLowerCase()
-        ? Object.fromEntries(Object.entries(catalog).filter(([key]) => key.startsWith("data."))) : catalog;
+      // Workspace-scoped data.* keys always apply. Deployment-wide interface copy applies on English pages
+      // without a locale, or when an explicit locale matches the page.
+      const dataOnly = config.locale ? staff && config.locale.toLowerCase() !== requested?.toLowerCase() : language !== "en";
+      messages = dataOnly ? Object.fromEntries(Object.entries(catalog).filter(([key]) => key.startsWith("data."))) : catalog;
     }
     const hasCustomCopy = Object.entries(messages).some(([key, value]) =>
       ((key.startsWith("ui.") && Object.hasOwn(ENGLISH, key.slice(3))) || key.startsWith("web.")) && typeof value === "string" && value.trim());
-    if (!requested || !Intl.DateTimeFormat.supportedLocalesOf([requested]).length
+    if (!requested || !language || !Intl.DateTimeFormat.supportedLocalesOf([requested]).length
       || (language === "ha" ? !allowHausa : language !== "en" && !hasCustomCopy)) throw new Error("Unsupported registration language.");
     locale = requested;
     placeholder = language === "ha";
     if (staff) {
-      const localeInfo = new Intl.Locale(locale) as Intl.Locale & { textInfo?: { direction: string } };
-      direction = localeInfo.textInfo?.direction === "rtl" ? "rtl" : "ltr";
+      const localeInfo = new Intl.Locale(locale) as Intl.Locale & {
+        getTextInfo?: () => { direction?: string } | undefined; textInfo?: { direction?: string };
+      };
+      const reported = localeInfo.getTextInfo?.()?.direction ?? localeInfo.textInfo?.direction;
+      direction = (reported ?? (RTL_SCRIPTS.has(localeInfo.maximize().script ?? "") ? "rtl" : "ltr")) === "rtl" ? "rtl" : "ltr";
     } else if (config.dir === "rtl") direction = "rtl";
   } catch {
     messages = {};
@@ -178,11 +189,12 @@ function registrationCopy(raw?: string, preference?: LocalePreference,
     timezoneFallback = true;
   }
 
-  function localized(key: string, defaultText: string) {
+  function localized(key: string, defaultText: string, fallbackKey?: string): { value: string; englishFallback: boolean } {
     const custom = Object.hasOwn(messages, key) ? messages[key] : undefined;
     const message = typeof custom === "string" && custom.trim() ? custom
       : placeholder && Object.hasOwn(HAUSA, key) ? HAUSA[key] : undefined;
     const translated = typeof message === "string" && Boolean(message.trim());
+    if (!translated && fallbackKey) return localized(fallbackKey, defaultText);
     const template = translated ? message : defaultText;
     return {
       value: template,

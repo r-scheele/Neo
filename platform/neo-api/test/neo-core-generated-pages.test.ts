@@ -5,7 +5,8 @@ import test from "node:test";
 import { createAddress, createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { renderNeoGeneratedPage } from "../src/entry/neo-programme-pages";
-import { workspaceWebCopy } from "../src/entry/neo-public-registration-copy";
+import { publicRegistrationCopy, workspaceWebCopy } from "../src/entry/neo-public-registration-copy";
+
 import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
 import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie, revokeHomesMobileSession } from "../src/homes/homes-mobile-auth";
@@ -23,6 +24,46 @@ import { createNeoWorkflowEngine } from "../src/neo-core/workflow-engine";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { assertNeoPageBudget, assertNeoWireBudget } from "./neo-core-web-budget-fixture";
+
+test("staff direction falls back when Intl.Locale has no textInfo", (t) => {
+  if (Object.hasOwn(Intl.Locale.prototype, "textInfo")) t.mock.getter(Intl.Locale.prototype, "textInfo", () => undefined);
+  if (Object.hasOwn(Intl.Locale.prototype, "getTextInfo")) t.mock.method(Intl.Locale.prototype, "getTextInfo", () => undefined);
+  const staffCopy = (locale: string) => workspaceWebCopy(JSON.stringify({ locale, messages: { "web.Programme": "Programme" } }),
+    { locale, timezone: "Africa/Lagos" });
+  const copy = staffCopy("ar-NG");
+  assert.equal(copy.locale, "ar-NG");
+  assert.equal(copy.direction, "rtl");
+  // The script decides when the runtime reports no direction.
+  assert.equal(staffCopy("pa-Arab").direction, "rtl");
+  assert.equal(staffCopy("sd-Deva").direction, "ltr");
+  assert.equal(workspaceWebCopy().direction, "ltr");
+});
+
+test("copy overrides without a locale apply only to English pages", () => {
+  const workspaceId = "copy-workspace";
+  const config = { draftHausaWorkspaces: [workspaceId], messages: { "web.Programme": "English programme", "ui.start": "Begin registration" } };
+  const raw = JSON.stringify(config);
+  const english = { locale: "en-NG", timezone: "Africa/Lagos" };
+  const hausa = { ...english, locale: "ha-NG" };
+  assert.equal(workspaceWebCopy(raw, english, workspaceId).web("Programme"), "English programme");
+  assert.equal(publicRegistrationCopy(raw, english, undefined, workspaceId).ui("start"), "Begin registration");
+  assert.equal(workspaceWebCopy(raw, hausa, workspaceId).web("Programme"), "Shiri");
+  assert.equal(publicRegistrationCopy(raw, hausa, undefined, workspaceId).ui("start"), "Fara rajista");
+});
+
+test("workspace data copy without a locale still applies on opted-in Hausa pages", () => {
+  const workspaceId = "copy-workspace";
+  const key = `data.${workspaceId}.instance.page.overview.title`;
+  const raw = JSON.stringify({ draftHausaWorkspaces: [workspaceId], messages: { [key]: "Gasar Abuja", "web.Programme": "English programme" } });
+  const hausa = { locale: "ha-NG", timezone: "Africa/Lagos" };
+  const staff = workspaceWebCopy(raw, hausa, workspaceId);
+  assert.equal(staff.locale, "ha-NG");
+  assert.equal(staff.text(key, "Overview"), "Gasar Abuja");
+  assert.equal(staff.web("Programme"), "Shiri");
+  const applicant = publicRegistrationCopy(raw, hausa, undefined, workspaceId);
+  assert.equal(applicant.locale, "ha-NG");
+  assert.equal(applicant.text(key, "Overview"), "Gasar Abuja");
+});
 
 async function createTestProgramme(db: AppDatabase, actor: { actorUserId: string; workspaceId: string },
   key: string, definition: NeoApplicationDefinition) {
@@ -138,7 +179,8 @@ test("both programmes render controlled components with session, workspace, role
     assert.match(renderNeoGeneratedPage(assigned, "/workspace/programmes/w/p", "overview", undefined, reviewsHref),
       /<li>Team · Review<\/li><\/ul><p><a href="\/workspace\/reviews\/w%20s\/p">Review applications<\/a><\/p>/);
     const dueAt = "2026-12-18T14:00:00.000Z";
-    const copy = workspaceWebCopy(undefined, { locale: "ha-NG", timezone: "America/New_York" });
+    const copy = workspaceWebCopy(JSON.stringify({ draftHausaWorkspaces: [actor.workspaceId] }),
+      { locale: "ha-NG", timezone: "America/New_York" }, actor.workspaceId);
     const dated = { ...assigned, components: [{ ...assigned.components[0]!,
       content: { kind: "approvals" as const, entries: [{ label: "Team · Review", dueAt }] } }] };
     const localisedApprovals = renderNeoGeneratedPage(dated, "/workspace/programmes/w/p", "overview", undefined, reviewsHref, copy);
@@ -274,11 +316,15 @@ test("both programmes render controlled components with session, workspace, role
     assert.equal(staffPage.compress, true);
     await assertNeoWireBudget(createAppServer({ db, env: { ...env, PROCESS_ROLE: "web" } }),
       `/${staffParts.join("/")}?q=Stars&record=team`, staffCookie!, 5_000, /Abuja Stars/);
-    const localised = async () => (await webResponseForRequest(db, { ...env, NEO_PUBLIC_REGISTRATION_COPY: JSON.stringify({
+    const localised = async (draftHausaWorkspaces = [workspace.id]) => (await webResponseForRequest(db, { ...env, NEO_PUBLIC_REGISTRATION_COPY: JSON.stringify({
       locale: "ar-NG", dir: "rtl", timeZone: "Pacific/Honolulu",
+      draftHausaWorkspaces,
       messages: { "web.Programme reports": "تقارير", [`data.${workspace.id}.${programme.instanceId}.page.overview.title`]: "Competition <overview>" },
     }) }, "GET", `/${staffParts.join("/")}`, undefined, { cookie: staffCookie }))!;
     await db.execute("UPDATE neo_workspaces SET locale = 'ha-NG', timezone = 'America/New_York' WHERE id = $1", [workspace.id]);
+    const withoutOptIn = await localised([academyInstance.instanceId]);
+    assert.equal(withoutOptIn.headers?.["Content-Language"], "en-NG");
+    assert.doesNotMatch(String(withoutOptIn.body), /Rahotannin shiri/);
     const hausa = await localised();
     assert.equal(hausa.headers?.["Content-Language"], "ha-NG");
     assert.match(String(hausa.body), /Competition &lt;overview&gt;/);

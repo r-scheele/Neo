@@ -10,7 +10,7 @@ import type { AppDatabase } from "../shared/db";
 import { neoProgrammeFormProof, readNeoProgrammeForm, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { englishFallbackAttributes, escapeHtml, renderNeoCopyNotice, webText, type NeoWebCopy } from "./neo-programme-pages";
 import { maskNeoWebCsrf } from "./neo-web-csrf";
-import { workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
+import { workspaceWebCopy, loadNeoWorkspaceWebCopy } from "./neo-public-registration-copy";
 import type { WebResponse } from "./web";
 
 const labels: Record<NeoReportMetric, string> = {
@@ -36,7 +36,7 @@ export async function neoProgrammeReportResponse(
   const path = `/${seller ? "seller" : "workspace"}/reports/${encodeURIComponent(workspaceId)}`;
   const csrf = request.secret ? neoProgrammeFormProof(request.secret, ["neo-report", workspaceId, session.sessionId]) : undefined;
   const actor = { actorUserId: session.actorUserId, workspaceId };
-  const loadCopy = async () => workspaceWebCopy(request.copyConfig, await readNeoWorkspaceLocale(db, workspaceId) ?? undefined);
+  const loadCopy = () => loadNeoWorkspaceWebCopy(db, workspaceId, request.copyConfig);
   const route = parts[3];
   const format = search.get("format") ?? "html";
   try {

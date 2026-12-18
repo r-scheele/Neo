@@ -24,11 +24,13 @@ test("seller application routes use the JSON planner transport and require an ex
       primary: { model: "mock-model", maximumInputTokens: 32_000, maximumOutputTokens: 1_000, inputNanosPerToken: 1, outputNanosPerToken: 2 },
     }),
   };
-  const description = "Create a football competition in Abuja for 32 teams, 18 players, ₦100,000, organiser approval.";
+  const description = "Create a football competition in Abuja for 32 teams. Allow up to 18 players per team. Charge ₦100,000 per team. Owner approval.";
   const reviewDescription = `${description} Review in the browser.`;
   const definition = structuredClone(NEO_FOOTBALL_COMPETITION_EXAMPLE);
   definition.identity.description = "Football competition in Abuja";
   definition.scheduledActions = [];
+  definition.forms[0]!.sections[1]!.repeatable!.min = 0;
+  definition.capacity.participantLimits[0]!.minPerRecord = 0;
   const transport = t.mock.method(globalThis, "fetch", async (...[url, init]: Parameters<typeof fetch>) => {
     assert.equal(url, "https://api.openai.com/v1/responses");
     const request = JSON.parse(String(init?.body));
@@ -108,13 +110,22 @@ test("seller application routes use the JSON planner transport and require an ex
     await confirmTestBillingChange(billing, { workspaceId: workspace.id, actorUserId: owner.id, operationId: "test-restore",
       transition: { kind: "change_plan", planVersionId: "planner-v1" } });
 
-    const reviewPage = await webResponseForRequest(db, env, "POST", `/seller/programmes/${workspace.id}/create/preview`,
-      // A repeated turn in the same session is refused by the model budget, so the HTML review uses its own description.
-      new URLSearchParams({ description: reviewDescription }).toString(), { cookie, contentType: "application/x-www-form-urlencoded" });
+    await db.execute("UPDATE neo_workspaces SET locale = 'ha-NG' WHERE id = $1", [workspace.id]);
+    const hausaEnv = { ...env, NEO_PUBLIC_REGISTRATION_COPY: JSON.stringify({ draftHausaWorkspaces: [workspace.id] }) };
+    const formPreview = (description: string) => webResponseForRequest(db, hausaEnv, "POST", `/seller/programmes/${workspace.id}/create/preview`,
+      new URLSearchParams({ description }).toString(), { cookie, contentType: "application/x-www-form-urlencoded" });
+    const clarification = await formPreview("help");
+    assert.match(String(clarification?.body), /<h2><span lang="en" dir="ltr">A few details are needed<\/span><\/h2>/);
+    // A repeated turn in the same session is refused by the model budget, so the HTML review uses its own description.
+    const reviewPage = await formPreview(reviewDescription);
     assert.equal(reviewPage?.status, 200);
     assert.match(String(reviewPage.body), /name="token"/);
     assert.equal(reviewPage.compress, false);
     assert.equal(reviewPage.headers?.["Cache-Control"], "private, no-store, no-transform");
+    assert.equal(reviewPage.headers?.["Content-Language"], "ha-NG");
+    for (const label of ["Up to 18 entries per team", "Record: Team", "Total payment limit: NGN 3,200,000.00"]) {
+      assert.ok(String(reviewPage.body).includes(`<span lang="en" dir="ltr">${label}</span>`), label);
+    }
 
     const reviewed = { ...result.publish, definition: result.preview.definition };
     assert.equal((await post("publish", { ...reviewed, action: "yes" }))?.status, 409);

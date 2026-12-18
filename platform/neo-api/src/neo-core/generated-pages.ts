@@ -24,7 +24,7 @@ type ComponentContent =
   | { kind: "approvals"; entries: Array<{ label: string; dueAt: string | null }> }
   | { kind: "form"; form: Omit<ReturnType<typeof projectNeoForm>, "pages" | "payments">; uploadsOnly?: boolean }
   | { kind: "navigation"; pages: Array<{ key: string; title: string }> }
-  | { kind: "search"; search: string; recordKey: string; statuses?: SummaryItem[] };
+  | { kind: "search"; search: string; recordKey: string; statuses?: SummaryItem[]; statusSummaryKeys?: string[] };
 
 export type NeoGeneratedPage = {
   name: string; title: string; description?: string; preview: boolean; offset: number; pageSize: number; search: string; searchRecord?: string;
@@ -346,7 +346,8 @@ async function projectPage(
   const page = definition.pages.find((page) => page.key === key);
   if (!page) throw new NeoGeneratedPageError("not_found", "The programme page is unavailable.");
   const components: NeoGeneratedPage["components"] = [];
-  for (const component of page.components.filter(visible)) {
+  const visibleComponents = page.components.filter(visible);
+  for (const component of visibleComponents) {
     validateRenderedBinding(component);
     let content: ComponentContent;
     switch (component.type) {
@@ -354,7 +355,12 @@ async function projectPage(
       case "navigation": content = { kind: "navigation", pages }; break;
       case "search_filter": {
         const recordKey = component.binding!.recordKey!;
-        content = { kind: "search", search: options.search, recordKey, statuses: preview ? undefined : applicationStatuses(definition, recordKey) };
+        content = {
+          kind: "search", search: options.search, recordKey, statuses: preview ? undefined : applicationStatuses(definition, recordKey),
+          statusSummaryKeys: visibleComponents.filter(({ type, binding }) =>
+            (type === "status" || type === "chart" || type === "report") && binding?.recordKey === recordKey
+          ).map(({ key }) => key),
+        };
         break;
       }
       case "form": case "registration": case "upload": content = getForm(definition, component); break;

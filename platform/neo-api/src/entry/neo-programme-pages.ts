@@ -2,12 +2,12 @@ import { NeoApplicationLifecycleError } from "../neo-core/application-lifecycle"
 import type { NeoFieldDefinition } from "../neo-core/application-definition";
 import { exportNeoDocumentChecklist, listNeoApplicantDocumentProgrammes, listNeoDocumentApplicants, NeoDocumentCollectionError } from "../neo-core/document-collection";
 import { loadNeoGeneratedPage, NeoGeneratedPageError, previewNeoGeneratedPage, type NeoGeneratedPage } from "../neo-core/generated-pages";
-import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
+import { NeoTenantIsolationError, resolveNeoProgrammeTenantContext } from "../neo-core/tenant-isolation";
 import { listNeoWorkspaceChangeHistory, NeoWorkspaceAuditError } from "../neo-core/workspace-audit";
 import { listNeoWorkspacesForActor } from "../neo-core/workspaces";
 import type { AppDatabase } from "../shared/db";
 import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
-import { interpolateRegistrationCopy, workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
+import { interpolateRegistrationCopy, workspaceWebCopy, loadNeoWorkspaceWebCopy } from "./neo-public-registration-copy";
 import type { WebResponse } from "./web";
 
 export type NeoWebCopy = ReturnType<typeof workspaceWebCopy>;
@@ -85,7 +85,15 @@ export async function neoProgrammePageResponse(
       };
     } catch (error) {
       if (!(error instanceof NeoTenantIsolationError)) throw error;
-      return programmeHtmlResponse(404, `<h1>${escapeHtml(download.unavailable)}</h1>`);
+      let copy = workspaceWebCopy();
+      try {
+        await resolveNeoProgrammeTenantContext(db, { ...actor, permission: "programme.read" }, { instanceId: parts[3]! });
+        copy = await loadNeoWorkspaceWebCopy(db, actor.workspaceId, copyConfig);
+      } catch (copyError) {
+        if (!(copyError instanceof NeoTenantIsolationError)) throw copyError;
+      }
+      const title = copy.localized(`web.${download.unavailable}`, download.unavailable);
+      return programmeHtmlResponse(404, `<h1>${webText(copy)(download.unavailable)}</h1>`, title, copy);
     }
   }
   if (parts.length !== (isPreview ? 6 : 5)) {
@@ -104,7 +112,7 @@ export async function neoProgrammePageResponse(
       ? `${neoApplicationDefinitionHref(actor.workspaceId, page.paymentReportDefinitionId)}/payments`
       : undefined;
     const reviewsHref = isPreview ? undefined : neoProgrammeReviewsHref(seller ? "seller" : "workspace", actor.workspaceId, parts[3]!);
-    const copy = workspaceWebCopy(copyConfig, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
+    const copy = await loadNeoWorkspaceWebCopy(db, actor.workspaceId, copyConfig);
     const dataKey = `data.${actor.workspaceId}.${parts[isPreview ? 4 : 3]}.page`;
     const t = webText(copy);
     const history = page.canViewChangeHistory
@@ -181,7 +189,7 @@ async function applicantDocumentsResponse(
     const { items, nextCursor } = await listNeoDocumentApplicants(db, actorUserId, {
       ...scope, completion, limit, after: search.get("after") ?? undefined,
     });
-    const copy = workspaceWebCopy(copyConfig, await readNeoWorkspaceLocale(db, scope.workspaceId) ?? undefined);
+    const copy = await loadNeoWorkspaceWebCopy(db, scope.workspaceId, copyConfig);
     const t = webText(copy);
     const path = "/" + parts.map(encodeURIComponent).join("/");
     const rows = items.map(({ submissionId, requestId, completion: status }) =>
@@ -221,6 +229,8 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
   const data = (suffix: string, label: string) => escapeHtml(copy.text(`${dataKey}.${suffix}`, label));
   const pageData = (suffix: string, label: string) => data(`${key}.${suffix}`, label);
   const pageHref = `${base}/${encodeURIComponent(key)}`;
+  const summaryLabel = (componentKey: string, label: string) =>
+    copy.localized(`${dataKey}.${key}.component.${componentKey}.summary.${label}`, label, `web.${label}`);
   const components = page.components.map(({ key: componentKey, title, type, content }) => {
     const componentData = (suffix: string, label: string) => pageData(`component.${componentKey}.${suffix}`, label);
     let body: string;
@@ -232,18 +242,27 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
         return `<nav aria-label="${escapeHtml(copy.web("Programme pages"))}">${content.pages.map(({ key: itemKey, title: label }) =>
           `<a href="${escapeHtml(`${base}/${encodeURIComponent(itemKey)}`)}"${key === itemKey ? ' aria-current="page"' : ""}>${data(`${itemKey}.title`, label)}</a>`,
         ).join("")}</nav>`;
-      case "search":
+      case "search": {
+        const allStatuses = copy.localized("web.All statuses", "All statuses");
+        const statuses = content.statuses?.map(({ label, value }) => {
+          const summary = page.components.find((component) => content.statusSummaryKeys?.includes(component.key)
+            && component.content.kind === "summary" && component.content.items.some((item) => item.label === label));
+          const message = summary ? summaryLabel(summary.key, label) : copy.localized(`web.${label}`, label);
+          const selected = page.searchRecord === content.recordKey && page.status === value ? " selected" : "";
+          return `<option value="${escapeHtml(String(value))}"${selected}${englishFallbackAttributes(message)}>${escapeHtml(message.value)}</option>`;
+        });
         body = `<form method="get" action="${escapeHtml(pageHref)}"><label>${t("Search records")}
           <input type="search" name="q" value="${escapeHtml(content.search)}" maxlength="120"></label>
-          ${content.statuses ? `<label>${t("Status")} <select name="status"><option value="">${t("All statuses")}</option>
-          ${content.statuses.map(({ label, value }) => `<option value="${escapeHtml(String(value))}"${page.searchRecord === content.recordKey && page.status === value ? " selected" : ""}>${escapeHtml(label)}</option>`).join("")}
+          ${statuses ? `<label>${t("Status")} <select name="status"><option value=""${englishFallbackAttributes(allStatuses)}>${escapeHtml(allStatuses.value)}</option>
+          ${statuses.join("")}
           </select></label>` : ""}
-          <input type="hidden" name="record" value="${escapeHtml(content.recordKey)}"><button>${content.statuses ? t("Apply filters") : t("Search")}</button></form>`;
+          <input type="hidden" name="record" value="${escapeHtml(content.recordKey)}"><button>${statuses ? t("Apply filters") : t("Search")}</button></form>`;
         break;
+      }
       case "summary":
         body = content.items.length
           ? `<dl class="${type === "kanban_board" ? "board" : "metrics"}">${content.items.map(({ label, value, date, money }) =>
-            `<div><dt>${componentData(`summary.${label}`, copy.web(label))}</dt><dd>${date
+            `<div><dt>${escapeHtml(summaryLabel(componentKey, label).value)}</dt><dd>${date
               ? `<time datetime="${escapeHtml(date)}">${escapeHtml(copy.date(date))}</time>` : money
                 ? escapeHtml(copy.money(money.minorUnits, money.currency)) : typeof value === "number" ? copy.number(value) : escapeHtml(value)}${
               type === "chart" && typeof value === "number"

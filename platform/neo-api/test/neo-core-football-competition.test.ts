@@ -96,7 +96,7 @@ test("Abuja football registration, mock collection, organiser decisions and Post
   const messages: WhatsAppOutboundMessage[] = [];
   const whatsappSecret = "football-test-webhook";
   let workerDone: (() => void) | undefined;
-  async function startServer(options: { secret?: false; whatsapp?: { routes: string; programmes: string } } = {}) {
+  async function startServer(options: { secret?: false; copy?: object; whatsapp?: { routes: string; programmes: string } } = {}) {
     const port = Number(process.env.NEO_FOOTBALL_TEST_PORT ?? 0);
     server = createAppServer({
       db,
@@ -121,6 +121,7 @@ test("Abuja football registration, mock collection, organiser decisions and Post
       env: {
         APP_ENV: "test", APP_URL: `http://127.0.0.1${port ? `:${port}` : ""}`, AUTH_SESSION_SECRET: options.secret === false ? undefined : AUTH_SECRET,
         PROCESS_ROLE: options.whatsapp ? undefined : "web",
+        NEO_PUBLIC_REGISTRATION_COPY: options.copy ? JSON.stringify(options.copy) : undefined,
         WHATSAPP_NUMBER_ROUTES: options.whatsapp?.routes, NEO_WHATSAPP_REGISTRATION: options.whatsapp?.programmes,
         RUN_LIVE_INTEGRATION_TESTS: false, MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true, PAYSTACK_SECRET_KEY: PAYMENT_SECRET,
         MOCK_LOGISTICS_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
@@ -145,6 +146,7 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const owner = await createUser(db, { phoneNumber: "+2348053009001", name: "Competition administrator", roles: ["merchant_owner"] });
     const organiser = await createUser(db, { phoneNumber: "+2348053009002", name: "Football organiser", roles: ["merchant_owner"] });
     const outsider = await createUser(db, { phoneNumber: "+2348053009003", name: "Other organisation", roles: ["merchant_owner"] });
+    const secondOrganiser = await createUser(db, { phoneNumber: "+2348053009004", name: "Assistant organiser", roles: ["merchant_owner"] });
     const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Abuja Football Office", environment: "test" });
     const otherWorkspace = await createNeoWorkspace(db, { actorUserId: outsider.id, name: "Other Football Office", environment: "test" });
     const ownerScope = { workspaceId: workspace.id, actorUserId: owner.id };
@@ -167,11 +169,13 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const scope = { workspaceId: workspace.id, instanceId: instance.id };
     const programme = { ...ownerScope, instanceId: instance.id };
     assert.equal((await transitionProgrammeInstanceStatus(db, { ...programme, to: "open" })).effectiveMaxApplications, 32);
-    const invitation = await createNeoWorkspaceInvitation(db, {
-      ...ownerScope, invitedPhoneNumber: organiser.phoneNumber, roleKey: role.key,
-      scopes: [{ type: "application", ref: draft.id }], expiresAt: expiry,
-    });
-    await acceptNeoWorkspaceInvitation(db, { actorUserId: organiser.id, token: invitation.token });
+    for (const member of [organiser, secondOrganiser]) {
+      const invitation = await createNeoWorkspaceInvitation(db, {
+        ...ownerScope, invitedPhoneNumber: member.phoneNumber, roleKey: role.key,
+        scopes: [{ type: "application", ref: draft.id }], expiresAt: expiry,
+      });
+      await acceptNeoWorkspaceInvitation(db, { actorUserId: member.id, token: invitation.token });
+    }
     const reviewer = { userId: organiser.id, sessionId: "football-organiser-test" };
     const link = await issueNeoPublicAccessToken(db, {
       ...ownerScope, scopeType: "programme", scopeRef: instance.id, capabilities: ["form.submit"], expiresAt: expiry, maxUses: 64,
@@ -415,6 +419,16 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     assert.match(card, /Abuja Team 1/);
     assert.match(card, /Players · 18/);
     await db.execute("UPDATE neo_workspaces SET locale = 'ha-NG' WHERE id = $1", [workspace.id]);
+    const withoutHausaOptIn = await request(taskPath, organiserCookie);
+    assert.equal(withoutHausaOptIn.headers.get("content-language"), "en-NG");
+    assert.doesNotMatch(await withoutHausaOptIn.text(), /Fassarorin Hausa/);
+    await stopServer();
+    const hausaCopy = { locale: "ha-NG", draftHausaWorkspaces: [workspace.id], messages: {
+      [`data.${workspace.id}.${instance.id}.page.organiser_dashboard.component.team_statuses.summary.Approved`]: "An amince",
+      "web.Export approved team roster (CSV)": "Fitar da jerin ’yan wasan da aka amince da su (CSV)",
+      "web.Roster unavailable": "Babu jerin ’yan wasa",
+    } };
+    await startServer({ copy: hausaCopy });
     const crossSiteCard = await request(taskPath, organiserCookie, undefined, { ...gzip, "Sec-Fetch-Site": "cross-site" });
     assert.equal(crossSiteCard.status, 200);
     assert.equal(crossSiteCard.headers.get("content-encoding"), null);
@@ -424,6 +438,33 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const localisedCard = await crossSiteCard.text();
     assert.match(localisedCard, /<html lang="ha-NG" dir="ltr">/);
     assert.match(localisedCard, /<span lang="en" dir="ltr">Preview decision<\/span>/);
+    assert.match(localisedCard, /<title lang="en" dir="ltr">Organiser review · Neo<\/title>/);
+    assert.match(localisedCard, /<h1><span lang="en" dir="ltr">Organiser review<\/span><\/h1>/);
+    assert.match(localisedCard, /<h3><span lang="en" dir="ltr">Players<\/span> · 18<\/h3>/);
+    assert.match(localisedCard, /<th scope="col"><span lang="en" dir="ltr">Player name<\/span><\/th>/);
+    assert.match(localisedCard, /<dt><span lang="en" dir="ltr">Team name<\/span><\/dt>/);
+    assert.match(await (await request(reviews, organiserCookie)).text(), /<td><span lang="en" dir="ltr">Organiser review<\/span><\/td>/);
+    const hausaDashboard = await request(`${dashboardPath}?record=team&status=approved`, organiserCookie);
+    assert.equal(hausaDashboard.status, 200);
+    assert.equal(hausaDashboard.headers.get("content-language"), "ha-NG");
+    const hausaDashboardHtml = await hausaDashboard.text();
+    assert.match(hausaDashboardHtml, /<dt>An amince<\/dt>/);
+    assert.match(hausaDashboardHtml, /<option value="approved" selected>An amince<\/option>/);
+    assert.match(hausaDashboardHtml, /<option value="" lang="en" dir="ltr">All statuses<\/option>/);
+    assert.match(hausaDashboardHtml, /<option value="submitted" lang="en" dir="ltr">Submitted<\/option>/);
+    const hausaRosterPath = hausaDashboardHtml.match(/href="([^"]+)">Fitar da jerin ’yan wasan da aka amince da su \(CSV\)/)?.[1]
+      ?? assert.fail("missing translated roster link");
+    const unavailableRoster = await request(hausaRosterPath.replace(instance.id, "missing"), await workspaceCookie(owner.phoneNumber));
+    assert.equal(unavailableRoster.status, 404);
+    assert.equal(unavailableRoster.headers.get("cache-control"), "private, no-store");
+    assert.match(await unavailableRoster.text(), /<h1>Babu jerin ’yan wasa<\/h1>/);
+    assert.equal((await request(hausaRosterPath, outsiderCookie)).headers.get("content-language"), "en-NG");
+    const secondOrganiserCookie = await workspaceCookie(secondOrganiser.phoneNumber);
+    const secondCard = await request(taskPath, secondOrganiserCookie);
+    assert.equal(secondCard.status, 200);
+    const secondCsrf = field(await secondCard.text(), "csrf");
+    assert.equal((await request(`${taskPath}/preview`, organiserCookie,
+      new URLSearchParams({ csrf: secondCsrf, decision: "approve" }))).status, 403, "another organiser session's token must be refused");
     await db.execute("UPDATE neo_workspaces SET locale = 'en-NG' WHERE id = $1", [workspace.id]);
     const csrf = field(card, "csrf");
     const alternateCsrf = field(localisedCard, "csrf");
@@ -560,6 +601,8 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const rejectPath = rejectQueue.match(new RegExp(`${rejected.subject.submissionId}</td>[\\s\\S]*?href="([^"]+)">Review`))?.[1]
       ?? assert.fail("the rejected team must appear in the organiser review queue");
     const rejectCard = await (await request(rejectPath, organiserSellerCookie)).text();
+    assert.equal((await request(`${rejectPath.replace("/seller/", "/workspace/")}/preview`, organiserCookie,
+      new URLSearchParams({ csrf, decision: "reject", reason: "Registration rejected." }))).status, 403, "another task's token must be refused");
     const rejectPreview = await request(`${rejectPath}/preview`, organiserSellerCookie, new URLSearchParams({
       csrf: field(rejectCard, "csrf"), decision: "reject", reason: "  Registration\n rejected <late>.  ",
     }));
