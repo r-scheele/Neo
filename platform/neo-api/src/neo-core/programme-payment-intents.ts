@@ -5,14 +5,16 @@ import { isCurrency } from "../shared/domain";
 import { createPaystackPaymentProvider, type PaymentAdjustmentWebhookEvent, type PaymentProvider } from "../shared/payments";
 import type { NeoApplicationDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
-import { hasUnlinkedPaymentEvidence, netPaymentForSlot, PROGRAMME_PAYMENT_EVENT_TOTALS_SQL, readPaymentSlotBalances } from "./programme-payment-balances";
+import {
+  hasUnlinkedPaymentEvidence, netPaymentForSlot, PROGRAMME_OPEN_PAYMENT_CASES_SQL, PROGRAMME_PAYABLE_STATES,
+  PROGRAMME_PAYMENT_EVENT_TOTALS_SQL, PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL, readPaymentSlotBalances,
+} from "./programme-payment-balances";
 import { reconcileNeoProgrammePaymentEvidence, withProgrammePaymentCollectionLock } from "./programme-runtime";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
 const DAY_MS = 86_400_000;
 const INTENT_LIFETIME_MS = 30 * 60_000;
-const PAYABLE_STATES = ["submitted", "under_review", "changes_requested", "approved"];
 const sandboxVerification = new WeakMap<PaymentProvider, (reference: string) => Promise<string>>();
 
 export function createNeoProgrammeSandboxPaystackProvider(secretKey: string): PaymentProvider {
@@ -103,7 +105,7 @@ export async function reserveNeoProgrammePayment(db: AppDatabase, input: Payment
     if (!programme || submission?.kind !== "application") throw new NeoProgrammePaymentError("not_found", "The application is unavailable.");
     await lockProgrammePaymentAccess(tx, actor);
     await authorizeProgrammePayment(tx, actor, instance.definition_id, "payment.manage");
-    if (programme.status === "archived" || !PAYABLE_STATES.includes(submission.status)) {
+    if (programme.status === "archived" || !PROGRAMME_PAYABLE_STATES.includes(submission.status)) {
       throw new NeoProgrammePaymentError("unavailable", "The application must have a place before payment can start.");
     }
     const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: programme.version_id });
@@ -202,7 +204,7 @@ export async function getNeoProgrammePaymentPlan(db: AppDatabase, input: Payment
     });
     const balances = await readPaymentSlotBalances(tx, scope);
     const hasUnlinkedEvidence = Boolean(await hasUnlinkedPaymentEvidence(tx, scope));
-    const paymentEligible = instance.status !== "archived" && PAYABLE_STATES.includes(submission.status) && !hasUnlinkedEvidence;
+    const paymentEligible = instance.status !== "archived" && PROGRAMME_PAYABLE_STATES.includes(submission.status) && !hasUnlinkedEvidence;
     const slots = programmePaymentSlots(definition, submission.first_submitted_at ?? undefined).map((slot) => {
       const verifiedMinorUnits = netPaymentForSlot(balances, slot);
       const outstandingMinorUnits = Math.max(0, slot.amountMinorUnits - verifiedMinorUnits);
@@ -256,26 +258,15 @@ export async function exportNeoProgrammePaymentSummary(
          WHERE intent.workspace_id = $1 AND intent.instance_id = $2
        ), totals AS (
          SELECT event.submission_id, ${PROGRAMME_PAYMENT_EVENT_TOTALS_SQL},
-           BOOL_OR(event.status IN ('verified', 'refunded') AND event.amount_minor_units > 0
-             AND receipt.intent_id IS NULL AND refund.allocation_event_id IS NULL) AS has_unlinked
+           BOOL_OR(${PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL}) AS has_unlinked
          FROM neo_programme_payment_events event JOIN submissions s ON s.id = event.submission_id
-         LEFT JOIN neo_programme_payment_receipts receipt ON receipt.allocated_event_id = event.id
-         LEFT JOIN neo_programme_payment_refund_allocations refund ON refund.allocation_event_id = event.id
          WHERE event.workspace_id = $1 AND event.instance_id = $2 GROUP BY event.submission_id
        ), checkout_review AS (
          SELECT i.submission_id, ARRAY_AGG(i.id ORDER BY i.expires_at, i.id) AS ids FROM scoped_intents i
          WHERE ${programmeCheckoutNeedsReviewSql("$5")}
          GROUP BY i.submission_id
        ), open_cases AS (
-         SELECT i.submission_id FROM scoped_intents i
-         JOIN neo_programme_payment_receipts r ON r.intent_id = i.id
-         WHERE r.disposition <> 'allocated' AND r.amount_minor_units > (
-           SELECT COALESCE(SUM(refund.amount_minor_units), 0) FROM neo_programme_payment_refund_evidence refund
-           WHERE refund.intent_id = i.id AND refund.provider_transaction_id = r.provider_transaction_id AND refund.resolved
-         )
-         UNION ALL
-         SELECT i.submission_id FROM scoped_intents i JOIN neo_programme_payment_refund_evidence r ON r.intent_id = i.id
-         WHERE NOT r.resolved
+         ${PROGRAMME_OPEN_PAYMENT_CASES_SQL}
        ), case_counts AS (
          SELECT submission_id, COUNT(*) AS count FROM open_cases GROUP BY submission_id
        )
@@ -289,7 +280,7 @@ export async function exportNeoProgrammePaymentSummary(
     const rows = facts.slice(0, limit).map((entry) => ({
       submissionId: entry.id, submissionStatus: entry.status, verifiedMinorUnits: entry.paid,
       refundedMinorUnits: entry.refunded,
-      outstandingMinorUnits: PAYABLE_STATES.includes(entry.status) ? Math.max(0, due - entry.paid + entry.refunded) : 0,
+      outstandingMinorUnits: PROGRAMME_PAYABLE_STATES.includes(entry.status) ? Math.max(0, due - entry.paid + entry.refunded) : 0,
       pendingReconciliation: entry.cases + (entry.checkout_review?.length ?? 0) + Number(entry.has_unlinked)
         + Number(["withdrawn", "rejected"].includes(entry.status) && entry.paid > entry.refunded),
       ...(entry.checkout_review?.length ? { checkoutReviewIntentIds: entry.checkout_review } : {}),
@@ -382,7 +373,7 @@ export async function receiveNeoProgrammePaymentWebhook(db: AppDatabase, provide
     if (amount !== intent.amount_minor_units || currency !== intent.currency) disposition = "reconcile_amount";
     else if (["expired", "cancelled", "confirmed", "refund_adjusted"].includes(intent.status)
       || confirmedAt < reference.created_at || confirmedAt >= intent.expires_at || programme.status === "archived"
-      || workspace.status !== "active" || !PAYABLE_STATES.includes(application.status)) disposition = "refund_review";
+      || workspace.status !== "active" || !PROGRAMME_PAYABLE_STATES.includes(application.status)) disposition = "refund_review";
     if (disposition === "allocated" && await hasUnlinkedPaymentEvidence(tx, scope)) disposition = "refund_review";
     const earlyRefunds = await listEarlyProgrammeRefunds(tx, intent, transactionId, amount, currency);
     const allocationId = disposition === "allocated" ? randomUUID() : null;

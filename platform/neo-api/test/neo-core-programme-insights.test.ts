@@ -176,7 +176,7 @@ test("does not offset one instalment with another or report unused capacity and 
   ]);
 });
 
-test("checkout review excludes each payable application once and matches payment export", async () => {
+test("payment review excludes each payable application once and matches payment export", async () => {
   const actor = await owner("+2348016500009");
   const league = await programme(actor, "checkout-review", "Checkout review league");
   const future = "2099-01-01T00:00:00.000Z";
@@ -209,13 +209,31 @@ test("checkout review excludes each payable application once and matches payment
   await addCheckout(withdrawn, "review", true);
   expectedExportCounts.set(withdrawn, 1);
 
+  const earlier = "2025-12-31T00:00:00.000Z";
+  const legacy = await application(actor, league.id, "under_review", earlier);
+  const legacyScope = [actor.workspaceId, league.id, legacy];
+  await event(legacyScope, 100, "verified", earlier);
+  await event(legacyScope, 50, "refunded", earlier);
+  expectedExportCounts.set(legacy, 1);
+
+  for (const [matched, amount, pending] of [[false, 100, 2], [true, 50, 1], [true, 100, 0]] as const) {
+    const id = await application(actor, league.id, "approved", earlier);
+    const scope = [actor.workspaceId, league.id, id];
+    const intent = await capture(scope, 100, earlier, false);
+    await db.execute(`INSERT INTO neo_programme_payment_refunds
+      (intent_id, workspace_id, instance_id, submission_id, provider, provider_case_reference, provider_transaction_id,
+       matched_transaction, amount_minor_units, currency, recorded_at)
+      VALUES ($1,$2,$3,$4,'synthetic',$1,$1,$5,$6,'NGN',$7)`, [intent, ...scope, matched, amount, earlier]);
+    expectedExportCounts.set(id, pending);
+  }
+
   const summary = await exportNeoProgrammePaymentSummary(db, { ...actor, instanceId: league.id });
   assert.deepEqual(new Map(summary.rows.map(({ submissionId, pendingReconciliation }) => [submissionId, pendingReconciliation])),
     expectedExportCounts);
   const result = await readNeoProgrammeInsights(db, actor, request([league.id], ["completion", "revenue"]), { now: NOW });
   assert.deepEqual(result.facts.map(({ kind, sourceCount, statement }) => [kind, sourceCount, statement]), [
-    ["balance_coverage", 7, "Excluded 4 of 7 payable applications from the balance because their payment evidence needs review."],
-    ["outstanding_balance", 3, "The outstanding balance across 3 applications is 30000000 NGN minor units."],
+    ["balance_coverage", 11, "Excluded 7 of 11 payable applications from the balance because their payment evidence needs review."],
+    ["outstanding_balance", 4, "The outstanding balance across 4 applications is 40000000 NGN minor units."],
   ]);
 });
 

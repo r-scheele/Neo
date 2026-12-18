@@ -12,10 +12,10 @@ const APPLICANT_DOCUMENTS_PATH = "document-checklists/applicants";
 export async function neoProgrammePageResponse(
   db: AppDatabase, method: string, parts: string[], search: URLSearchParams, cookie: string | undefined, secret: string | undefined,
 ): Promise<WebResponse> {
-  if (method !== "GET") return pageResponse(405, "<h1>This page is read-only</h1>");
+  if (method !== "GET") return programmeHtmlResponse(405, "<h1>This page is read-only</h1>");
   const seller = parts[0] === "seller";
   const session = await resolveNeoProgrammeSession(db, seller, cookie, secret);
-  if (!session) return pageResponse(401, seller
+  if (!session) return programmeHtmlResponse(401, seller
     ? '<h1>Sign in to view this programme</h1><a href="/seller">Sign in</a>'
     : "<h1>Sign in with your WhatsApp number to view this programme</h1>");
   const { actorUserId } = session;
@@ -25,20 +25,20 @@ export async function neoProgrammePageResponse(
       `<li><span>${escapeHtml(workspaceName)} · ${escapeHtml(name)}</span><br>
         <a href="/workspace/programmes/${encodeURIComponent(workspaceId)}/${encodeURIComponent(instanceId)}/${APPLICANT_DOCUMENTS_PATH}">Applicant documents</a></li>`,
     ).join("");
-    return pageResponse(200, `<header><h1>Workspace</h1></header><section class="panel">
+    return programmeHtmlResponse(200, `<header><h1>Workspace</h1></header><section class="panel">
       ${links ? `<ul>${links}</ul>` : "<p>No applicant document lists are available to you.</p>"}
       </section>`, "Workspace");
   }
   const actor = { actorUserId, workspaceId: parts[2] ?? "" };
   const isPreview = parts[3] === "preview";
   if (parts.slice(2).some((part) => !/^[A-Za-z0-9_-]{1,200}$/.test(part))) {
-    return pageResponse(404, "<h1>Programme page unavailable</h1>");
+    return programmeHtmlResponse(404, "<h1>Programme page unavailable</h1>");
   }
   if (!isPreview && parts.slice(4, 6).join("/") === APPLICANT_DOCUMENTS_PATH) {
     return applicantDocumentsResponse(db, { ...actor, instanceId: parts[3]! }, parts, search);
   }
   if (parts.length !== (isPreview ? 6 : 5)) {
-    return pageResponse(404, "<h1>Programme page unavailable</h1>");
+    return programmeHtmlResponse(404, "<h1>Programme page unavailable</h1>");
   }
   const base = "/" + parts.slice(0, -1).map(encodeURIComponent).join("/");
   const pageKey = parts.at(-1)!;
@@ -49,11 +49,11 @@ export async function neoProgrammePageResponse(
       ? await previewNeoGeneratedPage(db, { ...params, definitionId: parts[4]! })
       : await loadNeoGeneratedPage(db, { ...params, instanceId: parts[3]! });
     const reporting = isPreview ? "" : `<nav><a href="/${parts[0]}/reports/${encodeURIComponent(actor.workspaceId)}">Programme reports</a></nav>`;
-    return pageResponse(200, renderNeoGeneratedPage(page, base, pageKey) + reporting, page.title);
+    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey) + reporting, page.title);
   } catch (error) {
     const expected = error instanceof NeoGeneratedPageError || error instanceof NeoApplicationLifecycleError || error instanceof NeoTenantIsolationError;
     if (!expected) throw error;
-    return pageResponse(error.code === "invalid_page" ? 400 : 404, "<h1>Programme page unavailable</h1>");
+    return programmeHtmlResponse(error.code === "invalid_page" ? 400 : 404, "<h1>Programme page unavailable</h1>");
   }
 }
 
@@ -61,7 +61,7 @@ async function applicantDocumentsResponse(
   db: AppDatabase, { actorUserId, ...scope }: { actorUserId: string; workspaceId: string; instanceId: string },
   parts: string[], search: URLSearchParams,
 ): Promise<WebResponse> {
-  const unavailable = () => pageResponse(404, "<h1>Applicant documents unavailable</h1>");
+  const unavailable = () => programmeHtmlResponse(404, "<h1>Applicant documents unavailable</h1>");
   try {
     if (parts.length === 8) {
       const result = await exportNeoDocumentChecklist(db, actorUserId, { ...scope, submissionId: parts[6]!, requestId: parts[7]! });
@@ -79,7 +79,7 @@ async function applicantDocumentsResponse(
     if (parts.length !== 6) return unavailable();
 
     const completion = search.get("completion") || undefined;
-    const invalidPage = () => pageResponse(400, "<h1>Invalid applicant filter or page</h1>");
+    const invalidPage = () => programmeHtmlResponse(400, "<h1>Invalid applicant filter or page</h1>");
     if (completion !== undefined && completion !== "complete" && completion !== "incomplete") return invalidPage();
     const limit = search.has("limit") ? Number(search.get("limit")) : undefined;
     const { items, nextCursor } = await listNeoDocumentApplicants(db, actorUserId, {
@@ -94,7 +94,7 @@ async function applicantDocumentsResponse(
     if (completion) query.set("completion", completion);
     if (limit !== undefined) query.set("limit", String(limit));
     if (nextCursor) query.set("after", nextCursor);
-    return pageResponse(200, `<header><h1>Applicant documents</h1></header><section class="panel">
+    return programmeHtmlResponse(200, `<header><h1>Applicant documents</h1></header><section class="panel">
       <form action="${path}" method="get"><label>Completion status
         <select name="completion"><option value="">All applicants</option>
           <option value="complete"${completion === "complete" ? " selected" : ""}>Complete</option>
@@ -109,7 +109,7 @@ async function applicantDocumentsResponse(
       </section>`, "Applicant documents");
   } catch (error) {
     if (error instanceof NeoDocumentCollectionError) {
-      if (error.code === "conflict") return pageResponse(400, "<h1>Invalid applicant filter or page</h1>");
+      if (error.code === "conflict") return programmeHtmlResponse(400, "<h1>Invalid applicant filter or page</h1>");
       return unavailable();
     }
     if (error instanceof NeoTenantIsolationError) return unavailable();
@@ -235,7 +235,7 @@ function renderFieldControl(field: NeoFieldDefinition, labels: Map<string, strin
   return `<label>${label}<input type="${type}"${required}></label>`;
 }
 
-function pageResponse(status: number, body: string, title = "Programme"): WebResponse {
+export function programmeHtmlResponse(status: number, body: string, title = "Programme"): WebResponse {
   return {
     status, contentType: "text/html; charset=utf-8",
     headers: {
@@ -259,11 +259,12 @@ function pageResponse(status: number, body: string, title = "Programme"): WebRes
       .applicant-reference{overflow-wrap:anywhere}
       .table-wrap+nav{margin-top:1rem}fieldset{margin:.75rem 0;border:1px solid #dce4e9;border-radius:.4rem}legend{font-weight:650}
       label{display:block;margin:.35rem 0}input:not([type=checkbox]),select,textarea{display:block;max-width:100%;padding:.5rem;border:1px solid #a9bbc4;border-radius:.3rem;font:inherit}
+      .application-description{width:min(100%,42rem)}.application-description textarea{width:100%}details{margin-top:1rem}pre{overflow:auto}
       button{padding:.55rem .9rem;background:#006a62;color:white;border:0;border-radius:.3rem;font:inherit}
       </style><main>${body}</main></html>`,
   };
 }
 
-function escapeHtml(value: string): string {
+export function escapeHtml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }

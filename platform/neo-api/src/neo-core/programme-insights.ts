@@ -1,5 +1,6 @@
 import type { AppDatabase } from "../shared/db";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
+import { PROGRAMME_OPEN_PAYMENT_CASES_SQL, PROGRAMME_PAYABLE_STATES, PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL } from "./programme-payment-balances";
 import { programmeCheckoutNeedsReviewSql, programmePaymentSlots } from "./programme-payment-intents";
 import {
   aggregateNeoProgrammeReport, authorizeNeoReport, neoProgrammeReportMonths, parseNeoReportSelection,
@@ -157,48 +158,41 @@ async function balanceFacts(db: AppDatabase, scope: string[], asOf: string, add:
   const balance = await db.queryOne<{ eligible: number; excluded: number; outstanding: number; amount: string }>(
     `WITH eligible AS (
        SELECT id FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND kind = 'application'
-         AND status IN ('submitted', 'under_review', 'changes_requested', 'approved')
-     ), intents AS (
+         AND status = ANY($6::text[])
+     ), scoped_intents AS (
        SELECT i.id, i.submission_id, i.rule_key, i.instalment_key, i.currency,
          i.status, i.expires_at, i.checkout_issued_at, i.provider_state
        FROM neo_programme_payment_intents i
        JOIN eligible a ON a.id = i.submission_id WHERE i.workspace_id = $1 AND i.instance_id = $2
      ), receipts AS (
-       SELECT r.intent_id, r.submission_id, r.disposition, r.amount_minor_units, r.currency,
-         r.provider_transaction_id, r.allocated_event_id
-       FROM neo_programme_payment_receipts r JOIN intents i ON i.id = r.intent_id
+       SELECT r.intent_id, r.submission_id, r.disposition, r.amount_minor_units, r.currency
+       FROM neo_programme_payment_receipts r JOIN scoped_intents i ON i.id = r.intent_id
        WHERE r.workspace_id = $1 AND r.instance_id = $2
      ), refunds AS (
-       SELECT r.intent_id, r.submission_id, r.amount_minor_units, r.currency,
-         r.provider_transaction_id, r.resolved, r.allocation_event_id
-       FROM neo_programme_payment_refund_evidence r JOIN intents i ON i.id = r.intent_id
+       SELECT r.intent_id, r.submission_id, r.amount_minor_units, r.currency, r.allocation_event_id
+       FROM neo_programme_payment_refund_evidence r JOIN scoped_intents i ON i.id = r.intent_id
        WHERE r.workspace_id = $1 AND r.instance_id = $2
+     ), open_cases AS (
+       ${PROGRAMME_OPEN_PAYMENT_CASES_SQL}
      ), uncertain AS (
-       SELECT submission_id FROM receipts r WHERE r.disposition <> 'allocated' AND r.amount_minor_units > (
-         SELECT COALESCE(SUM(f.amount_minor_units), 0) FROM refunds f
-         WHERE f.intent_id = r.intent_id AND f.provider_transaction_id = r.provider_transaction_id AND f.resolved
-       )
+       SELECT submission_id FROM open_cases
        UNION
-       SELECT submission_id FROM refunds WHERE NOT resolved
+       SELECT event.submission_id FROM neo_programme_payment_events event JOIN eligible a ON a.id = event.submission_id
+       WHERE event.workspace_id = $1 AND event.instance_id = $2 AND ${PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL}
        UNION
-       SELECT e.submission_id FROM neo_programme_payment_events e JOIN eligible a ON a.id = e.submission_id
-       WHERE e.workspace_id = $1 AND e.instance_id = $2 AND e.status IN ('verified', 'refunded')
-         AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.allocated_event_id = e.id)
-         AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.allocation_event_id = e.id)
+       SELECT i.submission_id FROM scoped_intents i WHERE ${programmeCheckoutNeedsReviewSql("$5")}
        UNION
-       SELECT i.submission_id FROM intents i WHERE ${programmeCheckoutNeedsReviewSql("$5")}
-       UNION
-       SELECT submission_id FROM intents WHERE currency <> $4
+       SELECT submission_id FROM scoped_intents WHERE currency <> $4
        UNION
        SELECT submission_id FROM receipts WHERE currency <> $4
        UNION
        SELECT submission_id FROM refunds WHERE currency <> $4
      ), movements AS (
        SELECT i.submission_id, i.rule_key, i.instalment_key, r.amount_minor_units AS amount
-       FROM receipts r JOIN intents i ON i.id = r.intent_id WHERE r.disposition = 'allocated' AND r.currency = $4
+       FROM receipts r JOIN scoped_intents i ON i.id = r.intent_id WHERE r.disposition = 'allocated' AND r.currency = $4
        UNION ALL
        SELECT i.submission_id, i.rule_key, i.instalment_key, -r.amount_minor_units
-       FROM refunds r JOIN intents i ON i.id = r.intent_id WHERE r.allocation_event_id IS NOT NULL AND r.currency = $4
+       FROM refunds r JOIN scoped_intents i ON i.id = r.intent_id WHERE r.allocation_event_id IS NOT NULL AND r.currency = $4
      ), nets AS (
        SELECT submission_id, rule_key, instalment_key, SUM(amount) AS net
        FROM movements GROUP BY submission_id, rule_key, instalment_key
@@ -212,7 +206,7 @@ async function balanceFacts(db: AppDatabase, scope: string[], asOf: string, add:
      )
      SELECT (SELECT COUNT(*)::int FROM eligible) AS eligible, (SELECT COUNT(*)::int FROM uncertain) AS excluded,
        COUNT(*) FILTER (WHERE due > 0)::int AS outstanding, COALESCE(SUM(due), 0)::text AS amount FROM balances`,
-    [...scope, JSON.stringify(slots), definition.payments.currency, asOf],
+    [...scope, JSON.stringify(slots), definition.payments.currency, asOf, PROGRAMME_PAYABLE_STATES],
   );
   if (!balance) return;
   const source = "Payable applications, saved payment slots, checkout status and allocated payment ledger";
