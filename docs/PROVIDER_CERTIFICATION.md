@@ -81,6 +81,44 @@ The abbreviated example is not recordable: the evidence file must contain every 
 
 The payment drill follows the providers' documented asynchronous model: verify signed webhook origin, accept duplicates safely, and use provider status queries for pending or missed events. Paystack documents signed webhooks and polling, plus asynchronous refund states; Flutterwave likewise requires signed webhooks and recommends polling as a backup. Sendbox documents authenticated shipment-list reads and a separate quote endpoint; a quote returns courier rates and does not create a shipment. The MinIO drill uses the SDK's bucket-existence, put/get/stat/remove operations. See the [Paystack webhook guide](https://paystack.com/docs/payments/webhooks/), [Paystack refund guide](https://paystack.com/docs/payments/refunds/), [Flutterwave webhook guide](https://developer.flutterwave.com/docs/webhooks), [Sendbox quote guide](https://docs.sendbox.co/shipping/request-shipping-quotes), and [MinIO JavaScript SDK reference](https://docs.min.io/aistor/developers/sdk/javascript/api/).
 
+## Future Neo Core live connection adapters
+
+The [Neo Core connection framework](../platform/neo-api/src/neo-core/external-connections.ts)
+supports fixtures bound to one workspace and provider target in local and test environments.
+It has no live adapter, HTTP connection endpoint, or worker registration. Each future live
+adapter needs its own certification issue before it can be enabled. Link that issue from the
+adapter PR and record the operations owner, approved canary and cleanup plan, exact
+deployment environment, capability, provider and account/target label, adapter version,
+credential rotation label, and deployed callback URL.
+
+Attach dated, redacted results for the applicable checks in the drill matrix. Include workspace
+and scope isolation, credential rotation and revocation, signature and replay rejection,
+idempotency, timeout/retry, reconciliation, recovery and rollback. Link the immutable
+certification record for that exact target. Use safe references and counts in the issue and
+keep credential material in the secret store. The adapter must fail closed if certification
+is absent, failed, expired, revoked, or bound to a different target. Keep the refusal test
+with the framework and exercise the real connection entry point with a fixture. Passing
+fixture tests alone does not enable a live adapter.
+
+### Connection credential coverage
+
+The [connection framework tests](../platform/neo-api/test/neo-core-external-connections.test.ts)
+scan these paths for synthetic credentials and guard against new source and script consumers
+that would need coverage. The scan matches each whole credential in its raw, URL, JSON, base64,
+base64url and hex forms, and any fragment of ten or more characters in lowercase or uppercase.
+Encoded fragments, such as base64 of part of a credential, are not matched.
+
+| Sink | Paths scanned | Credential boundary checked by the tests |
+| --- | --- | --- |
+| Connection entry points | `connect`, `inspect`, `list`, `enqueue`, `dispatch`, `receiveWebhook`, `revoke`, `thrown refusals` | The test scans service results, ignored webhook responses, and thrown refusal messages, properties and JSON. It exercises invalid input, authorization, missing records, conflicts, and blocked operations. |
+| Structured logs and process output | `observability writer`, `stdout`, `stderr` | The test captures structured logs and both process streams, including console output. |
+| Provider health and metrics | `/health/providers` | The provider health response is scanned. The fixture produces no provider metrics. |
+| Workspace audit | `audit events` | The test scans persisted connection audit events. |
+| Public registration | `registration redirect`, `registration page` | Registration uses the published form and has no connection credential input. |
+| Operator programme reports | `report page`, `insights response` | Both responses use scoped programme facts. |
+| Workspace snapshot and report CSV | `workspace snapshot`, `report CSV` | The snapshot uses workspace, membership and audit metadata. The CSV uses scoped report rows. |
+| Programme insights planner input | `selector input` | The test captures fact IDs, kinds, confidence and counts passed to the selector. The connection framework has no registered planner consumer. |
+
 ## Evidence-only provider canary runner
 
 The non-default canary runner supports `whatsapp`, `meta_catalogue`, `payment`, `refund`, `logistics`, and `object_storage`. It writes a mode-0600 evidence file, hashes provider references and object keys, redacts secret-bearing fields, never opens the Neo database, never records certification, and never enables a capability. Before any provider call it requires an explicit non-local `PROVIDER_CERTIFICATION_ENVIRONMENT` and the capability's explicit non-secret `*_CREDENTIAL_VERSION`; implicit `local`, test/development labels, missing versions, and `unversioned` targets are rejected. Meta, payment, and courier probes use safe account/list reads, an invalid-credential probe, a bounded timeout probe, and a recovery read. MinIO validates the existing bucket with current/invalid/current credentials but leaves timeout evidence for operator review because the SDK bucket-read contract is not cancellable.
