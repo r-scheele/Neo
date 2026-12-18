@@ -14,6 +14,7 @@ import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoA
 import { openNeoDocumentRequest, reviewNeoDocument, sealNeoDocumentPolicy, uploadPublicNeoDocument } from "../src/neo-core/document-collection";
 import { createPublicNeoFormDraft, readNeoPublicRegistrationStatus, recoverNeoFormDraft, savePublicNeoFormDraft, submitPublicNeoFormDraft } from "../src/neo-core/form-drafts";
 import { loadNeoGeneratedPage } from "../src/neo-core/generated-pages";
+import { parseCsv } from "../src/neo-core/generic-records";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, createNeoWorkspaceRole, type NeoWorkspacePermission } from "../src/neo-core/membership";
 import { createNeoProgrammeSandboxPaystackProvider, exportNeoProgrammePaymentSummary, receiveNeoProgrammePaymentWebhook, startNeoProgrammeSandboxCheckout } from "../src/neo-core/programme-payment-intents";
 import { closeNeoProgrammeFromScheduledAction, createProgrammeInstance, decideProgrammeCapacityChange, getProgrammeCapacitySummary, getProgrammeInstance, NEO_PROGRAMME_LIFECYCLE_ACTIONS, proposeProgrammeCapacityChange, transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
@@ -25,6 +26,9 @@ import { verifyNeoWorkspaceAuditChain } from "../src/neo-core/workspace-audit";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { runDurableWorkerOnce } from "../src/shared/durable-queue";
 import type { UploadStorage } from "../src/shared/uploads";
+import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, NEO_REGISTRATION_TURN } from "../../../whatsapp/neo-registration/src/registration";
 
 const DAY = 86_400_000;
 const AUTH_SECRET = "synthetic-abuja-registration-session";
@@ -71,7 +75,11 @@ test("Abuja football registration, mock collection, organiser decisions and Post
   let checkoutCalls = 0;
   t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url = new URL(String(input));
-    if (url.origin === origin) return actualFetch(input, init);
+    if (url.origin === origin) {
+      const headers = new Headers(init?.headers);
+      headers.set("connection", "close");
+      return actualFetch(input, { ...init, headers });
+    }
     assert.equal(url.href, "https://api.paystack.co/transaction/initialize");
     assert.equal(init?.method, "POST");
     const checkout = JSON.parse(String(init?.body));
@@ -85,17 +93,42 @@ test("Abuja football registration, mock collection, organiser decisions and Post
   });
 
   let origin = "";
-  async function startServer() {
+  const messages: WhatsAppOutboundMessage[] = [];
+  const whatsappSecret = "football-test-webhook";
+  let workerDone: (() => void) | undefined;
+  async function startServer(options: { secret?: false; whatsapp?: { routes: string; programmes: string } } = {}) {
+    const port = Number(process.env.NEO_FOOTBALL_TEST_PORT ?? 0);
     server = createAppServer({
-      db, env: {
-        APP_ENV: "test", APP_URL: "http://127.0.0.1", AUTH_SESSION_SECRET: AUTH_SECRET, PROCESS_ROLE: "web",
+      db,
+      ...(options.whatsapp && {
+        whatsappProvider: {
+          ...mockWhatsAppProvider, name: "meta" as const,
+          verifyWebhookSignature: (body: string, signature: string | undefined) =>
+            signature === `sha256=${createHmac("sha256", whatsappSecret).update(body).digest("hex")}`,
+          sendMessage(message: WhatsAppOutboundMessage) {
+            messages.push(message);
+            return { providerMessageId: `mock-football-${messages.length}`, rawPayload: {} };
+          },
+        },
+        workerEnabled: () => Boolean(workerDone),
+        onWorkerStateChange(running: boolean) {
+          if (running) return;
+          const done = workerDone;
+          workerDone = undefined;
+          done?.();
+        },
+      }),
+      env: {
+        APP_ENV: "test", APP_URL: `http://127.0.0.1${port ? `:${port}` : ""}`, AUTH_SESSION_SECRET: options.secret === false ? undefined : AUTH_SECRET,
+        PROCESS_ROLE: options.whatsapp ? undefined : "web",
+        WHATSAPP_NUMBER_ROUTES: options.whatsapp?.routes, NEO_WHATSAPP_REGISTRATION: options.whatsapp?.programmes,
         RUN_LIVE_INTEGRATION_TESTS: false, MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true, PAYSTACK_SECRET_KEY: PAYMENT_SECRET,
         MOCK_LOGISTICS_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
       },
     });
     await new Promise<void>((resolve, reject) => {
       server!.once("error", reject);
-      server!.listen(Number(process.env.NEO_FOOTBALL_TEST_PORT ?? 0), "127.0.0.1", resolve);
+      server!.listen(port, "127.0.0.1", resolve);
     });
     origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   }
@@ -110,7 +143,7 @@ test("Abuja football registration, mock collection, organiser decisions and Post
   try {
     await runMigrations(db);
     const owner = await createUser(db, { phoneNumber: "+2348053009001", name: "Competition administrator", roles: ["merchant_owner"] });
-    const organiser = await createUser(db, { phoneNumber: "+2348053009002", name: "Football organiser", roles: ["buyer"] });
+    const organiser = await createUser(db, { phoneNumber: "+2348053009002", name: "Football organiser", roles: ["merchant_owner"] });
     const outsider = await createUser(db, { phoneNumber: "+2348053009003", name: "Other organisation", roles: ["merchant_owner"] });
     const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Abuja Football Office", environment: "test" });
     const otherWorkspace = await createNeoWorkspace(db, { actorUserId: outsider.id, name: "Other Football Office", environment: "test" });
@@ -125,7 +158,10 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     await sealNeoDocumentPolicy(db, { ...ownerScope, versionId: published.version.id, rules: ABUJA_FOOTBALL_DOCUMENT_RULES });
 
     const now = Date.now();
-    const closesAt = new Date(now + 3 * DAY).toISOString();
+    const closingDay = new Date(now + 3 * DAY);
+    closingDay.setUTCHours(12, 0, 0, 0);
+    const closesAt = closingDay.toISOString();
+    const closingTime = (offset: number) => new Date(closingDay.getTime() + offset).toISOString();
     const expiry = new Date(now + 4 * DAY).toISOString();
     const instance = await createProgrammeInstance(db, { ...application, key: "abuja", name: definition.identity.name, closesAt });
     const scope = { workspaceId: workspace.id, instanceId: instance.id };
@@ -146,14 +182,14 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const formScope = (subject: PublicDraft, target = scope) => ({ ...target, submissionId: subject.submissionId, token: subject.formToken });
     const status = (subject: PublicDraft) => readNeoPublicRegistrationStatus(db, { ...formScope(subject), token: subject.statusToken });
     const provider = createNeoProgrammeSandboxPaystackProvider(PAYMENT_SECRET);
-    const checkout = (submissionId: string, actorUserId = owner.id) => startNeoProgrammeSandboxCheckout(db, {
-      ...scope, actorUserId, submissionId, ruleKey: "team_fee", operationKey: "team-fee",
+    const checkout = (submissionId: string, actorUserId = owner.id, target = scope, now?: string) => startNeoProgrammeSandboxCheckout(db, {
+      ...target, actorUserId, submissionId, ruleKey: "team_fee", operationKey: "team-fee", now,
     }, { environment: "test", provider });
     type Payment = Awaited<ReturnType<typeof checkout>>;
-    function receipt(payment: Payment, id: number, orderId = payment.id) {
+    function receipt(payment: Payment, id: number, orderId = payment.id, confirmedAt = new Date().toISOString()) {
       const rawBody = JSON.stringify({ event: "charge.success", data: {
         id, reference: payment.providerReference, status: "success", amount: payment.amountMinorUnits,
-        currency: payment.currency, paid_at: new Date().toISOString(),
+        currency: payment.currency, paid_at: confirmedAt,
         metadata: { orderId, orderNumber: payment.providerReference },
       } });
       return { rawBody, signature: createHmac("sha512", PAYMENT_SECRET).update(rawBody).digest("hex") };
@@ -285,10 +321,36 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const separateScope = { ...scope, instanceId: separate.id };
     await transitionProgrammeInstanceStatus(db, { ...ownerScope, instanceId: separate.id, to: "open" });
     const separateLink = await issueNeoPublicAccessToken(db, {
-      ...ownerScope, scopeType: "programme", scopeRef: separate.id, capabilities: ["form.submit"], expiresAt: expiry, maxUses: 1,
+      ...ownerScope, scopeType: "programme", scopeRef: separate.id, capabilities: ["form.submit"], expiresAt: expiry, maxUses: 2,
     });
     const sameTeamElsewhere = await prepare(1, separateScope, separateLink.token);
     assert.equal((await submitPublicNeoFormDraft(peer, sameTeamElsewhere.submit)).status, "submitted");
+    const otherTeam = await prepare(2, separateScope, separateLink.token);
+    assert.equal((await submitPublicNeoFormDraft(peer, otherTeam.submit)).status, "submitted");
+    const closingCheckout = await checkout(sameTeamElsewhere.subject.submissionId, owner.id, separateScope, closingTime(-20 * 60_000));
+    const onTimeCheckout = await checkout(otherTeam.subject.submissionId, owner.id, separateScope, closingTime(-20 * 60_000));
+    const closingReceipt = receipt(closingCheckout, 153091, closingCheckout.id, closingTime(-9 * 60_000));
+    const onTimeReceipt = receipt(onTimeCheckout, 153092, onTimeCheckout.id, closingTime(-11 * 60_000));
+    const manualDelivery = new Date(closingTime(-8 * 60_000));
+    const separateProgramme = { ...ownerScope, instanceId: separate.id };
+    await transitionProgrammeInstanceStatus(db, { ...separateProgramme, to: "closed", now: closingTime(-10 * 60_000) });
+    assert.deepEqual(await receiveNeoProgrammePaymentWebhook(db, provider, onTimeReceipt, manualDelivery),
+      { intentId: onTimeCheckout.id, disposition: "allocated", duplicate: false });
+    const beforeLateClosure = await getProgrammeCapacitySummary(db, separateProgramme);
+    assert.equal(beforeLateClosure.occupiedApplications, 2);
+    const checkoutCallsAtClosure = checkoutCalls;
+    await assert.rejects(checkout(sameTeamElsewhere.subject.submissionId, owner.id, separateScope, manualDelivery.toISOString()), { code: "unavailable" });
+    assert.equal(checkoutCalls, checkoutCallsAtClosure);
+    assert.deepEqual(await receiveNeoProgrammePaymentWebhook(db, provider, closingReceipt, manualDelivery),
+      { intentId: closingCheckout.id, disposition: "refund_review", duplicate: false });
+    assert.deepEqual(await receiveNeoProgrammePaymentWebhook(peer, provider, closingReceipt, manualDelivery),
+      { intentId: closingCheckout.id, disposition: "refund_review", duplicate: true });
+    assert.deepEqual(await getProgrammeCapacitySummary(db, separateProgramme), beforeLateClosure);
+    const closedTeam = (await exportNeoProgrammePaymentSummary(db, separateProgramme)).rows
+      .find(({ submissionId }) => submissionId === sameTeamElsewhere.subject.submissionId);
+    assert.equal(closedTeam?.submissionStatus, "submitted");
+    assert.equal(closedTeam?.verifiedMinorUnits, 0);
+    assert.ok(closedTeam!.pendingReconciliation > 0);
     const corrections = await decide(first.submissionId, "request_changes", "Correct the roster.");
     assert.equal(corrections.submissionStatus, "changes_requested");
     await assert.rejects(recoverNeoFormDraft(db, formScope(first)), { code: "invalid_token" });
@@ -303,6 +365,7 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const corrected = answers(1);
     corrected.players[0]!.player_name = "Corrected Player";
     corrected.players[0]!.player_identifier = "NEO-FB-corrected";
+    corrected.players[1]!.player_name = "=1+1";
     const edit = new URLSearchParams({ csrf: field(editHtml, "csrf"), revision: field(editHtml, "revision"), action: "save" });
     for (const [key, value] of Object.entries(corrected.team_details)) edit.set(`answer.team_details.0.${key}`, value);
     for (const [index, row] of corrected.players.entries()) {
@@ -317,6 +380,8 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     }))).status, 303);
     assert.equal((await status(first)).status, "submitted");
     assert.equal((await submitPublicNeoFormDraft(db, duplicateRoster.submit)).status, "submitted");
+    const withdrawingCheckout = await checkout(duplicateRoster.subject.submissionId);
+    const withdrawingReceipt = receipt(withdrawingCheckout, 153082);
     await withdraw(duplicateRoster.subject);
     await assert.rejects(transitionProgrammeSubmissionStatus(db, { ...ownerScope, submissionId: first.submissionId, to: "approved" }),
       { code: "invalid_transition" });
@@ -332,15 +397,31 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     await createMerchant(db, { ownerUserId: owner.id, businessName: "Abuja Football Office", category: "Sports", whatsappNumber: owner.phoneNumber });
     const sellerCookie = sellerSessionCookie(await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, owner.phoneNumber)).token), AUTH_SECRET).split(";")[0]!;
     const reviews = `/workspace/reviews/${workspace.id}/${instance.id}`;
+    const dashboardPath = `/workspace/programmes/${workspace.id}/${instance.id}/organiser_dashboard`;
     assert.equal((await request(reviews)).status, 401);
     assert.equal((await request(reviews, outsiderCookie)).status, 404);
     const queue = await (await request(reviews, organiserCookie)).text();
     const taskPath = queue.match(new RegExp(`${first.submissionId}</td>[\\s\\S]*?href="([^"]+)">Review`))?.[1]
       ?? assert.fail("the first team must appear in the organiser review queue");
     assert.equal((await request(taskPath, outsiderCookie)).status, 404);
+    assert.match(await (await request(dashboardPath, organiserCookie)).text(), new RegExp(`href="${reviews}">Review applications`));
     const card = await (await request(taskPath, organiserCookie)).text();
     assert.match(card, /Abuja Team 1/);
     assert.match(card, /Players · 18/);
+    assert.equal((await request(`${taskPath}/preview`, organiserCookie)).status, 405);
+    assert.equal((await request(`${taskPath}/confirm`, organiserCookie)).status, 405);
+    assert.equal((await request(taskPath, organiserCookie, new URLSearchParams())).status, 405);
+    assert.equal((await request(reviews, organiserCookie, new URLSearchParams())).status, 405);
+    const malformedReview = (body: string, contentType: string) => fetch(origin + `${taskPath}/preview`, {
+      method: "POST", headers: { cookie: organiserCookie, "content-type": contentType }, body,
+    });
+    assert.equal((await malformedReview("{}", "application/json")).status, 400);
+    assert.equal((await malformedReview(`reason=${"x".repeat(8192)}`, "application/x-www-form-urlencoded")).status, 400);
+    await stopServer();
+    await startServer({ secret: false });
+    assert.equal((await request(reviews)).status, 503);
+    await stopServer();
+    await startServer();
     assert.equal((await request(`${taskPath}/preview`, organiserCookie, new URLSearchParams({ csrf: "forged", decision: "approve" }))).status, 403);
     const previewed = await request(`${taskPath}/preview`, organiserCookie, new URLSearchParams({ csrf: field(card, "csrf"), decision: "approve" }));
     assert.equal(previewed.status, 200);
@@ -372,6 +453,13 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     assert.doesNotMatch(await (await request(`${reviews}?stage=under_review`, organiserCookie)).text(), new RegExp(first.submissionId));
     assert.equal((await request(`${reviews}?stage=bogus`, organiserCookie)).status, 400);
     assert.equal((await request(`${reviews}?offset=-1`, organiserCookie)).status, 400);
+    const taskId = taskPath.split("/").at(-1)!;
+    await db.execute("UPDATE neo_workflow_tasks SET due_at = $1 WHERE id = $2",
+      [new Date(Date.now() - 1000).toISOString(), taskId]);
+    const missedDeadline = await request(`${taskPath}/preview`, organiserCookie, new URLSearchParams({ csrf: field(card, "csrf"), decision: "approve" }));
+    assert.equal(missedDeadline.status, 409);
+    assert.match(await missedDeadline.text(), /The review deadline has passed/);
+    await db.execute("UPDATE neo_workflow_tasks SET due_at = NULL WHERE id = $1", [taskId]);
     const unpaid = await confirmFirst();
     assert.equal(unpaid.status, 409);
     assert.match(await unpaid.text(), /Complete verified payment/);
@@ -436,17 +524,21 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const rejected = await prepare(80);
     await submitPublicNeoFormDraft(db, rejected.submit);
     const pending = await checkout(rejected.subject.submissionId);
-    const rejectQueue = await (await request(reviews, organiserCookie)).text();
+    await createMerchant(db, { ownerUserId: organiser.id, businessName: "Abuja Organisers", category: "Sports", whatsappNumber: organiser.phoneNumber });
+    const organiserSellerCookie = sellerSessionCookie(
+      await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, organiser.phoneNumber)).token), AUTH_SECRET,
+    ).split(";")[0]!;
+    const rejectQueue = await (await request(reviews.replace("/workspace/", "/seller/"), organiserSellerCookie)).text();
     const rejectPath = rejectQueue.match(new RegExp(`${rejected.subject.submissionId}</td>[\\s\\S]*?href="([^"]+)">Review`))?.[1]
       ?? assert.fail("the rejected team must appear in the organiser review queue");
-    const rejectCard = await (await request(rejectPath, organiserCookie)).text();
-    const rejectPreview = await request(`${rejectPath}/preview`, organiserCookie, new URLSearchParams({
+    const rejectCard = await (await request(rejectPath, organiserSellerCookie)).text();
+    const rejectPreview = await request(`${rejectPath}/preview`, organiserSellerCookie, new URLSearchParams({
       csrf: field(rejectCard, "csrf"), decision: "reject", reason: "  Registration\n rejected <late>.  ",
     }));
     assert.equal(rejectPreview.status, 200);
     const rejectPreviewHtml = await rejectPreview.text();
     assert.match(rejectPreviewHtml, /<dd>Reject<\/dd>[\s\S]*<dd>Registration rejected &lt;late&gt;\.<\/dd>/);
-    const rejectResult = await request(`${rejectPath}/confirm`, organiserCookie, new URLSearchParams({
+    const rejectResult = await request(`${rejectPath}/confirm`, organiserSellerCookie, new URLSearchParams({
       csrf: field(rejectPreviewHtml, "csrf"), confirmation: field(rejectPreviewHtml, "confirmation"), token: field(rejectPreviewHtml, "token"),
     }));
     assert.equal(rejectResult.status, 200);
@@ -524,8 +616,13 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     await assert.rejects(checkout(denied.submissionId), { code: "unavailable" });
     assert.equal(checkoutCalls, callsBeforeDenied);
     assert.equal((await status(denied)).status, "draft");
-    const finalPayment = await checkout(permitted.submissionId);
-    const finalReceipt = receipt(finalPayment, 153032);
+    await assert.rejects(checkout(permitted.submissionId, owner.id, scope, closingTime(-30_000)), {
+      code: "unavailable", message: "There is not enough time to start checkout before registration closes.",
+    });
+    assert.equal(checkoutCalls, callsBeforeDenied);
+    const finalPayment = await checkout(permitted.submissionId, owner.id, scope, closingTime(-15 * 60_000));
+    assert.equal(finalPayment.expiresAt, closesAt);
+    const finalReceipt = receipt(finalPayment, 153032, finalPayment.id, closingTime(-30_000));
 
     // The released place is already filled when the rejected team's receipt arrives.
     const delayedReceipt = await receiveNeoProgrammePaymentWebhook(db, provider, delayed);
@@ -538,6 +635,14 @@ test("Abuja football registration, mock collection, organiser decisions and Post
       .find(({ submissionId }) => submissionId === rejected.subject.submissionId);
     assert.equal((await rejectedFinance())?.verifiedMinorUnits, 0);
     assert.equal((await rejectedFinance())?.pendingReconciliation, 2);
+    const fullCapacityBeforeWithdrawalReceipt = await getProgrammeCapacitySummary(db, programme);
+    assert.deepEqual(await receiveNeoProgrammePaymentWebhook(db, provider, withdrawingReceipt),
+      { intentId: withdrawingCheckout.id, disposition: "refund_review", duplicate: false });
+    assert.deepEqual(await receiveNeoProgrammePaymentWebhook(peer, provider, withdrawingReceipt),
+      { intentId: withdrawingCheckout.id, disposition: "refund_review", duplicate: true });
+    assert.equal((await status(duplicateRoster.subject)).status, "withdrawn");
+    assert.notEqual((await status(duplicateRoster.subject)).paymentStatus, "verified");
+    assert.deepEqual(await getProgrammeCapacitySummary(db, programme), fullCapacityBeforeWithdrawalReceipt);
     const rawBody = JSON.stringify({ event: "refund.processed", data: {
       transaction: { id: 153080, reference: pending.providerReference }, refund_reference: "rejected-team-153080",
       refund_amount: TEAM_FEE, currency: pending.currency,
@@ -570,6 +675,7 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     assert.ok(!handoffs.includes("registration_follow_up"));
     await drain(new Date(now + DAY + 60_000).toISOString());
     assert.equal(handoffs.filter((rule) => rule === "registration_follow_up").length, 1);
+    assert.notEqual((await status(permitted)).paymentStatus, "verified");
     await drain(closesAt);
     assert.equal((await getProgrammeInstance(db, programme)).status, "closed");
     const closedTotals = await getProgrammeCapacitySummary(db, programme);
@@ -577,10 +683,10 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     assert.equal(closedTotals.occupiedApplications, 1);
     assert.equal(closedTotals.acceptedApplications, 31);
     assert.equal(closedTotals.availableApplications, 0);
-    assert.notEqual((await status(permitted)).paymentStatus, "verified");
-    assert.equal((await receiveNeoProgrammePaymentWebhook(peer, provider, finalReceipt)).disposition, "allocated");
+    const finalDelivery = new Date(closingTime(20_000));
+    assert.equal((await receiveNeoProgrammePaymentWebhook(peer, provider, finalReceipt, finalDelivery)).disposition, "allocated");
     assert.equal((await status(permitted)).paymentStatus, "verified");
-    assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, finalReceipt)).duplicate, true);
+    assert.equal((await receiveNeoProgrammePaymentWebhook(db, provider, finalReceipt, finalDelivery)).duplicate, true);
     assert.equal((await decide(permitted.submissionId, "approve")).submissionStatus, "approved");
 
     const totals = await getProgrammeCapacitySummary(db, programme);
@@ -606,6 +712,47 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     assert.ok(filtered.components.some(({ key, content }) => key === "team_statuses" && content.kind === "summary"
       && content.items.some(({ label, value }) => label === "Approved" && value === 32)));
     await assert.rejects(loadNeoGeneratedPage(db, { ...dashboard, actorUserId: outsider.id }));
+    const approved = await request(`${dashboardPath}?record=team&status=approved&q=Abuja+Team+31`, organiserCookie);
+    assert.equal(approved.status, 200);
+    const approvedHtml = await approved.text();
+    assert.match(approvedHtml, /<option value="approved" selected>Approved<\/option>/);
+    assert.match(approvedHtml, /<td>Abuja Team 31<\/td>/);
+    assert.equal([...approvedHtml.matchAll(/<td>Abuja Team/g)].length, 1);
+    assert.match(await (await request(`${dashboardPath}?status=rejected&q=Abuja+Team+31`, organiserCookie)).text(), /No matching records/);
+    assert.match(await (await request(`${dashboardPath}?status=withdrawn`, organiserCookie)).text(), /<td>Abuja Team 82<\/td>/);
+    assert.equal((await request(`${dashboardPath}?status=invalid`, organiserCookie)).status, 400);
+    const paged = await (await request(`${dashboardPath}?status=approved`, organiserCookie)).text();
+    assert.match(paged, /offset=25&amp;record=team&amp;status=approved">Next records/);
+    const rosterPath = approvedHtml.match(/href="([^"]+)">Export approved team roster \(CSV\)/)?.[1] ?? assert.fail("missing roster link");
+    assert.equal((await request(rosterPath)).status, 401);
+    assert.equal((await request(rosterPath, outsiderCookie)).status, 404);
+    assert.equal((await request(rosterPath.replace(workspace.id, otherWorkspace.id), organiserCookie)).status, 404);
+    const viewerInvitation = await createNeoWorkspaceInvitation(db, {
+      ...ownerScope, invitedPhoneNumber: outsider.phoneNumber, roleKey: "reviewer",
+      scopes: [{ type: "application", ref: draft.id }], expiresAt: expiry,
+    });
+    await acceptNeoWorkspaceInvitation(db, { actorUserId: outsider.id, token: viewerInvitation.token });
+    const viewerDashboard = await request(dashboardPath, outsiderCookie);
+    assert.equal(viewerDashboard.status, 200);
+    assert.doesNotMatch(await viewerDashboard.text(), /Export approved team roster/);
+    assert.equal((await request(rosterPath, outsiderCookie)).status, 404);
+    const rosterResponse = await request(rosterPath, organiserCookie);
+    assert.equal(rosterResponse.status, 200);
+    assert.match(rosterResponse.headers.get("content-disposition") ?? "", /attachment; filename="approved-team-roster.csv"/);
+    assert.match(rosterResponse.headers.get("cache-control") ?? "", /no-store/);
+    const rosterCsv = parseCsv(await rosterResponse.text());
+    assert.deepEqual(rosterCsv.headers, ["Team name", "Player name", "Player age", "Player ID"]);
+    assert.equal(rosterCsv.rows.length, 576);
+    assert.deepEqual(rosterCsv.rows.find((row) => row[3] === "NEO-FB-corrected"), ["Abuja Team 1", "Corrected Player", "22", "NEO-FB-corrected"]);
+    assert.equal(rosterCsv.rows.find((row) => row[3] === "NEO-FB-00101")?.[1], "'=1+1");
+    assert.ok(rosterCsv.rows.every((row) => !["Abuja Team 80", "Abuja Team 82"].includes(row[0]!)));
+    const otherRoster = await request(rosterPath.replace(instance.id, separate.id), organiserCookie);
+    assert.equal(otherRoster.status, 200);
+    assert.deepEqual(parseCsv(await otherRoster.text()).rows, []);
+    assert.ok(await db.queryOne(
+      "SELECT 1 FROM neo_workspace_audit_events WHERE workspace_id = $1 AND subject_id = $2 AND action = 'neo.record.exported'",
+      [workspace.id, instance.id],
+    ));
     const exported = await exportNeoProgrammePaymentSummary(db, programme);
     assert.equal(exported.maximumMinorUnits, 320_000_000);
     const rejectedPayment = exported.rows.find((row) => row.submissionId === rejected.subject.submissionId);
@@ -614,7 +761,8 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const lastPayment = exported.rows.find(({ submissionId }) => submissionId === permitted.submissionId);
     assert.equal(lastPayment?.verifiedMinorUnits, TEAM_FEE);
     assert.equal(lastPayment?.pendingReconciliation, 0);
-    assert.equal(exported.rows.reduce((sum, row) => sum + row.pendingReconciliation, 0), 0);
+    assert.deepEqual(exported.rows.filter((row) => row.pendingReconciliation > 0).map(({ submissionId, verifiedMinorUnits }) =>
+      [submissionId, verifiedMinorUnits]), [[duplicateRoster.subject.submissionId, 0]]);
     assert.equal(exported.rows.filter((row) => row.submissionStatus === "approved")
       .reduce((sum, row) => sum + row.verifiedMinorUnits, 0), 320_000_000);
     const audit = await db.query<{ action: string; metadata_json: string }>(
@@ -628,6 +776,65 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const statusPage = await (await request(draftPath, draftCookie)).text();
     assert.match(statusPage, /approved/);
     assert.match(statusPage, /verified/);
+
+    // The same football definition can open a registration through the unified WhatsApp webhook.
+    const whatsappInstance = await createProgrammeInstance(db, { ...application, key: "abuja-whatsapp", name: definition.identity.name, closesAt });
+    const whatsappScope = { workspaceId: workspace.id, instanceId: whatsappInstance.id };
+    await transitionProgrammeInstanceStatus(db, { ...ownerScope, instanceId: whatsappInstance.id, to: "open" });
+    const whatsappGrant = await issueNeoPublicAccessToken(db, {
+      ...ownerScope, scopeType: "programme", scopeRef: whatsappInstance.id, capabilities: ["form.submit"], expiresAt: expiry, maxUses: 1,
+    });
+    const route = {
+      routeId: "football-registration", businessAccountId: "mock-registration-account", phoneNumberId: "mock-registration-number",
+      tenantId: workspace.id, domain: NEO_REGISTRATION_DOMAIN, environment: "test", enabled: true,
+      eventContractVersion: NEO_REGISTRATION_EVENTS, turnContractVersion: NEO_REGISTRATION_TURN,
+      displayPhoneNumber: "unconfigured", credentialProfileId: "test", credentialVersion: "test",
+      featureProfileId: "test", templateProfileId: "test", flowProfileId: "test", evidenceProfileId: "test",
+    };
+    await stopServer();
+    await startServer({ whatsapp: {
+      routes: JSON.stringify([route]),
+      programmes: JSON.stringify([{ routeId: route.routeId, programmeKey: "abuja", ...whatsappScope, ...FORM, programmeToken: whatsappGrant.token }]),
+    } });
+    const whatsappPhone = "+2348053009040";
+    async function receiveWhatsApp(body: string) {
+      const eventId = randomUUID();
+      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: whatsappPhone, messageType: "text", body,
+        channelAddress: { businessAccountId: route.businessAccountId, phoneNumberId: route.phoneNumberId } });
+      const response = await fetch(origin + "/webhooks/whatsapp", {
+        method: "POST", body: rawBody, headers: { "content-type": "application/json",
+          "x-hub-signature-256": `sha256=${createHmac("sha256", whatsappSecret).update(rawBody).digest("hex")}` },
+      });
+      assert.equal(response.status, 200, await response.text());
+      await new Promise<void>((resolve) => { workerDone = resolve; });
+      const message = messages.at(-1);
+      assert.equal(message?.toPhoneNumber, whatsappPhone);
+      assert.equal(message.channelAddress?.routeId, route.routeId);
+      const link = new URL(message.body!.split("\n").at(-1)!);
+      return request(link.pathname + link.search);
+    }
+    const whatsappHandoff = await receiveWhatsApp("register abuja");
+    assert.equal(whatsappHandoff.status, 303);
+    const whatsappPath = whatsappHandoff.headers.get("location")!;
+    assert.match(whatsappPath, new RegExp(`^/register/${workspace.id}/${whatsappInstance.id}/draft/[^?]+$`));
+    const whatsappCookie = whatsappHandoff.headers.get("set-cookie")!.split(";")[0]!;
+    const [whatsappForm, whatsappStatus] = whatsappCookie.slice(whatsappCookie.indexOf("=") + 1).split(".");
+    assert.ok(whatsappForm && whatsappStatus);
+    const whatsappDraft = { submissionId: whatsappPath.split("/").at(-1)!, formToken: whatsappForm, statusToken: whatsappStatus };
+    const whatsappPage = await request(whatsappPath, whatsappCookie);
+    assert.equal(whatsappPage.status, 200);
+    assert.match(await whatsappPage.text(), /Abuja Football Competition/);
+    const whatsappLetter = await letter(whatsappDraft, true, whatsappScope);
+    await submitPublicNeoFormDraft(db, await save(whatsappDraft, 1, answers(40), whatsappLetter.documentId, whatsappScope));
+    const statusHandoff = await receiveWhatsApp("status abuja");
+    assert.equal(statusHandoff.status, 303);
+    assert.equal(statusHandoff.headers.get("location"), whatsappPath);
+    const whatsappStatusCookie = statusHandoff.headers.get("set-cookie")!.split(";")[0]!;
+    assert.match(whatsappStatusCookie, /=status\./);
+    const whatsappStatusPage = await request(whatsappPath, whatsappStatusCookie);
+    assert.equal(whatsappStatusPage.status, 200);
+    assert.match(await whatsappStatusPage.text(), /<dd>submitted<\/dd>/i);
+    assert.equal((await request(whatsappPath, whatsappStatusCookie, new URLSearchParams({ action: "submit" }))).status, 403);
     assert.equal((await verifyNeoWorkspaceAuditChain(db, ownerScope)).valid, true);
   } finally {
     try {

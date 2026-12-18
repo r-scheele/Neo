@@ -667,6 +667,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             [result.intentId],
           ).catch(() => undefined);
           if (scope) neoRequest?.linkSubmission(scope);
+          if ("paymentTimeReview" in result && result.paymentTimeReview) {
+            observability.log({ event: "programme.payment_time_review", level: "warn", reason: result.paymentTimeReview.reason });
+          }
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate }));
         } catch (error) {
           const status = error instanceof NeoProgrammePaymentError ? error.code === "invalid_signature" ? 401 : 400 : 503;

@@ -11,11 +11,12 @@ import type { NeoApplicationCreationPlanner } from "../neo-core/application-crea
 import { neoIndustryTemplateResponse } from "./neo-industry-templates";
 import { neoApplicationCreationResponse } from "./neo-application-creation";
 import { neoApplicationEditingResponse } from "./neo-application-editing";
-import { neoProgrammePageResponse } from "./neo-programme-pages";
+import { neoProgrammePageResponse, type NeoProgrammePageExport } from "./neo-programme-pages";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { neoProgrammeReviewResponse } from "./neo-programme-reviews";
 import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
 import type { NeoDocumentInspection } from "../neo-core/document-collection";
+import { abujaFootballRosterExport } from "../neo-core/football-competition";
 
 import {
   adminDisputeCentrePage,
@@ -277,6 +278,7 @@ type SellerWaitlistInput = {
 };
 
 const OPS_ADMIN_ROLES: UserRole[] = ["ops_admin", "super_admin"];
+const PROGRAMME_PAGE_EXPORTS: readonly NeoProgrammePageExport[] = [abujaFootballRosterExport];
 const CSRF_FIELD_NAME = "csrfToken";
 const NEO_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing-parent.html", import.meta.url), "utf8");
 const NEO_COMMERCE_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing.html", import.meta.url), "utf8");
@@ -562,7 +564,7 @@ export async function webResponseForRequest(
   }
 
   if (parts[0] === "workspace" && (parts.length === 1 || parts[1] === "programmes")) {
-    return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession);
+    return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS);
   }
 
   if (parts[0] === "seller") {
@@ -586,7 +588,7 @@ export async function webResponseForRequest(
         body: textBody, resolveSession: resolveNeoSession, contentType: request?.contentType,
       });
     }
-    if (parts[1] === "programmes") return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession);
+    if (parts[1] === "programmes") return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS);
     return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType, request?.sellerCatalogImportProvider);
   }
 
