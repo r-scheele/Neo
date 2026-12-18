@@ -231,6 +231,10 @@ export async function neoPublicRegistrationResponse(
           },
         });
       } catch (error) {
+        if (error instanceof NeoBillingEntitlementError) {
+          return renderPage(409, copy.ui("uploadUnavailable"),
+            `<p role="alert">${t("contactOrganiserToUpload")}</p>${returnLink(path)}`);
+        }
         if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") return uploadUnavailable(path);
         if (error instanceof NeoDocumentCollectionError && (error.code === "invalid_file" || error.code === "conflict")) {
           return renderPage(error.code === "conflict" ? 409 : 400, copy.ui("uploadFailed"),

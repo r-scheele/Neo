@@ -7,6 +7,7 @@ import { parseNeoModelBudget, runNeoModelBudget } from "../src/neo-core/model-bu
 import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 
 const schema = `test_model_budget_${randomUUID().replaceAll("-", "")}`;
 const databaseUrl = testPostgresDatabaseUrl();
@@ -46,7 +47,7 @@ before(async () => {
     const ws = await createNeoWorkspace(db, { actorUserId: user.id, name: "Budget workspace", environment: "test" });
     const actor = { workspaceId: ws.id, actorUserId: user.id };
     if (planVersionId) {
-      await createNeoWorkspaceBilling(db, { clock }).change({ ...actor, operationId: "activate", transition: {
+      await confirmTestBillingChange(createNeoWorkspaceBilling(db, { clock }), { ...actor, operationId: "activate", transition: {
         kind: "activate", planVersionId,
         period: { startsAt: "2031-01-01T00:00:00.000Z", endsAt: "2031-02-01T00:00:00.000Z" },
       } });
@@ -89,7 +90,7 @@ test("goal exhaustion uses a cheaper model, then deterministic fallback, with se
 
   assert.deepEqual(await runNeoModelBudget(db, { ...base, turnRef, call: async () => assert.fail("Replay called the provider") }), { kind: "replay" });
   assert.deepEqual(await db.queryOne(`SELECT SUM(delta)::bigint AS units, SUM(model_cost_delta_nanos)::bigint AS cost, COUNT(*)::int AS events
-    FROM neo_billing_usage_events WHERE workspace_id = $1`, [first.workspaceId]), { units: 105, cost: 115, events: 4 });
+    FROM neo_billing_usage_events WHERE workspace_id = $1 AND metric = 'ai_units'`, [first.workspaceId]), { units: 105, cost: 115, events: 4 });
   const audit = await db.query<{ metadata_json: string; correlation_id: string; subject_id: string }>(
     `SELECT metadata_json, correlation_id, subject_id FROM neo_workspace_audit_events
      WHERE workspace_id = $1 AND action = 'neo.model_budget.decision'`, [first.workspaceId],
@@ -201,7 +202,7 @@ test("workspace entitlements, cost limits, and permissions fail closed", async (
     assert.equal(model.model, fixture.fallback.model);
     return { value: "limited plan", usage: { inputTokens: 40, outputTokens: 20 } };
   } }), { kind: "model", value: "limited plan" });
-  assert.deepEqual(await runNeoModelBudget(peer, { ...base, goalRef: "fresh goal", call }), { kind: "budget_unavailable" });
+  assert.deepEqual(await runNeoModelBudget(peer, { ...base, goalRef: "fresh goal", call }), { kind: "plan_limit" });
   assert.deepEqual(await runNeoModelBudget(db, { ...request(runWithoutPlan, "no plan", "turn"), call }), { kind: "budget_unavailable" });
   const cost = request(second, "cost goal", "cost turn");
   assert.deepEqual(await runNeoModelBudget(db, { ...cost, call,

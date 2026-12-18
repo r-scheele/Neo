@@ -20,6 +20,7 @@ import { createNeoProgrammeSandboxPaystackProvider, receiveNeoProgrammePaymentWe
 import { createProgrammeInstance, createProgrammeSubmission, recordProgrammePaymentEvent, transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
 import { issueNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { createNeoWorkspaceBilling, type NeoSandboxBillingAdapter } from "../src/neo-core/workspace-billing";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
@@ -393,6 +394,7 @@ test("generated documents on PostgreSQL", async (t) => {
     });
     await t.test("billing documents use immutable invoice terms and matched receipt evidence", async () => {
       const actor = await workspace(db, "+2348016100006", "Billed workspace");
+      const reviewer = await inviteReviewer(db, actor, "+2348016100005");
       const billing = createNeoWorkspaceBilling(db, {
         clock: () => new Date("2030-02-01T12:00:00.000Z"),
         sandbox: { provider: "fixture", async verifyReceipt(payload) {
@@ -402,7 +404,7 @@ test("generated documents on PostgreSQL", async (t) => {
       await db.execute(`INSERT INTO neo_billing_plan_versions
         (id, plan_key, version, display_name, limits, amount_minor_units, currency)
         VALUES ('doc-plan','docs',1,'Registration plan','{}',200000,'NGN')`);
-      await billing.change({ ...actor, operationId: "activate-billing", transition: { kind: "activate", planVersionId: "doc-plan",
+      await confirmTestBillingChange(billing, { ...actor, operationId: "activate-billing", transition: { kind: "activate", planVersionId: "doc-plan",
         period: { startsAt: "2030-02-01T00:00:00.000Z", endsAt: "2030-03-01T00:00:00.000Z" } } });
       const invoice = await billing.issueSandboxInvoice(actor);
       const source = { kind: "invoice" as const, invoiceId: invoice.id };
@@ -424,7 +426,6 @@ test("generated documents on PostgreSQL", async (t) => {
       assert.match((await read(afterMismatch.versionId)).body, unpaid);
       assert.match((await read(paid.versionId)).body, /<dd>Paid<\/dd>/);
       assert.match((await read(paid.versionId)).body, /200000 NGN/);
-      const reviewer = await inviteReviewer(db, actor, "+2348016100005");
       const owner = await homesSession(db, "+2348016100006");
       assert.equal((await requestDocument(actor.workspaceId, paid.versionId, { cookie: owner.cookie }))?.status, 200);
       await assert.rejects(downloadNeoDocument(db, { workspaceId: actor.workspaceId, actorUserId: reviewer.userId,

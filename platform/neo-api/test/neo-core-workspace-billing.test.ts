@@ -1,13 +1,45 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
+import { copyFileSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { createUser } from "../src/commerce/commerce";
+import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation } from "../src/neo-core/membership";
 import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 import { recordNeoWorkspaceAuditEvent } from "../src/neo-core/workspace-audit";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
-import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
+import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
+
+test("migration 170 adopts active seats in an existing sandbox subscription once", async () => {
+  const db = openTestDatabase();
+  const priorMigrations = mkdtempSync(join(tmpdir(), "neo-billing-170-"));
+  try {
+    const migrations = resolve(import.meta.dirname, "../db/migrations");
+    for (const name of readdirSync(migrations).filter((file) => file.endsWith(".sql") && file < "170_")) {
+      copyFileSync(join(migrations, name), join(priorMigrations, name));
+    }
+    await runMigrations(db, priorMigrations);
+    const owner = await createUser(db, { phoneNumber: "+2348016600190", name: "Existing owner", roles: ["merchant_owner"] });
+    const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Existing workspace", environment: "test" });
+    await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
+      VALUES ('legacy-v1', 'legacy', 1, 'Existing plan', '{"team_seats":1}')`);
+    await db.execute(`INSERT INTO neo_workspace_subscriptions
+      (workspace_id, plan_version_id, status, period_starts_at, period_ends_at, updated_at)
+      VALUES ($1, 'legacy-v1', 'active', CURRENT_TIMESTAMP - INTERVAL '1 day',
+        CURRENT_TIMESTAMP + INTERVAL '1 day', CURRENT_TIMESTAMP)`, [workspace.id]);
+    await runMigrations(db);
+    await runMigrations(db);
+    assert.deepEqual(await createNeoWorkspaceBilling(db).check(workspace.id, "team_seats"),
+      { allowed: false, reason: "limit_reached", used: 1, limit: 1 });
+  } finally {
+    rmSync(priorMigrations, { recursive: true, force: true });
+    await db.close();
+  }
+});
 
 test("sandbox subscription changes and metering share the workspace boundary and preserve accepted usage", async () => {
   const schema = `test_billing_${randomUUID().replaceAll("-", "")}`;
@@ -47,10 +79,18 @@ test("sandbox subscription changes and metering share the workspace boundary and
     assert.deepEqual(await billing.check(workspace.id, "messages"), { allowed: false, reason: "inactive_subscription", used: 0, limit: 0 });
     const trial = { kind: "start_trial", planVersionId: "demo-v1", period, trialEndsAt: "2030-01-03T00:00:00.000Z" } as const;
     const trialRequest = { ...ownerContext, operationId: "begin-trial", transition: trial };
-    await assert.rejects(billing.change({ ...trialRequest, actorUserId: other.id }), { code: "forbidden" });
-    assert.equal((await billing.change(trialRequest)).subscription.status, "trial");
-    assert.equal((await billing.change(trialRequest)).replay, true);
-    await assert.rejects(billing.change({ ...trialRequest, transition: { ...trial, planVersionId: "demo-v2" } }), { code: "conflict" });
+    await assert.rejects(confirmTestBillingChange(billing, { ...trialRequest, actorUserId: other.id }), { code: "forbidden" });
+    await assert.rejects(billing.change({ ...trialRequest, expectedDigest: "" }), { code: "confirmation_required" });
+    const reviewedTrial = await billing.previewChange(trialRequest);
+    assert.equal(reviewedTrial.plan.display_name, "Demo plan");
+    assert.equal(reviewedTrial.plan.amount_minor_units, null);
+    assert.equal(await billing.readStatement(workspace.id, owner.id), undefined);
+    await assert.rejects(billing.change({
+      ...trialRequest, expectedDigest: reviewedTrial.expectedDigest, transition: { ...trial, planVersionId: "demo-v2" },
+    }), { code: "confirmation_required" });
+    assert.equal((await confirmTestBillingChange(billing, trialRequest)).subscription.status, "trial");
+    assert.equal((await confirmTestBillingChange(billing, trialRequest)).replay, true);
+    await assert.rejects(confirmTestBillingChange(billing, { ...trialRequest, transition: { ...trial, planVersionId: "demo-v2" } }), { code: "conflict" });
     await assert.rejects(billing.readStatement(workspace.id, other.id), { code: "forbidden" });
     assert.equal(await billing.readStatement(otherWorkspace.id, other.id), undefined);
     assert.deepEqual(await billing.check(workspace.id, "automation_runs"), { allowed: false, reason: "metric_unavailable", used: 0, limit: 0 });
@@ -67,13 +107,13 @@ test("sandbox subscription changes and metering share the workspace boundary and
     await db.execute("UPDATE neo_billing_plan_versions SET enabled = FALSE WHERE id = 'demo-v1'");
     await assert.rejects(db.execute("UPDATE neo_billing_plan_versions SET limits = '{}' WHERE id = 'demo-v1'"), { code: "23514" });
     const samePlanActivation = { ...ownerContext, operationId: "convert-on-disabled-terms", transition: { kind: "activate", planVersionId: "demo-v1", period } } as const;
-    await assert.rejects(billing.change(samePlanActivation), { code: "invalid_input" });
+    await assert.rejects(confirmTestBillingChange(billing, samePlanActivation), { code: "invalid_input" });
     assert.equal((await billing.readStatement(workspace.id, owner.id))?.active, true);
     current = new Date(trial.trialEndsAt);
     assert.equal((await billing.check(workspace.id, "messages")).allowed, false);
-    await assert.rejects(billing.change(samePlanActivation), { code: "invalid_input" });
+    await assert.rejects(confirmTestBillingChange(billing, samePlanActivation), { code: "invalid_input" });
     assert.equal((await billing.readStatement(workspace.id, owner.id))?.status, "trial");
-    await billing.change({ ...ownerContext, operationId: "convert", transition: { kind: "activate", planVersionId: "demo-v2", period } });
+    await confirmTestBillingChange(billing, { ...ownerContext, operationId: "convert", transition: { kind: "activate", planVersionId: "demo-v2", period } });
     assert.deepEqual(await billing.check(workspace.id, "messages"), { allowed: true, used: 2, limit: 4 });
     await assert.rejects(db.transaction(async () => {
       assert.equal((await billing.meter(use("nested-replay"))).allowed, true);
@@ -108,18 +148,33 @@ test("sandbox subscription changes and metering share the workspace boundary and
       { disposition: "duplicate_payment", replay: false });
     assert.equal((await billing.readStatement(workspace.id, owner.id))?.invoice?.paid, true);
     const grace = "2030-01-06T00:00:00.000Z";
-    await billing.change({ ...ownerContext, operationId: "mark-overdue", transition: { kind: "overdue", graceEndsAt: grace } });
+    const invite = await createNeoWorkspaceInvitation(db, {
+      ...ownerContext, invitedPhoneNumber: other.phoneNumber, roleKey: "administrator", now: current.toISOString(), expiresAt: grace,
+    });
+    await acceptNeoWorkspaceInvitation(db, { actorUserId: other.id, token: invite.token, now: current.toISOString() });
+    const cancellation = { ...ownerContext, operationId: "stale-cancel", transition: { kind: "cancel" } } as const;
+    const cancellationReview = await billing.previewChange(cancellation);
+    assert.equal((await confirmTestBillingChange(billing, {
+      ...ownerContext, actorUserId: other.id, operationId: "mark-overdue", transition: { kind: "overdue", graceEndsAt: grace },
+    })).subscription.status, "grace");
+    await assert.rejects(billing.change({ ...cancellation, expectedDigest: cancellationReview.expectedDigest }), { code: "confirmation_required" });
+    const statement = await billing.renderStatement(workspace.id, other.id);
+    assert.match(statement!, /Expanded plan/);
+    assert.match(statement!, /120000 NGN/);
+    assert.match(statement!, /<dd>Paid<\/dd>/);
+    await assert.rejects(billing.renderStatement(otherWorkspace.id, owner.id), { code: "forbidden" });
     assert.equal((await billing.check(workspace.id, "storage_bytes")).allowed, true);
     current = new Date(grace);
+    assert.equal((await billing.readStatement(workspace.id, owner.id))?.status, "overdue");
     assert.deepEqual(await billing.check(workspace.id, "storage_bytes"),
       { allowed: false, reason: "inactive_subscription", used: 5, limit: 10 });
     current = new Date(period.endsAt);
     for (const startsAt of [period.startsAt, "2030-01-15T00:00:00.000Z"]) {
-      await assert.rejects(billing.change({
+      await assert.rejects(confirmTestBillingChange(billing, {
         ...ownerContext, operationId: "overlap", transition: { kind: "activate", planVersionId: "demo-v2", period: { ...nextPeriod, startsAt } },
       }), { code: "conflict" });
     }
-    await billing.change({ ...ownerContext, operationId: "renew-period", transition: { kind: "renew", period: nextPeriod } });
+    await confirmTestBillingChange(billing, { ...ownerContext, operationId: "renew-period", transition: { kind: "renew", period: nextPeriod } });
     assert.deepEqual(await billing.check(workspace.id, "messages"), { allowed: true, used: 0, limit: 4 });
     assert.deepEqual(await billing.meter(first), { allowed: true, used: 1, limit: 2, replay: true });
     assert.deepEqual(await billing.check(workspace.id, "storage_bytes"), { allowed: true, used: 5, limit: 10 });
@@ -154,7 +209,7 @@ test("sandbox subscription changes and metering share the workspace boundary and
     });
     assert.equal((await pendingAuditMeter).allowed, true);
     await db.execute("UPDATE neo_billing_plan_versions SET enabled = FALSE WHERE id = 'demo-v2'");
-    await billing.change({ ...ownerContext, operationId: "cancel-plan", transition: { kind: "cancel" } });
+    await confirmTestBillingChange(billing, { ...ownerContext, operationId: "cancel-plan", transition: { kind: "cancel" } });
     assert.equal((await billing.readStatement(workspace.id, owner.id))?.active, true);
     assert.equal((await billing.check(workspace.id, "messages")).allowed, true);
     current = new Date(nextPeriod.endsAt);
@@ -165,12 +220,12 @@ test("sandbox subscription changes and metering share the workspace boundary and
       transition: { kind: "activate", planVersionId: "demo-v2",
         period: { startsAt: nextPeriod.endsAt, endsAt: "2030-04-01T00:00:00.000Z" } },
     } as const;
-    await assert.rejects(billing.change(activation), { code: "invalid_input" });
-    await billing.change({ ...ownerContext, operationId: "confirm-cancelled", transition: { kind: "cancel" } });
-    await assert.rejects(billing.change(activation), { code: "invalid_input" });
+    await assert.rejects(confirmTestBillingChange(billing, activation), { code: "invalid_input" });
+    await confirmTestBillingChange(billing, { ...ownerContext, operationId: "confirm-cancelled", transition: { kind: "cancel" } });
+    await assert.rejects(confirmTestBillingChange(billing, activation), { code: "invalid_input" });
     assert.equal((await billing.readStatement(workspace.id, owner.id))?.status, "cancelled");
     await db.execute("UPDATE neo_billing_plan_versions SET enabled = TRUE WHERE id = 'demo-v2'");
-    const reactivated = await billing.change(activation);
+    const reactivated = await confirmTestBillingChange(billing, activation);
     assert.equal(reactivated.subscription.active, true);
     await assert.rejects(db.execute("DELETE FROM neo_billing_usage_events WHERE workspace_id = $1", [workspace.id]), { code: "23514" });
     for (const table of ["neo_billing_usage_events", "neo_billing_invoice_receipts"]) {

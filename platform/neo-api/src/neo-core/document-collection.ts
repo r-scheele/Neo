@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { meterNeoSandboxOperation, NeoBillingEntitlementError } from "./workspace-billing";
 
 import type { AppDatabase } from "../shared/db";
 import { looksLikeContentType, type IncomingUploadFile, type UploadStorage } from "../shared/uploads";
@@ -45,6 +46,7 @@ type DocumentUploadServices = {
 type DocumentRevision = Omit<DocumentRevisionSummary, "status"> & {
   status: FileStatus | "staging" | "purge_pending" | "purged";
   replaces_revision_id: string | null; content_hash: string | null; storage_key: string | null;
+  capacity_reserved: boolean;
   uploaded_by_token_id: string | null;
   display_name: string | null; content_type: string | null; size_bytes: number | null; replaced_at: string | null;
 };
@@ -569,6 +571,18 @@ async function uploadDocument(
     if (await services.inspect({ ...upload, data: Buffer.from(upload.data) }) !== "accepted") {
       throw new NeoDocumentCollectionError("invalid_file", "The uploaded file did not pass document inspection.");
     }
+    if (!current.capacity_reserved) {
+      await db.transaction(async (tx) => {
+        await authorizeDocumentUpload(tx, input);
+        const quota = await meterNeoSandboxOperation(tx, {
+          workspaceId: input.workspaceId, source: "neo_document_upload", operationId: staged.id,
+          metric: "storage_bytes", delta: upload.data.byteLength,
+        });
+        if (quota && !quota.allowed) throw new NeoBillingEntitlementError(quota.reason);
+        await tx.execute("UPDATE neo_document_revisions SET capacity_reserved = TRUE WHERE workspace_id = $1 AND id = $2",
+          [input.workspaceId, staged.id]);
+      });
+    }
     const key = assertNeoCoreTenantStorageKey({ tenantId: input.workspaceId }, current.storage_key);
     await storeDocumentOnce(services.storage, key, upload, hash);
     return await db.transaction(async (tx) => {
@@ -865,12 +879,12 @@ export async function purgeExpiredNeoDocuments(
   let retry = 0;
   for (const { id, workspace_id: workspaceId } of pending) {
     const cleaned = await db.withAdvisoryLock(`neo-document-blob:${id}`, async () => {
-      const work = await db.queryOne<{ storage_key: string; request_id: string }>(
+      const work = await db.queryOne<{ storage_key: string; request_id: string; size_bytes: number; capacity_reserved: boolean }>(
         `UPDATE neo_document_revisions SET status = 'purge_pending'
          WHERE workspace_id = $1 AND id = $2 AND status <> 'purged'
            AND (cleanup_not_before IS NULL OR cleanup_not_before <= $3)
            AND (status = 'purge_pending' OR retain_until <= $3 OR (status = 'staging' AND created_at <= $4))
-         RETURNING storage_key, request_id`,
+         RETURNING storage_key, request_id, size_bytes, capacity_reserved`,
         [workspaceId, id, expires, abandoned],
       );
       if (!work) return false;
@@ -887,10 +901,16 @@ export async function purgeExpiredNeoDocuments(
       }
       await db.transaction(async (tx) => {
         await tx.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [workspaceId]);
+        if (work.capacity_reserved) {
+          const quota = await meterNeoSandboxOperation(tx, {
+            workspaceId, source: "neo_document_purge", operationId: id, metric: "storage_bytes", delta: -work.size_bytes,
+          }, () => now);
+          if (quota && !quota.allowed) throw new NeoBillingEntitlementError(quota.reason);
+        }
         await tx.execute(
           `UPDATE neo_document_revisions SET status = 'purged', purged_at = $1, storage_key = NULL,
              display_name = NULL, content_type = NULL, size_bytes = NULL, content_hash = NULL, cleanup_not_before = NULL,
-             operation_key = NULL, uploaded_by_token_id = NULL
+             operation_key = NULL, uploaded_by_token_id = NULL, capacity_reserved = FALSE
            WHERE workspace_id = $2 AND id = $3 AND status = 'purge_pending'`,
           [expires, workspaceId, id],
         );
