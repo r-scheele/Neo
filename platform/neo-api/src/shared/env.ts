@@ -128,6 +128,7 @@ export type RuntimeEnv = {
   AI_DRAFT_API_KEY?: string;
   AI_DRAFT_BASE_URL?: string;
   AI_DRAFT_MODEL?: string;
+  NEO_MODEL_BUDGET?: string;
   OPENAI_API_KEY?: string;
   DEEPSEEK_API_KEY?: string;
 };
@@ -210,6 +211,7 @@ const OPTIONAL_STRING_FIELDS = [
   "AI_DRAFT_PROVIDER",
   "AI_DRAFT_API_KEY",
   "AI_DRAFT_MODEL",
+  "NEO_MODEL_BUDGET",
   "OPENAI_API_KEY",
   "DEEPSEEK_API_KEY",
 ] as const;
