@@ -41,10 +41,23 @@ CREATE TABLE neo_procedure_runs (
   evidence_json TEXT NOT NULL DEFAULT '[]' CHECK (octet_length(evidence_json) <= 270336),
   next_step INTEGER NOT NULL DEFAULT 0 CHECK (next_step BETWEEN 0 AND 32),
   status TEXT NOT NULL DEFAULT 'queued'
-    CHECK (status IN ('queued', 'paused', 'review', 'completed', 'blocked')),
+    CHECK (status IN ('queued', 'paused', 'review', 'completed', 'blocked', 'failed')),
   confirmation_id TEXT REFERENCES platform_pending_confirmations(id) ON DELETE SET NULL,
   UNIQUE (workspace_id, actor_user_id, request_key),
   FOREIGN KEY (workspace_id, version_id) REFERENCES neo_procedure_versions(workspace_id, id) ON DELETE CASCADE
 );
 
 CREATE INDEX neo_procedure_runs_version ON neo_procedure_runs(workspace_id, version_id);
+
+-- Procedure runs share their authenticated session but have independent reviews.
+-- Homes already indexes open confirmations by subject.
+DROP INDEX idx_platform_confirmation_one_open_action;
+CREATE UNIQUE INDEX idx_platform_confirmation_one_open_action
+  ON platform_pending_confirmations(tenant_id, domain, session_id, action_type)
+  WHERE status IN ('awaiting_confirmation', 'executing')
+    AND domain <> 'homes' AND subject_type <> 'neo_procedure_run';
+
+CREATE UNIQUE INDEX idx_platform_confirmation_one_open_procedure
+  ON platform_pending_confirmations(tenant_id, domain, session_id, action_type, subject_id)
+  WHERE status IN ('awaiting_confirmation', 'executing')
+    AND domain <> 'homes' AND subject_type = 'neo_procedure_run';

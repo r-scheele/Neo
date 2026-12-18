@@ -100,7 +100,8 @@ authenticated actor and session when calling the registry. Domains choose which
 workspace permissions, tools and evidence fields they expose.
 
 Published procedure versions are pinned to each run. Keep historical domain
-registrations available for runs that need them. The first registration for a domain
+registrations available for runs that need them. List the active registration for each
+domain in `current` and prior registrations in `historical`. The active registration
 applies its current permissions and policies. Tool handlers use the supplied
 transaction and stage provider work through the owning domain's outbox. A retry
 can then recover the checkpoint without repeating a committed action. Replay reads

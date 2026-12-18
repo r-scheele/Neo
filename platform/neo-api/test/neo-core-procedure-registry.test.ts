@@ -7,8 +7,9 @@ import { compileNeoProcedure, type ProcedureDefinition, type ProcedureDomainRegi
 import { createNeoProcedureRegistry } from "../src/neo-core/procedure-registry";
 import { listNeoWorkspaceAuditEvents } from "../src/neo-core/workspace-audit";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
-import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { runDurableWorkerOnce, TransientProviderError } from "../src/shared/durable-queue";
+import { createDomainConfirmation } from "../src/shared/platform/domain-confirmation";
 import { createDomainQueueDirectory, dispatchDomainOutbox } from "../src/shared/platform/domain-queue";
 import type { VersionedContractId } from "../src/shared/platform/domain-tools";
 
@@ -157,7 +158,7 @@ test("pins versions, resumes across adapter replacement, confirms exact changes 
     const actor = await setup(db);
     const homes = adapter("homes");
     const commerce = adapter("commerce");
-    const registry = createNeoProcedureRegistry([homes.registration, commerce.registration]);
+    const registry = createNeoProcedureRegistry({ current: [homes.registration, commerce.registration] });
     const original = definition("homes");
     const first = await publish(registry, db, actor, original);
     assert.deepEqual(await publish(registry, db, actor, original), first);
@@ -175,7 +176,7 @@ test("pins versions, resumes across adapter replacement, confirms exact changes 
     assert.equal(homes.state.actions, 0);
 
     const homesV2 = adapter("homes", "procedure-tools-v2");
-    const restarted = createNeoProcedureRegistry([homesV2.registration, homes.registration, commerce.registration]);
+    const restarted = createNeoProcedureRegistry({ historical: [homes.registration], current: [commerce.registration, homesV2.registration] });
     const second = await publish(restarted, db, actor, { ...original, name: "Check and finalize v2" });
     assert.equal(second.version, 2);
     assert.deepEqual(await restarted.discover(db, actor, "homes"), [second]);
@@ -192,6 +193,8 @@ test("pins versions, resumes across adapter replacement, confirms exact changes 
     await restarted.resume(db, access, 1);
     assert.deepEqual((await tick(restarted, db)).response, { status: "review" });
     const review = await restarted.review(db, access);
+    const binding = await db.queryOne("SELECT session_id, subject_id FROM platform_pending_confirmations WHERE subject_id = $1", [run.runId]);
+    assert.deepEqual(binding, { session_id: request.sessionId, subject_id: run.runId });
     assert.equal(review.summary, "Finalize homes:item-1 at revision 1");
     assert.equal((await restarted.review(db, access)).token, review.token);
     await assert.rejects(restarted.confirm(db, { ...access, sessionId: "wrong" }, review.token, "event-1"), code("not_found"));
@@ -237,10 +240,26 @@ test("pins versions, resumes across adapter replacement, confirms exact changes 
     await restarted.resume(db, otherAccess, 1);
     await tick(restarted, db);
     const commerceReview = await restarted.review(db, otherAccess);
+    const sibling = await restarted.start(db, actor, { ...request, versionId: commerceVersion.id, requestKey: "commerce-sibling" });
+    const siblingAccess = { ...access, runId: sibling.runId };
+    await tick(restarted, db);
+    await restarted.resume(db, siblingAccess, 1);
+    await tick(restarted, db);
+    const siblingReview = await restarted.review(db, siblingAccess);
+    await createDomainConfirmation(db, commerce.registration.confirmations!, {
+      tenantId: actor.workspaceId, actorId: actor.actorUserId, sessionId: request.sessionId,
+      actionType: "finalize_record", subjectId: "commerce-record", payload: { match: "item-1", revision: 1 },
+      displayedSummary: "Finalize the Commerce record", expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      idempotencyKey: "commerce-record-review",
+    });
+
     await restarted.confirm(db, otherAccess, commerceReview.token, "event-3");
+    await restarted.confirm(db, siblingAccess, siblingReview.token, "event-4");
+    await tick(restarted, db);
     await tick(restarted, db);
     assert.deepEqual((await restarted.replay(db, otherAccess)).outputs, { receipt: "procedure-tools-v1:commerce:item-1" });
-    assert.equal(commerce.state.actions, 1);
+    assert.deepEqual((await restarted.replay(db, siblingAccess)).outputs, { receipt: "procedure-tools-v1:commerce:item-1" });
+    assert.equal(commerce.state.actions, 2);
     await restarted.deprecate(db, actor, second.id);
     assert.deepEqual(await restarted.discover(db, actor, "homes"), []);
     assert.deepEqual(await restarted.replay(db, access), replay);
@@ -255,7 +274,7 @@ test("filters tenant, policy and permissions and reauthorizes before executing q
     const owner = await setup(db);
     const other = await createWorkspaceActor("+2348017600002", "Other Workspace");
     const { registration, state } = adapter("homes");
-    const registry = createNeoProcedureRegistry([registration]);
+    const registry = createNeoProcedureRegistry({ current: [registration] });
     const version = await publish(registry, db, owner, definition("homes"));
     const request = { versionId: version.id, requestKey: "restricted", sessionId: "channel-session", inputs: { reference: "item-2" } };
 
@@ -273,7 +292,7 @@ test("filters tenant, policy and permissions and reauthorizes before executing q
     const administrator = await member("+2348017600004", "administrator");
     const current = adapter("homes", "procedure-tools-v2");
     current.registration.toolPermissions.finalize = "payment.manage";
-    const changedAuthority = createNeoProcedureRegistry([current.registration, registration]);
+    const changedAuthority = createNeoProcedureRegistry({ historical: [registration], current: [current.registration] });
     assert.deepEqual(await changedAuthority.discover(db, administrator.actor, "homes"), []);
     await assert.rejects(changedAuthority.start(db, administrator.actor, request), code("forbidden"));
     const run = await registry.start(db, administrator.actor, request);
@@ -314,6 +333,126 @@ test("filters tenant, policy and permissions and reauthorizes before executing q
       });
       const { member } = await acceptNeoWorkspaceInvitation(db, { actorUserId: user.id, token: invitation.token });
       return { memberId: member.id, actor: { workspaceId: owner.workspaceId, actorUserId: user.id } };
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("records worker refusals and terminal failures without committing effects", async (t) => {
+  const db = openTestDatabase();
+  try {
+    const actor = await setup(db);
+    for (const [mode, expected, attempts] of [
+      ["confirmation denied", "blocked", 1],
+      ["idempotency denied", "blocked", 1],
+      ["handler error", "failed", 1],
+      ["invalid result", "failed", 1],
+      ["foreign tenant result", "blocked", 1],
+      ["read blocked", "blocked", 1],
+      ["retry exhaustion", "failed", 2],
+    ] as const) {
+      await t.test(mode, async () => {
+        const { registration, state } = adapter("homes");
+        const registry = createNeoProcedureRegistry({ current: [registration] });
+        const procedure = definition("homes");
+        if (mode === "foreign tenant result") procedure.steps.finalize.evidence.tenant_id = "string";
+        const version = await publish(registry, db, actor, { ...procedure, key: mode.replaceAll(" ", "_") });
+        const sessionId = "channel-session";
+        const run = await registry.start(db, actor, { versionId: version.id, requestKey: mode, sessionId, inputs: { reference: "item" } });
+        const access = { ...actor, runId: run.runId, sessionId };
+
+        let confirmationId: string | undefined;
+        if (mode === "read blocked") {
+          let checks = 0;
+          registration.runtime.authorizationPolicies.read = () => ++checks === 1
+            ? { allowed: true }
+            : { allowed: false, code: "denied", message: "Access refused." };
+        } else {
+          assert.deepEqual((await tick(registry, db)).response, { status: "paused" });
+          await registry.resume(db, access, 1);
+          assert.deepEqual((await tick(registry, db)).response, { status: "review" });
+          const review = await registry.review(db, access);
+          await registry.confirm(db, access, review.token, mode);
+          confirmationId = (await db.queryOne<{ confirmation_id: string }>(
+            "SELECT confirmation_id FROM neo_procedure_runs WHERE id = $1", [run.runId]))!.confirmation_id;
+          assert.equal((await db.queryOne("SELECT status FROM platform_pending_confirmations WHERE id = $1", [confirmationId]))?.status, "executing");
+        }
+
+        const denial = () => ({ allowed: false, code: "denied", message: "Sensitive test detail." } as const);
+        if (mode === "confirmation denied") registration.runtime.confirmationPolicies.review = denial;
+        if (mode === "idempotency denied") registration.runtime.idempotencyPolicies.durable = denial;
+        if (mode === "retry exhaustion") {
+          state.fail = true;
+          await db.execute("UPDATE outbox_commands SET max_attempts = $1 WHERE aggregate_id = $2 AND status = 'pending'", [attempts, run.runId]);
+        }
+        const finalize = registration.handlers.finalize;
+        assert.equal(finalize.kind, "action");
+        const execute = finalize.execute;
+        finalize.execute = async (context) => {
+          const result = await execute(context);
+          if (mode === "handler error") throw new Error("Sensitive test detail.");
+          if (mode === "invalid result") return { receipt: 7 };
+          if (mode === "foreign tenant result") return { ...(result as object), tenant_id: "another-workspace" };
+          return result;
+        };
+
+        let outcome = await tick(registry, db);
+        if (mode === "retry exhaustion") {
+          assert.equal(outcome.status, "retry");
+          assert.equal((await registry.replay(db, access)).status, "queued");
+          assert.equal((await db.queryOne("SELECT status FROM platform_pending_confirmations WHERE id = $1", [confirmationId]))?.status, "executing");
+          outcome = await tick(registry, db, { now: outcome.nextAttemptAt });
+        }
+
+        const replay = await registry.replay(db, access);
+        assert.equal(replay.status, expected);
+        assert.equal(replay.checkpoint, confirmationId ? 1 : 0);
+        assert.equal(replay.outputs, null);
+        assert.equal(outcome.attempts, attempts);
+        assert.equal(outcome.status, expected === "failed" ? "dead_letter" : "completed");
+        assert.equal((await db.queryOne("SELECT confirmation_id FROM neo_procedure_runs WHERE id = $1", [run.runId]))?.confirmation_id, null);
+        if (confirmationId) {
+          assert.equal((await db.queryOne("SELECT status FROM platform_pending_confirmations WHERE id = $1", [confirmationId]))?.status, "invalidated");
+        }
+        assert.deepEqual(await db.query("SELECT * FROM procedure_test_effect"), []);
+        const events = await listNeoWorkspaceAuditEvents(db, { ...actor, limit: 100 });
+        assert.ok(events.some((event) => event.action === `neo.procedure.${expected}` && event.subjectId === run.runId));
+        assert.ok(!JSON.stringify(events).includes("Sensitive test detail."));
+        await assert.rejects(registry.resume(db, access, replay.checkpoint), { code: "wrong_state", message: new RegExp(expected) });
+        await assert.rejects(registry.review(db, access), { code: "wrong_state", message: new RegExp(expected) });
+      });
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("starts can share the worker workspace lock while duplicate requests converge", async () => {
+  const db = openTestDatabase();
+  try {
+    const actor = await setup(db);
+    const { registration } = adapter("homes");
+    const registry = createNeoProcedureRegistry({ current: [registration] });
+    const version = await publish(registry, db, actor, definition("homes"));
+    const request = { versionId: version.id, sessionId: "session", requestKey: "shared-start", inputs: { reference: "item" } };
+    const start = () => db.transaction(async (tx) => {
+      await tx.execute("SET LOCAL lock_timeout = '2s'");
+      return registry.start(tx, actor, request);
+    });
+    const schema = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!.schema;
+    const workerDb = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    try {
+      await workerDb.transaction(async (worker) => {
+        await worker.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [actor.workspaceId]);
+        const [first, second] = await Promise.allSettled([start(), start()]);
+        if (first.status === "rejected") throw first.reason;
+        if (second.status === "rejected") throw second.reason;
+        assert.equal(first.value.runId, second.value.runId);
+        assert.equal((await db.queryOne("SELECT count(*)::int AS count FROM outbox_commands WHERE aggregate_id = $1", [first.value.runId]))?.count, 1);
+      });
+    } finally {
+      await workerDb.close();
     }
   } finally {
     await db.close();
