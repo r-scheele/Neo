@@ -438,7 +438,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     category: "audit",
     privacySensitiveFields: [],
     retention: { kind: "legal_hold", note: "Retains plan, billing period and state for reconciliation." },
-    deletion: { method: "immutable_audit_minimize", note: "Retains scope and a command digest without payment credentials." },
+    deletion: { method: "immutable_audit_minimize", note: "Retains scope, command and review digests without payment credentials." },
     legalHold: "supported",
   },
   {

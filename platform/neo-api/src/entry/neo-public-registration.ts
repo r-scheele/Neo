@@ -235,6 +235,10 @@ export async function neoPublicRegistrationResponse(
           },
         });
       } catch (error) {
+        if (error instanceof NeoBillingEntitlementError) {
+          return renderPage(409, copy.ui("uploadUnavailable"),
+            `<p role="alert">${t("contactOrganiserToUpload")}</p>${returnLink(path)}`);
+        }
         if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") {
           return { ...uploadUnavailable(path), operationError: error };
         }

@@ -7,6 +7,7 @@ import { webResponseForRequest } from "../src/entry/web";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE } from "../src/neo-core/application-examples";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, createNeoWorkspaceRole } from "../src/neo-core/membership";
 import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 
@@ -79,9 +80,10 @@ test("seller application routes use the JSON planner transport and require an ex
     assert.equal(transport.mock.callCount(), 0);
     const now = Date.now();
     await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
-      VALUES ('planner-v1','planner',1,'Planner', '{"ai_units":50000}')`);
+      VALUES ('planner-v1','planner',1,'Planner', '{"ai_units":50000}'),
+             ('planner-v2','planner',2,'Limited planner', '{"ai_units":130}')`);
     const billing = createNeoWorkspaceBilling(db);
-    await billing.change({ workspaceId: workspace.id, actorUserId: owner.id, operationId: "test-plan", transition: {
+    await confirmTestBillingChange(billing, { workspaceId: workspace.id, actorUserId: owner.id, operationId: "test-plan", transition: {
       kind: "activate", planVersionId: "planner-v1",
       period: { startsAt: new Date(now - 60_000).toISOString(), endsAt: new Date(now + 60_000).toISOString() },
     } });
@@ -93,6 +95,13 @@ test("seller application routes use the JSON planner transport and require an ex
     assert.equal(result.preview.summary.maxRegistrations, 32);
     assert.equal(transport.mock.callCount(), 1);
     assert.equal(JSON.parse(String((await post("preview", { description }))?.body)).kind, "replay");
+    assert.equal((await billing.check(workspace.id, "ai_units")).used, 130);
+    await confirmTestBillingChange(billing, { workspaceId: workspace.id, actorUserId: owner.id, operationId: "test-quota",
+      transition: { kind: "change_plan", planVersionId: "planner-v2" } });
+    const denied = JSON.parse(String((await post("preview", { description: description + " Start next month." }))?.body));
+    assert.equal(denied.kind, "plan_limit");
+    assert.match(denied.message, /upgrade the workspace plan/);
+    assert.equal(transport.mock.callCount(), 1);
     assert.equal((await billing.check(workspace.id, "ai_units")).used, 130);
     assert.equal(await db.queryOne("SELECT id FROM neo_application_definitions"), undefined);
 
