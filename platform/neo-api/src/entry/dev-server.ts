@@ -955,7 +955,7 @@ function neoCoreHttpOperation(method: string | undefined, pathname: string): Neo
   if (parts[1] === "programmes" && (parts[3] === "create" || parts[3] === "definitions")) {
     return "application_definition";
   }
-  if (parts[1] === "reports" || parts[1] === "programmes" || (parts[0] === "workspace" && parts.length === 1)) {
+  if (parts[1] === "reports" || parts[1] === "programmes" || parts[1] === "reviews" || (parts[0] === "workspace" && parts.length === 1)) {
     return "application_review";
   }
   return undefined;

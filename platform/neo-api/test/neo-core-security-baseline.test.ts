@@ -30,6 +30,7 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
       { path: (id: string) => `/register/${id}/instance/draft/submission/upload`, method: "POST", rule: "neo-document-upload", max: 45, operation: "document_upload" },
       { path: (id: string) => `/workspace/documents/${id}/version`, method: "GET", rule: "neo-document-download", max: 30, operation: "document_download" },
       { path: (id: string) => `/seller/programmes/${id}/instance/review`, method: "GET", rule: "neo-application-review", max: 120, operation: "application_review" },
+      { path: (id: string) => `/workspace/reviews/${id}/instance/task/confirm`, method: "POST", rule: "neo-application-review", max: 120, operation: "application_review" },
       { path: (id: string) => `/register/${id}/instance/draft/submission?status=${marker}`, method: "GET", rule: "registration", max: 60, operation: "submission_status" },
     ];
     for (const { path, method, rule, max, operation } of routes) {
@@ -38,8 +39,8 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
       assert.match(first.headers.get("x-request-id")!, /^req_[0-9a-f-]{36}$/);
       await first.arrayBuffer();
       assert.equal((await db.execute(
-        "UPDATE rate_limit_buckets SET request_count = $1, reset_at = $2 WHERE split_part(bucket_key, ':', 1) = $3",
-        [max, new Date(Date.now() + 60_000).toISOString(), rule],
+        "UPDATE rate_limit_buckets SET request_count = $1, reset_at = $2 WHERE split_part(bucket_key, ':', 1) = $3 AND split_part(bucket_key, ':', 3) = $4",
+        [max, new Date(Date.now() + 60_000).toISOString(), rule, method],
       )).changes, 1);
       const blocked = await request(path("another-workspace"), method);
       assert.equal(blocked.status, 429);
@@ -79,7 +80,7 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
     const failed = await request(routes[0]!.path(marker), "POST");
     assert.equal(failed.status, 500);
     assert.deepEqual(await failed.json(), { ok: false, error: "Request failed." });
-    assert.equal(events.length, 10);
+    assert.equal(events.length, routes.length * 2 + 2);
     for (const event of events) {
       assert.equal(event.event, "neo_core.operation");
       assert.equal(event.level, Number(event.status) >= 500 ? "error" : event.status === 429 ? "warn" : "info");
