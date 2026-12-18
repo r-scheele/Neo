@@ -10,7 +10,7 @@ import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "../neo-cor
 import { NeoWorkflowError } from "../neo-core/workflow-store";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
-import { createOpenAiJsonPlannerTransport } from "../shared/whatsapp-provider";
+import { createNeoJsonPlannerTransportFromEnv } from "../shared/whatsapp-provider";
 import { escapeHtml, neoApplicationDefinitionHref, programmeHtmlResponse } from "./neo-programme-pages";
 import type { WebResponse } from "./web";
 
@@ -45,10 +45,8 @@ The example below shows the compiler's definition shape. Do not copy its terms, 
 ${JSON.stringify(NEO_FOOTBALL_COMPETITION_EXAMPLE)}`;
 
 function createPlanner(env: RuntimeEnv): NeoApplicationCreationPlanner {
-  const transport = createOpenAiJsonPlannerTransport({
-    apiKey: env.OPENAI_API_KEY ?? env.AI_DRAFT_API_KEY ?? env.DEEPSEEK_API_KEY ?? "",
-    model: env.AI_DRAFT_MODEL, baseUrl: env.AI_DRAFT_BASE_URL, maximumAttempts: 1,
-  });
+  const transport = createNeoJsonPlannerTransportFromEnv(env);
+  if (!transport) throw new Error("OpenAI API key is required.");
   return {
     name: "openai",
     async execute(turn) {

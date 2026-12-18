@@ -96,7 +96,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
-  const selectInsightHighlights = createNeoInsightSelectorFromEnv(env);
+  const selectInsightHighlights = createNeoInsightSelectorFromEnv(env, observability.log);
   const inspectNeoDocument = input.inspectNeoDocument ?? configuredDocumentScanner(env.NEO_DOCUMENT_SCANNER_PATH);
   const rawUploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
   const identityProvider = input.identityProvider ?? createIdentityProviderFromEnv(env);

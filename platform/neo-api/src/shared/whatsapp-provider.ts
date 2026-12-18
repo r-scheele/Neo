@@ -187,6 +187,20 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
   };
 }
 
+export class OpenAiJsonPlannerError extends Error {
+  constructor(readonly reason: "http_error" | "invalid_output", message: string) {
+    super(message);
+  }
+}
+
+export function createNeoJsonPlannerTransportFromEnv(env: RuntimeEnv, requestTimeoutMs?: number) {
+  const apiKey = env.OPENAI_API_KEY ?? env.AI_DRAFT_API_KEY ?? env.DEEPSEEK_API_KEY;
+  if (!apiKey) return undefined;
+  return createOpenAiJsonPlannerTransport({
+    apiKey, model: env.AI_DRAFT_MODEL, baseUrl: env.AI_DRAFT_BASE_URL, maximumAttempts: 1, requestTimeoutMs,
+  });
+}
+
 export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlannerConfig) {
   const apiKey = required(config.apiKey, "OpenAI API key");
   const model = optional(config.model) ?? DEFAULT_OPENAI_CONVERSATION_MODEL;
@@ -215,7 +229,12 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
       const payload = await responseJsonOrText(response);
 
       if (response.ok) {
-        const proposedOutput = parseJsonObject(openAiOutputText(payload), "OpenAI conversation planner output");
+        let proposedOutput: Record<string, unknown>;
+        try {
+          proposedOutput = parseJsonObject(openAiOutputText(payload), "OpenAI conversation planner output");
+        } catch (error) {
+          throw new OpenAiJsonPlannerError("invalid_output", (error as Error).message);
+        }
         const providerResponseId = stringValue(recordValue(payload)?.id);
         const providerUsage = openAiPlannerUsage(payload);
         return { proposedOutput, providerResponseId, providerUsage };
@@ -225,7 +244,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
         await waitFor(openAiRetryDelayMs(response, payload, attempt));
         continue;
       }
-      throw new Error(`OpenAI conversation planner failed with HTTP ${response.status}: ${openAiErrorMessage(payload)}`);
+      throw new OpenAiJsonPlannerError("http_error", `OpenAI conversation planner failed with HTTP ${response.status}: ${openAiErrorMessage(payload)}`);
     }
 
     throw new Error("OpenAI conversation planner exhausted its retry policy.");

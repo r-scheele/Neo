@@ -17,6 +17,7 @@ import { createProgrammeInstance } from "../src/neo-core/programme-runtime";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import type { RuntimeEnv } from "../src/shared/env";
+import { createObservability } from "../src/shared/observability";
 
 const JAN = "2026-01-01T00:00:00.000Z";
 const FEB = "2026-02-01T00:00:00.000Z";
@@ -390,9 +391,62 @@ test("refuses insufficient or unauthorized selections before the selector and ch
   const json = await webResponseForRequest(db, env, "GET", `${scoped}&format=json`, undefined, webRequest);
   assert.equal(json?.status, 200);
   assert.equal(JSON.parse(String(json.body)).explanation.method, "ai_selected");
-  assert.equal(selectorCalls, 2);
+  assert.equal(selectorCalls, 1);
   assert.equal((await webResponseForRequest(db, env, "GET", scoped.replace("2026-02", "2099-02"), undefined, webRequest))?.status, 400);
-  assert.equal(selectorCalls, 2);
+  assert.equal(selectorCalls, 1);
+});
+
+test("reuses a selection only for the same workspace and unchanged facts, including concurrent reads", async (t) => {
+  const actor = await owner("+2348016500111");
+  const otherActor = await owner("+2348016500112");
+  const league = await programme(actor, "cache-insights", "Same League");
+  const otherLeague = await programme(otherActor, "cache-insights", "Same League");
+  await application(actor, league.id, "changes_requested", FEB);
+  await application(otherActor, otherLeague.id, "changes_requested", FEB);
+  let calls = 0;
+  let release!: () => void;
+  const providerPending = new Promise<void>((resolve) => { release = resolve; });
+  let markBothFactsRead!: () => void;
+  const bothFactsRead = new Promise<void>((resolve) => { markBothFactsRead = resolve; });
+  let reads = 0;
+  const transaction = db.transaction.bind(db);
+  t.mock.method(db, "transaction", async (operation: Parameters<AppDatabase["transaction"]>[0]) => {
+    const result = await transaction(operation);
+    if (++reads === 2) markBothFactsRead();
+    return result;
+  });
+  const selectHighlights: NeoInsightSelector = async () => {
+    calls++;
+    await providerPending;
+    return ["F1"];
+  };
+  const options = { now: NOW, selectHighlights };
+  const input = request([league.id], ["completion"]);
+  const firstRead = readNeoProgrammeInsights(db, actor, input, options);
+  const secondRead = readNeoProgrammeInsights(db, actor, input, options);
+  await bothFactsRead;
+  // Let both requests reach the selector while the first provider call is still pending.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  release();
+  const [first, second] = await Promise.all([firstRead, secondRead]);
+  assert.equal(first.explanation.method, "ai_selected");
+  assert.deepEqual(second.explanation, first.explanation);
+  assert.equal(calls, 1);
+
+  const replay = await readNeoProgrammeInsights(db, actor, input, options);
+  assert.deepEqual(replay.explanation, first.explanation);
+  assert.equal(calls, 1);
+  const other = await readNeoProgrammeInsights(db, otherActor, request([otherLeague.id], ["completion"]), options);
+  const factContent = (facts: typeof first.facts) => facts.map(({ instanceId: _instanceId, ...fact }) => fact);
+  assert.deepEqual(factContent(other.facts), factContent(first.facts));
+  assert.equal(other.explanation.method, "ai_selected");
+  assert.equal(calls, 2);
+
+  await application(actor, league.id, "changes_requested", FEB);
+  const changed = await readNeoProgrammeInsights(db, actor, input, options);
+  assert.notDeepEqual(changed.facts, first.facts);
+  assert.equal(changed.explanation.method, "ai_selected");
+  assert.equal(calls, 3);
 });
 
 test("standard HTTP server selects only recorded insight references and falls back without a planner or on invented output", async (t) => {
@@ -409,8 +463,13 @@ test("standard HTTP server selects only recorded insight references and falls ba
   const cookie = homesMobileSessionCookie(session.token).split(";")[0]!;
   const endpoint = `/workspace/reports/${actor.workspaceId}?view=insights&format=json&from=2026-01&through=2026-02&metric=completion`;
 
+  const events: Record<string, unknown>[] = [];
+  const observability = createObservability({ write: (line) => {
+    const { timestamp, ...event } = JSON.parse(line);
+    if (event.event === "insight_planner.fallback") events.push(event);
+  } });
   async function start(subtest: TestContext, overrides: Partial<RuntimeEnv> = {}) {
-    const server = createAppServer({ db, env: { ...env, PROCESS_ROLE: "web", ...overrides } });
+    const server = createAppServer({ db, observability, env: { ...env, PROCESS_ROLE: "web", ...overrides } });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     subtest.after(() => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
@@ -436,11 +495,12 @@ test("standard HTTP server selects only recorded insight references and falls ba
     });
   }
 
-  await t.test("mock Responses transport verifies its inputs, refusals and invalid output", async (subtest) => {
+  await t.test("mock Responses transport verifies its inputs, refusals and redacted fallbacks", async (subtest) => {
     const localFetch = globalThis.fetch;
     const providerUrl = "https://planner.example.test/responses";
-    let output: unknown = { highlightIds: ["F2"] };
-    let hang = false;
+    const reply = (output: unknown) => Response.json({ output_text: JSON.stringify(output) });
+    let providerResponse = (_signal: AbortSignal) => reply({ highlightIds: ["F2"] });
+    const providerDetails = "private-provider-error mock-insights-key";
     let aborted = false;
     const planner = subtest.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       assert.equal(url, providerUrl);
@@ -448,17 +508,8 @@ test("standard HTTP server selects only recorded insight references and falls ba
       assert.ok(signal);
       const payload = JSON.parse(String(init?.body));
       assert.equal(payload.model, "test-insight-model");
-      assert.deepEqual(JSON.parse(payload.input[1].content), [
-        { id: "F1", kind: "stale_drafts", confidence: "review_signal", sourceCount: 2 },
-        { id: "F2", kind: "changes_requested", confidence: "recorded", sourceCount: 2 },
-      ]);
-      if (hang) {
-        return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => {
-          aborted = true;
-          reject(signal.reason);
-        }, { once: true }));
-      }
-      return Response.json({ output_text: JSON.stringify(output) });
+      assert.doesNotMatch(String(init?.body), new RegExp(`Startup League|${SECRET}|${actor.workspaceId}|${league.id}`));
+      return providerResponse(signal);
     });
     const url = await start(subtest, {
       MOCK_AI_PROVIDER: false, OPENAI_API_KEY: "mock-insights-key", AI_DRAFT_BASE_URL: "https://planner.example.test",
@@ -479,19 +530,48 @@ test("standard HTTP server selects only recorded insight references and falls ba
     const valid = await localFetch(allowed, { headers: { cookie } });
     assert.equal(valid.status, 200);
     assert.deepEqual(JSON.parse(await valid.text()).explanation, { status: "grounded", method: "ai_selected", highlights: ["F2"] });
-    for (const invalidOutput of [{ highlightIds: ["F99"] }, { highlightIds: ["F2"], story: "Invented insight" }]) {
-      output = invalidOutput;
+    const providerBody = JSON.parse(String(planner.mock.calls[0].arguments[1]?.body));
+    assert.deepEqual(JSON.parse(providerBody.input[1].content), [
+      { id: "F1", kind: "stale_drafts", confidence: "review_signal", sourceCount: 2 },
+      { id: "F2", kind: "changes_requested", confidence: "recorded", sourceCount: 2 },
+    ]);
+    assert.equal(JSON.parse(await (await localFetch(allowed, { headers: { cookie } })).text()).explanation.method, "ai_selected");
+    assert.equal(planner.mock.callCount(), 1);
+    const cases: [string, (signal: AbortSignal) => Response][] = [
+      ["invalid_output", () => reply({ highlightIds: ["F99"] })],
+      ["invalid_output", () => reply({ highlightIds: ["F2"], story: "Invented insight" })],
+      ["http_error", () => Response.json({ error: { message: providerDetails } }, { status: 500 })],
+      ["http_error", () => Response.json({ error: { message: providerDetails } }, { status: 429 })],
+      ["invalid_output", () => Response.json({ output_text: `invalid JSON ${providerDetails}` })],
+      ["invalid_output", () => Response.json({ output_text: "" })],
+      ["network", () => { throw new TypeError(providerDetails); }],
+      ["timeout", (signal) => new Response(new ReadableStream({
+        start(controller) {
+          // The transport has received headers, so only the selector deadline can cancel the body.
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            controller.error(signal.reason);
+          }, { once: true });
+        },
+      }))],
+    ];
+    for (const [reason, response] of cases) {
+      await application(actor, league.id, "draft", JAN);
+      providerResponse = response;
+      const callsBefore = planner.mock.callCount();
+      const eventsBefore = events.length;
       const fallback = await localFetch(allowed, { headers: { cookie } });
       assert.equal(fallback.status, 200);
       const text = await fallback.text();
-      assert.doesNotMatch(text, /F99|Invented insight/);
+      assert.doesNotMatch(text, /F99|Invented insight|private-provider-error|mock-insights-key/);
       assert.deepEqual(JSON.parse(text).explanation, { status: "grounded", method: "recorded_facts", highlights: ["F1", "F2"] });
+      assert.equal(planner.mock.callCount(), callsBefore + 1);
+      assert.deepEqual(events.slice(eventsBefore), [{ event: "insight_planner.fallback", level: "warn", reason }]);
     }
-    hang = true;
-    const timedOut = await localFetch(allowed, { headers: { cookie } });
-    assert.equal(timedOut.status, 200);
-    assert.equal(JSON.parse(await timedOut.text()).explanation.method, "recorded_facts");
     assert.equal(aborted, true);
-    assert.equal(planner.mock.callCount(), 4);
+    const callsBefore = planner.mock.callCount();
+    const fallbackReplay = await localFetch(allowed, { headers: { cookie } });
+    assert.equal(JSON.parse(await fallbackReplay.text()).explanation.method, "recorded_facts");
+    assert.equal(planner.mock.callCount(), callsBefore);
   });
 });
