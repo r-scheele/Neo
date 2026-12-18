@@ -30,8 +30,9 @@ their existing behavior for messages, storage, seats and automation. Those paths
 enforce plan limits before a subscription exists. Application planning can still use its
 deterministic path, while model calls require an active subscription and an AI allowance.
 
-The storage quota covers Neo Core workspace artifacts. Homes listing media, profile photos,
-derived media and inspection evidence belong to Homes participants, listings or bookings.
+The storage quota covers uploaded registration document bytes and saved generated HTML.
+Homes listing media, profile photos, derived media and inspection evidence belong to Homes
+participants, listings or bookings.
 Commerce payment receipts, dispute evidence and seller product images belong to Commerce
 users, orders or catalogues. A channel tenant ID alone does not make these files workspace
 assets. These product uploads remain outside this quota.

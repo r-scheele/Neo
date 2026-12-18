@@ -87,27 +87,33 @@ test("sandbox subscription changes and metering share the workspace boundary and
     await db.execute(
       `INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits, amount_minor_units, currency) VALUES
        ('demo-v1','demo',1,'Demo plan','{"messages":2,"storage_bytes":5,"team_seats":1}',NULL,NULL),
-       ('demo-v2','demo',2,'Expanded plan','{"messages":4,"storage_bytes":10,"team_seats":3}',120000,'NGN')`,
+       ('demo-v2','demo',2,'Expanded plan','{"messages":4,"storage_bytes":10,"team_seats":7}',120000,'NGN')`,
     );
     assert.deepEqual(await billing.check(workspace.id, "messages"), { allowed: false, reason: "inactive_subscription", used: 0, limit: 0 });
     const trial = { kind: "start_trial", planVersionId: "demo-v1", period, trialEndsAt: "2030-01-03T00:00:00.000Z" } as const;
     const trialRequest = { ...ownerContext, operationId: "begin-trial", transition: trial };
     await assert.rejects(confirmTestBillingChange(billing, { ...trialRequest, actorUserId: other.id }), { code: "forbidden" });
-    const reviewer = await createUser(db, { phoneNumber: "+2348016600003", name: "Reviewer", roles: ["buyer"] });
-    const reviewerInvite = await createNeoWorkspaceInvitation(db, {
-      ...ownerContext, invitedPhoneNumber: reviewer.phoneNumber, roleKey: "reviewer",
-      now: current.toISOString(), expiresAt: trial.trialEndsAt,
-    });
-    await acceptNeoWorkspaceInvitation(db, { actorUserId: reviewer.id, token: reviewerInvite.token, now: current.toISOString() });
+    const deniedActors = new Map([["non-member", other.id]]);
+    const deniedRoles = ["reviewer", "finance", "branch_manager", "coordinator", "customer"];
+    for (const [index, roleKey] of deniedRoles.entries()) {
+      const user = await createUser(db, { phoneNumber: `+234801660000${index + 3}`, name: roleKey, roles: ["buyer"] });
+      const invite = await createNeoWorkspaceInvitation(db, {
+        ...ownerContext, invitedPhoneNumber: user.phoneNumber, roleKey,
+        now: current.toISOString(), expiresAt: trial.trialEndsAt,
+      });
+      await acceptNeoWorkspaceInvitation(db, { actorUserId: user.id, token: invite.token, now: current.toISOString() });
+      deniedActors.set(roleKey, user.id);
+    }
     await assert.rejects(billing.change({ ...trialRequest, expectedDigest: "" }), { code: "confirmation_required" });
     const reviewedTrial = await billing.previewChange(trialRequest);
     assert.equal(reviewedTrial.plan.display_name, "Demo plan");
     assert.equal(reviewedTrial.plan.amount_minor_units, null);
-    for (const actorUserId of [reviewer.id, other.id]) {
-      await assert.rejects(billing.previewChange({ ...trialRequest, actorUserId }), { code: "forbidden" });
-      await assert.rejects(billing.change({ ...trialRequest, actorUserId, expectedDigest: reviewedTrial.expectedDigest }), { code: "forbidden" });
-      await assert.rejects(billing.readStatement(workspace.id, actorUserId), { code: "forbidden" });
-      await assert.rejects(billing.renderStatement(workspace.id, actorUserId), { code: "forbidden" });
+    for (const [role, actorUserId] of deniedActors) {
+      await assert.rejects(billing.previewChange({ ...trialRequest, actorUserId }), { code: "forbidden" }, `${role} cannot preview billing changes`);
+      await assert.rejects(billing.change({ ...trialRequest, actorUserId, expectedDigest: reviewedTrial.expectedDigest }),
+        { code: "forbidden" }, `${role} cannot confirm billing changes`);
+      await assert.rejects(billing.readStatement(workspace.id, actorUserId), { code: "forbidden" }, `${role} cannot read billing statements`);
+      await assert.rejects(billing.renderStatement(workspace.id, actorUserId), { code: "forbidden" }, `${role} cannot render billing statements`);
     }
     assert.equal(await billing.readStatement(workspace.id, owner.id), undefined);
     await assert.rejects(billing.change({
