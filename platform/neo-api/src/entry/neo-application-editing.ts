@@ -1,4 +1,3 @@
-import { sellerSessionContext } from "../commerce/seller-auth";
 import { NeoApplicationCreationError } from "../neo-core/application-creation";
 import { NeoApplicationDefinitionError } from "../neo-core/application-definition";
 import { NeoApplicationEditError } from "../neo-core/application-edit-request";
@@ -11,11 +10,12 @@ import { NeoWorkflowError } from "../neo-core/workflow-store";
 import type { AppDatabase } from "../shared/db";
 import { escapeHtml as escape, neoApplicationDefinitionHref, programmeHtmlResponse, webText, type NeoWebCopy } from "./neo-programme-pages";
 import { workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
+import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 export async function neoApplicationEditingResponse(db: AppDatabase, secret: string | undefined, input: {
   workspaceId: string; definitionId: string; method: "GET" | "POST"; step?: string; versionId?: string;
-  report: boolean; copyConfig?: string; offset?: string; body: string; cookie?: string; contentType?: string;
+  report: boolean; copyConfig?: string; offset?: string; body: string; resolveSession: NeoProgrammeSessionResolver; contentType?: string;
 }): Promise<WebResponse> {
   const definitionHref = neoApplicationDefinitionHref(input.workspaceId, input.definitionId);
   const base = `${definitionHref}/edit`;
@@ -27,10 +27,10 @@ export async function neoApplicationEditingResponse(db: AppDatabase, secret: str
   const errorReply = (status: number, message: string) => html
     ? programmeHtmlResponse(status, `<h1>${escape(message)}</h1><p><a href="${status === 401 ? "/seller" : backHref}">${status === 401 ? "Sign in" : backLabel}</a></p>`, "Application editing")
     : json(status, { message });
-  const session = secret ? await sellerSessionContext(db, input.cookie, secret) : undefined;
+  const session = secret ? await input.resolveSession(true) : undefined;
   if (!session || !secret) return errorReply(401, input.report ? "Sign in to view incomplete payments." : "Sign in to edit an application.");
   const actor = {
-    workspaceId: input.workspaceId, definitionId: input.definitionId, actorUserId: session.user.id, sessionId: session.session.id,
+    ...session, workspaceId: input.workspaceId, definitionId: input.definitionId,
   };
   const loadCopy = async () => workspaceWebCopy(input.copyConfig, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
   try {

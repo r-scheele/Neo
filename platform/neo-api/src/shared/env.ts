@@ -82,6 +82,7 @@ export type RuntimeEnv = {
   PAYOUT_PROVIDER?: string;
   LOGISTICS_PROVIDER?: string;
   AUTH_SESSION_SECRET?: string;
+  TRUSTED_PROXY_HOPS?: number;
   AUTH_OTP_PEPPER?: string;
   META_APP_ID?: string;
   META_APP_SECRET?: string;
@@ -315,6 +316,11 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const paymentDeliveryMode = readEnum(source.PAYMENT_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "PAYMENT_DELIVERY_MODE", issues);
   const logisticsDeliveryMode = readEnum(source.LOGISTICS_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "LOGISTICS_DELIVERY_MODE", issues);
   const databaseUrl = blankToUndefined(source.DATABASE_URL) ?? blankToUndefined(source.POSTGRES_DATABASE_URL);
+  const proxyHops = blankToUndefined(source.TRUSTED_PROXY_HOPS);
+  const trustedProxyHops = proxyHops === undefined ? 0 : Number(proxyHops);
+  if (proxyHops !== undefined && (!/^\d+$/.test(proxyHops) || !Number.isSafeInteger(trustedProxyHops))) {
+    issues.push("TRUSTED_PROXY_HOPS must be a non-negative integer.");
+  }
   const optionalStrings = readOptionalStrings(source);
   if (optionalStrings.META_WHATSAPP_FLOW_PRIVATE_KEY) {
     optionalStrings.META_WHATSAPP_FLOW_PRIVATE_KEY = readFlowPrivateKey(optionalStrings.META_WHATSAPP_FLOW_PRIVATE_KEY, issues);
@@ -333,6 +339,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     API_URL: optionalUrls.API_URL ?? appUrl,
     DOCS_URL: optionalUrls.DOCS_URL ?? appUrl,
     DATABASE_URL: databaseUrl,
+    TRUSTED_PROXY_HOPS: trustedProxyHops,
     RUN_LIVE_INTEGRATION_TESTS: runLiveIntegrationTests,
     AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
@@ -383,8 +390,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     issues.push("DATABASE_URL must use postgres:// or postgresql://; SQLite is accepted only by the historical migration-source importer.");
   }
 
-  if (appEnv === "production" && !env.AUTH_SESSION_SECRET) {
-    issues.push("AUTH_SESSION_SECRET is required when APP_ENV=production.");
+  if (appEnv === "production" && (env.AUTH_SESSION_SECRET?.length ?? 0) < 32) {
+    issues.push("AUTH_SESSION_SECRET must be at least 32 characters when APP_ENV=production.");
   }
 
   if (env.META_WHATSAPP_ADDRESS_FLOW_ID && !env.AUTH_SESSION_SECRET) {

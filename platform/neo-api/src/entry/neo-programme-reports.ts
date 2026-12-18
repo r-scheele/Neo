@@ -7,7 +7,7 @@ import { exportNeoProgrammeReport, neoReportTable, summarizeNeoReport, type NeoR
 import { cancelNeoMonthlyReport, listNeoReportDeliveries, readNeoReportDelivery, scheduleNeoMonthlyReport } from "../neo-core/programme-report-schedules";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
-import { neoProgrammeFormProof, readNeoProgrammeForm, resolveNeoProgrammeSession } from "./neo-programme-session";
+import { neoProgrammeFormProof, readNeoProgrammeForm, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { englishFallbackAttributes, escapeHtml, renderNeoCopyNotice, webText, type NeoWebCopy } from "./neo-programme-pages";
 import { maskNeoWebCsrf } from "./neo-web-csrf";
 import { workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
@@ -26,12 +26,12 @@ const headers = {
 
 export async function neoProgrammeReportResponse(
   db: AppDatabase, method: string, parts: string[], search: URLSearchParams,
-  request: { cookie?: string; secret?: string; body?: string; contentType?: string; pdf?: NeoReportPdfRenderer; selectInsightHighlights?: NeoInsightSelector; copyConfig?: string },
+  request: { resolveSession: NeoProgrammeSessionResolver; secret?: string; body?: string; contentType?: string; pdf?: NeoReportPdfRenderer; selectInsightHighlights?: NeoInsightSelector; copyConfig?: string },
 ): Promise<WebResponse> {
   const workspaceId = parts[2];
   if (!workspaceId || !/^[A-Za-z0-9_-]{1,200}$/.test(workspaceId)) return failure(404);
   const seller = parts[0] === "seller";
-  const session = await resolveNeoProgrammeSession(db, seller, request.cookie, request.secret);
+  const session = await request.resolveSession(seller);
   if (!session) return failure(401, "Sign in to view programme reports.");
   const path = `/${seller ? "seller" : "workspace"}/reports/${encodeURIComponent(workspaceId)}`;
   const csrf = request.secret ? neoProgrammeFormProof(request.secret, ["neo-report", workspaceId, session.sessionId]) : undefined;
@@ -115,7 +115,10 @@ export async function neoProgrammeReportResponse(
         <p>${t("Receive each completed month in Scheduled reports starting with this month.")}</p><button>${t("Schedule monthly report")}</button></form>` : ""}`, copy);
   } catch (error) {
     if (error instanceof NeoTenantIsolationError || (error instanceof NeoReportError && error.code === "not_found")) return failure(404);
-    if (error instanceof NeoReportError) return failure(error.code === "format_unavailable" ? 501 : 400, error.message);
+    if (error instanceof NeoReportError) {
+      if (error.code === "format_unavailable") return { ...failure(501, error.message), operationError: error };
+      return failure(400, error.message);
+    }
     throw error;
   }
 }

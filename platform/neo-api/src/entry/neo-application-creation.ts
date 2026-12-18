@@ -1,4 +1,3 @@
-import { sellerSessionContext } from "../commerce/seller-auth";
 import { NEO_APPLICATION_DEFINITION_CONTRACT_VERSION, NEO_APPLICATION_DEFINITION_LIMITS } from "../neo-core/application-definition";
 import {
   confirmNeoApplicationCreation, NEO_APPLICATION_PLANNER_STATUS, NeoApplicationCreationError,
@@ -15,6 +14,7 @@ import type { RuntimeEnv } from "../shared/env";
 import { createOpenAiJsonPlannerTransport } from "../shared/whatsapp-provider";
 import { escapeHtml, neoApplicationDefinitionHref, programmeHtmlResponse, webText, type NeoWebCopy } from "./neo-programme-pages";
 import { workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
+import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 const APPLICATION_CREATION_BODY_BYTES = NEO_APPLICATION_DEFINITION_LIMITS.maxBytes + 4_096;
@@ -84,7 +84,7 @@ function createPlanner(db: AppDatabase, env: RuntimeEnv, actor: NeoApplicationPr
 
 export async function neoApplicationCreationResponse(
   db: AppDatabase, env: RuntimeEnv, input: {
-    workspaceId: string; method: "GET" | "POST"; step?: string; body: string; cookie?: string; contentType?: string;
+    workspaceId: string; method: "GET" | "POST"; step?: string; body: string; resolveSession: NeoProgrammeSessionResolver; contentType?: string;
   }, planner?: NeoApplicationCreationPlanner,
 ): Promise<WebResponse> {
   const contentType = input.contentType?.split(";")[0]?.trim().toLowerCase();
@@ -96,9 +96,9 @@ export async function neoApplicationCreationResponse(
     : reply(status, { message });
   const base = `/seller/programmes/${encodeURIComponent(input.workspaceId)}/create`;
   const secret = env.AUTH_SESSION_SECRET;
-  const session = secret ? await sellerSessionContext(db, input.cookie, secret) : undefined;
+  const session = secret ? await input.resolveSession(true) : undefined;
   if (!session || !secret) return errorReply(401, "Sign in to create an application.");
-  const actor = { actorUserId: session.user.id, sessionId: session.session.id, workspaceId: input.workspaceId };
+  const actor = { ...session, workspaceId: input.workspaceId };
   const loadCopy = async () => workspaceWebCopy(env.NEO_PUBLIC_REGISTRATION_COPY, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
   try {
     if (input.method === "GET" && !input.step) {

@@ -5,7 +5,7 @@ import { NeoWorkflowError } from "../neo-core/workflow-store";
 import type { AppDatabase } from "../shared/db";
 import { PlatformDomainConfirmationError } from "../shared/platform/domain-confirmation";
 import { englishFallbackAttributes, escapeHtml, neoProgrammeReviewsHref, programmeHtmlResponse, webText, type NeoWebCopy } from "./neo-programme-pages";
-import { neoProgrammeFormProof, readNeoProgrammeForm, resolveNeoProgrammeSession } from "./neo-programme-session";
+import { neoProgrammeFormProof, readNeoProgrammeForm, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { readNeoWorkspaceLocale, workspaceWebCopy } from "./neo-public-registration-copy";
 import { maskNeoWebCsrf } from "./neo-web-csrf";
 import type { WebResponse } from "./web";
@@ -20,7 +20,7 @@ const FRESH_PREVIEW = "This preview is no longer valid. Open a fresh preview.";
 type Decision = keyof typeof DECISIONS;
 type Engine = ReturnType<typeof createNeoWorkflowEngine>;
 type Reviewer = { userId: string; sessionId: string };
-type ReviewRequest = { cookie?: string; secret?: string; body?: string; contentType?: string; copyConfig?: string };
+type ReviewRequest = { resolveSession: NeoProgrammeSessionResolver; secret?: string; body?: string; contentType?: string; copyConfig?: string };
 
 /**
  * Organiser review pages: queue, approval card, decision preview and confirmation.
@@ -37,7 +37,7 @@ export async function neoProgrammeReviewResponse(
     || (step !== undefined && step !== "preview" && step !== "confirm")) return unavailable();
   if (!request.secret) return reviewMessage(503, "Reviews are unavailable until the server session secret is configured");
   const seller = area === "seller";
-  const session = await resolveNeoProgrammeSession(db, seller, request.cookie, request.secret);
+  const session = await request.resolveSession(seller);
   if (!session) return reviewMessage(401, "Sign in to review applications");
   const reviewer = { userId: session.actorUserId, sessionId: session.sessionId };
   const queuePath = neoProgrammeReviewsHref(seller ? "seller" : "workspace", workspaceId, instanceId);

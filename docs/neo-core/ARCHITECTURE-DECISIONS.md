@@ -254,6 +254,11 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
   versioned code registry classifies every new `neo_*` table with category, sensitive
   fields, retention, deletion method and legal-hold support, enforced by a migration
   coverage ratchet test.
+- Workspace change history also requires ownership. It pages through 50 events at a
+  time and shows only approved permission, application publication and retirement,
+  and public access grant details. Application scopes resolve to keys within the
+  workspace. Member and actor labels use roles and short references without contact
+  details. Public grant credentials and free-text labels stay out of the view.
 - **Consequences:** PII must stay out of audit metadata because historical events are
   immutable; privacy erasure/pseudonymization for new tables is declared in the registry
   and completed with #105. Legacy `audit_logs` remain during transition; future

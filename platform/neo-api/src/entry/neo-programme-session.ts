@@ -5,9 +5,12 @@ import { HOMES_MOBILE_SESSION_COOKIE, resolveHomesMobileSession } from "../homes
 import type { AppDatabase } from "../shared/db";
 import { verifyNeoWebCsrf } from "./neo-web-csrf";
 
+export type NeoProgrammeSession = { actorUserId: string; sessionId: string };
+export type NeoProgrammeSessionResolver = (seller: boolean) => Promise<NeoProgrammeSession | undefined>;
+
 export async function resolveNeoProgrammeSession(
   db: AppDatabase, seller: boolean, cookie: string | undefined, secret: string | undefined,
-) {
+): Promise<NeoProgrammeSession | undefined> {
   if (seller) {
     const context = await sellerSessionContext(db, cookie, secret);
     return context && { actorUserId: context.user.id, sessionId: context.session.id };
