@@ -24,6 +24,7 @@ import {
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, createNeoWorkspaceRole } from "../src/neo-core/membership";
 import { issueNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { buildNeoScheduledOutboxHandler } from "../src/neo-core/scheduled-actions";
+import { trainingAcademyTemplateDefinition } from "../src/neo-core/training-academy";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { createNeoWorkflowEngine } from "../src/neo-core/workflow-engine";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
@@ -50,28 +51,12 @@ test("academy enrolment, verified tuition, reminders and student ID survive proc
     const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Training Academy", environment: "test" });
     const actor = { workspaceId: workspace.id, actorUserId: owner.id };
     const { workspaceId, actorUserId } = actor;
-    const definition = structuredClone(NEO_TRAINING_ACADEMY_EXAMPLE);
-    const record = definition.records[0]!;
-    const form = definition.forms[0]!;
-    const documentFields = ["school_letter", "photograph"];
-    record.fields.push(
-      { key: "school_letter", label: "Qualification evidence", type: "file_upload", required: true, allowedMimeTypes: ["application/pdf"] },
-      { key: "photograph", label: "Photograph", type: "file_upload", required: true, allowedMimeTypes: ["image/png"] },
-      { key: "qualification", label: "Highest qualification", type: "text", required: true },
-      { key: "learning_schedule", label: "Preferred schedule", type: "select", required: true,
-        options: [{ value: "weekday", label: "Weekdays" }, { value: "weekend", label: "Weekends" }] },
-    );
-    form.sections[0]!.fields.push(...documentFields, "qualification", "learning_schedule");
-    definition.workflow.approvals = [{
-      recordKey: record.key, requiredReviewedDocumentFields: documentFields, requiresVerifiedPayment: true,
-      steps: [{ key: "admissions_review", label: "Admissions review", reviewers: [{ roleKey: "owner" }], requiredApprovals: 1 }],
-    }];
+    const { definition, documentRules } = trainingAcademyTemplateDefinition();
     const academy = await createNeoApplicationDraft(db, { ...actor, key: "academy", name: "Three-month coding bootcamp", definition });
     const academyRef = { ...actor, definitionId: academy.id };
     const academyPreview = await previewNeoApplicationDefinition(db, academyRef);
     const published = await publishNeoApplicationDefinition(db, { ...academyRef, expectedDigest: academyPreview.digestSha256 });
-    await sealNeoDocumentPolicy(db, { ...actor, versionId: published.version.id, rules: documentFields.map((fieldKey) =>
-      ({ recordKey: record.key, fieldKey, validityDays: 90, retentionDays: 120 })) });
+    await sealNeoDocumentPolicy(db, { ...actor, versionId: published.version.id, rules: documentRules });
     const intake = await createProgrammeInstance(db, { ...academyRef, key: "intake", name: "Intake" });
     const instanceId = intake.id;
     const programme = { ...actor, instanceId };
@@ -101,7 +86,7 @@ test("academy enrolment, verified tuition, reminders and student ID survive proc
     await assert.rejects(submit(incomplete.revision), { name: "NeoFormValidationError" });
     const { requestId, checklist } = await openNeoDocumentRequest(db, actorUserId, ref);
     assert.deepEqual(checklist.filter(({ required, status }) => required && status === "missing").map(({ fieldKey }) => fieldKey).sort(),
-      [...documentFields].sort());
+      documentRules.map(({ fieldKey }) => fieldKey).sort());
     const grant = await issueNeoPublicAccessToken(db, {
       ...actor, scopeType: "document_request", scopeRef: requestId, capabilities: ["document.upload"],
       expiresAt: new Date(Date.now() + 120_000).toISOString(),
