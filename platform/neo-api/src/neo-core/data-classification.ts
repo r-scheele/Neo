@@ -22,6 +22,13 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_browser_runs", category: "workspace_metadata",
+    privacySensitiveFields: ["actor_user_id", "credential_ref", "confirmation_id"],
+    retention: { kind: "while_active", note: "Synthetic fixture execution metadata only. The run deadline bounds execution. No credentials, page content or browser state is retained." },
+    deletion: { method: "cascade_on_workspace_delete", note: "The run is removed when its workspace is deleted. Audit and confirmation records follow their own retention rules." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_report_schedules",
     category: "workspace_metadata",
     privacySensitiveFields: ["recipient_user_id", "selection_json"],
