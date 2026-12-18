@@ -16,12 +16,13 @@ import {
   openNeoDocumentRequest, purgeExpiredNeoDocuments, readNeoDocumentForReviewer, readPublicNeoDocument, reviewNeoDocument,
   sealNeoDocumentPolicy, uploadPublicNeoDocument,
 } from "../src/neo-core/document-collection";
-import { createNeoFormDraft, saveNeoFormDraft, savePublicNeoFormDraft, submitPublicNeoFormDraft } from "../src/neo-core/form-drafts";
+import { createNeoFormDraft, saveNeoFormDraft, savePublicNeoFormDraft, submitNeoFormDraft, submitPublicNeoFormDraft } from "../src/neo-core/form-drafts";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, createNeoWorkspaceRole } from "../src/neo-core/membership";
 import {
   createProgrammeInstance, createProgrammeSubmission, transitionProgrammeInstanceStatus, updateProgrammeSubmissionDraft,
 } from "../src/neo-core/programme-runtime";
 import { issueNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
+import { createNeoWorkflowEngine } from "../src/neo-core/workflow-engine";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import type { UploadStorage } from "../src/shared/uploads";
@@ -48,6 +49,10 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
       key: "quick_intake", title: "Quick intake", recordKey: "student",
       sections: [{ key: "quick_details", fields: ["student_name", "programme"] }],
     });
+    definition.workflow.approvals = [{
+      recordKey: "student", requiredReviewedDocumentFields: ["school_letter"],
+      steps: [{ key: "admissions_check", label: "Admissions check", reviewers: [{ roleKey: "owner" }], requiredApprovals: 1 }],
+    }];
     const draft = await createNeoApplicationDraft(db, { ...manager, key: "academy", name: "Training Academy", definition });
     const application = { ...manager, definitionId: draft.id };
     const preview = await previewNeoApplicationDefinition(db, application);
@@ -83,10 +88,36 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
     const request = { ...juniorDraft, requestId: first.requestId };
     const quick = await createNeoFormDraft(db, owner.id, { ...scope, formKey: "quick_intake" });
     const quickDraft = { ...scope, submissionId: quick.submissionId };
-    await saveNeoFormDraft(db, owner.id, { ...quickDraft, expectedRevision: quick.revision, answers: { quick_details: { student_name: "Nora David", programme: "junior" } } });
+    const quickSaved = await saveNeoFormDraft(db, owner.id, { ...quickDraft, expectedRevision: quick.revision, answers: { quick_details: { student_name: "Nora David", programme: "junior" } } });
     const quickRequest = await openNeoDocumentRequest(db, owner.id, quickDraft);
     assert.deepEqual(quickRequest.checklist, []);
     assert.deepEqual(await db.query("SELECT id FROM neo_document_reminders WHERE request_id = $1", [quickRequest.requestId]), []);
+    const engine = createNeoWorkflowEngine(db);
+    const approver = { userId: owner.id, sessionId: "admissions-review" };
+    async function confirmApproval(submissionId: string) {
+      const task = (await engine.listReviewQueue(approver, scope)).find((item) => item.submissionId === submissionId);
+      assert.ok(task);
+      const ref = { workspaceId: scope.workspaceId, taskId: task.taskId };
+      const preview = await engine.previewDecision(approver, { ...ref, decision: "approve" });
+      return () => engine.confirmDecision(approver, { ...ref, confirmationId: preview.id, token: preview.token });
+    }
+    const seniorForm = await createNeoFormDraft(db, owner.id, { ...scope, formKey: "student_registration" });
+    const seniorFormRef = { ...scope, submissionId: seniorForm.submissionId };
+    const seniorSaved = await saveNeoFormDraft(db, owner.id, {
+      ...seniorFormRef, expectedRevision: seniorForm.revision,
+      answers: { student_details: {
+        student_name: "Reni Ade", guardian_phone: "+2348014800098", student_identifier: "NEO-ACAD-000002", programme: "senior",
+      } },
+    });
+    assert.equal((await submitNeoFormDraft(db, owner.id, { ...seniorFormRef, expectedRevision: seniorSaved.revision })).status, "submitted");
+    const approveSenior = await confirmApproval(seniorForm.submissionId);
+    await assert.doesNotReject(async () => {
+      assert.equal((await approveSenior()).submissionStatus, "approved");
+    }, "A senior whose letter question is hidden can be approved");
+    assert.equal((await submitNeoFormDraft(db, owner.id, { ...quickDraft, expectedRevision: quickSaved.revision })).status, "submitted");
+    const approveQuick = await confirmApproval(quick.submissionId);
+    assert.equal((await approveQuick()).submissionStatus, "approved", "A question omitted from the submitted form does not block approval");
+
     const memberOnly = await createNeoWorkspaceRole(db, {
       ...manager, key: "members_only", name: "Membership administrator", permissions: ["workspace.manage_members"],
     });
@@ -191,6 +222,8 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
     });
     assert.equal((attached.answers.student_details as Record<string, unknown>).school_letter, firstDocument.documentId);
     assert.equal((await submitPublicNeoFormDraft(db, { ...juniorDraft, token: formLink.token, expectedRevision: attached.revision })).status, "submitted");
+    const approveJunior = await confirmApproval(junior.submissionId);
+    await assert.rejects(approveJunior(), /Accept the current submitted documents/);
     await assert.rejects(listNeoDocumentsForReview(db, outsider.id, scope), { code: "forbidden" });
     await assert.rejects(exportNeoDocumentChecklist(db, outsider.id, request), { code: "forbidden" });
     const queue = await listNeoDocumentsForReview(db, owner.id, { ...scope, limit: 1 });
@@ -278,6 +311,7 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
       decision: "accepted",
     } as const;
     await reviewNeoDocument(db, owner.id, acceptDecision);
+    assert.equal((await approveJunior()).submissionStatus, "approved");
     const replacementDecision = {
       ...request, documentId: firstDocument.documentId, expectedStatus: "accepted", expectedReviewSequence: 2,
       decision: "replacement_requested",

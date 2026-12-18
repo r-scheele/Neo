@@ -518,6 +518,9 @@ function compareForms(previous: NeoApplicationDefinition, candidate: NeoApplicat
     if (stableJson(oldForm.duplicateFields ?? []) !== stableJson(newForm.duplicateFields ?? [])) {
       add(`forms.${key}.duplicateFields`, "incompatible", "Form duplicate policy changed.");
     }
+    if (oldForm.duplicateParticipantField !== newForm.duplicateParticipantField) {
+      add(`forms.${key}.duplicateParticipantField`, "incompatible", "Form participant duplicate policy changed.");
+    }
     if (oldForm.accentColor !== newForm.accentColor) add(`forms.${key}.accentColor`, "compatible", "Form accent color changed.");
     if (oldForm.description !== newForm.description) add(`forms.${key}.description`, "compatible", "Form description changed.");
     const oldSections = new Map(oldForm.sections.map((section) => [section.key, section]));
