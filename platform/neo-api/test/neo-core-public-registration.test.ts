@@ -71,11 +71,18 @@ test("a capped programme link starts one guest draft and its status remains avai
         student_name: "Tomi Ade", guardian_phone: "+2348014700101", student_identifier: "NEO-ACAD-000099", programme: "senior",
       } },
     });
+    assert.equal(Object.hasOwn(saved.answers.student_details!, "student_identifier"), false);
     const resumed = await recoverNeoFormDraft(peer, editable);
     assert.equal(resumed.revision, saved.revision);
+    assert.equal(Object.hasOwn(resumed.answers.student_details!, "student_identifier"), false);
     const submit = { ...editable, expectedRevision: resumed.revision };
     const receipt = await submitPublicNeoFormDraft(db, submit);
     assert.equal(receipt.status, "submitted");
+    const issuedIdentifier = (id: string) => db.queryOne<{ identifier: string }>(
+      "SELECT answers_json::jsonb ->> 'student_identifier' AS identifier FROM neo_programme_submissions WHERE id = $1",
+      [id],
+    );
+    assert.deepEqual(await issuedIdentifier(first.submissionId), { identifier: "NEO-ACAD-000001" });
     await transitionProgrammeInstanceStatus(db, { ...programme, to: "closed" });
     assert.deepEqual(await submitPublicNeoFormDraft(peer, submit), receipt);
     await revokeNeoPublicAccessToken(db, { ...actor, tokenId: link.record.id });
@@ -178,6 +185,7 @@ test("a capped programme link starts one guest draft and its status remains avai
       assert.match(html, /Save draft/);
       assert.match(html, /continue from your last saved draft/);
       assert.match(html, /<label for="answer\.student_details\.0\.student_name">/);
+      assert.doesNotMatch(html, /Student ID|student_identifier/);
       assert.doesNotMatch(html, /<(script|img|link|iframe)\b/);
       assert.ok(Buffer.byteLength(html) < 8_000);
       const translatedDraft = await localized(draftPath, draftCookie, configuration);
@@ -243,6 +251,7 @@ test("a capped programme link starts one guest draft and its status remains avai
       const submitForm = new URLSearchParams({ csrf: field(resumedHtml, "csrf"), revision: field(resumedHtml, "revision"), action: "submit" });
       assert.equal((await request(draftPath, draftCookie, submitForm)).status, 303);
       assert.equal((await request(draftPath, draftCookie, submitForm)).status, 303);
+      assert.deepEqual(await issuedIdentifier(submissionId), { identifier: "NEO-ACAD-000002" });
       const statusHtml = await (await request(draftPath, draftCookie)).text();
       assert.match(statusHtml, /Registration status/);
       assert.match(statusHtml, /submitted/);
