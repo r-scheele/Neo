@@ -21,9 +21,11 @@ export function createNeoCoreTelemetry(observability: Observability, correlation
     request(operation: NeoCoreHttpOperation, startedAt: number) {
       const requestId = `req_${randomUUID()}`;
       let scope: SubmissionScope | undefined;
+      let failure: unknown;
       return {
         requestId,
         linkSubmission(submission: SubmissionScope) { scope = submission; },
+        recordFailure(error: unknown) { failure = error; },
         finish(status: number) {
           observability.log({
             event: "neo_core.operation", operation, requestId, status,
@@ -31,6 +33,7 @@ export function createNeoCoreTelemetry(observability: Observability, correlation
             traceId: submissionTrace(scope) ?? requestId,
             outcome: status < 400 ? "completed" : status < 500 ? "blocked" : "failed",
             durationMs: Math.max(0, Date.now() - startedAt),
+            ...(status >= 500 && errorMetadata(failure)),
           });
         },
       };
@@ -53,4 +56,17 @@ export function createNeoCoreTelemetry(observability: Observability, correlation
       });
     },
   };
+}
+
+function errorMetadata(error: unknown) {
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  // PostgreSQL worker errors cross the message boundary as plain Error objects.
+  if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) {
+    return { errorClass: "DatabaseError", errorCode: code };
+  }
+  const name = error instanceof Error ? error.constructor.name : "";
+  const errorClass = /^[A-Za-z][A-Za-z0-9]{0,47}$/.test(name) ? name : "Error";
+  const errorCode = typeof code === "string" && /^Neo[A-Z][A-Za-z0-9]*Error$/.test(errorClass) && /^[a-z][a-z0-9_]{0,47}$/.test(code)
+    ? code : "internal_error";
+  return { errorClass, errorCode };
 }

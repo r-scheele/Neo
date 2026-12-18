@@ -19,7 +19,7 @@ Verification uses PostgreSQL 17.10, synthetic data and mock providers.
 | Tenant isolation and capability escalation | [Tenant tests](../../platform/neo-api/test/neo-core-tenant-isolation.test.ts#L40) deny access without membership and permission, and reject conflicting scope on storage, jobs and payments. [Workflow tests](../../platform/neo-api/test/neo-core-workflow-engine.test.ts#L224) bind reviews to the current reviewer, session and revision. [Generated pages](../../platform/neo-api/test/neo-core-generated-pages.test.ts#L46) check session, workspace, role and projected data. |
 | Public links, status, CSRF and rendered content | [Token tests](../../platform/neo-api/test/neo-core-public-access.test.ts#L139) cover expiry, revocation, wrong scope and bounded use. The [registration test](../../platform/neo-api/test/neo-core-public-registration.test.ts#L116) covers CSRF refusals, replay and escaping of displayed definition text. |
 | Uploads, document download and retention | The [upload test](../../platform/neo-api/test/neo-core-public-document-upload.test.ts#L50) covers scoped grants, content and scanner refusals, replacement, replay and removal of expired private files. [Document cleanup](../../platform/neo-api/src/neo-core/document-collection.ts#L823) works from recorded retention dates. |
-| Request abuse on public surfaces | The [HTTP limit test](../../platform/neo-api/test/neo-core-security-baseline.test.ts#L10) covers registration status, uploads, document access and organiser review across different workspace paths, including the 429, retry time and failure response. [Dispatch](../../platform/neo-api/src/entry/dev-server.ts#L882) applies limits before body parsing or route work. |
+| Request abuse on public surfaces | The [HTTP limit tests](../../platform/neo-api/test/neo-core-security-baseline.test.ts) cover registration status, uploads, downloads, organiser isolation, trusted proxy handling and the 429 response. [Dispatch](../../platform/neo-api/src/entry/dev-server.ts#L370) applies limits before body parsing or route work. |
 | Payment and closed-loop scheduling | The [sandbox HTTP test](../../platform/neo-api/test/neo-core-public-payment.test.ts#L30) rejects invalid payment evidence, replays one verified capture, and joins the authorised portal, payment receipt and settled scheduled action under one trace. The [scheduled-action tests](../../platform/neo-api/test/neo-core-scheduled-actions.test.ts#L91) check stale claims and concurrent workers. |
 | Export, audit and restart | [Workspace export checks](../../platform/neo-api/test/neo-core-tenant-isolation.test.ts#L193) restrict exports to their workspace. [CSV checks](../../platform/neo-api/test/neo-core-generic-records.test.ts#L538) cover formula neutralisation. [Operator reliability tests](../../platform/neo-api/test/neo-core-operator-reliability.test.ts#L38) check failure rollback, restart, duplicate delivery, and redaction of synthetic answers and provider content. |
 
@@ -41,21 +41,34 @@ HTTP request IDs are server-generated. Once a submission has been resolved throu
 valid grant or verified payment receipt, the event can join the related scheduled
 work with a workspace-bound keyed digest. Logs omit raw workspace/submission IDs,
 request paths, address, credentials, error text, provider payloads and application
-answers. Treat the digest as restricted operational data. It changes when the
+answers. HTTP 5xx events carry a bounded error class and code, such as a SQLSTATE
+or Neo error code. Treat the digest as restricted operational data. It changes when the
 session secret rotates. Scheduled completion measures the durable worker result,
 including work that settles without a provider handoff.
 
-| Surface | Limit per minute, per socket peer and method |
+| Surface | Limit per minute, per caller and method |
 | --- | ---: |
 | Registration, resume and status or checkout | 60 |
 | Applicant upload | 45 |
 | Document download | 30 |
 | Session-protected programme creation, editing, reports and review | 120 |
 
-The rate buckets use a keyed digest of the socket peer. IDs in paths, query values
-and caller-provided forwarding headers cannot create new buckets. A shared reverse
-proxy can group its traffic into one bucket. Verify throughput against the actual
-ingress before using these limits as a production capacity claim.
+The new review, definition, document download and upload buckets use a keyed
+digest of the verified session user ID when a session applies. Requests without
+a verified session use separate address buckets. Registration and provider
+callbacks also use address buckets. Path and query values do not affect the key.
+
+Neo Core uses the socket peer address by default. Behind Coolify this groups
+anonymous traffic arriving through the same proxy into one address bucket per
+surface and method. Signed-in organisers keep their own buckets. Set
+`TRUSTED_PROXY_HOPS` to the exact number of trusted proxies only when every
+request reaches Neo through that fixed chain and those proxies supply the
+forwarding addresses. For example, with one trusted proxy, Neo uses the last
+address in `X-Forwarded-For`. Missing, short or malformed trusted entries fall
+back to the socket address. Keep the setting off if clients can reach Neo directly
+or via a shorter path. Homes and Commerce keep their existing rate-limit keys.
+
+Staging and production require an `AUTH_SESSION_SECRET` of at least 32 characters.
 
 ## Recovery and remaining operational evidence
 

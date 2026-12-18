@@ -235,7 +235,9 @@ export async function neoPublicRegistrationResponse(
           },
         });
       } catch (error) {
-        if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") return uploadUnavailable(path);
+        if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") {
+          return { ...uploadUnavailable(path), operationError: error };
+        }
         if (error instanceof NeoDocumentCollectionError && (error.code === "invalid_file" || error.code === "conflict")) {
           return renderPage(error.code === "conflict" ? 409 : 400, copy.ui("uploadFailed"),
             `<p role="alert">${t("uploadError", { detail: error.message })}</p>${returnLink(path)}`);

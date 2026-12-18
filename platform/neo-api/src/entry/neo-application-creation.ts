@@ -1,4 +1,3 @@
-import { sellerSessionContext } from "../commerce/seller-auth";
 import { NEO_APPLICATION_DEFINITION_CONTRACT_VERSION, NEO_APPLICATION_DEFINITION_LIMITS } from "../neo-core/application-definition";
 import {
   confirmNeoApplicationCreation, NeoApplicationCreationError, previewNeoApplicationCreation, type NeoApplicationCreationPlanner,
@@ -12,6 +11,7 @@ import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import { createOpenAiJsonPlannerTransport } from "../shared/whatsapp-provider";
 import { escapeHtml, neoApplicationDefinitionHref, programmeHtmlResponse } from "./neo-programme-pages";
+import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 const APPLICATION_CREATION_BODY_BYTES = NEO_APPLICATION_DEFINITION_LIMITS.maxBytes + 4_096;
@@ -65,7 +65,7 @@ function createPlanner(env: RuntimeEnv): NeoApplicationCreationPlanner {
 
 export async function neoApplicationCreationResponse(
   db: AppDatabase, env: RuntimeEnv, input: {
-    workspaceId: string; method: "GET" | "POST"; step?: string; body: string; cookie?: string; contentType?: string;
+    workspaceId: string; method: "GET" | "POST"; step?: string; body: string; resolveSession: NeoProgrammeSessionResolver; contentType?: string;
   }, planner?: NeoApplicationCreationPlanner,
 ): Promise<WebResponse> {
   const contentType = input.contentType?.split(";")[0]?.trim().toLowerCase();
@@ -76,9 +76,9 @@ export async function neoApplicationCreationResponse(
     : reply(status, { message });
   const base = `/seller/programmes/${encodeURIComponent(input.workspaceId)}/create`;
   const secret = env.AUTH_SESSION_SECRET;
-  const session = secret ? await sellerSessionContext(db, input.cookie, secret) : undefined;
+  const session = secret ? await input.resolveSession(true) : undefined;
   if (!session || !secret) return errorReply(401, "Sign in to create an application.");
-  const actor = { actorUserId: session.user.id, sessionId: session.session.id, workspaceId: input.workspaceId };
+  const actor = { ...session, workspaceId: input.workspaceId };
   try {
     if (input.method === "GET" && !input.step) {
       await resolveNeoCoreTenantContext(db, { workspaceId: actor.workspaceId, actorUserId: actor.actorUserId, permission: "programme.manage" });
