@@ -4,9 +4,16 @@ This is the exact resumable checkpoint for the Neo Core programme. GitHub is the
 authoritative lifecycle record; [issue-manifest.json](issue-manifest.json) maps
 programme IDs to real issue URLs, dependencies, status and evidence.
 
+> **Product direction (2026-12-18).** Neo is one product on one public WhatsApp number. Commerce,
+> Homes and Registrations are capabilities inside that experience, not separate customer products.
+> Customers describe what they need in text, pictures, documents or voice notes. Neo staff install,
+> certify and manage every integration. The consolidated Neo roadmap and all new GitHub issues are
+> owned by the Neo everyday tasks backlog (issues from #258). Do not create a competing backlog from
+> this programme; #128 tracks the Neo Core programme scope within it.
+
 ## Current checkpoint (round 05, 2026-12-18)
 
-- **Programme master:** [#128](https://github.com/r-scheele/Neo/issues/128)
+- **Programme master:** [#128](https://github.com/r-scheele/Neo/issues/128), the Neo Core scope within the consolidated backlog
 - **Programme integration branch:** `programme/neo-core`. Target every issue PR at this
   programme integration branch.
   Do **not** push programme work to `main`: a `main` push triggers the protected

@@ -3,6 +3,13 @@
 Updated 2026-12-18 (round 05). Programme master: [#128](https://github.com/r-scheele/Neo/issues/128).
 Integration branch `programme/neo-core` at `513b9fc`.
 
+> **Product direction (2026-12-18).** Neo is one product on one public WhatsApp number. Commerce,
+> Homes and Registrations are capabilities inside that experience, not separate customer products.
+> Customers describe what they need in text, pictures, documents or voice notes. Neo staff install,
+> certify and manage every integration. The consolidated Neo roadmap and all new GitHub issues are
+> owned by the Neo everyday tasks backlog (issues from #258). Do not create a competing backlog from
+> this programme; #128 tracks the Neo Core programme scope within it.
+
 ## CURRENT MILESTONE
 
 Round 05 integrated the football and academy acceptance work, shared capabilities and
@@ -12,7 +19,7 @@ runtime follow-ups. The commercial validation and operational gates below remain
 
 - No issue PR is open against `programme/neo-core`. #252, #255 and #256 merged after review,
   green CI on the exact head and a trial merge with focused tests.
-- [#128](https://github.com/r-scheele/Neo/issues/128#issuecomment-7761675422) remains the master roadmap. The open epics cover application-engine
+- [#128](https://github.com/r-scheele/Neo/issues/128#issuecomment-7761675422) tracks the Neo Core programme. The open epics cover application-engine
   acceptance ([#130](https://github.com/r-scheele/Neo/issues/130)), the four Neo Registrations scenarios and commercial validation
   ([#131](https://github.com/r-scheele/Neo/issues/131)), the shared-capability catalogue and remaining operational and localisation
   work ([#132](https://github.com/r-scheele/Neo/issues/132)), and the browser/computer execution scope tracked by #171 ([#133](https://github.com/r-scheele/Neo/issues/133#issuecomment-7846748959)).
