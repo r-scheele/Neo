@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { neoDocumentDownloadResponse } from "./neo-document-download";
 import { neoProgrammeReportResponse } from "./neo-programme-reports";
 import type { NeoApplicationCreationPlanner } from "../neo-core/application-creation";
+import { neoIndustryTemplateResponse } from "./neo-industry-templates";
 import { neoApplicationCreationResponse } from "./neo-application-creation";
 import { neoApplicationEditingResponse } from "./neo-application-editing";
 import { neoProgrammePageResponse } from "./neo-programme-pages";
@@ -554,6 +555,11 @@ export async function webResponseForRequest(
   }
 
   if (parts[0] === "seller") {
+    if (parts[1] === "programmes" && parts[3] === "templates" && (method === "GET" ? parts.length === 4 : parts.length === 5)) {
+      return await neoIndustryTemplateResponse(db, env.AUTH_SESSION_SECRET, {
+        workspaceId: parts[2]!, method, step: parts[4], body: textBody, cookie: request?.cookie, contentType: request?.contentType,
+      });
+    }
     if (parts[1] === "programmes" && parts[3] === "create" && (method === "GET" ? parts.length === 4 : parts.length === 5)) {
       return await neoApplicationCreationResponse(db, env, {
         workspaceId: parts[2]!, method, step: parts[4], body: textBody, resolveSession: resolveNeoSession, contentType: request?.contentType,

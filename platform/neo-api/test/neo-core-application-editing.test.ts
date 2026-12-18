@@ -11,7 +11,7 @@ import { getNeoRegistrationDocuments, sealNeoDocumentPolicy } from "../src/neo-c
 import { createPublicNeoFormDraft, uploadPublicNeoFormDocument } from "../src/neo-core/form-drafts";
 import { issueNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
-import { educationConsultantDefinition, educationDocumentPolicy, educationForm } from "./neo-core-education-consultant-fixture";
+import { educationConsultantDefinition, educationDocumentPolicy, educationForm } from "../src/neo-core/education-consultant";
 import { createProgrammeInstance, getProgrammeInstance, getProgrammeSubmission, recordProgrammePaymentEvent, transitionProgrammeInstanceStatus } from "../src/neo-core/programme-runtime";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { editionFixture, editTestEnv, seedApplicationEditor, seedApplicationFinance, syntheticSeller } from "./fixtures/neo-application-editing";
