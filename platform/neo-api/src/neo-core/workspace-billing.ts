@@ -1,11 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
+import { renderNeoDocument, type NeoDocumentLine } from "./document-templates";
 import { resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
 export const NEO_BILLING_METRICS = ["messages", "storage_bytes", "ai_units", "team_seats", "automation_runs"] as const;
 type Metric = typeof NEO_BILLING_METRICS[number];
+const USAGE_LABELS: Record<Metric, string> = {
+  messages: "Messages", storage_bytes: "Storage bytes", ai_units: "AI units", team_seats: "Active seats", automation_runs: "Automation runs",
+};
 type State = "trial" | "active" | "overdue" | "cancelled";
 type BillingWindow = { startsAt: string; endsAt: string };
 type Transition =
@@ -21,6 +25,9 @@ type Subscription = {
 };
 type UsageInput = { workspaceId: string; source: string; operationId: string; metric: Metric; delta: number };
 type BillingActor = { workspaceId: string; actorUserId: string };
+type BillingChange = BillingActor & { operationId: string; transition: Transition };
+type PlanTerms = { display_name: string; version: number; limits: Partial<Record<Metric, number>>;
+  amount_minor_units: number | null; currency: string | null; enabled: boolean };
 type BillingWorkspace = { environment: string; status: string };
 type Invoice = { id: string; plan_version_id: string; amount_minor_units: number; currency: string; period_starts_at: Date | string; period_ends_at: Date | string };
 type InvoiceDisposition = "matched" | "mismatch" | "duplicate_payment";
@@ -39,7 +46,7 @@ const SOURCE = /^[a-z][a-z0-9_-]{0,63}$/;
 const billingQueues = new WeakMap<AppDatabase, Map<string, Promise<void>>>();
 
 export class NeoBillingError extends Error {
-  constructor(public readonly code: "invalid_input" | "forbidden" | "conflict", message: string) {
+  constructor(public readonly code: "invalid_input" | "forbidden" | "conflict" | "confirmation_required", message: string) {
     super(message);
     this.name = "NeoBillingError";
   }
@@ -47,36 +54,35 @@ export class NeoBillingError extends Error {
 
 export class NeoBillingEntitlementError extends Error {
   constructor(public readonly reason: Extract<BillingAccess, { allowed: false }>["reason"]) {
-    super("The workspace plan does not allow this operation.");
+    super("The workspace plan does not allow this operation. Review or upgrade the plan to continue.");
     this.name = "NeoBillingEntitlementError";
   }
 }
 
 export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: () => Date; sandbox?: NeoSandboxBillingAdapter } = {}) {
   const clock = options.clock ?? (() => new Date());
-  return {
-    async change(input: { workspaceId: string; actorUserId: string; operationId: string; transition: Transition }) {
-      if (!KEY.test(input.operationId)) throw new NeoBillingError("invalid_input", "Supply a stable billing operation.");
-      const transition = normalizeTransition(input.transition);
-      const digest = createHash("sha256").update(JSON.stringify(transition)).digest("hex");
+  const billing = {
+    async previewChange(input: BillingChange) {
       return await billingTransaction(db, input.workspaceId, async (tx) => {
         await lockSandboxBilling(tx, input);
-        const replay = await tx.queryOne<{ command_digest: string; state: ReturnType<typeof projectSubscription> }>(
-          "SELECT command_digest, state FROM neo_billing_subscription_events WHERE workspace_id = $1 AND operation_key = $2",
-          [input.workspaceId, input.operationId],
-        );
-        if (replay) {
-          if (replay.command_digest !== digest) throw new NeoBillingError("conflict", "The operation already used a different billing change.");
-          return { subscription: replay.state, replay: true };
-        }
+        const { expectedDigest, subscription, plan } = await prepareBillingChange(tx, input, clock());
+        return { expectedDigest, subscription, plan };
+      });
+    },
+    async change(input: BillingChange & { expectedDigest: string }) {
+      if (typeof input.expectedDigest !== "string" || !/^[a-f0-9]{64}$/.test(input.expectedDigest)) {
+        throw new NeoBillingError("confirmation_required", "Review and confirm the exact billing change.");
+      }
+      return await billingTransaction(db, input.workspaceId, async (tx) => {
+        await lockSandboxBilling(tx, input);
         const now = clock();
-        const current = await readSubscription(tx, input.workspaceId);
-        const next = nextSubscription(input.workspaceId, current, transition, now);
-        if (!current || current.plan_version_id !== next.plan_version_id
-          || transition.kind === "activate") {
-          const plan = await tx.queryOne("SELECT id FROM neo_billing_plan_versions WHERE id = $1 AND enabled FOR SHARE", [next.plan_version_id]);
-          if (!plan) throw new NeoBillingError("invalid_input", "The selected plan is unavailable.");
+        const review = await prepareBillingChange(tx, input, now);
+        if (review.expectedDigest !== input.expectedDigest) {
+          throw new NeoBillingError("confirmation_required", "The billing change has changed. Review it again before confirming.");
         }
+        const { subscription, digest, transition } = review;
+        if (review.replay) return { subscription, replay: true };
+        const { current, next } = review;
         const [starts, ends, trial, grace] = [next.period_starts_at, next.period_ends_at, next.trial_ends_at, next.grace_ends_at];
         await tx.execute(
           `INSERT INTO neo_workspace_subscriptions
@@ -88,12 +94,15 @@ export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: ()
              cancel_at_period_end = EXCLUDED.cancel_at_period_end, updated_at = EXCLUDED.updated_at`,
           [input.workspaceId, next.plan_version_id, next.status, starts, ends, trial, grace, next.cancel_at_period_end, now.toISOString()],
         );
-        const subscription = projectSubscription(next, now);
+        if (!current) {
+          await tx.execute("SELECT seed_neo_billing_capacity($1, $2)", [input.workspaceId, now.toISOString()]);
+        }
         await tx.execute(
           `INSERT INTO neo_billing_subscription_events
-             (workspace_id, operation_key, kind, command_digest, plan_version_id, state, recorded_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-          [input.workspaceId, input.operationId, transition.kind, digest, next.plan_version_id, JSON.stringify(subscription), now.toISOString()],
+             (workspace_id, operation_key, kind, command_digest, plan_version_id, state, recorded_at, review_digest)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [input.workspaceId, input.operationId, transition.kind, digest, next.plan_version_id,
+            JSON.stringify(subscription), now.toISOString(), review.expectedDigest],
         );
         await recordNeoWorkspaceAuditEvent(tx, {
           workspaceId: input.workspaceId, actor: { type: "user", userId: input.actorUserId }, action: `neo.billing.${transition.kind}`,
@@ -106,7 +115,7 @@ export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: ()
     async readStatement(workspaceId: string, actorUserId: string, periodStartsAt?: string) {
       return await billingTransaction(db, workspaceId, async (tx) => {
         await lockBillingWorkspace(tx, workspaceId);
-        await requireBillingOwner(tx, workspaceId, actorUserId);
+        await requireBillingManager(tx, workspaceId, actorUserId);
         const now = clock();
         const current = periodStartsAt
           ? await readHistoricalSubscription(tx, workspaceId, timestamp(periodStartsAt))
@@ -136,9 +145,26 @@ export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: ()
         };
       });
     },
+    async renderStatement(workspaceId: string, actorUserId: string, periodStartsAt?: string): Promise<string | undefined> {
+      const statement = await billing.readStatement(workspaceId, actorUserId, periodStartsAt);
+      if (!statement?.plan) return undefined;
+      const lines: NeoDocumentLine[] = [
+        ["Plan", statement.plan.display_name], ["Status", statement.status],
+        ["Period starts", statement.startsAt], ["Period ends", statement.endsAt],
+        ...statement.usage.map(({ metric, units }): NeoDocumentLine => [USAGE_LABELS[metric], units]),
+      ];
+      if (statement.invoice) {
+        lines.push(["Invoice reference", statement.invoice.id],
+          ["Invoice amount", `${statement.invoice.amountMinorUnits} ${statement.invoice.currency} (minor units)`],
+          ["Payment status", statement.invoice.paid ? "Paid" : "Unpaid"]);
+      }
+      return renderNeoDocument({
+        kind: "statement", brand: "Neo", serial: `${workspaceId}/${statement.startsAt}`, generatedAt: clock().toISOString(), lines,
+      });
+    },
     async issueSandboxInvoice(input: BillingActor) {
       return await billingTransaction(db, input.workspaceId, async (tx) => {
-        await lockSandboxBilling(tx, input);
+        await lockSandboxBilling(tx, input, true);
         const current = await readSubscription(tx, input.workspaceId);
         const now = clock();
         if (!current || current.status === "trial" || !projectSubscription(current, now).active) {
@@ -165,7 +191,7 @@ export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: ()
       const adapter = options.sandbox;
       if (!adapter || !SOURCE.test(adapter.provider)) throw new NeoBillingError("conflict", "No sandbox receipt checker is configured.");
       await billingTransaction(db, input.workspaceId, async (tx) => {
-        await lockSandboxBilling(tx, input);
+        await lockSandboxBilling(tx, input, true);
         await requireInvoice(tx, input.workspaceId, input.invoiceId);
       });
       let receipt: Awaited<ReturnType<NeoSandboxBillingAdapter["verifyReceipt"]>>;
@@ -177,7 +203,7 @@ export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: ()
       }
       const evidence = receipt;
       return await billingTransaction(db, input.workspaceId, async (tx) => {
-        await lockSandboxBilling(tx, input);
+        await lockSandboxBilling(tx, input, true);
         const invoice = await requireInvoice(tx, input.workspaceId, input.invoiceId);
         await tx.queryOne("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`neo-billing-receipt:${adapter.provider}:${evidence.eventId}`]);
         const prior = await tx.queryOne<{ workspace_id: string; invoice_id: string; amount_minor_units: number; currency: string; disposition: InvoiceDisposition }>(
@@ -219,6 +245,7 @@ export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: ()
       return (await recordUsage(db, input, clock))!;
     },
   };
+  return billing;
 }
 
 export async function hasNeoSandboxBilling(db: AppDatabase, workspaceId: string): Promise<boolean> {
@@ -247,7 +274,7 @@ async function recordUsage(db: AppDatabase, input: UsageInput, clock: () => Date
     const subscription = await readSubscription(tx, input.workspaceId);
     if (sandboxOnly) {
       if (!subscription) return undefined;
-      requireActiveBillingWorkspace(workspace);
+      if (input.delta > 0) requireActiveBillingWorkspace(workspace);
     }
     const replay = await tx.queryOne<{ metric: Metric; delta: number; used_after: number; allowance: number }>(
       `SELECT metric, delta, used_after, allowance FROM neo_billing_usage_events
@@ -280,7 +307,44 @@ async function recordUsage(db: AppDatabase, input: UsageInput, clock: () => Date
   });
 }
 
+async function prepareBillingChange(db: AppDatabase, input: BillingChange, now: Date) {
+  if (typeof input.operationId !== "string" || !KEY.test(input.operationId)) {
+    throw new NeoBillingError("invalid_input", "Supply a stable billing operation.");
+  }
+  const transition = normalizeTransition(input.transition);
+  const digest = createHash("sha256").update(JSON.stringify(transition)).digest("hex");
+  const prior = await db.queryOne<{ command_digest: string; review_digest: string | null; state: ReturnType<typeof projectSubscription> }>(
+    "SELECT command_digest, review_digest, state FROM neo_billing_subscription_events WHERE workspace_id = $1 AND operation_key = $2",
+    [input.workspaceId, input.operationId],
+  );
+  if (prior && prior.command_digest !== digest) {
+    throw new NeoBillingError("conflict", "The operation already used a different billing change.");
+  }
+  const current = await readSubscription(db, input.workspaceId);
+  const next = prior ? undefined : nextSubscription(input.workspaceId, current, transition, now);
+  const plan = await db.queryOne<PlanTerms>(
+    `SELECT display_name, version, limits, amount_minor_units, currency, enabled
+     FROM neo_billing_plan_versions WHERE id = $1 FOR SHARE`,
+    [prior?.state.planVersionId ?? next!.plan_version_id],
+  );
+  if (!plan || (next && (!current || current.plan_version_id !== next.plan_version_id || transition.kind === "activate") && !plan.enabled)) {
+    throw new NeoBillingError("invalid_input", "The selected plan is unavailable.");
+  }
+  const subscription = prior?.state ?? projectSubscription(next!, now);
+  const latest = !prior && await db.queryOne<{ sequence: string }>(
+    `SELECT recorded_sequence::text AS sequence FROM neo_billing_subscription_events
+     WHERE workspace_id = $1 ORDER BY recorded_sequence DESC LIMIT 1`,
+    [input.workspaceId],
+  );
+  const expectedDigest = prior?.review_digest ?? createHash("sha256").update(JSON.stringify([
+    input.workspaceId, input.actorUserId, input.operationId, digest, latest || null, subscription,
+  ])).digest("hex");
+  const review = { expectedDigest, digest, transition, subscription, plan };
+  return next ? { ...review, replay: false as const, next, current } : { ...review, replay: true as const };
+}
+
 function normalizeTransition(input: Transition): Transition {
+  if (!input || typeof input !== "object") throw new NeoBillingError("invalid_input", "Choose a supported billing transition.");
   switch (input.kind) {
     case "start_trial": return { kind: input.kind, planVersionId: input.planVersionId, period: normalizePeriod(input.period), trialEndsAt: timestamp(input.trialEndsAt) };
     case "activate": return { kind: input.kind, planVersionId: input.planVersionId, period: normalizePeriod(input.period) };
@@ -298,6 +362,7 @@ function timestamp(value: string) {
 }
 
 function normalizePeriod(period: BillingWindow): BillingWindow {
+  if (!period || typeof period !== "object") throw new NeoBillingError("invalid_input", "Supply a billing period.");
   const startsAt = timestamp(period.startsAt);
   const endsAt = timestamp(period.endsAt);
   if (startsAt >= endsAt) throw new NeoBillingError("invalid_input", "A billing period must end after it starts.");
@@ -357,21 +422,22 @@ function projectSubscription(row: Subscription, at: Date) {
   const active = row.status !== "cancelled" && new Date(row.period_starts_at) <= at && at < ends
     && (row.status !== "trial" || Boolean(row.trial_ends_at && at < new Date(row.trial_ends_at)))
     && (row.status !== "overdue" || Boolean(row.grace_ends_at && at < new Date(row.grace_ends_at)));
-  const status = row.cancel_at_period_end && at >= ends ? "cancelled" : row.status;
+  const status: State | "grace" = row.cancel_at_period_end && at >= ends
+    ? "cancelled" : row.status === "overdue" && active ? "grace" : row.status;
   return { workspaceId: row.workspace_id, planVersionId: row.plan_version_id, status, active,
     startsAt: new Date(row.period_starts_at).toISOString(), endsAt: ends.toISOString(),
     trialEndsAt: row.trial_ends_at && new Date(row.trial_ends_at).toISOString(),
     graceEndsAt: row.grace_ends_at && new Date(row.grace_ends_at).toISOString(), cancelAtPeriodEnd: row.cancel_at_period_end };
 }
 
-async function requireBillingOwner(db: AppDatabase, workspaceId: string, actorUserId: string) {
-  const { authorization } = await resolveNeoCoreTenantContext(db, { workspaceId, actorUserId, permission: "workspace.read" });
-  if (!authorization.owner) throw new NeoBillingError("forbidden", "Only the workspace owner can manage subscription billing.");
+async function requireBillingManager(db: AppDatabase, workspaceId: string, actorUserId: string) {
+  return (await resolveNeoCoreTenantContext(db, { workspaceId, actorUserId, permission: "workspace.manage_billing" })).authorization;
 }
 
-async function lockSandboxBilling(db: AppDatabase, input: BillingActor) {
+async function lockSandboxBilling(db: AppDatabase, input: BillingActor, ownerOnly = false) {
   const { environment } = await lockBillingWorkspace(db, input.workspaceId);
-  await requireBillingOwner(db, input.workspaceId, input.actorUserId);
+  const authorization = await requireBillingManager(db, input.workspaceId, input.actorUserId);
+  if (ownerOnly && !authorization.owner) throw new NeoBillingError("forbidden", "Only the workspace owner can manage sandbox invoices.");
   if (environment !== "test" && environment !== "local") throw new NeoBillingError("forbidden", "Sandbox billing is unavailable in this workspace.");
 }
 
@@ -429,7 +495,7 @@ async function readHistoricalSubscription(db: AppDatabase, workspaceId: string, 
      ORDER BY recorded_sequence DESC LIMIT 1`, [workspaceId, startsAt],
   );
   return event && {
-    workspace_id: workspaceId, plan_version_id: event.state.planVersionId, status: event.state.status,
+    workspace_id: workspaceId, plan_version_id: event.state.planVersionId, status: event.state.status === "grace" ? "overdue" : event.state.status,
     period_starts_at: event.state.startsAt, period_ends_at: event.state.endsAt, trial_ends_at: event.state.trialEndsAt,
     grace_ends_at: event.state.graceEndsAt, cancel_at_period_end: event.state.cancelAtPeriodEnd,
   };
@@ -541,6 +607,7 @@ export function reserveNeoModelUsage(db: AppDatabase, scope: ModelScope, policy:
     ))!;
     const evidence = (decision: string, facts: Record<string, unknown>) =>
       recordNeoModelDecision(tx, scope, policy.version, decision, facts, now);
+    let planDenied = false;
     for (const quote of quotes) {
       const facts = { provider: quote.provider, model: quote.model, route: quote.route, estimatedUnits: quote.tokens, estimatedCostNanos: quote.costNanos };
       const percent = quote.route === "primary" ? policy.softPercent : 100;
@@ -554,6 +621,7 @@ export function reserveNeoModelUsage(db: AppDatabase, scope: ModelScope, policy:
       }
       const access = await evaluate(tx, scope.workspaceId, subscription, "ai_units", quote.tokens, now);
       if (!access.allowed) {
+        planDenied = subscription !== undefined;
         await evidence(access.reason, facts);
         continue;
       }
@@ -564,7 +632,7 @@ export function reserveNeoModelUsage(db: AppDatabase, scope: ModelScope, policy:
       await evidence("reserved", facts);
       return { kind: "reserved", quote } as const;
     }
-    return { kind: "budget_unavailable" } as const;
+    return { kind: planDenied ? "plan_limit" : "budget_unavailable" } as const;
   }, { requireTopLevel: true });
 }
 

@@ -1,4 +1,5 @@
 import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { once } from "node:events";
@@ -692,7 +693,7 @@ test("scheduled actions and document reminders send through the same consented q
     await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
       VALUES ('notice-v1', 'notice', 1, 'Notice', '{"automation_runs":2}')`);
     const billing = createNeoWorkspaceBilling(db);
-    await billing.change({ ...actor, operationId: "activate", transition: {
+    await confirmTestBillingChange(billing, { ...actor, operationId: "activate", transition: {
       kind: "activate", planVersionId: "notice-v1",
       period: { startsAt: new Date(Date.now() - 60_000).toISOString(), endsAt: new Date(Date.now() + 3_600_000).toISOString() },
     } });
@@ -707,7 +708,9 @@ test("scheduled actions and document reminders send through the same consented q
     };
     await submit(instance.id, false);
     assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "delivery_unavailable" });
-    assert.deepEqual((await billing.readStatement(workspace.id, owner.id))?.usage, []);
+    assert.deepEqual((await billing.readStatement(workspace.id, owner.id))?.usage, [
+      { metric: "team_seats", units: "1", evidenceCount: 1 },
+    ]);
     await submit(instance.id);
     assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "handed_off" });
 
@@ -739,8 +742,10 @@ test("scheduled actions and document reminders send through the same consented q
     await submit(instance.id);
     assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "billing_limit_reached" });
     assert.equal((await runDurableWorkerOnce(db, handlers)).outbox, undefined);
-    assert.deepEqual((await billing.readStatement(workspace.id, owner.id))?.usage,
-      [{ metric: "automation_runs", units: "2", evidenceCount: 2 }]);
+    assert.deepEqual((await billing.readStatement(workspace.id, owner.id))?.usage, [
+      { metric: "automation_runs", units: "2", evidenceCount: 2 },
+      { metric: "team_seats", units: "1", evidenceCount: 1 },
+    ]);
   } finally {
     await db.close();
   }

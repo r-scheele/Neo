@@ -9,6 +9,7 @@ const ENGLISH = {
   returnToRegistration: "Return to registration",
   uploadFailed: "Document upload could not finish",
   uploadUnavailable: "Document upload unavailable",
+  contactOrganiserToUpload: "Contact the programme organiser to upload your document.",
   tryLater: "Try again later.",
   status: "Registration status",
   application: "Application",

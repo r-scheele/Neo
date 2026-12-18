@@ -3,7 +3,7 @@ import { createHmac, randomUUID } from "node:crypto";
 
 import { createUser } from "../src/commerce/commerce";
 import { createAppServer } from "../src/entry/dev-server";
-import type { NeoScheduledActionDefinition } from "../src/neo-core/application-definition";
+import type { NeoApplicationDefinition, NeoScheduledActionDefinition } from "../src/neo-core/application-definition";
 import { NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { createPublicNeoFormDraft, savePublicNeoFormDraft, submitPublicNeoFormDraft } from "../src/neo-core/form-drafts";
@@ -18,13 +18,16 @@ const sessionSecret = "synthetic-public-payment-session-secret";
 export const programmeSandboxSecret = "sk_test_synthetic_public_payment_fixture";
 export const sandboxUrl = "https://checkout.paystack.com/synthetic-programme-checkout";
 
-export async function seedPublicProgrammePayment(db: AppDatabase, scheduledAction?: NeoScheduledActionDefinition) {
+export async function seedPublicProgrammePayment(
+  db: AppDatabase, customise?: NeoScheduledActionDefinition | ((definition: NeoApplicationDefinition) => void),
+) {
   const user = await createUser(db, { phoneNumber: "+2348014700062", name: "Academy Registrar", roles: ["merchant_owner"] });
   const workspace = await createNeoWorkspace(db, { actorUserId: user.id, name: "Riverside Training Academy", environment: "test" });
   const actor = { workspaceId: workspace.id, actorUserId: user.id };
   const definition = structuredClone(NEO_TRAINING_ACADEMY_EXAMPLE);
   definition.capacity.maxRecords = 1;
-  if (scheduledAction) definition.scheduledActions.push(scheduledAction);
+  if (typeof customise === "function") customise(definition);
+  else if (customise) definition.scheduledActions.push(customise);
   const draft = await createNeoApplicationDraft(db, { ...actor, key: "intake", name: "Training intake", definition });
   const application = { ...actor, definitionId: draft.id };
   const preview = await previewNeoApplicationDefinition(db, application);

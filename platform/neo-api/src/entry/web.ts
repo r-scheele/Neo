@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { neoDocumentDownloadResponse } from "./neo-document-download";
+import { neoBookingResponse } from "./neo-bookings";
 import { neoProgrammeReportResponse } from "./neo-programme-reports";
 import type { NeoApplicationCreationPlanner } from "../neo-core/application-creation";
 import { neoIndustryTemplateResponse } from "./neo-industry-templates";
@@ -541,6 +542,12 @@ export async function webResponseForRequest(
     });
   }
 
+  if (parts[0] === "seller" && parts[1] === "bookings") {
+    return await neoBookingResponse(db, method, parts, {
+      cookie: request?.cookie, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
+    });
+  }
+
   if ((parts[0] === "workspace" || parts[0] === "seller") && parts[1] === "reviews") {
     return await neoProgrammeReviewResponse(db, method, parts, url.searchParams, {
       resolveSession: resolveNeoSession, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
@@ -553,8 +560,8 @@ export async function webResponseForRequest(
 
   if (parts[0] === "seller") {
     if (parts[1] === "programmes" && parts[3] === "templates" && (method === "GET" ? parts.length === 4 : parts.length === 5)) {
-      return await neoIndustryTemplateResponse(db, env.AUTH_SESSION_SECRET, {
-        workspaceId: parts[2]!, method, step: parts[4], body: textBody, cookie: request?.cookie, contentType: request?.contentType,
+      return await neoIndustryTemplateResponse(db, {
+        workspaceId: parts[2]!, method, step: parts[4], body: textBody, resolveSession: resolveNeoSession, contentType: request?.contentType,
       });
     }
     if (parts[1] === "programmes" && parts[3] === "create" && (method === "GET" ? parts.length === 4 : parts.length === 5)) {
