@@ -89,7 +89,7 @@ export async function createBrowserFixture(
   });
 
   return {
-    async execute({ workspaceId, origin, credentialRef, phase, runId, signal, enabled }) {
+    async execute({ workspaceId, origin, credentialRef, phase, runId, signal, enabled, request }) {
       // Synthetic vault grant: all dimensions must match before the credential can be used.
       if (workspaceId !== binding.workspaceId || origin !== binding.origin || credentialRef !== binding.credentialRef
         || revoked || signal.aborted || !enabled()) return false;
@@ -97,31 +97,27 @@ export async function createBrowserFixture(
       const close = () => { void context.close().catch(() => undefined); };
       signal.addEventListener("abort", close, { once: true });
       try {
+        if (signal.aborted) return false;
         const form = `${origin}/form?run=${runId}`;
-        const submit = `${origin}/submit?run=${runId}`;
         const receipt = `${origin}/receipt?run=${runId}`;
-        const documentUrl = `${origin}/document?run=${runId}`;
         let deniedRequest = false;
         await context.route("**/*", async (route) => {
-          const request = route.request();
-          const allowed = request.method() === "GET"
-            ? (phase === "verify" ? [receipt] : phase === "inspect" ? [form, documentUrl] : [form]).includes(request.url())
-            : phase === "submit" && request.method() === "POST" && request.url() === submit;
-          if (!allowed || signal.aborted || !enabled() || revoked) {
+          const pending = route.request();
+          try {
+            if (revoked) throw new Error("Fixture credential revoked.");
+            const response = await request(pending.url(), {
+              method: pending.method(),
+              headers: { ...pending.headers(), "x-fixture-authorization": secret },
+              body: pending.postDataBuffer(),
+            });
+            await route.fulfill({
+              status: response.status, headers: Object.fromEntries(response.headers),
+              body: Buffer.from(await response.arrayBuffer()),
+            });
+          } catch {
             deniedRequest = true;
-            await route.abort();
-            return;
+            await route.abort().catch(() => undefined);
           }
-          const result = await route.fetch({
-            maxRedirects: 0, maxRetries: 0, timeout: 2_500,
-            headers: { ...request.headers(), "x-fixture-authorization": secret },
-          });
-          if (result.status() >= 300 && result.status() < 400) {
-            deniedRequest = true;
-            await route.abort();
-            return;
-          }
-          await route.fulfill({ response: result });
         });
         const page = await context.newPage();
         page.setDefaultTimeout(2_500);
