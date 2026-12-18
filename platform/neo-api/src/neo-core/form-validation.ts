@@ -69,12 +69,21 @@ export function projectNeoForm(definition: unknown, formKey: string) {
   };
 }
 
+export function numberedNeoFormFields(form: ReturnType<typeof projectNeoForm>) {
+  return form.sections.flatMap((section) => section.repeatable ? [] : section.fields.filter(
+    (field): field is NeoFieldDefinition & { identifierPrefix: string; identifierPadding: number } =>
+      field.type === "identifier" && Boolean(field.required) && !field.visibleWhen
+      && Boolean(field.identifierPrefix) && field.identifierPadding !== undefined,
+  ));
+}
+
 export function validateNeoFormAnswers(input: {
   definition: NeoApplicationDefinition;
   formKey: string;
   answers: unknown;
   mode: "draft" | "submit";
   verifiedUploads?: ReadonlyMap<string, NeoVerifiedFormUpload>;
+  retainedIdentifiers?: ReadonlyMap<string, string | null>;
 }): Record<string, AnswerRow | AnswerRow[]> {
   if (input.mode !== "draft" && input.mode !== "submit") throw formError("mode", "mode", "Choose draft or submit validation.");
   const form = projectNeoForm(input.definition, input.formKey);
@@ -119,6 +128,16 @@ export function validateNeoFormAnswers(input: {
       };
       try {
         const normalized = validateRecordData(projected, form.recordKey, prepared);
+        if (!section.repeatable) {
+          for (const field of section.fields) {
+            const retained = input.retainedIdentifiers?.get(field.key);
+            if (retained === undefined) continue;
+            if (Object.hasOwn(normalized, field.key) && normalized[field.key] !== retained) {
+              throw formError(`${path}.${field.key}`, "issuedIdentifier", "An issued identifier cannot be changed.", field);
+            }
+            if (retained !== null) normalized[field.key] = retained;
+          }
+        }
         for (const field of section.fields) {
           if (!field.calculateSumOf) continue;
           const inputs = field.calculateSumOf.map((key) => normalized[key]);
