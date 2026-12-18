@@ -105,6 +105,8 @@ test("seller application routes use the JSON planner transport and require an ex
     assert.equal(transport.mock.callCount(), 1);
     assert.equal((await billing.check(workspace.id, "ai_units")).used, 130);
     assert.equal(await db.queryOne("SELECT id FROM neo_application_definitions"), undefined);
+    await confirmTestBillingChange(billing, { workspaceId: workspace.id, actorUserId: owner.id, operationId: "test-restore",
+      transition: { kind: "change_plan", planVersionId: "planner-v1" } });
 
     const reviewPage = await webResponseForRequest(db, env, "POST", `/seller/programmes/${workspace.id}/create/preview`,
       // A repeated turn in the same session is refused by the model budget, so the HTML review uses its own description.
