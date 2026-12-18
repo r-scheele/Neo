@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { createUser } from "../src/commerce/commerce";
 import { createNeoBrowserFixtureRuntime, type NeoBrowserFixtureAdapter } from "../src/neo-core/browser-runtime";
@@ -10,6 +11,12 @@ import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { claimNextOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { createBrowserFixture } from "./support/neo-browser-fixture";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 test("browser fixture controls, durable checkpoints and verification", async (t) => {
   const url = testPostgresDatabaseUrl();
@@ -51,6 +58,24 @@ test("browser fixture controls, durable checkpoints and verification", async (t)
   });
   const begin = (key: string) => service.start(actor, request(key));
   const approval = (id: string, token: string) => service.confirm(actor, id, { token, sessionId: "session-A", eventId: "confirmed-A" });
+  async function readyToSubmit(key: string, timeLimitMs = 120_000) {
+    const run = await service.start(actor, { ...request(key), timeLimitMs });
+    await tick();
+    const review = await service.preview(actor, run.id, "session-A");
+    await approval(run.id, review.token);
+    return run.id;
+  }
+  const claim = (worker: string) => claimNextOutboxCommand(db, worker, {
+    now: now().toISOString(), browserWorkspaceId: workspace.id,
+  });
+  const auditAction = (id: string, action: string) => db.queryOne(
+    "SELECT id FROM neo_workspace_audit_events WHERE workspace_id = $1 AND subject_id = $2 AND action = $3",
+    [workspace.id, id, `neo.browser.${action}`],
+  );
+  const invalidateApproval = (id: string) => db.execute(
+    "UPDATE platform_pending_confirmations SET status = 'cancelled' WHERE tenant_id = $1 AND subject_id = $2",
+    [workspace.id, id],
+  );
 
   await t.test("rejects off-fixture targets, escalated credentials, production and other actors", async () => {
     for (const origin of ["http://127.0.0.1:9482", "http://127.0.0.1:9481@127.0.0.1:9482", "file:///fixture", "https://example.invalid"]) {
@@ -169,7 +194,7 @@ test("browser fixture controls, durable checkpoints and verification", async (t)
     assert.equal((await service.get(actor, expired.id)).failure, "unavailable");
     assert.equal(calls.length, before);
 
-    for (const limits of [{ stepLimit: 1 }, { costLimit: 2 }, { stepLimit: 2, costLimit: 3 }]) {
+    for (const limits of [{ stepLimit: 1 }, { costLimit: 2 }, { stepLimit: 2, costLimit: 3 }, { costLimit: 3 }]) {
       const limited = await service.start(actor, { ...request(randomUUID()), ...limits });
       await tick();
       const review = await service.preview(actor, limited.id, "session-A");
@@ -184,6 +209,190 @@ test("browser fixture controls, durable checkpoints and verification", async (t)
         [workspace.id, limited.id],
       ))?.status, "completed");
     }
+  });
+
+  await t.test("worker refuses attempts beyond the command limit with budget still available", async () => {
+    const run = await begin("attempt-limit");
+    const first = await claim("lost-attempt");
+    assert.equal(first?.aggregateId, run.id);
+    await db.execute("UPDATE outbox_commands SET max_attempts = 1 WHERE id = $1", [first!.id]);
+    time += 30_001;
+    const before = calls.length;
+    await tick();
+    const result = await service.get(actor, run.id);
+    assert.equal(result.failure, "attempt_limit");
+    assert.equal(result.stepsUsed, 0);
+    assert.equal(calls.length, before);
+  });
+
+  await t.test("worker rechecks the confirmation before calling submit", async () => {
+    const id = await readyToSubmit("revoked-before-submit");
+    await invalidateApproval(id);
+    await tick();
+    assert.equal((await service.get(actor, id)).failure, "confirmation");
+    assert.equal(receipts.has(id), false);
+  });
+
+  await t.test("worker rechecks the confirmation before accepting a receipt", async () => {
+    const id = await readyToSubmit("revoked-during-verify");
+    await tick();
+    const revoked = createNeoBrowserFixtureRuntime(db, { ...cfg, adapter: {
+      async execute(input) {
+        await invalidateApproval(id);
+        return await execute(input);
+      },
+    } });
+    await tick(revoked);
+    assert.equal((await service.get(actor, id)).failure, "confirmation");
+    assert.equal(await auditAction(id, "verified"), undefined);
+  });
+
+  for (const afterSubmit of [false, true]) {
+    await t.test(`worker crash ${afterSubmit ? "after" : "before"} submit recovers without another submission`, async () => {
+      const id = await readyToSubmit(`crash-${afterSubmit}`);
+      const command = await claim("crashed-worker");
+      assert.equal(command?.aggregateId, id);
+      let transactions = 0;
+      const crashDb = new Proxy(db, {
+        get(target, property) {
+          if (property !== "transaction") return Reflect.get(target, property);
+          return async (fn: Parameters<typeof db.transaction>[0]) => {
+            if (++transactions === 2 && afterSubmit) {
+              return await target.transaction(async (tx) => {
+                await fn(tx);
+                throw new Error("worker crashed");
+              });
+            }
+            const result = await target.transaction(fn);
+            if (transactions === 1 && !afterSubmit) throw new Error("worker crashed");
+            return result;
+          };
+        },
+      });
+      const crashed = createNeoBrowserFixtureRuntime(crashDb, cfg);
+      await assert.rejects(crashed.browserStep.execute(command!), /worker crashed/);
+      assert.equal((await service.get(actor, id)).checkpoint, "verify");
+      assert.equal(receipts.has(id), afterSubmit);
+      time += 30_001;
+      const before = calls.length;
+      await tick();
+      assert.deepEqual(calls.slice(before), ["verify"]);
+      assert.equal((await service.get(actor, id)).status, afterSubmit ? "verified" : "blocked");
+      assert.ok(await auditAction(id, "recovered"));
+    });
+  }
+
+  for (const control of ["stop", "takeover"] as const) {
+    await t.test(`${control} wins while another worker is inside the adapter`, async () => {
+      const entered = deferred<AbortSignal>();
+      const release = deferred<boolean>();
+      const worker = createNeoBrowserFixtureRuntime(db, { ...cfg, adapter: {
+        async execute({ signal }) {
+          entered.resolve(signal);
+          return await release.promise;
+        },
+      } });
+      const run = await worker.start(actor, request(`active-${control}`));
+      const working = tick(worker);
+      try {
+        const signal = await Promise.race([entered.promise, delay(1_500)]);
+        assert.ok(signal, "the worker reached the adapter");
+        // Takeover from a separate runtime instance exercises the database fence.
+        const operator = control === "stop" ? worker : service;
+        const result = await Promise.race([operator[control](actor, run.id), delay(1_500)]);
+        assert.equal(result?.status, control === "stop" ? "stopped" : "human_control");
+        assert.equal(signal.aborted, control === "stop");
+        if (control === "stop") await working;
+        release.resolve(true);
+        await working;
+        assert.equal((await service.get(actor, run.id)).status, result?.status);
+        assert.ok(await auditAction(run.id, "adapter_result_discarded"));
+      } finally {
+        release.resolve(false);
+        await working;
+      }
+    });
+  }
+
+  await t.test("a replacement lease wins and the same claim cannot start twice", async () => {
+    const entered = deferred<void>();
+    const release = deferred<boolean>();
+    let starts = 0;
+    const worker = createNeoBrowserFixtureRuntime(db, { ...cfg, adapter: {
+      async execute() {
+        starts++;
+        entered.resolve();
+        return await release.promise;
+      },
+    } });
+    const run = await begin("lease-replacement");
+    const first = await claim("stale-worker");
+    assert.equal(first?.aggregateId, run.id);
+    const working = worker.browserStep.execute(first!);
+    try {
+      await entered.promise;
+      await worker.browserStep.execute(first!);
+      assert.equal(starts, 1);
+      time += 30_001;
+      await tick();
+      release.resolve(false);
+      await working;
+      assert.equal((await service.get(actor, run.id)).status, "awaiting_confirmation");
+      assert.ok(await auditAction(run.id, "adapter_result_discarded"));
+      await service.stop(actor, run.id);
+    } finally {
+      release.resolve(false);
+      await working;
+    }
+  });
+
+  for (const { origin, path, method } of [
+    { origin: "http://127.0.0.1:9482", path: "form", method: "GET" },
+    { origin: "file:///private", path: "form", method: "GET" },
+    { origin: "http://user@127.0.0.1:9481", path: "form", method: "GET" },
+    { origin: fixture.origin, path: "submit", method: "POST" },
+  ]) {
+    await t.test(`runtime denies ${method} ${origin}/${path} even if the adapter reports success`, async () => {
+      const unsafe = createNeoBrowserFixtureRuntime(db, { ...cfg, adapter: {
+        async execute({ request, runId }) {
+          await request(`${origin}/${path}?run=${runId}`, { method }).catch(() => undefined);
+          return true;
+        },
+      } });
+      const run = await unsafe.start(actor, request(randomUUID()));
+      await tick(unsafe);
+      assert.equal((await service.get(actor, run.id)).failure, "navigation_blocked");
+      assert.ok(await auditAction(run.id, "navigation_blocked"));
+    });
+  }
+
+  await t.test("a timed-out submit stays uncertain and a late success can only be audited", async () => {
+    const id = await readyToSubmit("late-submit", 1_000);
+    time += 750;
+    const release = deferred<boolean>();
+    let aborted = false;
+    let verifies = 0;
+    const worker = createNeoBrowserFixtureRuntime(db, { ...cfg, adapter: {
+      async execute({ phase, signal }) {
+        if (phase === "verify") verifies++;
+        signal.addEventListener("abort", () => { aborted = true; }, { once: true });
+        return await release.promise;
+      },
+    } });
+    await tick(worker);
+    assert.equal(aborted, true);
+    assert.equal((await service.get(actor, id)).status, "blocked");
+    assert.equal((await service.get(actor, id)).checkpoint, "verify");
+    assert.ok(await auditAction(id, "adapter_aborted"));
+    assert.ok(await auditAction(id, "submit_uncertain"));
+    assert.equal(await auditAction(id, "adapter_late_result"), undefined);
+    release.resolve(true);
+    for (let attempt = 0; attempt < 50 && !await auditAction(id, "adapter_late_result"); attempt++) await delay(20);
+    assert.ok(await auditAction(id, "adapter_late_result"));
+    assert.equal(await auditAction(id, "submit_reported"), undefined);
+    assert.equal((await tick(worker)).outbox, undefined);
+    assert.equal(verifies, 0);
+    assert.equal((await service.get(actor, id)).receipt, null);
   });
 
   await t.test("worker stops waiting on an adapter that never responds", async () => {
@@ -218,7 +427,8 @@ test("browser fixture controls, durable checkpoints and verification", async (t)
         browser.enableRedirect();
         const redirected = await real.start(actor, request("redirect-refused"));
         await tick(real);
-        assert.equal((await real.get(actor, redirected.id)).status, "blocked");
+        assert.equal((await real.get(actor, redirected.id)).failure, "navigation_blocked");
+        assert.ok(await auditAction(redirected.id, "navigation_blocked"));
         assert.equal(browser.deniedOriginRequests(), 0);
 
         browser.revokeCredential();

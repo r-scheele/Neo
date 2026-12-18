@@ -88,9 +88,12 @@ one fixed synthetic form workflow through the server service
 `createNeoBrowserFixtureRuntime`. Its optional `browserStep` handler uses the
 durable worker. The existing server and worker do not enable it by default.
 The service accepts one configured fixture origin on IPv4 loopback
-(ports 9481–9489) and one opaque fixture vault reference. The fixture adapter
-must validate each request and resolve its own scoped synthetic credential.
-The test adapter is the only browser implementation.
+(ports 9481–9489) and one opaque fixture vault reference. The adapter resolves
+its scoped synthetic credential and routes every network request through the
+runtime transport. The runtime enforces the run's origin and the fixture's
+phase-specific URLs and methods. It blocks redirects and audits denied
+navigation even if the adapter reports success. The test adapter is the only
+browser implementation.
 
 The service checkpoints inspection, waits for the existing actor- and
 session-bound confirmation, submits once and then verifies the receipt
@@ -103,12 +106,17 @@ desktop receives browser input or credentials.
 Inspection and receipt checks each cost one local execution unit and submit
 costs two. Units represent fixture work, with no external billing. Each attempt
 is charged before the adapter runs, including a recovered attempt. A run needs
-enough budget for both submission and verification before it can submit.
-There is a run deadline and a maximum four-second adapter window per attempt.
-The adapter stops browser requests on cancellation, deadline or disable.
+enough budget for both submission and verification before it can submit. The
+worker commits the reservation with the queue lease before calling the adapter,
+then checks the lease, run and confirmation again before saving a result.
+Each adapter attempt gets an abort signal and at most four seconds, bounded by
+the run deadline and the lease. The adapter must stop requests and close its
+session on abort. An aborted submit is audited as uncertain and blocks the run.
+Any late result is discarded and audited. Untrusted adapters must run in a
+killable process with network access restricted to the runtime transport.
 
-Takeover pauses work at the next bounded checkpoint and invalidates queued
-worker claims for that run. The same authenticated owner can inspect progress,
+Takeover or stop can invalidate the worker's claim while the adapter is still
+running. The same authenticated owner can inspect progress,
 hand back to the worker or stop. Handback resumes from that checkpoint in a
 fresh isolated browser context. No browser profile, half-filled form or
 interactive desktop is transferred. After a submit reservation is committed,
