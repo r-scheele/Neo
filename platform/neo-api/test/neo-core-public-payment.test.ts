@@ -3,12 +3,14 @@ import { createHash, createHmac } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { readPublicNeoProgrammePayments } from "../src/neo-core/programme-payment-intents";
 import { issueNeoPublicAccessToken, resolveNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
-import { mockProgrammePaystack, publicProgrammePaymentServer, sandboxUrl, seedPublicProgrammePayment, signedProgrammeCapture } from "./neo-core-public-payment-fixture";
+import { createObservability, type StructuredLogEvent } from "../src/shared/observability";
+import { mockProgrammePaystack, programmeSandboxSecret, publicProgrammePaymentServer, sandboxUrl, seedPublicProgrammePayment, signedProgrammeCapture } from "./neo-core-public-payment-fixture";
 
 function checkoutFields(html: string, index = 0) {
   const form = [...html.matchAll(/<form method="post" action="[^"]+\/checkout">([\s\S]*?)<\/form>/g)][index]?.[1];
@@ -27,13 +29,19 @@ function checkoutWithProof(cookie: string, path: string, fields: URLSearchParams
 
 test("bound public checkout verifies payment evidence and denies invalid actions on the real HTTP route", async (t) => {
   const db = openTestDatabase();
-  const server = publicProgrammePaymentServer(db);
+  const events: StructuredLogEvent[] = [];
+  const observability = createObservability({ write: (line) => events.push(JSON.parse(line)) });
+  let server: ReturnType<typeof publicProgrammePaymentServer> | undefined;
   try {
     await runMigrations(db);
-    const { applicant, actor, other, expiresAt } = await seedPublicProgrammePayment(db);
+    const { applicant, actor, other, expiresAt } = await seedPublicProgrammePayment(db, {
+      key: "paid_notice", trigger: { type: "on_payment_verified" },
+      action: { type: "notify", capability: "notifications" },
+    });
     const placed = await applicant(1, true);
     const unplaced = await applicant(2, false);
     await assert.rejects(unplaced.submitDraft(), /capacity is full/i);
+    server = publicProgrammePaymentServer(db, { PROCESS_ROLE: "all" }, observability);
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -119,6 +127,34 @@ test("bound public checkout verifies payment evidence and denies invalid actions
     assert.deepEqual(await (await postCapture(capture.signature)).json(), { ok: true, duplicate: false });
     assert.deepEqual(await (await postCapture(capture.signature)).json(), { ok: true, duplicate: true });
     const paid = await (await request(placed.path, placedCookie)).text();
+    const deadline = performance.now() + 8_000;
+    while (!events.some(({ operation }) => operation === "scheduled_action")) {
+      assert.ok(performance.now() < deadline, "expected a settled scheduled action");
+      await delay(25);
+    }
+    const spans = events.filter(({ event }) => event === "neo_core.operation");
+    const paymentSpans = spans.filter(({ operation }) => operation === "payment_callback");
+    assert.deepEqual(paymentSpans.map(({ status, outcome }) => [status, outcome]), [
+      [401, "blocked"], [200, "completed"], [200, "completed"],
+    ]);
+    const [rejected, captured, replayed] = paymentSpans;
+    assert.notEqual(rejected?.traceId, captured?.traceId);
+    assert.equal(captured?.traceId, replayed?.traceId);
+    assert.match(String(captured?.traceId), /^[a-f0-9]{64}$/);
+    for (const operation of ["submission_status", "payment_checkout"]) {
+      assert.ok(spans.some((span) => span.operation === operation && span.status === 200 && span.traceId === captured?.traceId));
+    }
+    const scheduled = spans.filter(({ operation }) => operation === "scheduled_action");
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0]?.traceId, captured?.traceId);
+    assert.equal(scheduled[0]?.outcome, "completed");
+    assert.equal(scheduled[0]?.attempt, 1);
+    assert.ok(typeof scheduled[0]?.overdueMs === "number" && scheduled[0].overdueMs >= 0);
+    const logOutput = JSON.stringify(events);
+    for (const privateValue of [programmeSandboxSecret, placed.workspaceId, placed.submissionId, placed.formToken,
+      placed.statusToken, placedCookie, capture.signature, intent.provider_reference, "Tomi Ade", "NEO-ACAD-000101"]) {
+      assert.equal(logOutput.includes(privateValue), false);
+    }
     assert.match(paid, /Verified payments<\/dt><dd>NGN 50,000\.00/);
     assert.match(paid, /Outstanding balance<\/dt><dd>NGN 100,000\.00/);
     assert.match(await (await request(placed.path, readOnlyCookie)).text(), /NGN 100,000\.00/);
@@ -142,8 +178,12 @@ test("bound public checkout verifies payment evidence and denies invalid actions
       [createHash("sha256").update(placed.statusToken).digest("hex")]);
     assert.equal((await request(placed.path, placedCookie)).status, 404);
   } finally {
-    server.closeAllConnections();
-    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    t.mock.restoreAll();
+    if (server) {
+      const started = server;
+      started.closeAllConnections();
+      await new Promise<void>((resolve) => started.close(() => resolve()));
+    }
     await db.close();
   }
 });

@@ -211,6 +211,7 @@ type WebRequestContext = {
   sellerCatalogImportProvider?: SellerCatalogImportProvider;
   selectInsightHighlights?: import("../neo-core/programme-insights").NeoInsightSelector;
   neoApplicationCreationPlanner?: NeoApplicationCreationPlanner;
+  linkNeoSubmission?: (scope: { workspaceId: string; submissionId: string }) => void;
 };
 
 export type WebResponse = {
@@ -460,7 +461,7 @@ export async function webResponseForRequest(
     return await neoPublicRegistrationResponse(db, env, method, parts, url.searchParams, {
       body: rawBody, cookie: request?.cookie, contentType: request?.contentType,
       storage: request?.uploadStorage, inspect: request?.inspectNeoDocument,
-      programmeSandboxPayments: request?.programmeSandboxPayments,
+      programmeSandboxPayments: request?.programmeSandboxPayments, linkSubmission: request?.linkNeoSubmission,
     });
   }
   const textBody = bodyText(rawBody);

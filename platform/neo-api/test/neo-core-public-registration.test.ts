@@ -304,8 +304,9 @@ test("a capped programme link starts one guest draft and its status remains avai
       assert.match(String(missingDocument.body), /role="alert">Lettre &lt;scolaire&gt; est obligatoire\.<\/p>/);
 
       await db.execute(
-        "UPDATE rate_limit_buckets SET request_count = 60, reset_at = $1 WHERE bucket_key = $2",
-        [new Date(Date.now() + 60_000).toISOString(), "registration:127.0.0.1:GET:/register"],
+        `UPDATE rate_limit_buckets SET request_count = 60, reset_at = $1
+         WHERE split_part(bucket_key, ':', 1) = 'registration' AND split_part(bucket_key, ':', 3) = 'GET'`,
+        [new Date(Date.now() + 60_000).toISOString()],
       );
       const throttled = await request(draftPath, draftCookie);
       assert.equal(throttled.status, 429);
