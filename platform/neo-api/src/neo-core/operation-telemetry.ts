@@ -7,7 +7,8 @@ import type { Observability } from "../shared/observability";
 type SubmissionScope = { workspaceId: string; submissionId: string };
 export type NeoCoreHttpOperation =
   | "registration" | "submission_status" | "submission_write" | "document_upload"
-  | "payment_checkout" | "payment_callback" | "document_download" | "application_review" | "application_definition";
+  | "payment_checkout" | "payment_callback" | "document_download" | "application_review" | "application_definition"
+  | "profile_memory" | "booking";
 
 export function createNeoCoreTelemetry(observability: Observability, correlationSecret?: string) {
   function submissionTrace(scope?: SubmissionScope) {

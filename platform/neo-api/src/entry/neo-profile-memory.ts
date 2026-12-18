@@ -7,12 +7,12 @@ import {
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
 import { escapeHtml, programmeHtmlResponse } from "./neo-programme-pages";
-import { resolveNeoProgrammeSession } from "./neo-programme-session";
+import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 export async function neoProfileMemoryResponse(
   db: AppDatabase, method: "GET" | "POST", parts: string[],
-  request: { body: string; contentType?: string; cookie?: string; secret?: string },
+  request: { body: string; contentType?: string; resolveSession: NeoProgrammeSessionResolver; secret?: string },
 ): Promise<WebResponse> {
   const seller = parts[0] === "seller";
   const workspaceId = parts[2];
@@ -21,15 +21,19 @@ export async function neoProfileMemoryResponse(
   if (parts.length !== 3 || !workspaceId || !/^[A-Za-z0-9_-]{1,200}$/.test(workspaceId)) {
     return page(404, "<h1>Profile memory is unavailable.</h1>");
   }
-  const session = await resolveNeoProgrammeSession(db, seller, request.cookie, request.secret);
-  if (!session || !request.secret) return page(401, "<h1>Sign in to manage profile memory.</h1>");
+  // Memory forms are signed with the session secret, so a server without one never serves them.
+  const signIn = () => page(401, "<h1>Sign in to manage profile memory.</h1>");
+  if (!request.secret) return signIn();
+  const secret = request.secret;
+  const session = await request.resolveSession(seller);
+  if (!session) return signIn();
 
   const surface = seller ? "seller" : "workspace";
   const base = `/${surface}/profile-memory/${workspaceId}`;
   const actor = { ...session, workspaceId };
   function sign(category: string, action: string, event: string, revision: string, expires: number) {
     return signNeoApplicationPreview(actor, ["neo-profile-memory-v1", surface, PROFILE_MEMORY_PURPOSE, category, action, event, revision],
-      expires, request.secret!);
+      expires, secret);
   }
   function form(category: ProfileMemoryCategory, action: ProfileMemoryAction, revision: string | null, fields: string, label: string) {
     const event = randomUUID();

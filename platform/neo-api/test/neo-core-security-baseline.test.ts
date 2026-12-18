@@ -59,6 +59,16 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
     assert.equal(template.status, 429);
     await template.arrayBuffer();
     assert.deepEqual([events.at(-1)?.operation, events.at(-1)?.status], ["application_definition", 429]);
+    // Profile memory and booking routes are session-protected staff routes on the same per-surface bucket.
+    for (const [path, method, operation] of [
+      [`/workspace/profile-memory/${marker}`, "GET", "profile_memory"],
+      [`/seller/bookings/${marker}/schedule/booking/payment`, "POST", "booking"],
+    ] as const) {
+      const limited = await request(path, method);
+      assert.equal(limited.status, 429);
+      await limited.arrayBuffer();
+      assert.deepEqual([events.at(-1)?.operation, events.at(-1)?.status], [operation, 429]);
+    }
 
     await db.execute("ALTER TABLE neo_programme_payment_intents RENAME TO neo_private_fixture_intents");
     const capture = signedProgrammeCapture({
@@ -85,7 +95,7 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
     const failed = await request(routes[0]!.path(marker), "POST");
     assert.equal(failed.status, 500);
     assert.deepEqual(await failed.json(), { ok: false, error: "Request failed." });
-    assert.equal(events.length, routes.length * 2 + 3);
+    assert.equal(events.length, routes.length * 2 + 5);
     for (const event of events) {
       assert.equal(event.event, "neo_core.operation");
       assert.equal(event.level, Number(event.status) >= 500 ? "error" : event.status === 429 ? "warn" : "info");

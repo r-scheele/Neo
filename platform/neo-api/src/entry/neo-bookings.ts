@@ -2,7 +2,7 @@ import { NeoBookingError } from "../neo-core/booking-availability";
 import { confirmNeoBookingPayment, listNeoBookingNotices } from "../neo-core/bookings";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
-import { resolveNeoProgrammeSession } from "./neo-programme-session";
+import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 function reply(status: number, data: unknown): WebResponse {
@@ -14,13 +14,13 @@ function reply(status: number, data: unknown): WebResponse {
 
 export async function neoBookingResponse(
   db: AppDatabase, method: string, parts: string[],
-  request: { cookie?: string; secret?: string; body?: string; contentType?: string },
+  request: { resolveSession: NeoProgrammeSessionResolver; body?: string; contentType?: string },
 ): Promise<WebResponse> {
   const [, , workspaceId, scheduleId, target, action] = parts;
   const notices = method === "GET" && target === "notices" && parts.length === 5;
   const payment = method === "POST" && action === "payment" && parts.length === 6;
   if (!workspaceId || !scheduleId || !target || (!notices && !payment)) return reply(404, { error: "Booking route unavailable." });
-  const session = await resolveNeoProgrammeSession(db, true, request.cookie, request.secret);
+  const session = await request.resolveSession(true);
   if (!session) return reply(401, { error: "Sign in to access bookings." });
   const scope = { workspaceId, scheduleId, actorUserId: session.actorUserId };
   try {

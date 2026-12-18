@@ -1039,6 +1039,8 @@ function neoCoreHttpOperation(method: string | undefined, pathname: string): Neo
   }
   if (parts[0] !== "workspace" && parts[0] !== "seller") return undefined;
   if (parts[1] === "documents") return "document_download";
+  if (parts[1] === "profile-memory") return "profile_memory";
+  if (parts[0] === "seller" && parts[1] === "bookings") return "booking";
   if (parts[1] === "programmes" && (parts[3] === "create" || parts[3] === "definitions" || parts[3] === "templates")) {
     return "application_definition";
   }
@@ -1051,7 +1053,8 @@ function neoCoreHttpOperation(method: string | undefined, pathname: string): Neo
 function rateLimitRule(method: string | undefined, pathname: string, neoOperation?: NeoCoreHttpOperation): RateLimitRule | undefined {
   if (neoOperation === "document_upload") return NEO_UPLOAD_RATE_LIMIT;
   if (neoOperation === "document_download") return NEO_DOWNLOAD_RATE_LIMIT;
-  if (neoOperation === "application_review" || neoOperation === "application_definition") return NEO_REVIEW_RATE_LIMIT;
+  if (neoOperation === "application_review" || neoOperation === "application_definition"
+    || neoOperation === "profile_memory" || neoOperation === "booking") return NEO_REVIEW_RATE_LIMIT;
   if (isNeoPublicRegistrationPath(pathname)) return REGISTRATION_RATE_LIMIT;
   if (method === "POST" && (pathname === "/api/homes/auth/challenge" || pathname === "/api/homes/auth/verify")) return AUTH_RATE_LIMIT;
   if ((method === "POST" && (pathname === "/seller/claim" || pathname === "/admin/claim")) || (method === "GET" && (pathname === "/seller/verify" || pathname === "/admin/verify"))) {

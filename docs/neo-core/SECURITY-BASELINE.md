@@ -51,7 +51,7 @@ including work that settles without a provider handoff.
 | Registration, resume and status or checkout | 60 |
 | Applicant upload | 45 |
 | Document download | 30 |
-| Session-protected programme creation, editing, reports, review and organiser task review | 120 |
+| Session-protected programme creation, editing, reports, review, organiser task review, profile memory and booking routes | 120 |
 
 The new review, definition, document download and upload buckets use a keyed
 digest of the verified session user ID when a session applies. Requests without
