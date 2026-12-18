@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { eraseParticipantProfileMemory, hasParticipantProfileMemory } from "../neo-core/profile-memory";
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
@@ -651,15 +652,25 @@ const providerHandler: PrivacyDomainHandler = {
 
 const retentionHandler = defineHandler({
   category: "retention_preferences",
-  handlerVersion: "neo-privacy-retention-v1",
+  handlerVersion: "neo-privacy-retention-v2",
   operation: "delete",
-  async inventory(_db, subject) {
-    return [{ operation: "delete", subjectReference: `user:${subject.userId}` }];
+  async inventory(db, subject) {
+    const items: PrivacyInventoryItem[] = [{ operation: "delete", subjectReference: `user:${subject.userId}` }];
+    if (await hasParticipantProfileMemory(db, subject.userId)) {
+      items.push({ operation: "delete", subjectReference: `profile-memory:${subject.userId}` });
+    }
+    return items;
   },
-  async execute(db, { subject, now }) {
+  async execute(db, { subject, now, task }) {
+    if (task.subjectReference === `profile-memory:${subject.userId}`) {
+      return await eraseParticipantProfileMemory(db, subject.userId);
+    }
     await fulfilRetentionPrivacyDeletion(db, subject.userId, now);
   },
-  async postcondition(db, { subject }) {
+  async postcondition(db, { subject, task }) {
+    if (task.subjectReference === `profile-memory:${subject.userId}`) {
+      return outcomeForCount(Number(await hasParticipantProfileMemory(db, subject.userId)));
+    }
     const row = await db.queryOne<{ count: number }>(
       `SELECT
         (SELECT COUNT(*) FROM buyer_notification_deliveries WHERE buyer_id = $1)

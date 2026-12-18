@@ -17,6 +17,7 @@ import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
 import { neoApplicationMessagingQueue, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
 import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campaigns";
 import { purgeExpiredNeoDocuments, type NeoDocumentInspection } from "../neo-core/document-collection";
+import { purgeExpiredProfileMemory } from "../neo-core/profile-memory";
 import { createNeoProgrammeSandboxPaystackProvider, NeoProgrammePaymentError, receiveNeoProgrammePaymentWebhook } from "../neo-core/programme-payment-intents";
 import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../neo-core/programme-message-sources";
 import { randomUUID } from "node:crypto";
@@ -292,6 +293,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }
       if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoDocumentCleanup >= 30_000) {
         lastNeoDocumentCleanup = Date.now();
+        await purgeExpiredProfileMemory(db).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Profile memory cleanup failed", error instanceof Error ? error.name : "UnknownError");
+        });
         await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5 }).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", error instanceof Error ? error.name : "UnknownError");
         });

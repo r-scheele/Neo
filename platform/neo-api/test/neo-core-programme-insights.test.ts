@@ -9,6 +9,7 @@ import { NEO_TRAINING_ACADEMY_EXAMPLE, NEO_FOOTBALL_COMPETITION_EXAMPLE } from "
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, revokeNeoWorkspaceMember } from "../src/neo-core/membership";
 import { readNeoProgrammeInsights, type NeoInsightSelector } from "../src/neo-core/programme-insights";
+import { changeProfileMemory, PROFILE_MEMORY_FORM_MS, PROFILE_MEMORY_PURPOSE } from "../src/neo-core/profile-memory";
 import { exportNeoProgrammePaymentSummary } from "../src/neo-core/programme-payment-intents";
 import type { NeoReportActor } from "../src/neo-core/programme-reporting";
 import { createProgrammeInstance } from "../src/neo-core/programme-runtime";
@@ -101,6 +102,44 @@ async function refund(scope: string[], intent: string, amount: number) {
 function request(instanceIds: string[], metrics = ["revenue", "completion", "records"]) {
   return { selection: { instanceIds, metrics }, fromMonth: "2026-01", throughMonth: "2026-03" };
 }
+
+test("insights pass only relevant, current programme memory to the mock selector", async () => {
+  const actor = await owner("+2348010177011");
+  const league = await programme(actor, "memory-league", "Community League");
+  await application(actor, league.id, "draft", STALE);
+  await application(actor, league.id, "changes_requested", FEB);
+  const input = request([league.id], ["completion"]);
+  const purpose = PROFILE_MEMORY_PURPOSE;
+  const grant = { purpose, category: "preference", action: "grant", event: randomUUID(), revision: null,
+    eventExpiresAt: Date.now() + PROFILE_MEMORY_FORM_MS };
+  const save = { ...grant, action: "save", event: randomUUID(), revision: grant.event, value: "brief" };
+  const profile = { ...grant, category: "profile", event: randomUUID() };
+  await changeProfileMemory(db, actor, profile);
+  await changeProfileMemory(db, actor, { ...profile, action: "save", event: randomUUID(), revision: profile.event, value: "finance" });
+  await changeProfileMemory(db, actor, grant);
+  await changeProfileMemory(db, actor, save);
+  const result = await readNeoProgrammeInsights(db, actor, { ...input, summaryLength: "standard" }, {
+    now: NOW,
+    selectHighlights: async (facts, _signal, memory) => {
+      assert.deepEqual(memory, { summaryLength: "standard" });
+      assert.doesNotMatch(JSON.stringify({ facts, memory }), /finance|@example|source_event|consent/);
+      return [facts[1]!.id];
+    },
+  });
+  assert.equal(result.explanation.method, "ai_selected");
+  let seen: unknown;
+  const afterWithdrawal = await readNeoProgrammeInsights(db, actor, input, {
+    now: NOW,
+    selectHighlights: async (facts, _signal, memory) => {
+      seen = memory;
+      await changeProfileMemory(db, actor, { ...grant, action: "withdraw", event: randomUUID(), revision: save.event });
+      return [facts[1]!.id];
+    },
+  });
+  assert.deepEqual(seen, { summaryLength: "brief" });
+  assert.equal(afterWithdrawal.explanation.method, "recorded_facts");
+  assert.deepEqual(afterWithdrawal.explanation.highlights, afterWithdrawal.facts.map(({ id }) => id));
+});
 
 test("matches scoped registrations, records and ledger evidence, with exact counts and current-month exclusion", async () => {
   const actor = await owner("+2348016500001");

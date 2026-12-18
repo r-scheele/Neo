@@ -7,7 +7,7 @@ export type NeoCoreDataRetention = {
 };
 
 export type NeoCoreDataDeletion = {
-  method: "cascade_on_workspace_delete" | "revoke_and_expire" | "immutable_audit_minimize";
+  method: "cascade_on_workspace_delete" | "revoke_and_expire" | "immutable_audit_minimize" | "participant_erase";
   note: string;
 };
 
@@ -21,6 +21,20 @@ export type NeoCoreTableClassification = {
 };
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
+  {
+    table: "neo_profile_memory", category: "workspace_metadata",
+    privacySensitiveFields: ["participant_id", "value", "source_event", "consent_source_event"],
+    retention: { kind: "fixed_days", days: 90, note: "Consent and choices expire 90 days after grant." },
+    deletion: { method: "participant_erase", note: "Withdrawal clears the category immediately. Privacy fulfilment erases all participant rows under its scoped hold rules. Workspace deletion cascades." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_profile_memory_events", category: "audit",
+    privacySensitiveFields: ["participant_id", "source_event", "supersedes_source_event"],
+    retention: { kind: "fixed_days", days: 90, note: "Confirmation and replay evidence has no saved choices. It expires after 90 days." },
+    deletion: { method: "participant_erase", note: "Privacy fulfilment deletes confirmation evidence under its scoped hold rules. Workspace deletion cascades." },
+    legalHold: "supported",
+  },
   {
     table: "neo_report_schedules",
     category: "workspace_metadata",
