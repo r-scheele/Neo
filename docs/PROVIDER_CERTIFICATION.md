@@ -103,8 +103,10 @@ fixture tests alone does not enable a live adapter.
 ### Connection credential coverage
 
 The [connection framework tests](../platform/neo-api/test/neo-core-external-connections.test.ts)
-scan these paths for synthetic credentials, including encoded forms and fragments, and
-guard against new source and script consumers that would need coverage.
+scan these paths for synthetic credentials and guard against new source and script consumers
+that would need coverage. The scan matches each whole credential in its raw, URL, JSON, base64,
+base64url and hex forms, and any fragment of ten or more characters in lowercase or uppercase.
+Encoded fragments, such as base64 of part of a credential, are not matched.
 
 | Sink | Paths scanned | Credential boundary checked by the tests |
 | --- | --- | --- |

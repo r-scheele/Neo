@@ -28,14 +28,18 @@ import { createObservability } from "../src/shared/observability";
 const credentials = () => ({ token: randomBytes(32).toString("hex"), webhookSecret: randomBytes(32).toString("hex") });
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
+// Every longer leaked fragment contains a window of this length. Ten hex characters keep a
+// chance collision with unrelated hex output negligible.
+const FRAGMENT_LENGTH = 10;
+
 function credentialMarkers(secrets: string[], binarySecrets: Buffer[]) {
   const markers = new Set<string>();
   for (const secret of secrets) {
     markers.add(secret);
     markers.add(encodeURIComponent(secret));
     markers.add(JSON.stringify(secret).slice(1, -1));
-    for (let start = 0; start <= secret.length - 8; start++) {
-      for (let end = start + 8; end <= secret.length; end++) markers.add(secret.slice(start, end));
+    for (const form of new Set([secret, secret.toUpperCase()])) {
+      for (let start = 0; start <= form.length - FRAGMENT_LENGTH; start++) markers.add(form.slice(start, start + FRAGMENT_LENGTH));
     }
   }
   for (const bytes of [...secrets.map((secret) => Buffer.from(secret)), ...binarySecrets]) {
