@@ -10,7 +10,8 @@ export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_c
 export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "dead_letter";
 export const NEO_APPLICATION_MESSAGE = "neo_application_message" as const;
 export const NEO_SCHEDULED_COMMAND = "neo_scheduled_action" as const;
-export type OutboxCommandType = typeof NEO_APPLICATION_MESSAGE | typeof NEO_SCHEDULED_COMMAND
+export const NEO_PROCEDURE_STEP = "neo_procedure_step" as const;
+export type OutboxCommandType = typeof NEO_APPLICATION_MESSAGE | typeof NEO_SCHEDULED_COMMAND | typeof NEO_PROCEDURE_STEP
   | "whatsapp_send" | "domain_notification" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
 export type OutboxStatus = "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled";
 export type DeliveryMode = "direct" | "outbox";
@@ -264,7 +265,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
          )
          UPDATE outbox_commands command SET status = 'processing',
            attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
-           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message')
+           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message', 'neo_procedure_step')
              OR (command.domain = 'neo-registration' AND command.command_type = 'whatsapp_send') THEN $7 ELSE $3 END,
            lease_expires_at = $4, error_type = NULL, error_message = NULL, updated_at = $5
          FROM candidate WHERE command.id = candidate.id
@@ -306,8 +307,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
       `UPDATE outbox_commands SET status = 'processing', attempts = attempts + $7, lease_owner = $1, lease_expires_at = $2,
        error_type = NULL, error_message = NULL, updated_at = $3
        WHERE id = $4 AND ((status IN ('pending', 'retry') AND next_attempt_at <= $5) OR (status = 'processing' AND lease_expires_at <= $6))`,
-      [scheduled || row.command_type === NEO_APPLICATION_MESSAGE
-        || isRegistrationDelivery({ domain: row.domain, commandType: row.command_type }) ? fencedLeaseOwner : workerId,
+      [scheduled || usesFencedOutboxClaim({ domain: row.domain, commandType: row.command_type }) ? fencedLeaseOwner : workerId,
         leaseExpiresAt, now, row.id, now, now, expiredFinalClaim ? 0 : 1],
     );
     if (Number(result.changes) !== 1) return undefined;
@@ -549,6 +549,10 @@ function isRegistrationDelivery(command: { domain: string; commandType: string }
   return command.domain === "neo-registration" && command.commandType === "whatsapp_send";
 }
 
+function usesFencedOutboxClaim(command: { domain: string; commandType: string }): boolean {
+  return command.commandType === NEO_APPLICATION_MESSAGE || command.commandType === NEO_PROCEDURE_STEP || isRegistrationDelivery(command);
+}
+
 async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, error: unknown, time?: string) {
   const rejected = isRegistrationDelivery(command) && error instanceof TemporaryRegistrationRejection;
   // Retry only settlement under the original lease. A rejected send has no receipt to reconcile.
@@ -573,7 +577,7 @@ async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, erro
 async function settleOutboxClaim<T>(
   db: AppDatabase, command: OutboxCommand, time: string | undefined, settle: (db: AppDatabase) => Promise<T>,
 ): Promise<T | undefined> {
-  if (command.commandType !== NEO_APPLICATION_MESSAGE && !isRegistrationDelivery(command)) return await settle(db);
+  if (!usesFencedOutboxClaim(command)) return await settle(db);
   return await db.transaction(async (transaction) => {
     const leaseExpiresAt = await lockMessageClaim(transaction, command);
     if (leaseExpiresAt && leaseExpiresAt > (time ?? new Date().toISOString())) return await settle(transaction);
