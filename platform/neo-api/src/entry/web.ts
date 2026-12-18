@@ -545,13 +545,13 @@ export async function webResponseForRequest(
 
   if ((parts[0] === "workspace" || parts[0] === "seller") && parts[1] === "profile-memory") {
     return await neoProfileMemoryResponse(db, method, parts, {
-      cookie: request?.cookie, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
+      resolveSession: resolveNeoSession, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
     });
   }
 
   if (parts[0] === "seller" && parts[1] === "bookings") {
     return await neoBookingResponse(db, method, parts, {
-      cookie: request?.cookie, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
+      resolveSession: resolveNeoSession, body: textBody, contentType: request?.contentType,
     });
   }
 

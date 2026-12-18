@@ -7,12 +7,12 @@ import {
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
 import { escapeHtml, programmeHtmlResponse } from "./neo-programme-pages";
-import { resolveNeoProgrammeSession } from "./neo-programme-session";
+import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 export async function neoProfileMemoryResponse(
   db: AppDatabase, method: "GET" | "POST", parts: string[],
-  request: { body: string; contentType?: string; cookie?: string; secret?: string },
+  request: { body: string; contentType?: string; resolveSession: NeoProgrammeSessionResolver; secret?: string },
 ): Promise<WebResponse> {
   const seller = parts[0] === "seller";
   const workspaceId = parts[2];
@@ -21,7 +21,7 @@ export async function neoProfileMemoryResponse(
   if (parts.length !== 3 || !workspaceId || !/^[A-Za-z0-9_-]{1,200}$/.test(workspaceId)) {
     return page(404, "<h1>Profile memory is unavailable.</h1>");
   }
-  const session = await resolveNeoProgrammeSession(db, seller, request.cookie, request.secret);
+  const session = request.secret ? await request.resolveSession(seller) : undefined;
   if (!session || !request.secret) return page(401, "<h1>Sign in to manage profile memory.</h1>");
 
   const surface = seller ? "seller" : "workspace";
