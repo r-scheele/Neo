@@ -1095,7 +1095,7 @@ function sortByKey<T extends { key: string }>(values: T[]): T[] {
   return [...values].sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
 }
 
-function canonicalJsonString(value: unknown): string {
+export function canonicalJsonString(value: unknown): string {
   if (value === null) return "null";
   if (typeof value === "boolean" || typeof value === "number") return JSON.stringify(value);
   if (typeof value === "string") return JSON.stringify(value);

@@ -7,7 +7,7 @@ import {
   type NeoDocumentInspection, type PublicNeoDocumentUpload,
 } from "./document-collection";
 import type { UploadStorage } from "../shared/uploads";
-import { projectNeoForm, validateNeoFormAnswers, type NeoVerifiedFormUpload } from "./form-validation";
+import { numberedNeoFormFields, projectNeoForm, validateNeoFormAnswers, type NeoVerifiedFormUpload } from "./form-validation";
 import {
   commitPreparedProgrammeForm, createStaffProgrammeFormApplication, createPublicProgrammeApplication, NEO_PROGRAMME_LIFECYCLE_ACTIONS,
   type NeoProgrammeInstanceStatus, type NeoProgrammeSubmissionStatus,
@@ -24,9 +24,11 @@ type Instance = { version_id: string; status: NeoProgrammeInstanceStatus; closes
 type Binding = {
   form_key: string;
   revision: number;
+  definition_id: string;
   version_id: string;
   answers_json: string;
   status: NeoProgrammeSubmissionStatus;
+  submitted_at: string | null;
   created_by_user_id: string | null;
 };
 const PUBLIC_FORM_COMPONENTS = new Set(["text", "form", "registration", "upload", "payment"]);
@@ -127,6 +129,10 @@ export async function recoverNeoFormDraft(
     if (draft.status !== "draft" && draft.status !== "changes_requested") throw unavailable();
     const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
     const form = projectNeoForm(compiled.definition, draft.form_key);
+    const generated = new Set(numberedNeoFormFields(form).map(({ key }) => key));
+    form.sections = form.sections.map((section) => section.repeatable ? section : {
+      ...section, fields: section.fields.filter(({ key }) => !generated.has(key)),
+    });
     return {
       ...(replacement && { replacement }),
       versionId: draft.version_id, revision: draft.revision, status: draft.status, form,
@@ -211,9 +217,16 @@ async function saveFormRevision(tx: AppDatabase, input: DraftUpdate, draft: Bind
   if (draft.status !== "draft" && draft.status !== "changes_requested") throw unavailable();
   const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
   const form = projectNeoForm(compiled.definition, draft.form_key);
+  const retainedIdentifiers = new Map<string, string | null>();
+  const previous = draft.submitted_at ? JSON.parse(draft.answers_json) as Record<string, unknown> : {};
+  for (const { key } of numberedNeoFormFields(form)) {
+    const value = previous[key];
+    retainedIdentifiers.set(key, typeof value === "string" && value ? value : null);
+  }
   const answers = validateNeoFormAnswers({
     definition: compiled.definition, formKey: draft.form_key, answers: input.answers, mode: "draft",
     verifiedUploads: await verifiedFormUploads(tx, input, lookupUploads),
+    retainedIdentifiers,
   });
   const stored: Record<string, unknown> = Object.create(null);
   const repeated: Record<string, unknown> = Object.create(null);
@@ -284,11 +297,45 @@ async function prepareFormSubmission(tx: AppDatabase, input: DraftSubmission, dr
 
   const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
   const form = projectNeoForm(compiled.definition, draft.form_key);
+  const stored = JSON.parse(draft.answers_json) as Record<string, unknown>;
+  const scope = [input.workspaceId, input.instanceId, input.submissionId];
+  const pending = numberedNeoFormFields(form).filter(({ key }) => {
+    const value = stored[key];
+    return !draft.submitted_at || typeof value !== "string" || !value;
+  });
+  if (pending.length) {
+    // Lock the intake first, then all sequences in its definition with one transaction lock.
+    await tx.queryOne("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      [`neo-form-numbering:${input.workspaceId}:${draft.definition_id}`]);
+  }
+  for (const { key, identifierPrefix, identifierPadding } of pending) {
+    const rows = await tx.query<{ value: string }>(
+      `SELECT lower((s.answers_json::jsonb ->> $4::text) COLLATE "C") AS value
+       FROM neo_programme_instances i
+       JOIN neo_programme_submissions s ON s.workspace_id = i.workspace_id AND s.instance_id = i.id
+       WHERE i.workspace_id = $1 AND i.definition_id = $2 AND s.record_key = $3 AND s.kind = 'application'
+         AND s.submitted_at IS NOT NULL AND s.answers_json::jsonb ? $4::text`,
+      [input.workspaceId, draft.definition_id, form.recordKey, key],
+    );
+    const used = new Set(rows.map(({ value }) => value));
+    let number = 1;
+    let value: string;
+    do {
+      value = identifierPrefix + String(number++).padStart(identifierPadding, "0");
+    } while (used.has(value.toLowerCase()));
+    stored[key] = value;
+  }
   const answers = validateNeoFormAnswers({
     definition: compiled.definition, formKey: draft.form_key, mode: "submit",
-    answers: unpackSections(form, JSON.parse(draft.answers_json) as Record<string, unknown>),
+    answers: unpackSections(form, stored),
     verifiedUploads: await verifiedFormUploads(tx, input, lookupUploads),
   });
+  if (pending.length) {
+    await tx.execute(
+      "UPDATE neo_programme_submissions SET answers_json = $4 WHERE workspace_id = $1 AND instance_id = $2 AND id = $3",
+      [...scope, JSON.stringify(stored)],
+    );
+  }
   const limit = compiled.definition.capacity.participantLimits.find((item) => item.recordKey === form.recordKey);
   const repeating = form.sections.filter((section) => section.repeatable);
   if (limit && repeating.length !== 1) {
@@ -307,7 +354,6 @@ async function prepareFormSubmission(tx: AppDatabase, input: DraftSubmission, dr
     if (field.key === duplicateParticipantField) participantIds = ids;
   }
   const duplicateKey = duplicateFields && formDuplicateKey(form, answers, duplicateFields);
-  const scope = [input.workspaceId, input.instanceId, input.submissionId];
   const activeApplications = `s.workspace_id = $1 AND s.instance_id = $2 AND s.id <> $3
     AND s.status IN ('submitted', 'under_review', 'changes_requested', 'approved')`;
   const duplicateRegistration = duplicateKey && await tx.queryOne(
@@ -373,7 +419,7 @@ async function lockOpenInstance(db: AppDatabase, input: Programme, submissionId?
 
 async function readBoundDraft(db: AppDatabase, input: DraftRef): Promise<Binding> {
   const draft = await db.queryOne<Binding>(
-    `SELECT f.form_key, f.revision, i.version_id, s.answers_json, s.status, s.created_by_user_id
+    `SELECT f.form_key, f.revision, i.definition_id, i.version_id, s.answers_json, s.status, s.submitted_at, s.created_by_user_id
      FROM neo_form_drafts f
      JOIN neo_programme_submissions s ON s.workspace_id = f.workspace_id AND s.instance_id = f.instance_id AND s.id = f.submission_id
      JOIN neo_programme_instances i ON i.workspace_id = f.workspace_id AND i.id = f.instance_id
