@@ -116,10 +116,15 @@ Application creation uses the signed-in workspace session as the goal and the
 normalized description as the turn. A replay reports that the turn was already
 attempted. Neo does not store the description or model output for replay.
 
-Programme insights groups model turns by signed-in workspace actor, selected
-programmes, metrics and reporting months. Each fresh selection attempt is a turn.
-Only a cache miss can reserve AI units. If the budget or plan allowance cannot
-cover the call, the report shows the ordered recorded highlights.
+Programme insights groups model turns by signed-in workspace actor, UTC day, selected
+programmes, metrics and reporting months, so the `goal` ceiling is a daily allowance
+per report. Each fresh selection attempt is a turn. Only a cache miss can reserve AI
+units, and each turn reserves at most 128 output tokens whatever the policy's
+`maximumOutputTokens`. The insight selector uses the policy's `primary` or
+`fallback` model; `AI_DRAFT_MODEL` does not choose it. If the budget or plan
+allowance cannot cover the call, the report shows the ordered recorded highlights and
+logs `insight_planner.fallback` with reason `budget_unavailable` or `plan_limit`.
+A reader without workspace-wide programme management permission logs `not_permitted`.
 
 The immutable workspace usage ledger keeps the reservation and settles against
 reported usage in the original plan period. A timeout, unknown usage, or a

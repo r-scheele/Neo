@@ -5,6 +5,7 @@ import type { Observability } from "../shared/observability";
 import { createNeoJsonPlannerTransportFromEnv, OpenAiJsonPlannerError } from "../shared/whatsapp-provider";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { parseNeoModelBudget, runNeoModelBudget } from "./model-budget";
+import { NeoTenantIsolationError } from "./tenant-isolation";
 import { PROGRAMME_OPEN_PAYMENT_CASES_SQL, PROGRAMME_PAYABLE_STATES, PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL } from "./programme-payment-balances";
 import { programmeCheckoutNeedsReviewSql, programmePaymentSlots } from "./programme-payment-intents";
 import {
@@ -41,7 +42,11 @@ const SELECT_TIMEOUT_MS = 1500;
 const SELECTION_TTL_MS = 10 * 60_000;
 const FALLBACK_TTL_MS = 5_000;
 const MAX_CACHE_ENTRIES = 256;
-const NO_MODEL_SELECTION = Symbol();
+const MAX_OUTPUT_TOKENS = 128;
+type SelectionRefusal = "budget_unavailable" | "plan_limit" | "replay";
+class NoModelSelection {
+  constructor(readonly reason: SelectionRefusal) {}
+}
 
 type CacheEntry = { selection: Promise<string[] | undefined>; expiresAt?: number };
 type SelectionCache = { entries: Map<string, CacheEntry>; log?: Observability["log"] };
@@ -53,7 +58,13 @@ export function createNeoInsightSelectorFromEnv(env: RuntimeEnv, log?: Observabi
 
   const transport = env.MOCK_AI_PROVIDER ? undefined : createNeoJsonPlannerTransportFromEnv(env, SELECT_TIMEOUT_MS);
   if (!transport && !env.MOCK_AI_PROVIDER) return undefined;
-  const policy = parseNeoModelBudget(env.NEO_MODEL_BUDGET);
+  const configured = parseNeoModelBudget(env.NEO_MODEL_BUDGET);
+  // Reserve against the output this request can actually use, not the shared policy ceiling.
+  const capped = <M extends { maximumOutputTokens: number }>(model: M) =>
+    ({ ...model, maximumOutputTokens: Math.min(MAX_OUTPUT_TOKENS, model.maximumOutputTokens) });
+  const policy = configured && {
+    ...configured, primary: capped(configured.primary), ...(configured.fallback ? { fallback: capped(configured.fallback) } : {}),
+  };
   // Only the highlight limit leaves the server; saved preferences are applied by the fact order.
   const select: NeoInsightSelector = async (facts, signal, memory, { db, actor, goalRef }) => {
     const input = [
@@ -77,7 +88,7 @@ export function createNeoInsightSelectorFromEnv(env: RuntimeEnv, log?: Observabi
             return { value, usage: { inputTokens, outputTokens: 16 } };
           }
           const { proposedOutput, providerUsage } = await transport.generate(() => ({
-            model: model.model, input, max_output_tokens: Math.min(128, model.maximumOutputTokens),
+            model: model.model, input, max_output_tokens: model.maximumOutputTokens,
             text: { format: { type: "json_object" } },
           }), signal);
           return { value: Object.keys(proposedOutput).length === 1 ? proposedOutput.highlightIds : undefined, usage: providerUsage };
@@ -88,7 +99,7 @@ export function createNeoInsightSelectorFromEnv(env: RuntimeEnv, log?: Observabi
       },
     });
     if (failure) throw failure.error;
-    return "value" in result ? result.value : NO_MODEL_SELECTION;
+    return "value" in result ? result.value : new NoModelSelection(result.kind);
   };
   selectionCaches.set(select, { entries: new Map(), log });
   return select;
@@ -139,7 +150,11 @@ export async function readNeoProgrammeInsights(
   const context = () => profileMemoryForInsights(db, actor, {
     purpose: PROFILE_MEMORY_PURPOSE, relevance, summaryLength: input.summaryLength,
   });
-  const goalRef = JSON.stringify(["programme_insights", [...selection.instanceIds].sort(), [...selection.metrics].sort(), months]);
+  // The goal is one report per UTC day. Month names, not the in-progress month boundary (which moves with asOf),
+  // keep repeated views on the same day in one goal, and the daily key lets a regularly viewed report recover.
+  const goalRef = JSON.stringify([
+    "programme_insights", asOf.slice(0, 10), [...selection.instanceIds].sort(), [...selection.metrics].sort(), months.map(({ month }) => month),
+  ]);
   return {
     asOf, months, facts,
     explanation: await explain({ db, actor, goalRef }, facts, context, options.selectHighlights),
@@ -394,7 +409,7 @@ async function selectRecordedHighlights(
   const allowed = new Set(candidates.map(({ id }) => id));
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let reason: "timeout" | "http_error" | "invalid_output" | "network" = "invalid_output";
+  let reason: "timeout" | "http_error" | "invalid_output" | "network" | "not_permitted" | SelectionRefusal = "invalid_output";
   try {
     const deadline = new Promise<undefined>((resolve) => {
       timer = setTimeout(() => { controller.abort(); resolve(undefined); }, SELECT_TIMEOUT_MS);
@@ -402,8 +417,8 @@ async function selectRecordedHighlights(
     const selection = await Promise.race([deadline, select(candidates, controller.signal, Object.freeze({ ...memory }), request)]);
     if (controller.signal.aborted) {
       reason = "timeout";
-    } else if (selection === NO_MODEL_SELECTION) {
-      return undefined;
+    } else if (selection instanceof NoModelSelection) {
+      reason = selection.reason;
     } else if (Array.isArray(selection) && selection.length > 0 && selection.length <= highlightLimit(memory)) {
       const references: unknown[] = Array.from(selection);
       if (references.every((id): id is string => typeof id === "string" && allowed.has(id))
@@ -413,7 +428,8 @@ async function selectRecordedHighlights(
     }
   } catch (error) {
     if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) reason = "timeout";
-    else reason = error instanceof OpenAiJsonPlannerError ? error.reason : "network";
+    else if (error instanceof OpenAiJsonPlannerError) reason = error.reason;
+    else reason = error instanceof NeoTenantIsolationError ? "not_permitted" : "network";
   } finally {
     clearTimeout(timer);
   }

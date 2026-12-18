@@ -620,11 +620,12 @@ test("insight provider calls settle once, respect model and plan limits, and iso
     await application(actor, league.id, "changes_requested", FEB);
     const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: phone });
     const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phone, platform: "web" });
-    return { actor, input: request([league.id], ["completion"]), cookie: homesMobileSessionCookie(session.token).split(";")[0] };
+    return { actor, league, input: request([league.id], ["completion"]), cookie: homesMobileSessionCookie(session.token).split(";")[0] };
   }
   const first = await scenario("+2348016500114");
   const other = await scenario("+2348016500115");
   const limited = await scenario("+2348016500116", 1);
+  const wide = await scenario("+2348016500117");
   const provider = t.mock.method(globalThis, "fetch", async () =>
     Response.json({ output_text: JSON.stringify({ highlightIds: ["F2"] }), usage: providerUsage }));
   const providerEnv = { ...env, MOCK_AI_PROVIDER: false, OPENAI_API_KEY: "mock-insights-key",
@@ -643,7 +644,9 @@ test("insight provider calls settle once, respect model and plan limits, and iso
   assert.equal(provider.mock.callCount(), 1);
 
   const tightPolicy = { ...modelBudget, goal: { ...modelBudget.goal, tokens: usage[0]!.delta } };
-  const tightSelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(tightPolicy) });
+  const refusals: unknown[] = [];
+  const tightSelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(tightPolicy) },
+    (event) => refusals.push(event.reason));
   assert.deepEqual((await read(first, tightSelector)).explanation, fallback);
   assert.deepEqual(await modelUsage(first.actor), usage);
   assert.deepEqual((await read(limited, tightSelector)).explanation, fallback);
@@ -658,6 +661,52 @@ test("insight provider calls settle once, respect model and plan limits, and iso
   assert.deepEqual((await read(other, tightSelector)).explanation, ai);
   assert.deepEqual(await modelUsage(other.actor), usage);
   assert.equal(provider.mock.callCount(), 2);
+  // The page read reuses the short-lived fallback for the same facts, so it logs no new refusal.
+  assert.deepEqual(refusals, ["budget_unavailable", "plan_limit"]);
+
+  // Later the same day the goal is still exhausted, including for a report that covers the current month.
+  const laterSelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(tightPolicy) });
+  const later = await readNeoProgrammeInsights(db, first.actor, first.input, { now: "2026-03-10T15:00:00.000Z", selectHighlights: laterSelector });
+  assert.equal(later.explanation.method, "recorded_facts");
+  assert.equal(provider.mock.callCount(), 2);
+  // The goal allowance resets on the next UTC day.
+  const nextDaySelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(tightPolicy) });
+  const nextDay = await readNeoProgrammeInsights(db, first.actor, first.input, { now: "2026-03-11T00:00:00.000Z", selectHighlights: nextDaySelector });
+  assert.deepEqual(nextDay.explanation, ai);
+  assert.equal((await modelUsage(first.actor)).length, usage.length * 2);
+  const goals = await db.query<{ goal: string }>(`SELECT DISTINCT model_goal_key AS goal FROM neo_billing_usage_events
+    WHERE workspace_id = $1 AND metric = 'ai_units'`, [first.actor.workspaceId]);
+  assert.equal(goals.length, 2);
+  assert.equal(provider.mock.callCount(), 3);
+
+  // A wider shared output ceiling still reserves only the 128 output tokens this request can use.
+  const widePolicy = { ...modelBudget, primary: { ...modelBudget.primary, maximumOutputTokens: 4_000 } };
+  const wideSelector = createNeoInsightSelectorFromEnv({ ...providerEnv, NEO_MODEL_BUDGET: JSON.stringify(widePolicy) });
+  assert.deepEqual((await read(wide, wideSelector)).explanation, ai);
+  assert.deepEqual((await modelUsage(wide.actor)).map(({ delta }) => delta), usage.map(({ delta }) => delta));
+  const wideRequest = JSON.parse(String((provider.mock.calls.at(-1)!.arguments[1] as RequestInit).body));
+  assert.equal(wideRequest.max_output_tokens, 128);
+
+  // A report reader without workspace-wide programme management keeps the recorded highlights.
+  // Permission is checked before any plan or budget, so this workspace needs no AI plan.
+  const readerOwner = await owner("+2348016500119");
+  const readerLeague = await programme(readerOwner, "reader-insights", "Reader League");
+  await application(readerOwner, readerLeague.id, "changes_requested", FEB);
+  const readerPhone = "+2348016500118";
+  const reader = await createUser(db, { phoneNumber: readerPhone, name: "Report reader", roles: ["buyer"] });
+  const invitation = await createNeoWorkspaceInvitation(db, {
+    ...readerOwner, invitedPhoneNumber: readerPhone, roleKey: "reviewer", scopes: [{ type: "application", ref: readerLeague.definitionId }],
+    expiresAt: "2026-01-15T00:00:00.000Z", now: JAN,
+  });
+  await acceptNeoWorkspaceInvitation(db, { actorUserId: reader.id, token: invitation.token, now: JAN });
+  const readerReasons: unknown[] = [];
+  const readerSelector = createNeoInsightSelectorFromEnv(providerEnv, (event) => readerReasons.push(event.reason));
+  const readerView = await readNeoProgrammeInsights(db, { workspaceId: readerOwner.workspaceId, actorUserId: reader.id },
+    request([readerLeague.id], ["completion"]), { now: NOW, selectHighlights: readerSelector });
+  assert.equal(readerView.explanation.method, "recorded_facts");
+  assert.deepEqual(readerReasons, ["not_permitted"]);
+  assert.deepEqual(await modelUsage(readerOwner), []);
+  assert.equal(provider.mock.callCount(), 4);
 });
 
 test("standard HTTP server selects only recorded insight references and falls back without a planner or on invented output", async (t) => {
