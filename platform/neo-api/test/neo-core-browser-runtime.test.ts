@@ -538,6 +538,49 @@ test("browser fixture controls, durable checkpoints and verification", async (t)
       assert.ok(await auditAction(id, "adapter_result_discarded"));
     });
 
+    await t.test("worker crash after a fixture POST records uncertainty and only checks the receipt", async () => {
+      const id = await readyToSubmit("crash-after-post");
+      const command = await claim("crashed-after-post");
+      assert.ok(command?.leaseExpiresAt);
+      assert.equal(command.aggregateId, id);
+      const before = hits.length;
+      let posted = false;
+      const crashDb = new Proxy(db, {
+        get(target, property) {
+          if (property !== "transaction") return Reflect.get(target, property);
+          return async (fn: Parameters<typeof db.transaction>[0]) => {
+            if (posted) throw new Error("worker crashed before settlement");
+            return await target.transaction(fn);
+          };
+        },
+      });
+      const crashed = workerWith(async (input) => {
+        posted = (await submit(input)).ok;
+        return posted;
+      }, crashDb);
+
+      await assert.rejects(crashed.browserStep.execute(command), /worker crashed before settlement/);
+      assert.deepEqual(hits.slice(before), ["POST /submit"]);
+      const pending = await db.queryOne<{ submit_pending: boolean }>(
+        "SELECT submit_pending FROM neo_browser_runs WHERE id = $1",
+        [id],
+      );
+      assert.equal(pending?.submit_pending, true);
+
+      time = Date.parse(command.leaseExpiresAt) + 1;
+      const recoverySteps: Array<{ phase: string; failure: string | null }> = [];
+      const recovered = await tick(workerWith(async ({ phase, request, runId }) => {
+        const run = await service.get(actor, runId);
+        recoverySteps.push({ phase, failure: run.failure });
+        return (await request(`${fixture.origin}/receipt?run=${runId}`)).ok;
+      }));
+      assert.equal(recovered.outbox?.aggregateId, id);
+      assert.deepEqual(recoverySteps, [{ phase: "verify", failure: "submit_uncertain" }]);
+      assert.ok(await auditAction(id, "submit_uncertain"));
+      assert.equal((await service.get(actor, id)).receipt, id);
+      assert.deepEqual(hits.slice(before), ["POST /submit", "GET /receipt"]);
+    });
+
     await t.test("discard after a submit lease expires preserves uncertainty until receipt recovery", async () => {
       const id = await readyToSubmit("submit-lease-expires");
       const command = await claim("expiring-submit");

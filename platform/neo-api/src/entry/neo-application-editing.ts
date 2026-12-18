@@ -9,7 +9,7 @@ import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import { NeoWorkflowError } from "../neo-core/workflow-store";
 import type { AppDatabase } from "../shared/db";
 import { escapeHtml as escape, neoApplicationDefinitionHref, programmeHtmlResponse, webText, type NeoWebCopy } from "./neo-programme-pages";
-import { workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
+import { loadNeoWorkspaceWebCopy } from "./neo-public-registration-copy";
 import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
@@ -32,7 +32,7 @@ export async function neoApplicationEditingResponse(db: AppDatabase, secret: str
   const actor = {
     ...session, workspaceId: input.workspaceId, definitionId: input.definitionId,
   };
-  const loadCopy = async () => workspaceWebCopy(input.copyConfig, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
+  const loadCopy = () => loadNeoWorkspaceWebCopy(db, actor.workspaceId, input.copyConfig);
   try {
     if (input.method === "GET") {
       if (input.report) {

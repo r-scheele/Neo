@@ -91,18 +91,21 @@ a notice. An invalid timezone falls back to Africa/Lagos with a separate notice.
 
 Use `NEO_PUBLIC_REGISTRATION_COPY` for copy overrides. Its JSON accepts
 `locale`, `timeZone`, `dir` and a `messages` object. These three settings
-override preferences on public registration only. To let a workspace's
-applicants receive draft Hausa, add its workspace ID to the
-`draftHausaWorkspaces` array. If the array is absent or the workspace is
-missing from it, the public pages skip draft Hausa even if the requested or
-workspace locale is Hausa. Hausa pages label the draft in Hausa and English.
+override preferences on public registration only. Add a workspace ID to
+`draftHausaWorkspaces` to enable draft Hausa for its public and staff pages,
+including reviews. Without that opt-in, Hausa requests fall back to English.
+Hausa pages label the draft in Hausa and English.
 
 Existing `ui.*`, `validation.*`, `status.*` and registration data keys still
 work. Staff interface keys use `web.<English label>`, for example
-`web.Programme reports`. Staff pages use those overrides when the public
-copy config has no locale or its locale matches the workspace's. Generated
+`web.Programme reports`. Interface overrides without a locale apply only to English
+pages. For other languages, set an explicit locale. Workspace-scoped `data.*` keys
+apply in every language. Staff interface overrides
+with an explicit locale apply when it matches the workspace locale. Generated
 titles can use `data.<workspace ID>.<instance ID>.page.<page key>.title`.
 Use the definition ID in place of the instance ID for a programme preview.
+On a dashboard with a status summary for the same record type, a status filter
+uses the summary's `component.<component key>.summary.<stage label>` copy.
 Leave template placeholders such as `{date}` and `{number}` intact. The server
 escapes configured text and formats NGN minor units without rounding away kobo.
 

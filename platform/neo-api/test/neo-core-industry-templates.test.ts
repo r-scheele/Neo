@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 
 import { createAddress, createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
+import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
 import { compileNeoApplicationDraft } from "../src/neo-core/application-definition";
 import { replayNeoApplicationDefinitionVersion } from "../src/neo-core/application-lifecycle";
@@ -94,6 +97,67 @@ async function createSeller(db: AppDatabase, name: string, phone: string) {
     await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, phone)).token), env.AUTH_SESSION_SECRET,
   ) };
 }
+
+test("the HTTP template routes resolve seller sessions and enforce workspace access", async (t) => {
+  const db = openTestDatabase();
+  const server = createAppServer({ db, env: { ...env, PROCESS_ROLE: "web" } });
+  t.after(async () => {
+    if (server.listening) {
+      const closed = once(server, "close");
+      server.close();
+      await closed;
+    }
+    await db.close();
+  });
+  await runMigrations(db);
+  const seller = await createSeller(db, "Northside Education", "+2348016900003");
+  const outsider = await createSeller(db, "Westside Education", "+2348016900004");
+  const workspace = await createNeoWorkspace(db, { actorUserId: seller.user.id, name: "Northside Education", environment: "test" });
+  await createNeoWorkspace(db, { actorUserId: outsider.user.id, name: "Westside Education", environment: "test" });
+  const sellerCookie = (await seller.signIn()).split(";")[0]!;
+  const outsiderCookie = (await outsider.signIn()).split(";")[0]!;
+  const path = `/seller/programmes/${workspace.id}/templates`;
+  const input = { templateId: "education-document-collection", version: 1, key: "education-intake", paymentAmounts: [] };
+
+  await t.test("missing session secret returns sign-in before consulting the resolver", async () => {
+    const response = await webResponseForRequest(db, { ...env, AUTH_SESSION_SECRET: undefined }, "POST",
+      path + "/preview", JSON.stringify(input), {
+        cookie: sellerCookie, contentType: "application/json",
+        resolveNeoSession: async () => assert.fail("The template route must not resolve a session without a secret"),
+      });
+    assert.equal(response?.status, 401);
+    assert.deepEqual(JSON.parse(String(response?.body)), { message: "Sign in to set up a template." });
+  });
+
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  async function post(step: "preview" | "confirm", body: unknown, status: number, cookie?: string) {
+    const headers = new Headers({ "content-type": "application/json" });
+    if (cookie) headers.set("cookie", cookie);
+    const response = await fetch(origin + path + "/" + step, { method: "POST", headers, body: JSON.stringify(body) });
+    const result = await response.json();
+    assert.equal(response.status, status, JSON.stringify(result));
+    return result;
+  }
+
+  await post("preview", input, 401);
+  await post("preview", input, 403, outsiderCookie);
+  assert.equal(await db.queryOne("SELECT id FROM platform_pending_confirmations WHERE domain = 'neo-industry-template'"), undefined);
+
+  const review = await post("preview", input, 200, sellerCookie);
+  assert.ok(review && typeof review === "object" && "confirm" in review);
+  const { confirm } = review;
+  await post("confirm", confirm, 401);
+  await post("confirm", confirm, 403, outsiderCookie);
+  assert.equal(await db.queryOne("SELECT id FROM neo_programme_instances"), undefined);
+
+  const created = await post("confirm", confirm, 201, sellerCookie);
+  assert.ok(created && typeof created === "object" && "instanceId" in created && typeof created.instanceId === "string");
+  const instance = await getProgrammeInstance(db, { workspaceId: workspace.id, actorUserId: seller.user.id, instanceId: created.instanceId });
+  assert.equal(instance.key, input.key);
+  assert.equal(instance.status, "draft");
+});
 
 test("four industry templates onboard through the authenticated PostgreSQL application engine", async (t) => {
   const db = openTestDatabase();

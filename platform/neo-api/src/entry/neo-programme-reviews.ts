@@ -6,7 +6,7 @@ import type { AppDatabase } from "../shared/db";
 import { PlatformDomainConfirmationError } from "../shared/platform/domain-confirmation";
 import { englishFallbackAttributes, escapeHtml, neoProgrammeReviewsHref, programmeHtmlResponse, webText, type NeoWebCopy } from "./neo-programme-pages";
 import { neoProgrammeFormProof, readNeoProgrammeForm, type NeoProgrammeSessionResolver } from "./neo-programme-session";
-import { readNeoWorkspaceLocale, workspaceWebCopy } from "./neo-public-registration-copy";
+import { loadNeoWorkspaceWebCopy, workspaceWebCopy } from "./neo-public-registration-copy";
 import { maskNeoWebCsrf } from "./neo-web-csrf";
 import type { WebResponse } from "./web";
 
@@ -42,7 +42,7 @@ export async function neoProgrammeReviewResponse(
   const reviewer = { userId: session.actorUserId, sessionId: session.sessionId };
   const queuePath = neoProgrammeReviewsHref(seller ? "seller" : "workspace", workspaceId, instanceId);
   const taskPath = taskId ? `${queuePath}/${encodeURIComponent(taskId)}` : queuePath;
-  const loadCopy = async () => workspaceWebCopy(request.copyConfig, await readNeoWorkspaceLocale(db, workspaceId) ?? undefined);
+  const loadCopy = () => loadNeoWorkspaceWebCopy(db, workspaceId, request.copyConfig);
   let copy = DEFAULT_COPY;
   try {
     if (!taskId) {
@@ -108,7 +108,7 @@ async function queuePage(
   const copy = await loadCopy();
   const t = webText(copy);
   const rows = tasks.slice(0, pageSize).map((task) => `<tr><td class="applicant-reference">${escapeHtml(task.submissionId)}</td>
-    <td>${escapeHtml(label(task.step ?? ""))}</td><td>${task.dueAt ? `<time datetime="${escapeHtml(task.dueAt)}">${escapeHtml(copy.date(task.dueAt))}</time>` : t("No deadline")}</td>
+    <td>${task.step ? t(label(task.step)) : ""}</td><td>${task.dueAt ? `<time datetime="${escapeHtml(task.dueAt)}">${escapeHtml(copy.date(task.dueAt))}</time>` : t("No deadline")}</td>
     <td><a href="${escapeHtml(`${path}/${encodeURIComponent(task.taskId)}`)}">${t("Review")}</a></td></tr>`).join("");
   const next = tasks.length > pageSize
     ? `<nav aria-label="${escapeHtml(copy.web("Review pages"))}"><a href="${escapeHtml(`${path}?${new URLSearchParams({ ...(stage ? { stage } : {}), offset: String(offset + pageSize) })}`)}">${t("Next page")}</a></nav>`
@@ -140,9 +140,9 @@ function cardPage(card: Awaited<ReturnType<Engine["getApprovalCard"]>>, path: st
       <button>${t("Preview decision")}</button></form></section>`;
   const approvals = t(card.requiredApprovals === 1 ? "{count} approval required" : "{count} approvals required",
     { count: copy.number(card.requiredApprovals) });
-  return programmeHtmlResponse(200, `<header><p><a href="${escapeHtml(queuePath)}">${t("Review queue")}</a></p>
-    <h1>${escapeHtml(card.title)}</h1><p>${t("Application {reference}", { reference: card.submissionId })} · ${approvals}</p></header>
-    <section class="panel"><h2>${t("Answers")}</h2>${renderNeoReviewAnswers(card.answers, copy)}</section>${decide}`, card.title, copy);
+  return reviewHtml(200, `<header><p><a href="${escapeHtml(queuePath)}">${t("Review queue")}</a></p>
+    <h1>${t(card.title)}</h1><p>${t("Application {reference}", { reference: card.submissionId })} · ${approvals}</p></header>
+    <section class="panel"><h2>${t("Answers")}</h2>${renderNeoReviewAnswers(card.answers, copy)}</section>${decide}`, copy, card.title);
 }
 
 function previewPage(
@@ -168,16 +168,16 @@ export function renderNeoReviewAnswers(answers: Record<string, unknown>, copy = 
     if (Array.isArray(value) && value.length && value.every(isRow)) {
       const rows = value;
       const headers = [...new Set(rows.flatMap((row) => Object.keys(row)))];
-      return `<h3>${escapeHtml(label(key))} · ${copy.number(rows.length)}</h3><div class="table-wrap"><table>
-        <thead><tr>${headers.map((header) => `<th scope="col">${escapeHtml(label(header))}</th>`).join("")}</tr></thead>
+      return `<h3>${t(label(key))} · ${escapeHtml(copy.number(rows.length))}</h3><div class="table-wrap"><table>
+        <thead><tr>${headers.map((header) => `<th scope="col">${t(label(header))}</th>`).join("")}</tr></thead>
         <tbody>${rows.map((row) => `<tr>${headers.map((header) => `<td>${display(row[header], t)}</td>`).join("")}</tr>`).join("")}</tbody>
         </table></div>`;
     }
     if (value && typeof value === "object" && !Array.isArray(value)) {
-      return `<h3>${escapeHtml(label(key))}</h3><dl>${Object.entries(value).map(([field, item]) =>
-        `<div><dt>${escapeHtml(label(field))}</dt><dd>${display(item, t)}</dd></div>`).join("")}</dl>`;
+      return `<h3>${t(label(key))}</h3><dl>${Object.entries(value).map(([field, item]) =>
+        `<div><dt>${t(label(field))}</dt><dd>${display(item, t)}</dd></div>`).join("")}</dl>`;
     }
-    return `<dl><div><dt>${escapeHtml(label(key))}</dt><dd>${display(value, t)}</dd></div></dl>`;
+    return `<dl><div><dt>${t(label(key))}</dt><dd>${display(value, t)}</dd></div></dl>`;
   }).join("");
   return sections || `<p>${t("No answers were submitted.")}</p>`;
 }
