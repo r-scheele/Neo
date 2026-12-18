@@ -270,6 +270,24 @@ test("generated documents on PostgreSQL", async (t) => {
       await db.execute("UPDATE seller_sessions SET expires_at = $2 WHERE id = $1", [session.id, now]);
       assert.equal((await requestDocument(actor.workspaceId, issued.versionId, { cookie: seller }, "seller"))?.status, 401);
     });
+    await t.test("a legacy registration name comes from its record key without an application type check", async () => {
+      const actor = await workspace(db, "+2348016100013", "Legacy registration");
+      const definition = structuredClone(NEO_TRAINING_ACADEMY_EXAMPLE);
+      definition.identity.type = "custom";
+      delete definition.records[0]!.nameFieldKey;
+      const { instanceId } = await programme(db, actor, "legacy-registration", definition);
+      const scope = { workspaceId: actor.workspaceId, instanceId };
+      const form = await createNeoFormDraft(db, actor.actorUserId, { ...scope, formKey: "student_registration" });
+      const ref = { ...scope, submissionId: form.submissionId };
+      const saved = await saveNeoFormDraft(db, actor.actorUserId, { ...ref, expectedRevision: form.revision,
+        answers: { student_details: { student_name: "Ada Bello", guardian_phone: "+2348016100014", programme: "junior" } } });
+      await submitNeoFormDraft(db, actor.actorUserId, { ...ref, expectedRevision: saved.revision });
+      await moveToApproved(db, actor, form.submissionId);
+      const issued = await generateNeoDocument(db, actor, {
+        source: { instanceId, submissionId: form.submissionId, kind: "student_id" }, operationKey: "legacy-name",
+      });
+      assert.match((await downloadNeoDocument(db, { ...actor, versionId: issued.versionId })).body, /<dd>Ada Bello<\/dd>/);
+    });
     await t.test("academy prints approved student identity and preserves serials, versions and audit under concurrent commands", async () => {
       const actor = await workspace(db, "+2348016100003", "Academy");
       const academy = structuredClone(NEO_TRAINING_ACADEMY_EXAMPLE);

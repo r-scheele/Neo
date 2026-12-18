@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
-import { join, resolve } from "node:path";
 import test from "node:test";
 
 import { createUser } from "../src/commerce/commerce";
@@ -195,22 +193,30 @@ test("workspace audit reads are workspace-scoped and permission-checked", async 
 });
 
 test("classification registry covers every Neo Core table and declares privacy/retention rules", async () => {
-  const migrationsDir = resolve(import.meta.dirname, "../db/migrations");
-  const tables = new Set<string>();
-  for (const file of readdirSync(migrationsDir).filter((name) => name.endsWith(".sql"))) {
-    const sql = readFileSync(join(migrationsDir, file), "utf8");
-    for (const match of sql.matchAll(/CREATE TABLE\s+(neo_[a-z0-9_]+)/gi)) tables.add(match[1]!.toLowerCase());
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const tables = async () => (await db.query<{ name: string }>(
+      `SELECT relname AS name FROM pg_class WHERE relnamespace = current_schema()::regnamespace
+       AND relkind IN ('r', 'p') AND left(relname, 4) = 'neo_' ORDER BY relname`,
+    )).map(({ name }) => name);
+
+    assertNeoCoreDataClassificationCovers(await tables());
+    const uniqueNames = new Set(NEO_CORE_DATA_CLASSIFICATION.map((entry) => entry.table));
+    assert.equal(uniqueNames.size, NEO_CORE_DATA_CLASSIFICATION.length);
+    for (const entry of NEO_CORE_DATA_CLASSIFICATION) {
+      assert.ok(entry.category.length > 0);
+      assert.ok(entry.retention.kind && entry.retention.note.trim());
+      assert.ok(entry.deletion.method && entry.deletion.note.trim());
+      assert.ok(entry.legalHold === "supported" || entry.legalHold === "not_applicable");
+      assert.ok(Array.isArray(entry.privacySensitiveFields));
+    }
+    await db.execute('CREATE TABLE IF NOT EXISTS "neo_unclassified_table" (id INTEGER PRIMARY KEY)');
+    const expanded = await tables();
+    assert.throws(() => assertNeoCoreDataClassificationCovers(expanded), /Missing: neo_unclassified_table/);
+  } finally {
+    await db.close();
   }
-  assert.ok(tables.size >= 7);
-  assert.doesNotThrow(() => assertNeoCoreDataClassificationCovers([...tables].sort()));
-  for (const entry of NEO_CORE_DATA_CLASSIFICATION) {
-    assert.ok(entry.category.length > 0);
-    assert.ok(entry.retention.note.length > 0);
-    assert.ok(entry.deletion.note.length > 0);
-    assert.ok(entry.legalHold === "supported" || entry.legalHold === "not_applicable");
-    assert.ok(Array.isArray(entry.privacySensitiveFields));
-  }
-  assert.throws(() => assertNeoCoreDataClassificationCovers([...tables, "neo_unclassified_table"]));
 });
 
 test("integrated workspace, membership and public-token mutations append immutable correlated events", async () => {

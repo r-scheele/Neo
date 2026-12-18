@@ -40,7 +40,7 @@ import {
 import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn } from "./platform/domain-module";
 import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
 import { ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppAcceptanceReceipts, metaWhatsAppChannelAddress, redactSensitiveIdentityEvent } from "./whatsapp-provider";
+import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
 import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-conversation-contracts";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
 import { resolveWhatsAppNumberRoute } from "./whatsapp-routing";
@@ -54,7 +54,7 @@ export type WhatsAppSendCommandPayload = {
 };
 
 export class WebhookReceiptError extends Error {
-  constructor(readonly status: 400 | 401, message: string) { super(message); this.name = "WebhookReceiptError"; }
+  constructor(readonly status: 400 | 401 | 503, message: string) { super(message); this.name = "WebhookReceiptError"; }
 }
 
 export type RuntimeWorkerDependencies = {
@@ -419,7 +419,7 @@ export function inboxTraceId(event: InboxEvent): string {
   return event.traceId;
 }
 
-export async function receiveWhatsAppCallback(db: AppDatabase, input: {
+type WhatsAppCallbackInput = {
   provider: WhatsAppProvider;
   rawBody: string;
   signature?: string;
@@ -430,12 +430,22 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: {
   prepareSensitiveEvent?: (event: WhatsAppInboundWebhookEvent) => Promise<WhatsAppInboundWebhookEvent>;
   channelRoutes?: ChannelRouteDirectory;
   environment?: AppEnv;
-}) {
+};
+type WhatsAppStatusReceiver = (verifiedReceipts: readonly MetaWhatsAppStatusReceipt[]) => Promise<boolean>;
+type WhatsAppInboxReceipt = Awaited<ReturnType<typeof receiveInboxEvent>>;
+
+export function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCallbackInput & { receiveApplicationStatuses: WhatsAppStatusReceiver }): Promise<WhatsAppInboxReceipt | undefined>;
+export function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCallbackInput): Promise<WhatsAppInboxReceipt>;
+export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCallbackInput & { receiveApplicationStatuses?: WhatsAppStatusReceiver }): Promise<WhatsAppInboxReceipt | undefined> {
   if (!input.provider.verifyWebhookSignature(input.rawBody, input.signature)) throw new WebhookReceiptError(401, "Invalid WhatsApp webhook signature.");
   if (input.provider.name === "meta") {
-    const statusEvent = await receiveRegistrationReceipts(db, input);
+    const receipts = metaWhatsAppStatusReceipts(input.rawBody);
+    const statusEvent = await receiveRegistrationReceipts(db, input, receipts);
+    const applicationStatus = await input.receiveApplicationStatuses?.(receipts).catch(() => {
+      throw new WebhookReceiptError(503, "WhatsApp delivery receipts could not be recorded.");
+    });
     if (isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
-      if (statusEvent) return statusEvent;
+      if (statusEvent || applicationStatus) return statusEvent;
       const statusRoute = input.channelRoutes
         ? resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, { channelAddress: metaWhatsAppChannelAddress(input.rawBody) })
         : undefined;
@@ -495,10 +505,11 @@ async function receiveRegistrationReceipts(db: AppDatabase, input: {
   environment?: AppEnv;
   traceId?: string;
   now?: string;
-}) {
+}, statuses: readonly MetaWhatsAppStatusReceipt[]) {
   if (!input.channelRoutes) return;
-  const byRoute = new Map<ChannelRoute, ReturnType<typeof metaWhatsAppAcceptanceReceipts>>();
-  for (const receipt of metaWhatsAppAcceptanceReceipts(input.rawBody)) {
+  const byRoute = new Map<ChannelRoute, MetaWhatsAppStatusReceipt[]>();
+  for (const receipt of statuses) {
+    if (receipt.status === "failed") continue;
     let route: ChannelRoute;
     try {
       route = resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, { channelAddress: receipt.address });

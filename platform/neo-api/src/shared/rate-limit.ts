@@ -1,3 +1,6 @@
+import type { IncomingMessage } from "node:http";
+import { isIP, SocketAddress } from "node:net";
+
 import type { AppDatabase } from "./db";
 
 export type RateLimitRule = { max: number; name: string; windowMs: number };
@@ -29,4 +32,18 @@ export async function consumeRateLimit(
     count: row.request_count,
     resetAt: row.reset_at,
   };
+}
+
+/** The operator must ensure every request traverses exactly this many trusted proxies. */
+export function rateLimitClientAddress(request: IncomingMessage, trustedProxyHops = 0): string {
+  const peer = request.socket.remoteAddress ?? "unknown";
+  const forwarded = request.headers["x-forwarded-for"];
+  if (!forwarded || !Number.isSafeInteger(trustedProxyHops) || trustedProxyHops < 1) return peer;
+
+  const chain = (Array.isArray(forwarded) ? forwarded.join(",") : forwarded).split(",").map((entry) => entry.trim());
+  const suffix = chain.slice(-trustedProxyHops);
+  if (suffix.length !== trustedProxyHops || suffix.some((entry) => entry.includes("%") || !isIP(entry))) return peer;
+
+  const client = suffix[0]!;
+  return isIP(client) === 6 ? new SocketAddress({ address: client, family: "ipv6" }).address : client;
 }

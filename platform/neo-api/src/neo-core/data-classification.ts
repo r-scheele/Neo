@@ -36,6 +36,13 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "supported",
   },
   {
+    table: "neo_browser_runs", category: "workspace_metadata",
+    privacySensitiveFields: ["actor_user_id", "credential_ref", "confirmation_id"],
+    retention: { kind: "while_active", note: "Synthetic fixture execution metadata only. The run deadline bounds execution. No credentials, page content or browser state is retained." },
+    deletion: { method: "cascade_on_workspace_delete", note: "The run is removed when its workspace is deleted. Audit and confirmation records follow their own retention rules." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_procedure_versions", category: "workspace_metadata",
     privacySensitiveFields: [],
     retention: { kind: "while_active", note: "Keep published contracts for historical runs, including after deprecation." },
