@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { readPublicNeoProgrammePayments } from "../src/neo-core/programme-payment-intents";
+import { readPublicNeoProgrammePayments, reserveNeoProgrammePayment } from "../src/neo-core/programme-payment-intents";
 import { issueNeoPublicAccessToken, resolveNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
@@ -184,6 +184,110 @@ test("bound public checkout verifies payment evidence and denies invalid actions
       started.closeAllConnections();
       await new Promise<void>((resolve) => started.close(() => resolve()));
     }
+    await db.close();
+  }
+});
+
+test("the Paystack webhook records unusable signed payment times once for refund review", async (t) => {
+  const db = openTestDatabase();
+  const warnings: unknown[] = [];
+  const observability = createObservability({ write(line) {
+    const { timestamp, ...entry } = JSON.parse(line);
+    if (entry.event === "programme.payment_time_review") warnings.push(entry);
+  } });
+  const server = publicProgrammePaymentServer(db, {}, observability);
+  try {
+    await runMigrations(db);
+    const { applicant, actor, programme } = await seedPublicProgrammePayment(db);
+    const placed = await applicant(1, true);
+    const receivedAt = new Date();
+    const future = new Date(receivedAt.getTime() + 300_001).toISOString();
+    const cases = [
+      { instalment: "first", paidAt: future, reason: "future" },
+      { instalment: "second", paidAt: undefined, reason: "missing" },
+      { instalment: "third", paidAt: "2030-03-09 12:00:00", reason: "invalid" },
+    ];
+    const intents: Awaited<ReturnType<typeof reserveNeoProgrammePayment>>[] = [];
+    for (const { instalment } of cases) {
+      intents.push(await reserveNeoProgrammePayment(db, {
+        ...programme, submissionId: placed.submissionId, ruleKey: "tuition", instalmentKey: instalment,
+        provider: "paystack", operationKey: `payment-time-${instalment}`, now: receivedAt.toISOString(),
+      }));
+    }
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/webhooks/neo-core/paystack`;
+    t.mock.timers.enable({ apis: ["Date"], now: receivedAt });
+    for (const [index, { paidAt, reason }] of cases.entries()) {
+      const intent = intents[index]!;
+      const body = JSON.stringify({ event: "charge.success", data: {
+        id: 14800 + index, reference: intent.providerReference, status: "success", amount: intent.amountMinorUnits,
+        currency: intent.currency, paid_at: paidAt, metadata: { orderId: intent.id, orderNumber: intent.providerReference },
+      } });
+      const signature = createHmac("sha512", programmeSandboxSecret).update(body).digest("hex");
+      const submit = (signed?: string) => fetch(url, {
+        method: "POST", headers: signed ? { "x-paystack-signature": signed } : undefined, body,
+      });
+      const receipts = () => db.query(
+        `SELECT disposition, confirmed_at, signed_confirmed_at, payment_time_issue, allocated_event_id
+         FROM neo_programme_payment_receipts receipt JOIN neo_programme_payment_intents intent ON intent.id = receipt.intent_id
+         WHERE intent.provider_reference = $1`, [intent.providerReference],
+      );
+      const audits = () => db.query(
+        `SELECT metadata_json::jsonb ->> 'paymentTimeIssue' AS reason FROM neo_workspace_audit_events
+         WHERE workspace_id = $1 AND subject_id = $2 AND action = 'neo.programme_payment.receipt_recorded'`, [actor.workspaceId, intent.id],
+      );
+      assert.equal((await submit()).status, 401);
+      assert.equal((await submit("invalid")).status, 401);
+      assert.deepEqual(await receipts(), []);
+      assert.deepEqual(await audits(), []);
+      assert.equal(warnings.length, index);
+      const deliveries = await Promise.all([submit(signature), submit(signature)]);
+      assert.ok(deliveries.every((delivery) => delivery.status === 200));
+      const acknowledgements = new Set(await Promise.all(deliveries.map((delivery) => delivery.json())));
+      assert.deepEqual(acknowledgements, new Set([
+        { ok: true, duplicate: false }, { ok: true, duplicate: true },
+      ]));
+      if (reason === "future") {
+        t.mock.timers.setTime(Date.parse(future));
+        const replay = await submit(signature);
+        assert.equal(replay.status, 200);
+        assert.deepEqual(await replay.json(), { ok: true, duplicate: true });
+        t.mock.timers.setTime(receivedAt.getTime());
+      }
+      assert.deepEqual(await receipts(), [{
+        disposition: "refund_review", confirmed_at: receivedAt.toISOString(), signed_confirmed_at: reason === "future" ? future : null,
+        payment_time_issue: reason, allocated_event_id: null,
+      }]);
+      assert.deepEqual(await audits(), [{ reason }]);
+      assert.deepEqual(warnings[index], {
+        event: "programme.payment_time_review", level: "warn", reason,
+      });
+    }
+    // A different charge on an intent that already holds an unusable-time receipt is still recorded.
+    const repeat = intents[1]!;
+    const second = JSON.stringify({ event: "charge.success", data: {
+      id: 14900, reference: repeat.providerReference, status: "success", amount: repeat.amountMinorUnits,
+      currency: repeat.currency, metadata: { orderId: repeat.id, orderNumber: repeat.providerReference },
+    } });
+    const secondDelivery = await fetch(url, {
+      method: "POST", headers: { "x-paystack-signature": createHmac("sha512", programmeSandboxSecret).update(second).digest("hex") }, body: second,
+    });
+    assert.equal(secondDelivery.status, 200);
+    assert.deepEqual(await secondDelivery.json(), { ok: true, duplicate: false });
+    assert.deepEqual(await db.query(
+      `SELECT provider_transaction_id, disposition, payment_time_issue FROM neo_programme_payment_receipts
+       WHERE intent_id = $1 ORDER BY provider_transaction_id`, [repeat.id],
+    ), [
+      { provider_transaction_id: "14801", disposition: "refund_review", payment_time_issue: "missing" },
+      { provider_transaction_id: "14900", disposition: "refund_review", payment_time_issue: "missing" },
+    ]);
+    assert.equal(warnings.length, cases.length + 1);
+    assert.deepEqual(await db.query("SELECT id FROM neo_programme_payment_events WHERE submission_id = $1", [placed.submissionId]), []);
+  } finally {
+    t.mock.timers.reset();
+    server.closeAllConnections();
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
     await db.close();
   }
 });

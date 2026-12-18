@@ -14,6 +14,16 @@ export type NeoWebCopy = ReturnType<typeof workspaceWebCopy>;
 
 const APPLICANT_DOCUMENTS_PATH = "document-checklists/applicants";
 
+export type NeoProgrammePageExport = {
+  definitionSlug: string;
+  pageKey: string;
+  path: string;
+  label: string;
+  filename: string;
+  unavailable: string;
+  download: (db: AppDatabase, actor: { actorUserId: string; workspaceId: string; instanceId: string }) => Promise<string>;
+};
+
 export function neoApplicationDefinitionHref(workspaceId: string, definitionId: string) {
   return `/seller/programmes/${encodeURIComponent(workspaceId)}/definitions/${encodeURIComponent(definitionId)}`;
 }
@@ -23,7 +33,8 @@ export function neoProgrammeReviewsHref(area: "seller" | "workspace", workspaceI
 }
 
 export async function neoProgrammePageResponse(
-  db: AppDatabase, method: string, parts: string[], search: URLSearchParams, resolveSession: NeoProgrammeSessionResolver, copyConfig?: string,
+  db: AppDatabase, method: string, parts: string[], search: URLSearchParams, resolveSession: NeoProgrammeSessionResolver,
+  pageExports: readonly NeoProgrammePageExport[], copyConfig?: string,
 ): Promise<WebResponse> {
   if (method !== "GET") return programmeHtmlResponse(405, "<h1>This page is read-only</h1>");
   const seller = parts[0] === "seller";
@@ -59,13 +70,32 @@ export async function neoProgrammePageResponse(
   if (!isPreview && parts.slice(4, 6).join("/") === APPLICANT_DOCUMENTS_PATH) {
     return applicantDocumentsResponse(db, { ...actor, instanceId: parts[3]! }, parts, search, copyConfig);
   }
+  const download = !isPreview && parts.length === 6
+    ? pageExports.find((item) => item.pageKey === parts[4] && item.path === parts[5])
+    : undefined;
+  if (download) {
+    try {
+      const body = await download.download(db, { ...actor, instanceId: parts[3]! });
+      return {
+        status: 200, contentType: "text/csv; charset=utf-8", body,
+        headers: {
+          "Cache-Control": "private, no-store", "Content-Disposition": `attachment; filename="${download.filename}"`,
+          "X-Content-Type-Options": "nosniff",
+        },
+      };
+    } catch (error) {
+      if (!(error instanceof NeoTenantIsolationError)) throw error;
+      return programmeHtmlResponse(404, `<h1>${escapeHtml(download.unavailable)}</h1>`);
+    }
+  }
   if (parts.length !== (isPreview ? 6 : 5)) {
     return programmeHtmlResponse(404, "<h1>Programme page unavailable</h1>");
   }
   const base = "/" + parts.slice(0, -1).map(encodeURIComponent).join("/");
   const pageKey = parts.at(-1)!;
   const offset = search.has("offset") ? Number(search.get("offset")) : undefined;
-  const params = { ...actor, pageKey, offset, search: search.get("q") ?? undefined, searchRecord: search.get("record") ?? undefined };
+  const params = { ...actor, pageKey, offset, search: search.get("q") ?? undefined, searchRecord: search.get("record") ?? undefined,
+    status: search.get("status") ?? undefined };
   try {
     const page = isPreview
       ? await previewNeoGeneratedPage(db, { ...params, definitionId: parts[4]! })
@@ -80,7 +110,8 @@ export async function neoProgrammePageResponse(
     const history = page.canViewChangeHistory
       ? `<a href="/${parts[0]}/programmes/${encodeURIComponent(actor.workspaceId)}/history">${t("Change history")}</a>` : "";
     const reporting = isPreview ? "" : `<nav><a href="/${parts[0]}/reports/${encodeURIComponent(actor.workspaceId)}">${t("Programme reports")}</a>${history}</nav>`;
-    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey, reportHref, reviewsHref, copy, dataKey) + reporting,
+    const pageExport = pageExports.find((item) => item.pageKey === pageKey && item.definitionSlug === page.recordExportDefinitionSlug);
+    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey, reportHref, reviewsHref, copy, dataKey, pageExport) + reporting,
       copy.text(`${dataKey}.${pageKey}.title`, page.title), copy);
   } catch (error) {
     const expected = error instanceof NeoGeneratedPageError || error instanceof NeoApplicationLifecycleError || error instanceof NeoTenantIsolationError;
@@ -185,7 +216,7 @@ async function applicantDocumentsResponse(
 }
 
 export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key: string, reportHref?: string,
-  reviewsHref?: string, copy = workspaceWebCopy(), dataKey = "page"): string {
+  reviewsHref?: string, copy = workspaceWebCopy(), dataKey = "page", pageExport?: Pick<NeoProgrammePageExport, "path" | "label">): string {
   const t = webText(copy);
   const data = (suffix: string, label: string) => escapeHtml(copy.text(`${dataKey}.${suffix}`, label));
   const pageData = (suffix: string, label: string) => data(`${key}.${suffix}`, label);
@@ -204,7 +235,10 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
       case "search":
         body = `<form method="get" action="${escapeHtml(pageHref)}"><label>${t("Search records")}
           <input type="search" name="q" value="${escapeHtml(content.search)}" maxlength="120"></label>
-          <input type="hidden" name="record" value="${escapeHtml(content.recordKey)}"><button>${t("Search")}</button></form>`;
+          ${content.statuses ? `<label>${t("Status")} <select name="status"><option value="">${t("All statuses")}</option>
+          ${content.statuses.map(({ label, value }) => `<option value="${escapeHtml(String(value))}"${page.searchRecord === content.recordKey && page.status === value ? " selected" : ""}>${escapeHtml(label)}</option>`).join("")}
+          </select></label>` : ""}
+          <input type="hidden" name="record" value="${escapeHtml(content.recordKey)}"><button>${content.statuses ? t("Apply filters") : t("Search")}</button></form>`;
         break;
       case "summary":
         body = content.items.length
@@ -234,6 +268,7 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
           offset: String(offset),
           ...(page.search ? { q: page.search } : {}),
           ...(page.searchRecord ? { record: page.searchRecord } : {}),
+          ...(page.status ? { status: page.status } : {}),
         })}`);
         const previous = page.offset > 0 ? `<a href="${pageLink(Math.max(0, page.offset - page.pageSize))}">${t("Previous records")}</a>` : "";
         const hasNext = content.kind === "board" ? content.columns.some(({ table }) => table.hasNext) : content.table.hasNext;
@@ -278,6 +313,7 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
     ? `<nav aria-label="${escapeHtml(copy.web("Documents"))}"><a href="${escapeHtml(`${base}/${APPLICANT_DOCUMENTS_PATH}`)}">${t("Applicant documents")}</a></nav>` : "";
   return `<header><p>${escapeHtml(page.name)}${page.preview ? ` · ${t("Preview")}` : ""}</p><h1>${pageData("title", page.title)}</h1>
     ${reportHref ? `<p><a href="${escapeHtml(reportHref)}">${t("Incomplete payments")}</a></p>` : ""}
+    ${pageExport ? `<p><a href="${escapeHtml(`${pageHref}/${pageExport.path}`)}">${t(pageExport.label)}</a></p>` : ""}
     ${page.description ? `<p>${pageData("description", page.description)}</p>` : ""}${applicantDocuments}</header>${components}`;
 }
 

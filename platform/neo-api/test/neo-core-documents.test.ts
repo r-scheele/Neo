@@ -70,7 +70,9 @@ async function migrateBeforeDocuments(db: AppDatabase) {
   try {
     const migrations = resolve("db/migrations");
     for (const name of await readdir(migrations)) {
-      if (name.endsWith(".sql") && name < "140_") await symlink(join(migrations, name), join(directory, name));
+      // The current payment writer records signed receipt times (152). That migration only adds receipt columns.
+      const paymentWriter = name === "152_neo_programme_payment_receipt_times.sql";
+      if (name.endsWith(".sql") && (name < "140_" || paymentWriter)) await symlink(join(migrations, name), join(directory, name));
     }
     await runMigrations(db, directory);
   } finally {
