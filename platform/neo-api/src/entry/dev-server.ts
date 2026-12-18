@@ -16,7 +16,7 @@ import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runt
 import { createNeoCoreTelemetry, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
-import { neoApplicationMessagingQueue, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
+import { getNeoCampaignMockAdapter, neoApplicationMessagingQueue, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
 import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campaigns";
 import { purgeExpiredNeoDocuments, type NeoDocumentInspection } from "../neo-core/document-collection";
 import { createNeoProgrammeSandboxPaystackProvider, NeoProgrammePaymentError, receiveNeoProgrammePaymentWebhook } from "../neo-core/programme-payment-intents";
@@ -94,7 +94,7 @@ const NEO_DOWNLOAD_RATE_LIMIT = { max: 30, name: "neo-document-download", window
 const NEO_REVIEW_RATE_LIMIT = { max: 120, name: "neo-application-review", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; bookingHandoff?: Parameters<typeof buildNeoBookingOutboxHandler>[0]; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; bookingHandoff?: Parameters<typeof buildNeoBookingOutboxHandler>[0]; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
   const env = input.env ?? readEnv();
   const whatsappChannelRoutes = whatsappRouteDirectoryFromEnv(env);
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
@@ -219,9 +219,14 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const ninVerificationProvider = createCertifiedNinProvider(db, rawNinVerificationProvider, providerCertificationGate(env, certificationTargets.identity), betaPolicy);
   const campaignAdapters = env.APP_ENV === "local" || env.APP_ENV === "test"
     ? new Map(input.neoCampaignMockAdapters) : undefined;
+  const applicationMocks = input.neoApplicationMockAdapters;
+  const applicationAdapters = (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_WHATSAPP_PROVIDER && applicationMocks
+    ? new Map([...applicationMocks].filter(([route, adapter]) =>
+      adapter.channel === "whatsapp" && getNeoCampaignMockAdapter(applicationMocks, route, adapter.workspaceId, adapter.channel)))
+    : undefined;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     domainQueueRegistrations: [
-      neoApplicationMessagingQueue(undefined, isNeoProgrammeMessageSourceEligible, campaignAdapters),
+      neoApplicationMessagingQueue(applicationAdapters, isNeoProgrammeMessageSourceEligible, campaignAdapters),
       ...(registrationQueue ? [registrationQueue] : []),
     ],
     whatsappProvider,
