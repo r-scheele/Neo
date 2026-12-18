@@ -29,6 +29,7 @@ type ComponentContent =
 export type NeoGeneratedPage = {
   name: string; title: string; description?: string; preview: boolean; offset: number; pageSize: number; search: string; searchRecord?: string;
   paymentReportDefinitionId?: string;
+  canViewChangeHistory?: boolean;
   components: Array<{ key: string; type: NeoPageComponentType; title?: string; content: ComponentContent }>;
 };
 
@@ -241,6 +242,7 @@ export async function loadNeoGeneratedPage(db: AppDatabase, input: Viewer & Page
     if (authorization.permissions.includes("submission.read") && authorization.permissions.includes("payment.read")) {
       page.paymentReportDefinitionId = instance.definition_id;
     }
+    if (authorization.owner) page.canViewChangeHistory = true;
     return page;
   });
 }

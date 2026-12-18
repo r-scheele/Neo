@@ -3,6 +3,8 @@ import type { NeoFieldDefinition } from "../neo-core/application-definition";
 import { exportNeoDocumentChecklist, listNeoApplicantDocumentProgrammes, listNeoDocumentApplicants, NeoDocumentCollectionError } from "../neo-core/document-collection";
 import { loadNeoGeneratedPage, NeoGeneratedPageError, previewNeoGeneratedPage, type NeoGeneratedPage } from "../neo-core/generated-pages";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
+import { listNeoWorkspaceChangeHistory, NeoWorkspaceAuditError } from "../neo-core/workspace-audit";
+import { listNeoWorkspacesForActor } from "../neo-core/workspaces";
 import type { AppDatabase } from "../shared/db";
 import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
@@ -28,19 +30,28 @@ export async function neoProgrammePageResponse(
     : "<h1>Sign in with your WhatsApp number to view this programme</h1>");
   const { actorUserId } = session;
   if (!seller && parts.length === 1) {
-    const programmes = await listNeoApplicantDocumentProgrammes(db, actorUserId);
+    const [programmes, workspaces] = await Promise.all([
+      listNeoApplicantDocumentProgrammes(db, actorUserId),
+      listNeoWorkspacesForActor(db, { actorUserId }),
+    ]);
     const links = programmes.map(({ workspaceId, workspaceName, instanceId, name }) =>
       `<li><span>${escapeHtml(workspaceName)} · ${escapeHtml(name)}</span><br>
         <a href="/workspace/programmes/${encodeURIComponent(workspaceId)}/${encodeURIComponent(instanceId)}/${APPLICANT_DOCUMENTS_PATH}">Applicant documents</a></li>`,
     ).join("");
+    const history = workspaces.filter(({ status }) => status === "active").map(({ id, name }) =>
+      `<li><a href="/workspace/programmes/${encodeURIComponent(id)}/history">${escapeHtml(name)} change history</a></li>`,
+    ).join("");
     return programmeHtmlResponse(200, `<header><h1>Workspace</h1></header><section class="panel">
       ${links ? `<ul>${links}</ul>` : "<p>No applicant document lists are available to you.</p>"}
-      </section>`, "Workspace");
+      </section>${history ? `<section class="panel"><h2>Change history</h2><ul>${history}</ul></section>` : ""}`, "Workspace");
   }
   const actor = { actorUserId, workspaceId: parts[2] ?? "" };
   const isPreview = parts[3] === "preview";
   if (parts.slice(2).some((part) => !/^[A-Za-z0-9_-]{1,200}$/.test(part))) {
     return programmeHtmlResponse(404, "<h1>Programme page unavailable</h1>");
+  }
+  if (parts.length === 4 && parts[3] === "history") {
+    return changeHistoryResponse(db, actor, "/" + parts.map(encodeURIComponent).join("/"), search);
   }
   if (!isPreview && parts.slice(4, 6).join("/") === APPLICANT_DOCUMENTS_PATH) {
     return applicantDocumentsResponse(db, { ...actor, instanceId: parts[3]! }, parts, search);
@@ -59,13 +70,48 @@ export async function neoProgrammePageResponse(
     const reportHref = seller && page.paymentReportDefinitionId
       ? `${neoApplicationDefinitionHref(actor.workspaceId, page.paymentReportDefinitionId)}/payments`
       : undefined;
-    const reporting = isPreview ? "" : `<nav><a href="/${parts[0]}/reports/${encodeURIComponent(actor.workspaceId)}">Programme reports</a></nav>`;
+    const history = page.canViewChangeHistory
+      ? `<a href="/${parts[0]}/programmes/${encodeURIComponent(actor.workspaceId)}/history">Change history</a>` : "";
+    const reporting = isPreview ? "" : `<nav><a href="/${parts[0]}/reports/${encodeURIComponent(actor.workspaceId)}">Programme reports</a>${history}</nav>`;
     const reviewsHref = isPreview ? undefined : neoProgrammeReviewsHref(seller ? "seller" : "workspace", actor.workspaceId, parts[3]!);
     return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey, reportHref, reviewsHref) + reporting, page.title);
   } catch (error) {
     const expected = error instanceof NeoGeneratedPageError || error instanceof NeoApplicationLifecycleError || error instanceof NeoTenantIsolationError;
     if (!expected) throw error;
     return programmeHtmlResponse(error.code === "invalid_page" ? 400 : 404, "<h1>Programme page unavailable</h1>");
+  }
+}
+
+async function changeHistoryResponse(
+  db: AppDatabase, actor: { actorUserId: string; workspaceId: string }, href: string, search: URLSearchParams,
+): Promise<WebResponse> {
+  try {
+    const before = search.has("before") ? Number(search.get("before")) : undefined;
+    const history = await listNeoWorkspaceChangeHistory(db, { ...actor, before });
+    const entries = history.entries.map((event) => {
+      const role = event.key ? escapeHtml(event.key) : "";
+      const target = event.previousRole && event.previousRole !== event.key
+        ? `${escapeHtml(event.previousRole)} → ${role}` : role;
+      const date = escapeHtml(event.date.slice(0, 16).replace("T", " "));
+      return `<li class="panel"><h2>${event.label}</h2>
+        <p><time datetime="${escapeHtml(event.date)}">${date} UTC</time> · Event ${event.sequence}</p>
+        ${target ? `<p class="applicant-reference">${target}${event.version ? ` · Version ${event.version}` : ""}</p>` : ""}
+        ${event.memberChange ? `<p class="applicant-reference">Scope: ${escapeHtml(event.memberChange.scope)}</p>
+        <p class="applicant-reference">${event.memberChange.subjectLabel}: ${escapeHtml(event.memberChange.member)}</p>
+        <p class="applicant-reference">Changed by: ${escapeHtml(event.memberChange.actor)}</p>` : ""}
+        ${event.grant ? `<p class="applicant-reference">Grant · ${event.grant.reference}</p>
+        ${event.grant.scope ? `<p class="applicant-reference">Grant scope: ${escapeHtml(event.grant.scope)}</p>` : ""}
+        ${event.grant.capabilities.length ? `<p class="applicant-reference">Capabilities: ${escapeHtml(event.grant.capabilities.join(", "))}</p>` : ""}` : ""}
+        ${event.previousPermissions ? `<p class="applicant-reference">Previous permissions: ${escapeHtml(event.previousPermissions.join(", ") || "None")}</p>` : ""}
+        ${event.permissions ? `<p class="applicant-reference">Permissions: ${escapeHtml(event.permissions.join(", ") || "None")}</p>` : ""}
+      </li>`;
+    }).join("");
+    return programmeHtmlResponse(200, `<header><h1>Change history</h1><p>Permissions and application versions</p></header>
+      ${entries ? `<ul class="history">${entries}</ul>` : '<p class="panel">No permission or version changes yet.</p>'}
+      ${history.olderThan ? `<nav><a href="${href}?before=${history.olderThan}">Older changes</a></nav>` : ""}`, "Change history");
+  } catch (error) {
+    if (!(error instanceof NeoWorkspaceAuditError)) throw error;
+    return programmeHtmlResponse(error.code === "invalid_input" ? 400 : 404, "<h1>Change history unavailable</h1>");
   }
 }
 
@@ -270,6 +316,7 @@ export function programmeHtmlResponse(status: number, body: string, title = "Pro
       a[aria-current]{font-weight:650}a:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #11858a;outline-offset:3px}
       .table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:.65rem;border-bottom:1px solid #dce4e9}
       .applicant-reference{overflow-wrap:anywhere}
+      .history{list-style:none;padding:0}
       .table-wrap+nav{margin-top:1rem}fieldset{margin:.75rem 0;border:1px solid #dce4e9;border-radius:.4rem}legend{font-weight:650}
       label{display:block;margin:.35rem 0}input:not([type=checkbox]),select,textarea{display:block;max-width:100%;padding:.5rem;border:1px solid #a9bbc4;border-radius:.3rem;font:inherit}
       .application-description{width:min(100%,42rem)}.application-description textarea{width:100%}details{margin-top:1rem}pre{overflow:auto}
