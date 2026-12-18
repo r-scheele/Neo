@@ -111,6 +111,7 @@ export type NeoWorkflowDefinition = {
 export type NeoCapacityDefinition = {
   maxRecords: number;
   recordKey: string;
+  linkedRecordKey?: string;
   maxAmountMinorUnits?: number;
   registrationClosesAt?: string;
   participantLimits: Array<{ key: string; recordKey: string; minPerRecord: number; maxPerRecord: number }>;
@@ -647,10 +648,14 @@ function parseApprovalPolicies(
 }
 
 function parseCapacity(value: unknown, recordMap: Map<string, NeoRecordDefinition>): NeoCapacityDefinition {
-  const capacity = expectRecord(value, "$.capacity", new Set(["maxRecords", "recordKey", "maxAmountMinorUnits", "registrationClosesAt", "participantLimits"]));
+  const capacity = expectRecord(value, "$.capacity", new Set(["maxRecords", "recordKey", "linkedRecordKey", "maxAmountMinorUnits", "registrationClosesAt", "participantLimits"]));
   const maxRecords = integerValue(capacity.maxRecords, "$.capacity.maxRecords", 1, 100_000);
   const recordKey = keyValue(capacity.recordKey, "$.capacity.recordKey");
   if (!recordMap.has(recordKey)) throw new NeoApplicationDefinitionError("dead_reference", "$.capacity.recordKey", `Capacity references unknown record: ${recordKey}.`);
+  const linkedRecordKey = capacity.linkedRecordKey === undefined ? undefined : keyValue(capacity.linkedRecordKey, "$.capacity.linkedRecordKey");
+  if (linkedRecordKey && !recordMap.has(linkedRecordKey)) {
+    throw new NeoApplicationDefinitionError("dead_reference", "$.capacity.linkedRecordKey", "The linked record type does not exist.");
+  }
   const maxAmountMinorUnits = capacity.maxAmountMinorUnits === undefined ? undefined : integerValue(capacity.maxAmountMinorUnits, "$.capacity.maxAmountMinorUnits", 1, 1_000_000_000_000);
   let registrationClosesAt: string | undefined;
   if (capacity.registrationClosesAt !== undefined) {
@@ -680,6 +685,7 @@ function parseCapacity(value: unknown, recordMap: Map<string, NeoRecordDefinitio
   });
   return {
     maxRecords, recordKey,
+    ...(linkedRecordKey ? { linkedRecordKey } : {}),
     ...(maxAmountMinorUnits !== undefined ? { maxAmountMinorUnits } : {}),
     ...(registrationClosesAt ? { registrationClosesAt } : {}),
     participantLimits: sortByKey(participantLimits),

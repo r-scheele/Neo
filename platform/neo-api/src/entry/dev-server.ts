@@ -10,6 +10,7 @@ import { documentationResponseForPath } from "../shared/documentation";
 import { queueSnapshot, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
 import { buildNeoBookingOutboxHandler, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
+import { withNeoMonthlyReportOutbox } from "../neo-core/programme-report-schedules";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
@@ -263,9 +264,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappProvidersByRouteId,
     homesMobileAuth: { env, route: homesRoute },
   });
-  const programmeOutbox = buildNeoScheduledOutboxHandler({
+  const programmeOutbox = withNeoMonthlyReportOutbox(buildNeoScheduledOutboxHandler({
     closeProgramme: closeNeoProgrammeFromScheduledAction, handoff: handoffNeoScheduledMessage,
-  });
+  }));
   const bookingOutbox = buildNeoBookingOutboxHandler(input.bookingHandoff);
   const scheduledHandler = (command: Parameters<ScheduledOutboxHandler["execute"]>[1]) =>
     command.commandContractVersion === NEO_BOOKING_COMMAND_CONTRACT ? bookingOutbox : programmeOutbox;
