@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { createNeoApplicationVerificationService } from "../neo-core/application-verification";
-import { NEO_VERIFICATION_CHECK_KINDS, NeoVerificationError } from "../neo-core/identity-verification";
+import { assertIndependentVerificationReviewer, NEO_VERIFICATION_CHECK_KINDS, NeoVerificationError } from "../neo-core/identity-verification";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "../neo-core/tenant-isolation";
 import type { AppDatabase } from "../shared/db";
 import type { Observability } from "../shared/observability";
@@ -110,15 +110,17 @@ export function createNeoApplicationVerificationRoute(
         const decision = DECISIONS.find((candidate) => candidate === form.get("decision"));
         if (!decision || (decision === "approve") !== Boolean(evidenceRef)) return invalid();
         await authorize(decision === "erase" ? "verification.erase" : "verification.review");
-        if (!await db.queryOne(
-          `SELECT id FROM neo_verification_requests WHERE workspace_id = $1 AND application_instance_id = $2
+        const request = await db.queryOne<{ subject_user_id: string }>(
+          `SELECT subject_user_id FROM neo_verification_requests WHERE workspace_id = $1 AND application_instance_id = $2
            AND application_submission_id = $3 AND id = $4`, [scope.workspaceId, instanceId, submissionId, requestId],
-        )) return unavailable();
+        );
+        if (!request) return unavailable();
+        if (decision !== "erase") assertIndependentVerificationReviewer(request.subject_user_id, actorUserId);
         const summary = decisionSummary[decision];
         const { token } = await createDomainConfirmation(db, confirmationRegistration, {
           tenantId: scope.workspaceId, actionType: decision, actorId: actorUserId, subjectId: requestId, sessionId,
           subjectType: "neo_verification_request", payload: { evidenceDigest }, displayedSummary: summary,
-          expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(), idempotencyKey: randomUUID(), supersedeScope: "subject_action",
+          expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(), idempotencyKey: randomUUID(), supersedeScope: "session_action",
         });
         return json(200, { decision, requestId, summary, confirmation: token });
       }
@@ -149,6 +151,7 @@ export function createNeoApplicationVerificationRoute(
     } catch (error) {
       if (error instanceof NeoVerificationError) {
         if (error.code === "invalid_input") return invalid();
+        if (error.code === "forbidden") return json(403, { error: error.message });
         if (error.code === "blocked") return json(409, { error: "The verification cannot proceed." });
         return unavailable();
       }

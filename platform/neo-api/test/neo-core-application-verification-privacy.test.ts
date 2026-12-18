@@ -6,13 +6,15 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { createUser } from "../src/commerce/commerce";
+import { createMerchant, createUser } from "../src/commerce/commerce";
+import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { createAppServer } from "../src/entry/dev-server";
 import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
 import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE } from "../src/neo-core/application-examples";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
-import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, revokeNeoWorkspaceMember } from "../src/neo-core/membership";
+import { createNeoVerificationService } from "../src/neo-core/identity-verification";
+import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, createNeoWorkspaceRole, revokeNeoWorkspaceMember } from "../src/neo-core/membership";
 import { createProgrammeInstance, createProgrammeSubmission } from "../src/neo-core/programme-runtime";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import type { ConversationPlannerInput } from "../src/shared/commerce-conversation-contracts";
@@ -20,9 +22,25 @@ import { openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src
 import { createObservability, type Observability } from "../src/shared/observability";
 import { createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
 
+function identifierMarkers(value: string) {
+  const bytes = Buffer.from(value);
+  const markers = new Set([value, encodeURIComponent(value), [...bytes].map((byte) => `%${byte.toString(16).padStart(2, "0")}`).join("")]);
+  for (let start = 0; start <= value.length - 6; start += 1) markers.add(value.slice(start, start + 6));
+  for (const encoding of ["base64", "base64url"] as const) {
+    markers.add(bytes.toString(encoding));
+    // When part of a larger encoded message, only whole triples inside the marker are stable.
+    for (let start = 0; start < 3; start += 1) {
+      const end = start + Math.floor((bytes.length - start) / 3) * 3;
+      if (end - start >= 6) markers.add(bytes.subarray(start, end).toString(encoding));
+    }
+  }
+  return [...markers];
+}
+
 test("application verification keeps evidence out of server logs, telemetry and planner input through success, rejection, retry and erasure", { timeout: 120_000 }, async (t) => {
   const db = openTestDatabase();
   let server: Server | undefined;
+  const sessionSecret = "test-verification-session-secret";
   const evidence = {
     identityNumber: "90817263549",
     documentNumber: "DOC-QZ851942",
@@ -31,30 +49,41 @@ test("application verification keeps evidence out of server logs, telemetry and 
     phone: "+2348095550163",
   };
   const canaries = {
-    identityNumber: evidence.identityNumber,
-    documentNumber: evidence.documentNumber,
-    imageText: evidence.documentImage.toString(),
-    imageBase64: evidence.documentImage.toString("base64"),
-    imageBytes: JSON.stringify([...evidence.documentImage]),
-    fullName: evidence.name,
-    firstName: "FixtureQuartz",
-    lastName: "CypressFern",
-    phone: evidence.phone,
-    phoneDigits: evidence.phone.slice(1),
+    identityNumber: identifierMarkers(evidence.identityNumber),
+    documentNumber: identifierMarkers(evidence.documentNumber),
+    image: [evidence.documentImage.toString(), evidence.documentImage.toString("base64"), evidence.documentImage.toString("base64url"),
+      JSON.stringify([...evidence.documentImage])],
+    name: [evidence.name, ...evidence.name.split(" "), encodeURIComponent(evidence.name)],
+    phone: identifierMarkers(evidence.phone),
   };
   const leaks = (value: unknown) => {
     const serialized = JSON.stringify(value, (_key, field) => field instanceof Error
       ? { ...field, message: field.message, stack: field.stack, cause: field.cause }
       : field).toLowerCase();
-    return Object.entries(canaries).filter(([, marker]) => serialized.includes(marker.toLowerCase())).map(([label]) => label);
+    const found = Object.entries(canaries)
+      .filter(([, markers]) => markers.some((marker) => serialized.includes(marker.toLowerCase())))
+      .map(([label]) => label);
+    if (new RegExp(`[*•]{2,}${evidence.identityNumber.slice(-4)}`).test(serialized)) found.push("maskedIdentityNumber");
+    return found;
   };
-  for (const [label, marker] of Object.entries(canaries)) assert.ok(leaks({ nested: [marker] }).includes(label));
+  for (const [label, markers] of Object.entries(canaries)) {
+    for (const marker of markers) assert.ok(leaks({ nested: [marker] }).includes(label));
+  }
+  for (const encoding of ["base64", "base64url"] as const) {
+    for (const prefix of ["", "x", "xx"]) {
+      const error = Buffer.from(prefix + JSON.stringify(evidence)).toString(encoding);
+      assert.ok(leaks({ error }).includes("identityNumber"));
+      assert.ok(leaks({ error }).includes("documentNumber"));
+    }
+  }
+  assert.deepEqual(leaks({ summary: `*******${evidence.identityNumber.slice(-4)} ${evidence.documentNumber.slice(-6)}` }),
+    ["documentNumber", "maskedIdentityNumber"]);
 
   try {
     await runMigrations(db);
-    const owner = await createUser(db, { name: "Verification Desk", phoneNumber: "+2348095550164" });
+    const owner = await createUser(db, { name: "Verification Desk", phoneNumber: "+2347012300164" });
     const applicant = await createUser(db, { name: evidence.name, phoneNumber: evidence.phone, roles: ["buyer"] });
-    const stranger = await createUser(db, { name: "Other Workspace Owner", phoneNumber: "+2348095550165" });
+    const stranger = await createUser(db, { name: "Other Workspace Owner", phoneNumber: "+2347023400165" });
     await createNeoWorkspace(db, { actorUserId: stranger.id, name: "Other Workspace", environment: "test" });
     const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Verification Workspace", environment: "test" });
     const ownerScope = { workspaceId: workspace.id, actorUserId: owner.id };
@@ -115,7 +144,7 @@ test("application verification keeps evidence out of server logs, telemetry and 
       db, observability,
       env: {
         APP_ENV: "test", APP_URL: "http://127.0.0.1:9463", DATABASE_URL: testPostgresDatabaseUrl(),
-        RUN_LIVE_INTEGRATION_TESTS: false, AUTH_SESSION_SECRET: "test-verification-session-secret",
+        RUN_LIVE_INTEGRATION_TESTS: false, AUTH_SESSION_SECRET: sessionSecret,
         MOCK_WHATSAPP_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_NIN_PROVIDER: true,
         MOCK_PAYMENT_PROVIDER: true, MOCK_LOGISTICS_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
       },
@@ -167,7 +196,7 @@ test("application verification keeps evidence out of server logs, telemetry and 
       assert.ok(logs.some((entry) => (entry as { event?: string; requestId?: string }).event === "http.request"
         && (entry as { requestId?: string }).requestId === requestId));
       const payload = await response.json() as {
-        csrf: string; policyVersion: string; requestId: string; status: string; attempts: number; confirmation: string;
+        csrf: string; policyVersion: string; requestId: string; status: string; attempts: number; confirmation: string; error?: string;
       };
       assert.deepEqual(leaks(payload), [], "HTTP response contains private fixture data");
       return payload;
@@ -224,9 +253,13 @@ test("application verification keeps evidence out of server logs, telemetry and 
     const rejection = await request();
     assert.equal((await http(rejection.path, applicantCookie, 200, { csrf: rejection.csrf, action: "check", evidenceRef: reviewRef })).status, "review");
     await http(rejection.path, ownerCookie, 409, { csrf: rejection.staffCsrf, action: "confirm" });
+    const skipped = await request();
+    const previousReject = await http(skipped.path, ownerCookie, 200, { csrf: skipped.staffCsrf, action: "preview", decision: "reject" });
     const reject = await http(rejection.path, ownerCookie, 200, { csrf: rejection.staffCsrf, action: "preview", decision: "reject" });
     await http(success.path, ownerCookie, 409, { csrf: success.staffCsrf, action: "confirm", confirmation: reject.confirmation });
     assert.equal((await http(rejection.path, ownerCookie, 200, { csrf: rejection.staffCsrf, action: "confirm", confirmation: reject.confirmation })).status, "rejected");
+    await http(skipped.path, ownerCookie, 409, { csrf: skipped.staffCsrf, action: "confirm", confirmation: previousReject.confirmation });
+    assert.equal((await http(skipped.path, applicantCookie, 200)).status, "ready");
     await assertPrivate("rejection", rejection.id, "rejected");
 
     const retry = await request();
@@ -266,6 +299,59 @@ test("application verification keeps evidence out of server logs, telemetry and 
     assert.equal(await db.queryOne("SELECT id FROM neo_verification_attempts WHERE request_id = $1", [success.id]), undefined);
     assert.deepEqual(providerCalls, [successRef, reviewRef, retryRef, retryRef, reviewRef]);
     await assertPrivate("erasure", success.id, "erased");
+
+    const reviewer = await createUser(db, { name: "Document Reviewer", phoneNumber: "+2347034500166" });
+    const role = await createNeoWorkspaceRole(db, {
+      ...ownerScope, key: "verification_reviewer", name: "Verification reviewer", permissions: ["programme.manage", "verification.review"],
+    });
+    const reviewerInvitation = await createNeoWorkspaceInvitation(db, {
+      ...ownerScope, invitedPhoneNumber: reviewer.phoneNumber, roleKey: role.key,
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    });
+    await acceptNeoWorkspaceInvitation(db, { actorUserId: reviewer.id, token: reviewerInvitation.token });
+    const reviewerCookie = await cookieFor(reviewer.phoneNumber);
+    const shouldRefuse = { code: "forbidden", message: "You cannot approve or reject your own verification." };
+    const verification = createNeoVerificationService(db, {
+      reviewEvidence: async () => assert.fail("The evidence reader must not run for the applicant's own review"),
+    });
+    for (const [subject, cookie] of [[owner, ownerCookie], [reviewer, reviewerCookie]] as const) {
+      const submission = await createProgrammeSubmission(db, {
+        ...ownerScope, actorUserId: subject.id, instanceId: programme.id, kind: "application",
+      });
+      const ownCollection = `/workspace/programmes/${programme.id}/applications/${submission.id}/verification`;
+      const staff = await http(ownCollection, ownerCookie, 200);
+      const opened = await http(ownCollection, ownerCookie, 201, { ...openFields, csrf: staff.csrf, idempotencyKey: randomUUID() });
+      const path = `${ownCollection}/${opened.requestId}`;
+      const { csrf, policyVersion } = await http(path, cookie, 200);
+      await http(path, cookie, 200, { csrf, action: "consent", decision: "grant", policyVersion });
+      for (const decision of ["approve", "reject"] as const) {
+        const preview = await http(path, cookie, 403, {
+          csrf, action: "preview", decision, ...(decision === "approve" ? { evidenceRef: reviewRef } : {}),
+        });
+        assert.equal(preview.error, shouldRefuse.message);
+        assert.equal(preview.confirmation, undefined);
+      }
+      const ref = { workspaceId: workspace.id, requestId: opened.requestId, application: { instanceId: programme.id, submissionId: submission.id } };
+      await assert.rejects(verification.review(ref, subject.id, reviewRef), shouldRefuse);
+      await assert.rejects(verification.reject(ref, subject.id), shouldRefuse);
+      assert.equal((await http(path, cookie, 200)).status, "ready");
+      assert.deepEqual(await db.query(
+        "SELECT id FROM platform_pending_confirmations WHERE tenant_id = $1 AND subject_id = $2", [workspace.id, opened.requestId],
+      ), []);
+      const actions = await db.query<{ action: string }>(
+        "SELECT action FROM neo_workspace_audit_events WHERE workspace_id = $1 AND subject_id = $2 AND action IN ('neo.verification.verified', 'neo.verification.rejected')",
+        [workspace.id, opened.requestId],
+      );
+      assert.deepEqual(actions, []);
+    }
+
+    await createMerchant(db, { ownerUserId: owner.id, businessName: "Verification Desk", category: "Services", whatsappNumber: owner.phoneNumber });
+    const sellerChallenge = await createSellerAuthChallenge(db, owner.phoneNumber);
+    const sellerSession = await verifySellerAuthChallenge(db, sellerChallenge.token);
+    const sellerCookie = sellerSessionCookie(sellerSession, sessionSecret).split(";")[0]!;
+    const sellerView = await http(manual.path.replace("/workspace/", "/seller/"), sellerCookie, 200);
+    assert.equal(sellerView.status, "verified");
+    assert.equal(sellerView.requestId, manual.id);
   } finally {
     if (server?.listening) await new Promise<void>((resolve, reject) => server!.close((error) => error ? reject(error) : resolve()));
     await db.close();

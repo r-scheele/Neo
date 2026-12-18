@@ -49,6 +49,12 @@ export class NeoVerificationError extends Error {
   }
 }
 
+export function assertIndependentVerificationReviewer(subjectUserId: string, actorUserId: string) {
+  if (subjectUserId === actorUserId) {
+    throw new NeoVerificationError("forbidden", "You cannot approve or reject your own verification.");
+  }
+}
+
 export function createNeoGovernmentIdEvidenceAdapter(
   provider: NinVerificationProvider,
   verifiedPhoneForSubject: (subjectUserId: string) => Promise<string | undefined>,
@@ -212,6 +218,7 @@ export function createNeoVerificationService(db: AppDatabase, options: NeoVerifi
       return await db.transaction(async (tx) => {
         const row = await lockRequest(tx, ref);
         await authorize(tx, row, actorUserId, "verification.review");
+        assertIndependentVerificationReviewer(row.subject_user_id, actorUserId);
         const at = clock();
         if (!canReview(row, at)) throw new NeoVerificationError("blocked", "The request is not awaiting review.");
         let result: "verified" | "rejected" | undefined;
@@ -229,6 +236,7 @@ export function createNeoVerificationService(db: AppDatabase, options: NeoVerifi
       return await db.transaction(async (tx) => {
         const row = await lockRequest(tx, ref);
         await authorize(tx, row, actorUserId, "verification.review");
+        assertIndependentVerificationReviewer(row.subject_user_id, actorUserId);
         const at = clock();
         if (row.status === "rejected") return project(row, at);
         if (!canReview(row, at)) throw new NeoVerificationError("blocked", "The request is not awaiting review.");
