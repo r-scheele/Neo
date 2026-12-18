@@ -11,9 +11,9 @@ import type { WebResponse } from "./web";
 
 export async function neoIndustryTemplateResponse(db: AppDatabase, input: {
   method: "GET" | "POST"; workspaceId: string; step?: string; body: string; contentType?: string;
-  resolveSession: NeoProgrammeSessionResolver;
+  secret?: string; resolveSession: NeoProgrammeSessionResolver;
 }): Promise<WebResponse> {
-  const session = await input.resolveSession(true);
+  const session = input.secret ? await input.resolveSession(true) : undefined;
   if (!session) return reply(401, { message: "Sign in to set up a template." });
   const actor = { workspaceId: input.workspaceId, actorUserId: session.actorUserId, sessionId: session.sessionId };
   try {
