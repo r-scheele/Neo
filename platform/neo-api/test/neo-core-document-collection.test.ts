@@ -6,10 +6,14 @@ import test from "node:test";
 
 import { createUser } from "../src/commerce/commerce";
 import { createAppServer } from "../src/entry/dev-server";
-import { NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
+import { NEO_FOOTBALL_COMPETITION_EXAMPLE, NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
 import {
   createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition,
 } from "../src/neo-core/application-lifecycle";
+import {
+  approveNeoMessageTemplate, bindNeoMessageRecipient, configureNeoMessageChannel, createNeoCampaignMockAdapter,
+  inviteNeoMessageRecipient, listNeoInAppMessages, receiveNeoMessageDeliveryEvent, setNeoMessagePreference,
+} from "../src/neo-core/application-messaging";
 import {
   exportNeoDocumentChecklist, getEligibleNeoDocumentReminder, getNeoDocumentChecklist, getPublicNeoDocumentChecklist,
   handoffNeoDocumentReminder, listDueNeoDocumentReminders, listNeoDocumentsForReview, lookupNeoFormDocuments,
@@ -19,12 +23,215 @@ import {
 import { createNeoFormDraft, saveNeoFormDraft, savePublicNeoFormDraft, submitPublicNeoFormDraft } from "../src/neo-core/form-drafts";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, createNeoWorkspaceRole } from "../src/neo-core/membership";
 import {
-  createProgrammeInstance, createProgrammeSubmission, transitionProgrammeInstanceStatus, updateProgrammeSubmissionDraft,
+  createProgrammeInstance, createProgrammeSubmission, transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus, updateProgrammeSubmissionDraft,
 } from "../src/neo-core/programme-runtime";
 import { issueNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import type { UploadStorage } from "../src/shared/uploads";
+
+test("football applicants see configured document states and receive one replacement reminder per enabled channel", async (t) => {
+  const schema = `neo_test_${randomUUID().replaceAll("-", "")}`;
+  const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: true });
+  t.after(() => db.close());
+  await runMigrations(db);
+  const owner = await createUser(db, { phoneNumber: "+2348014800101", name: "Competition Organiser", roles: ["merchant_owner"] });
+  const applicant = await createUser(db, { phoneNumber: "+2348014800102", name: "Team Manager", roles: ["buyer"] });
+  const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Football Office", environment: "test" });
+  const actor = { workspaceId: workspace.id, actorUserId: owner.id };
+  const definition = structuredClone(NEO_FOOTBALL_COMPETITION_EXAMPLE);
+  definition.records[0]!.fields.push({
+    key: "club_letter", label: "Club letter", type: "file_upload", required: false, allowedMimeTypes: ["application/pdf"],
+  });
+  definition.forms[0]!.sections[0]!.fields.push("club_letter");
+  const draft = await createNeoApplicationDraft(db, { ...actor, key: "football", name: "Football Competition", definition });
+  const application = { ...actor, definitionId: draft.id };
+  const preview = await previewNeoApplicationDefinition(db, application);
+  const { version } = await publishNeoApplicationDefinition(db, { ...application, expectedDigest: preview.digestSha256 });
+  await sealNeoDocumentPolicy(db, { ...actor, versionId: version.id, rules: [
+    { recordKey: "team", fieldKey: "club_letter", validityDays: 60, retentionDays: 90 },
+  ] });
+  const instance = await createProgrammeInstance(db, {
+    ...application, key: "spring", name: "Spring Football Cup", closesAt: new Date(Date.now() + 86_400_000).toISOString(),
+  });
+  const programme = { ...actor, instanceId: instance.id };
+  await transitionProgrammeInstanceStatus(db, { ...programme, to: "open" });
+  const join = await issueNeoPublicAccessToken(db, {
+    ...actor, scopeType: "programme", scopeRef: instance.id, capabilities: ["form.submit", "document.upload"],
+    expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+  });
+
+  const blobs = new Map<string, Buffer>();
+  const storage: UploadStorage = {
+    async get(key) {
+      const bytes = blobs.get(key);
+      if (!bytes) throw Object.assign(new Error("Missing test document."), { code: "ENOENT" });
+      return bytes;
+    },
+    async put(key, file) { blobs.set(key, file.data); },
+    async remove(key) { blobs.delete(key); },
+  };
+  const env = {
+    APP_ENV: "test", APP_URL: "http://127.0.0.1", AUTH_SESSION_SECRET: "synthetic-football-registration-key",
+    MOCK_WHATSAPP_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true, MOCK_LOGISTICS_PROVIDER: true,
+    MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true, RUN_LIVE_INTEGRATION_TESTS: false,
+  } as const;
+  const portal = createAppServer({ db, env: { ...env, PROCESS_ROLE: "web" }, uploadStorage: storage, inspectNeoDocument: async () => "accepted" });
+  portal.listen(0, "127.0.0.1");
+  await once(portal, "listening");
+  t.after(() => new Promise<void>((resolve, reject) => portal.close((error) => error ? reject(error) : resolve())));
+  const address = portal.address();
+  assert.ok(address && typeof address !== "string");
+  const request = (path: string, cookie = "", body?: FormData | URLSearchParams) =>
+    fetch(`http://127.0.0.1:${address.port}${path}`, {
+      method: body ? "POST" : "GET", redirect: "manual", headers: { connection: "close", ...(cookie && { cookie }) }, body,
+    });
+  const hidden = (html: string, name: string) =>
+    html.match(new RegExp(`name="${name}" value="([^"]+)"`))?.[1] ?? assert.fail(`Missing form field ${name}`);
+  const redirect = (response: Response) => {
+    assert.equal(response.status, 303);
+    const path = response.headers.get("location");
+    assert.ok(path);
+    return path;
+  };
+  const cookie = (response: Response) => response.headers.get("set-cookie")?.split(";")[0] ?? assert.fail("Missing registration cookie");
+  const entry = await request(`/register/${workspace.id}/${instance.id}/join?${new URLSearchParams({
+    token: join.token, page: "registration", form: "team_registration",
+  })}`);
+  const startPath = redirect(entry);
+  const startCookie = cookie(entry);
+  const startPage = await request(startPath, startCookie);
+  const started = await request(startPath, startCookie, new URLSearchParams({ csrf: hidden(await startPage.text(), "csrf") }));
+  const path = redirect(started);
+  const applicantCookie = cookie(started);
+  const scope = { ...programme, submissionId: path.split("/").at(-1)! };
+  const view = async () => {
+    const response = await request(path, applicantCookie);
+    assert.equal(response.status, 200);
+    return await response.text();
+  };
+  const registration = async (action: "save" | "submit", answers?: URLSearchParams) => {
+    const html = await view();
+    const body = new URLSearchParams(answers);
+    body.set("action", action);
+    body.set("csrf", hidden(html, "csrf"));
+    body.set("revision", hidden(html, "revision"));
+    const response = await request(path, applicantCookie, body);
+    assert.ok(response.status === 303, await response.text());
+  };
+  const upload = async (contents: string) => {
+    const uploadForm = (await view()).match(/<form[^>]*enctype="multipart\/form-data"[\s\S]*?<\/form>/)?.[0];
+    assert.ok(uploadForm);
+    const body = new FormData();
+    for (const field of ["csrf", "field", "uploadOperation"]) body.set(field, hidden(uploadForm, field));
+    const current = uploadForm.match(/name="currentDocument" value="([^"]+)"/)?.[1];
+    if (current) body.set("currentDocument", current);
+    body.set("document", new Blob([`%PDF-1.7\n${contents}\n%%EOF\n`], { type: "application/pdf" }), "club-letter.pdf");
+    const response = await request(`${path}/upload`, applicantCookie, body);
+    assert.ok(response.status === 303, await response.text());
+  };
+
+  assert.match(await view(), /Club letter<\/legend><p>Missing<\/p>/);
+  const answers = new URLSearchParams({
+    "answer.team_details.0.team_name": "Riverside FC", "answer.team_details.0.manager_phone": "+2348014800102",
+  });
+  for (let player = 0; player < 18; player += 1) {
+    answers.set(`answer.players.${player}.player_name`, `Test Player ${player + 1}`);
+    answers.set(`answer.players.${player}.player_age`, "21");
+    answers.set(`answer.players.${player}.player_identifier`, `NEO-FB-${String(player + 1).padStart(5, "0")}`);
+  }
+  await registration("save", answers);
+  await upload("Synthetic club letter");
+  assert.match(await view(), /Club letter<\/legend><p>Awaiting review<\/p>/);
+  await registration("submit");
+  const documentRequest = await openNeoDocumentRequest(db, owner.id, scope);
+  const document = documentRequest.checklist[0];
+  assert.ok(document?.documentId);
+  assert.equal(document.fieldKey, "club_letter");
+  const review = { ...scope, requestId: documentRequest.requestId, documentId: document.documentId };
+  await reviewNeoDocument(db, owner.id, { ...review, expectedStatus: "awaiting_review", expectedReviewSequence: 0, decision: "accepted" });
+  assert.match(await view(), /Club letter<\/legend><p>Accepted<\/p>/);
+
+  await inviteNeoMessageRecipient(db, { ...scope, recipientUserId: applicant.id });
+  const recipient = { workspaceId: workspace.id, actorUserId: applicant.id };
+  await bindNeoMessageRecipient(db, { ...scope, ...recipient });
+  const purpose = "document_replacement_requested";
+  const body = "Please replace the requested document for {{programme_name}}.";
+  const rendered = "Please replace the requested document for Spring Football Cup.";
+  const whatsappRoute = "football_test_whatsapp";
+  const mock = createNeoCampaignMockAdapter({ workspaceId: workspace.id, channel: "whatsapp", maximumCostMinorUnits: 0 });
+  const adapters = new Map([[whatsappRoute, mock.adapter]]);
+  for (const [channel, routeKey] of [["in_app", "football_in_app"], ["whatsapp", whatsappRoute]] as const) {
+    await configureNeoMessageChannel(db, { ...actor, channel, routeKey, enabled: true, currency: "NGN", estimate: 0, limit: 0 },
+      new Map([[routeKey, { workspaceId: workspace.id, channel }]]));
+    await approveNeoMessageTemplate(db, { ...actor, versionId: version.id, channel, purpose, capabilityKey: "notifications", body });
+    await setNeoMessagePreference(db, { ...recipient, channel, purpose, consented: true });
+  }
+  await reviewNeoDocument(db, owner.id, { ...review, expectedStatus: "accepted", expectedReviewSequence: 1, decision: "replacement_requested" });
+  const reminder = await db.queryOne<{ id: string }>(
+    "SELECT id FROM neo_document_reminders WHERE request_id = $1 AND revision_id = $2 AND purpose = 'replacement_requested'",
+    [review.requestId, review.documentId],
+  );
+  assert.ok(reminder);
+  assert.equal(blobs.size, 1);
+  await db.execute("UPDATE neo_document_revisions SET valid_until = $2, retain_until = $2 WHERE id = $1",
+    [review.documentId, new Date().toISOString()]);
+
+  const runWorker = async () => {
+    const workerDb = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    let finished = false;
+    const worker = createAppServer({
+      db: workerDb, env: { ...env, PROCESS_ROLE: "worker" }, uploadStorage: storage, neoApplicationMockAdapters: adapters,
+      workerEnabled: () => !finished, onWorkerStateChange: (running) => { finished = !running; },
+    });
+    worker.listen(0, "127.0.0.1");
+    try {
+      await once(worker, "listening");
+      const deadline = performance.now() + 8_000;
+      while (!finished) {
+        assert.ok(performance.now() < deadline, "The composed worker should complete a cycle.");
+        await delay(25);
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => worker.close((error) => error ? reject(error) : resolve()));
+      await workerDb.close();
+    }
+  };
+  const deliveries = () => db.query<{ id: string; channel: string; status: string }>(
+    `SELECT id, channel, status FROM neo_application_messages
+     WHERE workspace_id = $1 AND submission_id = $2 AND source_kind = 'document_reminder' AND source_id = $3 ORDER BY channel`,
+    [workspace.id, scope.submissionId, reminder.id],
+  );
+  const eligibility = () => getEligibleNeoDocumentReminder(db, { ...scope, reminderId: reminder.id, now: new Date().toISOString() });
+
+  await runWorker();
+  assert.equal(blobs.size, 0);
+  assert.deepEqual(await db.queryOne("SELECT status, storage_key FROM neo_document_revisions WHERE id = $1", [review.documentId]),
+    { status: "purged", storage_key: null });
+  assert.equal((await eligibility())?.purpose, "replacement_requested");
+  assert.match(await view(), /Club letter<\/legend><p>Replacement requested<\/p>/);
+  const sent = await deliveries();
+  assert.deepEqual(sent.map(({ channel, status }) => [channel, status]), [["in_app", "delivered"], ["whatsapp", "accepted"]]);
+  assert.deepEqual(mock.sent.map(({ recipientUserId, body }) => ({ recipientUserId, body })), [{ recipientUserId: applicant.id, body: rendered }]);
+  assert.deepEqual((await listNeoInAppMessages(db, recipient)).map(({ id, rendered_body }) => [id, rendered_body]), [[sent[0]!.id, rendered]]);
+
+  const { idempotencyKey } = mock.sent[0]!;
+  const receipt = mock.receipt({ eventId: "football-delivery", providerReference: idempotencyKey, idempotencyKey, status: "delivered" });
+  assert.deepEqual(await receiveNeoMessageDeliveryEvent(db, whatsappRoute, receipt, adapters), { messageId: sent[1]!.id, duplicate: false });
+  await runWorker();
+  assert.deepEqual(await receiveNeoMessageDeliveryEvent(db, whatsappRoute, receipt, adapters), { messageId: sent[1]!.id, duplicate: true });
+  assert.deepEqual(await deliveries(), sent.map((delivery) => ({ ...delivery, status: "delivered" })));
+  assert.equal(mock.sent.length, 1);
+
+  const registeredTeam = { ...actor, submissionId: scope.submissionId };
+  await transitionProgrammeSubmissionStatus(db, { ...registeredTeam, to: "under_review" });
+  await transitionProgrammeSubmissionStatus(db, { ...registeredTeam, to: "changes_requested" });
+  await upload("Synthetic replacement club letter");
+  assert.match(await view(), /Club letter<\/legend><p>Awaiting review<\/p>/);
+  assert.equal(await eligibility(), undefined);
+  assert.deepEqual(await db.queryOne("SELECT status, review_sequence FROM neo_document_revisions WHERE id = $1", [review.documentId]),
+    { status: "purged", review_sequence: 2 });
+});
 
 test("a version-sealed checklist and missing reminder stay within the bound document request", async (t) => {
   const schema = `neo_test_${randomUUID().replaceAll("-", "")}`;
