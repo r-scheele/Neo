@@ -3,12 +3,12 @@ import { NeoDocumentError } from "../neo-core/document-templates";
 import { downloadNeoDocument } from "../neo-core/documents";
 import { NeoPublicAccessError } from "../neo-core/public-access";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
-import { resolveNeoProgrammeSession } from "./neo-programme-session";
+import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 export async function neoDocumentDownloadResponse(db: AppDatabase, input: {
   method: string; versionId: string; workspaceId: string; seller: boolean;
-  cookie?: string; secret?: string; authorization?: string;
+  resolveSession: NeoProgrammeSessionResolver; authorization?: string;
 }): Promise<WebResponse> {
   const failed = (status: number): WebResponse => ({
     status, contentType: "text/plain; charset=utf-8", body: "Document unavailable.",
@@ -22,7 +22,7 @@ export async function neoDocumentDownloadResponse(db: AppDatabase, input: {
       if (!token) return failed(404);
       return { status: 200, ...await downloadNeoDocument(db, { ...scope, token }) };
     }
-    const actorUserId = (await resolveNeoProgrammeSession(db, input.seller, input.cookie, input.secret))?.actorUserId;
+    const actorUserId = (await input.resolveSession(input.seller))?.actorUserId;
     if (!actorUserId) return failed(401);
     return { status: 200, ...await downloadNeoDocument(db, { ...scope, actorUserId }) };
   } catch (error) {
