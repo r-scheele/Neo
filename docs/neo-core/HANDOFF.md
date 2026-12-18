@@ -73,6 +73,13 @@ Round 05 also closed #147–#151, #154–#156, #160–#162 and #176.
 No issue PR is open against `programme/neo-core` at this checkpoint. The open issues
 wait on external work or on a design decision; see [CURRENT-STATUS.md](CURRENT-STATUS.md).
 
+The in-progress issues and their last merged branches:
+
+| Issue | Last branch | PR | Remaining |
+| --- | --- | --- | --- |
+| #169 | `ab/fix-0169-template-nits` | [#252](https://github.com/r-scheele/Neo/pull/252), merged | Planned templates wait on commercial validation (#157) |
+| #171 | `ab/fix-0171-crash-recovery-test` | [#256](https://github.com/r-scheele/Neo/pull/256), merged | Killable, network-restricted process before a real adapter; external adapters |
+
 The ledger records 172 as the next migration number. Recheck its allocations before reserving it.
 
 ## Resume steps
