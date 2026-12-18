@@ -11,7 +11,7 @@ programme IDs to real issue URLs, dependencies, status and evidence.
   programme integration branch.
   Do **not** push programme work to `main`: a `main` push triggers the protected
   production auto-deploy workflow. Final integration to `main` remains a reviewable PR only.
-- **Programme head at this checkpoint:** `2f7b21d348e1b8493376ec077bcdaac0054a2957`.
+- **Programme head at this checkpoint:** `513b9fc3735dc31a9353155411d2c3f86a08a8cf`.
 - **Coordinator records:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05`
   holds `allocations.json`, `COMMON-BRIEF.md`, `REVIEW-BRIEF.md` and per-issue evidence,
   reviews and trial merges. The active issues use this coordinator directory in
@@ -19,7 +19,7 @@ programme IDs to real issue URLs, dependencies, status and evidence.
 
 ### Merged in round 05
 
-The coordinator ledger lists these 30 PRs. Merge commits match GitHub and the first-parent
+The coordinator ledger lists these 33 PRs. Merge commits match GitHub and the first-parent
 history of `programme/neo-core`. Issues targeting this branch do not auto-close.
 
 | PR | Issue | Merge commit |
@@ -54,22 +54,19 @@ history of `programme/neo-core`. Issues targeting this branch do not auto-close.
 | [#253](https://github.com/r-scheele/Neo/pull/253) | [#168](https://github.com/r-scheele/Neo/issues/168) | `1aeb3c5` |
 | [#254](https://github.com/r-scheele/Neo/pull/254) | [#171](https://github.com/r-scheele/Neo/issues/171) | `348d76b` |
 | [#250](https://github.com/r-scheele/Neo/pull/250) | [#167](https://github.com/r-scheele/Neo/issues/167) | `2f7b21d` |
+| [#252](https://github.com/r-scheele/Neo/pull/252) | [#169](https://github.com/r-scheele/Neo/issues/169) | `a2bb7ec` |
+| [#255](https://github.com/r-scheele/Neo/pull/255) | [#170](https://github.com/r-scheele/Neo/issues/170) | `3c18029` |
+| [#256](https://github.com/r-scheele/Neo/pull/256) | [#171](https://github.com/r-scheele/Neo/issues/171) | `513b9fc` |
 
-GitHub records #152, #158, #159, #163, #164, #165, #166, #168 and #175 as closed.
+GitHub records #152, #158, #159, #163, #164, #165, #166, #168, #170 and #175 as closed.
 Round 05 also closed #147–#151, #154–#156, #160–#162 and #176.
 
 ### Active issue PRs
 
-At this checkpoint, all three PRs were open. Verify and WhatsApp Lab were green, and the
-PostgreSQL CI checks were running. The coordinator will update the checkpoint after they merge.
+No issue PR is open against `programme/neo-core` at this checkpoint. The open issues
+wait on external work or on a design decision; see [CURRENT-STATUS.md](CURRENT-STATUS.md).
 
-| Issue | Branch | PR |
-| --- | --- | --- |
-| #169 | `ab/fix-0169-template-nits` | [#252](https://github.com/r-scheele/Neo/pull/252) at `e7fa016` |
-| #170 | `ab/fix-0170-localisation-followups` | [#255](https://github.com/r-scheele/Neo/pull/255) at `16be007` |
-| #171 | `ab/fix-0171-crash-recovery-test` | [#256](https://github.com/r-scheele/Neo/pull/256) at `fa0b615` |
-
-The ledger records 173 as the next migration number. Recheck its allocations before reserving it.
+The ledger records 172 as the next migration number. Recheck its allocations before reserving it.
 
 ## Resume steps
 
@@ -80,8 +77,8 @@ The ledger records 173 as the next migration number. Recheck its allocations bef
    must-fix finding, then request a fresh review. When a merge conflicts, merge
    `programme/neo-core` into the branch (never force-push), keep both sides and re-run the
    focused tests before pushing.
-4. For #252, #255 and #256, use the recorded review and green CI on the exact head to
-   decide whether to merge. Check the remaining issue scope in [CURRENT-STATUS.md](CURRENT-STATUS.md).
+4. Check the remaining issue scope in [CURRENT-STATUS.md](CURRENT-STATUS.md) before opening new
+   work; most of it needs external access, customers or a design decision.
 5. Close an issue only after an evidence-backed acceptance check, because merges into
    `programme/neo-core` do not auto-close issues.
 

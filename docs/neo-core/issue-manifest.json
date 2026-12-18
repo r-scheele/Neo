@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-18T21:20:26Z",
+  "generatedAt": "2026-12-18T22:14:09Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -3323,15 +3323,15 @@
       "verificationEvidence": [
         "PR #243 merged into programme/neo-core at 1d327db. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on c78430b.",
         "PR #246 merged into programme/neo-core at ea64eeb. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on d0a75c7.",
-        "PR #252 open on e7fa016 at the round 05 checkpoint. Verify and WhatsApp Lab passed. PostgreSQL CI was running."
+        "PR #252 merged into programme/neo-core at a2bb7ec. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on e7fa016. Review: coordinator PASS. Trial merge: onto 2f7b21d green."
       ],
       "reviewFindings": [
-        "Earlier #243 review notes cover the boundary test word list and file exclusion, confirmation replay behaviour, and the record-name fallback (N1–N4). #246 N1–N3 are in #252."
+        "Earlier #243 review notes cover the boundary test word list and file exclusion, confirmation replay behaviour, and the record-name fallback (N1–N4). #252 merged #246 N1–N3."
       ],
       "externalBlockers": [
         "Planned templates are blocked on commercial validation (#157)."
       ],
-      "nextAction": "Finish review and CI on #252. Membership association, appointment booking, event management, property management and solar aftercare templates remain subject to commercial validation."
+      "nextAction": "Membership association, appointment booking, event management, property management and solar aftercare templates remain subject to commercial validation (#157)."
     },
     {
       "programmeId": "NC-170",
@@ -3340,9 +3340,9 @@
       "title": "[M9] Implement internationalisation, accessibility and low-bandwidth application experience",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P2",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "evaluation",
@@ -3367,13 +3367,13 @@
       ],
       "verificationEvidence": [
         "PR #234 merged into programme/neo-core at 568fcb5. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on e00cf3c. Review: merge-4 PASS 9.3. Trial merge: onto 6bd7000 green.",
-        "PR #255 open on 16be007 at the round 05 checkpoint. Verify and WhatsApp Lab passed. PostgreSQL CI was running."
+        "PR #255 merged into programme/neo-core at 3c18029. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 16be007. Review: r2 PASS 9.23. Trial merge: onto a2bb7ec green."
       ],
       "reviewFindings": [
-        "PR #255 addresses R170-8–R170-13 and review-4 N1–N3. Its second review records low notes N1, N3, N4, N5 and N6 in the coordinator ledger."
+        "#255 merged R170-8–R170-13 and review-4 N1–N3. Its second review records low notes N1, N3, N4, N5 and N6 in the coordinator ledger."
       ],
       "externalBlockers": [],
-      "nextAction": "Finish review and CI on #255 for R170-8 through R170-13 and the status-filter and roster localisation nits. The ledger also records Hausa translation review, outbound messages and report export localisation."
+      "nextAction": null
     },
     {
       "programmeId": "NC-171",
@@ -3412,13 +3412,15 @@
       "verificationEvidence": [
         "PR #230 merged into programme/neo-core at 165ba93. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on f3af8a4.",
         "PR #254 merged into programme/neo-core at 348d76b. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 3789dd4. Review: r2 PASS 9.18. Trial merge: onto 1aeb3c5 green.",
-        "PR #256 open on fa0b615 at the round 05 checkpoint. Verify and WhatsApp Lab passed. PostgreSQL CI was running."
+        "PR #256 merged into programme/neo-core at 513b9fc. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on fa0b615. Review: coordinator PASS. Trial merge: onto 3c18029 green."
       ],
-      "reviewFindings": [],
+      "reviewFindings": [
+        "#254 notes cover a lock for late results and how a pending failure is displayed."
+      ],
       "externalBlockers": [
         "Desktop/live adapters, production credentials and legal gates remain external."
       ],
-      "nextAction": "Finish CI on #256 for the fixture crash-after-submit test. Require a killable, network-restricted process before any real adapter. Desktop/live adapters, production credentials and legal gates remain external."
+      "nextAction": "Require a killable, network-restricted process before any real adapter. Desktop/live adapters, production credentials and legal gates remain external."
     },
     {
       "programmeId": "NC-172",
@@ -3576,7 +3578,9 @@
         "PR #227 merged into programme/neo-core at d0273b7. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 45a0cd0.",
         "PR #251 merged into programme/neo-core at 684c5af. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on f8c076f. Review: r2 PASS 9.23. Trial merge: onto cbe6eea green."
       ],
-      "reviewFindings": [],
+      "reviewFindings": [
+        "#251 notes cover an abort during budget reservation (N-2), N-3 and logging billing errors as network failures (NIT-4)."
+      ],
       "externalBlockers": [],
       "nextAction": null
     },
