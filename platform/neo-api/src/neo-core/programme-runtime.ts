@@ -14,7 +14,8 @@ import {
   type NeoTenantIsolationErrorCode,
 } from "./tenant-isolation";
 import { resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess } from "./public-access";
-import { refreshNeoMissingDocumentReminders } from "./document-collection";
+import { hasCurrentReviewedNeoDocuments, refreshNeoMissingDocumentReminders } from "./document-collection";
+import { netPaymentForSlot, programmePaymentSlots, readPaymentSlotBalances } from "./programme-payment-balances";
 import { scheduledActionProblem } from "./scheduled-action-rules";
 import { auditUnsupportedNeoScheduleRules, cancelNeoScheduledActions, countOccupiedRegistrations, recordNeoScheduleEvent } from "./scheduled-actions";
 import { cancelPendingApprovalRuns, loadLatestApprovalRun, startApprovalRun } from "./workflow-store";
@@ -578,6 +579,20 @@ async function transitionSubmission(
         throw new NeoProgrammeRuntimeError("invalid_transition", "Participants cannot transition while the parent application is withdrawn, rejected or approved.");
       }
     }
+    if (to === "approved" && approvalPolicy && definition) {
+      if (approvalPolicy.requiresVerifiedPayment) {
+        const balances = await readPaymentSlotBalances(transaction, [context.workspaceId, instance.id, submissionId]);
+        if (programmePaymentSlots(definition).some((slot) => netPaymentForSlot(balances, slot) < slot.amountMinorUnits)) {
+          throw new NeoProgrammeRuntimeError("invalid_transition", "Complete verified payment before approving this submission.");
+        }
+      }
+      if (approvalPolicy.requiredReviewedDocumentFields && !await hasCurrentReviewedNeoDocuments(
+        transaction, { workspaceId: context.workspaceId, instanceId: instance.id, submissionId },
+        definition, approvalPolicy.requiredReviewedDocumentFields, now,
+      )) {
+        throw new NeoProgrammeRuntimeError("invalid_transition", "Accept the current submitted documents before approving this submission.");
+      }
+    }
     let reachedCapacity = false;
     if (to === "submitted") {
       if (instance.status !== "open") throw new NeoProgrammeRuntimeError("instance_closed", "Programme instance is not open for submissions.");
@@ -799,6 +814,12 @@ export async function getProgrammeCapacitySummary(db: AppDatabase, input: { acto
   };
 }
 
+function assertConfiguredCapacityCeiling(capacity: NeoApplicationDefinition["capacity"], proposed: number): void {
+  if (capacity.enforceMaxRecords && proposed > capacity.maxRecords) {
+    throw new NeoProgrammeRuntimeError("conflict", "Capacity cannot exceed the published maximum.");
+  }
+}
+
 export async function proposeProgrammeCapacityChange(db: AppDatabase, input: {
   actorUserId: string; workspaceId: string; instanceId: string; proposedMaxApplications: number; now?: string;
 }): Promise<NeoProgrammeCapacityChangeRecord> {
@@ -812,6 +833,8 @@ export async function proposeProgrammeCapacityChange(db: AppDatabase, input: {
     const instance = await transaction.queryOne<InstanceRow>("SELECT * FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [context.workspaceId, instanceId]);
     if (!instance) throw new NeoProgrammeRuntimeError("not_found", "Programme instance not found.");
     if (instance.status === "archived" || instance.status === "closed") throw new NeoProgrammeRuntimeError("conflict", "Capacity cannot be changed on archived or closed programme instances.");
+    const { compiled } = await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id);
+    assertConfiguredCapacityCeiling(compiled.definition.capacity, proposed);
     const pending = await transaction.queryOne<{ id: string }>("SELECT id FROM neo_programme_capacity_changes WHERE workspace_id = $1 AND instance_id = $2 AND status = 'proposed'", [context.workspaceId, instanceId]);
     if (pending) throw new NeoProgrammeRuntimeError("conflict", "A capacity change proposal is already pending for this programme instance.");
     await transaction.execute(
@@ -848,11 +871,12 @@ export async function decideProgrammeCapacityChange(db: AppDatabase, input: {
     if (before.status === decision) return before;
     if (before.status !== "proposed") throw new NeoProgrammeRuntimeError("conflict", "Capacity change has already been decided.");
     if (decision === "approved") {
+      const { compiled } = await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id);
+      assertConfiguredCapacityCeiling(compiled.definition.capacity, before.proposedMaxApplications);
       const occupied = await countOccupiedRegistrations(transaction, context.workspaceId, instanceId);
       if (occupied > before.proposedMaxApplications) throw new NeoProgrammeRuntimeError("conflict", "Capacity cannot be reduced below the currently occupied places.");
       await transaction.execute("UPDATE neo_programme_instances SET effective_max_applications = $1, updated_at = $2 WHERE workspace_id = $3 AND id = $4", [before.proposedMaxApplications, now, context.workspaceId, instanceId]);
       if (["open", "paused"].includes(instance.status) && occupied === before.proposedMaxApplications && occupied < instance.effective_max_applications) {
-        const { compiled } = await loadVerifiedVersion(transaction, context.workspaceId, instance.version_id);
         await recordNeoScheduleEvent(transaction, scheduleScope(instance, compiled.definition), {
           type: "capacity_reached", transitionKey: changeId, now,
         });
