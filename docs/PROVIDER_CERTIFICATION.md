@@ -100,17 +100,22 @@ is absent, failed, expired, revoked, or bound to a different target. Keep the re
 with the framework and exercise the real connection entry point with a fixture. Passing
 fixture tests alone does not enable a live adapter.
 
-The [connection framework tests](../platform/neo-api/test/neo-core-external-connections.test.ts)
-check these boundaries with synthetic credentials and guard against new source consumers
-that would need coverage:
+### Connection credential coverage
 
-| Path | Credential boundary checked by the tests |
-| --- | --- |
-| Connection entry points | Connect, reauthorize, inspect and list return connection metadata. Enqueue, dispatch, webhook and revoke return command or receipt status, or no body. Refusals contain no credential material. |
-| Logs, provider health and workspace audit | Captured console and HTTP logs, the provider health response, and persisted connection audit events omit the synthetic credentials, sealed envelope and credential digests. The fixture produces no provider metrics. |
-| Public registration and operator UI | The public registration form projects the published form. The operator programme reports and insights read scoped programme facts. These surfaces have no connection credential input. |
-| Exports | The workspace snapshot reads workspace, membership and audit metadata. The programme CSV reads scoped report rows. Neither reads the connection credential store. |
-| Model and planner input | A test selector captures the inputs to Programme insights. It receives fact IDs, kinds, confidence and counts. The connection framework has no model calls or registered planner consumer. |
+The [connection framework tests](../platform/neo-api/test/neo-core-external-connections.test.ts)
+scan these paths for synthetic credentials, including encoded forms and fragments, and
+guard against new source and script consumers that would need coverage.
+
+| Sink | Paths scanned | Credential boundary checked by the tests |
+| --- | --- | --- |
+| Connection entry points | `connect`, `inspect`, `list`, `enqueue`, `dispatch`, `receiveWebhook`, `revoke`, `thrown refusals` | The test scans service results, ignored webhook responses, and thrown refusal messages, properties and JSON. It exercises invalid input, authorization, missing records, conflicts, and blocked operations. |
+| Structured logs and process output | `observability writer`, `stdout`, `stderr` | The test captures structured logs and both process streams, including console output. |
+| Provider health and metrics | `/health/providers` | The provider health response is scanned. The fixture produces no provider metrics. |
+| Workspace audit | `audit events` | The test scans persisted connection audit events. |
+| Public registration | `registration redirect`, `registration page` | Registration uses the published form and has no connection credential input. |
+| Operator programme reports | `report page`, `insights response` | Both responses use scoped programme facts. |
+| Workspace snapshot and report CSV | `workspace snapshot`, `report CSV` | The snapshot uses workspace, membership and audit metadata. The CSV uses scoped report rows. |
+| Programme insights planner input | `selector input` | The test captures fact IDs, kinds, confidence and counts passed to the selector. The connection framework has no registered planner consumer. |
 
 ## Evidence-only provider canary runner
 

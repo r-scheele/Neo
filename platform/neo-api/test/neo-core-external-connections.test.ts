@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { format, inspect } from "node:util";
+import { inspect } from "node:util";
 
 import { createUser } from "../src/commerce/commerce";
 import { createAppServer } from "../src/entry/dev-server";
@@ -26,6 +27,22 @@ import { createObservability } from "../src/shared/observability";
 
 const credentials = () => ({ token: randomBytes(32).toString("hex"), webhookSecret: randomBytes(32).toString("hex") });
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+
+function credentialMarkers(secrets: string[], binarySecrets: Buffer[]) {
+  const markers = new Set<string>();
+  for (const secret of secrets) {
+    markers.add(secret);
+    markers.add(encodeURIComponent(secret));
+    markers.add(JSON.stringify(secret).slice(1, -1));
+    for (let start = 0; start <= secret.length - 8; start++) {
+      for (let end = start + 8; end <= secret.length; end++) markers.add(secret.slice(start, end));
+    }
+  }
+  for (const bytes of [...secrets.map((secret) => Buffer.from(secret)), ...binarySecrets]) {
+    for (const encoding of ["base64", "base64url", "hex"] as const) markers.add(bytes.toString(encoding));
+  }
+  return markers;
+}
 
 test("sandbox connection consent, command outbox, verified reconciliation, key rotation, revocation and tenant isolation", async () => {
   const db = openTestDatabase();
@@ -247,11 +264,29 @@ test("sandbox connection consent, command outbox, verified reconciliation, key r
   }
 });
 
-test("sandbox connection credentials stay out of entry-point results, logs, projections, exports and planner input", async (t) => {
+const capturingOutput = new AsyncLocalStorage<boolean>();
+test("sandbox connection credentials stay out of entry-point results, logs, projections, exports and planner input", (t) => capturingOutput.run(true, async () => {
   const db = openTestDatabase();
   const logs: string[] = [];
-  for (const method of ["debug", "log", "info", "warn", "error"] as const) {
-    t.mock.method(console, method, (...args: unknown[]) => logs.push(format(...args)));
+  const processOutput = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+  for (const stream of ["stdout", "stderr"] as const) {
+    const write = process[stream].write.bind(process[stream]);
+    t.mock.method(process[stream], "write", (
+      chunk: string | Uint8Array,
+      encoding?: BufferEncoding | (() => void),
+      callback?: () => void,
+    ) => {
+      // Keep test-runner output outside the capture.
+      if (!capturingOutput.getStore()) {
+        return typeof encoding === "function" ? write(chunk, encoding) : write(chunk, encoding, callback);
+      }
+      processOutput[stream].push(typeof chunk === "string"
+        ? Buffer.from(chunk, typeof encoding === "string" ? encoding : "utf8")
+        : Buffer.from(chunk));
+      const done = typeof encoding === "function" ? encoding : callback;
+      if (done) queueMicrotask(done);
+      return true;
+    });
   }
   const observability = createObservability({ write: (line) => logs.push(line) });
   const env = {
@@ -279,21 +314,27 @@ test("sandbox connection credentials stay out of entry-point results, logs, proj
     const owner = await createUser(db, { phoneNumber, name: "Tournament organiser", roles: ["merchant_owner"] });
     const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Tournament office", environment: "test" });
     const actor = { actorUserId: owner.id, workspaceId: workspace.id };
-    const first = { ...credentials(), token: `neo-164-credential-${randomUUID()}` };
+    const first = {
+      ...credentials(),
+      token: [randomBytes(24).toString("base64url"), randomBytes(24).toString("base64url")].join('"\\'),
+    };
     const rotatedSecret = credentials().webhookSecret;
-    const markers = [first.token, first.webhookSecret, rotatedSecret];
     const target = { provider: "fixture-calendar", targetRef: "calendar-tournament" };
     const fixture: NeoExternalFixture = {
       ...target, workspaceId: workspace.id, scopes: ["calendar.sync"], credentialDigest: hash(first.token), outcome: "awaiting_receipt",
     };
     const config = { encryptionKey: randomBytes(32), now: () => new Date("2026-12-17T03:00:00Z") };
-    const service = createNeoExternalConnections(db, { ...config, fixtures: [fixture] });
+    const alternate = { ...fixture, targetRef: "calendar-alternate" };
+    const service = createNeoExternalConnections(db, { ...config, fixtures: [fixture, alternate] });
     const grant = { ...target, scopes: fixture.scopes, consented: true, credentials: first };
     const refused: string[] = [];
     function captureRefusal(code: string) {
       return (error: unknown) => {
-        refused.push(inspect(error));
-        return (error as { code?: string }).code === code;
+        assert.ok(error instanceof Error);
+        refused.push(error.message, inspect(error, {
+          showHidden: true, depth: null, customInspect: false, getters: true, maxArrayLength: null, maxStringLength: null,
+        }), JSON.stringify(error));
+        return "code" in error && error.code === code;
       };
     }
 
@@ -301,45 +342,104 @@ test("sandbox connection credentials stay out of entry-point results, logs, proj
     const liveFixture = { ...fixture, workspaceId: production.id, targetRef: "calendar-production" };
     const productionService = createNeoExternalConnections(db, { ...config, fixtures: [liveFixture] });
     const unconfigured = createNeoExternalConnections(db, { ...config, fixtures: [] });
+    const productionActor = { ...actor, workspaceId: production.id };
+    await assert.rejects(service.connect(actor, { ...grant, consented: false }), captureRefusal("invalid_input"));
     await assert.rejects(unconfigured.connect(actor, grant), captureRefusal("blocked"));
-    await assert.rejects(productionService.connect({ ...actor, workspaceId: production.id },
+    await assert.rejects(productionService.connect(productionActor,
       { ...grant, targetRef: liveFixture.targetRef }), captureRefusal("forbidden"));
     assert.deepEqual(await service.list(actor), []);
     assert.equal(await db.queryOne("SELECT id FROM neo_external_connections LIMIT 1"), undefined);
 
+    const missingId = randomUUID();
+    async function storedEnvelope(connectionId: string) {
+      const row = await db.queryOne<{ credential_ciphertext: string }>(
+        "SELECT credential_ciphertext FROM neo_external_connections WHERE id = $1", [connectionId],
+      );
+      assert.ok(row?.credential_ciphertext);
+      return row.credential_ciphertext;
+    }
     const connected = await service.connect(actor, grant);
+    const firstEnvelope = await storedEnvelope(connected.id);
+    await assert.rejects(service.connect(actor, grant), captureRefusal("conflict"));
+    await assert.rejects(service.connect(actor, { ...grant, reauthorizeConnectionId: missingId }), captureRefusal("not_found"));
+    const reauthorization = { ...grant, reauthorizeConnectionId: connected.id };
+    await assert.rejects(service.connect(actor, { ...reauthorization, targetRef: alternate.targetRef }), captureRefusal("blocked"));
+    await assert.rejects(service.connect(actor, reauthorization), captureRefusal("invalid_input"));
     const reauthorized = await service.connect(actor, {
-      ...grant, reauthorizeConnectionId: connected.id, credentials: { ...first, webhookSecret: rotatedSecret },
+      ...reauthorization, credentials: { ...first, webhookSecret: rotatedSecret },
     });
     const inspected = await service.inspect(actor, connected.id);
     const listed = await service.list(actor);
+    await assert.rejects(service.inspect(productionActor, connected.id), captureRefusal("forbidden"));
+    await assert.rejects(service.inspect(actor, missingId), captureRefusal("not_found"));
+    await assert.rejects(service.list(productionActor), captureRefusal("forbidden"));
     assert.equal(reauthorized.generation, 2);
     assert.deepEqual(inspected, reauthorized);
     assert.deepEqual(listed, [reauthorized]);
-    const sealed = await db.queryOne<{ credential_ciphertext: string }>(
-      "SELECT credential_ciphertext FROM neo_external_connections WHERE id = $1", [connected.id],
-    );
-    assert.ok(sealed?.credential_ciphertext);
-    for (const marker of markers) assert.equal(sealed.credential_ciphertext.includes(marker), false, "plaintext in storage");
-    markers.push(sealed.credential_ciphertext, fixture.credentialDigest, hash(first.webhookSecret), hash(rotatedSecret));
+    const rotatedEnvelope = await storedEnvelope(connected.id);
+    const secrets = [first.token, first.webhookSecret, rotatedSecret];
+    for (const envelope of [firstEnvelope, rotatedEnvelope]) {
+      assert.equal(secrets.some((secret) => envelope.includes(secret)), false, "plaintext in storage");
+    }
+    const markers = credentialMarkers([
+      ...secrets, firstEnvelope, rotatedEnvelope, fixture.credentialDigest, hash(first.webhookSecret), hash(rotatedSecret),
+    ], [
+      config.encryptionKey, Buffer.from(first.webhookSecret, "hex"), Buffer.from(rotatedSecret, "hex"),
+      Buffer.from(firstEnvelope, "base64"), Buffer.from(rotatedEnvelope, "base64"),
+    ]);
 
-    const command = await service.enqueue(actor, {
+    const intent = {
       connectionId: connected.id, scope: fixture.scopes[0]!, subjectId: randomUUID(), idempotencyKey: "calendar-sync",
-    });
-    const dispatched = await service.dispatch(actor, { connectionId: connected.id, commandId: command.id });
-    assert.equal(dispatched.status, "awaiting_receipt");
+    };
+    await assert.rejects(service.enqueue(actor, { ...intent, subjectId: first.token }), captureRefusal("invalid_input"));
+    await assert.rejects(service.enqueue(productionActor, intent), captureRefusal("forbidden"));
+    await assert.rejects(service.enqueue(actor, { ...intent, connectionId: missingId }), captureRefusal("not_found"));
+    await assert.rejects(service.enqueue(actor, { ...intent, scope: "calendar.write" }), captureRefusal("blocked"));
+    const command = await service.enqueue(actor, intent);
+    await assert.rejects(service.enqueue(actor, { ...intent, subjectId: randomUUID() }), captureRefusal("conflict"));
+    const dispatch = { connectionId: connected.id, commandId: command.id };
+    await assert.rejects(service.dispatch(productionActor, dispatch), captureRefusal("forbidden"));
+    await assert.rejects(service.dispatch(actor, { ...dispatch, connectionId: missingId }), captureRefusal("not_found"));
+    await assert.rejects(service.dispatch(actor, { ...dispatch, commandId: missingId }), captureRefusal("not_found"));
+    await assert.rejects(unconfigured.dispatch(actor, dispatch), captureRefusal("blocked"));
     const event: NeoExternalEvent = {
       contract: NEO_EXTERNAL_CONTRACT, ...target, connectionId: connected.id, generation: reauthorized.generation,
       commandId: command.id, eventId: "calendar-completed", status: "succeeded",
     };
     const timestamp = String(config.now().getTime());
-    const rawBody = Buffer.from(JSON.stringify(event));
-    const sign = (secret: string) => createHmac("sha256", Buffer.from(secret, "hex")).update(timestamp + ".").update(rawBody).digest("hex");
-    const webhook = { connectionId: connected.id, rawBody, timestamp, signature: sign(rotatedSecret) };
-    const rejectedWebhook = await service.receiveWebhook({ ...webhook, signature: sign(first.webhookSecret) });
+    function signed(body: string, secret = rotatedSecret) {
+      const rawBody = Buffer.from(body);
+      const signature = createHmac("sha256", Buffer.from(secret, "hex")).update(timestamp + ".").update(rawBody).digest("hex");
+      return { connectionId: connected.id, rawBody, timestamp, signature };
+    }
+    const webhook = signed(JSON.stringify(event));
+    const wrongKey = createNeoExternalConnections(db, { ...config, encryptionKey: randomBytes(32), fixtures: [fixture] });
+    const wrongDigest = createNeoExternalConnections(db, { ...config, fixtures: [{ ...fixture, credentialDigest: hash(rotatedSecret) }] });
+    const wrongScope = createNeoExternalConnections(db, { ...config, fixtures: [{ ...fixture, scopes: ["calendar.read"] }] });
+    const rejectedWebhooks = [
+      await service.receiveWebhook({ ...webhook, signature: "invalid" }),
+      await service.receiveWebhook({ ...webhook, connectionId: missingId }),
+      await unconfigured.receiveWebhook(webhook),
+      await wrongKey.receiveWebhook(webhook),
+      await wrongDigest.receiveWebhook(webhook),
+      await service.receiveWebhook(signed(JSON.stringify(event), first.webhookSecret)),
+      await service.receiveWebhook(signed(first.token)),
+      await service.receiveWebhook(signed(JSON.stringify({ ...event, generation: 1 }))),
+      await service.receiveWebhook(signed(JSON.stringify({ ...event, commandId: missingId }))),
+      await wrongScope.receiveWebhook(webhook),
+      await service.receiveWebhook(webhook),
+    ];
+    const dispatched = await service.dispatch(actor, dispatch);
+    assert.equal(dispatched.status, "awaiting_receipt");
     const acceptedWebhook = await service.receiveWebhook(webhook);
-    assert.equal(rejectedWebhook.outcome, "ignored");
+    const duplicateWebhook = await service.receiveWebhook(webhook);
+    rejectedWebhooks.push(
+      await service.receiveWebhook(signed(JSON.stringify({ ...event, status: "failed" }))),
+      await service.receiveWebhook(signed(JSON.stringify({ ...event, eventId: "calendar-late" }))),
+    );
+    for (const result of rejectedWebhooks) assert.equal(result.outcome, "ignored");
     assert.equal(acceptedWebhook.outcome, "accepted");
+    assert.equal(duplicateWebhook.outcome, "duplicate");
 
     const definition = structuredClone(NEO_FOOTBALL_COMPETITION_EXAMPLE);
     definition.capacity.registrationClosesAt = new Date(Date.now() + 3 * 86_400_000).toISOString();
@@ -383,32 +483,65 @@ test("sandbox connection credentials stay out of entry-point results, logs, proj
     assert.deepEqual(JSON.parse(providerHealth.body).observed, []);
     assert.ok(logs.some((line) => line.includes('"event":"http.request"')), "HTTP logger was reached");
 
+    const failingCommand = await service.enqueue(actor, { ...intent, idempotencyKey: "cannot-decrypt" });
+    const cancelled = await wrongKey.dispatch(actor, { ...dispatch, commandId: failingCommand.id });
+    assert.equal(cancelled.status, "cancelled");
+    await assert.rejects(service.revoke(productionActor, connected.id), captureRefusal("forbidden"));
+    await assert.rejects(service.revoke(actor, missingId), captureRefusal("not_found"));
     const revoked = await service.revoke(actor, connected.id);
     const afterRevoke = await service.inspect(actor, connected.id);
     assert.equal(afterRevoke.status, "revoked");
     const auditRecords = await listNeoWorkspaceAuditEvents(db, actor);
     assert.deepEqual(auditRecords.filter(({ action }) => action.startsWith("neo.external.")).map(({ action }) => action).sort(), [
-      "connected", "reauthorized", "command_queued", "command_dispatched", "command_reconciled", "revoked",
+      "connected", "reauthorized", "command_queued", "command_queued", "command_dispatched", "command_reconciled",
+      "reauth_required", "revoked",
     ].map((action) => `neo.external.${action}`).sort());
+
+    await archiveNeoWorkspace(db, actor);
+    await assert.rejects(service.list(actor), captureRefusal("workspace_inactive"));
+    const inactiveWebhook = await service.receiveWebhook(webhook);
+    assert.equal(inactiveWebhook.outcome, "ignored");
 
     const entryPoints = {
       connect: [connected, reauthorized], inspect: [inspected, afterRevoke], list: listed,
-      enqueue: command, dispatch: dispatched, receiveWebhook: [acceptedWebhook, rejectedWebhook], revoke: revoked,
+      enqueue: [command, failingCommand], dispatch: [dispatched, cancelled],
+      receiveWebhook: [acceptedWebhook, duplicateWebhook, ...rejectedWebhooks, inactiveWebhook],
+      revoke: revoked,
     } satisfies Record<keyof typeof service, unknown>;
-    const outputs = {
-      "Connection entry points": [entryPoints, refused],
-      "Structured and console logs": logs,
-      "Provider health and metrics": providerHealth,
-      "Workspace audit": auditRecords,
-      "Public registration": [registration, publicPage],
-      "Operator programme reports": [operatorPage, insights],
-      "Workspace snapshot and report CSV": [workspaceExport, reportCsv],
-      "Programme insights planner input": plannerInputs,
+    const json = (value: unknown) => [JSON.stringify(value) ?? ""];
+    const outputs: Record<string, Record<string, string[]>> = {
+      "Connection entry points": {
+        ...Object.fromEntries(Object.entries(entryPoints).map(([path, value]) => [path, json(value)])),
+        "thrown refusals": refused,
+      },
+      "Structured logs and process output": {
+        "observability writer": logs,
+        stdout: [Buffer.concat(processOutput.stdout).toString()],
+        stderr: [Buffer.concat(processOutput.stderr).toString()],
+      },
+      "Provider health and metrics": { "/health/providers": json(providerHealth) },
+      "Workspace audit": { "audit events": json(auditRecords) },
+      "Public registration": { "registration redirect": json(registration), "registration page": json(publicPage) },
+      "Operator programme reports": { "report page": json(operatorPage), "insights response": json(insights) },
+      "Workspace snapshot and report CSV": { "workspace snapshot": json(workspaceExport), "report CSV": json(reportCsv) },
+      "Programme insights planner input": { "selector input": json(plannerInputs) },
     };
-    for (const [path, output] of Object.entries(outputs)) {
-      const text = JSON.stringify(output);
-      assert.equal(markers.some((marker) => text.includes(marker)), false, `${path} exposed connection credential material`);
+    for (const [sink, paths] of Object.entries(outputs)) {
+      for (const [path, texts] of Object.entries(paths)) {
+        for (const marker of markers) {
+          assert.equal(texts.some((text) => text.includes(marker)), false, `${sink} (${path}) exposed connection credential material`);
+        }
+      }
     }
+
+    const certification = readFileSync(new URL("../../../docs/PROVIDER_CERTIFICATION.md", import.meta.url), "utf8");
+    const table = certification.split("### Connection credential coverage\n")[1]?.split(/^## /m)[0] ?? "";
+    const documented = table.split("\n").filter((line) => line.trimStart().startsWith("|")).slice(2)
+      .map((line) => line.split("|").slice(1, 3).map((cell) => cell.trim()));
+    const scanned = Object.entries(outputs).map(([sink, paths]) =>
+      [sink, Object.keys(paths).map((path) => `\`${path}\``).join(", ")]);
+    assert.deepEqual(documented, scanned,
+      "Provider certification coverage table must match the scanned sinks and paths");
   } finally {
     try {
       if (server.listening) await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
@@ -416,12 +549,12 @@ test("sandbox connection credentials stay out of entry-point results, logs, proj
       await db.close();
     }
   }
-});
+}));
 
 test("new external connection consumers require explicit leakage coverage", () => {
   const root = new URL("../../../", import.meta.url);
-  const references = /external-connections|createNeoExternalConnections|neo_external_(?:connections|webhook_keys|commands|receipts)\b/;
-  for (const source of ["platform/neo-api/src", "mobile/neo-homes/src", "whatsapp"]) {
+  const references = /external-connections|createNeoExternalConnections|neo_external_/;
+  for (const source of ["platform/neo-api/src", "platform/neo-api/scripts", "mobile/neo-homes/src", "whatsapp"]) {
     const directory = new URL(`${source}/`, root);
     for (const file of readdirSync(directory, { recursive: true, withFileTypes: true })) {
       if (!file.isFile() || !/\.[cm]?[jt]sx?$/.test(file.name) || file.parentPath.split("/").includes("test")) continue;
