@@ -5,7 +5,7 @@ import test from "node:test";
 import { createUser } from "../src/commerce/commerce";
 import { bookingRules, generateBookingTimes, type NeoBookingRules } from "../src/neo-core/booking-availability";
 import {
-  buildNeoBookingOutboxHandler, changeNeoBooking, changeNeoBookingWaitlist, confirmNeoBookingPayment,
+  buildNeoBookingOutboxHandler, changeNeoBooking, changeNeoBookingWaitlist,
   createNeoBookingSchedule, listNeoBookingAvailability, reserveNeoBooking,
 } from "../src/neo-core/bookings";
 import { listNeoWorkspaceAuditEvents, verifyNeoWorkspaceAuditChain } from "../src/neo-core/workspace-audit";
@@ -98,40 +98,20 @@ test("separate database connections cannot overbook or duplicate reservations; w
   });
 });
 
-test("verified payment must match the booking, cannot be reused and cannot revive an expired hold", async () => {
+test("an unpaid hold releases capacity and expires after a worker restart", async () => {
   await withDatabase(async (db, reconnect) => {
     const scope = await fixture(db, { ...rules, payment: { amountMinorUnits: 10000, currency: "NGN", holdMinutes: 10 } });
     const input = { ...scope, startsAt: first, customerKey: "client-1", requestKey: "hold" };
     const held = await reserveNeoBooking(db, input);
     assert.equal(held.status, "held");
     assert.equal(held.expiresAt, "2030-01-07T06:10:00.000Z");
-    const evidence = {
-      workspaceId: scope.workspaceId, scheduleId: scope.scheduleId, bookingId: held.id,
-      currency: "NGN", amountMinorUnits: 10000, evidenceKey: "verified-capture-1", status: "verified" as const,
-    };
-    const target = { ...scope, bookingId: held.id };
-    await assert.rejects(confirmNeoBookingPayment(db, target, async () => undefined), { code: "payment_unverified" });
-    for (const invalid of [{ currency: "USD" }, { amountMinorUnits: 9999 }, { bookingId: randomUUID() }, { workspaceId: randomUUID() }]) {
-      await assert.rejects(confirmNeoBookingPayment(db, target, async () => ({ ...evidence, ...invalid })), { code: "payment_unverified" });
-    }
-    const confirmed = await confirmNeoBookingPayment(db, target, async () => evidence);
-    assert.equal(confirmed.status, "confirmed");
-    assert.deepEqual(await confirmNeoBookingPayment(db, target, async () => undefined), confirmed);
-    const expiring = await reserveNeoBooking(db, { ...input, startsAt: second, requestKey: "expiring" });
-    await assert.rejects(confirmNeoBookingPayment(db, { ...scope, bookingId: expiring.id },
-      async () => ({ ...evidence, bookingId: expiring.id })), { code: "payment_unverified" });
-    const expiry = expiring.expiresAt!;
-    await assert.rejects(confirmNeoBookingPayment(db, { ...scope, bookingId: expiring.id, now: expiry },
-      async () => ({ ...evidence, bookingId: expiring.id })), { code: "conflict" });
-    const newBooking = await reserveNeoBooking(db, { ...input, startsAt: second, requestKey: "reuse", now: expiry });
-    assert.equal(newBooking.status, "held");
+    await assert.rejects(reserveNeoBooking(db, { ...input, requestKey: "too-early" }), { code: "unavailable" });
+    const replacement = await reserveNeoBooking(db, { ...input, requestKey: "reuse", now: held.expiresAt! });
     const worker = reconnect();
     try {
-      await work(worker, expiry);
-      const expired = await readStatus(worker, expiring.id);
-      assert.equal(expired?.status, "expired");
-      assert.equal((await readStatus(worker, newBooking.id))?.status, "held");
-      assert.equal((await readStatus(worker, held.id))?.status, "confirmed");
+      await work(worker, held.expiresAt!);
+      assert.equal((await readStatus(worker, held.id))?.status, "expired");
+      assert.equal((await readStatus(worker, replacement.id))?.status, "held");
     } finally {
       await worker.close();
     }

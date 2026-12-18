@@ -7,6 +7,7 @@ import {
 import {
   bookingInstant, bookingRules, generateBookingTimes, localBookingDate, NeoBookingError, type BookingTime, type NeoBookingRules,
 } from "./booking-availability";
+import { readNeoProgrammeBookingReceipt } from "./programme-payment-intents";
 import { resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
@@ -268,37 +269,26 @@ async function finishBooking(db: AppDatabase, scope: Scope, id: string, status: 
   );
 }
 
-type PaymentTarget = Scope & { bookingId: string; amountMinorUnits: number; currency: string };
-type VerifiedPayment = PaymentTarget & { evidenceKey: string; status: "verified" };
-
-// Only server composition may provide this lookup. It reads canonical verified payment records, with no provider calls.
-export async function confirmNeoBookingPayment(db: AppDatabase, input: Scope & { bookingId: string; now?: string },
-  readVerifiedPayment: (tx: AppDatabase, target: PaymentTarget) => Promise<VerifiedPayment | undefined>,
-) {
-  return await db.transaction(async (tx) => {
-    const schedule = await loadSchedule(tx, input, true);
-    if (!schedule || (await lockWorkspace(tx, schedule.workspaceId))?.status !== "active") {
-      throw new NeoBookingError("not_found", "Schedule is unavailable.");
-    }
-    const now = bookingInstant(input.now ?? new Date().toISOString());
+export async function confirmNeoBookingPayment(db: AppDatabase, input: Operator & { bookingId: string; intentId: string }) {
+  const intentId = requiredText(input.intentId, "Payment intent");
+  return await operatorMutation(db, input, async (tx, schedule, now) => {
+    await resolveNeoCoreTenantContext(tx, { actorUserId: input.actorUserId, workspaceId: schedule.workspaceId, permission: "payment.manage" });
     const row = await loadBooking(tx, schedule, input.bookingId);
     const payment = schedule.rules.payment;
     if (!row || !payment) throw new NeoBookingError("not_found", "Payable booking is unavailable.");
     const before = bookingResult(row);
-    if (before.status === "confirmed" && row.payment_evidence_key) return before;
+    const evidenceKey = digest(intentId);
+    if (before.status === "confirmed" && row.payment_evidence_key === evidenceKey) return before;
     if (before.status !== "held" || !isActive(before, now)) throw new NeoBookingError("conflict", "The payment hold is no longer active.");
-    const target = {
-      workspaceId: schedule.workspaceId, scheduleId: schedule.scheduleId, bookingId: before.id,
-      amountMinorUnits: payment.amountMinorUnits, currency: payment.currency,
-    };
-    const evidence = await readVerifiedPayment(tx, target);
-    if (evidence?.status !== "verified" || evidence.workspaceId !== target.workspaceId || evidence.scheduleId !== target.scheduleId
-      || evidence.bookingId !== target.bookingId || evidence.amountMinorUnits !== target.amountMinorUnits || evidence.currency !== target.currency) {
+    const receipt = await readNeoProgrammeBookingReceipt(tx, {
+      workspaceId: schedule.workspaceId, submissionId: before.customerKey, intentId,
+      amountMinorUnits: payment.amountMinorUnits, currency: payment.currency, now,
+    });
+    if (!receipt) {
       throw new NeoBookingError("payment_unverified", "Verified payment for this booking is required.");
     }
-    const verifiedAt = input.now ?? new Date().toISOString();
+    const verifiedAt = input.now ? now : new Date().toISOString();
     if (!isActive(before, verifiedAt)) throw new NeoBookingError("conflict", "The payment hold is no longer active.");
-    const evidenceKey = digest(requiredText(evidence.evidenceKey, "Payment evidence key"));
     const confirmed = await tx.queryOne<BookingRow>(
       `UPDATE neo_bookings SET status = 'confirmed', expires_at = NULL, payment_evidence_key = $4, revision = revision + 1
        WHERE workspace_id = $1 AND schedule_id = $2 AND id = $3 RETURNING *`,
@@ -309,7 +299,7 @@ export async function confirmNeoBookingPayment(db: AppDatabase, input: Scope & {
     });
     const result = bookingResult(confirmed!);
     await queueBookingState(tx, schedule, result, "confirmed", verifiedAt);
-    await audit(tx, schedule, "payment_confirmed", result.id, verifiedAt);
+    await audit(tx, schedule, "payment_confirmed", result.id, verifiedAt, input.actorUserId);
     return result;
   });
 }
@@ -459,9 +449,31 @@ function readJob(command: OutboxCommand): Job | undefined {
   return command.actionId === key && command.idempotencyKey === `neo-booking:${key}` ? job : undefined;
 }
 
+export async function handoffNeoBookingNotice(db: AppDatabase, event: BookingHandoff) {
+  const target = "booking" in event
+    ? { id: event.booking.id, customerKey: event.booking.customerKey, startsAt: event.booking.startsAt, revision: event.booking.revision }
+    : { id: event.waitlistId, customerKey: event.customerKey, startsAt: event.startsAt, revision: event.revision };
+  await db.execute(
+    `INSERT INTO neo_booking_notices
+       (workspace_id, schedule_id, id, subject_id, customer_key, kind, starts_at, revision, delivered_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     ON CONFLICT (workspace_id, id) DO NOTHING`,
+    [event.workspaceId, event.scheduleId, event.idempotencyKey, target.id, target.customerKey, event.kind, target.startsAt, target.revision, event.now],
+  );
+}
+
+export async function listNeoBookingNotices(db: AppDatabase, input: Operator) {
+  await resolveNeoCoreTenantContext(db, { actorUserId: input.actorUserId, workspaceId: input.workspaceId, permission: "programme.read" });
+  return await db.query<{ id: string; subject_id: string; customer_key: string; kind: BookingHandoff["kind"]; starts_at: Date; revision: number; delivered_at: Date }>(
+    `SELECT id, subject_id, customer_key, kind, starts_at, revision, delivered_at FROM neo_booking_notices
+     WHERE workspace_id = $1 AND schedule_id = $2 ORDER BY delivered_at DESC, id DESC LIMIT 100`,
+    [input.workspaceId, input.scheduleId],
+  );
+}
+
 export function buildNeoBookingOutboxHandler(handoff?: (tx: AppDatabase, event: BookingHandoff) => Promise<void>): ScheduledOutboxHandler {
   async function deliver(db: AppDatabase, event: BookingHandoff) {
-    // The hook writes a downstream outbox entry in this transaction. Providers must run outside this worker transaction.
+    // Commit the in-app notice or a downstream command with the booking job.
     if (!handoff) throw new DeferredCommandError(new Date(Date.parse(event.now) + 15 * MINUTE).toISOString());
     await handoff(db, event);
   }

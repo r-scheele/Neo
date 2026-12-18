@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { neoDocumentDownloadResponse } from "./neo-document-download";
+import { neoBookingResponse } from "./neo-bookings";
 import { neoProgrammeReportResponse } from "./neo-programme-reports";
 import type { NeoApplicationCreationPlanner } from "../neo-core/application-creation";
 import { neoApplicationCreationResponse } from "./neo-application-creation";
@@ -530,6 +531,12 @@ export async function webResponseForRequest(
     return await neoProgrammeReportResponse(db, method, parts, url.searchParams, {
       cookie: request?.cookie, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
       selectInsightHighlights: request?.selectInsightHighlights,
+    });
+  }
+
+  if (parts[0] === "seller" && parts[1] === "bookings") {
+    return await neoBookingResponse(db, method, parts, {
+      cookie: request?.cookie, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
     });
   }
 

@@ -85,6 +85,29 @@ type CheckoutSelection = { ruleKey: string; instalmentKey?: string; operationKey
 type PaymentReservation = PaymentIdentity & CheckoutSelection & { provider: PaymentProvider["name"]; now?: string };
 type CheckoutReservation = (PaymentIdentity | PublicPaymentIdentity) & CheckoutSelection & { now?: string };
 
+/** A programme checkout has at most one allocated receipt. Lock the intent against refunds while applying it. */
+export async function readNeoProgrammeBookingReceipt(db: AppDatabase, input: {
+  workspaceId: string; submissionId: string; intentId: string; amountMinorUnits: number; currency: string; now: string;
+}) {
+  return await db.queryOne<{ id: string }>(
+    `SELECT intent.id FROM neo_programme_payment_intents intent
+     JOIN neo_programme_payment_receipts receipt
+       ON (receipt.workspace_id, receipt.instance_id, receipt.submission_id, receipt.intent_id)
+        = (intent.workspace_id, intent.instance_id, intent.submission_id, intent.id)
+     JOIN neo_programme_payment_events evidence
+       ON (evidence.workspace_id, evidence.instance_id, evidence.submission_id, evidence.id)
+        = (receipt.workspace_id, receipt.instance_id, receipt.submission_id, receipt.allocated_event_id)
+     WHERE intent.workspace_id = $1 AND intent.submission_id = $2 AND intent.id = $3
+       AND intent.amount_minor_units = $4 AND intent.currency = $5 AND intent.status = 'confirmed'
+       AND receipt.disposition = 'allocated' AND receipt.provider = intent.provider
+       AND receipt.amount_minor_units = $4 AND receipt.currency = $5
+       AND receipt.confirmed_at >= intent.created_at AND receipt.confirmed_at < intent.expires_at AND receipt.confirmed_at <= $6
+       AND evidence.status = 'verified' AND evidence.amount_minor_units = $4 AND evidence.currency = $5
+     FOR SHARE OF intent`,
+    [input.workspaceId, input.submissionId, input.intentId, input.amountMinorUnits, input.currency, input.now],
+  );
+}
+
 export async function reserveNeoProgrammePayment(db: AppDatabase, input: PaymentReservation) {
   return await reserveProgrammePayment(db, input);
 }
