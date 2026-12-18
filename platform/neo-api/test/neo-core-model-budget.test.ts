@@ -34,6 +34,7 @@ let first: Owner;
 let second: Owner;
 let limited: Owner;
 let runWithoutPlan: Owner;
+let racing: Owner;
 before(async () => {
   await runMigrations(db);
   peer = openDatabase(databaseUrl, { schema, dropSchemaOnClose: false });
@@ -56,6 +57,7 @@ before(async () => {
   second = await workspace("mock-v1");
   limited = await workspace("limited-v1");
   runWithoutPlan = await workspace();
+  racing = await workspace("mock-v1");
 });
 after(async () => {
   try { await peer?.close(); } finally { await db.close(); }
@@ -133,6 +135,39 @@ test("concurrent turns cannot share the same remaining goal capacity and an in-f
     assert.equal(model.model, fixture.fallback.model);
     return { value: "now fits", usage: { inputTokens: 30, outputTokens: 10 } };
   } }), { kind: "model", value: "now fits" });
+});
+
+test("simultaneous reservations across connections never overspend one goal", { timeout: 20_000 }, async () => {
+  // The goal fits one primary reservation (40 input + 60 output tokens) and there is no fallback,
+  // so every turn that loses the race must be refused before calling the provider.
+  const policy = parseNeoModelBudget(JSON.stringify({ ...fixture, softPercent: 100, fallback: undefined,
+    turn: { tokens: 1000, costNanos: 100_000 }, goal: { tokens: 150, costNanos: 100_000 } }));
+  const peers = [openDatabase(databaseUrl, { schema, dropSchemaOnClose: false }), openDatabase(databaseUrl, { schema, dropSchemaOnClose: false })];
+  try {
+    const connections = [db, peer, ...peers];
+    let calls = 0;
+    const call = async () => {
+      calls++;
+      await new Promise((ready) => setTimeout(ready, 50));
+      return { value: "draft", usage: { inputTokens: 40, outputTokens: 60 } };
+    };
+    const distinct = await Promise.all(Array.from({ length: 12 }, (_, index) => runNeoModelBudget(connections[index % connections.length]!, {
+      ...request(racing, "racing-goal", `turn-${index}`), policy, call,
+    })));
+    assert.equal(calls, 1);
+    assert.deepEqual(distinct.map(({ kind }) => kind).sort(), ["budget_unavailable", ...Array(10).fill("budget_unavailable"), "model"].sort());
+    const spent = await db.queryOne<{ units: number }>(`SELECT COALESCE(SUM(delta), 0)::bigint AS units FROM neo_billing_usage_events
+      WHERE workspace_id = $1 AND model_goal_key IS NOT NULL`, [racing.workspaceId]);
+    assert.equal(spent!.units, 100);
+    calls = 0;
+    const same = await Promise.all(Array.from({ length: 12 }, (_, index) => runNeoModelBudget(connections[index % connections.length]!, {
+      ...request(racing, "racing-same-goal", "same turn"), policy, call,
+    })));
+    assert.equal(calls, 1);
+    assert.equal(same.filter(({ kind }) => kind === "replay").length, 11);
+  } finally {
+    for (const connection of peers) await connection.close();
+  }
 });
 
 test("the turn limit applies across operations, including when a provider fails with unknown spend", async () => {
